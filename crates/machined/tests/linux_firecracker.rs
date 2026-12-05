@@ -195,6 +195,106 @@ async fn linux_api_validation_mtls_and_drain() {
             Code::InvalidArgument,
         ),
         (
+            "reserved extra disk stream port",
+            create(
+                "a",
+                proto::MachineSpec { vsock_listen_ports: vec![0x4658_0001], ..boot("vmlinux") },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "extra_disks root tag rejected",
+            create(
+                "a",
+                proto::MachineSpec {
+                    extra_disks: vec![proto::ExtraDisk {
+                        cell: Some(proto::Cell { tenant: 0, cell: 2 }),
+                        tag: "root".into(),
+                        ..Default::default()
+                    }],
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "extra_disks duplicate cell with root rejected",
+            create(
+                "a",
+                proto::MachineSpec {
+                    extra_disks: vec![proto::ExtraDisk {
+                        cell: Some(proto::Cell { tenant: 0, cell: 1 }),
+                        tag: "repo".into(),
+                        ..Default::default()
+                    }],
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "extra_disks cross-tenant rejected",
+            create(
+                "a",
+                proto::MachineSpec {
+                    extra_disks: vec![proto::ExtraDisk {
+                        cell: Some(proto::Cell { tenant: 2, cell: 2 }),
+                        tag: "repo".into(),
+                        ..Default::default()
+                    }],
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "extra_disks combined DAX above 512 GiB rejected",
+            create(
+                "a",
+                proto::MachineSpec {
+                    root_dax_window_bytes: 300 << 30,
+                    extra_disks: vec![proto::ExtraDisk {
+                        cell: Some(proto::Cell { tenant: 0, cell: 2 }),
+                        tag: "repo".into(),
+                        dax_window_bytes: 214 << 30,
+                        ..Default::default()
+                    }],
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "extra_disks valid RW and RO",
+            create(
+                "extra-ok",
+                proto::MachineSpec {
+                    extra_disks: vec![
+                        proto::ExtraDisk {
+                            cell: Some(proto::Cell { tenant: 0, cell: 2 }),
+                            tag: "repo".into(),
+                            read_only: false,
+                            dax_window_bytes: 64 << 20,
+                        },
+                        proto::ExtraDisk {
+                            cell: Some(proto::Cell { tenant: 0, cell: 3 }),
+                            tag: "cache".into(),
+                            read_only: true,
+                            dax_window_bytes: 0,
+                        },
+                    ],
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::Ok,
+        ),
+        (
             "nested virt on Firecracker",
             create("a", proto::MachineSpec { nested_virtualization: true, ..boot("vmlinux") })
                 .await,

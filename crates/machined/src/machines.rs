@@ -197,12 +197,9 @@ pub(crate) struct Machines {
     helper: PathBuf,
     #[cfg(target_os = "linux")]
     state: PathBuf,
-    /// Where the daemon serves VM processes (macOS helper VM-process wire; Linux creates one
-    /// cell-scoped socket per VM via `libcladefs::Daemon::serve_vm_cell`).
-    #[cfg(not(target_os = "linux"))]
-    cladefs_socket: PathBuf,
     vsock_dir: PathBuf,
-    #[cfg(target_os = "linux")]
+    /// Embedded cladefs daemon; each VM receives a per-VM cell-scoped Unix socket via
+    /// `libcladefs::Daemon::serve_vm_cells`. `None` only in isolated unit tests with mock helpers.
     cladefs: Option<libcladefs::Daemon>,
     #[cfg(target_os = "linux")]
     cgroup_base: Option<PathBuf>,
@@ -285,24 +282,12 @@ impl Machines {
             let base = vm_uid_base.unwrap_or(crate::vmm::jail::DEFAULT_VM_UID_BASE);
             Arc::new(crate::vmm::jail::UidPool::new(base, crate::vmm::jail::DEFAULT_VM_UID_COUNT)?)
         };
-        // Beside the vsock sockets, in a directory only machined's user may enter, made afresh.
-        #[cfg(not(target_os = "linux"))]
-        let cladefs_socket = {
-            let sock = vsock_dir.join("cladefs");
-            cladefs.serve_vm_processes(&sock).map_err(|e| {
-                io::Error::other(format!("serving VM processes at {}: {e:#}", sock.display()))
-            })?;
-            sock
-        };
         Ok(Self {
             images: images.to_owned(),
             helper: helper.to_owned(),
             #[cfg(target_os = "linux")]
             state: state.to_owned(),
-            #[cfg(not(target_os = "linux"))]
-            cladefs_socket,
             vsock_dir,
-            #[cfg(target_os = "linux")]
             cladefs: Some(cladefs),
             #[cfg(target_os = "linux")]
             cgroup_base,
@@ -329,14 +314,14 @@ impl Machines {
             images: self.images.clone(),
             #[cfg(target_os = "linux")]
             state: self.state.clone(),
-            #[cfg(not(target_os = "linux"))]
-            cladefs_socket: self.cladefs_socket.clone(),
             vsock_socket,
             #[cfg(target_os = "linux")]
             cladefs: self
                 .cladefs
                 .clone()
                 .ok_or_else(|| Status::internal("embedded cladefs daemon unavailable"))?,
+            #[cfg(not(target_os = "linux"))]
+            cladefs: self.cladefs.clone(),
             #[cfg(target_os = "linux")]
             cgroup_base: self.cgroup_base.clone(),
             #[cfg(target_os = "linux")]
@@ -672,6 +657,7 @@ impl Machines {
         {
             return Err(Status::invalid_argument("root: cell 0 names no cell"));
         }
+        checks::validate_restore_extra_disks(req.root.as_ref(), &req.extra_disks)?;
         if let Some(net) = &req.network {
             checks::network(net)?;
         }
@@ -690,6 +676,7 @@ impl Machines {
             memory_path: req.memory_path,
             memory_backend_socket: req.memory_backend_socket,
             root: req.root,
+            extra_disks: req.extra_disks,
             network: req.network,
             vsock_listen_ports: req.vsock_listen_ports,
             resume: req.resume,
@@ -780,10 +767,7 @@ mod tests {
             helper: dir.join("machined-vm"),
             #[cfg(target_os = "linux")]
             state: dir.to_owned(),
-            #[cfg(not(target_os = "linux"))]
-            cladefs_socket: dir.join("cladefs"),
             vsock_dir: dir.join("vsock"),
-            #[cfg(target_os = "linux")]
             cladefs: None,
             #[cfg(target_os = "linux")]
             cgroup_base: None,

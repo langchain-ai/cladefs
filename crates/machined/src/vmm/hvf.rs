@@ -61,6 +61,26 @@ pub(crate) fn default_helper() -> std::io::Result<PathBuf> {
     Ok(std::env::current_exe()?.with_file_name("machined-vm"))
 }
 
+/// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`].
+fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
+    let code = match err {
+        libcladefs::Errno::ENOMEM | libcladefs::Errno::ENOSPC => Code::ResourceExhausted,
+        libcladefs::Errno::EINVAL => Code::InvalidArgument,
+        libcladefs::Errno::ENOENT => Code::NotFound,
+        libcladefs::Errno::EPERM | libcladefs::Errno::EACCES => Code::PermissionDenied,
+        libcladefs::Errno::EBUSY | libcladefs::Errno::EEXIST => Code::FailedPrecondition,
+        libcladefs::Errno::ENOTSUP => Code::Unimplemented,
+        _ => Code::Internal,
+    };
+    Status::new(code, format!("{what}: {err:?}"))
+}
+
+fn per_vm_cladefs_socket(vsock_socket: &Path) -> PathBuf {
+    let mut os = vsock_socket.as_os_str().to_os_string();
+    os.push(".c");
+    PathBuf::from(os)
+}
+
 impl Vm {
     /// Starts `helper` and boots the machine of `spec` (its paths in `images`).
     pub(crate) async fn start(
@@ -68,16 +88,45 @@ impl Vm {
         spec: proto::MachineSpec,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
+        let (cladefs_socket, cladefs_guard) = match (&ctx.cladefs, &spec.root) {
+            (Some(daemon), Some(root)) => {
+                let sock = per_vm_cladefs_socket(&ctx.vsock_socket);
+                let mut grants = Vec::with_capacity(1 + spec.extra_disks.len());
+                grants.push(libcladefs::VmCellGrant {
+                    cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
+                    read_only: false,
+                });
+                for disk in &spec.extra_disks {
+                    let cell = disk.cell.ok_or_else(|| {
+                        Status::invalid_argument(format!(
+                            "extra_disks {:?}: missing cell",
+                            disk.tag
+                        ))
+                    })?;
+                    grants.push(libcladefs::VmCellGrant {
+                        cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
+                        read_only: disk.read_only,
+                    });
+                }
+                let guard = daemon
+                    .serve_vm_cells(grants, &sock, None, None)
+                    .await
+                    .map_err(|e| errno_status("serving per-VM cladefs socket", e))?;
+                (sock.to_string_lossy().into_owned(), Some(guard))
+            }
+            _ => (String::new(), None),
+        };
         let start = wire::Start {
             protocol: wire::PROTOCOL,
             spec: Some(spec),
             images: ctx.images.to_string_lossy().into_owned(),
             vsock_socket: ctx.vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket: ctx.cladefs_socket.to_string_lossy().into_owned(),
+            cladefs_socket,
             restore: None,
         };
         let (vm, _restored) =
-            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel).await?;
+            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel, cladefs_guard)
+                .await?;
         Ok(vm)
     }
 
@@ -87,12 +136,52 @@ impl Vm {
         restore: RestoreSpec,
         console: impl Write + Send + 'static,
     ) -> Result<(Self, proto::MachineSpec), Status> {
+        let (cladefs_socket, cladefs_guard) = match (&ctx.cladefs, &restore.root) {
+            (Some(daemon), Some(root)) => {
+                let snap_path = PathBuf::from(&restore.snapshot_path);
+                let ro_tags =
+                    tokio::task::spawn_blocking(move || -> Result<Vec<String>, Status> {
+                        let snap = libmachine::Snapshot::open_without_ram(&snap_path)
+                            .map_err(crate::errors::status)?;
+                        let meta = wire::MacSnapshotMeta::decode_caller_data(snap.caller_data())?;
+                        Ok(meta.read_only_tags)
+                    })
+                    .await
+                    .map_err(|e| Status::internal(format!("reading snapshot metadata: {e}")))??;
+                let ro_set: std::collections::BTreeSet<&str> =
+                    ro_tags.iter().map(String::as_str).collect();
+                let sock = per_vm_cladefs_socket(&ctx.vsock_socket);
+                let mut grants = Vec::with_capacity(1 + restore.extra_disks.len());
+                grants.push(libcladefs::VmCellGrant {
+                    cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
+                    read_only: false,
+                });
+                for disk in &restore.extra_disks {
+                    let cell = disk.cell.ok_or_else(|| {
+                        Status::invalid_argument(format!(
+                            "extra_disks {:?}: missing cell",
+                            disk.tag
+                        ))
+                    })?;
+                    grants.push(libcladefs::VmCellGrant {
+                        cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
+                        read_only: ro_set.contains(disk.tag.as_str()),
+                    });
+                }
+                let guard = daemon
+                    .serve_vm_cells(grants, &sock, None, None)
+                    .await
+                    .map_err(|e| errno_status("serving per-VM cladefs socket for restore", e))?;
+                (sock.to_string_lossy().into_owned(), Some(guard))
+            }
+            _ => (String::new(), None),
+        };
         let start = wire::Start {
             protocol: wire::PROTOCOL,
             spec: None,
             images: ctx.images.to_string_lossy().into_owned(),
             vsock_socket: ctx.vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket: ctx.cladefs_socket.to_string_lossy().into_owned(),
+            cladefs_socket,
             restore: Some(wire::Restore {
                 snapshot_path: restore.snapshot_path,
                 memory_path: restore.memory_path,
@@ -101,10 +190,12 @@ impl Vm {
                 network: restore.network,
                 vsock_listen_ports: restore.vsock_listen_ports,
                 resume: restore.resume,
+                extra_disks: restore.extra_disks,
             }),
         };
         let (vm, restored) =
-            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel).await?;
+            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel, cladefs_guard)
+                .await?;
         let Some(spec) = restored else {
             vm.stop();
             let _ = vm.wait().await;
@@ -119,17 +210,29 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         cancel: watch::Receiver<bool>,
+        cladefs_guard: Option<libcladefs::VmSocketGuard>,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
-        Self::spawn_with_grace(helper, start, vsock_socket, console, cancel, STOP_GRACE, KILL_GRACE)
-            .await
+        Self::spawn_with_grace(
+            helper,
+            start,
+            vsock_socket,
+            console,
+            cancel,
+            cladefs_guard,
+            STOP_GRACE,
+            KILL_GRACE,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_with_grace(
         helper: &Path,
         start: wire::Start,
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         mut cancel: watch::Receiver<bool>,
+        cladefs_guard: Option<libcladefs::VmSocketGuard>,
         stop_grace: Duration,
         kill_grace: Duration,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
@@ -232,6 +335,7 @@ impl Vm {
                     }
                 }
             };
+            drop(cladefs_guard);
             let how = match how {
                 Some(how) => {
                     if let Err(e) = status {
@@ -578,6 +682,7 @@ mod tests {
             dir.path().join("vsock"),
             std::io::sink(),
             cancel_rx,
+            None,
             Duration::from_millis(100),
             Duration::from_millis(100),
         )

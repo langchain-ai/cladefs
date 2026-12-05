@@ -72,6 +72,7 @@ pub(crate) struct RestoreSpec {
     pub(crate) memory_path: String,
     pub(crate) memory_backend_socket: String,
     pub(crate) root: Option<proto::Cell>,
+    pub(crate) extra_disks: Vec<proto::ExtraDisk>,
     pub(crate) network: Option<proto::Network>,
     pub(crate) vsock_listen_ports: Vec<u32>,
     pub(crate) resume: bool,
@@ -86,11 +87,11 @@ pub(crate) struct StartContext {
     pub(crate) images: PathBuf,
     #[cfg(target_os = "linux")]
     pub(crate) state: PathBuf,
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) cladefs_socket: PathBuf,
     pub(crate) vsock_socket: PathBuf,
     #[cfg(target_os = "linux")]
     pub(crate) cladefs: libcladefs::Daemon,
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) cladefs: Option<libcladefs::Daemon>,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]

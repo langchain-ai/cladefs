@@ -151,6 +151,44 @@ message MachineSpec {
   // `linux-aarch64:template=<canonical_name>` on aarch64), and `RestoreMachine` accepts any target
   // host that supports that template instead of requiring identical host family/model/stepping.
   string cpu_template = 12;
+  // Secondary `Kind::Disk` cells attached alongside `root` (`/dev/vext0`), exposed in declaration
+  // order as `/dev/vext1`, `/dev/vext2`, ... (each also discoverable by `tag` at
+  // `/sys/block/vextN/tag` and `/sys/block/vextN/device/tag`). At most 8 extra disks per machine.
+  // Each cell must belong to the same tenant as `root` and must not duplicate `root` or another
+  // extra disk.
+  repeated ExtraDisk extra_disks = 13;
+}
+
+// A secondary `Kind::Disk` cell attached to a machine alongside `MachineSpec.root` (`/dev/vext0`).
+//
+// Like `root`, each cell is opened exclusively by one machine at a time in `cladefsd` (strict
+// single-holder cell exclusivity) and must belong to the same tenant as `root`. To share a repo,
+// cache, or tool cell across multiple concurrent machines with zero data copying, snapshot a
+// version of the base cell (`MakeVersion`) and fork an O(1) ephemeral CoW cell per machine
+// (`ForkCell` with `ephemeral: true`); all forks share sealed pages in `cladefsd`'s extent cache.
+message ExtraDisk {
+  // The `Kind::Disk` cell of machined's embedded daemon to attach (must have `cell != 0`, belong
+  // to `root.tenant`, and not duplicate `root` or another extra disk).
+  Cell cell = 1;
+  // Device identifier and virtio-extent tag (analogous to "root" for `/dev/vext0`): 1 to 36 bytes
+  // of a-z, 0-9, '.', '_' and '-', starting with a letter or digit, never "root", and unique
+  // within the machine. Exposed to the guest at `/sys/block/vextN/tag` (and
+  // `/sys/block/vextN/device/tag`) and used to match devices in `RestoreMachineRequest.extra_disks`.
+  string tag = 2;
+  // When true, the guest kernel exposes the block device read-only (`set_disk_ro` via
+  // `virtio_extent.ro=...`) and `cladefsd` refuses all write/discard/commit/resize mutations on
+  // this cell with `EROFS`. Cell exclusivity in `cladefsd` still applies; concurrent machines
+  // sharing a read-only dataset should each attach their own O(1) ephemeral `ForkCell`.
+  bool read_only = 3;
+  // Size of this disk's DAX window in bytes, a multiple of 2 MiB, or 0 for automatic sizing:
+  // - On Linux (Firecracker): 0 infers the window from the cell's capacity (rounded up to 2 MiB);
+  //   any non-zero value must be at least the cell's logical size. The sum of `root` and all
+  //   `extra_disks` DAX windows must fit within Firecracker's 512 GiB 64-bit MMIO aperture.
+  // - On macOS (`libmachine`/HVF): 0 selects the largest power-of-two sparse PCI BAR (up to
+  //   64 GiB) such that `root` and all `extra_disks` fit within arm64's 256 GiB 64-bit PCI BAR
+  //   aperture; any non-zero value must be at most 64 GiB and fit with natural power-of-two BAR
+  //   alignment alongside `root` and every other extra disk.
+  uint64 dax_window_bytes = 4;
 }
 
 // A Linux kernel and how it boots.
@@ -472,6 +510,13 @@ message RestoreMachineRequest {
   // When true, starts the restored machine RUNNING immediately; when false, leaves it SUSPENDED
   // until ResumeMachine is called.
   bool resume = 9;
+  // Replacement cells for secondary `extra_disks` in the snapshot, matched by `tag`.
+  // Required on macOS whenever the snapshot has secondary extent store devices (every snapshot
+  // extra disk tag must be supplied, with no unknown or duplicate tags). On Linux, optional per
+  // tag: if omitted, uses the cell recorded in the snapshot metadata. Only `cell` and `tag` are
+  // used to rebind the backing cell (`read_only` and `dax_window_bytes` come from the snapshot;
+  // if `dax_window_bytes` is non-zero it must match the snapshot's window size).
+  repeated ExtraDisk extra_disks = 10;
 }
 
 // RestoreMachine's answer.

@@ -19,7 +19,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// The wire's version: a helper of another refuses its start.
-pub(crate) const PROTOCOL: u32 = 3;
+pub(crate) const PROTOCOL: u32 = 4;
 /// The largest frame either side takes: a console chunk, a spec.
 pub(crate) const MAX_FRAME: usize = 4 << 20;
 
@@ -63,6 +63,30 @@ pub(crate) struct Restore {
     pub(crate) vsock_listen_ports: Vec<u32>,
     #[prost(bool, tag = "7")]
     pub(crate) resume: bool,
+    #[prost(message, repeated, tag = "8")]
+    pub(crate) extra_disks: Vec<crate::proto::ExtraDisk>,
+}
+
+/// Snapshot caller metadata stored inside `libmachine`'s `SnapshotOptions::caller_data` on macOS
+/// so `RestoreMachine` preserves per-extra-disk `read_only` enforcement across snapshot/restore.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct MacSnapshotMeta {
+    #[prost(string, repeated, tag = "1")]
+    pub(crate) read_only_tags: Vec<String>,
+}
+
+impl MacSnapshotMeta {
+    /// Decodes `MacSnapshotMeta` from `Snapshot::caller_data()` (empty slice = legacy snapshot
+    /// with no read-only extra disks).
+    pub(crate) fn decode_caller_data(caller_data: &[u8]) -> Result<Self, tonic::Status> {
+        use prost::Message as _;
+        if caller_data.is_empty() {
+            return Ok(Self::default());
+        }
+        Self::decode(caller_data).map_err(|e| {
+            tonic::Status::failed_precondition(format!("decoding macOS snapshot metadata: {e}"))
+        })
+    }
 }
 
 /// Empty payload for commands with no arguments.

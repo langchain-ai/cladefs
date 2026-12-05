@@ -175,6 +175,7 @@ struct Built {
     backend: Option<MemoryBackend>,
     paused: bool,
     cpu_fingerprint: String,
+    read_only_tags: Vec<String>,
     restored_spec: Option<proto::MachineSpec>,
 }
 
@@ -221,8 +222,14 @@ async fn run(
         .name("machined-vm-run".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            let outcome =
-                run_thread(built.machine, built.backend, built.paused, cmd_rx, run_events);
+            let outcome = run_thread(
+                built.machine,
+                built.backend,
+                built.paused,
+                built.read_only_tags,
+                cmd_rx,
+                run_events,
+            );
             let _ = ended_tx.send(outcome);
         });
     if let Err(e) = spawned {
@@ -275,7 +282,11 @@ fn make(
     let spec =
         start.spec.clone().ok_or_else(|| Status::invalid_argument("a start names its machine"))?;
     let mut plan = checks::plan(Path::new(&start.images), &spec)?;
-    plan.config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
+    if !start.cladefs_socket.is_empty() {
+        plan.config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
+    }
+    let read_only_tags: Vec<String> =
+        spec.extra_disks.iter().filter(|d| d.read_only).map(|d| d.tag.clone()).collect();
     let backend = if spec.memory_backend_socket.is_empty() {
         None
     } else {
@@ -306,6 +317,7 @@ fn make(
         backend,
         paused: false,
         cpu_fingerprint,
+        read_only_tags,
         restored_spec: None,
     })
 }
@@ -339,12 +351,23 @@ fn make_restore(
 
     let mut config = snapshot.config();
     config.serial_capture_limit = 0;
-    config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
+    if !start.cladefs_socket.is_empty() {
+        config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
+    }
+
+    let snap_meta = wire::MacSnapshotMeta::decode_caller_data(snapshot.caller_data())?;
 
     // Validate imported snapshot device topology and bind host resources strictly from the
     // trusted RestoreMachineRequest before opening any devices (review 541 #3506).
-    let (root_cell, root_dax_window_bytes) =
-        checks::validate_restored_config(&mut config, restore.root.as_ref())?;
+    let (root_cell, root_dax_window_bytes, restored_extra_disks) =
+        checks::validate_restored_config(
+            &mut config,
+            restore.root.as_ref(),
+            &restore.extra_disks,
+            &snap_meta.read_only_tags,
+        )?;
+    let read_only_tags: Vec<String> =
+        restored_extra_disks.iter().filter(|d| d.read_only).map(|d| d.tag.clone()).collect();
 
     if let Some(net) = &restore.network {
         config.network = Some(checks::network(net)?);
@@ -404,6 +427,7 @@ fn make_restore(
         nested_virtualization: false,
         memory_backend_socket: restore.memory_backend_socket.clone(),
         cpu_template: String::new(),
+        extra_disks: restored_extra_disks,
     };
     Ok(Built {
         machine,
@@ -411,6 +435,7 @@ fn make_restore(
         backend,
         paused: !restore.resume,
         cpu_fingerprint,
+        read_only_tags,
         restored_spec: Some(restored_spec),
     })
 }
@@ -421,6 +446,7 @@ fn run_thread(
     mut machine: Machine,
     mut backend: Option<MemoryBackend>,
     mut paused: bool,
+    read_only_tags: Vec<String>,
     cmd_rx: std_mpsc::Receiver<Command>,
     events: mpsc::Sender<Event>,
 ) -> event::Kind {
@@ -534,7 +560,7 @@ fn run_thread(
                         &Status::failed_precondition("machine must be paused to snapshot it"),
                     )
                 } else {
-                    match take_snapshot(&mut machine, &mut backend, &snap) {
+                    match take_snapshot(&mut machine, &mut backend, &read_only_tags, &snap) {
                         Ok(res) => reply_ok(cmd.id, Some(res)),
                         Err(status) => reply_err(cmd.id, &status),
                     }
@@ -551,8 +577,10 @@ fn run_thread(
 fn take_snapshot(
     machine: &mut Machine,
     backend: &mut Option<MemoryBackend>,
+    read_only_tags: &[String],
     cmd: &SnapshotCmd,
 ) -> Result<SnapshotReply, Status> {
+    use prost::Message as _;
     let snapshot_path = checks::host_path("snapshot_path", &cmd.snapshot_path)?;
     let memory_path = checks::optional_host_path("memory_path", &cmd.memory_path)?;
     match (&memory_path, backend.as_ref()) {
@@ -572,7 +600,13 @@ fn take_snapshot(
         Some(path) => SnapshotRam::File(path),
         None => SnapshotRam::Kept,
     };
-    let options = SnapshotOptions { ram, for_migration: cmd.for_migration, caller_data: &[] };
+    let caller_data = if read_only_tags.is_empty() {
+        Vec::new()
+    } else {
+        wire::MacSnapshotMeta { read_only_tags: read_only_tags.to_vec() }.encode_to_vec()
+    };
+    let options =
+        SnapshotOptions { ram, for_migration: cmd.for_migration, caller_data: &caller_data };
     let persisted = machine
         .snapshot_quiesced(&snapshot_path, &options, |quiesced| match backend.as_mut() {
             Some(b) => b.persist(quiesced).map(Some),

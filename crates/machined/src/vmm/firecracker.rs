@@ -103,6 +103,16 @@ fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
     Status::new(code, format!("{what}: {err:?}"))
 }
 
+/// Sidecar metadata for one secondary `Kind::Disk` cell attached to a snapshotted VM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotExtraDisk {
+    tag: String,
+    tenant: u64,
+    cell: u64,
+    #[serde(default)]
+    read_only: bool,
+}
+
 /// Sidecar metadata written atomically beside `snapshot_path` during `SnapshotMachine` and
 /// verified before spawning Firecracker on `RestoreMachine`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,10 +124,20 @@ struct SnapshotMeta {
     cpu_template: Option<String>,
     root_tenant: u64,
     root_cell: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_disks: Vec<SnapshotExtraDisk>,
     has_network: bool,
     /// Lowercase hex SHA-256 of the companion Firecracker VM state file (`snapshot_path`), binding
     /// this metadata sidecar to the exact snapshot bytes.
     state_sha256: String,
+}
+
+/// One secondary `Kind::Disk` cell attached to a running Linux Firecracker VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttachedExtraDisk {
+    tag: String,
+    cell: libcladefs::CellId,
+    read_only: bool,
 }
 
 fn snapshot_meta_path(snapshot_path: &Path) -> PathBuf {
@@ -724,6 +744,8 @@ pub(crate) struct Vm {
     cpu_template: Option<String>,
     /// Root cell attached to this VM (recorded in snapshot metadata).
     root_cell: libcladefs::CellId,
+    /// Secondary `Kind::Disk` cells attached to this VM in declaration order.
+    extra_disks: Vec<AttachedExtraDisk>,
     /// Whether this VM has a virtio-net interface (`eth0`).
     has_network: bool,
     /// True if the caller supplied `memory_backend_socket` (persistent/cold-park); false if
@@ -803,6 +825,58 @@ impl Vm {
                 checks::MAX_ROOT_DAX_WINDOW_BYTES
             )));
         }
+        let mut total_dax_bytes = dax_bytes;
+        let mut resolved_extras: Vec<(AttachedExtraDisk, u64, u64)> =
+            Vec::with_capacity(plan.extra_disks.len());
+        for extra in &plan.extra_disks {
+            let cap = or_cancelled(&mut ctx.cancel, ctx.cladefs.cell_capacity(extra.cell))
+                .await?
+                .map_err(|e| {
+                errno_status(
+                    &format!("inspecting extra disk {:?} cell {}", extra.tag, extra.cell),
+                    e,
+                )
+            })?;
+            let win = match extra.dax_window_bytes {
+                Some(explicit) => {
+                    if explicit < cap {
+                        return Err(Status::invalid_argument(format!(
+                            "extra_disks {:?}: dax_window_bytes ({explicit}) is smaller than cell \
+                             capacity ({cap})",
+                            extra.tag
+                        )));
+                    }
+                    explicit
+                }
+                None => cap
+                    .checked_next_multiple_of(DAX_ALIGN)
+                    .ok_or_else(|| {
+                        Status::invalid_argument(format!(
+                            "extra_disks {:?}: cell capacity ({cap}) overflows 2 MiB DAX alignment",
+                            extra.tag
+                        ))
+                    })?
+                    .max(DAX_ALIGN),
+            };
+            total_dax_bytes = total_dax_bytes
+                .checked_add(win)
+                .filter(|&sum| sum <= checks::MAX_ROOT_DAX_WINDOW_BYTES)
+                .ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "combined root and extra_disks DAX windows exceed maximum {} bytes",
+                        checks::MAX_ROOT_DAX_WINDOW_BYTES
+                    ))
+                })?;
+            resolved_extras.push((
+                AttachedExtraDisk {
+                    tag: extra.tag.clone(),
+                    cell: extra.cell,
+                    read_only: extra.read_only,
+                },
+                cap,
+                win,
+            ));
+        }
         let pmem_size_mib = dax_bytes >> 20;
         let mem_mib = u64::from(plan.mem_size_mib);
         let memory_bytes = mem_mib.saturating_mul(1 << 20);
@@ -849,11 +923,17 @@ impl Vm {
             return Err(e);
         }
 
-        // Scope Firecracker's cladefsd VM socket exclusively to this VM's authorized root cell
-        // and own it `0600` by `(vm_uid, vm_gid)` inside the VM's jail.
+        // Scope Firecracker's cladefsd VM socket exclusively to this VM's authorized cells
+        // (root + extra_disks, with per-cell read_only enforcement) and own it `0600` by
+        // `(vm_uid, vm_gid)` inside the VM's jail.
+        let mut grants = Vec::with_capacity(1 + resolved_extras.len());
+        grants.push(libcladefs::VmCellGrant { cell: root_cell, read_only: false });
+        for (disk, _, _) in &resolved_extras {
+            grants.push(libcladefs::VmCellGrant { cell: disk.cell, read_only: disk.read_only });
+        }
         let vm_cladefs_guard = match or_cancelled(
             &mut ctx.cancel,
-            ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid),
+            ctx.cladefs.serve_vm_cells(grants, &vm_cladefs_sock, Some(vm_uid), Some(vm_gid)),
         )
         .await
         {
@@ -1104,6 +1184,41 @@ impl Vm {
             )
             .await?;
 
+            for (idx, (disk, cap, win)) in resolved_extras.iter().enumerate() {
+                let port = CLADEFS_VSOCK_PORT + 1 + idx as u32;
+                let listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, port);
+                fc_http::request(
+                    &api_sock,
+                    "PUT",
+                    &format!("/cladefs/{}", disk.tag),
+                    Some(&json!({
+                        "id": disk.tag,
+                        "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
+                        "path_on_host": disk.cell.to_string(),
+                        "capacity": cap,
+                        "tag": disk.tag,
+                        "disk": true,
+                        "stream": {
+                            "port": port,
+                            "listener": listener,
+                        },
+                    })),
+                    API_TIMEOUT,
+                )
+                .await?;
+                fc_http::request(
+                    &api_sock,
+                    "PUT",
+                    &format!("/pmem/{}", disk.tag),
+                    Some(&json!({
+                        "id": disk.tag,
+                        "size_mib": win >> 20,
+                    })),
+                    API_TIMEOUT,
+                )
+                .await?;
+            }
+
             if plan.balloon {
                 fc_http::request(
                     &api_sock,
@@ -1160,6 +1275,8 @@ impl Vm {
             grant.disarm();
         }
 
+        let attached_extras: Vec<AttachedExtraDisk> =
+            resolved_extras.into_iter().map(|(d, _, _)| d).collect();
         Ok(Self::finish_spawn(
             pid,
             api_sock,
@@ -1169,6 +1286,7 @@ impl Vm {
             cpu_fingerprint,
             cpu_template_name,
             root_cell,
+            attached_extras,
             has_network,
             caller_memory_backend,
             child.into_inner(),
@@ -1319,6 +1437,16 @@ impl Vm {
             None => libcladefs::CellId { tenant: meta.root_tenant, id: meta.root_cell },
         };
 
+        let (resolved_extras, req_extra_dax) =
+            match resolve_restore_extra_disks(root_cell, &meta.extra_disks, &restore.extra_disks) {
+                Ok(res) => res,
+                Err(err) => {
+                    cleanup.jail = Some(jail);
+                    cleanup.finish(true).await;
+                    return Err(err);
+                }
+            };
+
         let net_cfg = match restore.network.as_ref().map(checks::network).transpose() {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -1343,10 +1471,16 @@ impl Vm {
             }
         }
 
-        // Scope the restored VM's cladefsd socket exclusively to its authorized root cell.
+        // Scope the restored VM's cladefsd socket exclusively to its authorized cells (root +
+        // extra_disks, preserving read_only enforcement from snapshot metadata).
+        let mut grants = Vec::with_capacity(1 + resolved_extras.len());
+        grants.push(libcladefs::VmCellGrant { cell: root_cell, read_only: false });
+        for disk in &resolved_extras {
+            grants.push(libcladefs::VmCellGrant { cell: disk.cell, read_only: disk.read_only });
+        }
         let vm_cladefs_guard = match or_cancelled(
             &mut ctx.cancel,
-            ctx.cladefs.serve_vm_cell(root_cell, &vm_cladefs_sock, vm_uid, vm_gid),
+            ctx.cladefs.serve_vm_cells(grants, &vm_cladefs_sock, Some(vm_uid), Some(vm_gid)),
         )
         .await
         {
@@ -1455,7 +1589,8 @@ impl Vm {
             wait_for_socket(&api_sock, child.as_mut()).await?;
 
             let stream_listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, CLADEFS_VSOCK_PORT);
-            let mut cladefs_override = json!({
+            let mut cladefs_overrides = Vec::with_capacity(1 + resolved_extras.len());
+            let mut root_override = json!({
                 "id": checks::ROOT_TAG,
                 "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
                 "stream": {
@@ -1465,7 +1600,21 @@ impl Vm {
             });
             if let Some(root) = &restore.root {
                 let override_cell = libcladefs::CellId { tenant: root.tenant, id: root.cell };
-                cladefs_override["path_on_host"] = json!(override_cell.to_string());
+                root_override["path_on_host"] = json!(override_cell.to_string());
+            }
+            cladefs_overrides.push(root_override);
+            for (idx, disk) in resolved_extras.iter().enumerate() {
+                let port = CLADEFS_VSOCK_PORT + 1 + idx as u32;
+                let listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, port);
+                cladefs_overrides.push(json!({
+                    "id": disk.tag,
+                    "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
+                    "path_on_host": disk.cell.to_string(),
+                    "stream": {
+                        "port": port,
+                        "listener": listener,
+                    },
+                }));
             }
             let network_overrides = match &tap_name {
                 Some(name) => json!([{
@@ -1476,7 +1625,7 @@ impl Vm {
             };
             // Always load paused (`resume_vm: false`) from our private read-only copy inside the
             // jail so we load the exact hashed bytes and validate `/vm/config` (network, storage
-            // topology, root cell, hardware config) before any vCPU runs.
+            // topology, root + extra cells, hardware config) before any vCPU runs.
             let mut body = json!({
                 "snapshot_path": jail::JAIL_SNAP_LOAD_PATH,
                 "mem_backend": {
@@ -1488,7 +1637,7 @@ impl Vm {
                     "uds_path": jail::JAIL_VSOCK_PATH,
                 },
                 "network_overrides": network_overrides,
-                "cladefs_overrides": [cladefs_override],
+                "cladefs_overrides": cladefs_overrides,
             });
             if cfg!(target_arch = "x86_64") {
                 // Advance kvmclock by elapsed wall-clock time when present in the snapshot state;
@@ -1503,7 +1652,7 @@ impl Vm {
             let _ = std::fs::remove_file(&verified_snap);
             load_call?;
 
-            // Require live `/vm/config` so we report the actual restored hardware and root cell
+            // Require live `/vm/config` so we report the actual restored hardware and cells
             // (never invented defaults) and verify exact network + storage topology before
             // resuming any vCPU.
             let vm_cfg = fc_http::request::<()>(&api_sock, "GET", "/vm/config", None, API_TIMEOUT)
@@ -1515,6 +1664,8 @@ impl Vm {
             let restored_cfg = validate_restored_vm_config(
                 &vm_cfg,
                 root_cell,
+                &resolved_extras,
+                &req_extra_dax,
                 jail::JAIL_CLADEFS_SOCK,
                 has_network,
                 tap_name.as_deref(),
@@ -1544,6 +1695,7 @@ impl Vm {
                 nested_virtualization: false,
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
+                extra_disks: restored_cfg.extra_disks,
             })
         }
         .await;
@@ -1569,6 +1721,7 @@ impl Vm {
             meta.cpu_fingerprint,
             restored_cpu_template,
             root_cell,
+            resolved_extras,
             has_network,
             true,
             child.into_inner(),
@@ -1587,6 +1740,7 @@ impl Vm {
         cpu_fingerprint: String,
         cpu_template: Option<String>,
         root_cell: libcladefs::CellId,
+        extra_disks: Vec<AttachedExtraDisk>,
         has_network: bool,
         caller_memory_backend: bool,
         child: Child,
@@ -1650,6 +1804,7 @@ impl Vm {
             cpu_fingerprint,
             cpu_template,
             root_cell,
+            extra_disks,
             has_network,
             caller_memory_backend,
             released: AtomicBool::new(false),
@@ -1813,6 +1968,16 @@ impl Vm {
         let cpu_template = self.cpu_template.clone();
         let root_tenant = self.root_cell.tenant;
         let root_cell = self.root_cell.id;
+        let extra_disks: Vec<SnapshotExtraDisk> = self
+            .extra_disks
+            .iter()
+            .map(|d| SnapshotExtraDisk {
+                tag: d.tag.clone(),
+                tenant: d.cell.tenant,
+                cell: d.cell.id,
+                read_only: d.read_only,
+            })
+            .collect();
         let has_network = self.has_network;
         let scratch_state = scratch.path().join("state");
         tokio::task::spawn_blocking(move || -> Result<(), Status> {
@@ -1839,6 +2004,7 @@ impl Vm {
                 cpu_template,
                 root_tenant,
                 root_cell,
+                extra_disks,
                 has_network,
                 state_sha256,
             };
@@ -1860,27 +2026,68 @@ impl Vm {
     }
 
     pub(crate) async fn release_cells(&self) -> Result<(), Status> {
-        fc_http::request(
-            &self.api_sock,
-            "PATCH",
-            "/cladefs/root",
-            Some(&json!({ "state": "Released" })),
-            API_TIMEOUT,
-        )
-        .await?;
+        let mut device_ids = Vec::with_capacity(1 + self.extra_disks.len());
+        device_ids.push(checks::ROOT_TAG);
+        device_ids.extend(self.extra_disks.iter().map(|d| d.tag.as_str()));
+
+        let mut released_ids: Vec<&str> = Vec::with_capacity(device_ids.len());
+        for id in device_ids {
+            if let Err(err) = fc_http::request(
+                &self.api_sock,
+                "PATCH",
+                &format!("/cladefs/{id}"),
+                Some(&json!({ "state": "Released" })),
+                API_TIMEOUT,
+            )
+            .await
+            {
+                // Best-effort rollback of already-released devices so a partial failure leaves
+                // the VM cleanly open if possible; if rollback fails, keep `released = true` to
+                // block ResumeMachine until ReopenMachineCells succeeds.
+                let mut rollback_failed = false;
+                for prev in released_ids.into_iter().rev() {
+                    if let Err(rb_err) = fc_http::request(
+                        &self.api_sock,
+                        "PATCH",
+                        &format!("/cladefs/{prev}"),
+                        Some(&json!({ "state": "Open" })),
+                        API_TIMEOUT,
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "machined: failed to rollback release of cladefs device {prev:?}: \
+                             {rb_err}"
+                        );
+                        rollback_failed = true;
+                    }
+                }
+                if rollback_failed {
+                    self.released.store(true, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+            released_ids.push(id);
+        }
         self.released.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     pub(crate) async fn reopen_cells(&self) -> Result<(), Status> {
-        fc_http::request(
-            &self.api_sock,
-            "PATCH",
-            "/cladefs/root",
-            Some(&json!({ "state": "Open" })),
-            API_TIMEOUT,
-        )
-        .await?;
+        let mut device_ids = Vec::with_capacity(1 + self.extra_disks.len());
+        device_ids.push(checks::ROOT_TAG);
+        device_ids.extend(self.extra_disks.iter().map(|d| d.tag.as_str()));
+
+        for id in device_ids {
+            fc_http::request(
+                &self.api_sock,
+                "PATCH",
+                &format!("/cladefs/{id}"),
+                Some(&json!({ "state": "Open" })),
+                API_TIMEOUT,
+            )
+            .await?;
+        }
         self.released.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -1951,6 +2158,89 @@ fn parse_snapshot_persist_reply(val: &Value) -> Result<(u64, u64, u64, bool), St
     Ok((memory_tenant, memory_cell, memory_version, memory_ephemeral))
 }
 
+/// Resolves restored extra disk cells by merging snapshot metadata with optional per-tag overrides
+/// from `RestoreMachineRequest.extra_disks`. Enforces tag validity, same tenant as `root_cell`,
+/// and no duplicate cells across `root_cell` and all extra disks.
+fn resolve_restore_extra_disks(
+    root_cell: libcladefs::CellId,
+    meta_extras: &[SnapshotExtraDisk],
+    req_extras: &[proto::ExtraDisk],
+) -> Result<(Vec<AttachedExtraDisk>, std::collections::HashMap<String, u64>), Status> {
+    use std::collections::{BTreeSet, HashMap};
+
+    if meta_extras.len() > checks::MAX_EXTRA_DISKS {
+        return Err(Status::failed_precondition(format!(
+            "snapshot metadata lists {} extra disks, exceeding maximum {}",
+            meta_extras.len(),
+            checks::MAX_EXTRA_DISKS
+        )));
+    }
+    let mut overrides: HashMap<&str, &proto::ExtraDisk> = HashMap::with_capacity(req_extras.len());
+    for req in req_extras {
+        overrides.insert(req.tag.as_str(), req);
+    }
+
+    let mut seen_tags = BTreeSet::new();
+    let mut seen_cells = BTreeSet::from([(root_cell.tenant, root_cell.id)]);
+    let mut resolved = Vec::with_capacity(meta_extras.len());
+    let mut req_dax: HashMap<String, u64> = HashMap::new();
+
+    for meta_disk in meta_extras {
+        checks::disk_tag(&meta_disk.tag).map_err(|e| {
+            Status::failed_precondition(format!("snapshot metadata invalid extra disk tag: {e}"))
+        })?;
+        if !seen_tags.insert(meta_disk.tag.as_str()) {
+            return Err(Status::failed_precondition(format!(
+                "snapshot metadata contains duplicate extra disk tag {:?}",
+                meta_disk.tag
+            )));
+        }
+        let cell = match overrides.remove(meta_disk.tag.as_str()) {
+            Some(req) => {
+                let c = req.cell.ok_or_else(|| {
+                    Status::invalid_argument(format!("extra_disks {:?}: missing cell", req.tag))
+                })?;
+                if req.dax_window_bytes != 0 {
+                    req_dax.insert(meta_disk.tag.clone(), req.dax_window_bytes);
+                }
+                libcladefs::CellId { tenant: c.tenant, id: c.cell }
+            }
+            None => {
+                if meta_disk.cell == 0 {
+                    return Err(Status::failed_precondition(format!(
+                        "snapshot metadata extra disk {:?} has cell 0",
+                        meta_disk.tag
+                    )));
+                }
+                libcladefs::CellId { tenant: meta_disk.tenant, id: meta_disk.cell }
+            }
+        };
+        if cell.tenant != root_cell.tenant {
+            return Err(Status::invalid_argument(format!(
+                "extra_disks {:?}: cell tenant {} does not match root tenant {}",
+                meta_disk.tag, cell.tenant, root_cell.tenant
+            )));
+        }
+        if !seen_cells.insert((cell.tenant, cell.id)) {
+            return Err(Status::invalid_argument(format!(
+                "extra_disks {:?}: duplicate cell {cell}",
+                meta_disk.tag
+            )));
+        }
+        resolved.push(AttachedExtraDisk {
+            tag: meta_disk.tag.clone(),
+            cell,
+            read_only: meta_disk.read_only,
+        });
+    }
+    if let Some((unknown, _)) = overrides.into_iter().next() {
+        return Err(Status::invalid_argument(format!(
+            "RestoreMachine extra_disks names unknown tag {unknown:?} not present in snapshot"
+        )));
+    }
+    Ok((resolved, req_dax))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct RestoredConfig {
     vcpus: u32,
@@ -1958,11 +2248,14 @@ struct RestoredConfig {
     balloon: bool,
     root_dax_window_bytes: u64,
     root: proto::Cell,
+    extra_disks: Vec<proto::ExtraDisk>,
 }
 
 fn validate_restored_vm_config(
     vm_cfg: &Value,
     expected_root: libcladefs::CellId,
+    expected_extras: &[AttachedExtraDisk],
+    req_extra_dax: &std::collections::HashMap<String, u64>,
     expected_cladefs_sock: &str,
     has_network: bool,
     expected_tap: Option<&str>,
@@ -2013,97 +2306,167 @@ fn validate_restored_vm_config(
         }
     }
 
-    // Require pmem to contain at most the single backend-served root DAX window (no host backing
-    // file `path_on_host` and no extra pmem devices).
-    let root_dax_window_bytes = match vm_cfg.get("pmem") {
-        None | Some(Value::Null) => 0,
-        Some(pmem_val) => {
-            let pmem = pmem_val.as_array().ok_or_else(|| {
-                Status::failed_precondition("Firecracker /vm/config pmem field is not an array")
+    let expected_ids: Vec<&str> = std::iter::once(checks::ROOT_TAG)
+        .chain(expected_extras.iter().map(|d| d.tag.as_str()))
+        .collect();
+
+    // Require pmem to contain only backend-served DAX windows for authorized devices (no host
+    // backing file `path_on_host`, no extra pmem devices, and combined size <= 512 GiB).
+    let mut pmem_sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut total_pmem_bytes: u64 = 0;
+    if let Some(pmem_val) = vm_cfg.get("pmem")
+        && !pmem_val.is_null()
+    {
+        let pmem = pmem_val.as_array().ok_or_else(|| {
+            Status::failed_precondition("Firecracker /vm/config pmem field is not an array")
+        })?;
+        if pmem.len() > expected_ids.len() {
+            return Err(Status::failed_precondition(format!(
+                "restored snapshot contains {} pmem devices; expected at most {}",
+                pmem.len(),
+                expected_ids.len()
+            )));
+        }
+        for dev in pmem {
+            let id = dev.get("id").and_then(Value::as_str).ok_or_else(|| {
+                Status::failed_precondition("restored snapshot pmem device missing string id")
             })?;
-            if pmem.len() > 1 {
+            if !expected_ids.contains(&id) {
                 return Err(Status::failed_precondition(format!(
-                    "restored snapshot contains {} pmem devices; expected at most 1 (root)",
-                    pmem.len()
+                    "restored snapshot contains unauthorized pmem device {id:?}"
                 )));
             }
-            if let Some(dev) = pmem.first() {
-                let id = dev.get("id").and_then(Value::as_str);
-                if id != Some(checks::ROOT_TAG) {
-                    return Err(Status::failed_precondition(format!(
-                        "restored snapshot contains unauthorized pmem device {id:?}"
-                    )));
-                }
-                if dev.get("path_on_host").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
-                    return Err(Status::failed_precondition(
-                        "restored snapshot pmem device specifies an unauthorized host backing file",
-                    ));
-                }
-                let size_mib =
-                    dev.get("size_mib").and_then(Value::as_u64).filter(|&m| m > 0).ok_or_else(
-                        || {
-                            Status::failed_precondition(
-                                "restored snapshot pmem device missing positive size_mib",
-                            )
-                        },
-                    )?;
-                let size_bytes = size_mib.checked_mul(1 << 20).ok_or_else(|| {
-                    Status::failed_precondition("restored snapshot pmem size_mib overflows")
-                })?;
-                if !size_bytes.is_multiple_of(DAX_ALIGN)
-                    || size_bytes > checks::MAX_ROOT_DAX_WINDOW_BYTES
-                {
-                    return Err(Status::failed_precondition(format!(
-                        "restored snapshot pmem size {size_bytes} bytes is unaligned or exceeds \
-                         maximum {} bytes",
+            if dev.get("path_on_host").is_some_and(|v| !v.is_null() && v.as_str() != Some("")) {
+                return Err(Status::failed_precondition(
+                    "restored snapshot pmem device specifies an unauthorized host backing file",
+                ));
+            }
+            let size_mib =
+                dev.get("size_mib").and_then(Value::as_u64).filter(|&m| m > 0).ok_or_else(
+                    || {
+                        Status::failed_precondition(
+                            "restored snapshot pmem device missing positive size_mib",
+                        )
+                    },
+                )?;
+            let size_bytes = size_mib.checked_mul(1 << 20).ok_or_else(|| {
+                Status::failed_precondition("restored snapshot pmem size_mib overflows")
+            })?;
+            if !size_bytes.is_multiple_of(DAX_ALIGN)
+                || size_bytes > checks::MAX_ROOT_DAX_WINDOW_BYTES
+            {
+                return Err(Status::failed_precondition(format!(
+                    "restored snapshot pmem {id:?} size {size_bytes} bytes is unaligned or \
+                     exceeds maximum {} bytes",
+                    checks::MAX_ROOT_DAX_WINDOW_BYTES
+                )));
+            }
+            total_pmem_bytes = total_pmem_bytes
+                .checked_add(size_bytes)
+                .filter(|&sum| sum <= checks::MAX_ROOT_DAX_WINDOW_BYTES)
+                .ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "restored snapshot combined pmem DAX windows exceed maximum {} bytes",
                         checks::MAX_ROOT_DAX_WINDOW_BYTES
-                    )));
-                }
-                size_bytes
-            } else {
-                0
+                    ))
+                })?;
+            if pmem_sizes.insert(id.to_owned(), size_bytes).is_some() {
+                return Err(Status::failed_precondition(format!(
+                    "restored snapshot contains duplicate pmem device {id:?}"
+                )));
             }
         }
-    };
+    }
+    let root_dax_window_bytes = pmem_sizes.get(checks::ROOT_TAG).copied().unwrap_or(0);
 
-    // Require `cladefs` to contain ONLY the single authorized `root` extent device pointing at
-    // this VM's cell-scoped `cladefsd` socket (never additional unscoped extent devices).
+    // Require `cladefs` to match the exact expected set `[root, ...extra_disks]` pointing at this
+    // VM's cell-scoped `cladefsd` socket (never additional unscoped extent devices).
     let cladefs_devs = vm_cfg
         .get("cladefs")
         .and_then(Value::as_array)
         .ok_or_else(|| Status::internal("Firecracker /vm/config missing cladefs device array"))?;
-    if cladefs_devs.len() != 1 {
+    if cladefs_devs.len() != expected_ids.len() {
         return Err(Status::failed_precondition(format!(
-            "restored snapshot has {} cladefs devices; expected exactly 1 (root)",
-            cladefs_devs.len()
+            "restored snapshot has {} cladefs devices; expected exactly {}",
+            cladefs_devs.len(),
+            expected_ids.len()
         )));
     }
-    let root_dev = &cladefs_devs[0];
-    if root_dev.get("id").and_then(Value::as_str) != Some(checks::ROOT_TAG) {
-        return Err(Status::failed_precondition(format!(
-            "restored snapshot cladefs device id {:?} is not {:?}",
-            root_dev.get("id"),
+    let mut live_by_id: std::collections::HashMap<&str, proto::Cell> =
+        std::collections::HashMap::with_capacity(cladefs_devs.len());
+    for dev in cladefs_devs {
+        let id = dev.get("id").and_then(Value::as_str).ok_or_else(|| {
+            Status::failed_precondition("restored snapshot cladefs device missing string id")
+        })?;
+        let live_sock = dev.get("cladefsd_socket").and_then(Value::as_str);
+        if live_sock != Some(expected_cladefs_sock) {
+            return Err(Status::failed_precondition(format!(
+                "restored cladefs device {id:?} socket {live_sock:?} does not match cell-scoped \
+                 socket {expected_cladefs_sock:?}"
+            )));
+        }
+        let cell_path = dev.get("path_on_host").and_then(Value::as_str).ok_or_else(|| {
+            Status::internal(format!("Firecracker /vm/config cladefs {id:?} missing path_on_host"))
+        })?;
+        let parsed: libcladefs::CellId = cell_path.parse().map_err(|e| {
+            Status::internal(format!(
+                "unexpected Firecracker cladefs {id:?} path_on_host {cell_path:?}: {e}"
+            ))
+        })?;
+        if live_by_id.insert(id, proto::Cell { tenant: parsed.tenant, cell: parsed.id }).is_some() {
+            return Err(Status::failed_precondition(format!(
+                "restored snapshot contains duplicate cladefs device {id:?}"
+            )));
+        }
+    }
+
+    let live_root = live_by_id.remove(checks::ROOT_TAG).ok_or_else(|| {
+        Status::failed_precondition(format!(
+            "restored snapshot missing cladefs device {:?}",
             checks::ROOT_TAG
-        )));
-    }
-    let live_sock = root_dev.get("cladefsd_socket").and_then(Value::as_str);
-    if live_sock != Some(expected_cladefs_sock) {
-        return Err(Status::failed_precondition(format!(
-            "restored cladefs root socket {live_sock:?} does not match cell-scoped socket \
-             {expected_cladefs_sock:?}"
-        )));
-    }
-    let cell_path = root_dev.get("path_on_host").and_then(Value::as_str).ok_or_else(|| {
-        Status::internal("Firecracker /vm/config cladefs root missing path_on_host")
+        ))
     })?;
-    let parsed: libcladefs::CellId = cell_path.parse().map_err(|e| {
-        Status::internal(format!("unexpected Firecracker cladefs path_on_host {cell_path:?}: {e}"))
-    })?;
-    let live_root = proto::Cell { tenant: parsed.tenant, cell: parsed.id };
     if live_root.tenant != expected_root.tenant || live_root.cell != expected_root.id {
         return Err(Status::failed_precondition(format!(
             "restored cladefs root cell {}/{} does not match expected {expected_root}",
             live_root.tenant, live_root.cell
+        )));
+    }
+
+    let mut restored_extras = Vec::with_capacity(expected_extras.len());
+    for expected in expected_extras {
+        let live = live_by_id.remove(expected.tag.as_str()).ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "restored snapshot missing cladefs device {:?}",
+                expected.tag
+            ))
+        })?;
+        if live.tenant != expected.cell.tenant || live.cell != expected.cell.id {
+            return Err(Status::failed_precondition(format!(
+                "restored cladefs device {:?} cell {}/{} does not match expected {}",
+                expected.tag, live.tenant, live.cell, expected.cell
+            )));
+        }
+        let dax_bytes = pmem_sizes.get(&expected.tag).copied().unwrap_or(0);
+        if let Some(&asked_dax) = req_extra_dax.get(&expected.tag)
+            && asked_dax != dax_bytes
+        {
+            return Err(Status::invalid_argument(format!(
+                "RestoreMachine extra_disks {:?}: dax_window_bytes {asked_dax} does not match \
+                 snapshot window {dax_bytes}",
+                expected.tag
+            )));
+        }
+        restored_extras.push(proto::ExtraDisk {
+            cell: Some(live),
+            tag: expected.tag.clone(),
+            read_only: expected.read_only,
+            dax_window_bytes: dax_bytes,
+        });
+    }
+    if let Some((unexpected, _)) = live_by_id.into_iter().next() {
+        return Err(Status::failed_precondition(format!(
+            "restored snapshot contains unauthorized cladefs device {unexpected:?}"
         )));
     }
 
@@ -2120,7 +2483,14 @@ fn validate_restored_vm_config(
         .ok_or_else(|| Status::internal("Firecracker /vm/config missing valid mem_size_mib"))?;
     let balloon = vm_cfg.get("balloon").is_some_and(|v| !v.is_null());
 
-    Ok(RestoredConfig { vcpus, mem_mib, balloon, root_dax_window_bytes, root: live_root })
+    Ok(RestoredConfig {
+        vcpus,
+        mem_mib,
+        balloon,
+        root_dax_window_bytes,
+        root: live_root,
+        extra_disks: restored_extras,
+    })
 }
 
 /// Ensures a newly spawned Firecracker child is killed immediately if `Vm::start` / `Vm::restore`
@@ -2456,6 +2826,10 @@ mod tests {
             cpu_template: Some("x86-64-v3".into()),
             root_tenant: 7,
             root_cell: 42,
+            extra_disks: vec![
+                SnapshotExtraDisk { tag: "repo".into(), tenant: 7, cell: 43, read_only: false },
+                SnapshotExtraDisk { tag: "cache".into(), tenant: 7, cell: 44, read_only: true },
+            ],
             has_network: true,
             state_sha256: digest.clone(),
         };
@@ -2465,10 +2839,11 @@ mod tests {
         assert_eq!(loaded.cpu_template.as_deref(), Some("x86-64-v3"));
         assert_eq!(loaded.root_tenant, 7);
         assert_eq!(loaded.root_cell, 42);
+        assert_eq!(loaded.extra_disks, meta.extra_disks);
         assert!(loaded.has_network);
         assert_eq!(loaded.state_sha256, digest);
 
-        // Legacy metadata sidecar without `cpu_template` still deserializes cleanly.
+        // Legacy metadata sidecar without `cpu_template` or `extra_disks` still deserializes cleanly.
         let legacy_json = serde_json::json!({
             "cpu_fingerprint": "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2",
             "root_tenant": 7,
@@ -2480,6 +2855,7 @@ mod tests {
         std::fs::write(&meta_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
         let loaded_legacy = read_snapshot_meta(&snap).unwrap();
         assert_eq!(loaded_legacy.cpu_template, None);
+        assert!(loaded_legacy.extra_disks.is_empty());
 
         // Oversized metadata sidecar is refused without unbounded read.
         std::fs::write(&meta_path, vec![b' '; (MAX_SNAPSHOT_META_BYTES as usize) + 128]).unwrap();
@@ -2573,6 +2949,7 @@ mod tests {
             cpu_template: None,
             root_tenant: 0,
             root_cell: 1,
+            extra_disks: Vec::new(),
             has_network: false,
             state_sha256: digest1.clone(),
         };
@@ -2630,6 +3007,7 @@ mod tests {
     fn validates_restored_vm_config_strictly() {
         let cell = libcladefs::CellId { tenant: 3, id: 99 };
         let sock = "/run/machined/fc/1.cladefs.sock";
+        let no_dax = std::collections::HashMap::new();
         let good = json!({
             "machine-config": { "vcpu_count": 2, "mem_size_mib": 512 },
             "network-interfaces": [{ "iface_id": "eth0", "host_dev_name": "tap0" }],
@@ -2642,31 +3020,52 @@ mod tests {
             "pmem": [{ "id": "root", "path_on_host": "", "size_mib": 2048 }],
             "balloon": { "amount_mib": 0 }
         });
-        let parsed = validate_restored_vm_config(&good, cell, sock, true, Some("tap0")).unwrap();
+        let parsed =
+            validate_restored_vm_config(&good, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .unwrap();
         assert_eq!(parsed.vcpus, 2);
         assert_eq!(parsed.mem_mib, 512);
         assert!(parsed.balloon);
         assert_eq!(parsed.root_dax_window_bytes, 2048 << 20);
         assert_eq!(parsed.root, proto::Cell { tenant: 3, cell: 99 });
+        assert!(parsed.extra_disks.is_empty());
 
         // Missing network-interfaces array fails.
         let mut missing_net = good.clone();
         missing_net.as_object_mut().unwrap().remove("network-interfaces");
-        assert!(validate_restored_vm_config(&missing_net, cell, sock, false, None).is_err());
+        assert!(
+            validate_restored_vm_config(&missing_net, cell, &[], &no_dax, sock, false, None)
+                .is_err()
+        );
 
         // Unexpected second interface or wrong tap/iface_id fails.
         let mut wrong_tap = good.clone();
         wrong_tap["network-interfaces"][0]["host_dev_name"] = json!("tap9");
-        assert!(validate_restored_vm_config(&wrong_tap, cell, sock, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&wrong_tap, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .is_err()
+        );
 
         // Missing or mismatched cladefs root fails.
         let mut missing_root = good.clone();
         missing_root.as_object_mut().unwrap().remove("cladefs");
         assert!(
-            validate_restored_vm_config(&missing_root, cell, sock, true, Some("tap0")).is_err()
+            validate_restored_vm_config(
+                &missing_root,
+                cell,
+                &[],
+                &no_dax,
+                sock,
+                true,
+                Some("tap0")
+            )
+            .is_err()
         );
         let other = libcladefs::CellId { tenant: 3, id: 100 };
-        assert!(validate_restored_vm_config(&good, other, sock, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&good, other, &[], &no_dax, sock, true, Some("tap0"))
+                .is_err()
+        );
 
         // Extra cladefs extent device or wrong cladefsd_socket fails (#2878).
         let mut extra_cladefs = good.clone();
@@ -2676,31 +3075,187 @@ mod tests {
             "path_on_host": other.to_string(),
         }));
         assert!(
-            validate_restored_vm_config(&extra_cladefs, cell, sock, true, Some("tap0")).is_err()
+            validate_restored_vm_config(
+                &extra_cladefs,
+                cell,
+                &[],
+                &no_dax,
+                sock,
+                true,
+                Some("tap0")
+            )
+            .is_err()
         );
         let mut wrong_sock = good.clone();
         wrong_sock["cladefs"][0]["cladefsd_socket"] = json!("/run/cladefsd/default.sock");
-        assert!(validate_restored_vm_config(&wrong_sock, cell, sock, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&wrong_sock, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .is_err()
+        );
 
         // Any block drive or host-file-backed pmem device fails (#2878).
         let mut with_drive = good.clone();
         with_drive["drives"] = json!([{ "drive_id": "extra", "path_on_host": "/etc/passwd" }]);
-        assert!(validate_restored_vm_config(&with_drive, cell, sock, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&with_drive, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .is_err()
+        );
         let mut host_pmem = good.clone();
         host_pmem["pmem"][0]["path_on_host"] = json!("/var/lib/secret.img");
-        assert!(validate_restored_vm_config(&host_pmem, cell, sock, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&host_pmem, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .is_err()
+        );
 
         // Restored pmem window up to 512 GiB succeeds; anything above MAX_ROOT_DAX_WINDOW_BYTES
         // fails (board 15798).
         let mut max_pmem = good.clone();
         max_pmem["pmem"][0]["size_mib"] = json!(512 * 1024);
         let parsed_max =
-            validate_restored_vm_config(&max_pmem, cell, sock, true, Some("tap0")).unwrap();
+            validate_restored_vm_config(&max_pmem, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .unwrap();
         assert_eq!(parsed_max.root_dax_window_bytes, 512 << 30);
 
         let mut huge_pmem = good.clone();
         huge_pmem["pmem"][0]["size_mib"] = json!(512 * 1024 + 2);
-        assert!(validate_restored_vm_config(&huge_pmem, cell, sock, true, Some("tap0")).is_err());
+        assert!(
+            validate_restored_vm_config(&huge_pmem, cell, &[], &no_dax, sock, true, Some("tap0"))
+                .is_err()
+        );
+
+        // Multi-disk restore: authorized root + repo (RW) + cache (RO) succeeds, preserves
+        // read_only and reports pmem sizes, and rejects combined pmem > 512 GiB or mismatched dax.
+        let repo_cell = libcladefs::CellId { tenant: 3, id: 101 };
+        let cache_cell = libcladefs::CellId { tenant: 3, id: 102 };
+        let expected_extras = vec![
+            AttachedExtraDisk { tag: "repo".into(), cell: repo_cell, read_only: false },
+            AttachedExtraDisk { tag: "cache".into(), cell: cache_cell, read_only: true },
+        ];
+        let multi = json!({
+            "machine-config": { "vcpu_count": 2, "mem_size_mib": 512 },
+            "network-interfaces": [],
+            "drives": [],
+            "cladefs": [
+                { "id": "root", "cladefsd_socket": sock, "path_on_host": cell.to_string() },
+                { "id": "repo", "cladefsd_socket": sock, "path_on_host": repo_cell.to_string() },
+                { "id": "cache", "cladefsd_socket": sock, "path_on_host": cache_cell.to_string() },
+            ],
+            "pmem": [
+                { "id": "root", "path_on_host": "", "size_mib": 2048 },
+                { "id": "repo", "path_on_host": "", "size_mib": 1024 },
+                { "id": "cache", "path_on_host": "", "size_mib": 512 },
+            ],
+            "balloon": null
+        });
+        let parsed_multi =
+            validate_restored_vm_config(&multi, cell, &expected_extras, &no_dax, sock, false, None)
+                .unwrap();
+        assert_eq!(parsed_multi.extra_disks.len(), 2);
+        assert_eq!(parsed_multi.extra_disks[0].tag, "repo");
+        assert!(!parsed_multi.extra_disks[0].read_only);
+        assert_eq!(parsed_multi.extra_disks[0].dax_window_bytes, 1024 << 20);
+        assert_eq!(parsed_multi.extra_disks[1].tag, "cache");
+        assert!(parsed_multi.extra_disks[1].read_only);
+        assert_eq!(parsed_multi.extra_disks[1].dax_window_bytes, 512 << 20);
+
+        let wrong_dax = std::collections::HashMap::from([("repo".to_owned(), 2048 << 20)]);
+        assert_eq!(
+            validate_restored_vm_config(
+                &multi,
+                cell,
+                &expected_extras,
+                &wrong_dax,
+                sock,
+                false,
+                None
+            )
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+
+        let mut combined_over = multi.clone();
+        combined_over["pmem"][0]["size_mib"] = json!(300 * 1024);
+        combined_over["pmem"][1]["size_mib"] = json!(220 * 1024);
+        assert!(
+            validate_restored_vm_config(
+                &combined_over,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_restore_extra_disks_merges_and_validates() {
+        let root = libcladefs::CellId { tenant: 2, id: 10 };
+        let meta = vec![
+            SnapshotExtraDisk { tag: "repo".into(), tenant: 2, cell: 11, read_only: false },
+            SnapshotExtraDisk { tag: "cache".into(), tenant: 2, cell: 12, read_only: true },
+        ];
+        // Omitting overrides falls back to snapshot metadata cells and preserves read_only.
+        let (resolved, dax) = resolve_restore_extra_disks(root, &meta, &[]).unwrap();
+        assert!(dax.is_empty());
+        assert_eq!(
+            resolved,
+            vec![
+                AttachedExtraDisk {
+                    tag: "repo".into(),
+                    cell: libcladefs::CellId { tenant: 2, id: 11 },
+                    read_only: false,
+                },
+                AttachedExtraDisk {
+                    tag: "cache".into(),
+                    cell: libcladefs::CellId { tenant: 2, id: 12 },
+                    read_only: true,
+                },
+            ]
+        );
+        // Partial override replaces only the named tag and keeps read_only from metadata.
+        let req = vec![proto::ExtraDisk {
+            cell: Some(proto::Cell { tenant: 2, cell: 99 }),
+            tag: "cache".into(),
+            read_only: false,
+            dax_window_bytes: 64 << 20,
+        }];
+        let (resolved, dax) = resolve_restore_extra_disks(root, &meta, &req).unwrap();
+        assert_eq!(resolved[1].cell, libcladefs::CellId { tenant: 2, id: 99 });
+        assert!(resolved[1].read_only);
+        assert_eq!(dax.get("cache"), Some(&(64 << 20)));
+
+        // Unknown tag, cross-tenant override, and duplicate cell are refused.
+        let unknown = vec![proto::ExtraDisk {
+            cell: Some(proto::Cell { tenant: 2, cell: 99 }),
+            tag: "unknown".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_restore_extra_disks(root, &meta, &unknown).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        let xtenant = vec![proto::ExtraDisk {
+            cell: Some(proto::Cell { tenant: 9, cell: 99 }),
+            tag: "repo".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_restore_extra_disks(root, &meta, &xtenant).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        let dup_root = vec![proto::ExtraDisk {
+            cell: Some(proto::Cell { tenant: 2, cell: 10 }),
+            tag: "repo".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_restore_extra_disks(root, &meta, &dup_root).unwrap_err().code(),
+            Code::InvalidArgument
+        );
     }
 
     #[tokio::test]

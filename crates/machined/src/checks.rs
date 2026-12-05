@@ -26,13 +26,18 @@ const MAX_LABEL_KEY: usize = 63;
 const MAX_LABEL_VALUE: usize = 256;
 const MAX_VSOCK_PORTS: usize = 16;
 const MAX_EGRESS_RULES: usize = 256;
+/// Maximum number of secondary `Kind::Disk` cells attached alongside `root` per machine.
+pub(crate) const MAX_EXTRA_DISKS: usize = 8;
+/// Maximum length of a virtio-extent device tag (`virtio_extent::protocol::MAX_TAG_LEN`).
+const MAX_DISK_TAG: usize = 36;
 /// Guest RAM unless a spec says otherwise.
 const DEFAULT_MEMORY: u64 = 256 << 20;
 /// The guest's page size, which RAM is a multiple of.
 const PAGE: u64 = 4096;
-/// Firecracker's vsock stream port for the root extent-store device (`0x4658_0000`, "FX\0\0").
-#[cfg(target_os = "linux")]
-pub(crate) const CLADEFS_STREAM_PORT: u32 = 0x4658_0000;
+/// Base vsock stream port reserved for cladefs extent-store devices (`0x4658_0000`, "FX\0\0"):
+/// `root` uses `CLADEFS_STREAM_PORT_BASE`, and `extra_disks[i]` uses
+/// `CLADEFS_STREAM_PORT_BASE + 1 + i`.
+pub(crate) const CLADEFS_STREAM_PORT_BASE: u32 = 0x4658_0000;
 /// Firecracker's maximum KVM vCPU count (`MAX_SUPPORTED_KVM_VCPUS`).
 #[cfg(target_os = "linux")]
 const MAX_FIRECRACKER_VCPUS: u32 = 32;
@@ -81,6 +86,91 @@ pub(crate) fn name(what: &str, name: &str) -> Result<(), Status> {
              letter or digit"
         )))
     }
+}
+
+/// A secondary disk's tag / device ID: 1 to 36 bytes of a-z, 0-9, '.', '_' and '-', starting
+/// with a letter or digit, and never `"root"`.
+pub(crate) fn disk_tag(tag: &str) -> Result<(), Status> {
+    let bytes = tag.as_bytes();
+    let first = bytes.first().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest =
+        bytes.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(c));
+    if !first || !rest || bytes.len() > MAX_DISK_TAG {
+        return Err(invalid(format!(
+            "extra_disks tag {tag:?}: 1 to {MAX_DISK_TAG} bytes of a-z, 0-9, '.', '_' and '-', \
+             starting with a letter or digit"
+        )));
+    }
+    if tag == ROOT_TAG {
+        return Err(invalid(format!("extra_disks tag {tag:?}: {ROOT_TAG:?} is reserved for root")));
+    }
+    Ok(())
+}
+
+/// Kernel command-line parameter (`virtio_extent.ro=...`) listing every read-only extra disk tag,
+/// or `None` if no extra disk is read-only.
+pub(crate) fn ro_kernel_param(extra_disks: &[proto::ExtraDisk]) -> Option<String> {
+    let tags: Vec<&str> =
+        extra_disks.iter().filter(|d| d.read_only).map(|d| d.tag.as_str()).collect();
+    if tags.is_empty() { None } else { Some(format!("virtio_extent.ro={}", tags.join(","))) }
+}
+
+/// Validates `RestoreMachineRequest.extra_disks` at the RPC boundary: count, tag format and
+/// uniqueness, non-zero cell IDs, same tenant (when `root` is provided), no duplicate cells, and
+/// aligned optional `dax_window_bytes`.
+pub(crate) fn validate_restore_extra_disks(
+    root: Option<&proto::Cell>,
+    extra_disks: &[proto::ExtraDisk],
+) -> Result<(), Status> {
+    if extra_disks.len() > MAX_EXTRA_DISKS {
+        return Err(invalid(format!(
+            "extra_disks: at most {MAX_EXTRA_DISKS}; got {}",
+            extra_disks.len()
+        )));
+    }
+    let mut tags = BTreeSet::new();
+    let mut cells = BTreeSet::new();
+    if let Some(root) = root {
+        cells.insert((root.tenant, root.cell));
+    }
+    for disk in extra_disks {
+        disk_tag(&disk.tag)?;
+        if !tags.insert(disk.tag.as_str()) {
+            return Err(invalid(format!("extra_disks: duplicate tag {:?}", disk.tag)));
+        }
+        let cell = disk
+            .cell
+            .as_ref()
+            .ok_or_else(|| invalid(format!("extra_disks {:?}: missing cell", disk.tag)))?;
+        if cell.cell == 0 {
+            return Err(invalid(format!("extra_disks {:?}: cell 0 names no cell", disk.tag)));
+        }
+        if let Some(root) = root
+            && cell.tenant != root.tenant
+        {
+            return Err(invalid(format!(
+                "extra_disks {:?}: cell tenant {} does not match root tenant {}",
+                disk.tag, cell.tenant, root.tenant
+            )));
+        }
+        if !cells.insert((cell.tenant, cell.cell)) {
+            return Err(invalid(format!(
+                "extra_disks {:?}: duplicate cell {}/{}",
+                disk.tag, cell.tenant, cell.cell
+            )));
+        }
+        if disk.dax_window_bytes != 0
+            && (!disk.dax_window_bytes.is_multiple_of(DAX_ALIGN)
+                || disk.dax_window_bytes > MAX_ROOT_DAX_WINDOW)
+        {
+            return Err(invalid(format!(
+                "extra_disks {:?}: dax_window_bytes {} must be 0 or a multiple of {DAX_ALIGN} up \
+                 to {MAX_ROOT_DAX_WINDOW}",
+                disk.tag, disk.dax_window_bytes
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A file in `images`, named relative to it, which it does not leave, symbolic links followed
@@ -153,10 +243,13 @@ pub(crate) fn vsock_ports(ports: &[u32]) -> Result<(), Status> {
     if ports.contains(&u32::MAX) {
         return Err(invalid("vsock_listen_ports: u32::MAX (VMADDR_PORT_ANY) is reserved"));
     }
-    #[cfg(target_os = "linux")]
-    if ports.contains(&CLADEFS_STREAM_PORT) {
+    let reserved_end = CLADEFS_STREAM_PORT_BASE + MAX_EXTRA_DISKS as u32;
+    if let Some(&port) =
+        ports.iter().find(|&&p| (CLADEFS_STREAM_PORT_BASE..=reserved_end).contains(&p))
+    {
         return Err(invalid(format!(
-            "vsock_listen_ports: port {CLADEFS_STREAM_PORT} is reserved for cladefs extent streams"
+            "vsock_listen_ports: port {port} is reserved for cladefs extent streams \
+             ({CLADEFS_STREAM_PORT_BASE}..={reserved_end})"
         )));
     }
     let distinct: BTreeSet<_> = ports.iter().collect();
@@ -226,14 +319,126 @@ mod platform {
         pub(crate) boot: LinuxBoot,
     }
 
+    /// Simulates `libmachine`'s 64-bit PCI `BarAllocator` over `windows` (each rounded up to its
+    /// next power of two and naturally aligned), returning `true` iff every BAR fits inside
+    /// `ExtentStore::MAX_DAX_WINDOW_SIZE` (256 GiB).
+    fn macos_bars_fit(windows: &[u64]) -> bool {
+        let mut next: u64 = 0;
+        for &w in windows {
+            let Some(bar) = w.checked_next_power_of_two() else {
+                return false;
+            };
+            if bar == 0 || bar > ExtentStore::MAX_DAX_WINDOW_SIZE {
+                return false;
+            }
+            let Some(aligned) = next.checked_next_multiple_of(bar) else {
+                return false;
+            };
+            let Some(end) = aligned.checked_add(bar) else {
+                return false;
+            };
+            if end > ExtentStore::MAX_DAX_WINDOW_SIZE {
+                return false;
+            }
+            next = end;
+        }
+        true
+    }
+
+    fn validate_macos_dax_size(what: &str, size: u64) -> Result<(), Status> {
+        if size > 0
+            && size <= MAX_ROOT_DAX_WINDOW
+            && size.is_multiple_of(DAX_ALIGN)
+            && size
+                .checked_next_power_of_two()
+                .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE)
+        {
+            Ok(())
+        } else {
+            Err(invalid(format!(
+                "{what} {size}: a multiple of {DAX_ALIGN} up to {MAX_ROOT_DAX_WINDOW} whose BAR \
+                 fits in {} bytes, or 0 for default",
+                ExtentStore::MAX_DAX_WINDOW_SIZE
+            )))
+        }
+    }
+
+    /// Resolves `[root, extra_0, ...]` DAX window sizes on macOS so every BAR fits inside arm64's
+    /// 256 GiB 64-bit PCI BAR aperture. Unset (`0`) sizes pick the largest power-of-two default
+    /// (up to 64 GiB) that fits with natural BAR alignment, preferring to keep `root` at 64 GiB
+    /// when possible.
+    fn resolve_macos_dax_windows(root_req: u64, extra_reqs: &[u64]) -> Result<Vec<u64>, Status> {
+        if root_req != 0 {
+            validate_macos_dax_size("root_dax_window_bytes", root_req)?;
+        }
+        for (i, &req) in extra_reqs.iter().enumerate() {
+            if req != 0 {
+                validate_macos_dax_size(&format!("extra_disks[{i}].dax_window_bytes"), req)?;
+            }
+        }
+        let mut reqs = Vec::with_capacity(1 + extra_reqs.len());
+        reqs.push(root_req);
+        reqs.extend_from_slice(extra_reqs);
+        if reqs.iter().all(|&r| r != 0) {
+            if !macos_bars_fit(&reqs) {
+                return Err(invalid(format!(
+                    "combined root and extra_disks DAX windows do not fit in arm64's {} byte \
+                     64-bit PCI BAR aperture (with natural power-of-two BAR alignment)",
+                    ExtentStore::MAX_DAX_WINDOW_SIZE
+                )));
+            }
+            return Ok(reqs);
+        }
+
+        // First try keeping an unset root at DEFAULT_ROOT_DAX_WINDOW (64 GiB) and picking the
+        // largest power-of-two default for unset extras.
+        let mut cand = DEFAULT_ROOT_DAX_WINDOW;
+        while cand >= DAX_ALIGN {
+            let trial: Vec<u64> = reqs
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| {
+                    if r != 0 {
+                        r
+                    } else if i == 0 {
+                        DEFAULT_ROOT_DAX_WINDOW
+                    } else {
+                        cand
+                    }
+                })
+                .collect();
+            if macos_bars_fit(&trial) {
+                return Ok(trial);
+            }
+            cand >>= 1;
+        }
+        // If explicit extra windows leave less than 64 GiB for an unset root, shrink all unset
+        // windows uniformly to the largest power-of-two size that fits.
+        let mut cand = DEFAULT_ROOT_DAX_WINDOW >> 1;
+        while cand >= DAX_ALIGN {
+            let trial: Vec<u64> = reqs.iter().map(|&r| if r != 0 { r } else { cand }).collect();
+            if macos_bars_fit(&trial) {
+                return Ok(trial);
+            }
+            cand >>= 1;
+        }
+        Err(invalid(format!(
+            "combined root and extra_disks DAX windows do not fit in arm64's {} byte 64-bit PCI \
+             BAR aperture (with natural power-of-two BAR alignment)",
+            ExtentStore::MAX_DAX_WINDOW_SIZE
+        )))
+    }
+
     /// Validates a [`MachineConfig`] imported from a snapshot on macOS before opening any host
     /// devices (review 541 #3506): refuses raw host block disks and host pmems, enforces machined's
-    /// single-root-cell topology and DAX/vCPU/memory limits, and requires `restore_root` to come
-    /// from the trusted `RestoreMachineRequest` whenever the snapshot has a root extent store.
+    /// root + optional extra `F_DISK` cell topology and DAX/vCPU/memory limits, and requires every
+    /// attached cell to come from the trusted `RestoreMachineRequest`.
     pub(crate) fn validate_restored_config(
         config: &mut MachineConfig,
         restore_root: Option<&proto::Cell>,
-    ) -> Result<(Option<proto::Cell>, u64), Status> {
+        restore_extra_disks: &[proto::ExtraDisk],
+        snapshot_ro_tags: &[String],
+    ) -> Result<(Option<proto::Cell>, u64, Vec<proto::ExtraDisk>), Status> {
         if config.vcpus == 0 || config.vcpus > MachineConfig::MAX_VCPUS {
             return Err(invalid(format!(
                 "snapshot has {} vCPUs: must be 1..={}",
@@ -262,72 +467,24 @@ mod platform {
                 config.pmems.len()
             )));
         }
-        if config.extent_stores.len() > 1 {
+        if config.extent_stores.len() > 1 + MAX_EXTRA_DISKS {
             return Err(invalid(format!(
-                "snapshot contains {} extent store devices: machined authorizes at most one root \
-                 cell",
-                config.extent_stores.len()
+                "snapshot contains {} extent store devices: machined authorizes at most {} \
+                 (root + {MAX_EXTRA_DISKS} extra disks)",
+                config.extent_stores.len(),
+                1 + MAX_EXTRA_DISKS
             )));
         }
-        let Some(store) = config.extent_stores.first_mut() else {
-            if restore_root.is_some() {
+        validate_restore_extra_disks(restore_root, restore_extra_disks)?;
+        if config.extent_stores.is_empty() {
+            if restore_root.is_some() || !restore_extra_disks.is_empty() {
                 return Err(Status::failed_precondition(
-                    "the snapshot has no root extent store device",
+                    "the snapshot has no extent store devices",
                 ));
             }
-            return Ok((None, 0));
-        };
-        if store.tag != ROOT_TAG {
-            return Err(invalid(format!(
-                "snapshot extent store tag {:?}: expected {:?}",
-                store.tag, ROOT_TAG
-            )));
+            return Ok((None, 0, Vec::new()));
         }
-        // Cold boot only authorizes managed `disk=true` root devices with `Writeback` sync
-        // durability; reject snapshot-selected overrides that weaken sync durability or switch
-        // device mode (review 550 #3561).
-        if !store.disk {
-            return Err(invalid(
-                "snapshot root extent store must be a managed disk device (disk=true)",
-            ));
-        }
-        if store.cache != ExtentCache::Writeback {
-            return Err(invalid(format!(
-                "snapshot root extent store cache {:?}: machined requires Writeback",
-                store.cache
-            )));
-        }
-        let root_dax_window_bytes = match store.dax_window_size {
-            Some(w)
-                if w > 0
-                    && w <= MAX_ROOT_DAX_WINDOW
-                    && w.is_multiple_of(DAX_ALIGN)
-                    && w.checked_next_power_of_two()
-                        .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
-            {
-                w
-            }
-            None => {
-                return Err(invalid(
-                    "snapshot managed root disk extent store must specify a DAX window",
-                ));
-            }
-            Some(w) => {
-                return Err(invalid(format!(
-                    "snapshot root DAX window {w}: must be a non-zero multiple of {DAX_ALIGN} and \
-                     at most {MAX_ROOT_DAX_WINDOW} whose BAR fits in {} bytes",
-                    ExtentStore::MAX_DAX_WINDOW_SIZE
-                )));
-            }
-        };
-        if let Some(priv_max) = store.dax_private_max_bytes
-            && (priv_max == 0 || !priv_max.is_multiple_of(PAGE) || priv_max > root_dax_window_bytes)
-        {
-            return Err(invalid(format!(
-                "snapshot root dax_private_max_bytes {priv_max}: must be a non-zero multiple of \
-                 {PAGE} and at most {root_dax_window_bytes}"
-            )));
-        }
+
         let Some(root) = restore_root else {
             return Err(invalid(
                 "RestoreMachine must specify root when restoring a snapshot with a root extent \
@@ -337,8 +494,131 @@ mod platform {
         if root.cell == 0 {
             return Err(invalid("root: cell 0 names no cell"));
         }
-        store.cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
-        Ok((Some(*root), root_dax_window_bytes))
+
+        let extra_by_tag: HashMap<&str, &proto::ExtraDisk> =
+            restore_extra_disks.iter().map(|d| (d.tag.as_str(), d)).collect();
+        let ro_set: BTreeSet<&str> = snapshot_ro_tags.iter().map(String::as_str).collect();
+        let mut seen_tags = BTreeSet::new();
+        let mut all_windows = Vec::with_capacity(config.extent_stores.len());
+        let mut root_dax_window_bytes = 0u64;
+        let mut restored_extras = Vec::with_capacity(config.extent_stores.len().saturating_sub(1));
+
+        for (idx, store) in config.extent_stores.iter_mut().enumerate() {
+            // Cold boot only authorizes managed `disk=true` devices with `Writeback` sync
+            // durability; reject snapshot-selected overrides that weaken sync durability or switch
+            // device mode (review 550 #3561).
+            if !store.disk {
+                return Err(invalid(format!(
+                    "snapshot extent store {:?} must be a managed disk device (disk=true)",
+                    store.tag
+                )));
+            }
+            if store.cache != ExtentCache::Writeback {
+                return Err(invalid(format!(
+                    "snapshot extent store {:?} cache {:?}: machined requires Writeback",
+                    store.tag, store.cache
+                )));
+            }
+            let dax = match store.dax_window_size {
+                Some(w)
+                    if w > 0
+                        && w <= MAX_ROOT_DAX_WINDOW
+                        && w.is_multiple_of(DAX_ALIGN)
+                        && w.checked_next_power_of_two()
+                            .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
+                {
+                    w
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "snapshot managed disk extent store {:?} must specify a DAX window",
+                        store.tag
+                    )));
+                }
+                Some(w) => {
+                    return Err(invalid(format!(
+                        "snapshot extent store {:?} DAX window {w}: must be a non-zero multiple \
+                         of {DAX_ALIGN} and at most {MAX_ROOT_DAX_WINDOW} whose BAR fits in {} \
+                         bytes",
+                        store.tag,
+                        ExtentStore::MAX_DAX_WINDOW_SIZE
+                    )));
+                }
+            };
+            if let Some(priv_max) = store.dax_private_max_bytes
+                && (priv_max == 0 || !priv_max.is_multiple_of(PAGE) || priv_max > dax)
+            {
+                return Err(invalid(format!(
+                    "snapshot extent store {:?} dax_private_max_bytes {priv_max}: must be a \
+                     non-zero multiple of {PAGE} and at most {dax}",
+                    store.tag
+                )));
+            }
+            all_windows.push(dax);
+
+            if idx == 0 {
+                if store.tag != ROOT_TAG || store.id != ROOT_TAG {
+                    return Err(invalid(format!(
+                        "snapshot root extent store id={:?} tag={:?}: expected {:?}",
+                        store.id, store.tag, ROOT_TAG
+                    )));
+                }
+                store.cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
+                root_dax_window_bytes = dax;
+            } else {
+                disk_tag(&store.tag)?;
+                if store.id != store.tag {
+                    return Err(invalid(format!(
+                        "snapshot extra extent store id={:?} does not match tag={:?}",
+                        store.id, store.tag
+                    )));
+                }
+                if !seen_tags.insert(store.tag.clone()) {
+                    return Err(invalid(format!(
+                        "snapshot contains duplicate extra extent store tag {:?}",
+                        store.tag
+                    )));
+                }
+                let req_disk = extra_by_tag.get(store.tag.as_str()).ok_or_else(|| {
+                    invalid(format!(
+                        "RestoreMachine must specify extra_disks entry for snapshot disk {:?}",
+                        store.tag
+                    ))
+                })?;
+                if req_disk.dax_window_bytes != 0 && req_disk.dax_window_bytes != dax {
+                    return Err(invalid(format!(
+                        "RestoreMachine extra_disks {:?}: dax_window_bytes {} does not match \
+                         snapshot window {dax}",
+                        store.tag, req_disk.dax_window_bytes
+                    )));
+                }
+                let cell = req_disk.cell.expect("validated above");
+                store.cell = ExtentCell::Existing(CellId { tenant: cell.tenant, id: cell.cell });
+                restored_extras.push(proto::ExtraDisk {
+                    cell: Some(cell),
+                    tag: store.tag.clone(),
+                    read_only: ro_set.contains(store.tag.as_str()),
+                    dax_window_bytes: dax,
+                });
+            }
+        }
+        if seen_tags.len() != extra_by_tag.len() {
+            let unknown = restore_extra_disks
+                .iter()
+                .find(|d| !seen_tags.contains(&d.tag))
+                .map(|d| d.tag.as_str())
+                .unwrap_or("");
+            return Err(invalid(format!(
+                "RestoreMachine extra_disks names unknown tag {unknown:?} not present in snapshot"
+            )));
+        }
+        if !macos_bars_fit(&all_windows) {
+            return Err(invalid(format!(
+                "snapshot DAX windows do not fit in arm64's {} byte 64-bit PCI BAR aperture",
+                ExtentStore::MAX_DAX_WINDOW_SIZE
+            )));
+        }
+        Ok((Some(*root), root_dax_window_bytes, restored_extras))
     }
 
     pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Status> {
@@ -367,7 +647,7 @@ mod platform {
             initramfs => Some(image(images, "initramfs", initramfs)?),
         };
         let network = spec.network.as_ref().map(network).transpose()?;
-        let root = root(spec)?;
+        let extent_stores = extent_stores(spec)?;
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
         nested_virtualization(spec.nested_virtualization)?;
@@ -378,25 +658,28 @@ mod platform {
                  macOS HVF",
             ));
         }
+        let mut cmdline =
+            String::from("root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait");
+        if let Some(ro_param) = ro_kernel_param(&spec.extra_disks) {
+            cmdline.push(' ');
+            cmdline.push_str(&ro_param);
+        }
+        if !boot.command_line.is_empty() {
+            cmdline.push(' ');
+            cmdline.push_str(&boot.command_line);
+        }
         Ok(Plan {
             config: MachineConfig {
                 mem_size,
                 vcpus,
                 network,
                 serial_capture_limit: 0,
-                extent_stores: vec![root],
+                extent_stores,
                 balloon: spec.balloon,
                 nested_virtualization: spec.nested_virtualization,
                 ..MachineConfig::default()
             },
-            boot: LinuxBoot {
-                kernel,
-                initrd,
-                cmdline: format!(
-                    "root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait {}",
-                    boot.command_line
-                ),
-            },
+            boot: LinuxBoot { kernel, initrd, cmdline },
         })
     }
 
@@ -414,32 +697,66 @@ mod platform {
         }
     }
 
-    fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
+    fn extent_stores(spec: &proto::MachineSpec) -> Result<Vec<ExtentStore>, Status> {
         let root = spec.root.as_ref().ok_or_else(|| {
             invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
         })?;
         if root.cell == 0 {
             return Err(invalid("root: cell 0 names no cell"));
         }
-        let dax_window_size = match spec.root_dax_window_bytes {
-            0 => Some(DEFAULT_ROOT_DAX_WINDOW),
-            n if n <= MAX_ROOT_DAX_WINDOW
-                && n.is_multiple_of(DAX_ALIGN)
-                && n.checked_next_power_of_two()
-                    .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
-            {
-                Some(n)
+        if spec.extra_disks.len() > MAX_EXTRA_DISKS {
+            return Err(invalid(format!(
+                "extra_disks: at most {MAX_EXTRA_DISKS}; got {}",
+                spec.extra_disks.len()
+            )));
+        }
+        let mut seen_tags = BTreeSet::new();
+        let mut seen_cells = BTreeSet::from([(root.tenant, root.cell)]);
+        let mut extra_dax_reqs = Vec::with_capacity(spec.extra_disks.len());
+        for disk in &spec.extra_disks {
+            disk_tag(&disk.tag)?;
+            if !seen_tags.insert(disk.tag.as_str()) {
+                return Err(invalid(format!("extra_disks: duplicate tag {:?}", disk.tag)));
             }
-            n => {
+            let cell = disk
+                .cell
+                .as_ref()
+                .ok_or_else(|| invalid(format!("extra_disks {:?}: missing cell", disk.tag)))?;
+            if cell.cell == 0 {
+                return Err(invalid(format!("extra_disks {:?}: cell 0 names no cell", disk.tag)));
+            }
+            if cell.tenant != root.tenant {
                 return Err(invalid(format!(
-                    "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to \
-                     {MAX_ROOT_DAX_WINDOW} whose BAR fits in {} bytes, or 0 for default",
-                    ExtentStore::MAX_DAX_WINDOW_SIZE
+                    "extra_disks {:?}: cell tenant {} does not match root tenant {}",
+                    disk.tag, cell.tenant, root.tenant
                 )));
             }
-        };
-        let cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
-        Ok(ExtentStore { dax_window_size, disk: true, ..ExtentStore::new(ROOT_TAG, cell, 0) })
+            if !seen_cells.insert((cell.tenant, cell.cell)) {
+                return Err(invalid(format!(
+                    "extra_disks {:?}: duplicate cell {}/{}",
+                    disk.tag, cell.tenant, cell.cell
+                )));
+            }
+            extra_dax_reqs.push(disk.dax_window_bytes);
+        }
+        let windows = resolve_macos_dax_windows(spec.root_dax_window_bytes, &extra_dax_reqs)?;
+        let mut stores = Vec::with_capacity(1 + spec.extra_disks.len());
+        let root_cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
+        stores.push(ExtentStore {
+            dax_window_size: Some(windows[0]),
+            disk: true,
+            ..ExtentStore::new(ROOT_TAG, root_cell, 0)
+        });
+        for (disk, &win) in spec.extra_disks.iter().zip(&windows[1..]) {
+            let cell = disk.cell.expect("validated above");
+            let ext_cell = ExtentCell::Existing(CellId { tenant: cell.tenant, id: cell.cell });
+            stores.push(ExtentStore {
+                dax_window_size: Some(win),
+                disk: true,
+                ..ExtentStore::new(disk.tag.clone(), ext_cell, 0)
+            });
+        }
+        Ok(stores)
     }
 }
 
@@ -451,6 +768,16 @@ mod platform {
 mod platform {
     use super::*;
     use libcladefs::CellId;
+
+    /// One validated secondary `Kind::Disk` cell planned for Firecracker attachment.
+    #[derive(Debug, Clone)]
+    pub(crate) struct PlannedExtraDisk {
+        pub(crate) cell: CellId,
+        pub(crate) tag: String,
+        pub(crate) read_only: bool,
+        /// Explicit `pmem` DAX window size in bytes, or `None` to infer from cell capacity.
+        pub(crate) dax_window_bytes: Option<u64>,
+    }
 
     /// What a spec makes on Linux: a validated Firecracker launch plan.
     #[derive(Debug, Clone)]
@@ -464,6 +791,7 @@ mod platform {
         /// Explicit `pmem` DAX window size in bytes, or `None` to size from the root cell's
         /// capacity at boot.
         pub(crate) root_dax_window_bytes: Option<u64>,
+        pub(crate) extra_disks: Vec<PlannedExtraDisk>,
         pub(crate) network: Option<NetworkConfig>,
         pub(crate) balloon: bool,
         pub(crate) memory_backend_socket: Option<PathBuf>,
@@ -519,6 +847,69 @@ mod platform {
                 )));
             }
         };
+        if spec.extra_disks.len() > MAX_EXTRA_DISKS {
+            return Err(invalid(format!(
+                "extra_disks: at most {MAX_EXTRA_DISKS}; got {}",
+                spec.extra_disks.len()
+            )));
+        }
+        let mut seen_tags = BTreeSet::new();
+        let mut seen_cells = BTreeSet::from([(root.tenant, root.id)]);
+        let mut explicit_dax_total = root_dax_window_bytes.unwrap_or(0);
+        let mut extra_disks = Vec::with_capacity(spec.extra_disks.len());
+        for disk in &spec.extra_disks {
+            disk_tag(&disk.tag)?;
+            if !seen_tags.insert(disk.tag.as_str()) {
+                return Err(invalid(format!("extra_disks: duplicate tag {:?}", disk.tag)));
+            }
+            let cell_proto = disk
+                .cell
+                .as_ref()
+                .ok_or_else(|| invalid(format!("extra_disks {:?}: missing cell", disk.tag)))?;
+            if cell_proto.cell == 0 {
+                return Err(invalid(format!("extra_disks {:?}: cell 0 names no cell", disk.tag)));
+            }
+            if cell_proto.tenant != root.tenant {
+                return Err(invalid(format!(
+                    "extra_disks {:?}: cell tenant {} does not match root tenant {}",
+                    disk.tag, cell_proto.tenant, root.tenant
+                )));
+            }
+            if !seen_cells.insert((cell_proto.tenant, cell_proto.cell)) {
+                return Err(invalid(format!(
+                    "extra_disks {:?}: duplicate cell {}/{}",
+                    disk.tag, cell_proto.tenant, cell_proto.cell
+                )));
+            }
+            let dax = match disk.dax_window_bytes {
+                0 => None,
+                n if n <= MAX_ROOT_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => {
+                    explicit_dax_total = explicit_dax_total
+                        .checked_add(n)
+                        .filter(|&sum| sum <= MAX_ROOT_DAX_WINDOW)
+                        .ok_or_else(|| {
+                            invalid(format!(
+                                "combined root and extra_disks DAX windows exceed Firecracker's \
+                                 {MAX_ROOT_DAX_WINDOW} byte limit"
+                            ))
+                        })?;
+                    Some(n)
+                }
+                n => {
+                    return Err(invalid(format!(
+                        "extra_disks {:?}: dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to \
+                         {MAX_ROOT_DAX_WINDOW}, or 0 for default",
+                        disk.tag
+                    )));
+                }
+            };
+            extra_disks.push(PlannedExtraDisk {
+                cell: CellId { tenant: cell_proto.tenant, id: cell_proto.cell },
+                tag: disk.tag.clone(),
+                read_only: disk.read_only,
+                dax_window_bytes: dax,
+            });
+        }
         vsock_ports(&spec.vsock_listen_ports)?;
         labels(&spec.labels)?;
         if spec.nested_virtualization {
@@ -547,6 +938,9 @@ mod platform {
             "rw".to_owned(),
             "rootwait".to_owned(),
         ];
+        if let Some(ro_param) = ro_kernel_param(&spec.extra_disks) {
+            parts.push(ro_param);
+        }
         if network.is_some() {
             parts.push(machine_net::kernel_ip_param());
         }
@@ -561,6 +955,7 @@ mod platform {
             boot_args: parts.join(" "),
             root,
             root_dax_window_bytes,
+            extra_disks,
             network,
             balloon: spec.balloon,
             memory_backend_socket,
@@ -697,7 +1092,7 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut cfg, Some(&valid_root)).unwrap_err().code(),
+            validate_restored_config(&mut cfg, Some(&valid_root), &[], &[]).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
 
@@ -710,7 +1105,7 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut cfg, Some(&valid_root)).unwrap_err().code(),
+            validate_restored_config(&mut cfg, Some(&valid_root), &[], &[]).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
 
@@ -722,14 +1117,16 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut cfg, None).unwrap_err().code(),
+            validate_restored_config(&mut cfg, None, &[], &[]).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
 
         // Accepts valid single root store and rebinds its cell to trusted `restore.root`.
-        let (bound_root, dax) = validate_restored_config(&mut cfg, Some(&valid_root)).unwrap();
+        let (bound_root, dax, extras) =
+            validate_restored_config(&mut cfg, Some(&valid_root), &[], &[]).unwrap();
         assert_eq!(bound_root, Some(valid_root));
         assert_eq!(dax, 64 << 20);
+        assert!(extras.is_empty());
         assert_eq!(cfg.extent_stores[0].cell, ExtentCell::Existing(CellId { tenant: 1, id: 7 }));
 
         // review 550 #3567: rejects snapshot RAM above HVF's architectural limit before opening
@@ -741,7 +1138,9 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut oversized, Some(&valid_root)).unwrap_err().code(),
+            validate_restored_config(&mut oversized, Some(&valid_root), &[], &[])
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
 
@@ -755,7 +1154,9 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut cfg_non_disk, Some(&valid_root)).unwrap_err().code(),
+            validate_restored_config(&mut cfg_non_disk, Some(&valid_root), &[], &[])
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
 
@@ -768,7 +1169,9 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut cfg_unsafe, Some(&valid_root)).unwrap_err().code(),
+            validate_restored_config(&mut cfg_unsafe, Some(&valid_root), &[], &[])
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
 
@@ -781,8 +1184,231 @@ mod tests {
             ..MachineConfig::default()
         };
         assert_eq!(
-            validate_restored_config(&mut cfg_no_dax, Some(&valid_root)).unwrap_err().code(),
+            validate_restored_config(&mut cfg_no_dax, Some(&valid_root), &[], &[])
+                .unwrap_err()
+                .code(),
             tonic::Code::InvalidArgument
         );
+
+        // Multi-disk snapshot: requires matching trusted cells for every extra store and preserves
+        // read_only from snapshot_ro_tags.
+        let extra_store = |tag: &str| ExtentStore {
+            dax_window_size: Some(128 << 20),
+            disk: true,
+            ..ExtentStore::new(tag, ExtentCell::Existing(CellId { tenant: 9, id: 100 }), 0)
+        };
+        let mut multi = MachineConfig {
+            vcpus: 1,
+            mem_size: 64 << 20,
+            extent_stores: vec![base_store(), extra_store("repo"), extra_store("cache")],
+            ..MachineConfig::default()
+        };
+        // Missing extra_disks is rejected.
+        assert_eq!(
+            validate_restored_config(&mut multi, Some(&valid_root), &[], &[]).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let req_extras = vec![
+            proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 8 }),
+                tag: "repo".into(),
+                ..Default::default()
+            },
+            proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 9 }),
+                tag: "cache".into(),
+                ..Default::default()
+            },
+        ];
+        let (_, _, restored_extras) = validate_restored_config(
+            &mut multi,
+            Some(&valid_root),
+            &req_extras,
+            &["cache".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(restored_extras.len(), 2);
+        assert_eq!(restored_extras[0].tag, "repo");
+        assert!(!restored_extras[0].read_only);
+        assert_eq!(restored_extras[0].dax_window_bytes, 128 << 20);
+        assert_eq!(restored_extras[1].tag, "cache");
+        assert!(restored_extras[1].read_only);
+        assert_eq!(multi.extent_stores[1].cell, ExtentCell::Existing(CellId { tenant: 1, id: 8 }));
+        assert_eq!(multi.extent_stores[2].cell, ExtentCell::Existing(CellId { tenant: 1, id: 9 }));
+    }
+
+    #[test]
+    fn plan_validates_extra_disks_and_ro_cmdline() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("vmlinux"), b"k").unwrap();
+
+        let base_spec = || proto::MachineSpec {
+            boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 10 }),
+            ..Default::default()
+        };
+
+        // Valid RW + RO extra disks succeed and emit virtio_extent.ro=.
+        let ok_spec = proto::MachineSpec {
+            extra_disks: vec![
+                proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                    tag: "repo".into(),
+                    read_only: false,
+                    dax_window_bytes: 0,
+                },
+                proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 12 }),
+                    tag: "cache".into(),
+                    read_only: true,
+                    dax_window_bytes: 64 << 20,
+                },
+            ],
+            ..base_spec()
+        };
+        let planned = plan(&images, &ok_spec).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(planned.extra_disks.len(), 2);
+            assert!(planned.boot_args.contains("virtio_extent.ro=cache"), "{}", planned.boot_args);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            assert_eq!(planned.config.extent_stores.len(), 3);
+            assert!(
+                planned.boot.cmdline.contains("virtio_extent.ro=cache"),
+                "{}",
+                planned.boot.cmdline
+            );
+        }
+
+        // Rejects "root" tag, bad tag, duplicate tag, missing cell, cell 0, cross-tenant,
+        // duplicate cell with root, duplicate cell among extras, and > MAX_EXTRA_DISKS.
+        let bad_cases = vec![
+            vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                tag: "root".into(),
+                ..Default::default()
+            }],
+            vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                tag: "BadTag".into(),
+                ..Default::default()
+            }],
+            vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                tag: "a".repeat(37),
+                ..Default::default()
+            }],
+            vec![
+                proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                    tag: "dup".into(),
+                    ..Default::default()
+                },
+                proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 12 }),
+                    tag: "dup".into(),
+                    ..Default::default()
+                },
+            ],
+            vec![proto::ExtraDisk { cell: None, tag: "nocell".into(), ..Default::default() }],
+            vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 0 }),
+                tag: "zero".into(),
+                ..Default::default()
+            }],
+            vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 2, cell: 11 }),
+                tag: "xtenant".into(),
+                ..Default::default()
+            }],
+            vec![proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 1, cell: 10 }),
+                tag: "duproot".into(),
+                ..Default::default()
+            }],
+            vec![
+                proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                    tag: "d1".into(),
+                    ..Default::default()
+                },
+                proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                    tag: "d2".into(),
+                    ..Default::default()
+                },
+            ],
+            (0..=MAX_EXTRA_DISKS)
+                .map(|i| proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 100 + i as u64 }),
+                    tag: format!("disk{i}"),
+                    ..Default::default()
+                })
+                .collect(),
+        ];
+        for (idx, extras) in bad_cases.into_iter().enumerate() {
+            let spec = proto::MachineSpec { extra_disks: extras, ..base_spec() };
+            let err = plan(&images, &spec).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "case {idx}: {err}");
+        }
+
+        // Combined DAX window budget enforcement.
+        #[cfg(target_os = "linux")]
+        {
+            let over = proto::MachineSpec {
+                root_dax_window_bytes: 300 << 30,
+                extra_disks: vec![proto::ExtraDisk {
+                    cell: Some(proto::Cell { tenant: 1, cell: 11 }),
+                    tag: "big".into(),
+                    dax_window_bytes: 214 << 30,
+                    ..Default::default()
+                }],
+                ..base_spec()
+            };
+            assert_eq!(plan(&images, &over).unwrap_err().code(), tonic::Code::InvalidArgument);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // 8 unset extra disks auto-size to fit in arm64's 256 GiB PCI64 BAR aperture.
+            let eight = proto::MachineSpec {
+                extra_disks: (0..MAX_EXTRA_DISKS)
+                    .map(|i| proto::ExtraDisk {
+                        cell: Some(proto::Cell { tenant: 1, cell: 100 + i as u64 }),
+                        tag: format!("disk{i}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..base_spec()
+            };
+            let p = plan(&images, &eight).unwrap();
+            assert_eq!(p.config.extent_stores.len(), 1 + MAX_EXTRA_DISKS);
+            assert_eq!(p.config.extent_stores[0].dax_window_size, Some(64 << 30));
+            assert_eq!(p.config.extent_stores[1].dax_window_size, Some(16 << 30));
+
+            // 4 explicit 64 GiB extras + 64 GiB root = 320 GiB > 256 GiB must fail.
+            let over = proto::MachineSpec {
+                root_dax_window_bytes: 64 << 30,
+                extra_disks: (0..4)
+                    .map(|i| proto::ExtraDisk {
+                        cell: Some(proto::Cell { tenant: 1, cell: 100 + i as u64 }),
+                        tag: format!("big{i}"),
+                        dax_window_bytes: 64 << 30,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..base_spec()
+            };
+            assert_eq!(plan(&images, &over).unwrap_err().code(), tonic::Code::InvalidArgument);
+        }
+
+        // All reserved cladefs stream ports (0x4658_0000..=0x4658_0008) are rejected.
+        for offset in 0..=(MAX_EXTRA_DISKS as u32) {
+            let err = vsock_ports(&[CLADEFS_STREAM_PORT_BASE + offset]).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "offset={offset}");
+        }
     }
 }

@@ -943,6 +943,7 @@ async fn live_migration_pause_snapshot_release_and_restore_with_network_and_memo
             vsock_listen_ports: Vec::new(),
             labels: [("role".into(), "migrated".into())].into_iter().collect(),
             resume: false,
+            extra_disks: Vec::new(),
         })
         .await
         .unwrap()

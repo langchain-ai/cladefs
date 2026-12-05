@@ -364,6 +364,7 @@ done
             vsock_listen_ports: vec![],
             labels: Default::default(),
             resume: true,
+            extra_disks: vec![],
         })
         .await
         .unwrap_err();
@@ -394,6 +395,7 @@ done
             vsock_listen_ports: vec![],
             labels: Default::default(),
             resume: true,
+            extra_disks: vec![],
         })
         .await
         .unwrap_err();
@@ -425,6 +427,7 @@ done
             vsock_listen_ports: vec![],
             labels: Default::default(),
             resume: true,
+            extra_disks: vec![],
         })
         .await
         .unwrap_err();
@@ -451,6 +454,7 @@ done
             vsock_listen_ports: vec![],
             labels: Default::default(),
             resume: true,
+            extra_disks: vec![],
         })
         .await
         .unwrap()
@@ -880,6 +884,7 @@ done
             vsock_listen_ports: vec![],
             labels: Default::default(),
             resume: true,
+            extra_disks: vec![],
         })
         .await
         .unwrap()
@@ -894,7 +899,369 @@ done
         .await
         .unwrap();
 
+    // Secondary `Kind::Disk` cells (`extra_disks`): boot with root (/dev/vext0) + RW "repo"
+    // (/dev/vext1) + RO "cache" (/dev/vext2), verify deterministic ordering, sysfs tag discovery,
+    // RW persistence, RO enforcement, ReleaseMachineCells/ReopenMachineCells, SnapshotMachine +
+    // RestoreMachine, and clean cell hold release after DeleteMachine.
+    verify_extra_disks_e2e(
+        &mut client,
+        &mut cfs,
+        dir.path(),
+        initramfs.is_some(),
+        imported.tenant,
+        imported.cell,
+        imported.version,
+        uid,
+        gid,
+    )
+    .await;
+
     server.shutdown().await.unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_extra_disks_e2e(
+    client: &mut MachinedClient<Channel>,
+    cfs: &mut cladefsd::control::proto::cladefsd_client::CladefsdClient<Channel>,
+    dir: &Path,
+    has_initramfs: bool,
+    root_base_tenant: u64,
+    root_base_cell: u64,
+    root_base_version: u64,
+    uid: u32,
+    gid: u32,
+) {
+    // Seed two small XFS data directories (repo + cache) and import them as `Kind::Disk` cells.
+    let repo_src = dir.join("repo-src");
+    let cache_src = dir.join("cache-src");
+    std::fs::create_dir(&repo_src).unwrap();
+    std::fs::create_dir(&cache_src).unwrap();
+    std::fs::write(repo_src.join("README.txt"), b"repo-seed-v1\n").unwrap();
+    std::fs::write(cache_src.join("artifact.txt"), b"cache-seed-v1\n").unwrap();
+
+    let repo_base = cfs
+        .import_image(ImportImageRequest {
+            capacity: 512 << 20,
+            image: repo_src.to_string_lossy().into_owned(),
+            filesystem: ImportFilesystem::Xfs.into(),
+            make_version: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let cache_base = cfs
+        .import_image(ImportImageRequest {
+            capacity: 512 << 20,
+            image: cache_src.to_string_lossy().into_owned(),
+            filesystem: ImportFilesystem::Xfs.into(),
+            make_version: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let vm_root = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: root_base_tenant,
+            cell: root_base_cell,
+            version: root_base_version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let repo_fork = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: repo_base.tenant,
+            cell: repo_base.cell,
+            version: repo_base.version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let cache_fork = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: cache_base.tenant,
+            cell: cache_base.cell,
+            version: cache_base.version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mem_bytes: u64 = 512 << 20;
+    let mem_cell = cfs
+        .create_cell(CreateCellRequest {
+            tenant: 0,
+            capacity: mem_bytes,
+            kind: CellKind::Memory.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mem_sock = dir.join("extra1.mem.sock");
+    cfs.serve_memory(ServeMemoryRequest {
+        tenant: mem_cell.tenant,
+        cell: mem_cell.cell,
+        socket: mem_sock.to_string_lossy().into_owned(),
+        uid: Some(uid),
+        gid: Some(gid),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let guest_script = r#"#!/bin/sh
+set -u
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null
+mkdir -p /mnt/repo /mnt/cache
+for i in 0 1 2; do
+  echo "VEXT${i}_TAG=$(cat /sys/block/vext${i}/tag) DEVTAG=$(cat /sys/block/vext${i}/device/tag) RO=$(cat /sys/block/vext${i}/ro)"
+done
+mount -t xfs -o dax=always,rw /dev/vext1 /mnt/repo && echo REPO_MOUNT_RW=0 || echo REPO_MOUNT_RW=1
+echo "REPO_SEED=$(cat /mnt/repo/README.txt)"
+echo "delta-from-guest" > /mnt/repo/delta.txt && sync && echo REPO_WRITE=0 || echo REPO_WRITE=1
+mount -t xfs -o dax=always,ro,norecovery /dev/vext2 /mnt/cache && echo CACHE_MOUNT_RO=0 || echo CACHE_MOUNT_RO=1
+mount -o remount,rw /mnt/cache 2>/dev/null && echo CACHE_REMOUNT_RW=0 || echo CACHE_REMOUNT_RW=1
+echo "CACHE_SEED=$(cat /mnt/cache/artifact.txt)"
+(echo bad > /mnt/cache/nope.txt 2>/dev/null) && echo CACHE_WRITE=0 || echo CACHE_WRITE=1
+dd if=/dev/zero of=/dev/vext2 bs=4096 count=1 2>/dev/null && echo CACHE_RAW_WRITE=0 || echo CACHE_RAW_WRITE=1
+echo EXTRA_DISKS_READY
+n=0
+while true; do
+  n=$((n + 1))
+  echo "EXTRA_TICK=$n REPO_DELTA=$(cat /mnt/repo/delta.txt) CACHE=$(cat /mnt/cache/artifact.txt)"
+  sleep 1
+done
+"#;
+    let script_b64 = b64_encode(guest_script.as_bytes());
+    let root_proto = proto::Cell { tenant: vm_root.tenant, cell: vm_root.cell };
+    let repo_proto = proto::Cell { tenant: repo_fork.tenant, cell: repo_fork.cell };
+    let cache_proto = proto::Cell { tenant: cache_fork.tenant, cell: cache_fork.cell };
+    let spec = proto::MachineSpec {
+        vcpus: 2,
+        memory_bytes: mem_bytes,
+        boot: Some(proto::Boot {
+            kernel: "vmlinux".into(),
+            initramfs: if has_initramfs { "initramfs.cpio".into() } else { String::new() },
+            command_line: format!(r#"init=/bin/sh -- -c "echo {script_b64} | base64 -d | sh""#),
+        }),
+        root: Some(root_proto),
+        extra_disks: vec![
+            proto::ExtraDisk {
+                cell: Some(repo_proto),
+                tag: "repo".into(),
+                read_only: false,
+                dax_window_bytes: 0,
+            },
+            proto::ExtraDisk {
+                cell: Some(cache_proto),
+                tag: "cache".into(),
+                read_only: true,
+                dax_window_bytes: 0,
+            },
+        ],
+        memory_backend_socket: mem_sock.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    client
+        .create_machine(proto::CreateMachineRequest { name: "fc-extra-1".into(), spec: Some(spec) })
+        .await
+        .unwrap();
+    client.start_machine(proto::StartMachineRequest { name: "fc-extra-1".into() }).await.unwrap();
+
+    let out = console_has(client, "fc-extra-1", "EXTRA_DISKS_READY").await;
+    assert!(out.contains("VEXT0_TAG=root DEVTAG=root RO=0"), "{out}");
+    assert!(out.contains("VEXT1_TAG=repo DEVTAG=repo RO=0"), "{out}");
+    assert!(out.contains("VEXT2_TAG=cache DEVTAG=cache RO=1"), "{out}");
+    assert!(out.contains("REPO_MOUNT_RW=0"), "{out}");
+    assert!(out.contains("REPO_SEED=repo-seed-v1"), "{out}");
+    assert!(out.contains("REPO_WRITE=0"), "{out}");
+    assert!(out.contains("CACHE_MOUNT_RO=0"), "{out}");
+    assert!(out.contains("CACHE_REMOUNT_RW=1"), "RO extra disk must refuse remount rw:\n{out}");
+    assert!(out.contains("CACHE_SEED=cache-seed-v1"), "{out}");
+    assert!(out.contains("CACHE_WRITE=1"), "RO extra disk must refuse writes:\n{out}");
+    assert!(
+        out.contains("CACHE_RAW_WRITE=1"),
+        "RO extra disk must refuse raw block writes:\n{out}"
+    );
+
+    // Pause -> ReleaseMachineCells -> ReopenMachineCells -> ResumeMachine across all 3 cells.
+    client.pause_machine(proto::PauseMachineRequest { name: "fc-extra-1".into() }).await.unwrap();
+    client
+        .release_machine_cells(proto::ReleaseMachineCellsRequest { name: "fc-extra-1".into() })
+        .await
+        .unwrap();
+    client
+        .reopen_machine_cells(proto::ReopenMachineCellsRequest { name: "fc-extra-1".into() })
+        .await
+        .unwrap();
+    client.resume_machine(proto::ResumeMachineRequest { name: "fc-extra-1".into() }).await.unwrap();
+    let _ = console_has(client, "fc-extra-1", "EXTRA_TICK=").await;
+
+    // Pause -> SnapshotMachine -> DeleteMachine -> RestoreMachine with all 3 cells.
+    client.pause_machine(proto::PauseMachineRequest { name: "fc-extra-1".into() }).await.unwrap();
+    let snap_path = dir.join("fc-extra.state");
+    let snap = client
+        .snapshot_machine(proto::SnapshotMachineRequest {
+            name: "fc-extra-1".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            for_migration: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-extra-1".into(), force: true })
+        .await
+        .unwrap();
+
+    let mem_fork = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: snap.memory_tenant,
+            cell: snap.memory_cell,
+            version: snap.memory_version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mem_sock2 = dir.join("extra2.mem.sock");
+    cfs.serve_memory(ServeMemoryRequest {
+        tenant: mem_fork.tenant,
+        cell: mem_fork.cell,
+        socket: mem_sock2.to_string_lossy().into_owned(),
+        uid: Some(uid),
+        gid: Some(gid),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Unknown extra disk tag on RestoreMachine must be rejected.
+    let bad_tag_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc-extra-bad".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            extra_disks: vec![proto::ExtraDisk {
+                cell: Some(repo_proto),
+                tag: "bogus".into(),
+                ..Default::default()
+            }],
+            resume: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_tag_err.code(), tonic::Code::InvalidArgument);
+
+    let restored = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc-extra-2".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            resume: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    let restored_spec = restored.spec.unwrap();
+    assert_eq!(restored_spec.extra_disks.len(), 2);
+    assert_eq!(restored_spec.extra_disks[0].tag, "repo");
+    assert!(!restored_spec.extra_disks[0].read_only);
+    assert_eq!(restored_spec.extra_disks[1].tag, "cache");
+    assert!(restored_spec.extra_disks[1].read_only);
+
+    let out2 =
+        console_has(client, "fc-extra-2", "REPO_DELTA=delta-from-guest CACHE=cache-seed-v1").await;
+    assert!(out2.contains("REPO_DELTA=delta-from-guest CACHE=cache-seed-v1"), "{out2}");
+
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-extra-2".into(), force: true })
+        .await
+        .unwrap();
+
+    // Verify clean cell hold release: attach the mutated `repo_fork` to a fresh VM and confirm
+    // `delta.txt` persisted on disk while `cache_fork` is reusable and unmodified.
+    let vm_root2 = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: root_base_tenant,
+            cell: root_base_cell,
+            version: root_base_version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let verify_script = r#"#!/bin/sh
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mkdir -p /mnt/repo /mnt/cache
+mount -t xfs -o dax=always,rw /dev/vext1 /mnt/repo
+mount -t xfs -o dax=always,ro,norecovery /dev/vext2 /mnt/cache
+echo "PERSISTED_DELTA=$(cat /mnt/repo/delta.txt)"
+echo "CLEAN_CACHE=$(ls /mnt/cache | tr '\n' ',')"
+poweroff -f
+"#;
+    let verify_b64 = b64_encode(verify_script.as_bytes());
+    client
+        .create_machine(proto::CreateMachineRequest {
+            name: "fc-extra-verify".into(),
+            spec: Some(proto::MachineSpec {
+                vcpus: 1,
+                memory_bytes: 256 << 20,
+                boot: Some(proto::Boot {
+                    kernel: "vmlinux".into(),
+                    initramfs: if has_initramfs { "initramfs.cpio".into() } else { String::new() },
+                    command_line: format!(
+                        r#"init=/bin/sh -- -c "echo {verify_b64} | base64 -d | sh""#
+                    ),
+                }),
+                root: Some(proto::Cell { tenant: vm_root2.tenant, cell: vm_root2.cell }),
+                extra_disks: vec![
+                    proto::ExtraDisk {
+                        cell: Some(repo_proto),
+                        tag: "repo".into(),
+                        read_only: false,
+                        dax_window_bytes: 0,
+                    },
+                    proto::ExtraDisk {
+                        cell: Some(cache_proto),
+                        tag: "cache".into(),
+                        read_only: true,
+                        dax_window_bytes: 0,
+                    },
+                ],
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    client
+        .start_machine(proto::StartMachineRequest { name: "fc-extra-verify".into() })
+        .await
+        .unwrap();
+    let out3 = console_has(client, "fc-extra-verify", "PERSISTED_DELTA=delta-from-guest").await;
+    assert!(out3.contains("CLEAN_CACHE=artifact.txt,"), "{out3}");
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "fc-extra-verify".into(), force: true })
+        .await
+        .unwrap();
 }
 
 #[derive(Debug)]
