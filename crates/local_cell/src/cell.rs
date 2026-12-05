@@ -2379,9 +2379,13 @@ impl<D: Dir> LocalCell<D> {
         fail::fail_point!("cell::closing");
         // Fence new commit, write, and segment-rotation admission under `committing` BEFORE
         // flushing and draining framers so no concurrent `commit_ordered` or rotation can slip in
-        // after the drain and before `standing.close()` (review 255 #1384).
+        // after the drain and before `standing.close()` (review 255 #1384). A commit in progress,
+        // waiting for writes, goes on whole first (`close_waits_for_commits`).
         {
-            let _committing = self.committing.lock().await;
+            let _committing = match rules().close_waits_for_commits {
+                true => Some(self.committing.lock().await),
+                false => None,
+            };
             let mut state = self.lock();
             if state.standing.is_closed() {
                 return Ok(());
