@@ -795,11 +795,14 @@ unsafe extern "C" fn js_disk_resize(env: NapiEnv, info: NapiCallbackInfo) -> Nap
                 new_size >= current,
                 "online shrink not supported ({new_size} < current diskSize {current})"
             );
+            backend.ensure_capacity_for(new_size)?;
             if new_size > current {
-                backend.ensure_capacity_for(new_size)?;
                 backend.blocks().resize(new_size)?;
-                backend.blocks().flush()?;
             }
+            // Always flush even when `new_size == current` because `BlockDevice::size()` reports
+            // the working size updated before `flush()`: a retry after a transient flush failure
+            // must still make the resize durable (review 620 #3913).
+            backend.blocks().flush()?;
         }
         env.undefined()
     })

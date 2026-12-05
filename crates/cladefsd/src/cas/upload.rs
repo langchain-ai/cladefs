@@ -844,7 +844,8 @@ impl Drop for Flush<'_> {
 pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
     let mut queue: VecDeque<(u64, Arc<Pack>)> = VecDeque::new();
     let mut uploading = FuturesUnordered::new();
-    let mut actions = tokio::time::interval(ACTIONS_EVERY);
+    let mut actions =
+        tokio::time::interval_at(tokio::time::Instant::now() + ACTIONS_EVERY, ACTIONS_EVERY);
     actions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut manifest_due = Instant::now().checked_add(cas.settings.manifest_every);
     let mut handed_open = true;
@@ -1478,8 +1479,10 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             let key = Arc::clone(&item.key);
             match item.source {
                 PendingSource::ReconciledUp { corrupt_local, .. } => {
-                    // Confirm recovered `.up` coordinates only once their verified manifest is
-                    // durably in the bucket (board 16140, review 615 #3863).
+                    // Release from `pending_reconcile_packs` and confirm recovered `.up`
+                    // coordinates only once their verified manifest is durably in the bucket
+                    // (board 16140, review 615 #3863, review 620 #3910).
+                    cas.clear_pending_reconcile(&key);
                     for (sha, stored) in &listed.table.entries {
                         cas.confirm_remote(*sha, Remote { key: Arc::clone(&key), stored: *stored });
                     }

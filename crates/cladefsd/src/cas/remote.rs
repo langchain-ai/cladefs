@@ -716,58 +716,103 @@ pub(super) enum ReconciledTable {
     Replaced(Table),
 }
 
+/// Result of stably reading a bucket pack's suffix table across concurrent object replacement
+/// (board 16140, review 620 #3912).
+enum StableTable {
+    Present { size: u64, table: Table },
+    NotFound,
+    Corrupt(String),
+}
+
+/// Reads `key`'s metadata and suffix table, retrying when a concurrent overwrite changes
+/// `(meta.size, meta.version)` between `HEAD` and the suffix range read so a valid newer
+/// generation is never misclassified as corrupt and blacklisted (board 16140, review 620 #3912).
+async fn read_table_stable(cas: &Cas, key: &str) -> Result<StableTable, String> {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        let meta = match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(Error::NotFound)) => return Ok(StableTable::NotFound),
+            Ok(Err(err)) => return Err(format!("checking reconciled {key}: {err}")),
+            Err(_) => {
+                return Err(format!("checking reconciled {key}: no answer within {DEADLINE:?}"));
+            }
+        };
+        match read_table(cas, key, meta.size).await {
+            Ok(table) => return Ok(StableTable::Present { size: meta.size, table }),
+            Err(Unread::Corrupt(err)) => {
+                // Re-check HEAD before concluding the object is genuinely corrupt: if another
+                // writer replaced `key` with a newer generation between `HEAD` and `get_range`,
+                // retry against the new metadata instead of blacklisting a valid replacement.
+                match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
+                    Ok(Ok(after)) if after.size != meta.size || after.version != meta.version => {
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            continue;
+                        }
+                        return Err(format!(
+                            "reconciled {key} changed concurrently during verification ({} -> {})",
+                            meta.size, after.size
+                        ));
+                    }
+                    Ok(Ok(_)) => return Ok(StableTable::Corrupt(err)),
+                    Ok(Err(Error::NotFound)) => return Ok(StableTable::NotFound),
+                    Ok(Err(head_err)) => {
+                        return Err(format!("re-checking reconciled {key}: {head_err}"));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "re-checking reconciled {key}: no answer within {DEADLINE:?}"
+                        ));
+                    }
+                }
+            }
+            Err(Unread::Unavailable(err)) => {
+                if matches!(
+                    tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await,
+                    Ok(Err(Error::NotFound))
+                ) {
+                    return Ok(StableTable::NotFound);
+                }
+                return Err(err);
+            }
+            Err(Unread::TimedOut(err)) => return Err(err),
+        }
+    }
+    Err(format!("reconciled {key} did not stabilize across {MAX_ATTEMPTS} attempts"))
+}
+
 /// Fetches and re-verifies a remote suffix table on demand when `upload::write_manifests` encodes
 /// a bounded manifest chunk containing a recovered `.up` pack (review 612 #3861, board 16140 /
-/// review 615 #3863).
+/// review 615 #3863, review 620 #3912).
 pub(super) async fn read_reconciled_table(
     cas: &Cas,
     key: &str,
     size: u64,
     expected_fp: [u8; 32],
 ) -> Result<ReconciledTable, String> {
-    let meta = match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
-        Ok(Ok(meta)) => meta,
-        Ok(Err(Error::NotFound)) => {
+    match read_table_stable(cas, key).await? {
+        StableTable::Present { size: cur_size, table }
+            if cur_size == size && table_fingerprint(&table) == expected_fp =>
+        {
+            Ok(ReconciledTable::Matched(table))
+        }
+        StableTable::Present { size: cur_size, table } => {
+            log::warn!(
+                "cladefsd: CAS: reconciled {key} changed before manifest write (size {cur_size} \
+                 vs {size}): discarding stale local .up pack without blacklisting key"
+            );
+            Ok(ReconciledTable::Replaced(table))
+        }
+        StableTable::NotFound => {
             log::info!(
                 "cladefsd: CAS: reconciled {key} disappeared before manifest write: retiring"
             );
-            return Ok(ReconciledTable::GoneOrCorrupt);
+            Ok(ReconciledTable::GoneOrCorrupt)
         }
-        Ok(Err(err)) => return Err(format!("checking reconciled {key}: {err}")),
-        Err(_) => {
-            return Err(format!("checking reconciled {key}: no answer within {DEADLINE:?}"));
-        }
-    };
-    match read_table(cas, key, meta.size).await {
-        Ok(table) if meta.size == size && table_fingerprint(&table) == expected_fp => {
-            Ok(ReconciledTable::Matched(table))
-        }
-        Ok(replacement) => {
-            log::warn!(
-                "cladefsd: CAS: reconciled {key} changed before manifest write (size {} vs {size}): \
-                 discarding stale local .up pack without blacklisting key",
-                meta.size
-            );
-            Ok(ReconciledTable::Replaced(replacement))
-        }
-        Err(Unread::Corrupt(err)) => {
+        StableTable::Corrupt(err) => {
             log::warn!("cladefsd: CAS: {err}: discarding reconciled .up pack");
             Ok(ReconciledTable::GoneOrCorrupt)
         }
-        Err(Unread::Unavailable(err)) => {
-            if matches!(
-                tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await,
-                Ok(Err(Error::NotFound))
-            ) {
-                log::info!(
-                    "cladefsd: CAS: reconciled {key} disappeared before manifest write: retiring"
-                );
-                Ok(ReconciledTable::GoneOrCorrupt)
-            } else {
-                Err(err)
-            }
-        }
-        Err(Unread::TimedOut(err)) => Err(err),
     }
 }
 
@@ -1156,6 +1201,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
         }
     }
     let mut learned = 0usize;
+    let mut skipped_pending = false;
     let mut first_err: Option<String> = None;
     let mut after: Option<String> = None;
     let mut digest = DayDigestBuilder::default();
@@ -1171,7 +1217,11 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             if format::is_pack_key(&meta.key, &packs_root) {
                 digest.push(&meta.key, meta.size);
                 let key = Arc::<str>::from(meta.key);
-                if known.packs.peek(&key).is_none() {
+                if cas.is_pending_reconcile(&key) {
+                    // Keep recovered `.up` packs out of authoritative discovery until
+                    // `write_manifests` publishes or resolves them (board 16140, review 620 #3910).
+                    skipped_pending = true;
+                } else if known.packs.peek(&key).is_none() {
                     unlisted.push((key, meta.size));
                 }
             }
@@ -1211,7 +1261,9 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     if let Some(err) = first_err {
         return Err(err);
     }
-    known.pack_day_digests.insert(prefix.to_owned(), digest.finish());
+    if !skipped_pending {
+        known.pack_day_digests.insert(prefix.to_owned(), digest.finish());
+    }
     Ok(learned)
 }
 
@@ -1236,10 +1288,9 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
         .unwrap_or(RECONCILE_BATCH_PACKS)
         .min(RECONCILE_BATCH_PACKS);
     for (key, pack) in remaining {
-        let head = tokio::time::timeout(DEADLINE, cas.bucket.head(&key)).await;
-        let meta = match head {
-            Ok(Ok(meta)) => meta,
-            Ok(Err(Error::NotFound)) => {
+        let (remote_size, remote_table) = match read_table_stable(cas, &key).await {
+            Ok(StableTable::Present { size, table }) => (size, table),
+            Ok(StableTable::NotFound) => {
                 log::info!(
                     "cladefsd: CAS: recovered {key} is no longer in the bucket: retiring local \
                      .up pack"
@@ -1247,38 +1298,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 cas.retire_recovered_up(&key, &pack, true);
                 continue;
             }
-            Ok(Err(err)) => {
-                cas.enqueue_reconciled_up_batch(batch);
-                return Err(format!("verifying recovered uploaded pack {key}: {err}"));
-            }
-            Err(_) => {
-                cas.enqueue_reconciled_up_batch(batch);
-                return Err(format!(
-                    "verifying recovered uploaded pack {key}: no answer within {DEADLINE:?}"
-                ));
-            }
-        };
-        let corrupt_local = pack.has_corrupt_local_table();
-        if !corrupt_local && meta.size != pack.size() {
-            log::warn!(
-                "cladefsd: CAS: recovered {key} has bucket size {} != local size {}: discarding \
-                 stale local .up pack",
-                meta.size,
-                pack.size()
-            );
-            // Do NOT blacklist `key` in `retired_packs`: a valid replacement pack may now live
-            // at `key` (review 605 #3831).
-            cas.retire_recovered_up(&key, &pack, false);
-            continue;
-        }
-        // Verify the remote suffix table before publishing manifest coordinates so a same-length
-        // replacement pack with different records never gets false manifest entries, and so a
-        // damaged local `.up` trailer still reconciles from the verified bucket table without
-        // retaining full remote tables in `progress.listed` (review 605 #3830/#3831, review 612
-        // #3861).
-        let remote_table = match read_table(cas, &key, meta.size).await {
-            Ok(table) => table,
-            Err(Unread::Corrupt(err)) => {
+            Ok(StableTable::Corrupt(err)) => {
                 log::warn!(
                     "cladefsd: CAS: recovered {key} remote table is corrupt ({err}): retiring \
                      local .up pack"
@@ -1286,11 +1306,12 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 cas.retire_recovered_up(&key, &pack, true);
                 continue;
             }
-            Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
+            Err(err) => {
                 cas.enqueue_reconciled_up_batch(batch);
-                return Err(format!("verifying recovered uploaded pack {key} table: {err}"));
+                return Err(format!("verifying recovered uploaded pack {key}: {err}"));
             }
         };
+        let corrupt_local = pack.has_corrupt_local_table();
         let (entries, reconciled_remote) = if corrupt_local {
             log::info!(
                 "cladefsd: CAS: recovered damaged local .up {key} verified from remote suffix \
@@ -1298,16 +1319,20 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
             );
             let count = remote_table.entries.len() as u64;
             let fp = table_fingerprint(&remote_table);
-            (count, (meta.size, fp, true))
+            (count, (remote_size, fp, true))
         } else {
             let local_entries = pack.entries();
-            if remote_table.entries != local_entries {
+            if remote_size != pack.size() || remote_table.entries != local_entries {
                 log::warn!(
-                    "cladefsd: CAS: recovered {key} remote table differs from local .up table: \
-                     discarding stale local .up pack without publishing"
+                    "cladefsd: CAS: recovered {key} remote object differs from local .up \
+                     (size {remote_size} vs {}): discarding stale local .up pack without \
+                     publishing",
+                    pack.size()
                 );
-                // Do NOT blacklist `key` in `retired_packs`: the replacement pack is valid and
-                // will be discovered via `_cas/packs/` (review 605 #3831).
+                // Record the replacement table's allowed coordinates without blacklisting `key` in
+                // `retired_packs` so stale coordinates cannot be re-learned while the valid
+                // replacement remains discoverable (review 605 #3831, review 620 #3911).
+                cas.replace_pack_entries(&key, &remote_table);
                 cas.retire_recovered_up(&key, &pack, false);
                 continue;
             }
@@ -1316,7 +1341,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                  publishing one"
             );
             let fp = table_fingerprint(&remote_table);
-            (local_entries.len() as u64, (meta.size, fp, false))
+            (local_entries.len() as u64, (remote_size, fp, false))
         };
         if !batch.is_empty()
             && (batch.len() >= max_packs
@@ -2540,7 +2565,9 @@ pub(crate) async fn lookup_evicted_with_budget(
     (found, first_err)
 }
 
-/// Writes an index manifest of `listed`.
+/// Writes an index manifest of `listed`. Uses [`bucket_cell::ObjectBucket::put_once`] so transient
+/// bucket failures return to [`super::upload::write_manifests`] for retry and re-verification of
+/// any pending reconciled `.up` packs rather than retrying stale manifest bytes internally.
 pub(crate) async fn write_manifest(cas: &Cas, listed: &[Listed]) -> Result<(), String> {
     let millis = cas.bucket_now();
     let key = format!(
@@ -2551,7 +2578,7 @@ pub(crate) async fn write_manifest(cas: &Cas, listed: &[Listed]) -> Result<(), S
     );
     let bytes = format::encode_manifest(listed);
     cas.bucket
-        .put(&key, bytes.into(), PutMode::Create)
+        .put_once(&key, bytes.into(), PutMode::Create)
         .await
         .map(drop)
         .map_err(|err| format!("{key}: {err}"))

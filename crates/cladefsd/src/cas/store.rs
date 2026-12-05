@@ -324,12 +324,6 @@ impl Pack {
         self.verified_in_bucket.load(Ordering::Acquire).then(|| self.key(settings).into())
     }
 
-    /// Records that this recovered `.up` pack has been verified present in the bucket (via
-    /// manifest or `HEAD`; review 595 #3766).
-    pub(crate) fn mark_verified_in_bucket(&self) {
-        self.verified_in_bucket.store(true, Ordering::Release);
-    }
-
     /// Whether it is closed and not yet uploaded.
     pub(crate) fn waits_for_upload(&self) -> bool {
         self.kind == Kind::Own

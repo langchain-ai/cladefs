@@ -3125,12 +3125,12 @@ fn apply_dirty_disk_file(
     let mut reader = std::io::BufReader::with_capacity(64 << 10, file);
     let mut done = 0u64;
     while done < units {
-        reader.read_exact(&mut off_buf).map_err(|_| Errno::EIO)?;
-        reader.read_exact(&mut page_buf).map_err(|_| Errno::EIO)?;
+        reader.read_exact(&mut off_buf).map_err(read_errno)?;
+        reader.read_exact(&mut page_buf).map_err(read_errno)?;
         let offset = u64::from_le_bytes(off_buf);
-        let end = offset.checked_add(unit).ok_or(Errno::EIO)?;
+        let end = offset.checked_add(unit).ok_or(Errno::EINVAL)?;
         if !offset.is_multiple_of(unit) || end > disk_size {
-            return Err(Errno::EIO);
+            return Err(Errno::EINVAL);
         }
         let res = if page_buf.iter().all(|&b| b == 0) {
             blocks.discard(offset, unit)
@@ -3141,7 +3141,7 @@ fn apply_dirty_disk_file(
             log::error!("cladefsd: writing dirty DAX disk unit at {offset:#x}: {err:#}");
             return Err(Errno::EIO);
         }
-        done = done.checked_add(1).ok_or(Errno::EIO)?;
+        done = done.checked_add(1).ok_or(Errno::EINVAL)?;
     }
     Ok(())
 }

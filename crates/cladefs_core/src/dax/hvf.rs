@@ -308,6 +308,10 @@ impl Unit {
 /// What the window's units are, the units not here being unmapped.
 struct State {
     units: BTreeMap<u64, Unit>,
+    /// Number of entries in `units` currently mapped in the guest (`Unit::is_mapped()`), kept in
+    /// sync by [`Self::insert_unit`], [`Self::remove_unit`], and [`Self::clear_units`] so
+    /// [`HvfSecondStage::installed`] stays O(1) under the fault lock (review 620 #3916).
+    mapped_units: u64,
     /// The host pages of the private memory holding private units, by offset, and how many each
     /// holds: what the private memory holds resident.
     private: BTreeMap<u64, u32>,
@@ -316,6 +320,27 @@ struct State {
     /// How many unmaps it made: what tells a fault whose unit went after the daemon named it
     /// from one the daemon named nothing at ([`HvfSecondStage::fault`]).
     unmaps: u64,
+}
+
+impl State {
+    fn insert_unit(&mut self, at: u64, unit: Unit) {
+        let new_mapped = u64::from(unit.is_mapped());
+        let old_mapped = self.units.insert(at, unit).map_or(0, |old| u64::from(old.is_mapped()));
+        self.mapped_units = self.mapped_units + new_mapped - old_mapped;
+    }
+
+    fn remove_unit(&mut self, at: u64) -> Option<Unit> {
+        let old = self.units.remove(&at)?;
+        if old.is_mapped() {
+            self.mapped_units -= 1;
+        }
+        Some(old)
+    }
+
+    fn clear_units(&mut self) {
+        self.units.clear();
+        self.mapped_units = 0;
+    }
 }
 
 /// The window's private memory: an anonymous mapping as large as the window, of which only the
@@ -416,6 +441,7 @@ impl HvfSecondStage {
             private: OnceLock::new(),
             state: Mutex::new(State {
                 units: BTreeMap::new(),
+                mapped_units: 0,
                 private: BTreeMap::new(),
                 released: false,
                 unmaps: 0,
@@ -534,7 +560,7 @@ impl HvfSecondStage {
                             );
                             return Err(Errno::EIO);
                         }
-                        state.units.insert(at, Unit::Private(PrivateState::MappedRo { dirty }));
+                        state.insert_unit(at, Unit::Private(PrivateState::MappedRo { dirty }));
                         return Ok(FaultOutcome::Resolved);
                     }
                     (Some(Some(PrivateState::MappedRo { dirty })), Access::Write) => {
@@ -559,10 +585,10 @@ impl HvfSecondStage {
                             );
                             // Preserve the private copy and dirty bit instead of discarding it
                             // (board 16126).
-                            state.units.insert(at, Unit::Private(PrivateState::Unmapped { dirty }));
+                            state.insert_unit(at, Unit::Private(PrivateState::Unmapped { dirty }));
                             return Err(Errno::EIO);
                         }
-                        state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+                        state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
                         return Ok(FaultOutcome::Resolved);
                     }
                     (Some(Some(PrivateState::Unmapped { .. })), Access::Write) => {
@@ -581,7 +607,7 @@ impl HvfSecondStage {
                             );
                             return Err(Errno::EIO);
                         }
-                        state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+                        state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
                         return Ok(FaultOutcome::Resolved);
                     }
                     (Some(None), Access::Write) => {
@@ -734,7 +760,7 @@ impl HvfSecondStage {
                     log::error!("remapping read-only private DAX unit at {at:#x} writable: {err}");
                     // Preserve the private copy and dirty bit instead of discarding it
                     // (board 16126).
-                    state.units.insert(at, Unit::Private(PrivateState::Unmapped { dirty }));
+                    state.insert_unit(at, Unit::Private(PrivateState::Unmapped { dirty }));
                     return Err(Errno::EIO);
                 }
             } else {
@@ -749,7 +775,7 @@ impl HvfSecondStage {
                     return Err(Errno::EIO);
                 }
             }
-            state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+            state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
         }
         for (at, phys) in named {
             let Some((fd, _)) = self.memory(phys.arena) else {
@@ -775,10 +801,10 @@ impl HvfSecondStage {
                 unsafe { self.guest.map(at, NonNull::from(&mut bytes[0]), self.unit, true) };
             if let Err(err) = mapped {
                 log::error!("mapping private DAX unit at {at:#x}: {err}");
-                state.units.remove(&at);
+                state.remove_unit(at);
                 return Err(Errno::EIO);
             }
-            state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+            state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
             *state.private.entry(host_page_of(at)).or_insert(0) += 1;
         }
         Ok(())
@@ -943,15 +969,9 @@ impl HvfSecondStage {
     /// Tells `told` as the stage's share of its process's budget changes: never, as it has all.
     pub fn on_shared(&self, _told: impl Fn() + Send + Sync + 'static) {}
 
-    /// How many units are mapped into the guest.
+    /// How many units are mapped into the guest (O(1); review 620 #3916).
     pub fn installed(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .units
-            .values()
-            .filter(|unit| unit.is_mapped())
-            .count() as u64
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).mapped_units
     }
 
     /// Runs overwritten and left out to keep within a budget: none, as it has no budget to keep.
@@ -1016,9 +1036,10 @@ impl HvfSecondStage {
                         if let Err(err) = self.guest.unmap(at, self.unit) {
                             log::error!("rolling back snapshot_dirty_disk unmap at {at:#x}: {err}");
                             // Still mapped RO: keep dirty so the next snapshot retries it.
-                            state
-                                .units
-                                .insert(at, Unit::Private(PrivateState::MappedRo { dirty: true }));
+                            state.insert_unit(
+                                at,
+                                Unit::Private(PrivateState::MappedRo { dirty: true }),
+                            );
                             continue;
                         }
                         // SAFETY: `at + unit_len <= memory.len` because every unit offset in
@@ -1032,17 +1053,17 @@ impl HvfSecondStage {
                             log::error!("rolling back snapshot_dirty_disk map at {at:#x}: {err}");
                             // Unmapped from guest, but keep the private copy and dirty bit intact
                             // instead of calling `end_private` (board 16126).
-                            state
-                                .units
-                                .insert(at, Unit::Private(PrivateState::Unmapped { dirty: true }));
+                            state.insert_unit(
+                                at,
+                                Unit::Private(PrivateState::Unmapped { dirty: true }),
+                            );
                             continue;
                         }
-                        state.units.insert(at, Unit::Private(PrivateState::MappedRw));
+                        state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
                     }
                     PrivateState::MappedRo { .. } => {
                         state
-                            .units
-                            .insert(at, Unit::Private(PrivateState::MappedRo { dirty: true }));
+                            .insert_unit(at, Unit::Private(PrivateState::MappedRo { dirty: true }));
                     }
                     PrivateState::Unmapped { .. } => {
                         let restored = match state.units.get(&at) {
@@ -1051,7 +1072,7 @@ impl HvfSecondStage {
                             }
                             _ => PrivateState::Unmapped { dirty: true },
                         };
-                        state.units.insert(at, Unit::Private(restored));
+                        state.insert_unit(at, Unit::Private(restored));
                     }
                 }
             }
@@ -1078,17 +1099,16 @@ impl HvfSecondStage {
                         // Keep private bytes and dirty flag intact in `Unmapped { dirty: true }`
                         // so a retry still commits them (board 16126).
                         state
-                            .units
-                            .insert(at, Unit::Private(PrivateState::Unmapped { dirty: true }));
+                            .insert_unit(at, Unit::Private(PrivateState::Unmapped { dirty: true }));
                         rollback(&mut state, &transitioned);
                         return Err(Errno::EIO);
                     }
-                    state.units.insert(at, Unit::Private(PrivateState::MappedRo { dirty: false }));
+                    state.insert_unit(at, Unit::Private(PrivateState::MappedRo { dirty: false }));
                     transitioned.push((at, prev));
                 }
                 PrivateState::MappedRo { .. } => {
                     // Already mapped read-only in the guest; clear dirty for this snapshot.
-                    state.units.insert(at, Unit::Private(PrivateState::MappedRo { dirty: false }));
+                    state.insert_unit(at, Unit::Private(PrivateState::MappedRo { dirty: false }));
                     transitioned.push((at, prev));
                 }
                 PrivateState::Unmapped { .. } => {
@@ -1105,7 +1125,7 @@ impl HvfSecondStage {
                     } else {
                         PrivateState::Unmapped { dirty: false }
                     };
-                    state.units.insert(at, Unit::Private(next));
+                    state.insert_unit(at, Unit::Private(next));
                     transitioned.push((at, prev));
                 }
             }
@@ -1143,7 +1163,7 @@ impl HvfSecondStage {
                 log::warn!("releasing DAX window run {len:#x} bytes at {start:#x}: {err}");
             }
         }
-        state.units.clear();
+        state.clear_units();
         let pages = std::mem::take(&mut state.private);
         if let Some((memory, _)) = self.private.get() {
             for page in pages.into_keys() {
@@ -1190,7 +1210,7 @@ impl HvfSecondStage {
         for (start, run_len) in self.unit_runs(&replaced) {
             self.guest.unmap(start, run_len)?;
             for at in (start..start + run_len).step_by(self.unit as usize) {
-                state.units.remove(&at);
+                state.remove_unit(at);
             }
         }
         let (run, host) = self.host_run(phys, len)?;
@@ -1215,7 +1235,7 @@ impl HvfSecondStage {
             for at in (start..start + run_len).step_by(self.unit as usize) {
                 let unit_phys =
                     PhysLocation { arena: phys.arena, offset: phys.offset + (at - offset) };
-                state.units.insert(at, Unit::Named { _run: run.clone(), phys: unit_phys });
+                state.insert_unit(at, Unit::Named { _run: run.clone(), phys: unit_phys });
             }
         }
         Ok(())
@@ -1277,7 +1297,7 @@ impl HvfSecondStage {
             let run_end = start + run_len;
             while idx < gone.len() && gone[idx].0 < run_end {
                 let (at, was_private) = gone[idx];
-                state.units.remove(&at);
+                state.remove_unit(at);
                 if was_private {
                     ended.push(at);
                 }
@@ -1285,7 +1305,7 @@ impl HvfSecondStage {
             }
         }
         for at in unmapped_private {
-            state.units.remove(&at);
+            state.remove_unit(at);
             ended.push(at);
         }
         self.end_private(&mut state, &ended);

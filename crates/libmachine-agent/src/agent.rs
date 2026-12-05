@@ -536,6 +536,34 @@ impl Jobs {
 /// Numbers the connections attaching to commands.
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
+/// Probes once whether the running Linux kernel allows `waitid(P_PID, ..., WEXITED | WNOWAIT)`.
+/// Refuses job startup if `waitid` is unavailable (`ENOSYS`/`EPERM`) rather than silently
+/// disabling signals on live jobs (board 15800, review 620 #3915).
+fn check_waitid_supported() -> io::Result<()> {
+    static SUPPORTED: std::sync::OnceLock<Result<(), i32>> = std::sync::OnceLock::new();
+    let res = *SUPPORTED.get_or_init(|| {
+        // SAFETY: `siginfo_t` is plain C data; all zeroes is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: Non-blocking `waitid` probe on our own PID (not a child of itself): a kernel
+        // supporting `waitid(WNOWAIT)` validates the call and returns `ECHILD`, whereas a blocked
+        // or unsupported syscall returns `ENOSYS` or `EPERM`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                std::process::id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let code = io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOSYS);
+        if matches!(code, libc::ENOSYS | libc::EPERM | libc::EINVAL) { Err(code) } else { Ok(()) }
+    });
+    res.map_err(io::Error::from_raw_os_error)
+}
+
 /// Waits for child `pid` to exit WITHOUT reaping it (`WNOWAIT`), keeping its PID and process group
 /// ID pinned in the kernel as an unreaped zombie while output pipes drain so `kill(-pid, ...)` can
 /// still signal surviving descendants without ever colliding with a reused PGID (board 15800).
@@ -597,6 +625,11 @@ fn janitor(jobs: &Jobs) {
                     let _ = kill_group(job.pid, libc::SIGKILL);
                 }
                 st.orphan_killed = true;
+                // Wake any output pump blocked on a full buffer and stdin feeder so they drain to
+                // EOF and let `wait()` reap the leader instead of keeping a zombie indefinitely
+                // (review 620 #3914).
+                drop(st);
+                job.changed.notify_all();
             } else {
                 expired.push(id);
             }
@@ -775,6 +808,9 @@ fn release_job(conn: &Arc<Conn>, jobs: &Arc<Jobs>, id: u64) -> io::Result<()> {
 
 /// Starts a command and the threads that look after it.
 fn start(id: u64, request: ExecRequest, jobs: &Arc<Jobs>) -> Result<Arc<Job>, Frame> {
+    if let Err(e) = check_waitid_supported() {
+        return Err(error_frame("waitid(WNOWAIT) unsupported", &e));
+    }
     let program = String::from_utf8_lossy(&request.program).into_owned();
     let mut cmd = Command::new(os(&request.program));
     cmd.args(request.args.iter().map(|a| os(a)))
@@ -827,7 +863,8 @@ fn pump(job: &Job, mut pipe: impl Read, which: fn(&mut JobState) -> &mut Stream)
         let room = {
             let mut st = lock(&job.state);
             loop {
-                let room = if st.released { CHUNK } else { which(&mut st).room() };
+                let room =
+                    if st.released || st.orphan_killed { CHUNK } else { which(&mut st).room() };
                 if room > 0 {
                     break room.min(CHUNK);
                 }
@@ -841,7 +878,7 @@ fn pump(job: &Job, mut pipe: impl Read, which: fn(&mut JobState) -> &mut Stream)
             Err(_) => break,
         };
         let mut st = lock(&job.state);
-        if !st.released {
+        if !st.released && !st.orphan_killed {
             which(&mut st).push(&buf[..n]);
         }
         drop(st);
@@ -859,7 +896,11 @@ fn feed_stdin(job: &Job, mut stdin: ChildStdin) {
         {
             let mut st = lock(&job.state);
             loop {
-                if st.released || st.exit.is_some() || (st.stdin.is_empty() && st.stdin_close) {
+                if st.released
+                    || st.orphan_killed
+                    || st.exit.is_some()
+                    || (st.stdin.is_empty() && st.stdin_close)
+                {
                     st.stdin_gone = true;
                     st.stdin.clear();
                     drop(st);
@@ -896,27 +937,43 @@ fn feed_stdin(job: &Job, mut stdin: ChildStdin) {
 /// immediately before reaping `child` so no concurrent `signal_job`, `release`, or `janitor` can
 /// ever signal a reused numeric process group ID (board 15800).
 fn wait(job: &Job, jobs: &Jobs, mut child: Child, pumps: [std::thread::JoinHandle<()>; 2]) {
-    let status = if wait_unreaped(job.pid).is_ok() {
-        for p in pumps {
-            let _ = p.join();
+    let status = match wait_unreaped(job.pid) {
+        Ok(()) => {
+            for p in pumps {
+                let _ = p.join();
+            }
+            {
+                let mut st = lock(&job.state);
+                st.pgid_reaped = true;
+            }
+            child.wait()
         }
-        {
-            let mut st = lock(&job.state);
-            st.pgid_reaped = true;
+        Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {
+            {
+                let mut st = lock(&job.state);
+                st.pgid_reaped = true;
+            }
+            let status = child.wait();
+            for p in pumps {
+                let _ = p.join();
+            }
+            status
         }
-        child.wait()
-    } else {
-        // Fallback if `waitid(WNOWAIT)` is unavailable: disable further PGID signalling before
-        // reaping so a reused PGID can never be signalled while pumps drain.
-        {
-            let mut st = lock(&job.state);
-            st.pgid_reaped = true;
+        Err(_) => {
+            // `start()` already verified `waitid(WNOWAIT)` support; if a transient error still
+            // occurred, do NOT disable signals while the child may still be alive (review 620
+            // #3915). Wait for the child to exit first, immediately disable PGID signaling, then
+            // join the pumps.
+            let status = child.wait();
+            {
+                let mut st = lock(&job.state);
+                st.pgid_reaped = true;
+            }
+            for p in pumps {
+                let _ = p.join();
+            }
+            status
         }
-        let status = child.wait();
-        for p in pumps {
-            let _ = p.join();
-        }
-        status
     };
     let exit = match status {
         Ok(st) => match (st.code(), st.signal()) {
@@ -1368,6 +1425,68 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "timed out waiting for job waiter to reap leader");
+            drop(st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Review 620 #3914: when a detached orphan fills its output buffer and `janitor` marks it
+    /// `orphan_killed` and notifies `job.changed`, the blocked pump must wake up, drain to EOF,
+    /// and allow `wait()` to reap the leader and record `exit` / `finished_at`.
+    #[test]
+    fn orphan_kill_unblocks_full_output_pump_and_reaps_leader() {
+        let jobs = Arc::new(Jobs {
+            table: Mutex::new(Table { jobs: HashMap::new(), forgotten: Forgotten::new(FORGOTTEN) }),
+            janitor: Condvar::new(),
+        });
+        // Emit > 4 MiB (exceeding `Stream`'s unread buffer) without any attached reader so
+        // `pump` blocks in `job.changed.wait`, then stay alive in `sleep 30` until killed.
+        let req = ExecRequest {
+            program: b"/bin/sh".to_vec(),
+            args: vec![
+                b"-c".to_vec(),
+                b"dd if=/dev/zero bs=65536 count=80 2>/dev/null; sleep 30".to_vec(),
+            ],
+            env: vec![(b"PATH".to_vec(), DEFAULT_PATH.as_bytes().to_vec())],
+            cwd: None,
+            stdin: false,
+        };
+        let job = start(0x3914, req, &jobs).unwrap();
+
+        // Wait until stdout buffer is full (`room() == 0`), proving `pump` is blocked.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = lock(&job.state);
+            if st.stdout.room() == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out filling stdout buffer");
+            drop(st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Simulate `janitor` orphan expiry: kill group, set `orphan_killed = true`, notify.
+        {
+            let mut st = lock(&job.state);
+            if !st.pgid_reaped {
+                let _ = kill_group(job.pid, libc::SIGKILL);
+            }
+            st.orphan_killed = true;
+            drop(st);
+            job.changed.notify_all();
+        }
+
+        // The blocked pump must unblock, drain to EOF, and `wait()` must reap the leader.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = lock(&job.state);
+            if st.exit.is_some() && st.finished_at.is_some() && st.pgid_reaped {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "orphan_killed failed to unblock full output pump and reap leader"
+            );
             drop(st);
             std::thread::sleep(Duration::from_millis(10));
         }
