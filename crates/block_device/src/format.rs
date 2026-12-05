@@ -81,7 +81,7 @@ pub(crate) const MAX_JOURNAL_DECODE_BLOCKS: u32 = 4096;
 pub(crate) const MAX_JOURNAL_BYTES: usize = 2048;
 
 /// The bytes before an extent's owners: their version, and how many follow.
-const OWNERS_HEADER: usize = 8;
+pub(crate) const OWNERS_HEADER: usize = 8;
 
 /// The most extents the tree names to compact at the next commit: more are left as they are until
 /// a later commit leaves blocks of them again.
@@ -120,7 +120,7 @@ pub(crate) const MAX_ROOT_BYTES_V2: usize = ROOT_MAGIC.len()
 pub(crate) const MAX_ROOT_BYTES: usize = MAX_ROOT_BYTES_V2 + MAX_JOURNAL_BYTES;
 
 /// The bytes of a block's owner in an extent's list of them.
-const OWNER_BYTES: usize = 8;
+pub(crate) const OWNER_BYTES: usize = 8;
 
 /// What a block of an extent holds: chunk `index` at level 0, or node `index` of `level`, packed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -139,6 +139,10 @@ impl Owner {
     pub fn new(level: u32, index: u64) -> Self {
         assert!(index >> Self::LEVEL_SHIFT == 0 && level < 63, "node {index} of level {level}");
         Self((level as u64) << Self::LEVEL_SHIFT | index)
+    }
+
+    pub fn from_le_bytes(bytes: [u8; OWNER_BYTES]) -> Self {
+        Self(u64::from_le_bytes(bytes))
     }
 
     pub fn level(self) -> u32 {
@@ -185,13 +189,21 @@ pub(crate) fn encode_owners(owners: &[Owner], block_size: usize) -> Vec<u8> {
     encode_owners_as(owners, block_size, FORMAT.current)
 }
 
-/// The `count` owners `bytes`, an extent's list of them, lists. Untrusted, as the root is.
+/// Validates an extent's 8-byte owners trailer header (`version`, `count`). Untrusted.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_owners(bytes: &[u8], count: u32) -> Result<Vec<Owner>, Error> {
+pub(crate) fn check_owners_header(bytes: &[u8], count: u32) -> Result<(), Error> {
     let mut reader = Reader(bytes);
     FORMAT.check(reader.u32().context("the owners' list ends early")?)?;
     let listed = reader.u32().context("the owners' list ends early")?;
     ensure!(listed == count, "a list of {listed} owners where {count} were looked for");
+    Ok(())
+}
+
+/// The `count` owners `bytes`, an extent's list of them, lists. Untrusted, as the root is.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decode_owners(bytes: &[u8], count: u32) -> Result<Vec<Owner>, Error> {
+    check_owners_header(bytes, count)?;
+    let mut reader = Reader(bytes.get(OWNERS_HEADER..).unwrap_or(&[]));
     let owners = (0..count).map(|_| Ok(Owner(reader.u64()?)));
     owners.collect::<Result<_, Error>>().context("the owners' list ends early")
 }

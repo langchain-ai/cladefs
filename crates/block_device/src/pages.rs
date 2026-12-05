@@ -2572,18 +2572,184 @@ impl Pages {
         if !scratch.uncached.is_empty() {
             // Bound in-flight decoded owner trailers and survivor lookups so cold discards over
             // large committed ranges stay O(tree nodes) in heap memory instead of holding every
-            // extent's owners simultaneously (board 2564, review 498 #3124).
-            const OWNER_SCAN_BLOCKS: u64 = 4096;
+            // extent's owners simultaneously (board 2564, review 498 #3124, review 499 #3128).
+            const OWNER_READ_BLOCKS: u64 = 4096;
+            const OWNER_STREAM_BLOCKS: usize = 2048;
+            const SURVIVOR_LOOKUP_BATCH: usize = 512;
             let rebuilt_set: BTreeSet<Place> = scratch.rebuilt.iter().copied().collect();
             let mut cursor = 0usize;
-            let mut survivors: Vec<(ExtentId, u32, Place)> = Vec::new();
-            let mut places: Vec<Place> = Vec::new();
+            let mut survivors: Vec<(ExtentId, u32, Place)> =
+                Vec::with_capacity(SURVIVOR_LOOKUP_BATCH);
+            let mut places: Vec<Place> = Vec::with_capacity(SURVIVOR_LOOKUP_BATCH);
+            let flush_survivors = async |tree: &mut Tree,
+                                         survivors: &mut Vec<(ExtentId, u32, Place)>,
+                                         places: &mut Vec<Place>,
+                                         touched: &[(ExtentId, u32, u32)],
+                                         live_rem: &mut [u32]|
+                   -> Result<(), Error> {
+                if places.is_empty() {
+                    return Ok(());
+                }
+                let found = tree.lookup_keeping(device, places, &rebuilt_set).await?;
+                for ((extent, block, _), at) in survivors.iter().zip(found) {
+                    if at.is_some_and(|at| at.extent == *extent && at.block == *block)
+                        && let Ok(idx) = touched.binary_search_by_key(extent, |&(e, _, _)| e)
+                    {
+                        live_rem[idx] += 1;
+                    }
+                }
+                survivors.clear();
+                places.clear();
+                Ok(())
+            };
             while cursor < scratch.uncached.len() {
+                let (first_extent, first_blocks) = scratch.uncached[cursor];
+                if u64::from(first_blocks) > OWNER_READ_BLOCKS {
+                    // Oversized extent (e.g. `max_extent_blocks = 32768`): stream its owner
+                    // trailer in block-aligned chunks without ever holding the whole trailer or
+                    // more than `SURVIVOR_LOOKUP_BATCH` survivors at once (review 499 #3128).
+                    cursor += 1;
+                    if self.owners.contains(&first_extent) {
+                        let cached_len = self.owners.get(&first_extent).len();
+                        let mut offset = 0usize;
+                        while offset < cached_len {
+                            let end = (offset + SURVIVOR_LOOKUP_BATCH).min(cached_len);
+                            let owners = &self.owners.get(&first_extent)[offset..end];
+                            for (i, owner) in owners.iter().enumerate() {
+                                let block = (offset + i) as u32;
+                                let place = (owner.level(), owner.index());
+                                if scratch.left.binary_search(&place).is_err()
+                                    && !(place.0 == 0 && self.discarded(place.1))
+                                {
+                                    survivors.push((first_extent, block, place));
+                                    places.push(place);
+                                }
+                            }
+                            flush_survivors(
+                                &mut self.tree,
+                                &mut survivors,
+                                &mut places,
+                                &scratch.touched,
+                                &mut scratch.live_rem,
+                            )
+                            .await?;
+                            offset = end;
+                        }
+                    } else {
+                        let total_bytes = format::owner_bytes(first_blocks, block_size)
+                            .with_context(|| {
+                                format!(
+                                    "unbounded owners list for {first_extent:?}: \
+                                     {first_blocks} blocks of {block_size} bytes"
+                                )
+                            })?;
+                        let base_offset =
+                            u64::from(first_blocks).checked_mul(block_size as u64).with_context(
+                                || format!("owners offset overflow for {first_extent:?}"),
+                            )?;
+                        let chunk_bytes = OWNER_STREAM_BLOCKS
+                            .saturating_mul(format::OWNER_BYTES)
+                            .div_ceil(block_size)
+                            .max(1)
+                            .saturating_mul(block_size);
+                        let mut byte_off = 0usize;
+                        let mut block_idx = 0u32;
+                        let mut carry = [0u8; format::OWNER_BYTES];
+                        let mut carry_len = 0usize;
+                        while byte_off < total_bytes {
+                            let read_len = (total_bytes - byte_off).min(chunk_bytes);
+                            let read_off =
+                                base_offset.checked_add(byte_off as u64).with_context(|| {
+                                    format!("owners chunk offset overflow for {first_extent:?}")
+                                })?;
+                            let bytes =
+                                read_bytes(device, first_extent, read_off, read_len).await?;
+                            let mut slice: &[u8] = &bytes;
+                            if byte_off == 0 {
+                                format::check_owners_header(slice, first_blocks)
+                                    .with_context(|| format!("the owners of {first_extent:?}"))?;
+                                slice = slice.get(format::OWNERS_HEADER..).with_context(|| {
+                                    format!("the owners of {first_extent:?}: list ends early")
+                                })?;
+                            }
+                            if carry_len > 0 && block_idx < first_blocks {
+                                let take = (format::OWNER_BYTES - carry_len).min(slice.len());
+                                carry[carry_len..carry_len + take].copy_from_slice(&slice[..take]);
+                                carry_len += take;
+                                slice = &slice[take..];
+                                if carry_len == format::OWNER_BYTES {
+                                    let owner = Owner::from_le_bytes(carry);
+                                    let place = (owner.level(), owner.index());
+                                    if scratch.left.binary_search(&place).is_err()
+                                        && !(place.0 == 0 && self.discarded(place.1))
+                                    {
+                                        survivors.push((first_extent, block_idx, place));
+                                        places.push(place);
+                                    }
+                                    block_idx += 1;
+                                    carry_len = 0;
+                                    if places.len() >= SURVIVOR_LOOKUP_BATCH {
+                                        flush_survivors(
+                                            &mut self.tree,
+                                            &mut survivors,
+                                            &mut places,
+                                            &scratch.touched,
+                                            &mut scratch.live_rem,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            }
+                            while block_idx < first_blocks && slice.len() >= format::OWNER_BYTES {
+                                let (head, rest) = slice.split_at(format::OWNER_BYTES);
+                                let raw: [u8; format::OWNER_BYTES] = head.try_into().unwrap();
+                                let owner = Owner::from_le_bytes(raw);
+                                let place = (owner.level(), owner.index());
+                                if scratch.left.binary_search(&place).is_err()
+                                    && !(place.0 == 0 && self.discarded(place.1))
+                                {
+                                    survivors.push((first_extent, block_idx, place));
+                                    places.push(place);
+                                }
+                                block_idx += 1;
+                                slice = rest;
+                                if places.len() >= SURVIVOR_LOOKUP_BATCH {
+                                    flush_survivors(
+                                        &mut self.tree,
+                                        &mut survivors,
+                                        &mut places,
+                                        &scratch.touched,
+                                        &mut scratch.live_rem,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            if block_idx < first_blocks && !slice.is_empty() {
+                                carry[..slice.len()].copy_from_slice(slice);
+                                carry_len = slice.len();
+                            }
+                            flush_survivors(
+                                &mut self.tree,
+                                &mut survivors,
+                                &mut places,
+                                &scratch.touched,
+                                &mut scratch.live_rem,
+                            )
+                            .await?;
+                            byte_off += read_len;
+                        }
+                        ensure!(
+                            block_idx == first_blocks,
+                            "the owners of {first_extent:?}: list ends early"
+                        );
+                    }
+                    continue;
+                }
                 let start = cursor;
                 let mut batch_blocks = 0u64;
                 while cursor < scratch.uncached.len() {
                     let blocks = u64::from(scratch.uncached[cursor].1);
-                    if cursor > start && batch_blocks + blocks > OWNER_SCAN_BLOCKS {
+                    if blocks > OWNER_READ_BLOCKS || batch_blocks + blocks > OWNER_READ_BLOCKS {
                         break;
                     }
                     batch_blocks += blocks;
@@ -2603,31 +2769,47 @@ impl Pages {
                 survivors.clear();
                 places.clear();
                 for &(extent, _) in batch {
-                    let owners: &[Owner] = fetched
+                    let owners_len = fetched
                         .get(&extent)
-                        .map(Vec::as_slice)
-                        .unwrap_or_else(|| self.owners.get(&extent));
-                    for (block, owner) in (0u32..).zip(owners.iter()) {
-                        let place = (owner.level(), owner.index());
-                        if scratch.left.binary_search(&place).is_err()
-                            && !(place.0 == 0 && self.discarded(place.1))
-                        {
-                            survivors.push((extent, block, place));
-                            places.push(place);
+                        .map_or_else(|| self.owners.get(&extent).len(), Vec::len);
+                    let mut offset = 0usize;
+                    while offset < owners_len {
+                        let end = (offset + SURVIVOR_LOOKUP_BATCH).min(owners_len);
+                        let owners: &[Owner] = fetched
+                            .get(&extent)
+                            .map(Vec::as_slice)
+                            .unwrap_or_else(|| self.owners.get(&extent));
+                        for (i, owner) in owners[offset..end].iter().enumerate() {
+                            let block = (offset + i) as u32;
+                            let place = (owner.level(), owner.index());
+                            if scratch.left.binary_search(&place).is_err()
+                                && !(place.0 == 0 && self.discarded(place.1))
+                            {
+                                survivors.push((extent, block, place));
+                                places.push(place);
+                            }
                         }
+                        if places.len() >= SURVIVOR_LOOKUP_BATCH {
+                            flush_survivors(
+                                &mut self.tree,
+                                &mut survivors,
+                                &mut places,
+                                &scratch.touched,
+                                &mut scratch.live_rem,
+                            )
+                            .await?;
+                        }
+                        offset = end;
                     }
                 }
-                if !places.is_empty() {
-                    let found = self.tree.lookup_keeping(device, &places, &rebuilt_set).await?;
-                    for ((extent, block, _), at) in survivors.iter().zip(found) {
-                        if at.is_some_and(|at| at.extent == *extent && at.block == *block)
-                            && let Ok(idx) =
-                                scratch.touched.binary_search_by_key(extent, |&(e, _, _)| e)
-                        {
-                            scratch.live_rem[idx] += 1;
-                        }
-                    }
-                }
+                flush_survivors(
+                    &mut self.tree,
+                    &mut survivors,
+                    &mut places,
+                    &scratch.touched,
+                    &mut scratch.live_rem,
+                )
+                .await?;
                 // Cache owners only for extents that still have live blocks so dead extents'
                 // trailers drop at the end of each batch instead of accumulating in `self.owners`.
                 let mut inserted = false;

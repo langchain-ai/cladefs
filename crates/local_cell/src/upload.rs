@@ -232,8 +232,15 @@ pub fn wait_on<F: std::future::Future>(future: F) -> F::Output {
     wait_on_host(crate::Host::process(), future)
 }
 
+/// Built bucket runtime together with its test-only parked-worker counter.
+struct BuiltRuntime {
+    runtime: tokio::runtime::Runtime,
+    #[cfg(all(not(madsim), any(test, feature = "testing")))]
+    parked_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
 /// Per-host bucket Tokio runtime holder, owned by [`crate::Host`].
-pub(crate) struct BucketRuntime(Retried<tokio::runtime::Runtime>);
+pub(crate) struct BucketRuntime(Retried<BuiltRuntime>);
 
 impl BucketRuntime {
     pub(crate) const fn new() -> Self {
@@ -281,7 +288,7 @@ pub fn bucket_runtime_threads() -> usize {
 /// uploader and fetches on `host`, so that one runtime serves every connection to `host`'s
 /// buckets. Made at its first need; a making that fails, a thread not spawned, is made anew at the
 /// next.
-pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
+fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure> {
     host.bucket_runtime.0.get_or_make(|| {
         failing!("upload::bucket_runtime");
         let threads = bucket_runtime_threads_on(host);
@@ -292,8 +299,58 @@ pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime,
         building
             .max_blocking_threads(crate::host::FLUSH_TURNS)
             .on_thread_start(crate::shared::prepare_thread);
-        building.enable_all().build().map_err(|err| Failure::local(err, "the bucket runtime"))
+        #[cfg(all(not(madsim), any(test, feature = "testing")))]
+        let parked_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(all(not(madsim), any(test, feature = "testing")))]
+        {
+            let park = Arc::clone(&parked_workers);
+            let unpark = Arc::clone(&parked_workers);
+            building
+                .on_thread_park(move || {
+                    park.fetch_add(1, std::sync::atomic::Ordering::Release);
+                })
+                .on_thread_unpark(move || {
+                    unpark.fetch_sub(1, std::sync::atomic::Ordering::Acquire);
+                });
+        }
+        let runtime = building
+            .enable_all()
+            .build()
+            .map_err(|err| Failure::local(err, "the bucket runtime"))?;
+        Ok(BuiltRuntime {
+            runtime,
+            #[cfg(all(not(madsim), any(test, feature = "testing")))]
+            parked_workers,
+        })
     })
+}
+
+pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
+    Ok(&built_bucket_runtime_on(host)?.runtime)
+}
+
+/// Waits until every task on the process's bucket runtime has completed AND every worker thread
+/// has exited `run_task()` and entered `on_thread_park`, giving a release-acquire happens-before
+/// guarantee that finished Tokio `RawTask` frames have been deallocated before heap sampling
+/// (board 7078, review 499 #3129).
+#[cfg(all(not(madsim), any(test, feature = "testing")))]
+pub fn drain_bucket_runtime_idle(timeout: std::time::Duration) -> bool {
+    let host = crate::Host::process();
+    let Ok(built) = built_bucket_runtime_on(host) else {
+        return true;
+    };
+    let workers = built.runtime.metrics().num_workers();
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if built.runtime.metrics().num_alive_tasks() == 0
+            && built.parked_workers.load(std::sync::atomic::Ordering::Acquire) == workers
+            && built.runtime.metrics().num_alive_tasks() == 0
+        {
+            return true;
+        }
+        std::thread::yield_now();
+    }
+    false
 }
 
 /// cladefs: the process's default host's bucket runtime outside `madsim` ([`bucket_runtime_on`]).

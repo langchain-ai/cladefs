@@ -2213,7 +2213,7 @@ mod tests {
     /// failpoints, refuse to be (TASK-320): the bytes are any build's, the times this one's.
     /// `cargo nextest run -p cladefs --cargo-profile sim --run-ignored only
     /// bench_fork_extent_memory --no-capture`.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     #[ignore = "a benchmark (TASK-443.2): --run-ignored only, in the sim profile"]
     async fn bench_fork_extent_memory() {
         let listed = |name: &str, default: &str| -> Vec<String> {
@@ -2322,6 +2322,10 @@ mod tests {
         let mut open_cells = Vec::with_capacity(forks);
         let mut samples = Vec::with_capacity(5);
         every_task_shard_locked();
+        assert!(
+            local_cell::upload::drain_bucket_runtime_idle(Duration::from_secs(5)),
+            "bucket runtime did not go idle after locking task shards"
+        );
         let (own_before, decoded_before) = extents_counted();
         let before = held();
         let started = std::time::Instant::now();
@@ -2393,25 +2397,38 @@ mod tests {
         assert!(unshared <= bound, "a map of the extents unshared: {unshared} bytes, of {bound}");
 
         // Closed, opened and closed again.
-        // Wait for `bucket_runtime` uploader tasks to finish releasing their tokio `RawTask`
-        // frames after `RunningUploader::drop` signals `Stopped` (board 7078).
-        let drain_bucket_tasks = || {
-            let runtime = local_cell::upload::bucket_runtime().unwrap();
+        // Wait for `bucket_runtime` uploader tasks to finish both scheduler removal and final
+        // `RawTask` deallocation (all worker cores parked after exiting `run_task`, board 7078,
+        // review 499 #3129), and confirm heap bytes stabilize across any `block_in_place`
+        // replacement `spawn_blocking` task unwinding on the blocking pool.
+        let settle_idle = || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while runtime.metrics().num_alive_tasks() > 0 && std::time::Instant::now() < deadline {
-                std::thread::yield_now();
+            assert!(
+                local_cell::upload::drain_bucket_runtime_idle(Duration::from_secs(5)),
+                "bucket runtime workers did not park with zero live tasks"
+            );
+            let mut prev = settled();
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                assert!(
+                    local_cell::upload::drain_bucket_runtime_idle(Duration::from_secs(5)),
+                    "bucket runtime workers did not park with zero live tasks"
+                );
+                let cur = settled();
+                if cur == prev {
+                    return cur;
+                }
+                prev = cur;
             }
-            assert_eq!(runtime.metrics().num_alive_tasks(), 0, "bucket runtime tasks still alive");
+            prev
         };
         open_cells.clear();
-        drain_bucket_tasks();
-        let closed = settled();
+        let closed = settle_idle();
         for path in &paths {
             open_cells.push(open(path).await);
         }
         open_cells.clear();
-        drain_bucket_tasks();
-        let again = settled();
+        let again = settle_idle();
         println!(
             "fork memory: extents={extents} parent={name} left-after-close={}",
             closed as i64 - before as i64

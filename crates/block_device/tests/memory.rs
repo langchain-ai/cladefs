@@ -184,3 +184,70 @@ fn cold_discard_flushes_in_bounded_memory() {
     blocks.read(20_000 * PAGE as u64, &mut read).unwrap();
     assert_eq!(read, vec![0; PAGE]);
 }
+
+/// Review 499 #3128 (board 2564): when a single extent exceeds the 4,096-block owner-read budget
+/// (e.g. `max_extent_blocks = 32768`, 128 MiB in one extent), cold discards — full, partial (with
+/// 16,384 surviving blocks), and final — must stream its owner trailer in bounded chunks rather
+/// than reading and decoding all 32,768 owners (256 KiB raw + 256 KiB decoded + survivor buffers)
+/// at once.
+#[test]
+fn cold_discard_oversized_extent_flushes_in_bounded_memory() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let opts = Options { max_extent_blocks: 32_768 };
+    let total = 32_768 * PAGE; // 128 MiB packed into a single 32,768-block extent.
+    let half = (total / 2) as u64;
+
+    // 1. Fresh cold full discard of a single 32,768-block extent: all leaves are already cached by
+    //    `discard`, and unstreamed owner reading alone requires > 512 KiB (256 KiB raw + 256 KiB
+    //    decoded). Streaming keeps peak strictly below even the 256 KiB raw trailer size.
+    let device = FakeDevice::new(1 << 19, PAGE as u32).calm();
+    let blocks = BlockDevice::open(DeviceHolder::new(device), opts).unwrap();
+    blocks.write(0, &vec![9u8; total]).unwrap();
+    blocks.flush().unwrap();
+    let taken = blocks.device().take_when_dropped();
+    drop(blocks);
+    let blocks = BlockDevice::open(block_on(taken), opts).unwrap();
+    blocks.discard(0, total as u64).unwrap();
+    let (full_peak, _) = measure(|| blocks.flush().unwrap());
+    assert!(
+        full_peak < 192 << 10,
+        "cold full flush of 32,768-block extent held {full_peak} bytes (expected streamed < 192 KiB)"
+    );
+    let mut read = vec![1; PAGE];
+    blocks.read(0, &mut read).unwrap();
+    assert_eq!(read, vec![0; PAGE]);
+
+    // 2. Cold partial discard (second half discarded, 16,384 surviving blocks in the first half):
+    //    survivor verification loads the ~97 first-half leaf nodes (~400 KiB) while streamed owner
+    //    chunks + 512-entry survivor batches keep total peak < 640 KiB (vs > 1.5 MiB unstreamed).
+    blocks.write(0, &vec![9u8; total]).unwrap();
+    blocks.flush().unwrap();
+    let taken = blocks.device().take_when_dropped();
+    drop(blocks);
+    let blocks = BlockDevice::open(block_on(taken), opts).unwrap();
+    blocks.discard(half, half).unwrap();
+    let (partial_peak, _) = measure(|| blocks.flush().unwrap());
+    assert!(
+        partial_peak < 640 << 10,
+        "cold partial flush of 32,768-block extent held {partial_peak} bytes (expected streamed < 640 KiB)"
+    );
+    blocks.read(0, &mut read).unwrap();
+    assert_eq!(read, vec![9; PAGE]);
+    blocks.read(half, &mut read).unwrap();
+    assert_eq!(read, vec![0; PAGE]);
+
+    // 3. Reopen cold again and discard the remaining first half so the extent dies cleanly;
+    //    re-checking the already-hole second half caches its ~97 empty leaf nodes (~400 KiB) while
+    //    keeping peak < 640 KiB.
+    let taken = blocks.device().take_when_dropped();
+    drop(blocks);
+    let blocks = BlockDevice::open(block_on(taken), opts).unwrap();
+    blocks.discard(0, half).unwrap();
+    let (final_peak, _) = measure(|| blocks.flush().unwrap());
+    assert!(
+        final_peak < 640 << 10,
+        "cold final flush of 32,768-block extent held {final_peak} bytes (expected streamed < 640 KiB)"
+    );
+    blocks.read(0, &mut read).unwrap();
+    assert_eq!(read, vec![0; PAGE]);
+}
