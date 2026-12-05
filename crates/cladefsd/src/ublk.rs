@@ -43,7 +43,7 @@
 //!   host's devices for one daemon at a time ([`exclusive`]), so that no sweep deletes a device
 //!   being added under an ID it found free.
 
-use crate::mounted::{self, Served, Source, Starting};
+use crate::mounted::{self, ReadData, Served, Source, Starting};
 use cladefs_core::Errno;
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 // ublk's devices are the real host's, outside the simulation: none is built under madsim.
@@ -477,7 +477,7 @@ struct Device {
 }
 
 /// A read done, of a tag's request of a generation, and what it read: answered by the queue.
-type Done = (u16, u64, Result<Vec<u8>, Errno>);
+type Done = (u16, u64, Result<ReadData, Errno>);
 
 /// What a queue's thread shares with the device and its reads.
 struct Shared {
@@ -1358,7 +1358,7 @@ impl Queue {
     }
 
     /// Answers `tag`'s read with what it read, `read`: its data copied into the request.
-    fn answer_read(&mut self, tag: u16, read: Result<Vec<u8>, Errno>) {
+    fn answer_read(&mut self, tag: u16, read: Result<ReadData, Errno>) {
         let result = read.and_then(|data| {
             self.char_dev.write_all_at(&data, sys::io_buf(0, tag)).map_err(|err| {
                 log::warn!("cladefsd: ublk device {}: copying a read: {err}", self.id);

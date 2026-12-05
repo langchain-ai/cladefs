@@ -3523,6 +3523,23 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
     listed
 }
 
+/// Decodes the persisted logical `BlockDevice` image size (in bytes) from `open_cell`'s committed
+/// `CLADEBLK` root if `open_cell` is a `Kind::Disk` or legacy untyped (`None`) cell whose image
+/// has been initialized (board 15947, board 15963, review 534 #3424).
+pub(super) fn persisted_disk_size(open_cell: &OpenCell) -> Result<Option<u64>, Errno> {
+    if !matches!(open_cell.kind(), None | Some(Kind::Disk)) {
+        return Ok(None);
+    }
+    let root = open_cell.root().inspect_err(|&err| {
+        log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
+    })?;
+    let disk_size = block_device::root_image_size(&root).map_err(|err| {
+        log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", open_cell.cell());
+        Errno::EIO
+    })?;
+    Ok(disk_size.filter(|&size| size > 0))
+}
+
 /// Returns the logical capacity (in bytes) of an already-open cell synchronously: for initialized
 /// `Kind::Disk` cells, decodes the persisted `BlockDevice` size directly from the committed
 /// `CLADEBLK` root rather than returning the CoW-padded `OpenCell` quota (`disk_cell_capacity`,
@@ -3532,17 +3549,8 @@ pub(super) fn list(daemon: &Daemon) -> Result<Vec<(PathBuf, CellState)>, Errno> 
 /// #3238), and avoids spawning blocking work that outlives a cancelled `Hold` (review 510 #3239).
 fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
     let quota_cap = open_cell.info()?.capacity;
-    if open_cell.kind() == Some(Kind::Disk) {
-        let root = open_cell.root().inspect_err(|&err| {
-            log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
-        })?;
-        if let Some(disk_size) = block_device::root_image_size(&root).map_err(|err| {
-            log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", open_cell.cell());
-            Errno::EIO
-        })? && disk_size > 0
-        {
-            return Ok(disk_size);
-        }
+    if let Some(disk_size) = persisted_disk_size(open_cell)? {
+        return Ok(disk_size);
     }
     Ok(quota_cap)
 }

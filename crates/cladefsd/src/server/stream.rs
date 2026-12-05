@@ -740,6 +740,52 @@ pub(super) struct Started<'a> {
     pub window: Option<&'a str>,
     pub disk: bool,
     pub no_restore: bool,
+    pub dax_window_size: u64,
+}
+
+/// Validates and computes the effective logical disk capacity (bytes) for an `F_DAX` + `F_DISK`
+/// cell before its DAX window is created at activation (board 15963, review 536 #3437/#3438):
+/// - For an initialized image (`persisted_disk_size == Some(size)`), rejects sizes exceeding
+///   `dax_window_size` or not aligned to `unit` with `EINVAL` rather than clipping them.
+/// - For an uninitialized image (`persisted_disk_size == None`), computes
+///   `(cell_cap.min(dax_window_size) / unit) * unit` from the live cell capacity (rejecting 0),
+///   matching `attach_dax_disk_locked`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn dax_disk_initial_capacity(
+    open_cell: &OpenCell,
+    dax_window_size: u64,
+    unit: u64,
+) -> Result<u64, Errno> {
+    if let Some(kind) = open_cell.kind()
+        && kind != bucket_cell::cell::Kind::Disk
+    {
+        return Err(Errno::EINVAL);
+    }
+    let cell_cap = open_cell.info()?.capacity;
+    if let Some(size) = crate::cells::persisted_disk_size(open_cell)? {
+        if dax_window_size > 0 && (size > dax_window_size || !size.is_multiple_of(unit)) {
+            log::warn!(
+                "cladefsd: DAX disk cell {}'s image of {size} bytes is not whole {unit}-byte \
+                 units within its window's {dax_window_size}",
+                open_cell.cell()
+            );
+            return Err(Errno::EINVAL);
+        }
+        return Ok(size);
+    }
+    if dax_window_size > 0 {
+        let initial_len = (cell_cap.min(dax_window_size) / unit) * unit;
+        if initial_len == 0 {
+            log::warn!(
+                "cladefsd: uninitialized DAX disk cell {} capacity {cell_cap} / window \
+                 {dax_window_size} smaller than unit {unit}",
+                open_cell.cell()
+            );
+            return Err(Errno::EINVAL);
+        }
+        return Ok(initial_len);
+    }
+    Ok(cell_cap)
 }
 
 /// What a guest tells its device beside its cell's requests (`FREEZE`, `RESIZED`), served on the
@@ -784,7 +830,10 @@ impl Connection {
             }
         }
 
-        let Started { ordered_only, frozen, token, window, disk, no_restore } = started;
+        let Started { ordered_only, frozen, token, window, disk, no_restore, dax_window_size } =
+            started;
+        #[cfg(not(target_os = "macos"))]
+        let _ = dax_window_size;
         let reply = answer.reply_header();
         let prepared = self.serving().and_then(|open_cell| {
             if let Some(kind) = open_cell.kind()
@@ -837,18 +886,28 @@ impl Connection {
                 // (`F_DAX` + `F_DISK`, macOS), the window may already exist or arrive next in
                 // `Request::Window`. All fallible setup completes BEFORE publishing stream state
                 // or spawning the accept thread (board 15314).
+                // Hold `disk_resizing` across `F_DISK` attachment, stream publication, and the
+                // initial `CAPACITY` notice so a concurrent `ResizeCell` cannot race on the raw
+                // path and overwrite the logical disk size (review 534 #3423).
+                let resizing = if disk { Some(self.disk_resizing.lock().await) } else { None };
                 let attached_size = match (window, disk) {
                     (Some(device), true) => self.attach_disk_on(device).await.map(Some),
                     // Non-disk pmem windows were Fxfs-only and have been removed (hotbed question 673).
                     (Some(_), false) => Err(Errno::ENOTSUP),
                     #[cfg(target_os = "macos")]
-                    (None, true) => self.attach_dax_disk_if_windowed().await.map(|()| None),
+                    (None, true) => {
+                        let resizing = resizing.as_ref().expect("disk stream holds disk_resizing");
+                        self.attach_dax_disk_if_windowed(dax_window_size, resizing).await
+                    }
                     #[cfg(not(target_os = "macos"))]
                     (None, true) => Err(Errno::EINVAL),
                     (None, false) => Ok(None),
                 };
                 match attached_size {
-                    Err(errno) => Err(errno),
+                    Err(errno) => {
+                        drop(resizing);
+                        Err(errno)
+                    }
                     Ok(disk_size) => {
                         let published = {
                             let mut state =
@@ -891,7 +950,9 @@ impl Connection {
                                                     self.stream_disk.store(true, Ordering::Release);
                                                 }
                                                 let _ = no_restore;
-                                                if let Some(size) = disk_size {
+                                                if window.is_some()
+                                                    && let Some(size) = disk_size
+                                                {
                                                     self.stream_disk_size
                                                         .store(size, Ordering::Release);
                                                     self.notified_disk_size
@@ -920,6 +981,21 @@ impl Connection {
                                 }
                             }
                         };
+                        if published.is_ok()
+                            && let Some(size) = disk_size
+                        {
+                            // Queue an initial `CAPACITY` notice with the attached logical disk
+                            // size BEFORE replying to `GuestStream` on the same ordered socket so
+                            // `F_DISK` consumers update from the padded `OPEN` quota to the
+                            // logical `BlockDevice` size (board 15963).
+                            if let Err(err) = self.tell_capacity(size, false) {
+                                log::warn!(
+                                    "cladefsd: sending initial disk capacity {size} after attach: \
+                                     {err}"
+                                );
+                            }
+                        }
+                        drop(resizing);
                         if published.is_err()
                             && disk_size.is_some()
                             && let Some(device) = window
@@ -1981,12 +2057,12 @@ impl Connection {
     /// the newly grown window tail, updates `stream_disk_size`, and notifies the guest via a
     /// configuration-change interrupt. Online shrinking is refused (`ENOTSUP`).
     #[cfg(target_os = "linux")]
-    pub(super) async fn resize_disk(
+    pub(super) async fn resize_disk_locked(
         &self,
         open_cell: &Arc<OpenCell>,
         capacity: u64,
+        _resizing: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), Errno> {
-        let _resizing = self.disk_resizing.lock().await;
         let ps = cladefs_core::pages::page_size();
         if capacity == 0 || !capacity.is_multiple_of(ps) {
             return Err(Errno::EINVAL);
@@ -2098,23 +2174,34 @@ impl Connection {
     async fn detach_disk_on(&self, _device: &str) {}
 
     /// Attaches a DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF) if the window already exists.
+    /// When the window has not yet been created, validates any persisted image against
+    /// `dax_window_size` and returns the effective logical disk size (`dax_disk_initial_capacity`)
+    /// so `serve_guest_stream` authoritatively sends the initial `CAPACITY` notice before guest
+    /// config space is exposed (board 15963, review 536 #3437/#3438).
     #[cfg(target_os = "macos")]
-    async fn attach_dax_disk_if_windowed(&self) -> Result<(), Errno> {
+    async fn attach_dax_disk_if_windowed(
+        &self,
+        dax_window_size: u64,
+        resizing: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<Option<u64>, Errno> {
         let window_size = self.window.with(Mutex::lock).as_ref().map(|w| w.size());
+        let open_cell = self.serving()?.clone();
         if let Some(window_size) = window_size {
-            let open_cell = self.serving()?.clone();
-            self.attach_dax_disk(&open_cell, window_size).await?;
+            self.attach_dax_disk_locked(&open_cell, window_size, resizing).await?;
+            return Ok(None);
         }
-        Ok(())
+        let unit = cladefs_core::dax::map_unit();
+        dax_disk_initial_capacity(&open_cell, dax_window_size, unit).map(Some)
     }
 
     /// Opens and attaches `open_cell`'s `BlockDevice` as the backing image of a `F_DAX` + `F_DISK`
-    /// DAX window of `window_len` bytes on macOS HVF.
+    /// DAX window of `window_len` bytes on macOS HVF (caller holds `disk_resizing`).
     #[cfg(target_os = "macos")]
-    pub(super) async fn attach_dax_disk(
+    pub(super) async fn attach_dax_disk_locked(
         &self,
         open_cell: &Arc<OpenCell>,
         window_len: u64,
+        _resizing: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), Errno> {
         let mut guard = self.dax_disk.lock().await;
         if guard.is_some() {
@@ -2199,6 +2286,9 @@ impl Connection {
             pending_discards: Vec::new(),
             failed: false,
         });
+        if let Err(err) = self.tell_capacity(size, false) {
+            log::warn!("cladefsd: sending initial DAX disk capacity {size} after attach: {err}");
+        }
         Ok(())
     }
 
@@ -2317,12 +2407,12 @@ impl Connection {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) async fn resize_disk(
+    pub(super) async fn resize_disk_locked(
         &self,
         open_cell: &Arc<OpenCell>,
         capacity: u64,
+        _resizing: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), Errno> {
-        let _resizing = self.disk_resizing.lock().await;
         let unit = cladefs_core::dax::map_unit();
         if capacity == 0 || !capacity.is_multiple_of(unit) {
             return Err(Errno::EINVAL);

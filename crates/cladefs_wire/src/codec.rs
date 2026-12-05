@@ -100,6 +100,7 @@ pub enum Request<'a> {
         window: Option<&'a str>,
         disk: bool,
         no_restore: bool,
+        dax_window_size: u64,
         listener: Area<'a>,
     },
 }
@@ -466,15 +467,17 @@ impl<'a> Request<'a> {
                 window,
                 disk,
                 no_restore,
+                dax_window_size,
                 listener,
             } => Encoded {
                 fd: Some(listener.0),
-                ..Encoded::empty(
+                ..Encoded::with_body(
                     GUEST_STREAM,
                     flag(*ordered_only, GUEST_STREAM_UNSAFE)
                         | flag(*disk, GUEST_STREAM_DISK)
                         | flag(*frozen, GUEST_STREAM_FROZEN)
                         | flag(*no_restore, GUEST_STREAM_NO_RESTORE),
+                    &GuestStreamBody { dax_window_size: *dax_window_size },
                 )
             }
             .carrying(&token[..])
@@ -727,7 +730,7 @@ impl<'a> Request<'a> {
                 Request::Stats { ask: body.ask, guest }
             }
             GUEST_STREAM => {
-                header.decode_empty()?;
+                let body = header.decode_body::<GuestStreamBody>()?;
                 let (token, window) =
                     payload.split_first_chunk::<STREAM_TOKEN_LEN>().ok_or(Errno::EINVAL)?;
                 if window.len() > GUEST_STREAM_WINDOW_MAX {
@@ -744,6 +747,9 @@ impl<'a> Request<'a> {
                 if no_restore && (window.is_none() || disk) {
                     return Err(Errno::EINVAL);
                 }
+                if body.dax_window_size != 0 && (!disk || window.is_some()) {
+                    return Err(Errno::EINVAL);
+                }
                 Request::GuestStream {
                     ordered_only,
                     frozen,
@@ -751,6 +757,7 @@ impl<'a> Request<'a> {
                     window,
                     disk,
                     no_restore,
+                    dax_window_size: body.dax_window_size,
                     listener,
                 }
             }
@@ -1869,6 +1876,7 @@ mod tests {
                 window: None,
                 disk: false,
                 no_restore: false,
+                dax_window_size: 0,
                 listener: Area(area),
             },
             Request::GuestStream {
@@ -1878,6 +1886,17 @@ mod tests {
                 window: Some("extents"),
                 disk: one,
                 no_restore: !one,
+                dax_window_size: 0,
+                listener: Area(area),
+            },
+            Request::GuestStream {
+                ordered_only: false,
+                frozen: false,
+                token: [a as u8; STREAM_TOKEN_LEN],
+                window: None,
+                disk: true,
+                no_restore: false,
+                dax_window_size: c,
                 listener: Area(area),
             },
         ]
@@ -2050,6 +2069,7 @@ mod tests {
             window,
             disk: false,
             no_restore: false,
+            dax_window_size: 0,
             listener: Area(area.as_fd()),
         };
         let message = sent(&stream(Some(&longest)), 1);
@@ -2281,6 +2301,7 @@ mod tests {
                 window: None,
                 disk: false,
                 no_restore: true,
+                dax_window_size: 0,
                 listener: Area(area.as_fd()),
             },
             Request::GuestStream {
@@ -2290,6 +2311,27 @@ mod tests {
                 window: Some("disk"),
                 disk: true,
                 no_restore: true,
+                dax_window_size: 0,
+                listener: Area(area.as_fd()),
+            },
+            Request::GuestStream {
+                ordered_only: false,
+                frozen: false,
+                token: [1; STREAM_TOKEN_LEN],
+                window: None,
+                disk: false,
+                no_restore: false,
+                dax_window_size: 2 << 20,
+                listener: Area(area.as_fd()),
+            },
+            Request::GuestStream {
+                ordered_only: false,
+                frozen: false,
+                token: [1; STREAM_TOKEN_LEN],
+                window: Some("disk"),
+                disk: true,
+                no_restore: false,
+                dax_window_size: 2 << 20,
                 listener: Area(area.as_fd()),
             },
         ] {
@@ -2662,9 +2704,12 @@ mod tests {
                     window: None,
                     disk: false,
                     no_restore: false,
+                    dax_window_size: 0,
                     listener: Area(area.as_fd()),
                 },
-                Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_UNSAFE),
+                Header::new(GUEST_STREAM, 0)
+                    .with_flags(GUEST_STREAM_UNSAFE)
+                    .with_body(&GuestStreamBody { dax_window_size: 0 }),
                 vec![7; STREAM_TOKEN_LEN],
             ),
             // cladefs board 14804, 15014, 15204: its window's pmem device's ID after the token,
@@ -2677,10 +2722,12 @@ mod tests {
                     window: Some("extents"),
                     disk: false,
                     no_restore: true,
+                    dax_window_size: 0,
                     listener: Area(area.as_fd()),
                 },
                 Header::new(GUEST_STREAM, 0)
-                    .with_flags(GUEST_STREAM_FROZEN | GUEST_STREAM_NO_RESTORE),
+                    .with_flags(GUEST_STREAM_FROZEN | GUEST_STREAM_NO_RESTORE)
+                    .with_body(&GuestStreamBody { dax_window_size: 0 }),
                 [&[7; STREAM_TOKEN_LEN][..], b"extents"].concat(),
             ),
             // cladefs board 14870: a window that is the cell's disk.
@@ -2692,10 +2739,31 @@ mod tests {
                     window: Some("disk"),
                     disk: true,
                     no_restore: false,
+                    dax_window_size: 0,
                     listener: Area(area.as_fd()),
                 },
-                Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_DISK),
+                Header::new(GUEST_STREAM, 0)
+                    .with_flags(GUEST_STREAM_DISK)
+                    .with_body(&GuestStreamBody { dax_window_size: 0 }),
                 [&[7; STREAM_TOKEN_LEN][..], b"disk"].concat(),
+            ),
+            // cladefs board 15963: a DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF) carrying its
+            // expected DAX window length.
+            (
+                Request::GuestStream {
+                    ordered_only: false,
+                    frozen: false,
+                    token: [7; STREAM_TOKEN_LEN],
+                    window: None,
+                    disk: true,
+                    no_restore: false,
+                    dax_window_size: 4 << 20,
+                    listener: Area(area.as_fd()),
+                },
+                Header::new(GUEST_STREAM, 0)
+                    .with_flags(GUEST_STREAM_DISK)
+                    .with_body(&GuestStreamBody { dax_window_size: 4 << 20 }),
+                vec![7; STREAM_TOKEN_LEN],
             ),
         ];
         for (request, header, payload) in cases {
@@ -3155,7 +3223,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (35, 0x20c6_e1e4_41e9_6bad);
+        const WIRE: (u64, u64) = (36, 0xe807_c3ab_5eae_d26a);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

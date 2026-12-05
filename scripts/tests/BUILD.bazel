@@ -32,7 +32,7 @@ _COMMON_DATA = [
 # Tests that invoke `cargo` / `rustc` directly are wrapped with Bazel's hermetic Rust toolchain.
 _RUST_TOOL_TESTS = {
     "test_build_stamp.py": [
-        "//crates/cladefs:build/stamp.rs",
+        "//crates/cladefs_core:build/stamp.rs",
     ],
     "test_linux_host.py": [],
 }

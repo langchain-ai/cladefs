@@ -320,7 +320,9 @@ fn a_mounted_disk_reads_its_version_until_unmounted() {
     assert_eq!(list(&daemon), vec![expected]);
 
     let source = fake.with(|state| Arc::clone(&state.sources[&0]));
-    let read = |offset: u64, len: u32| daemon.block_on(Arc::clone(&source).read(offset, len));
+    let read = |offset: u64, len: u32| {
+        daemon.block_on(Arc::clone(&source).read(offset, len)).map(|data| data.to_vec())
+    };
     let first = pattern(1, 64 << 10);
     let second = pattern(2, 64 << 10);
     assert_eq!(read(0, 4096), Ok(first[..4096].to_vec()));
@@ -647,4 +649,95 @@ fn a_failed_fork_of_a_mounted_version_holds_nothing() {
     let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
     assert_eq!(drained, Ok(()));
     fake.with(|state| assert_eq!(state.detached, BTreeSet::from([0])));
+}
+
+/// Board 15944: mounted read buffers are charged to the daemon's shared `total_in_flight` budget
+/// for the full block-rounded allocation until `ReadData` is dropped after copying to the kernel,
+/// backpressuring concurrent reads across mounted disks and releasing on drop or error.
+#[test]
+fn mounted_read_buffers_are_charged_to_in_flight_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = daemon(dir.path());
+    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
+    mounted(&daemon, key).unwrap();
+
+    let source = fake.with(|state| Arc::clone(&state.sources[&0]));
+    let budget = crate::memory::total_in_flight_on(&daemon);
+    budget.set_budget(Some(8192));
+    assert_eq!(budget.held(), 0);
+
+    // Unaligned 1024-byte read at offset 512 rounds to one 4 KiB block (`alloc = 4096`) and keeps
+    // that reservation charged while `r1` sits in the completion queue.
+    let r1 = daemon.block_on(Arc::clone(&source).read(512, 1024)).unwrap();
+    assert_eq!(r1.len(), 1024);
+    assert_eq!(budget.held(), 4096);
+
+    // A second read whose block-rounded buffer is 8 KiB (`0..8192`) would push held bytes to
+    // 12 KiB > 8 KiB, so it must wait until `r1` is dropped.
+    let mut blocked = daemon.spawn({
+        let source = Arc::clone(&source);
+        async move { source.read(512, 4096).await }
+    });
+    assert!(
+        daemon.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), &mut blocked).await.is_err()
+        }),
+        "second mounted read must wait when total_in_flight budget is full"
+    );
+    assert_eq!(budget.held(), 4096);
+
+    // Dropping a cancelled/aborted waiting read must not leak or corrupt held bytes.
+    blocked.abort();
+    let _ = daemon.block_on(blocked);
+    assert_eq!(budget.held(), 4096);
+
+    // Start a fresh 8 KiB read that blocks behind `r1`, then drop `r1` to release its 4 KiB and
+    // unblock the waiting read.
+    let mut r2_task = daemon.spawn({
+        let source = Arc::clone(&source);
+        async move { source.read(512, 4096).await }
+    });
+    assert!(
+        daemon.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), &mut r2_task).await.is_err()
+        }),
+        "second mounted read must still block while r1 holds 4 KiB"
+    );
+    drop(r1);
+
+    let r2 = daemon
+        .block_on(async { tokio::time::timeout(PATIENCE, r2_task).await })
+        .expect("second mounted read must unblock once r1 drops")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2.len(), 4096);
+    assert_eq!(budget.held(), 8192);
+    drop(r2);
+    assert_eq!(budget.held(), 0);
+
+    // Failing reads leave zero bytes charged: both pre-reservation EINVAL and a backend error
+    // after acquiring the reservation (review 534 #3426), allowing a subsequent full-budget read.
+    assert_eq!(
+        daemon.block_on(Arc::clone(&source).read(u64::MAX - 511, 512)).unwrap_err(),
+        Errno::EINVAL
+    );
+    assert_eq!(budget.held(), 0);
+
+    fail::cfg("cladefsd::mounted_read_after_reserve", "return").unwrap();
+    let failed = daemon.block_on(Arc::clone(&source).read(0, 4096));
+    fail::remove("cladefsd::mounted_read_after_reserve");
+    assert_eq!(failed.unwrap_err(), Errno::EIO);
+    assert_eq!(budget.held(), 0);
+
+    let full = daemon
+        .block_on(async { tokio::time::timeout(PATIENCE, Arc::clone(&source).read(0, 8192)).await })
+        .expect("full-budget read must succeed immediately after failed read releases reservation")
+        .unwrap();
+    assert_eq!(full.len(), 8192);
+    assert_eq!(budget.held(), 8192);
+    drop(full);
+    assert_eq!(budget.held(), 0);
+
+    drop(source);
+    assert_eq!(unmounted(&daemon, key, false), Ok(()));
 }

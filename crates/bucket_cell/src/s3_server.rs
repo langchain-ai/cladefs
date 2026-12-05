@@ -44,8 +44,16 @@ pub struct S3Server {
     connections: Arc<std::sync::atomic::AtomicU64>,
     /// cladefs: its clock (board 8467).
     clock: Arc<Clock>,
-    /// Optional per-prefix simulated request latency (first matching prefix wins).
-    latencies: Arc<Mutex<Vec<(String, Duration)>>>,
+    /// Optional per-prefix simulated request latency and upload bandwidth (first matching prefix
+    /// wins).
+    latencies: Arc<Mutex<Vec<PrefixDelay>>>,
+}
+
+#[derive(Clone, Debug)]
+struct PrefixDelay {
+    prefix: String,
+    latency: Duration,
+    bytes_per_sec: Option<u64>,
 }
 
 /// cladefs: a server's clock (board 8467): so many milliseconds ahead of the host's, and whether
@@ -129,6 +137,8 @@ struct Objects {
     versions: u64,
     /// The requests served, by kind.
     requests: BTreeMap<&'static str, u64>,
+    /// Total request body bytes served, by kind (`put`, `append`).
+    bytes: BTreeMap<&'static str, u64>,
     /// What it answers every request, if it is told to answer them all so (board 5861).
     answer: Option<StatusCode>,
     /// Maximum appends per object before rejecting with 412 (`MaxParts`, doc-29).
@@ -141,6 +151,7 @@ impl Default for Objects {
             objects: BTreeMap::new(),
             versions: 0,
             requests: BTreeMap::new(),
+            bytes: BTreeMap::new(),
             answer: None,
             max_appends: MAX_PARTS,
         }
@@ -151,6 +162,11 @@ impl Objects {
     /// Counts a request of kind `kind`.
     fn count(&mut self, kind: &'static str) {
         *self.requests.entry(kind).or_default() += 1;
+    }
+
+    /// Counts request body bytes of kind `kind`.
+    fn count_bytes(&mut self, kind: &'static str, len: usize) {
+        *self.bytes.entry(kind).or_default() += len as u64;
     }
 }
 
@@ -173,7 +189,7 @@ impl S3Server {
         let accepted = connections.clone();
         let clock = Arc::new(Clock::default());
         let dating = clock.clone();
-        let latencies: Arc<Mutex<Vec<(String, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+        let latencies: Arc<Mutex<Vec<PrefixDelay>>> = Arc::new(Mutex::new(Vec::new()));
         let delayed = latencies.clone();
         tokio::spawn(async move {
             loop {
@@ -222,7 +238,23 @@ impl S3Server {
     /// Adds a simulated per-request delay for keys (or `ListObjectsV2` prefixes) starting with
     /// `prefix` (use `""` to match all keys). Checked in insertion order.
     pub fn set_prefix_latency(&self, prefix: impl Into<String>, latency: Duration) {
-        self.latencies.lock().unwrap().push((prefix.into(), latency));
+        self.set_prefix_network(prefix, latency, None);
+    }
+
+    /// Adds a simulated per-request base delay plus optional per-byte upload transfer time
+    /// (`body.len() / bytes_per_sec`) for keys starting with `prefix`, slept in one `timerfd`
+    /// wait without Tokio's 1 ms timer-wheel jitter.
+    pub fn set_prefix_network(
+        &self,
+        prefix: impl Into<String>,
+        latency: Duration,
+        bytes_per_sec: Option<u64>,
+    ) {
+        self.latencies.lock().unwrap().push(PrefixDelay {
+            prefix: prefix.into(),
+            latency,
+            bytes_per_sec,
+        });
     }
 
     /// cladefs: sets its clock `ahead` milliseconds ahead of the host's, or behind, negative
@@ -252,6 +284,12 @@ impl S3Server {
     pub fn requests(&self) -> BTreeMap<&'static str, u64> {
         let objects = self.objects.as_ref().expect("a server of its own");
         objects.lock().unwrap().requests.clone()
+    }
+
+    /// Total request body bytes served so far, by kind (`put`, `append`).
+    pub fn request_bytes(&self) -> BTreeMap<&'static str, u64> {
+        let objects = self.objects.as_ref().expect("a server of its own");
+        objects.lock().unwrap().bytes.clone()
     }
 
     /// Has it answer every request with HTTP status `answer` from now on, or, `None`, serve them
@@ -477,7 +515,7 @@ async fn precise_sleep(delay: Duration) {
 async fn serve(
     objects: &Mutex<Objects>,
     clock: &Clock,
-    latencies: &Mutex<Vec<(String, Duration)>>,
+    latencies: &Mutex<Vec<PrefixDelay>>,
     request: Request<hyper::body::Incoming>,
 ) -> Answer {
     let (parts, body) = request.into_parts();
@@ -516,8 +554,16 @@ async fn serve(
         let rules = latencies.lock().unwrap();
         rules
             .iter()
-            .find(|(prefix, _)| match_key.starts_with(prefix.as_str()))
-            .map(|(_, d)| *d)
+            .find(|rule| match_key.starts_with(rule.prefix.as_str()))
+            .map(|rule| {
+                let wire = match rule.bytes_per_sec {
+                    Some(bps) if bps > 0 && !body.is_empty() => {
+                        Duration::from_secs_f64(body.len() as f64 / bps as f64)
+                    }
+                    _ => Duration::ZERO,
+                };
+                rule.latency + wire
+            })
             .unwrap_or(Duration::ZERO)
     };
     if !delay.is_zero() {
@@ -605,6 +651,7 @@ async fn serve(
             };
             if let Some(offset_header) = offset_header {
                 objects.count("append");
+                objects.count_bytes("append", body.len());
                 let Ok(offset) = offset_header.parse::<u64>() else {
                     return status(StatusCode::BAD_REQUEST);
                 };
@@ -648,6 +695,7 @@ async fn serve(
                     .unwrap();
             }
             objects.count("put");
+            objects.count_bytes("put", body.len());
             let there = objects.objects.get(key);
             let if_none_match = match header("if-none-match") {
                 Ok(v) => v,
@@ -830,5 +878,22 @@ mod tests {
         let avg2_us = t2.elapsed().as_micros() / 20;
         eprintln!("s3_server 16KiB append avg: 0ms={avg0_us}us  2ms={avg2_us}us");
         assert!(avg2_us >= 1900, "2ms append faster than 1.9ms: {avg2_us}us");
+
+        // Verify per-prefix bandwidth modeling (`set_prefix_network`) and `request_bytes()`.
+        let bw = S3Server::start(None);
+        bw.set_prefix_network("wal/", Duration::from_millis(2), Some(10_000_000));
+        let bbw = crate::object_bucket::tests::s3(&bw, "wal", &crate::client::Client::DEFAULT);
+        let big = Bytes::from(vec![0x77u8; 100_000]);
+        let t_bw = std::time::Instant::now();
+        bbw.append("s", 0, big.clone()).await.unwrap();
+        bbw.append("s", big.len() as u64, big.clone()).await.unwrap();
+        assert!(
+            t_bw.elapsed() >= Duration::from_millis(22),
+            "expected >= 2 * (2ms + 10ms) for 100KB at 10MB/s, got {:?}",
+            t_bw.elapsed()
+        );
+        let bytes = bw.request_bytes();
+        assert_eq!(bytes.get("put").copied(), Some(100_000));
+        assert_eq!(bytes.get("append").copied(), Some(100_000));
     }
 }

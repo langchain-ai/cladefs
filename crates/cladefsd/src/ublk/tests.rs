@@ -161,7 +161,7 @@ impl Source for Image {
         self: Arc<Self>,
         _: u64,
         _: u32,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, Errno>> + Send>> {
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ReadData, Errno>> + Send>> {
         unreachable!("a device of the tests reads nothing")
     }
 }

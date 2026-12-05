@@ -129,16 +129,19 @@ fn start_stream(
     let ordered_only = config.cache_type.ordered_only();
     let window = pmem_window.map(|_| config.id.as_str());
     let disk = config.disk;
+    let dax_window_size =
+        if disk && window.is_none() { config.dax_window_size.unwrap_or(0) } else { 0 };
     if let Some(w) = pmem_window {
         cell.set_window_size(w.len);
     }
-    cell.guest_stream(
+    cell.guest_stream_with_dax_window(
         ordered_only,
         frozen,
         token,
         window,
         disk,
         no_restore,
+        dax_window_size,
         std::os::fd::AsFd::as_fd(&listener),
     )
     .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
@@ -478,16 +481,19 @@ impl Device {
                 (*frozen, pmem_window.is_some() && !config.disk && migration)
             }
         };
-        config_space.stream_token =
-            start_stream(&config, &stream, &cell, pmem_window, frozen, no_restore)?;
-        config_space.stream_port = stream.port.to_le();
         let notices = Arc::new(Notices::default());
-        notices.resizing.opened(cell.capacity());
         let changes = notices.clone();
         cell.on_capacity(move |capacity, ask| changes.resizing.changed(capacity, ask));
+        // Install `on_capacity` BEFORE seeding from `cell.capacity()` with `opened_if_unset` so a
+        // concurrent grow between `OPEN` and callback registration cannot be missed or overwritten
+        // (review 536 #3437).
+        notices.resizing.opened_if_unset(cell.capacity());
         let answered = notices.clone();
         cell.on_resized(move |capacity, took| answered.resizing.answered(capacity, took));
         hear_stats_asks(&cell, &notices);
+        config_space.stream_token =
+            start_stream(&config, &stream, &cell, pmem_window, frozen, no_restore)?;
+        config_space.stream_port = stream.port.to_le();
 
         let window = match config.dax_window_size {
             Some(size) => {
@@ -892,7 +898,12 @@ impl Device {
                 found: cell.cell(),
             });
         }
-        self.notices.resizing.opened(cell.capacity());
+        // For `F_DISK`, preserve the logical disk size until `start_stream` (or `create_dax_window`
+        // on macOS) attaches the `BlockDevice` and delivers its `CAPACITY` notice rather than
+        // overwriting config space with the padded `OPEN` quota (board 15963).
+        if !self.config.disk {
+            self.notices.resizing.opened(cell.capacity());
+        }
         let changes = self.notices.clone();
         cell.on_capacity(move |capacity, ask| changes.resizing.changed(capacity, ask));
         let answered = self.notices.clone();

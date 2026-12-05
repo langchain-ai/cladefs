@@ -82,6 +82,52 @@ pub(crate) struct Mounted {
     pub errors: u64,
 }
 
+/// Bytes read from a mounted disk [`Source`], carrying an optional daemon in-flight memory
+/// reservation (`crate::memory::InFlight`) until the buffer is copied to the kernel and dropped
+/// (board 15944).
+pub(crate) struct ReadData {
+    // Field drop order matters: free `bytes` before `_reservation` releases the in-flight budget
+    // so waking readers observe the buffer already freed.
+    bytes: Vec<u8>,
+    _reservation: Option<InFlightGuard>,
+}
+
+impl std::ops::Deref for ReadData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for ReadData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadData").field("len", &self.bytes.len()).finish_non_exhaustive()
+    }
+}
+
+/// RAII reservation against the daemon's shared `InFlight` byte budget (board 15944). Released
+/// automatically on read completion, error, or cancellation.
+struct InFlightGuard {
+    budget: Arc<crate::memory::InFlight>,
+    bytes: u64,
+}
+
+impl InFlightGuard {
+    async fn take(budget: Arc<crate::memory::InFlight>, bytes: u64) -> Self {
+        if bytes > 0 {
+            budget.take(bytes).await;
+        }
+        Self { budget, bytes }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.budget.sub(self.bytes);
+    }
+}
+
 /// What a mounted disk's device reads: a version's disk image, of [`Source::size`] bytes, a whole
 /// number of sectors ([`SECTOR`]).
 pub(crate) trait Source: Send + Sync + 'static {
@@ -92,7 +138,7 @@ pub(crate) trait Source: Send + Sync + 'static {
         self: Arc<Self>,
         offset: u64,
         len: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Errno>> + Send>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ReadData, Errno>> + Send>>;
 }
 
 /// What a device served since it was started.
@@ -562,6 +608,9 @@ struct VersionImage {
     blocks: Arc<BlockDevice>,
     version: cells::PinnedVersion,
     size: u64,
+    /// Shared daemon in-flight memory budget charged for each read's block-rounded buffer until
+    /// copied to the kernel and dropped (board 15944).
+    in_flight: Arc<crate::memory::InFlight>,
 }
 
 impl Source for VersionImage {
@@ -573,7 +622,7 @@ impl Source for VersionImage {
         self: Arc<Self>,
         offset: u64,
         len: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Errno>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ReadData, Errno>> + Send>> {
         Box::pin(async move { self.read_at(offset, len).await })
     }
 }
@@ -581,18 +630,25 @@ impl Source for VersionImage {
 impl VersionImage {
     /// The `len` bytes at `offset`: the whole blocks around them read, each run of them from its
     /// extent, all at once, holes and what is past the image's end as zeros.
-    async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>, Errno> {
+    async fn read_at(&self, offset: u64, len: u32) -> Result<ReadData, Errno> {
         use block_device::Contents;
         let block = self.blocks.block_size();
         let end = offset.checked_add(u64::from(len)).ok_or(Errno::EINVAL)?;
         let first = offset / block * block;
         let last = end.div_ceil(block).checked_mul(block).ok_or(Errno::EINVAL)?;
+        let alloc = last - first;
+        let alloc_usize = usize::try_from(alloc).map_err(|_| Errno::EINVAL)?;
+        // Reserve the full block-rounded buffer against the daemon's shared in-flight memory
+        // budget before allocating it, carrying the guard through ublk's completion queue until
+        // the response is copied and dropped (board 15944).
+        let reservation = InFlightGuard::take(Arc::clone(&self.in_flight), alloc).await;
+        fail::fail_point!("cladefsd::mounted_read_after_reserve", |_| Err(Errno::EIO));
         let (runs, _, _lease) =
-            self.blocks.runs_async_pinned(first, last - first).await.map_err(|err| {
+            self.blocks.runs_async_pinned(first, alloc).await.map_err(|err| {
                 log::warn!("cladefsd: a mounted disk's runs at {first}: {err:#}");
                 Errno::EIO
             })?;
-        let mut data = vec![0u8; usize::try_from(last - first).map_err(|_| Errno::EINVAL)?];
+        let mut data = vec![0u8; alloc_usize];
         let cell = self.version.open_cell();
         let (mut rest, mut at) = (&mut data[..], first);
         let mut reads = Vec::new();
@@ -627,7 +683,7 @@ impl VersionImage {
         let skip = (offset - first) as usize;
         data.drain(..skip);
         data.truncate(len as usize);
-        Ok(data)
+        Ok(ReadData { bytes: data, _reservation: Some(reservation) })
     }
 }
 
@@ -710,7 +766,12 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
         );
         return Err(errno.into());
     }
-    let image: Arc<dyn Source> = Arc::new(VersionImage { blocks, version, size });
+    let image: Arc<dyn Source> = Arc::new(VersionImage {
+        blocks,
+        version,
+        size,
+        in_flight: Arc::clone(crate::memory::total_in_flight_on(daemon)),
+    });
     let starting = Arc::new(Starting::default());
     let start = cells::blocking({
         let (image, starting) = (Arc::clone(&image), Arc::clone(&starting));

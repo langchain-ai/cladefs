@@ -34,8 +34,9 @@ impl ChildGuard {
         self.child.as_mut().expect("child still running")
     }
 
-    fn take(&mut self) -> Child {
-        self.child.take().expect("child still running")
+    /// Disarms the drop guard once `try_wait()` has already reaped the child (board 15937).
+    fn mark_reaped(&mut self) {
+        self.child = None;
     }
 }
 
@@ -218,7 +219,7 @@ async fn separate_machined_process_drains_promptly_after_import_image() {
     let drain_deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child.as_mut().try_wait().unwrap() {
-            let _ = child.take();
+            child.mark_reaped();
             break status;
         }
         assert!(

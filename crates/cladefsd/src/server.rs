@@ -2445,11 +2445,19 @@ impl Connection {
                 window,
                 disk,
                 no_restore,
+                dax_window_size,
                 listener,
             }) => match listener.0.try_clone_to_owned() {
                 Ok(listener) => {
-                    let stream =
-                        stream::Started { ordered_only, frozen, token, window, disk, no_restore };
+                    let stream = stream::Started {
+                        ordered_only,
+                        frozen,
+                        token,
+                        window,
+                        disk,
+                        no_restore,
+                        dax_window_size,
+                    };
                     self.serve_guest_stream(stream, listener, answer).await
                 }
                 Err(err) => {
@@ -2798,7 +2806,8 @@ impl Connection {
                 };
                 #[cfg(all(target_os = "macos", not(madsim)))]
                 if self.is_disk() && self.stream_window.get().is_none() {
-                    self.attach_dax_disk(open_cell, window_size).await?;
+                    let resizing = self.disk_resizing.lock().await;
+                    self.attach_dax_disk_locked(open_cell, window_size, &resizing).await?;
                 }
                 #[cfg(not(all(target_os = "macos", not(madsim))))]
                 let _ = window_size;
@@ -3390,10 +3399,16 @@ impl Connection {
     /// no thread while it waits for the guest's answer (TASK-43.6). The cell's I/O runs on a
     /// blocking thread.
     pub(super) async fn resize(&self, capacity: u64) -> Result<(), Errno> {
+        // Serialize the raw-vs-disk mode decision and capacity notification against `F_DISK`
+        // attachment and its initial `CAPACITY` notice so a concurrent raw resize can never
+        // overwrite the published logical disk size (review 534 #3423).
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        let resizing = self.disk_resizing.lock().await;
         let open_cell = self.cell().ok_or(Errno::EBADF)?.clone();
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         if self.is_disk() {
-            let resized = self.resize_disk(&open_cell, capacity).await;
+            let resized = self.resize_disk_locked(&open_cell, capacity, &resizing).await;
+            drop(resizing);
             cladefs_core::open_cell::release(open_cell).await;
             return resized;
         }
@@ -3407,6 +3422,8 @@ impl Connection {
                 |cap, ask| self.tell_capacity(cap, ask),
             )
             .await;
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        drop(resizing);
         cladefs_core::open_cell::release(open_cell).await;
         resized
     }
