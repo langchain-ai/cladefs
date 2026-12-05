@@ -1268,7 +1268,7 @@ impl<'a> Session<'a> {
         }
         check_access(uid, &st, true, false, false)?;
         let proc_path = proc_fd_cstr(path_fd);
-        let data = if name.is_empty() {
+        let mut data = if name.is_empty() {
             // SAFETY: `proc_path` is NUL-terminated.
             let len = unsafe { libc::listxattr(proc_path.as_ptr(), std::ptr::null_mut(), 0) };
             if len < 0 {
@@ -1321,8 +1321,11 @@ impl<'a> Session<'a> {
             }
             buf
         };
+        // Release excess capacity if the xattr shrank between probe and read, and charge the
+        // retained allocation capacity against budgets (review 591 #3760).
+        data.shrink_to_fit();
         let size = data.len() as u64;
-        let charged = xattr_read_charge(data.len());
+        let charged = xattr_read_charge(data.capacity());
         self.reserve_xattr_budget(charged)?;
         self.fids.insert(newfid, FidKind::Xattr(XattrFid::Read { data, charged }));
         let mut w = Writer::with_capacity(8);
