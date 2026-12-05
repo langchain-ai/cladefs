@@ -9,8 +9,8 @@ updated_date: '2026-12-05 12:00'
 
 Design, 2026-12-05, board 16161. Nothing here is built. The user chose the approach (the workerd
 cluster's leader fencing, `src/workerd/server/cluster/leader.rs`); this doc fits it to cladefs. It
-changes the frozen bucket layout; the user approved bucket layout 38 as described here
-(2026-12-05, in conversation).
+changes the frozen bucket layout; the user approved the new layout as described here (2026-12-05, in conversation;
+written as 38 then, renumbered 39 once main's shared fast WAL took 38 and storage 5).
 
 ## Why
 
@@ -57,7 +57,7 @@ What it needs:
 
 ## Layout
 
-### The taking record: `<C>head`, format 38
+### The taking record: `<C>head`, format 39
 
 The head object keeps its key and loses its progress. It holds what a take, a deletion, a shred or
 a key rotation changes, and is written only by those, with the condition every head write has
@@ -156,7 +156,18 @@ What moves from the head:
   record's `opened` epoch, mid-take too (F's), and keeps that epoch's large extents at or past its
   end, as now.
 
-specs/fast-wal (FastWal.tla) changes with it: the cold head's CAS acknowledgements become GETs, and
+**The host-shared stream** (main's 60605f0d85: storage 5, layout 38, fast WAL v2; one stream
+`hosts/<incarnation>/wal/<stream_epoch>/<segment>` per host multiplexing its fast-WAL cells; spec
+specs/shared-fast-wal) fits the same way. `ActiveWal::shared` (the stream's coordinates) moves into
+the state with the rest of `fast_wal`. A taker of one cell still fences the host's active stream
+(`sharedFenceBeforeRecover`), and the host's other cells still degrade to the cold path and
+re-activate on a new stream (`sharedDegradeOnFence`): each re-activation is a state of that cell,
+counted by its GET, before its first append to the new stream. Reclaiming a rolled shared segment
+(`sharedReclaimAllCells`) waits for every cell in it to be acknowledged cold, now by GET: for the
+host's own cells it knows that; a cell taken over since is acknowledged by its taker's open CAS
+(the taker flushed the cell's commits from the stream before opening).
+
+specs/fast-wal (FastWal.tla) and specs/shared-fast-wal (SharedFastWal.tla) change with it: the cold head's CAS acknowledgements become GETs, and
 `keepOldWalInHead`/`activateAfterFlush` become the open CAS.
 
 **Replication** (doc-21): members keep a commit until the writer tells them it is acknowledged, as
@@ -219,16 +230,16 @@ they already list.
 
 ## Format and ratchet
 
-- **Bucket layout 38**, gated by a new `storage` ratchet version: the record without progress, and
-  `state/<epoch>.<n>`. Corpus cases added: `head-*` of 38 and `state-*`. Every format up to 37 stays
-  readable (`From<V37>`: a 37 head reads as a record whose `opened` is its epoch, plus one state
+- **Bucket layout 39**, gated by `storage` 6: the record without progress, and
+  `state/<epoch>.<n>`. Corpus cases added: `head-*` of 39 and `state-*`. Every format up to 38 stays
+  readable (`From<V38>`: a 38 head reads as a record whose `opened` is its epoch, plus one state
   built from its `end`, `checkpoint`, `versions`, `fast_wal`).
-- **Before the ratchet**, writers keep writing 37 and acknowledging by CAS (AGENTS.md: the `N`
+- **Before the ratchet**, writers keep writing 38 (or what the bucket's gate allows) and acknowledging by CAS (AGENTS.md: the `N`
   encoder stays working), so mixed builds work and rollbacks stay safe.
-- **After the ratchet**, a take of a 37 cell writes a 38 record by its CAS (a take writes the
-  record anyway); its first state carries what the 37 head named. Nothing is rewritten in place.
-  A reader of a 37 head after that never meets one: the record's format says which it is.
-- `Bucket::rewritable` and `swaps` stay for 37 writers until a later change retires 37 writing (not
+- **After the ratchet**, a take of a 38 cell writes a 39 record by its CAS (a take writes the
+  record anyway); its first state carries what the 38 head named. Nothing is rewritten in place.
+  A reader of a 38 head after that never meets one: the record's format says which it is.
+- `Bucket::rewritable` and `swaps` stay for 38 writers until a later change retires 38 writing (not
   reading).
 
 ## The spec
@@ -249,8 +260,8 @@ specs/bucket (Bucket.tla) is rewritten for the rule, in place, under 10 min a mo
 ## Order of work
 
 1. Spec (above), every model and mutation passing.
-2. ~~The user approves format 38~~ (approved 2026-12-05).
-3. `layout` 38 and corpus; `head` split into `record` and `state`; `Writer::acknowledge` by GET;
+2. ~~The user approves the format~~ (approved 2026-12-05; layout 39, storage 6).
+3. `layout` 39 and corpus; `head` split into `record` and `state`; `Writer::acknowledge` by GET;
    `head::take` as above; recovery from states; collector rules and re-read; readers.
 4. `cladefs_wasm` client and gateway; madsim world faults at each step of a take and of an
    acknowledgement (a PUT landing after the take's LIST, a state landing after the open CAS).
