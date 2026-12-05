@@ -1707,10 +1707,11 @@ async fn writer_crash_before_manifest_preserves_pack_across_date_rollover() {
     }
     assert!(cluster.keys("_cas/index/").await.is_empty(), "manifest must not have published yet");
     assert_eq!(writer1.cas.store.dirty(), 0, "dirty budget must be released after PUT");
-    assert_eq!(
-        writer1.cas.store.pending_manifest(),
-        blob.len() as u64,
-        "unmanifested pack must stay charged to pending_manifest until manifest lands"
+    assert!(
+        writer1.cas.store.pending_manifest() >= blob.len() as u64,
+        "unmanifested pack must stay charged to pending_manifest with physical pack size until \
+         manifest lands (got {})",
+        writer1.cas.store.pending_manifest()
     );
     // The local file must STILL be `.pack` (NOT `.up`) because its manifest is not yet durable!
     let files_before_crash = writer1.files();
@@ -1847,15 +1848,16 @@ async fn evicted_index_entries_remain_discoverable_on_get_and_find_missing() {
     assert_eq!(err, tonic::Code::Unavailable, "outage during evicted scan must be UNAVAILABLE");
 }
 
-/// Review 562 #3604: when pack PUTs succeed but `_cas/index/` manifest PUTs fail (index-only
-/// outage), non-evictable `.pack` files stay bounded by `disk_bytes` via `pending_manifest`
-/// admission, returning `RESOURCE_EXHAUSTED` instead of filling the host filesystem, and recover
-/// cleanly once manifest PUTs succeed again.
+/// Review 562 #3604 & review 563 #3619: when pack PUTs succeed but `_cas/index/` manifest PUTs
+/// fail (index-only outage), non-evictable `.pack` files stay bounded by `disk_bytes` via
+/// `pending_manifest` charging actual physical `.pack` file bytes (including record headers, TOC,
+/// and trailer, exercised with both large and tiny 16-byte blobs), returning `RESOURCE_EXHAUSTED`
+/// instead of filling the host filesystem, and recover cleanly once manifest PUTs succeed again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn index_only_outage_bounds_pending_manifest_disk_admission() {
     let cluster = Cluster::new();
     let tight = Settings {
-        disk_bytes: 2048,
+        disk_bytes: 2560,
         large_blob_bytes: 1024,
         flush: Duration::from_millis(20),
         manifest_every: Duration::from_millis(50),
@@ -1875,10 +1877,20 @@ async fn index_only_outage_bounds_pending_manifest_disk_admission() {
         assert!(Instant::now() < deadline, "packs never uploaded under index-only outage");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(writer.cas.store.pending_manifest(), 2048);
+    let on_disk_bytes: u64 = writer
+        .files()
+        .iter()
+        .map(|name| std::fs::metadata(writer.dir.join("cas").join(name)).unwrap().len())
+        .sum();
+    assert_eq!(
+        writer.cas.store.pending_manifest(),
+        on_disk_bytes,
+        "pending_manifest must charge full physical .pack size (headers + TOC + trailer)"
+    );
+    assert!(on_disk_bytes > 2048, "physical sealed .pack files must exceed raw payload sum (2048)");
 
-    // Third put MUST be rejected with RESOURCE_EXHAUSTED because 2048 bytes are pinned awaiting
-    // manifest publication.
+    // Third put MUST be rejected with RESOURCE_EXHAUSTED because physical pending-manifest bytes
+    // leave no room for 1024 more bytes under `disk_bytes = 2560`.
     let res = writer.cas.put(vec![(digest(&b3), b3.clone())]).await;
     assert_eq!(
         res[0].as_ref().unwrap_err().code(),
@@ -1897,11 +1909,56 @@ async fn index_only_outage_bounds_pending_manifest_disk_admission() {
     writer.put(&[&b3]).await;
     writer.flush().await;
     assert_eq!(writer.get(&b3).await.as_deref(), Ok(&b3[..]));
+
+    // Small-record subtest (#3619): tiny 16-byte blobs under index-only outage still charge their
+    // full physical sealed `.pack` size (headers + TOC + trailer >> 16 B) to `pending_manifest`,
+    // bounding pinned on-disk bytes rather than allowing unbounded packs.
+    let small_writer = cluster.node(
+        "small_writer",
+        Settings {
+            disk_bytes: 512,
+            pack_bytes: 1,
+            flush: Duration::from_millis(20),
+            manifest_every: Duration::from_millis(50),
+            ..settings()
+        },
+        false,
+    );
+    cluster.objects.rule(Op::Put, "_cas/index/", 100, Act::Refuse);
+    let mut exhausted = false;
+    for i in 0u64..16 {
+        let tiny_blob = noise(300 + i, 16);
+        let r = small_writer.cas.put(vec![(digest(&tiny_blob), tiny_blob)]).await;
+        if let Err(status) = &r[0] {
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+            exhausted = true;
+            break;
+        }
+        // Wait for the tiny sealed pack to finish PUTting so its physical size moves to
+        // `pending_manifest`.
+        let d = Instant::now() + PATIENCE;
+        while small_writer.cas.store.dirty() != 0 {
+            assert!(Instant::now() < d, "small pack never finished uploading");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert!(
+        exhausted,
+        "tiny 16-byte blobs must hit RESOURCE_EXHAUSTED via physical pending_manifest"
+    );
+    assert!(
+        small_writer.cas.store.pending_manifest() >= 256,
+        "physical pending_manifest must include record headers, TOC, and trailer: {}",
+        small_writer.cas.store.pending_manifest()
+    );
+    cluster.objects.clear();
 }
 
-/// Review 562 #3606: after `GetBlob` detects a corrupt local-only blob and forgets it via
-/// `forget_placed`, `FindMissingBlobs` must NOT resurrect the corrupt coordinate from `Pack.entries`
-/// even after index eviction, and a repair `PutBlob` must write a fresh readable copy.
+/// Review 562 #3606 & review 563 #3617/#3618: after `GetBlob` detects a corrupt local-only blob
+/// and forgets it via `forget_placed`, `FindMissingBlobs` must NOT resurrect the corrupt
+/// coordinate from `Pack.entries` even after index eviction, `Flush` must STILL return `DATA_LOSS`
+/// because `Pack.entries` keeps the original upload inventory intact, and a repair `PutBlob` must
+/// write a fresh readable copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn corrupt_local_blob_not_resurrected_by_evicted_local_lookup() {
     let cluster = Cluster::new();
@@ -1927,40 +1984,50 @@ async fn corrupt_local_blob_not_resurrected_by_evicted_local_lookup() {
     raw[80] ^= 0xff;
     std::fs::write(&pack_path, &raw).unwrap();
 
-    // `GetBlob(b1)` detects corruption and removes `(b1)` from both `index` and `Pack.entries`.
+    // `GetBlob(b1)` detects corruption and marks `(pack, b1)` corrupt without deleting it from
+    // `Pack.entries`.
     assert_eq!(node.get(&b1).await, Err(tonic::Code::NotFound));
     // `FindMissingBlobs` must report `b1` missing (never restored by `lookup_local_batch`).
     assert_eq!(
         node.cas.find_missing(&[digest(&b1), digest(&b2)], true).await.unwrap(),
         vec![digest(&b1)]
     );
+    // `Flush` MUST still report `DATA_LOSS` for the acknowledged corrupt blob (#3617) while
+    // repacking and uploading intact `b2`.
+    let flush_err = node.cas.flush().await.expect_err("Flush must report DATA_LOSS for corrupt b1");
+    assert_eq!(flush_err.code(), tonic::Code::DataLoss, "{flush_err:?}");
     // Repair `PutBlob(b1)` must NOT deduplicate against the corrupt copy; reading it back succeeds.
     node.put(&[&b1]).await;
+    node.flush().await;
     assert_eq!(node.get(&b1).await.as_deref(), Ok(&b1[..]));
     assert_eq!(node.get(&b2).await.as_deref(), Ok(&b2[..]));
 }
 
-/// Review 562 #3607 & #3608 & #3609 & #3611:
+/// Review 562 #3607 & #3608 & #3609 & #3611, review 563 #3620 & #3622 & #3623 & #3625 & #3627:
 /// - Retired bucket coordinates survive `index_entries = 1` eviction so old manifests never
 ///   resurrect a deleted pack in `FindMissingBlobs`.
 /// - When a newer manifest's pack is deleted while an older manifest's pack still holds an intact
-///   copy, evicted `GetBlob` retires the dead copy, resumes the scan, and returns the intact blob.
-/// - Exhausting `EvictedBudget` reports an error (surfaced as `UNAVAILABLE`), never silent miss.
-/// - `PutActionResult` + `Flush` on a peerless host succeeds even when `outputs.len() > index_entries`.
+///   copy, evicted `GetBlob` deterministically tries & retires the dead newer pack first, resumes
+///   the scan, and returns the older intact blob.
+/// - Exhausting `EvictedBudget` reports an error (surfaced as `UNAVAILABLE`), and the resumable
+///   manifest cursor advances across retries to reach later manifests on a busy day (#3625).
+/// - `PutActionResult` + `Flush` on a peerless host succeeds both when outputs are already durable
+///   AND when `outputs.len() > index_entries` outputs are still local-only and upload after
+///   admission (#3620).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn evicted_retirement_fallback_budget_and_action_flush() {
     let cluster = Cluster::new();
     let tiny = Settings {
         index_entries: 1,
         memory_bytes: 0,
-        flush: Duration::from_millis(20),
+        flush: NEVER,
         manifest_every: NEVER,
         ..settings()
     };
 
-    // 1. Write `b1` on both `writer` and `writer_dup` before either flushes so both deterministically
-    //    produce distinct packs (`pack1` in older manifest 1, `pack2` in strictly newer manifest 2;
-    //    #3608), then write `b2` in pack 3 + manifest 3.
+    // 1. Write `b1` on both `writer` and `writer_dup` before either flushes (with `flush: NEVER`,
+    //    no auto-flush timer can reorder them; #3627) so `pack1` lands in older manifest 1 and
+    //    `pack2` lands in strictly newer manifest 2, then `b2` in pack 3 + manifest 3.
     let writer = cluster.node("writer", tiny.clone(), false);
     let writer_dup = cluster.node("writer_dup", tiny.clone(), false);
     let b1 = noise(221, 2048);
@@ -1976,10 +2043,11 @@ async fn evicted_retirement_fallback_budget_and_action_flush() {
     assert_eq!(packs_after_dup.len(), 2);
     let pack2 = packs_after_dup.into_iter().find(|k| k != &pack1).unwrap();
 
+    tokio::time::sleep(Duration::from_millis(5)).await;
     writer.put(&[&b2]).await;
     writer.flush().await;
 
-    // 2. Delete newer `pack2` while keeping older `pack1` intact (#3608).
+    // 2. Delete newer `pack2` while keeping older `pack1` intact (#3608, #3627).
     use bucket_cell::bucket::Bucket as _;
     cluster.raw.delete(&pack2).await.unwrap();
     let reader = cluster.node("reader", tiny.clone(), false);
@@ -1987,12 +2055,17 @@ async fn evicted_retirement_fallback_budget_and_action_flush() {
     // Touch `b2` so `b1` is evicted from the 1-entry index.
     assert_eq!(reader.get(&b2).await.as_deref(), Ok(&b2[..]));
     assert!(reader.cas.index_has_evictions());
-    // `GetBlob(b1)` must retire dead `pack2`, resume `lookup_evicted`, find `pack1`, and succeed!
+    // `GetBlob(b1)` must deterministically try dead newer `pack2` first, retire it, resume
+    // `lookup_evicted`, find intact `pack1`, and succeed!
     assert_eq!(reader.get(&b1).await.as_deref(), Ok(&b1[..]));
+    assert!(
+        reader.cas.is_pack_retired(&pack2),
+        "stale newer pack2 must have been tried and retired before falling back to pack1"
+    );
 
-    // 3. Now delete `pack1` too (#3607): read `b1` (retires `pack1`), touch `b2` (evicts `b1` from
-    //    `index`), then `FindMissingBlobs(b1)` MUST report `b1` missing rather than resurrecting
-    //    `pack1` or `pack2` from the old manifests!
+    // 3. Now delete `pack1` too (#3607, #3623): read `b1` (retires `pack1`), touch `b2` (evicts
+    //    `b1` from `index`), then `FindMissingBlobs(b1)` MUST report `b1` missing rather than
+    //    resurrecting `pack1` or `pack2` from the old manifests!
     cluster.raw.delete(&pack1).await.unwrap();
     let reader2 = cluster.node("reader2", tiny.clone(), false);
     reader2.cas.indexed().await;
@@ -2004,10 +2077,12 @@ async fn evicted_retirement_fallback_budget_and_action_flush() {
         "evicted retirement must prevent old manifests from resurrecting deleted packs"
     );
 
-    // 4. Budget exhaustion in `lookup_evicted_with_budget` (#3609) returns an error when the scan
-    //    budget is too small to exhaust the corpus for an unresolved digest.
+    // 4. Budget exhaustion & resumable cursor in `lookup_evicted_with_budget` (#3609, #3625):
+    //    with `max_manifests = 1` across 3 manifests, an absent digest returns an error, AND
+    //    repeated calls for `b2` (which lives in manifest 3, the oldest-cursor's third step)
+    //    advance the cursor and discover `b2` instead of repeating manifest 1 forever!
     let absent = noise(223, 512);
-    let wanted = HashSet::from([digest(&absent).sha]);
+    let wanted_absent = HashSet::from([digest(&absent)]);
     let empty_exclude = HashSet::new();
     let tiny_budget = remote::EvictedBudget {
         deadline: Duration::from_secs(5),
@@ -2017,25 +2092,62 @@ async fn evicted_retirement_fallback_budget_and_action_flush() {
         max_packs: 1,
         max_seen_packs: 8,
     };
-    let (found, err) =
-        remote::lookup_evicted_with_budget(&reader2.cas, &wanted, &empty_exclude, tiny_budget)
-            .await;
+    let (found, err) = remote::lookup_evicted_with_budget(
+        &reader2.cas,
+        &wanted_absent,
+        &empty_exclude,
+        tiny_budget,
+    )
+    .await;
     assert!(found.is_empty());
     assert!(
         err.is_some(),
         "exhausting evicted-scan budget with unresolved digests must return an error"
     );
 
-    // 5. `PutActionResult` + `Flush` with `outputs.len() > index_entries` on a peerless host
-    //    (#3611): put 2 fresh durable outputs `o1` & `o2`, then publish an action referencing BOTH
-    //    on a fresh peerless node with `index_entries = 1` and verify `Flush` succeeds!
+    // Resumable cursor (#3625): give enough page budget to list day + 1 manifest page, but cap
+    // `max_manifests = 1`; searching for `b2` (which is in the 3rd manifest) across at most 4
+    // retries must advance the cursor and find `b2`!
+    let cursor_node = cluster.node("cursor_node", tiny.clone(), false);
+    cursor_node.cas.indexed().await;
+    // Evict `b2` from `cursor_node`'s 1-entry index by learning a dummy digest.
+    let d_dummy = noise(229, 128);
+    cursor_node.put(&[&d_dummy]).await;
+    let wanted_b2 = HashSet::from([digest(&b2)]);
+    let step_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 1,
+        max_packs: 1,
+        max_seen_packs: 64,
+    };
+    let mut found_b2 = false;
+    for _ in 0..4 {
+        let (found, _err) = remote::lookup_evicted_with_budget(
+            &cursor_node.cas,
+            &wanted_b2,
+            &empty_exclude,
+            step_budget,
+        )
+        .await;
+        if found.contains_key(&digest(&b2)) {
+            found_b2 = true;
+            break;
+        }
+    }
+    assert!(found_b2, "resumable evicted cursor must advance past earlier manifests to find b2");
+
+    // 5. `PutActionResult` + `Flush` with `outputs.len() > index_entries` on a peerless host:
+    //    (a) already-durable outputs (#3611), AND
+    //    (b) local-only UNFLUSHED outputs uploaded AFTER admission (#3620)!
     let o1 = noise(224, 1024);
     let o2 = noise(225, 1024);
     writer.put(&[&o1]).await;
     writer.flush().await;
     writer.put(&[&o2]).await;
     writer.flush().await;
-    let action_node = cluster.node("action_node", tiny, false);
+    let action_node = cluster.node("action_node", tiny.clone(), false);
     action_node.cas.indexed().await;
     assert!(action_node.cas.index_has_evictions());
     let action_sha = format::sha256(b"action-with-two-evicted-outputs");
@@ -2043,10 +2155,46 @@ async fn evicted_retirement_fallback_budget_and_action_flush() {
         .cas
         .put_action(action_sha, b"ok-result".to_vec(), &[digest(&o1), digest(&o2)])
         .await
-        .expect("put_action must admit outputs exceeding index_entries");
+        .expect("put_action must admit durable outputs exceeding index_entries");
     action_node.flush().await;
     let got = action_node.cas.get_action(action_sha).await.unwrap().expect("action must persist");
     assert_eq!(got.result, b"ok-result");
+
+    // (b) Unflushed local-only outputs admitted BEFORE upload on a peerless host with
+    //     `index_entries = 1` (#3620): `confirm_remote` attaches each uploaded output directly
+    //     onto the queued action so `Flush` succeeds rather than timing out on `action_patience`.
+    let action_post = cluster.node(
+        "action_post_upload",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            pack_bytes: 512,
+            action_patience: Duration::from_secs(3),
+            ..settings()
+        },
+        false,
+    );
+    let u1 = noise(226, 1024);
+    let u2 = noise(227, 1024);
+    action_post.put(&[&u1]).await;
+    action_post.put(&[&u2]).await;
+    assert!(action_post.cas.index_has_evictions());
+    let action_sha2 = format::sha256(b"action-with-two-unflushed-outputs");
+    action_post
+        .cas
+        .put_action(action_sha2, b"post-upload-ok".to_vec(), &[digest(&u1), digest(&u2)])
+        .await
+        .expect("put_action must admit unflushed local outputs exceeding index_entries");
+    action_post.flush().await;
+    let got2 = action_post
+        .cas
+        .get_action(action_sha2)
+        .await
+        .unwrap()
+        .expect("post-upload action persists");
+    assert_eq!(got2.result, b"post-upload-ok");
 }
 
 /// Review 562 #3612: a peer holding local-only blobs with `memory_bytes = 0` and `index_entries = 1`

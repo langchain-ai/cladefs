@@ -132,6 +132,11 @@ struct Progress {
     /// distinct SHA in `unindex_outputs`, and O(1) entry lookup in `retire` (review 554
     /// #3575/#3578, review 556 #3585).
     by_sha: HashMap<Sha, HashMap<u64, Vec<usize>>>,
+    /// Inverted index mapping each unplaced non-intrinsic output `Sha` (`output.at.is_none()`) to
+    /// `entry_id -> output indices` across `pending` and `waiting` so [`Uploads::confirm_output`]
+    /// attaches durable bucket coordinates directly in O(1) even when `index_entries` evicts
+    /// earlier outputs before the action's last output uploads (review 563 #3620).
+    unplaced_by_sha: HashMap<Sha, HashMap<u64, Vec<usize>>>,
 }
 
 impl Progress {
@@ -139,18 +144,30 @@ impl Progress {
         for (idx, output) in kept.outputs.iter().enumerate() {
             if output.at.is_some() {
                 self.by_sha.entry(output.sha).or_default().entry(id).or_default().push(idx);
+            } else if !Digest::of_output(output).intrinsic() {
+                self.unplaced_by_sha
+                    .entry(output.sha)
+                    .or_default()
+                    .entry(id)
+                    .or_default()
+                    .push(idx);
             }
         }
     }
 
     fn unindex_outputs(&mut self, id: u64, kept: &ActionResult) {
         for output in &kept.outputs {
-            if output.at.is_some()
-                && let Some(by_entry) = self.by_sha.get_mut(&output.sha)
+            if let Some(by_entry) = self.by_sha.get_mut(&output.sha)
                 && by_entry.remove(&id).is_some()
                 && by_entry.is_empty()
             {
                 self.by_sha.remove(&output.sha);
+            }
+            if let Some(by_entry) = self.unplaced_by_sha.get_mut(&output.sha)
+                && by_entry.remove(&id).is_some()
+                && by_entry.is_empty()
+            {
+                self.unplaced_by_sha.remove(&output.sha);
             }
         }
     }
@@ -375,6 +392,7 @@ impl Uploads {
         let Some(mut by_entry) = progress.by_sha.remove(sha) else {
             return;
         };
+        let mut newly_unplaced: Vec<(u64, Vec<usize>)> = Vec::new();
         by_entry.retain(|&entry_id, indices| {
             let kept = if let Some(kept) = progress.pending.get_mut(&entry_id) {
                 kept
@@ -400,16 +418,83 @@ impl Uploads {
             });
             if !matched.is_empty() {
                 let kept_mut = Arc::make_mut(kept);
+                let mut unplaced_idxs = Vec::new();
                 for idx in matched {
                     if let Some(output) = kept_mut.outputs.get_mut(idx) {
                         output.at = None;
+                        if !Digest::of_output(output).intrinsic() {
+                            unplaced_idxs.push(idx);
+                        }
                     }
+                }
+                if !unplaced_idxs.is_empty() {
+                    newly_unplaced.push((entry_id, unplaced_idxs));
                 }
             }
             !indices.is_empty()
         });
         if !by_entry.is_empty() {
             progress.by_sha.insert(*sha, by_entry);
+        }
+        for (entry_id, idxs) in newly_unplaced {
+            progress
+                .unplaced_by_sha
+                .entry(*sha)
+                .or_default()
+                .entry(entry_id)
+                .or_default()
+                .extend(idxs);
+        }
+    }
+
+    /// Attaches a confirmed durable bucket coordinate `remote` to every queued or in-flight
+    /// admission output waiting on `sha` with matching length, indexing it in `by_sha` so any
+    /// subsequent retirement still strips it atomically (called under strict
+    /// `index -> retired -> progress` lock order; review 563 #3620).
+    pub(crate) fn confirm_output(&self, sha: &Sha, remote: &Remote) {
+        let mut progress = self.progress.lock().unwrap();
+        let Some(mut by_entry) = progress.unplaced_by_sha.remove(sha) else {
+            return;
+        };
+        let mut newly_placed: Vec<(u64, Vec<usize>)> = Vec::new();
+        by_entry.retain(|&entry_id, indices| {
+            let kept = if let Some(kept) = progress.pending.get_mut(&entry_id) {
+                kept
+            } else if let Some(waiting) = progress.waiting.get_mut(&entry_id) {
+                &mut waiting.kept
+            } else {
+                return false;
+            };
+            let mut matched = Vec::new();
+            indices.retain(|&idx| {
+                let can_place = kept.outputs.get(idx).is_some_and(|output| {
+                    output.sha == *sha
+                        && output.at.is_none()
+                        && output.size == remote.stored.raw_len
+                });
+                if can_place {
+                    matched.push(idx);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !matched.is_empty() {
+                let kept_mut = Arc::make_mut(kept);
+                for &idx in &matched {
+                    if let Some(output) = kept_mut.outputs.get_mut(idx) {
+                        output.at = Some((Arc::clone(&remote.key), remote.stored));
+                    }
+                }
+                newly_placed.push((entry_id, matched));
+            }
+            !indices.is_empty()
+        });
+        if !by_entry.is_empty() {
+            progress.unplaced_by_sha.insert(*sha, by_entry);
+        }
+        for (entry_id, idxs) in newly_placed {
+            progress.by_sha.entry(*sha).or_default().entry(entry_id).or_default().extend(idxs);
         }
     }
 
@@ -969,6 +1054,20 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             // What their owners say is noted in the index as hints (`Cas::locate`), then read.
             cas.locate(unknown.iter().map(|digest| digest.sha).collect()).await;
             cas.check_hints(&unknown).await;
+            if cas.index_has_evictions() {
+                let still_unknown: HashSet<Digest> = waiting
+                    .iter()
+                    .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
+                    .collect();
+                if !still_unknown.is_empty() {
+                    let empty_exclude = HashSet::new();
+                    let (recovered, _) =
+                        super::remote::lookup_evicted(cas, &still_unknown, &empty_exclude).await;
+                    for (digest, remote) in recovered {
+                        cas.attach_waiting_output(digest.sha, remote);
+                    }
+                }
+            }
         }
     }
     for (entry_id, seq, action, _, since) in waiting {

@@ -147,11 +147,21 @@ pub(crate) struct Refresher {
     /// Serializes bounded on-demand coordinate recovery scans after index eviction so concurrent
     /// miss storms cannot launch unbounded parallel full-bucket scans (boards 15954, 15979).
     evicted_gate: Semaphore,
+    /// Resumable `(day_prefix, after_key)` Phase 1 manifest scan cursor preserved across
+    /// budget-exhausted `lookup_evicted` retries so busy days with more manifests than
+    /// `max_manifests` advance past the oldest pages instead of repeating them forever (review 563
+    /// #3625). Accessed only while holding `evicted_gate`.
+    evicted_cursor: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl Refresher {
     pub(crate) fn new() -> Self {
-        Self { state: Mutex::default(), kick: Notify::new(), evicted_gate: Semaphore::new(1) }
+        Self {
+            state: Mutex::default(),
+            kick: Notify::new(),
+            evicted_gate: Semaphore::new(1),
+            evicted_cursor: Mutex::default(),
+        }
     }
 
     /// Requests a linearizable on-demand refresh of unseen `_cas/index/` manifests (today +
@@ -265,6 +275,7 @@ pub(crate) async fn read(
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => {
             log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
+            cas.retire_pack(&remote.key);
             cas.retire(&digest.sha, remote);
             return Ok(None);
         }
@@ -278,6 +289,7 @@ pub(crate) async fn read(
                         "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
                         remote.key
                     );
+                    cas.retire_pack(&remote.key);
                     cas.retire(&digest.sha, remote);
                     return Ok(None);
                 }
@@ -692,28 +704,31 @@ const EVICTED_BUDGET: EvictedBudget = EvictedBudget {
 };
 
 /// Bounded, targeted on-demand coordinate recovery for digests that may have been evicted from the
-/// bounded in-memory digest index (boards 15954, 15979, review 562 #3607/#3608/#3609).
+/// bounded in-memory digest index (boards 15954, 15979, review 562 #3607/#3608/#3609, review 563
+/// #3622/#3625/#3627).
 ///
 /// Unlike incremental `read_manifests`/`read_unlisted_packs`, this paginates day prefixes
-/// newest-first with strict total wall-clock, page, object, and memory bounds, skips retired and
-/// already-tried coordinates (`exclude`), stops as soon as every requested digest is found, and
-/// returns only coordinates for `wanted` so unrelated entries never evict requested digests even
-/// when `wanted.len() > index_entries`.
+/// newest-first with strict total wall-clock, page, object, and memory bounds, persists a
+/// resumable manifest cursor across budget-exhausted retries so busy days advance through all
+/// pages, matches full `(sha, size)` `Digest` pairs so wrong-length entries never mask valid
+/// copies, skips retired and already-tried coordinates (`exclude`), stops as soon as every
+/// requested digest is found, and returns only coordinates for `wanted` so unrelated entries never
+/// evict requested digests even when `wanted.len() > index_entries`.
 pub(crate) async fn lookup_evicted(
     cas: &Cas,
-    wanted: &HashSet<Sha>,
+    wanted: &HashSet<Digest>,
     exclude: &HashSet<(Sha, Remote)>,
-) -> (HashMap<Sha, Remote>, Option<String>) {
+) -> (HashMap<Digest, Remote>, Option<String>) {
     lookup_evicted_with_budget(cas, wanted, exclude, EVICTED_BUDGET).await
 }
 
 pub(crate) async fn lookup_evicted_with_budget(
     cas: &Cas,
-    wanted: &HashSet<Sha>,
+    wanted: &HashSet<Digest>,
     exclude: &HashSet<(Sha, Remote)>,
     budget: EvictedBudget,
-) -> (HashMap<Sha, Remote>, Option<String>) {
-    let mut found: HashMap<Sha, Remote> = HashMap::new();
+) -> (HashMap<Digest, Remote>, Option<String>) {
+    let mut found: HashMap<Digest, Remote> = HashMap::new();
     if wanted.is_empty() {
         return (found, None);
     }
@@ -737,11 +752,14 @@ pub(crate) async fn lookup_evicted_with_budget(
     // warmed some or all of `wanted`.
     {
         let index = cas.index.lock().unwrap();
-        for &sha in wanted {
-            if let Some(remote) = index.peek(&sha).and_then(|entry| entry.remote.clone())
-                && acceptable(&sha, &remote)
+        for &digest in wanted {
+            if let Some(remote) = index
+                .peek(&digest.sha)
+                .and_then(|entry| entry.remote.clone())
+                .filter(|remote| remote.stored.raw_len == digest.size)
+                && acceptable(&digest.sha, &remote)
             {
-                found.insert(sha, remote);
+                found.insert(digest, remote);
             }
         }
     }
@@ -832,7 +850,9 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
     }
 
-    // Phase 1: stream manifests day-by-day (newest day first), page-by-page, within total bounds.
+    // Phase 1: stream manifests day-by-day (newest day first), page-by-page, resuming from any
+    // saved cursor on busy days so repeated retries advance through every page (review 563 #3625).
+    let saved_cursor = cas.refresher.evicted_cursor.lock().unwrap().clone();
     let manifest_days = list_day_prefixes(
         cas,
         &cas.settings.manifests(),
@@ -844,13 +864,45 @@ pub(crate) async fn lookup_evicted_with_budget(
     )
     .await;
 
-    'manifest_days: for day_prefix in manifest_days {
+    // Build ordered scan segments: `(day_prefix, start_after, stop_after_key)`.
+    let (started_from_cursor, segments): (bool, Vec<(String, Option<String>, Option<String>)>) =
+        match saved_cursor {
+            Some((resume_day, resume_after))
+                if manifest_days.iter().any(|day| day == &resume_day) =>
+            {
+                let pos = manifest_days.iter().position(|day| day == &resume_day).unwrap();
+                let mut segs = Vec::with_capacity(manifest_days.len() + 1);
+                segs.push((manifest_days[pos].clone(), resume_after.clone(), None));
+                for day in &manifest_days[pos + 1..] {
+                    segs.push((day.clone(), None, None));
+                }
+                // Wrap around to cover newer days and the earlier part of `resume_day` if budget
+                // permits; if budget exhausts before finishing the wrap, `budget_exhausted` stays
+                // true so we never falsely report `NOT_FOUND`.
+                for day in &manifest_days[..pos] {
+                    segs.push((day.clone(), None, None));
+                }
+                if resume_after.is_some() {
+                    segs.push((manifest_days[pos].clone(), None, resume_after));
+                }
+                (true, segs)
+            }
+            _ => (false, manifest_days.into_iter().map(|day| (day, None, None)).collect()),
+        };
+
+    let mut next_cursor: Option<(String, Option<String>)> = None;
+
+    'manifest_days: for (day_prefix, mut after, stop_after) in segments {
         if found.len() == wanted.len() || budget_exhausted {
             break;
         }
-        let mut after: Option<String> = None;
         loop {
             if found.len() == wanted.len() || budget_exhausted {
+                break 'manifest_days;
+            }
+            if manifests_read >= budget.max_manifests {
+                budget_exhausted = true;
+                next_cursor = Some((day_prefix.clone(), after.clone()));
                 break 'manifest_days;
             }
             let Some(listing) = list_page(
@@ -865,20 +917,35 @@ pub(crate) async fn lookup_evicted_with_budget(
             )
             .await
             else {
+                if budget_exhausted {
+                    next_cursor = Some((day_prefix.clone(), after.clone()));
+                }
                 break 'manifest_days;
             };
-            let mut keys: Vec<String> = listing
-                .objects
-                .into_iter()
-                .map(|meta| meta.key)
-                .filter(|key| key.ends_with(".idx"))
-                .collect();
-            // Newest-first within the bounded page.
-            keys.reverse();
+            let mut hit_stop = false;
+            let mut keys: Vec<String> = Vec::new();
+            for meta in listing.objects {
+                if let Some(stop) = &stop_after
+                    && meta.key.as_str() > stop.as_str()
+                {
+                    hit_stop = true;
+                    break;
+                }
+                if meta.key.ends_with(".idx") {
+                    keys.push(meta.key);
+                }
+            }
             let room = budget.max_manifests.saturating_sub(manifests_read);
-            if keys.len() > room {
+            let truncated = keys.len() > room;
+            if truncated {
+                // Keep ascending order when truncating mid-page so the saved cursor advances
+                // strictly past the exact last key read with zero skipped manifests (#3625).
                 keys.truncate(room);
                 budget_exhausted = true;
+                next_cursor = Some((day_prefix.clone(), keys.last().cloned().or(after.clone())));
+            } else {
+                // Entire page fits in budget: check newest-first deterministically (#3608, #3627).
+                keys.reverse();
             }
             for batch in keys.chunks(MANIFEST_READS_AT_ONCE) {
                 if found.len() == wanted.len() {
@@ -887,6 +954,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 let left = remaining();
                 if left.is_zero() {
                     budget_exhausted = true;
+                    next_cursor.get_or_insert_with(|| (day_prefix.clone(), after.clone()));
                     break 'manifest_days;
                 }
                 manifests_read += batch.len();
@@ -896,7 +964,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                             read_bounded_within(cas, &key, format::MAX_MANIFEST_BYTES, left).await;
                         (key, res)
                     })
-                    .buffer_unordered(MANIFEST_READS_AT_ONCE);
+                    .buffered(MANIFEST_READS_AT_ONCE);
                 while let Some((key, res)) = reads.next().await {
                     match res {
                         Ok(Some(bytes)) => {
@@ -907,11 +975,14 @@ pub(crate) async fn lookup_evicted_with_budget(
                                             seen_packs.insert(Arc::clone(&pack_key));
                                         }
                                         for (sha, stored) in table.entries {
-                                            if wanted.contains(&sha) && !found.contains_key(&sha) {
+                                            let digest = Digest { sha, size: stored.raw_len };
+                                            if wanted.contains(&digest)
+                                                && !found.contains_key(&digest)
+                                            {
                                                 let remote =
                                                     Remote { key: Arc::clone(&pack_key), stored };
                                                 if acceptable(&sha, &remote) {
-                                                    found.insert(sha, remote);
+                                                    found.insert(digest, remote);
                                                 }
                                             }
                                         }
@@ -934,14 +1005,29 @@ pub(crate) async fn lookup_evicted_with_budget(
                     }
                 }
             }
+            if hit_stop {
+                break;
+            }
             match listing.next {
                 Some(next) if !budget_exhausted => after = Some(next),
-                Some(_) => {
+                Some(next) => {
                     budget_exhausted = true;
+                    next_cursor.get_or_insert_with(|| (day_prefix.clone(), Some(next)));
                     break 'manifest_days;
                 }
                 None => break,
             }
+        }
+    }
+
+    // Update resumable Phase 1 cursor: preserve progress when budget stopped mid-scan; clear once
+    // all wanted digests are found or the entire manifest corpus has been swept.
+    {
+        let mut cursor = cas.refresher.evicted_cursor.lock().unwrap();
+        if budget_exhausted && found.len() < wanted.len() {
+            *cursor = next_cursor;
+        } else if started_from_cursor || !budget_exhausted {
+            *cursor = None;
         }
     }
 
@@ -1015,15 +1101,16 @@ pub(crate) async fn lookup_evicted_with_budget(
                             let table = read_table_within(cas, &key, size, left).await;
                             (key, table)
                         })
-                        .buffer_unordered(READS_AT_ONCE);
+                        .buffered(READS_AT_ONCE);
                     while let Some((key, table)) = reads.next().await {
                         match table {
                             Ok(table) => {
                                 for (sha, stored) in table.entries {
-                                    if wanted.contains(&sha) && !found.contains_key(&sha) {
+                                    let digest = Digest { sha, size: stored.raw_len };
+                                    if wanted.contains(&digest) && !found.contains_key(&digest) {
                                         let remote = Remote { key: Arc::clone(&key), stored };
                                         if acceptable(&sha, &remote) {
-                                            found.insert(sha, remote);
+                                            found.insert(digest, remote);
                                         }
                                     }
                                 }

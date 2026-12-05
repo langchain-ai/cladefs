@@ -636,17 +636,42 @@ fn admitted(cas: &Cas, asker: Option<&proto::CasAsker>) -> Result<Arc<str>, Stat
 }
 
 /// Serves a peer's `CasRead`: the blobs asked this host holds, checked, [`MOST_BYTES`] of them at
-/// most.
+/// most. Uses ONE batched off-worker local pack scan per request when the bounded digest index has
+/// evictions (review 562 #3612, review 563 #3626).
 pub(crate) async fn serve_read(
     cas: &Arc<Cas>,
     request: proto::CasReadRequest,
 ) -> Result<proto::CasReadResponse, Status> {
     admitted(cas, request.asker.as_ref())?;
     let shas = digests(&request.digests)?;
+    let local_fallback = if cas.index_has_evictions() {
+        let missed: HashSet<Sha> = shas.iter().copied().filter(|sha| !cas.holds(sha)).collect();
+        if missed.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let hits = local_cell::upload::blocking(|| {
+                cas.store.lookup_local_batch(&missed, &cas.settings)
+            });
+            for (&sha, &(pack, stored, own, ref remote_key)) in &hits {
+                cas.place(sha, stored.raw_len, pack, stored, own);
+                if let Some(key) = remote_key {
+                    cas.learn_remote(sha, Remote { key: Arc::clone(key), stored });
+                }
+            }
+            hits
+        }
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut blobs = Vec::new();
     let mut bytes = 0u64;
     for sha in shas {
-        let Some(blob) = cas.held(&sha).await else { continue };
+        let fallback = local_fallback.get(&sha).map(|&(pack, stored, own, _)| super::Local {
+            pack,
+            stored,
+            own,
+        });
+        let Some(blob) = cas.held_with(&sha, fallback).await else { continue };
         let more = blob.len() as u64;
         if bytes.saturating_add(more) > MOST_BYTES {
             break;
@@ -677,7 +702,9 @@ pub(crate) fn serve_locate(
             .filter(|sha| cas.located_here(sha).is_none() || !cas.holds(sha))
             .collect();
         if !missed.is_empty() {
-            local_fallback = cas.store.lookup_local_batch(&missed, &cas.settings);
+            local_fallback = local_cell::upload::blocking(|| {
+                cas.store.lookup_local_batch(&missed, &cas.settings)
+            });
         }
     }
     let mut locations = Vec::new();
