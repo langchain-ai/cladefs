@@ -2425,6 +2425,291 @@ mod imp {
         }
     }
 
+    struct RetiredPieceCfg<'a> {
+        rt: &'a tokio::runtime::Runtime,
+        control_sock: &'a Path,
+        vms_sock: &'a Path,
+        mem_cell: cladefs::CellId,
+        disk_cell: cladefs::CellId,
+        mem_bytes: u64,
+        window_bytes: u64,
+        ps: u64,
+        pages_per_node: usize,
+        seed: u64,
+        disk_tag: u64,
+        total_faults: &'a std::sync::atomic::AtomicU64,
+        total_commits: &'a std::sync::atomic::AtomicU64,
+        total_reclaims: &'a std::sync::atomic::AtomicU64,
+    }
+
+    /// Drives the exact `BlockDevice` compaction + extent retirement + arena slab eviction
+    /// sequence needed to hit `fdisk_retired_piece_recovered` (board 15793) on an unmodified
+    /// `F_DISK` sibling page while strictly verifying every page byte-for-byte:
+    ///
+    /// 1. Seed 20 contiguous pages (`0..20`, > `MAX_JOURNAL_BLOCKS_PER_ENTRY = 16`) in Node 0
+    ///    as one tree extent `E1`, while ensuring `guard_page` (page 20) is zeroed in `blocks`.
+    /// 2. Open a fresh `ServeMemory` + `F_DISK` session and read page 0 so Node 0 is mapped as
+    ///    `Entry::File(E1)` (`nodes.contains_key(&0) == true`) with clean file-backed PTEs for
+    ///    pages 0 and 1.
+    /// 3. Dirty `guard_page` (page 20, inside Node 0's `Entry::Zeros` tail) without committing it
+    ///    so `reclaim_disk_private` classifies Node 0 as modified and keeps Node 0 mapped with
+    ///    its stale `region.pieces` entry pointing at `E1`.
+    /// 4. Overwrite pages `2..20` (18 pages > 16, leaving 2/20 live: `2 * sparse_denom(8) < 20`)
+    ///    across 38 synchronous local `UNMAP` (on an unused lazy page) + `COMMIT_DIRTY` commits,
+    ///    bypassing async coalescing and S3 uploads while pushing `E1` past `DYING_KEPT = 64` so
+    ///    `OpenCell::free(E1)` sets `CachedExtent::retired = true`.
+    /// 5. Evict `E1`'s listed arena slab via `ShrinkMemory(0)` (punching the arena memfd hole and
+    ///    zapping clean `MAP_PRIVATE` PTEs for pages 0 and 1).
+    /// 6. Fault unmodified sibling pages 1 and 0 on still-mapped Node 0 (triggering
+    ///    `admit_or_defer_read_backing_page` / `install_backing_page_sync` ->
+    ///    `fdisk_retired_piece_recovered`) and verify all 21 pages byte-for-byte.
+    fn run_retired_piece_recovery(cfg: &RetiredPieceCfg<'_>) -> Result<bool> {
+        use cladefs::extent_requests::protocol as doc4;
+        use std::sync::atomic::Ordering;
+
+        const SEED_PAGES: usize = 20;
+        const KEEP_PAGES: usize = 2;
+        const GUARD_PAGE: u64 = SEED_PAGES as u64;
+        const COMPACT_ITERS: u64 = 38;
+
+        if cfg.pages_per_node <= (GUARD_PAGE as usize) + 1 {
+            return Ok(false);
+        }
+
+        let ps = cfg.ps;
+        let mut page_buf = vec![0u8; ps as usize];
+        let mut expected_seeds = [0u64; SEED_PAGES];
+        for (p, slot) in expected_seeds.iter_mut().enumerate() {
+            *slot = cfg.seed.wrapping_add(600_000).wrapping_add(p as u64);
+        }
+
+        // Step 1: Seed pages `0..SEED_PAGES` as a single 20-page tree extent `E1` and ensure
+        // `GUARD_PAGE` is discarded (zeros) in `BlockDevice`.
+        let Ok((mut seed_sess, _seed_persisted_rx, _seed_cq_rx)) = StressSession::open(
+            cfg.rt,
+            cfg.control_sock,
+            cfg.vms_sock,
+            cfg.mem_cell,
+            Some(cfg.disk_cell),
+            cfg.mem_bytes,
+            cfg.window_bytes,
+            "rs",
+            cfg.seed.wrapping_add(10),
+        ) else {
+            return Ok(false);
+        };
+        let disk_total_pages = (seed_sess.disk_size / ps) as usize;
+        if !seed_sess.vmm.has_uffd()
+            || disk_total_pages <= (GUARD_PAGE as usize) + 1
+            || seed_sess.disk_stream.is_none()
+        {
+            seed_sess.close();
+            return Ok(false);
+        }
+        let Some((seed_disk_ptr, _)) = seed_sess.vmm.regions.get(1).copied() else {
+            seed_sess.close();
+            return Ok(false);
+        };
+        for (p, &pseed) in expected_seeds.iter().enumerate() {
+            fill_page(&mut page_buf, p as u64, pseed, cfg.disk_tag);
+            if write_mapped_page(seed_disk_ptr, seed_sess.disk_size, p as u64, ps, &page_buf)
+                .is_err()
+            {
+                seed_sess.close();
+                return Ok(false);
+            }
+        }
+        let mut seed_ok = false;
+        if let Some(ref mut gs) = seed_sess.disk_stream {
+            let mut guard_unmap = [0u8; 16];
+            guard_unmap[0..8].copy_from_slice(&(GUARD_PAGE * ps).to_le_bytes());
+            guard_unmap[8..16].copy_from_slice(&ps.to_le_bytes());
+            let ureq = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_UNMAP, 0, 500, &guard_unmap, &[]);
+            let creq = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_COMMIT, 0, 501, &[0u8; 8], &[]);
+            if fdisk_send(gs, 500, &ureq, 8).is_ok()
+                && matches!(fdisk_recv(gs), Ok((_, _, 0)))
+                && fdisk_send(gs, 501, &creq, 8).is_ok()
+                && matches!(fdisk_recv(gs), Ok((_, _, 0)))
+            {
+                cfg.total_commits.fetch_add(1, Ordering::Relaxed);
+                seed_ok = true;
+            }
+        }
+        let seed_gone = seed_sess.daemon_gone.load(Ordering::Acquire);
+        seed_sess.close();
+        if !seed_ok || seed_gone {
+            return Ok(false);
+        }
+
+        // Step 2: Open a fresh session so Node 0 starts as `Entry::Lazy`, then read page 0 to
+        // map Node 0 as `Entry::File(E1)` while leaving pages 0 and 1 clean/unmodified.
+        let Ok((mut rec_sess, _rec_persisted_rx, _rec_cq_rx)) = StressSession::open(
+            cfg.rt,
+            cfg.control_sock,
+            cfg.vms_sock,
+            cfg.mem_cell,
+            Some(cfg.disk_cell),
+            cfg.mem_bytes,
+            cfg.window_bytes,
+            "rr",
+            cfg.seed.wrapping_add(11),
+        ) else {
+            return Ok(false);
+        };
+        let Some((disk_ptr, _)) = rec_sess.vmm.regions.get(1).copied() else {
+            rec_sess.close();
+            return Ok(false);
+        };
+        let disk_size = rec_sess.disk_size;
+        let got0 = match read_mapped_page(disk_ptr, disk_size, 0, ps) {
+            Ok(b) => b,
+            Err(_) => {
+                rec_sess.close();
+                return Ok(false);
+            }
+        };
+        if let Err(err) = verify_page(&got0, 0, expected_seeds[0], cfg.disk_tag) {
+            report_uffd_corrupt(&format!("retired-piece pre-compaction page 0 mismatch: {err}"));
+        }
+        cfg.total_faults.fetch_add(1, Ordering::Relaxed);
+
+        // Step 3: Write `GUARD_PAGE` (page 20 in Node 0's `Entry::Zeros` tail) without ever
+        // including it in `COMMIT_DIRTY` runs, keeping Node 0 pinned against `reclaim_disk_private`.
+        let guard_seed = cfg.seed ^ 0x5A5A_A5A5_0000_0020;
+        fill_page(&mut page_buf, GUARD_PAGE, guard_seed, cfg.disk_tag);
+        if write_mapped_page(disk_ptr, disk_size, GUARD_PAGE, ps, &page_buf).is_err() {
+            rec_sess.close();
+            return Ok(false);
+        }
+
+        // Step 4: Overwrite pages `KEEP_PAGES..SEED_PAGES` (18 pages > 16) across `COMPACT_ITERS`
+        // synchronous local commits (`UNMAP` on an unused lazy page + `COMMIT_DIRTY` on `2..20`),
+        // driving sparse compaction of `E1` and pushing `E1` past `DYING_KEPT = 64` so
+        // `OpenCell::free(E1)` marks `E1.retired = true`.
+        let unmap_page = if disk_total_pages > cfg.pages_per_node {
+            cfg.pages_per_node as u64
+        } else {
+            (GUARD_PAGE + 1).min((disk_total_pages - 1) as u64)
+        };
+        let mut unmap_args = [0u8; 16];
+        unmap_args[0..8].copy_from_slice(&(unmap_page * ps).to_le_bytes());
+        unmap_args[8..16].copy_from_slice(&ps.to_le_bytes());
+
+        let mut dirty_runs = Vec::with_capacity(16);
+        dirty_runs.extend_from_slice(&((KEEP_PAGES as u64) * ps).to_le_bytes());
+        dirty_runs.extend_from_slice(&(((SEED_PAGES - KEEP_PAGES) as u64) * ps).to_le_bytes());
+
+        let mut compacted = true;
+        for iter in 0..COMPACT_ITERS {
+            if rec_sess.daemon_gone.load(Ordering::Acquire) {
+                compacted = false;
+                break;
+            }
+            for (p, slot) in expected_seeds.iter_mut().enumerate().skip(KEEP_PAGES) {
+                let pseed = cfg
+                    .seed
+                    .wrapping_add(700_000)
+                    .wrapping_add(iter.wrapping_mul(64))
+                    .wrapping_add(p as u64);
+                fill_page(&mut page_buf, p as u64, pseed, cfg.disk_tag);
+                if write_mapped_page(disk_ptr, disk_size, p as u64, ps, &page_buf).is_err() {
+                    compacted = false;
+                    break;
+                }
+                *slot = pseed;
+            }
+            if !compacted {
+                break;
+            }
+            let Some(ref mut gs) = rec_sess.disk_stream else {
+                compacted = false;
+                break;
+            };
+            let u_id = 1_000 + iter * 2;
+            let c_id = u_id + 1;
+            let ureq = fdisk_doc4_req(doc4::VIRTIO_EXTENT_T_UNMAP, 0, u_id, &unmap_args, &[]);
+            let creq = fdisk_doc4_req(
+                doc4::VIRTIO_EXTENT_T_COMMIT,
+                doc4::VIRTIO_EXTENT_COMMIT_DIRTY,
+                c_id,
+                &[0u8; 8],
+                &dirty_runs,
+            );
+            if fdisk_send(gs, u_id, &ureq, 8).is_err()
+                || !matches!(fdisk_recv(gs), Ok((_, _, 0)))
+                || fdisk_send(gs, c_id, &creq, 8).is_err()
+                || !matches!(fdisk_recv(gs), Ok((_, _, 0)))
+            {
+                compacted = false;
+                break;
+            }
+            cfg.total_commits.fetch_add(1, Ordering::Relaxed);
+        }
+        if !compacted || rec_sess.daemon_gone.load(Ordering::Acquire) {
+            rec_sess.close();
+            return Ok(false);
+        }
+
+        // Step 5: Evict `E1`'s listed arena slab via `ShrinkMemory(0)`, punching the arena memfd
+        // hole and zapping the clean `MAP_PRIVATE` PTEs of pages 0 and 1 in Node 0.
+        if shrink_memory_once(cfg.rt, cfg.control_sock).is_err()
+            || rec_sess.daemon_gone.load(Ordering::Acquire)
+        {
+            rec_sess.close();
+            return Ok(false);
+        }
+        bucket_cell::buggify::probe("uffd_vq_reclaims");
+        cfg.total_reclaims.fetch_add(1, Ordering::Relaxed);
+
+        // Step 6: Fault unmodified sibling pages 1 and 0 on still-mapped Node 0 (triggering
+        // `fdisk_retired_piece_recovered`) and strictly verify all 21 pages byte-for-byte.
+        for &p in &[1usize, 0usize] {
+            let got = match read_mapped_page(disk_ptr, disk_size, p as u64, ps) {
+                Ok(b) => b,
+                Err(_) => {
+                    rec_sess.close();
+                    return Ok(false);
+                }
+            };
+            if let Err(err) = verify_page(&got, p as u64, expected_seeds[p], cfg.disk_tag) {
+                report_uffd_corrupt(&format!(
+                    "retired-piece recovery mismatch on unmodified sibling page={p}: {err}"
+                ));
+            }
+            bucket_cell::buggify::probe("uffd_vq_faults");
+            cfg.total_faults.fetch_add(1, Ordering::Relaxed);
+        }
+        for (p, &pseed) in expected_seeds.iter().enumerate().skip(KEEP_PAGES) {
+            let got = match read_mapped_page(disk_ptr, disk_size, p as u64, ps) {
+                Ok(b) => b,
+                Err(_) => {
+                    rec_sess.close();
+                    return Ok(false);
+                }
+            };
+            if let Err(err) = verify_page(&got, p as u64, pseed, cfg.disk_tag) {
+                report_uffd_corrupt(&format!(
+                    "retired-piece recovery mismatch on overwritten page={p}: {err}"
+                ));
+            }
+        }
+        let got_guard = match read_mapped_page(disk_ptr, disk_size, GUARD_PAGE, ps) {
+            Ok(b) => b,
+            Err(_) => {
+                rec_sess.close();
+                return Ok(false);
+            }
+        };
+        if let Err(err) = verify_page(&got_guard, GUARD_PAGE, guard_seed, cfg.disk_tag) {
+            report_uffd_corrupt(&format!(
+                "retired-piece recovery mismatch on guard page={GUARD_PAGE}: {err}"
+            ));
+        }
+
+        rec_sess.close();
+        Ok(true)
+    }
+
     fn cmd_commit_vq_stress(args: &[String]) -> Result<()> {
         use cladefs::extent_requests::protocol as doc4;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -3172,6 +3457,30 @@ mod imp {
             reopened_verified = true;
         }
 
+        // Phase 2b: In `--reclaim-nodes` mode, deterministically drive `BlockDevice` sparse
+        // compaction + `DYING_KEPT` extent retirement + arena slab eviction + clean sibling page
+        // fault recovery (`fdisk_retired_piece_recovered`, board 15793) with byte-exact checks.
+        let retired_piece_verified = if reclaim_nodes > 0 && uffd_active && disk_active {
+            run_retired_piece_recovery(&RetiredPieceCfg {
+                rt: &rt,
+                control_sock: &control_sock,
+                vms_sock: &vms_sock,
+                mem_cell,
+                disk_cell,
+                mem_bytes,
+                window_bytes,
+                ps,
+                pages_per_node,
+                seed,
+                disk_tag,
+                total_faults: &total_faults,
+                total_commits: &total_commits,
+                total_reclaims: &total_reclaims,
+            })?
+        } else {
+            false
+        };
+
         // Phase 3: Mid-flight abrupt disconnect with an active F_COMMIT_VQ kick to exercise
         // `Vm::drop` -> `revoke_commit_queue` -> `quiesce_commit_queue_publish` without deadlock.
         if uffd_active
@@ -3212,8 +3521,9 @@ mod imp {
         bucket_cell::buggify::probe_max("uffd_vq_reclaims_max", r_cnt);
 
         println!(
-            "COMMIT_VQ_STRESS_OK cell={mem_cell} disk={disk_cell} uffd={uffd_active} rounds={rounds} threads={threads} faults={f_cnt} commits={c_cnt} reclaims={r_cnt} reopened_verified={}",
+            "COMMIT_VQ_STRESS_OK cell={mem_cell} disk={disk_cell} uffd={uffd_active} rounds={rounds} threads={threads} faults={f_cnt} commits={c_cnt} reclaims={r_cnt} reopened_verified={} retired_piece_verified={}",
             u8::from(reopened_verified),
+            u8::from(retired_piece_verified),
         );
         Ok(())
     }
