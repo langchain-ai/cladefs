@@ -2652,49 +2652,16 @@ impl<B: Bucket> Fetcher<B> {
             }
             // 1. Fetch peer-owned parts from their rendezvous owners (`PartCacheOnly`).
             //    Request `need_stored = true` so an unpacked RAM entry never bypasses disk
-            //    `PartCache` hydration (review 524 #3374).
+            //    `PartCache` hydration (review 524 #3374, review 528 #3398).
             for (part, owner) in peer_parts {
                 let stored = tail.part(key, part)?.stored;
-                let (flight, new, _, _reading) = self.join_kind(
-                    key,
-                    part,
-                    &tail,
-                    Priority::Ahead,
-                    Some(owner),
-                    true,
-                    false,
-                    false,
-                )?;
-                match land(flight).await? {
-                    FetchedPart::Data(fetched, source) => {
-                        if source == Source::Memory
-                            && !cache.holds(key, part)
-                            && let Fetched::Stored { bytes, verified, .. } = fetched
-                            && verified == stored
-                        {
-                            let cache_bg = cache.clone();
-                            let key_owned = key.to_owned();
-                            let raw_tail = tail.raw.clone();
-                            // Best-effort disk hydration from already-verified RAM bytes; errors
-                            // leave `cache.holds(key, part) == false` for accurate accounting.
-                            let _ = blocking(move || {
-                                cache_bg.keep_part_verified(
-                                    &key_owned, part, &bytes, &stored, &raw_tail,
-                                )
-                            });
-                        }
-                        if new && cache.holds(key, part) {
-                            total.parts += 1;
-                            total.bytes += stored.len;
-                            if source == Source::Peer {
-                                total.peer_parts += 1;
-                                total.peer_bytes += stored.len;
-                            } else if source == Source::Bucket {
-                                total.gets += 1;
-                            }
-                        }
-                    }
-                    FetchedPart::Gone => return Ok(total),
+                match self
+                    .hydrate_single_part(cache, key, part, &tail, stored, Some(owner), &mut total)
+                    .await?
+                {
+                    Some(Some(wait)) => skipped.push(wait),
+                    Some(None) => {}
+                    None => return Ok(total),
                 }
             }
             // 2. Group contiguous missing non-peer parts into coalesced bounded range GETs.
@@ -2726,45 +2693,14 @@ impl<B: Bucket> Fetcher<B> {
                 if run.len() == 1 {
                     let (part, stored) = run[0];
                     // Request `need_stored = true` so an unpacked RAM entry never bypasses disk
-                    // `PartCache` hydration (review 524 #3374).
-                    let (flight, new, _, _reading) = self.join_kind(
-                        key,
-                        part,
-                        &tail,
-                        Priority::Ahead,
-                        None,
-                        true,
-                        false,
-                        false,
-                    )?;
-                    match land(flight).await? {
-                        FetchedPart::Data(fetched, source) => {
-                            if source == Source::Memory
-                                && !cache.holds(key, part)
-                                && let Fetched::Stored { bytes, verified, .. } = fetched
-                                && verified == stored
-                            {
-                                let cache_bg = cache.clone();
-                                let key_owned = key.to_owned();
-                                let raw_tail = tail.raw.clone();
-                                // Best-effort disk hydration from already-verified RAM bytes;
-                                // errors leave `cache.holds(key, part) == false` for accurate
-                                // accounting.
-                                let _ = blocking(move || {
-                                    cache_bg.keep_part_verified(
-                                        &key_owned, part, &bytes, &stored, &raw_tail,
-                                    )
-                                });
-                            }
-                            if new && cache.holds(key, part) {
-                                total.parts += 1;
-                                total.bytes += stored.len;
-                                if source == Source::Bucket {
-                                    total.gets += 1;
-                                }
-                            }
-                        }
-                        FetchedPart::Gone => return Ok(total),
+                    // `PartCache` hydration (review 524 #3374, review 528 #3398).
+                    match self
+                        .hydrate_single_part(cache, key, part, &tail, stored, None, &mut total)
+                        .await?
+                    {
+                        Some(Some(wait)) => skipped.push(wait),
+                        Some(None) => {}
+                        None => return Ok(total),
                     }
                 } else {
                     let (hydrated, run_skipped) =
@@ -3310,6 +3246,66 @@ impl<B: Bucket> Fetcher<B> {
         }
         Ok((flight, new, claimed_demand, Reading { parts, id }))
     }
+
+    /// Hydrates one part into disk `PartCache` via `join_kind(..., need_stored = true)`, handling
+    /// both stored-byte writeback (`review 524 #3374`) and late joins onto an already-unpacked or
+    /// mismatched flight (`review 528 #3398`). Returns `Ok(None)` if the object is gone,
+    /// `Ok(Some(None))` when hydrated (or best-effort disk writeback attempted), or
+    /// `Ok(Some(Some(wait)))` when a late-joined flight left disk `PartCache` empty and must be
+    /// retried after that flight leaves `parts.flights`.
+    #[allow(clippy::too_many_arguments)]
+    async fn hydrate_single_part(
+        &self,
+        cache: &Arc<Cache>,
+        key: &str,
+        part: u64,
+        tail: &Arc<Tail>,
+        stored: extent_frame::Stored,
+        owner: Option<Arc<dyn Peer>>,
+        total: &mut Hydrated,
+    ) -> Result<Option<Option<SkippedInFlight>>, Error> {
+        let (flight, new, _, reading) =
+            self.join_kind(key, part, tail, Priority::Ahead, owner, true, false, false)?;
+        match land(flight).await? {
+            FetchedPart::Data(Fetched::Stored { bytes, verified, .. }, source) => {
+                if !cache.holds(key, part) && verified == stored {
+                    let cache_bg = cache.clone();
+                    let key_owned = key.to_owned();
+                    let raw_tail = tail.raw.clone();
+                    // Best-effort disk hydration from already-verified stored bytes; errors leave
+                    // `cache.holds(key, part) == false` for accurate accounting.
+                    let _ = blocking(move || {
+                        cache_bg.keep_part_verified(&key_owned, part, &bytes, &stored, &raw_tail)
+                    });
+                }
+                if new && cache.holds(key, part) {
+                    total.parts += 1;
+                    total.bytes += stored.len;
+                    if source == Source::Peer {
+                        total.peer_parts += 1;
+                        total.peer_bytes += stored.len;
+                    } else if source == Source::Bucket {
+                        total.gets += 1;
+                    }
+                }
+                if !new && verified != stored && !cache.holds(key, part) {
+                    return Ok(Some(Some(SkippedInFlight { part, done: reading.into_removed() })));
+                }
+                Ok(Some(None))
+            }
+            FetchedPart::Data(Fetched::Unpacked(_), _) => {
+                // Late join onto a flight that already completed or began unpacking before our
+                // `need_stored = true` took effect (review 528 #3398): release our reader guard
+                // and retry once that flight leaves `parts.flights` if disk `PartCache` is still
+                // missing the part.
+                if !cache.holds(key, part) {
+                    return Ok(Some(Some(SkippedInFlight { part, done: reading.into_removed() })));
+                }
+                Ok(Some(None))
+            }
+            FetchedPart::Gone => Ok(None),
+        }
+    }
 }
 
 /// RAII guard for a whole-object hydration flight in `Memory::hydrating` (board 15561).
@@ -3355,6 +3351,25 @@ fn blocking<T>(io: impl FnOnce() -> T) -> T {
 struct Reading<'a> {
     parts: &'a Mutex<Parts>,
     id: Flown,
+}
+
+impl Reading<'_> {
+    /// Captures the flight's removal notification and drops this reader guard so that if this was
+    /// the last reader, the flight is removed and the returned future resolves immediately
+    /// (review 528 #3398).
+    fn into_removed(self) -> Shared<oneshot::Receiver<()>> {
+        let removed = self
+            .parts
+            .lock()
+            .unwrap()
+            .flights
+            .get(&self.id)
+            .expect("a flight its readers keep")
+            .removed
+            .clone();
+        drop(self);
+        removed
+    }
 }
 
 impl Drop for Reading<'_> {
@@ -8226,16 +8241,17 @@ mod tests {
             assert!(cache.holds_all(KEY));
         }
 
-        // Case 3 (#3374): unpacked plaintext resident in RAM (`PartMemory`) with empty disk
-        // `PartCache` must still hydrate disk `PartCache` on singleton `fetch_ahead_range`.
+        // Case 3 (#3374, #3399): unpacked plaintext resident in RAM (`PartMemory`) after disk
+        // `PartCache` eviction must still hydrate disk `PartCache` on singleton
+        // `fetch_ahead_range`.
         {
-            let bucket = holding(obj);
+            let bucket = holding(obj.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
             let mem = Memory::new();
             let _hold = mem.keys().hold(ring());
-            // Demand-read part 0 without a disk cache so unpacked plaintext lands in `PartMemory`.
-            let no_cache_fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), None);
-            let mut demand =
-                Box::pin(no_cache_fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
+            let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+            let mut demand = Box::pin(fetcher.read_chunks(EXTENT, &loc, 0, PART, Priority::Demand));
             loop {
                 match demand.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => {
@@ -8245,13 +8261,14 @@ mod tests {
                     Poll::Pending => bucket.complete(0, Fault::None),
                 }
             }
-            // Now attach an empty disk `PartCache` sharing the same `Memory` and hydrate part 0.
-            let dir = tempfile::tempdir().unwrap();
-            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            // Evict only the disk entry so `PartMemory` still holds `Fetched::Unpacked` for part 0.
+            cache.forget(KEY).unwrap();
             assert!(!cache.holds(KEY, 0));
-            let cache_fetcher =
-                Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
-            let mut hydrate = Box::pin(cache_fetcher.fetch_ahead_range(KEY, 0..1));
+            assert!(
+                matches!(mem.recent.get_bucket(KEY, 0), Some(Fetched::Unpacked(_))),
+                "demand read with cache must install an unpacked RAM entry before hydration"
+            );
+            let mut hydrate = Box::pin(fetcher.fetch_ahead_range(KEY, 0..1));
             let res = loop {
                 match hydrate.as_mut().poll(&mut cx) {
                     Poll::Ready(res) => break res.unwrap(),
@@ -8263,6 +8280,107 @@ mod tests {
             };
             assert_eq!(res.parts, 1);
             assert!(cache.holds(KEY, 0), "singleton hydration must populate disk PartCache");
+        }
+
+        // Case 4 (#3398): late-joining an already-completed `Fetched::Unpacked` flight while disk
+        // `PartCache` is missing that part must release our reader guard, wait for the stale flight
+        // to leave `parts.flights`, and retry to hydrate disk `PartCache`.
+        {
+            let bucket = holding(obj);
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+            let mem = Memory::new();
+            let _hold = mem.keys().hold(ring());
+            let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+
+            // Demand-read part 2 into `PartMemory` (`Fetched::Unpacked`), then evict disk and
+            // hydrate only part 1 so `fetch_ahead_range(KEY, 0..3)` produces two non-contiguous
+            // singleton runs: `[0]` and `[2]`.
+            let mut demand2 =
+                Box::pin(fetcher.read_chunks(EXTENT, &loc, 2 * PART, PART, Priority::Demand));
+            loop {
+                match demand2.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        assert_eq!(res.unwrap(), &raw[2 * PART as usize..3 * PART as usize]);
+                        break;
+                    }
+                    Poll::Pending => bucket.complete(0, Fault::None),
+                }
+            }
+            cache.forget(KEY).unwrap();
+            assert!(!cache.holds(KEY, 0) && !cache.holds(KEY, 1) && !cache.holds(KEY, 2));
+            assert!(
+                matches!(mem.recent.get_bucket(KEY, 2), Some(Fetched::Unpacked(_))),
+                "part 2 must be resident as Fetched::Unpacked in RAM"
+            );
+            let mut hydrate1 = Box::pin(fetcher.fetch_ahead_range(KEY, 1..2));
+            loop {
+                match hydrate1.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => {
+                        res.unwrap();
+                        break;
+                    }
+                    Poll::Pending => bucket.complete(0, Fault::None),
+                }
+            }
+            assert!(cache.holds(KEY, 1) && !cache.holds(KEY, 0) && !cache.holds(KEY, 2));
+
+            // Start hydrating `0..3`: pass 0 scans `local_missing = [0, 2]` and pauses on part 0's
+            // bucket GET.
+            let mut hydrate = Box::pin(fetcher.fetch_ahead_range(KEY, 0..3));
+            assert!(hydrate.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(bucket.waiting(), 1, "part 0 GET must be in flight");
+
+            // While `hydrate` is paused on part 0, install a completed `Fetched::Unpacked` flight
+            // for part 2 in `parts.flights` and keep its `Reading` guard alive.
+            let tail = mem.tails.lock().unwrap().ready(KEY).expect("tail cached in memory");
+            let (flight2, new2, _, reading2) = fetcher
+                .join_kind(KEY, 2, &tail, Priority::Demand, None, false, true, true)
+                .unwrap();
+            assert!(new2);
+            let mut land2 = Box::pin(land(flight2));
+            match land2.as_mut().poll(&mut cx) {
+                Poll::Ready(Ok(FetchedPart::Data(Fetched::Unpacked(_), Source::Memory))) => {}
+                Poll::Ready(Ok(FetchedPart::Data(Fetched::Stored { .. }, src))) => {
+                    panic!("expected Unpacked RAM flight for part 2, got Stored from {src:?}")
+                }
+                Poll::Ready(Ok(FetchedPart::Data(Fetched::Unpacked(_), src))) => {
+                    panic!("expected Memory source for part 2, got Unpacked from {src:?}")
+                }
+                Poll::Ready(Ok(FetchedPart::Gone)) => {
+                    panic!("expected ready Unpacked flight for part 2, got Gone")
+                }
+                Poll::Ready(Err(err)) => {
+                    panic!("expected ready Unpacked flight for part 2, got error: {err}")
+                }
+                Poll::Pending => panic!("expected ready Unpacked flight for part 2, got Pending"),
+            }
+
+            // Finish part 0 so `hydrate` advances to singleton `[2]` and late-joins the completed
+            // `Fetched::Unpacked` flight while `!cache.holds(KEY, 2)`. It must NOT return `Ok`
+            // while part 2 is still missing from disk.
+            bucket.complete(0, Fault::None);
+            assert!(
+                hydrate.as_mut().poll(&mut cx).is_pending(),
+                "hydration must wait for the stale unpacked flight instead of returning early"
+            );
+            assert!(cache.holds(KEY, 0));
+            assert!(!cache.holds(KEY, 2));
+
+            // Drop the other reader's guard so the stale flight leaves `parts.flights`; hydration
+            // must retry part 2 with a fresh `need_stored = true` bucket GET and populate disk.
+            drop(reading2);
+            let res = loop {
+                match hydrate.as_mut().poll(&mut cx) {
+                    Poll::Ready(res) => break res.unwrap(),
+                    Poll::Pending => {
+                        assert!(bucket.waiting() > 0, "expected retry GET for part 2");
+                        bucket.complete(0, Fault::None);
+                    }
+                }
+            };
+            assert_eq!(res.parts, 2);
+            assert!(cache.holds_all(KEY), "late-join retry must leave all parts cached on disk");
         }
     }
 }
