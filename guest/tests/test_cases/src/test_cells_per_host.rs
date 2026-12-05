@@ -114,12 +114,14 @@ mod host {
     use cladefs::cladefsd::governor;
     use cladefs::import::testing::oci_layout;
     use cladefs::testing::control_path;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     const MIB: u64 = 1 << 20;
@@ -293,16 +295,15 @@ mod host {
     }
 
     /// Returns the first exceeded budget (if any) and each probe's `(p99_ms, max_ms)`.
-    /// An empty probe sample set fails budget judgment (`Some("samples")`) rather than passing with
-    /// zero percentiles (hotbed review 542, finding #3496).
+    /// An empty probe sample set or any running VM missing samples in the window fails budget
+    /// judgment (`Some("samples")`) rather than passing silently (hotbed reviews 542, 544,
+    /// findings #3496, #3516).
     fn past_budget(
         samples: &[[u64; PROBES.len()]],
+        missing_vms: bool,
         boots: &[u64],
     ) -> (Option<&'static str>, Vec<(u64, u64)>) {
-        if samples.is_empty() {
-            return (Some("samples"), vec![(0, 0); PROBES.len()]);
-        }
-        let mut past = None;
+        let mut past = (samples.is_empty() || missing_vms).then_some("samples");
         let mut judged = Vec::new();
         for (at, (name, budget)) in PROBES.iter().enumerate() {
             let mut ms: Vec<u64> = samples.iter().map(|sample| sample[at] / 1000).collect();
@@ -385,12 +386,14 @@ mod host {
     #[derive(Default)]
     struct Heard {
         samples: Vec<[u64; PROBES.len()]>,
+        sampled_vms: BTreeSet<usize>,
         vms: BTreeMap<usize, Guest>,
     }
 
     #[derive(Default)]
     struct Guest {
         ready_ms: Option<u64>,
+        ready_at: Option<Instant>,
         last: Option<Instant>,
         gone: Option<String>,
         memory: Option<BTreeMap<String, u64>>,
@@ -400,18 +403,22 @@ mod host {
         let gone = (|| -> Result<(), String> {
             for line in BufReader::new(stream).lines() {
                 let line = line.map_err(|err| format!("reading it: {err}"))?;
+                let now = Instant::now();
                 let mut heard = heard.lock().unwrap();
                 if let Some(micros) = probe_of(&line) {
                     heard.samples.push(micros);
+                    heard.sampled_vms.insert(vm);
                 } else if let Some(ms) = line.strip_prefix("ready uptime_ms=") {
                     let ms = ms.parse().map_err(|_| format!("it said {line:?}"))?;
-                    heard.vms.entry(vm).or_default().ready_ms = Some(ms);
+                    let guest = heard.vms.entry(vm).or_default();
+                    guest.ready_ms = Some(ms);
+                    guest.ready_at = Some(now);
                 } else if let Some(memory) = memory_of(&line) {
                     heard.vms.entry(vm).or_default().memory = Some(memory);
                 } else {
                     return Err(format!("it said {line:?}"));
                 }
-                heard.vms.entry(vm).or_default().last = Some(Instant::now());
+                heard.vms.entry(vm).or_default().last = Some(now);
             }
             Err("it hung up".to_owned())
         })()
@@ -419,18 +426,95 @@ mod host {
         heard.lock().unwrap().vms.entry(vm).or_default().gone = Some(gone);
     }
 
+    /// Accepts one VM's vsock readiness connection concurrently with sibling spawns so `ready_at`
+    /// captures the exact host-clock arrival time (including vCPU scheduling delay after
+    /// `/snapshot/load`) without waiting behind later VMs in the batch (hotbed review 544,
+    /// finding #3518).
+    fn accept_and_hear(
+        vm: usize,
+        listening: Listening,
+        began: Instant,
+        within: Duration,
+        cancel: Arc<AtomicBool>,
+        heard: Arc<Mutex<Heard>>,
+        to_guest_tx: mpsc::SyncSender<UnixStream>,
+    ) {
+        if let Err(err) = listening.listener.set_nonblocking(true) {
+            heard.lock().unwrap().vms.entry(vm).or_default().gone =
+                Some(format!("setting listener nonblocking: {err}"));
+            return;
+        }
+        let stream = loop {
+            match listening.listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if cancel.load(Ordering::Relaxed) || began.elapsed() >= within {
+                        return;
+                    }
+                    let mut pfd = nix::libc::pollfd {
+                        fd: listening.listener.as_raw_fd(),
+                        events: nix::libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to a valid `pollfd` for the open listener fd.
+                    let _ = unsafe { nix::libc::poll(&mut pfd, 1, 50) };
+                }
+                Err(err) => {
+                    heard.lock().unwrap().vms.entry(vm).or_default().gone =
+                        Some(format!("accepting guest vsock: {err}"));
+                    return;
+                }
+            }
+        };
+        drop(listening);
+        if let Err(err) = stream.set_nonblocking(false) {
+            heard.lock().unwrap().vms.entry(vm).or_default().gone =
+                Some(format!("setting guest stream blocking: {err}"));
+            return;
+        }
+        match stream.try_clone() {
+            Ok(cloned) => {
+                let _ = to_guest_tx.send(cloned);
+            }
+            Err(err) => {
+                heard.lock().unwrap().vms.entry(vm).or_default().gone =
+                    Some(format!("cloning guest stream: {err}"));
+                return;
+            }
+        }
+        hear(vm, stream, heard);
+    }
+
     struct Cell {
         name: String,
         firecracker: Firecracker,
-        to_guest: UnixStream,
+        to_guest: Option<UnixStream>,
+        to_guest_rx: Option<mpsc::Receiver<UnixStream>>,
+    }
+
+    impl Cell {
+        fn to_guest(&mut self) -> Option<&mut UnixStream> {
+            if self.to_guest.is_none()
+                && let Some(rx) = &self.to_guest_rx
+                && let Ok(stream) = rx.try_recv()
+            {
+                self.to_guest = Some(stream);
+                self.to_guest_rx = None;
+            }
+            self.to_guest.as_mut()
+        }
     }
 
     #[derive(Default)]
-    struct Cells(Vec<Cell>);
+    struct Cells {
+        list: Vec<Cell>,
+        cancel: Arc<AtomicBool>,
+    }
 
     impl Drop for Cells {
         fn drop(&mut self) {
-            for cell in self.0.drain(..) {
+            self.cancel.store(true, Ordering::Relaxed);
+            for cell in self.list.drain(..) {
                 if let Err(err) = cell.firecracker.kill() {
                     eprintln!("cells-per-host: killing {}: {err:#}", cell.name);
                 }
@@ -484,7 +568,7 @@ mod host {
         name: String,
         firecracker: Firecracker,
         listening: Listening,
-        restored: Option<Duration>,
+        restore_started: Option<Instant>,
     }
 
     /// Owns the spawned `cladefsd` child process and ensures it is killed and reaped on any early
@@ -588,7 +672,7 @@ mod host {
             let firecracker = machine
                 .spawn_api(&self.root, &self.test_setup.test_case, &name, &Vm::api_socket(&name))
                 .with_context(|| format!("booting {name}"))?;
-            Ok(Some(Started { name, firecracker, listening, restored: None }))
+            Ok(Some(Started { name, firecracker, listening, restore_started: None }))
         }
 
         fn restore(&self, name: String, zygote: &Zygote) -> anyhow::Result<Option<Started>> {
@@ -630,12 +714,16 @@ mod host {
                     &listening.uds,
                 )?,
             });
-            let restoring = Instant::now();
+            let restore_started = Instant::now();
             firecracker
                 .request("PUT", "/snapshot/load", &load)
                 .with_context(|| format!("restoring the zygote as {name}"))?;
-            let restored = Some(restoring.elapsed());
-            Ok(Some(Started { name, firecracker, listening, restored }))
+            Ok(Some(Started {
+                name,
+                firecracker,
+                listening,
+                restore_started: Some(restore_started),
+            }))
         }
 
         fn make_zygote(&self) -> anyhow::Result<Zygote> {
@@ -643,7 +731,9 @@ mod host {
             let started = self.boot("zygote".to_owned())?.context("the zygote's fork refused")?;
             let Started { name, mut firecracker, listening, .. } = started;
             let within = Duration::from_secs(self.settings.ready_secs);
-            let stream = (firecracker.accept_within(&listening.listener, Some(within)))
+            let left = within.saturating_sub(made.elapsed());
+            ensure!(!left.is_zero(), "the zygote's guest wasn't ready within {within:?}");
+            let stream = (firecracker.accept_within(&listening.listener, Some(left)))
                 .context("the zygote's guest")?;
             let left = within.saturating_sub(made.elapsed());
             ensure!(!left.is_zero(), "the zygote's guest wasn't ready within {within:?}");
@@ -685,7 +775,7 @@ mod host {
             kvm_before: u64,
         ) -> anyhow::Result<String> {
             let mut vmms = Vec::new();
-            for cell in &cells.0 {
+            for cell in &cells.list {
                 let pid = cell.firecracker.pid();
                 let rollup = crate::measure::rollup(pid)
                     .with_context(|| format!("{}'s VM process's memory", cell.name))?;
@@ -747,7 +837,7 @@ mod host {
 
     fn failures(cells: &mut Cells, heard: &Heard, host: &Host) -> anyhow::Result<Vec<String>> {
         let mut failed = Vec::new();
-        for (vm, cell) in cells.0.iter_mut().enumerate() {
+        for (vm, cell) in cells.list.iter_mut().enumerate() {
             if !cell.firecracker.running()? {
                 let console = cell.firecracker.console().display();
                 failed.push(format!("vm: {} exited: see {console}", cell.name));
@@ -872,50 +962,70 @@ mod host {
                     Next::Add(count) => count,
                 };
                 step += 1;
-                let first = cells.0.len();
-                let mut booting = Vec::new();
+                let first = cells.list.len();
+                let within = Duration::from_secs(settings.ready_secs);
+                let mut began = Vec::new();
+                let mut restore_started = Vec::new();
                 let spawned = Instant::now();
                 for vm in first..first + added {
-                    let began = Instant::now();
+                    let started_at = Instant::now();
                     match host.start(vm)? {
-                        Some(started) => booting.push((began, started)),
+                        Some(Started {
+                            name,
+                            firecracker,
+                            listening,
+                            restore_started: restored,
+                        }) => {
+                            let (tx, rx) = mpsc::sync_channel(1);
+                            let cancel = cells.cancel.clone();
+                            let heard = heard.clone();
+                            std::thread::spawn(move || {
+                                accept_and_hear(
+                                    vm, listening, started_at, within, cancel, heard, tx,
+                                );
+                            });
+                            cells.list.push(Cell {
+                                name,
+                                firecracker,
+                                to_guest: None,
+                                to_guest_rx: Some(rx),
+                            });
+                            began.push(started_at);
+                            restore_started.push(restored);
+                        }
                         None => {
                             full = true;
                             break;
                         }
                     }
                 }
+                let started_count = cells.list.len() - first;
                 // If an ENOMEM refused the very first fork of a batch (including step 1 with zero
                 // running VMs), stop immediately without observing an empty/unchanged step or
                 // dividing by zero (hotbed review 542, finding #3494).
-                if full && booting.is_empty() {
+                if full && started_count == 0 {
                     break Limit::Full;
                 }
                 let spawn_secs = spawned.elapsed().as_secs_f64();
-                let started_count = booting.len();
-                let within = Duration::from_secs(settings.ready_secs);
-                let began: Vec<Instant> = booting.iter().map(|(began, _)| *began).collect();
-                let restored: Vec<Option<Duration>> =
-                    booting.iter().map(|(_, started)| started.restored).collect();
-                for (at, (began, started)) in booting.into_iter().enumerate() {
-                    let Started { name, mut firecracker, listening, .. } = started;
-                    let left = within.saturating_sub(began.elapsed());
-                    let stream = (firecracker.accept_within(&listening.listener, Some(left)))
-                        .with_context(|| format!("{name}'s guest"))?;
-                    let to_guest = stream.try_clone()?;
-                    let heard = heard.clone();
-                    std::thread::spawn(move || hear(first + at, stream, heard));
-                    cells.0.push(Cell { name, firecracker, to_guest });
-                }
                 let boots = loop {
+                    for cell in &mut cells.list[first..] {
+                        let _ = cell.to_guest();
+                    }
                     let ready: Vec<Option<u64>> = {
                         let heard = heard.lock().unwrap();
-                        (first..cells.0.len())
-                            .zip(&restored)
+                        (first..cells.list.len())
+                            .zip(&restore_started)
                             .map(|(vm, restored)| {
-                                let said = heard.vms.get(&vm)?.ready_ms?;
-                                let restore = restored.map_or(0, |took| took.as_millis() as u64);
-                                Some(restore + said)
+                                let guest = heard.vms.get(&vm)?;
+                                let ms = match restored {
+                                    Some(at) => {
+                                        guest.ready_at?.saturating_duration_since(*at).as_millis()
+                                            as u64
+                                    }
+                                    None => guest.ready_ms?,
+                                };
+                                cells.list[vm].to_guest.as_ref()?;
+                                Some(ms)
                             })
                             .collect()
                     };
@@ -928,7 +1038,7 @@ mod host {
                     if let Some(late) = late {
                         anyhow::bail!(
                             "step {step}: {} wasn't ready within {within:?} of its spawn",
-                            cells.0[first + late].name
+                            cells.list[first + late].name
                         );
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -944,12 +1054,20 @@ mod host {
                     boots
                 };
                 let readied_secs = spawned.elapsed().as_secs_f64();
-                heard.lock().unwrap().samples.clear();
+                {
+                    let mut h = heard.lock().unwrap();
+                    h.samples.clear();
+                    h.sampled_vms.clear();
+                }
                 std::thread::sleep(Duration::from_secs(settings.window_secs));
-                let samples = std::mem::take(&mut heard.lock().unwrap().samples);
+                let (samples, sampled_vms) = {
+                    let mut h = heard.lock().unwrap();
+                    (std::mem::take(&mut h.samples), std::mem::take(&mut h.sampled_vms))
+                };
                 check(step, &mut cells, &heard, host, measured)?;
-                let (past, judged) = past_budget(&samples, &judged_boots);
-                let running = cells.0.len();
+                let running = cells.list.len();
+                let missing_vms = sampled_vms.len() < running;
+                let (past, judged) = past_budget(&samples, missing_vms, &judged_boots);
                 let room = host.room()?;
                 let per_vm = ramp.room_before.saturating_sub(room) / running.max(1) as u64;
                 let mut line = format!(
@@ -999,13 +1117,16 @@ mod host {
         }
 
         fn stop(&self, cells: &mut Cells, measured: &mut Measured) -> anyhow::Result<()> {
-            for cell in &mut cells.0 {
-                if let Err(err) = cell.to_guest.write_all(b"stop\n") {
-                    eprintln!("cells-per-host: telling {} to stop: {err}", cell.name);
+            cells.cancel.store(true, Ordering::Relaxed);
+            for cell in &mut cells.list {
+                if let Some(to_guest) = cell.to_guest() {
+                    if let Err(err) = to_guest.write_all(b"stop\n") {
+                        eprintln!("cells-per-host: telling {} to stop: {err}", cell.name);
+                    }
                 }
             }
             let mut failed = Vec::new();
-            for cell in cells.0.drain(..) {
+            for cell in cells.list.drain(..) {
                 let (status, console) = cell.firecracker.wait()?;
                 let said = crate::vm::guest_stdout(&std::fs::read(&console)?);
                 if !status.success() || !said.lines().any(|line| line == "OK cell") {
@@ -1158,11 +1279,12 @@ mod host {
         #[test]
         fn past_budget_picks_first_exceeded_probe_or_boot() {
             let ok = [[1000, 2000, 3000, 4000]];
-            assert_eq!(past_budget(&ok, &[500]).0, None);
-            assert_eq!(past_budget(&[], &[500]).0, Some("samples"));
+            assert_eq!(past_budget(&ok, false, &[500]).0, None);
+            assert_eq!(past_budget(&[], false, &[500]).0, Some("samples"));
+            assert_eq!(past_budget(&ok, true, &[500]).0, Some("samples"));
             let slow_fsync = [[1000, 2000, 3000, 300_000]];
-            assert_eq!(past_budget(&slow_fsync, &[500]).0, Some("fsync"));
-            assert_eq!(past_budget(&ok, &[BOOT_BUDGET_MS + 1]).0, Some("boot"));
+            assert_eq!(past_budget(&slow_fsync, false, &[500]).0, Some("fsync"));
+            assert_eq!(past_budget(&ok, false, &[BOOT_BUDGET_MS + 1]).0, Some("boot"));
         }
 
         #[test]
