@@ -1491,6 +1491,10 @@ impl Vm {
                 "cladefs_overrides": [cladefs_override],
             });
             if cfg!(target_arch = "x86_64") {
+                // Advance kvmclock by elapsed wall-clock time when present in the snapshot state;
+                // Firecracker populates `KVM_CLOCK_REALTIME` on save even if `KVM_GET_CLOCK` omits
+                // it and falls back to `flags = 0` on restore for older snapshots lacking it
+                // (board 16081).
                 body["clock_realtime"] = json!(true);
             }
             let load_call =
