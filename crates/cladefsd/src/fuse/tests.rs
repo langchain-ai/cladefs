@@ -42,7 +42,7 @@ fn daemon(dir: &Path) -> Arc<Daemon> {
 }
 
 /// A new cell of `kind` of `tenant`'s on `daemon`, closed again.
-fn cell(daemon: &Arc<Daemon>, tenant: u64, kind: crate::embedded::Kind) -> CellId {
+fn new_cell(daemon: &Arc<Daemon>, tenant: u64, kind: crate::embedded::Kind) -> CellId {
     let embedded =
         futures::executor::block_on(daemon.create_embedded(tenant, 16 * MIB, kind)).unwrap();
     embedded.id()
@@ -88,7 +88,7 @@ fn one_writer_at_a_time_and_none_fenced() {
     let dir = tempfile::tempdir().unwrap();
     shared_bucket(dir.path());
     let daemon = daemon(dir.path());
-    let cell = cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
     let volume = file(&daemon, cell, VOLUME);
 
     let other = embed(&daemon, cell).unwrap();
@@ -103,7 +103,7 @@ fn one_writer_at_a_time_and_none_fenced() {
     let disk = disk(&daemon, writing, Access::Write).unwrap();
     let resized = futures::executor::block_on(cells::CellWriter::resize(&*disk.embedded, 32 * MIB));
     assert_eq!(resized, Err(Errno::EBUSY));
-    assert_eq!(write(&daemon, reading, 0, b"refused"), Err(Errno::EBADF));
+    assert_eq!(write(&daemon, reading, 0, b"refused", false), Err(Errno::EBADF));
     drop(disk);
 
     release(&daemon, writing);
@@ -126,9 +126,9 @@ fn a_tenants_files_are_its_grants_user_alone() {
     let dir = tempfile::tempdir().unwrap();
     shared_bucket(dir.path());
     let daemon = daemon(dir.path());
-    let disk_cell = cell(&daemon, 7, crate::embedded::Kind::Disk);
-    let sqlite_cell = cell(&daemon, 7, crate::embedded::Kind::Sqlite);
-    let ungranted = cell(&daemon, 9, crate::embedded::Kind::Disk);
+    let disk_cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let sqlite_cell = new_cell(&daemon, 7, crate::embedded::Kind::Sqlite);
+    let ungranted = new_cell(&daemon, 9, crate::embedded::Kind::Disk);
     let (euid, egid) = daemon_owner();
     // Neither root nor the daemon's user, whom every tenant's admits.
     let uid = euid.max(1) + 4242;
@@ -208,14 +208,14 @@ fn a_drain_keeps_what_files_wrote() {
     let dir = tempfile::tempdir().unwrap();
     shared_bucket(dir.path());
     let daemon = daemon(dir.path());
-    let cell = cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
     let volume = file(&daemon, cell, VOLUME);
     let fh = open(&daemon, ROOT_CALLER, volume, Access::Write).unwrap();
     let (at, data) = (4 * MIB + 3, pattern(5, 300_001));
     assert_eq!(read(&daemon, fh, at, 4096).unwrap(), vec![0; 4096]);
-    assert_eq!(write(&daemon, fh, at, &data).unwrap(), data.len() as u32);
-    assert_eq!(write(&daemon, fh, 16 * MIB - 1, b"ab"), Err(Errno::ENOSPC));
-    assert_eq!(write(&daemon, fh, 16 * MIB, b"a"), Err(Errno::ENOSPC));
+    assert_eq!(write(&daemon, fh, at, &data, false).unwrap(), data.len() as u32);
+    assert_eq!(write(&daemon, fh, 16 * MIB - 1, b"ab", false), Err(Errno::ENOSPC));
+    assert_eq!(write(&daemon, fh, 16 * MIB, b"a", false), Err(Errno::ENOSPC));
     assert_eq!(read(&daemon, fh, 16 * MIB - 2, 4096).unwrap().len(), 2);
     // A hole punched in the middle: its whole blocks discarded, its ends zeroed.
     let (hole, hole_len) = (at + 10_000, 100_000);
@@ -244,4 +244,48 @@ fn a_drain_keeps_what_files_wrote() {
     assert_eq!(open(&daemon, ROOT_CALLER, volume, Access::Read), Err(Errno::EIO));
     release(&daemon, fh);
     assert!(image(&path, at, data.len()) == expected, "the drain kept what the file wrote");
+}
+
+/// What a file wrote is never dropped because a commit failed: `close(2)` says so (`EIO`), and
+/// the last file's letting go keeps the image open, what it holds unwritten with it, for the next
+/// file to read and commit. And nothing an image holds is read once its cell is halted: each
+/// request is refused with its cell's errno, though the bytes are in memory still.
+#[test]
+fn failed_commits_keep_writes_and_halted_cells_serve_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    shared_bucket(dir.path());
+    let daemon = daemon(dir.path());
+    let cell = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let volume = file(&daemon, cell, VOLUME);
+    let data = pattern(9, 70_000);
+
+    let fh = open(&daemon, ROOT_CALLER, volume, Access::Write).unwrap();
+    assert_eq!(write(&daemon, fh, 8192, &data, false).unwrap(), data.len() as u32);
+    fail::cfg("cladefsd::fuse_commit", "return").unwrap();
+    assert_eq!(flush(&daemon, fh), Err(Errno::EIO));
+    assert_eq!(fsync(&daemon, fh), Err(Errno::EIO));
+    release(&daemon, fh);
+    let kept = daemon.fuse.slot(cell).lock().unwrap().disk.clone();
+    assert!(kept.is_some(), "the image is kept open, its commit having failed");
+    fail::remove("cladefsd::fuse_commit");
+
+    let fh = open(&daemon, ROOT_CALLER, volume, Access::Write).unwrap();
+    assert_eq!(read(&daemon, fh, 8192, data.len() as u32).unwrap(), data);
+    assert_eq!(flush(&daemon, fh), Ok(()));
+    release(&daemon, fh);
+    assert!(daemon.fuse.slot(cell).lock().unwrap().disk.is_none(), "committed, then let go of");
+    let path = cell_dir(&daemon, cell).unwrap();
+    assert!(image(&path, 8192, data.len()) == data, "what the file wrote was committed");
+
+    let other = new_cell(&daemon, 7, crate::embedded::Kind::Disk);
+    let fh = open(&daemon, ROOT_CALLER, file(&daemon, other, VOLUME), Access::Write).unwrap();
+    assert_eq!(write(&daemon, fh, 0, b"in memory alone", false).unwrap(), 15);
+    let halted = disk(&daemon, fh, Access::Write).unwrap();
+    halted.embedded.open_cell().halt(|| "a test halts it".to_owned());
+    assert_eq!(read(&daemon, fh, 0, 15), Err(Errno::EIO));
+    assert_eq!(write(&daemon, fh, 0, b"x", false), Err(Errno::EIO));
+    assert_eq!(fsync(&daemon, fh), Err(Errno::EIO));
+    drop(halted);
+    release(&daemon, fh);
+    assert!(daemon.fuse.slot(other).lock().unwrap().disk.is_none(), "a halted cell is let go of");
 }

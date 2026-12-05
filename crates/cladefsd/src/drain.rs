@@ -101,8 +101,8 @@ pub struct Left {
     pub undetached: usize,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) still active or failed to stop.
     pub exports: usize,
-    /// cladefs: FUSE disk files whose images failed to commit as the drain closed them (board
-    /// 16153).
+    /// cladefs: FUSE disk files whose images failed to commit as the drain closed them, or were
+    /// still open past its bound (board 16153).
     pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
@@ -194,7 +194,10 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // cladefs: its FUSE disk files' images committed and let go of, their cells closing, before
     // the embedded cells they are are waited for (board 16153).
     #[cfg(not(madsim))]
-    let fuse_failed = crate::fuse::stop(daemon).await;
+    let fuse_failed =
+        tokio::time::timeout(within.saturating_sub(began.elapsed()), crate::fuse::stop(daemon))
+            .await
+            .unwrap_or_else(|_| crate::fuse::open_count(daemon).max(1));
     #[cfg(madsim)]
     let fuse_failed = 0;
     daemon.closing_connections.send_replace(true);

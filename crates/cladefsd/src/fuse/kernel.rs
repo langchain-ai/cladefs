@@ -58,29 +58,15 @@ pub(crate) fn mount(daemon: &Arc<Daemon>, mountpoint: &Path) -> Result<Session, 
 }
 
 impl Session {
-    /// Unmounts it: at once if nothing has it open, else detached (`MNT_DETACH`), its requests
-    /// failing until what has it open lets go of it. Blocks.
+    /// Unmounts it, detached (`MNT_DETACH`, as `fuser` unmounts on Linux), and waits a moment for
+    /// its connection to end: one something has open still (a loop device) is left detached, its
+    /// requests failing until what has it lets go of it, its mountpoint free (`EBUSY`, said).
+    /// Never a second unmount of the mountpoint, which by then may be another filesystem's.
+    /// Blocks.
     pub(crate) fn unmount(self) {
         let Self { background, mountpoint } = self;
-        let Err(err) = background.umount_and_join() else { return };
-        log::warn!(
-            "cladefsd: unmounting disk cells' files on {}: {err}: detaching it",
-            mountpoint.display()
-        );
-        let path = match std::ffi::CString::new(mountpoint.as_os_str().as_encoded_bytes()) {
-            Ok(path) => path,
-            Err(err) => {
-                log::error!("cladefsd: {}: {err}", mountpoint.display());
-                return;
-            }
-        };
-        // SAFETY: `path` is a NUL-terminated path that lives through the call.
-        if unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) } != 0 {
-            let err = std::io::Error::last_os_error();
-            // Unmounted meanwhile, as by its last user's letting go: nothing left to detach.
-            if err.raw_os_error() != Some(libc::EINVAL) {
-                log::error!("cladefsd: detaching {}: {err}", mountpoint.display());
-            }
+        if let Err(err) = background.umount_and_join() {
+            log::warn!("cladefsd: unmounting disk cells' files on {}: {err}", mountpoint.display());
         }
     }
 }
@@ -233,26 +219,32 @@ impl Filesystem for Files {
         offset: u64,
         data: &[u8],
         _write_flags: WriteFlags,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.with(|daemon| super::write(daemon, fh.0, offset, data)) {
+        // A direct write's own `O_SYNC` or `O_DSYNC` (its file's, or `pwritev2`'s `RWF_DSYNC`)
+        // comes in its flags: the file system's to honour before it answers.
+        let synced = flags.0 & (libc::O_SYNC | libc::O_DSYNC) != 0;
+        match self.with(|daemon| super::write(daemon, fh.0, offset, data, synced)) {
             Ok(written) => reply.written(written),
             Err(err) => reply.error(errno(err)),
         }
     }
 
-    /// A `close(2)`: nothing kept back to write, what was written is the image's already.
+    /// A `close(2)`: what its file wrote committed, so that `close(2)` says if that failed.
     fn flush(
         &self,
         _req: &Request,
         _ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         _: LockOwner,
         reply: ReplyEmpty,
     ) {
-        reply.ok();
+        match self.with(|daemon| super::flush(daemon, fh.0)) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(errno(err)),
+        }
     }
 
     fn release(

@@ -206,8 +206,9 @@ pub struct EmbeddedCell {
     /// Whether it is going, its cell to be let go to the next that asks: from its drop on.
     going: AtomicBool,
     /// Whether a writer of its disk image holds its size, refusing the control API's resizes
-    /// (`EBUSY`): a FUSE disk file open (`crate::fuse`), whose image a resize would leave behind.
-    capacity_held: AtomicBool,
+    /// (`EBUSY`): a FUSE disk file's (`Daemon::open_embedded_image`), whose image a resize would
+    /// leave behind.
+    capacity_held: bool,
     /// It, as work the daemon's drain waits for, until its cell is closed (`drain::Work`).
     doing: Option<crate::drain::Doing>,
 }
@@ -237,12 +238,6 @@ impl EmbeddedCell {
     /// cells.
     pub fn cached_device(self: &Arc<Self>) -> anyhow::Result<cladefs_fs::OpenCellDevice> {
         cladefs_fs::OpenCellDevice::holding_cached(self.open_cell().clone(), self.clone())
-    }
-
-    /// Refuses the control API's resizes of its cell from now on (`EBUSY`), as a writer of its
-    /// disk image that sizes the image itself has it.
-    pub(crate) fn hold_capacity(&self) {
-        self.capacity_held.store(true, Ordering::Release);
     }
 
     /// Makes an immutable version of this embedded cell ([`OpenCell::make_version`]), returning
@@ -280,7 +275,7 @@ impl CellWriter for EmbeddedCell {
         capacity: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>> {
         Box::pin(async move {
-            if self.capacity_held.load(Ordering::Acquire) {
+            if self.capacity_held {
                 return Err(Errno::EBUSY);
             }
             let open_cell = self.open_cell.get().ok_or(Errno::EBADF)?;
@@ -338,7 +333,8 @@ impl Daemon {
             let disk = pool.pick_disk()?;
             let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
             let new = cells::New { capacity, kind, tenant, cell: Some(id), ephemeral: false };
-            let embedded = embed(&daemon, &path, Some(new), arena_of(&daemon, tenant)?).await?;
+            let embedded =
+                embed(&daemon, &path, Some(new), arena_of(&daemon, tenant)?, false).await?;
             pool.register_cell(id, path);
             Ok(embedded)
         })
@@ -354,7 +350,26 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
-            embed(&daemon, &path, None, arena_of(&daemon, cell.tenant)?).await
+            embed(&daemon, &path, None, arena_of(&daemon, cell.tenant)?, false).await
+        })
+        .await
+    }
+
+    /// cladefs: the existing disk cell `cell`, open in this process as [`Daemon::open_embedded`]
+    /// opens it, for a writer of its disk image that sizes the image itself (a FUSE disk file,
+    /// `crate::fuse`): the control API's resizes of it refused (`EBUSY`) from before it is the
+    /// cell's writer, so that none slips in between and leaves the image's size behind its cell's.
+    pub(crate) async fn open_embedded_image(
+        self: &Arc<Self>,
+        cell: CellId,
+    ) -> Result<Arc<EmbeddedCell>, Errno> {
+        let daemon = Arc::clone(self);
+        self.run(async move {
+            #[cfg(not(madsim))]
+            let _fd_guard = admit_embedded_fds(&daemon)?;
+            let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
+            let path = cells::managed_cell_dir(&pool, cell).await?;
+            embed(&daemon, &path, None, arena_of(&daemon, cell.tenant)?, true).await
         })
         .await
     }
@@ -376,7 +391,7 @@ impl Daemon {
             let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
             let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
             cells::fork_version(&daemon, forked, capacity, (&path, Some(tenant), Some(id))).await?;
-            let embedded = embed(&daemon, &path, None, arena_of(&daemon, tenant)?).await?;
+            let embedded = embed(&daemon, &path, None, arena_of(&daemon, tenant)?, false).await?;
             pool.register_cell(id, path);
             Ok(embedded)
         })
@@ -413,7 +428,7 @@ pub(crate) async fn embed_at(
     arena: Arc<Arena>,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     let _fd_guard = admit_embedded_fds(daemon)?;
-    embed(daemon, path, None, arena).await
+    embed(daemon, path, None, arena, false).await
 }
 
 impl EmbeddedCell {
@@ -505,7 +520,7 @@ pub(crate) async fn embed_with_hold(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
-        capacity_held: AtomicBool::new(false),
+        capacity_held: false,
         doing: Some(doing),
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
@@ -515,12 +530,14 @@ pub(crate) async fn embed_with_hold(
 
 /// The cell at `path` on `daemon`, made as `new` says if given, its pages in `arena`, open in this
 /// process: held to write, as a connection's opening holds it (`server::Connection::open`),
-/// opened, and the hold given it, or let go of, with the cell closed, if anything fails.
+/// opened, and the hold given it, or let go of, with the cell closed, if anything fails. Its
+/// resizes are refused from the start if `capacity_held`.
 async fn embed(
     daemon: &Arc<Daemon>,
     path: &std::path::Path,
     new: Option<cells::New>,
     arena: Arc<Arena>,
+    capacity_held: bool,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     // cladefs: none while the daemon drains, as no connection is taken then (board 13909).
     let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
@@ -530,7 +547,7 @@ async fn embed(
         behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
-        capacity_held: AtomicBool::new(false),
+        capacity_held,
         doing: Some(doing),
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;

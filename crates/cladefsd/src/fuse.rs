@@ -32,17 +32,23 @@
 //!   (`EBUSY` for a second, so that two writers never interleave a filesystem's blocks); files open
 //!   to read alone share it with that one. Listing, `stat(2)` and `cell.json` open nothing they
 //!   needn't: what they say of a cell no one has open, they read as `StatCell` does.
-//! - **Closing.** The cell closes with the last of its files (`release`, no RPC): what was written
+//! - **Closing.** Each `close(2)` of a file that wrote commits what it wrote, saying if that failed
+//!   (`flush`). The cell closes with the last of its files (`release`, no RPC): what was written
 //!   committed, at the level `[fuse].fsync` names, then let go of, the cell closing on the daemon's
-//!   runtime and uploading what it holds, as any cell a writer lets go of does. The daemon's drain
-//!   closes every one, its files failing (`EIO`) from then on, then detaches the mount ([`stop`]).
+//!   runtime and uploading what it holds, as any cell a writer lets go of does; a commit that fails
+//!   keeps the image open, nothing of it dropped, for the next file's opening or the drain to
+//!   commit. The daemon's drain closes every one, once the requests under way are done, its files
+//!   failing (`EIO`) from then on, then detaches the mount ([`stop`]), within the drain's bound.
+//!   An image's requests are admitted only while its cell isn't halted (a panic, or its keys
+//!   forgotten: `EACCES`), so that what it holds in memory is never read past its cell's refusal.
 //! - **Durability.** A write is the image's at once, as a block device's (`direct_io`: no page of
 //!   it in the host's page cache, which would hold a cell's data outside the daemon's budget);
-//!   `fsync(2)` and `fdatasync(2)` commit what was written, then wait for the commit's level:
+//!   `fsync(2)`, `fdatasync(2)` and a write `O_SYNC` or `O_DSYNC` (a file's, or `RWF_DSYNC`)
+//!   commit what was written, then wait for the commit's level:
 //!   **local**, on the host's disk (`[fuse].fsync = "local"`, the default, what a VM's flush waits
 //!   for), or **uploaded**, in the bucket (`"uploaded"`, for a host whose disk doesn't outlive it).
-//!   Between, every [`FLUSH_EVERY`] bytes written commit ordered, bounding what an image holds in
-//!   memory unwritten, and the daemon makes ordered commits local behind them, within the crash
+//!   Between, every [`FLUSH_EVERY`] bytes of blocks written or discarded in part commit ordered,
+//!   bounding what an image holds in memory unwritten, and the daemon makes ordered commits local behind them, within the crash
 //!   bound (`server::flush_behind`).
 //! - **Holes.** What the image never had written, or had discarded, reads as zeros, fetching
 //!   nothing. `fallocate(2)`'s `FALLOC_FL_PUNCH_HOLE` and `FALLOC_FL_ZERO_RANGE` discard (a loop
@@ -79,7 +85,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 /// The name of a cell's disk image in its directory.
 pub(crate) const VOLUME: &str = "volume.img";
@@ -204,8 +210,54 @@ pub(crate) struct Disk {
     blocks: Arc<BlockDevice>,
     embedded: Arc<EmbeddedCell>,
     size: u64,
-    /// Bytes written since its last commit ([`FLUSH_EVERY`]).
+    /// What its image may hold in memory since its last commit, in whole blocks' bytes: each
+    /// block a write or discard changed in part or whole, counted once each time
+    /// ([`FLUSH_EVERY`]).
     unflushed: AtomicU64,
+    /// Whether it is closed: each request holds it to read as it runs ([`Disk::admit`]), its
+    /// closing to write, so that a closing waits for the requests under way and commits what they
+    /// wrote, and every request after finds it closed (`EIO`).
+    closed: RwLock<bool>,
+}
+
+impl Disk {
+    /// Admits a request to it, until what it returns is dropped: `EIO` once it is closed, and its
+    /// cell's errno once halted (shredded, its keys forgotten: `EACCES`), so that nothing it holds
+    /// in memory is read after its cell refuses reads.
+    fn admit(&self) -> Result<RwLockReadGuard<'_, bool>, Errno> {
+        let closed = self.closed.read().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Err(Errno::EIO);
+        }
+        match self.embedded.open_cell().halted() {
+            Some(errno) => Err(errno),
+            None => Ok(closed),
+        }
+    }
+
+    /// Closes it: once the requests under way are done, commits what was written, closed if that
+    /// succeeded, or `anyway`. Blocks.
+    fn shut(&self, anyway: bool) -> Result<(), Errno> {
+        let mut closed = self.closed.write().unwrap_or_else(PoisonError::into_inner);
+        if *closed {
+            return Ok(());
+        }
+        let committed = commit(self);
+        *closed = committed.is_ok() || anyway;
+        committed
+    }
+
+    /// The bytes of the blocks `len` bytes at `offset` touch.
+    fn blocks_of(&self, offset: u64, len: u64) -> u64 {
+        let block = self.blocks.block_size();
+        match len {
+            0 => 0,
+            len => {
+                offset.saturating_add(len).div_ceil(block).saturating_mul(block)
+                    - offset / block * block
+            }
+        }
+    }
 }
 
 /// A cell's slot: its image, while files have it open, and how many do, and write.
@@ -321,41 +373,41 @@ fn mount(_: &Arc<Daemon>, mountpoint: &Path) -> Result<(), Errno> {
 }
 
 /// Stops `daemon`'s FUSE mount, as its drain does (see the module docs): every request but a
-/// release fails from now on; each image open is committed, made local, and let go of, its cell
-/// closing; and the mount is detached, lazily if something has it open still. How many images
-/// failed to commit.
+/// release fails from now on; each image open, once its requests under way are done, is committed,
+/// made local, and let go of, its cell closing; and the mount is detached, lazily if something has
+/// it open still. How many images failed to commit.
 pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
     daemon.fuse.stopped.store(true, Ordering::Release);
     let taking = Arc::clone(daemon);
-    // Each slot waits for an opening or closing of its image under way.
-    let disks = cells::blocking(move || {
+    // Each slot waits for an opening or closing of its image under way, each image for its
+    // requests.
+    let shut = cells::blocking(move || {
         let slots: Vec<_> = {
             let slots = taking.fuse.slots.lock().unwrap_or_else(PoisonError::into_inner);
             slots.values().map(Arc::clone).collect()
         };
-        Ok(slots
+        let disks = slots
             .into_iter()
-            .filter_map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).disk.take())
-            .collect::<Vec<_>>())
+            .filter_map(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).disk.take());
+        Ok(disks.map(|disk| (disk.shut(true), disk)).collect::<Vec<_>>())
     })
     .await;
-    let disks = match disks {
-        Ok(disks) => disks,
+    let shut = match shut {
+        Ok(shut) => shut,
         // Its runtime gone, so are the cells: nothing left to commit here.
         Err(errno) => {
-            log::error!("cladefsd: draining: taking its disk files' images: {errno}");
+            log::error!("cladefsd: draining: closing its disk files' images: {errno}");
             return 1;
         }
     };
     let mut failed = 0;
-    for disk in disks {
+    for (committed, disk) in shut {
         let cell = disk.embedded.id();
-        let committing = Arc::clone(&disk);
-        let committed = match cells::blocking(move || commit(&committing)).await {
+        let local = match committed {
             Ok(()) => disk.embedded.open_cell().flush().await,
             Err(errno) => Err(errno),
         };
-        if let Err(errno) = committed {
+        if let Err(errno) = local {
             log::error!("cladefsd: draining: committing {cell}'s disk file: {errno}");
             failed += 1;
         }
@@ -370,6 +422,12 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>) -> usize {
         }
     }
     failed
+}
+
+/// How many images files of `daemon`'s mount have open: what a drain past its bound left.
+pub(crate) fn open_count(daemon: &Daemon) -> usize {
+    let slots = daemon.fuse.slots.lock().unwrap_or_else(PoisonError::into_inner);
+    slots.values().filter(|slot| slot.try_lock().map_or(true, |slot| slot.disk.is_some())).count()
 }
 
 /// Whether `caller` may enter what is `tenant`'s, see the module docs: root, the daemon's user, or
@@ -627,9 +685,41 @@ pub(crate) fn release(daemon: &Arc<Daemon>, fh: u64) {
         return;
     }
     // Taken already by a drain, which committed it.
-    let Some(disk) = slot.disk.take() else { return };
-    if let Err(errno) = sync(daemon, &disk, daemon.fuse.fsync()) {
+    let Some(disk) = slot.disk.clone() else { return };
+    // A commit that fails keeps the image open, what it holds unwritten with it, for the next file
+    // opening it or the drain to commit; `close(2)` said so already (`flush`). A halted cell's
+    // commits all fail, for good: let go of, nothing of it could be kept.
+    let halted = disk.embedded.open_cell().halted();
+    if let Err(errno) = disk.shut(halted.is_some()) {
         log::error!("cladefsd: closing {cell}'s disk file: committing it: {errno}");
+        if halted.is_none() {
+            return;
+        }
+    }
+    slot.disk = None;
+    if halted.is_some() {
+        return;
+    }
+    if let Err(errno) = wait_for(daemon, &disk, daemon.fuse.fsync()) {
+        log::error!("cladefsd: closing {cell}'s disk file: its commit's level: {errno}");
+    }
+}
+
+/// `close(2)` of the file open as `fh`: what it wrote committed, ordered, so that `close(2)` says
+/// if that failed, as a write-back cache's does.
+pub(crate) fn flush(daemon: &Arc<Daemon>, fh: u64) -> Result<(), Errno> {
+    let writing = daemon.fuse.with_handle(fh, |handle| match handle {
+        Handle::Volume { access: Access::Write, .. } => true,
+        _ => false,
+    })?;
+    if !writing {
+        return Ok(());
+    }
+    let disk = disk(daemon, fh, Access::Write)?;
+    let _admitted = disk.admit()?;
+    match disk.unflushed.load(Ordering::Acquire) {
+        0 => Ok(()),
+        _ => commit(&disk),
     }
 }
 
@@ -678,9 +768,8 @@ fn open_volume(daemon: &Arc<Daemon>, cell: CellId, access: Access) -> Result<u64
 /// Opens `cell`'s image, its cell opened in the daemon's process as its writer, as the module
 /// says.
 fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
-    let embedded = daemon.block_on(daemon.open_embedded(cell))?;
-    // Its image's size is its own while it is open here (see the module docs).
-    embedded.hold_capacity();
+    // Its image's size its own while it is open here (see the module docs).
+    let embedded = daemon.block_on(daemon.open_embedded_image(cell))?;
     let device = embedded.device().map_err(|err| {
         log::error!("cladefsd: opening {cell} as a device: {err:#}");
         Errno::EIO
@@ -698,7 +787,13 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         log::warn!("cladefsd: {cell}'s image of {size} bytes is no whole number of {}", how.unit);
         return Err(Errno::EINVAL);
     }
-    Ok(Arc::new(Disk { blocks, embedded, size, unflushed: AtomicU64::new(0) }))
+    Ok(Arc::new(Disk {
+        blocks,
+        embedded,
+        size,
+        unflushed: AtomicU64::new(0),
+        closed: RwLock::new(false),
+    }))
 }
 
 /// The image open as `fh`, if it may do `access`: `EBADF` if it may not.
@@ -738,6 +833,7 @@ pub(crate) fn read(daemon: &Daemon, fh: u64, offset: u64, len: u32) -> Result<Ve
         return Ok(bytes[start..end].to_vec());
     }
     let disk = disk(daemon, fh, Access::Read)?;
+    let _admitted = disk.admit()?;
     let len = u64::from(len).min(disk.size.saturating_sub(offset));
     let mut buf = vec![0u8; usize::try_from(len).map_err(|_| Errno::EINVAL)?];
     if !buf.is_empty() {
@@ -759,21 +855,33 @@ fn within(disk: &Disk, offset: u64, len: u64) -> Result<(), Errno> {
     }
 }
 
-/// Writes `data` at `offset` of the image open as `fh`: how many bytes, all of them.
-pub(crate) fn write(daemon: &Arc<Daemon>, fh: u64, offset: u64, data: &[u8]) -> Result<u32, Errno> {
+/// Writes `data` at `offset` of the image open as `fh`: how many bytes, all of them; synced, at
+/// the mount's level, before it returns if `synced` (`O_SYNC`, `O_DSYNC`).
+pub(crate) fn write(
+    daemon: &Arc<Daemon>,
+    fh: u64,
+    offset: u64,
+    data: &[u8],
+    synced: bool,
+) -> Result<u32, Errno> {
     let disk = disk(daemon, fh, Access::Write)?;
+    let _admitted = disk.admit()?;
     let len = u32::try_from(data.len()).map_err(|_| Errno::EINVAL)?;
     within(&disk, offset, u64::from(len))?;
     disk.blocks
         .write(offset, data)
         .map_err(|err| failed(&disk, format_args!("writing {len} bytes at {offset}"), &err))?;
-    written(&disk, u64::from(len))?;
+    written(&disk, disk.blocks_of(offset, u64::from(len)))?;
+    if synced {
+        sync(daemon, &disk, daemon.fuse.fsync())?;
+    }
     Ok(len)
 }
 
-/// Counts `len` bytes changed of `disk`'s image, committing what changed every [`FLUSH_EVERY`].
-fn written(disk: &Disk, len: u64) -> Result<(), Errno> {
-    let unflushed = disk.unflushed.fetch_add(len, Ordering::AcqRel).saturating_add(len);
+/// Counts `bytes` of blocks changed of `disk`'s image, committing what changed every
+/// [`FLUSH_EVERY`].
+fn written(disk: &Disk, bytes: u64) -> Result<(), Errno> {
+    let unflushed = disk.unflushed.fetch_add(bytes, Ordering::AcqRel).saturating_add(bytes);
     if unflushed < FLUSH_EVERY {
         return Ok(());
     }
@@ -795,6 +903,7 @@ pub(crate) fn fallocate(
     mode: i32,
 ) -> Result<(), Errno> {
     let disk = disk(daemon, fh, Access::Write)?;
+    let _admitted = disk.admit()?;
     match mode {
         // Its space reserved already: allocation within it asks for nothing.
         0 => within(&disk, offset, len),
@@ -811,7 +920,11 @@ pub(crate) fn fallocate(
             let zeroing = disk.blocks.write_zeroes_async(offset, end - offset);
             futures::executor::block_on(zeroing).map_err(|err| {
                 failed(&disk, format_args!("discarding {len} bytes at {offset}"), &err)
-            })
+            })?;
+            // Its whole blocks holes, which hold nothing; its blocks in part, written zeros.
+            let block = disk.blocks.block_size();
+            let parts = u64::from(offset % block != 0) + u64::from(end % block != 0);
+            written(&disk, parts * block)
         }
         _ => Err(Errno::ENOTSUP),
     }
@@ -820,19 +933,38 @@ pub(crate) fn fallocate(
 /// `fsync(2)` of the image open as `fh`: its writes committed, at the mount's level.
 pub(crate) fn fsync(daemon: &Arc<Daemon>, fh: u64) -> Result<(), Errno> {
     let disk = disk(daemon, fh, Access::Read)?;
+    let _admitted = disk.admit()?;
     sync(daemon, &disk, daemon.fuse.fsync())
 }
 
-/// Commits what was written to `disk`'s image, ordered. Blocks.
+/// Commits what was written to `disk`'s image, ordered: what it counted unwritten no more once
+/// that succeeded. Blocks.
 fn commit(disk: &Disk) -> Result<(), Errno> {
-    disk.unflushed.store(0, Ordering::Release);
-    disk.blocks.flush().map_err(|err| failed(disk, format_args!("committing"), &err))
+    let counted = disk.unflushed.load(Ordering::Acquire);
+    fail::fail_point!("cladefsd::fuse_commit", |_| Err(Errno::EIO));
+    disk.blocks.flush().map_err(|err| failed(disk, format_args!("committing"), &err))?;
+    // What writes meanwhile counted stays counted; commits at once uncount what each counted.
+    let mut unflushed = disk.unflushed.load(Ordering::Acquire);
+    while let Err(now) = disk.unflushed.compare_exchange_weak(
+        unflushed,
+        unflushed.saturating_sub(counted),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        unflushed = now;
+    }
+    Ok(())
 }
 
 /// Commits what was written to `disk`'s image, then waits for the commit's `level`. Blocks: off
 /// the daemon's runtime.
 fn sync(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Errno> {
     commit(disk)?;
+    wait_for(daemon, disk, level)
+}
+
+/// Waits for `disk`'s cell's commits so far to reach `level`. Blocks: off the daemon's runtime.
+fn wait_for(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Errno> {
     let open_cell = Arc::clone(disk.embedded.open_cell());
     daemon.block_on(daemon.run(async move {
         match level {
