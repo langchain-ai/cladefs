@@ -1425,10 +1425,12 @@ impl Cas {
         self.pending_reconcile_packs.lock().unwrap().contains(pack_key)
     }
 
-    /// Current monotonic quarantine generation: capture BEFORE starting a live bucket read so
+    /// Current monotonic pack-state generation: capture BEFORE starting a live bucket read so
     /// [`Self::replace_pack_entries_if_current`], [`Self::retire_pack_if_current`], and
-    /// [`Self::clear_pending_reconcile_if_current`] can detect and reject results superseded by a
-    /// newer manifest conflict quarantine (review 645 #4048).
+    /// [`Self::confirm_reconciled_pack_if_current`] can detect and reject results superseded by a
+    /// newer quarantine, replacement, or pack retirement — even after that quarantine has already
+    /// resolved (review 645 #4048, board 16235 / review 648 #4054, board 16236 / review 648
+    /// #4055).
     pub(crate) fn quarantine_gen(&self) -> u64 {
         self.conflict_quarantined_packs.lock().unwrap().next_gen
     }
@@ -1445,17 +1447,58 @@ impl Cas {
         self.conflict_quarantined_packs.lock().unwrap().keys.keys().cloned().collect()
     }
 
-    /// Releases `pack_key` from `pending_reconcile_packs` once its manifest is published or the
-    /// recovered `.up` pack has been retired/replaced (board 16140, review 620 #3910). Returns
-    /// `false` without clearing if an active conflict quarantine is held on `pack_key` or if a
-    /// newer quarantine arrived after `seen_gen` (review 641 #4032, review 645 #4047/#4048).
-    pub(crate) fn clear_pending_reconcile_if_current(&self, pack_key: &str, seen_gen: u64) -> bool {
-        let mut pending = self.pending_reconcile_packs.lock().unwrap();
-        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.keys.contains_key(pack_key) || quarantined.next_gen > seen_gen {
-            return false;
+    /// Atomically clears `pack_key` from `pending_reconcile_packs` and confirms all verified
+    /// `entries` into `index` and waiting uploads under strict `index -> retired -> retired_packs
+    /// -> replaced_packs -> pending_reconcile_packs -> conflict_quarantined_packs -> progress`
+    /// lock order (board 16236, review 648 #4055). Returns `false` without mutating any state if
+    /// an active conflict quarantine is held on `pack_key`, if any quarantine, replacement, or
+    /// pack retirement advanced `conflict_quarantined_packs.next_gen` past `seen_gen`, or if
+    /// `replaced_packs` rejects any entry in `entries`.
+    pub(crate) fn confirm_reconciled_pack_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        seen_gen: u64,
+    ) -> bool {
+        {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.contains_key(pack_key.as_ref())
+                || quarantined.next_gen > seen_gen
+                || entries.iter().any(|&(sha, stored)| {
+                    replaced.rejects(sha, &Remote { key: Arc::clone(pack_key), stored })
+                })
+            {
+                return false;
+            }
+            pending.remove(pack_key.as_ref());
+            retired_packs.remove(pack_key);
+            for &(sha, stored) in entries {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                retired.remove(&(sha, remote.clone()));
+                index.update(sha, |entry| {
+                    if entry.retired.as_ref() == Some(&remote) {
+                        entry.retired = None;
+                    }
+                    entry.size = stored.raw_len;
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                });
+                self.uploads.confirm_output(&sha, &remote);
+            }
         }
-        pending.remove(pack_key);
+        for &(sha, stored) in entries {
+            let digest = Digest { sha, size: stored.raw_len };
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            self.refresher.note_bucket_digest(digest);
+            self.refresher.capture_discovered(digest, &remote);
+        }
         true
     }
 
@@ -1485,8 +1528,11 @@ impl Cas {
         let _ = self.retire_pack_if_current(pack_key, u64::MAX);
     }
 
-    /// Generation-checked variant of [`Self::retire_pack`]: refuses to clear a conflict quarantine
-    /// that started after `seen_gen` (review 645 #4048).
+    /// Generation-checked variant of [`Self::retire_pack`]: refuses to apply a retirement
+    /// superseded by a newer quarantine, replacement, or retirement after `seen_gen` — even if
+    /// that quarantine has already resolved — and advances `conflict_quarantined_packs.next_gen`
+    /// on commit so any concurrent confirmation or stale read is rejected (review 645 #4048,
+    /// board 16235 / review 648 #4054, board 16236 / review 648 #4055).
     pub(crate) fn retire_pack_if_current(&self, pack_key: &Arc<str>, seen_gen: u64) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
         let _index = self.index.lock().unwrap();
@@ -1494,13 +1540,16 @@ impl Cas {
         let mut replaced_packs = self.replaced_packs.lock().unwrap();
         let mut pending = self.pending_reconcile_packs.lock().unwrap();
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen) {
+        if quarantined.next_gen > seen_gen
+            || quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen)
+        {
             return false;
         }
         retired_packs.insert(Arc::clone(pack_key), ());
         replaced_packs.remove(pack_key);
         pending.remove(pack_key.as_ref());
         quarantined.keys.remove(pack_key.as_ref());
+        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
         self.uploads.retire_pack(pack_key);
         true
     }
@@ -1555,27 +1604,35 @@ impl Cas {
         let _ = self.replace_pack_entries_if_current(pack_key, replacement, u64::MAX);
     }
 
-    /// Generation-checked variant of [`Self::replace_pack_entries`]: if a newer conflict
-    /// quarantine arrived on `pack_key` after `seen_gen`, leaves the quarantine intact without
-    /// installing `replacement` and returns `false` (review 645 #4048).
+    /// Generation-checked variant of [`Self::replace_pack_entries`]: if any quarantine,
+    /// replacement, or pack retirement advanced `conflict_quarantined_packs.next_gen` past
+    /// `seen_gen` (even after a newer quarantine already resolved), leaves current state intact
+    /// without installing `replacement` and returns `false` (review 645 #4048, board 16235 /
+    /// review 648 #4054).
     pub(crate) fn replace_pack_entries_if_current(
         &self,
         pack_key: &Arc<str>,
         replacement: &format::Table,
         seen_gen: u64,
     ) -> bool {
+        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
         let installed_exact = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
             let mut replaced = self.replaced_packs.lock().unwrap();
             let mut pending = self.pending_reconcile_packs.lock().unwrap();
             let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            if quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen) {
+            if quarantined.next_gen > seen_gen
+                || quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen)
+            {
                 return false;
             }
             let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
+            retired_packs.remove(pack_key);
             pending.remove(pack_key.as_ref());
             quarantined.keys.remove(pack_key.as_ref());
+            quarantined.next_gen = quarantined.next_gen.saturating_add(1);
             let stale_shas: Vec<Sha> = index
                 .map
                 .iter_lru()
@@ -1615,13 +1672,38 @@ impl Cas {
                 }
             }
             self.uploads.retire_pack(pack_key);
+            if installed_exact {
+                discovered.reserve(replacement.entries.len());
+                for &(sha, stored) in &replacement.entries {
+                    let remote = Remote { key: Arc::clone(pack_key), stored };
+                    if retired.peek(&(sha, remote.clone())).is_some() {
+                        continue;
+                    }
+                    let mut accepted = false;
+                    index.update(sha, |entry| {
+                        if entry.retired.as_ref() == Some(&remote)
+                            || !entry.sized(remote.stored.raw_len, &retired_packs)
+                        {
+                            return;
+                        }
+                        if entry.hinted.as_ref() == Some(&remote) {
+                            entry.hinted = None;
+                        }
+                        entry.remote = Some(remote.clone());
+                        accepted = true;
+                    });
+                    if accepted {
+                        discovered.push((Digest { sha, size: stored.raw_len }, remote.clone()));
+                        self.uploads.confirm_output(&sha, &remote);
+                    }
+                }
+            }
             installed_exact
         };
         if installed_exact {
-            for &(sha, stored) in &replacement.entries {
-                let remote = Remote { key: Arc::clone(pack_key), stored };
-                self.learn_remote(sha, remote.clone());
-                self.attach_waiting_output(sha, remote);
+            for (digest, remote) in discovered {
+                self.refresher.note_bucket_digest(digest);
+                self.refresher.capture_discovered(digest, &remote);
             }
         } else {
             // Keep the Bloom filter aware of valid blobs in a large `RejectAll` replacement pack
@@ -1843,20 +1925,24 @@ impl Cas {
             (removed, unverified.is_empty())
         };
         if let Some(pack) = removed {
-            {
+            let is_quarantined = {
                 let mut pending = self.pending_reconcile_packs.lock().unwrap();
                 let quarantined = self.conflict_quarantined_packs.lock().unwrap();
-                if !quarantined.keys.contains_key(key) {
+                let is_quarantined = quarantined.keys.contains_key(key);
+                if !is_quarantined {
                     pending.remove(key);
                 }
-            }
+                is_quarantined
+            };
             if pack.has_corrupt_local_table() || pack.entries() != remote_table.entries {
                 log::warn!(
                     "cladefsd: CAS: manifest for {key} does not match recovered local .up table: \
                      discarding stale local .up pack"
                 );
-                let key_arc: Arc<str> = Arc::from(key);
-                self.replace_pack_entries(&key_arc, remote_table);
+                if !is_quarantined {
+                    let key_arc: Arc<str> = Arc::from(key);
+                    self.replace_pack_entries(&key_arc, remote_table);
+                }
                 local_cell::upload::blocking(|| {
                     let _unlink = self.unlink_lock.lock().unwrap();
                     self.store.discard(&pack);
@@ -1867,7 +1953,9 @@ impl Cas {
                 // `evictable` without any filesystem rename, and only now do we index its local
                 // copy (review 622 #3924).
                 let _ = self.store.manifested(&pack);
-                self.learn_pack(&pack);
+                if !is_quarantined {
+                    self.learn_pack(&pack);
+                }
                 self.evict_soon(self.settings.disk_bytes);
             }
             if now_empty {

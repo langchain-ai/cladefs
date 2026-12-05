@@ -309,13 +309,17 @@ impl Unit {
 struct State {
     units: BTreeMap<u64, Unit>,
     /// Number of entries in `units` currently mapped in the guest (`Unit::is_mapped()`), kept in
-    /// sync by [`Self::insert_unit`], [`Self::remove_unit`], and [`Self::clear_units`] so
-    /// [`HvfSecondStage::installed`] stays O(1) under the fault lock (review 620 #3916).
+    /// sync by [`Self::insert_unit`] and [`Self::remove_unit`] so [`HvfSecondStage::installed`]
+    /// stays O(1) under the fault lock (review 620 #3916).
     mapped_units: u64,
     /// The host pages of the private memory holding private units, by offset, and how many each
     /// holds: what the private memory holds resident.
     private: BTreeMap<u64, u32>,
-    /// Let go of ([`HvfSecondStage::release`]): nothing is mapped any more.
+    /// Teardown started ([`HvfSecondStage::release`]): refuse new mappings/faults/snapshots while
+    /// still permitting retry of any runs whose `guest.unmap` failed (board 16157, review 620
+    /// #3919).
+    releasing: bool,
+    /// Every mapped unit has been unmapped from the guest and its backing released.
     released: bool,
     /// How many unmaps it made: what tells a fault whose unit went after the daemon named it
     /// from one the daemon named nothing at ([`HvfSecondStage::fault`]).
@@ -335,11 +339,6 @@ impl State {
             self.mapped_units -= 1;
         }
         Some(old)
-    }
-
-    fn clear_units(&mut self) {
-        self.units.clear();
-        self.mapped_units = 0;
     }
 }
 
@@ -443,6 +442,7 @@ impl HvfSecondStage {
                 units: BTreeMap::new(),
                 mapped_units: 0,
                 private: BTreeMap::new(),
+                releasing: false,
                 released: false,
                 unmaps: 0,
             }),
@@ -531,7 +531,7 @@ impl HvfSecondStage {
                 let Ok(mut state) = self.state.lock() else {
                     return Err(Errno::ENOTCONN);
                 };
-                if state.released {
+                if state.releasing {
                     return Err(Errno::ENOTCONN);
                 }
                 let current = match state.units.get(&at) {
@@ -673,6 +673,9 @@ impl HvfSecondStage {
         for _ in 0..NAME_ATTEMPTS {
             let unnamed: Vec<u64> = {
                 let state = self.state.lock().unwrap();
+                if state.releasing {
+                    return Ok(());
+                }
                 (offset..end)
                     .step_by(self.unit as usize)
                     .filter(|at| !state.units.contains_key(at))
@@ -687,7 +690,7 @@ impl HvfSecondStage {
             }
             let start = std::time::Instant::now();
             let mut state = self.state.lock().unwrap();
-            if state.released {
+            if state.releasing {
                 return Ok(());
             }
             let mut named = 0u64;
@@ -992,7 +995,7 @@ impl HvfSecondStage {
         // outside the simulation: macOS HVF stage's own unlinked temporary transfer file.
         use std::os::unix::fs::OpenOptionsExt as _;
         let mut state = self.state.lock().unwrap();
-        if state.released {
+        if state.releasing {
             return Err(Errno::ENOTCONN);
         }
         let Some((memory, _)) = self.private.get() else {
@@ -1149,26 +1152,46 @@ impl HvfSecondStage {
     }
 
     /// Lets go of every page: each unmapped from the guest, which reaches nothing in the window
-    /// after, as the cell's connection goes.
+    /// after, as the cell's connection goes. Preserves the host backing (`HostRun` and private
+    /// host pages) of any run whose `guest.unmap` fails so a subsequent [`Self::release`] call can
+    /// retry unmapping without violating `GuestMemory`'s safety contract (board 16157, review 620
+    /// #3919).
     pub fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.released {
             return;
         }
-        state.released = true;
+        state.releasing = true;
         let units: Vec<u64> =
             state.units.iter().filter_map(|(&at, unit)| unit.is_mapped().then_some(at)).collect();
+        let mut any_failed = false;
+        let mut ended_private = Vec::new();
         for (start, len) in self.unit_runs(&units) {
             if let Err(err) = self.guest.unmap(start, len) {
                 log::warn!("releasing DAX window run {len:#x} bytes at {start:#x}: {err}");
+                any_failed = true;
+                continue;
+            }
+            for at in (start..start + len).step_by(self.unit as usize) {
+                if let Some(Unit::Private(_)) = state.remove_unit(at) {
+                    ended_private.push(at);
+                }
             }
         }
-        state.clear_units();
-        let pages = std::mem::take(&mut state.private);
-        if let Some((memory, _)) = self.private.get() {
-            for page in pages.into_keys() {
-                memory.give_back(page, page_size());
-            }
+        let unmapped_private: Vec<u64> = state
+            .units
+            .iter()
+            .filter_map(|(&at, unit)| {
+                matches!(unit, Unit::Private(PrivateState::Unmapped { .. })).then_some(at)
+            })
+            .collect();
+        for at in unmapped_private {
+            state.remove_unit(at);
+            ended_private.push(at);
+        }
+        self.end_private(&mut state, &ended_private);
+        if !any_failed {
+            state.released = true;
         }
     }
 
@@ -1198,7 +1221,7 @@ impl HvfSecondStage {
         let Ok(mut state) = self.state.lock() else {
             return Err(std::io::Error::other("HVF DAX stage state poisoned"));
         };
-        if state.released {
+        if state.releasing {
             return Ok(());
         }
         // What the window mapped there before is taken away first, as `dax::uffd` takes it away:
@@ -1262,7 +1285,7 @@ impl HvfSecondStage {
         let Ok(mut state) = self.state.lock() else {
             return Err(std::io::Error::other("HVF DAX stage state poisoned"));
         };
-        if state.released {
+        if state.releasing {
             return Ok(());
         }
         // The window maps and unmaps whole host pages: an unmap of some units of one takes its
@@ -1350,6 +1373,26 @@ fn host_page_of(at: u64) -> u64 {
 impl Drop for HvfSecondStage {
     fn drop(&mut self) {
         self.release();
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !state.released {
+            // Some guest mappings refused `guest.unmap` even on drop: preserve their host
+            // backing mappings (leaking only the still-mapped `HostRun`s and, if any private unit
+            // remains mapped, `PrivateMemory`) rather than violating `GuestMemory`'s safety
+            // contract by `munmap`ping host pages the guest may still reference (board 16157,
+            // review 620 #3919).
+            let has_mapped_private = state
+                .units
+                .values()
+                .any(|unit| matches!(unit, Unit::Private(ps) if ps.is_mapped()));
+            for unit in std::mem::take(&mut state.units).into_values() {
+                if let Unit::Named { _run, .. } = unit {
+                    std::mem::forget(_run);
+                }
+            }
+            if has_mapped_private && let Some(private) = self.private.take() {
+                std::mem::forget(private);
+            }
+        }
     }
 }
 
@@ -2145,6 +2188,138 @@ mod tests {
             guest.unmapped.lock().unwrap().clear();
             stage.release();
             assert_eq!(stage.installed(), 0);
+        }
+    }
+
+    /// Board 16157 (review 620 #3919): when `guest.unmap` fails for some runs during `release()`,
+    /// `HvfSecondStage` must preserve the host backing (`HostRun` and private host pages) of the
+    /// failed runs, free only the runs that unmapped cleanly, refuse new faults/snapshots while
+    /// releasing, and allow a subsequent `release()` call to retry and finish unmapping once the
+    /// fault clears.
+    #[test]
+    fn release_preserves_failed_runs_and_retries_cleanly() {
+        use std::collections::BTreeSet;
+
+        struct SelectiveFailGuest {
+            fail_unmap_starts: Mutex<BTreeSet<u64>>,
+            unmapped: Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl GuestMemory for SelectiveFailGuest {
+            unsafe fn map(
+                &self,
+                _offset: u64,
+                _host: NonNull<u8>,
+                _len: u64,
+                _write: bool,
+            ) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
+                if self.fail_unmap_starts.lock().unwrap().contains(&offset) {
+                    return Err(std::io::Error::other(format!(
+                        "simulated release unmap failure at {offset:#x}"
+                    )));
+                }
+                self.unmapped.lock().unwrap().push((offset, len));
+                Ok(())
+            }
+        }
+
+        let unit = map_unit();
+        let stride = page_size().max(unit);
+        // Place four separate runs on distinct host pages so `unit_runs` produces four distinct
+        // unmap calls and each private unit owns a distinct host page.
+        let named_fail = 0;
+        let priv_fail = 2 * stride;
+        let named_ok = 4 * stride;
+        let priv_ok = 6 * stride;
+
+        let mut arena = tempfile::tempfile().unwrap();
+        arena.write_all(&[0x5A; 256 << 10]).unwrap();
+        let guest = Arc::new(SelectiveFailGuest {
+            fail_unmap_starts: Mutex::new(BTreeSet::new()),
+            unmapped: Mutex::new(Vec::new()),
+        });
+        let stage = HvfSecondStage::new(
+            1 << 20,
+            vec![(ArenaId::DEFAULT, OwnedFd::from(arena))],
+            guest.clone(),
+        )
+        .unwrap();
+        stage.copy_on_write(8).unwrap();
+        stage.serve(Arc::new(Silent)).unwrap();
+
+        stage.map(named_fail, at(0), unit);
+        stage.map(priv_fail, at(unit), unit);
+        stage.map(named_ok, at(2 * unit), unit);
+        stage.map(priv_ok, at(3 * unit), unit);
+        {
+            let mut state = stage.state.lock().unwrap();
+            stage.privatize(&mut state, priv_fail..priv_fail + unit).unwrap();
+            stage.privatize(&mut state, priv_ok..priv_ok + unit).unwrap();
+        }
+        assert_eq!(stage.installed(), 4);
+        assert_eq!(stage.private_pages(), 2);
+
+        let (run_fail_weak, run_ok_weak) = {
+            let state = stage.state.lock().unwrap();
+            let weak_at = |off: u64| match state.units.get(&off) {
+                Some(Unit::Named { _run, .. }) => Arc::downgrade(_run),
+                _ => panic!("expected named unit at {off:#x}"),
+            };
+            (weak_at(named_fail), weak_at(named_ok))
+        };
+
+        // First release: `named_ok` and `priv_ok` unmap cleanly, while `named_fail` and
+        // `priv_fail` fail and MUST retain their `HostRun` and private page backing.
+        guest.fail_unmap_starts.lock().unwrap().extend([named_fail, priv_fail]);
+        guest.unmapped.lock().unwrap().clear();
+        stage.release();
+
+        assert_eq!(
+            guest.unmapped.lock().unwrap().as_slice(),
+            &[(named_ok, unit), (priv_ok, unit)],
+            "only the non-failing runs should have been unmapped"
+        );
+        assert_eq!(stage.installed(), 2, "failed runs must remain tracked as mapped");
+        assert_eq!(
+            stage.private_pages(),
+            1,
+            "failed private unit's host page must stay resident while succeeded page is given back"
+        );
+        assert!(
+            run_fail_weak.upgrade().is_some(),
+            "failed named run's HostRun must stay alive while guest mapping remains"
+        );
+        assert!(run_ok_weak.upgrade().is_none(), "succeeded named run's HostRun must be released");
+        {
+            let state = stage.state.lock().unwrap();
+            assert!(state.releasing && !state.released);
+        }
+        assert_eq!(stage.fault(named_fail, Access::Read), Err(Errno::ENOTCONN));
+        assert_eq!(stage.snapshot_dirty_disk().map(|(n, _)| n), Err(Errno::ENOTCONN));
+
+        // Clear the unmap faults and retry `release()`: remaining runs unmap and all backing frees.
+        guest.fail_unmap_starts.lock().unwrap().clear();
+        guest.unmapped.lock().unwrap().clear();
+        stage.release();
+
+        assert_eq!(
+            guest.unmapped.lock().unwrap().as_slice(),
+            &[(named_fail, unit), (priv_fail, unit)],
+            "retry must unmap the previously failed runs"
+        );
+        assert_eq!(stage.installed(), 0);
+        assert_eq!(stage.private_pages(), 0);
+        assert!(
+            run_fail_weak.upgrade().is_none(),
+            "retried named run's HostRun must be released once unmap succeeds"
+        );
+        {
+            let state = stage.state.lock().unwrap();
+            assert!(state.released && state.units.is_empty());
         }
     }
 }

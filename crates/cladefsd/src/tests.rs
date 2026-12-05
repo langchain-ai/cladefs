@@ -12475,3 +12475,114 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
     drop(guard);
     daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
 }
+
+/// Board 16159: `ResizeCell` over the control API must refuse an open embedded `Kind::Disk` cell
+/// with `EBUSY` (leaving both quota and `BlockDevice` image size unchanged), while still allowing
+/// `ResizeCell` on an open embedded `Kind::Sqlite` cell and on the `Kind::Disk` cell once closed
+/// (growing both quota and `BlockDevice` image size).
+#[cfg(not(madsim))]
+#[test]
+fn resize_cell_refuses_open_embedded_disk_cell_via_control_api() {
+    use crate::control::proto::ResizeCellRequest;
+    use bucket_cell::cell::Kind;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let disk0 = dir.path().join("disk0");
+    daemon.configure_disks(std::slice::from_ref(&disk0)).unwrap();
+    let _ = default_tenant().unwrap();
+
+    let socket = dir.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let tenants = dir.path().join("tenants");
+    std::fs::create_dir(&tenants).unwrap();
+    std::thread::spawn(move || crate::control::serve_control(listener, tenants));
+
+    let initial: u64 = 2 << 20;
+    let grown: u64 = 4 << 20;
+
+    control(async {
+        let mut api = crate::control::connect(&socket).await.unwrap();
+
+        // 1. Create an embedded `Kind::Disk` cell and initialize its `BlockDevice` image.
+        let disk_cap = cladefs_core::memory::disk_cell_capacity(initial);
+        let disk_embedded = daemon.create_embedded(0, disk_cap, Kind::Disk).await.unwrap();
+        let disk_cell = disk_embedded.id();
+        let cached_dev = disk_embedded.cached_device().unwrap();
+        let blocks = tokio::task::spawn_blocking(move || {
+            let bd = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(cached_dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            bd.resize(initial).unwrap();
+            bd.flush().unwrap();
+            bd
+        })
+        .await
+        .unwrap();
+
+        // Control API `ResizeCell` on the open embedded `Kind::Disk` cell must refuse with `EBUSY`
+        // (`FailedPrecondition`) without changing quota or `BlockDevice` image size.
+        let err = api
+            .resize_cell(ResizeCellRequest {
+                tenant: disk_cell.tenant,
+                cell: disk_cell.id,
+                capacity: grown,
+            })
+            .await
+            .expect_err("ResizeCell on open embedded Kind::Disk cell must be refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(
+            disk_embedded.open_cell().info().unwrap().capacity,
+            disk_cap,
+            "refused ResizeCell must leave embedded Kind::Disk quota unchanged"
+        );
+        assert_eq!(blocks.size().unwrap(), initial, "BlockDevice image size must stay unchanged");
+
+        // 2. Open embedded `Kind::Sqlite` cell continues to allow `ResizeCell`.
+        let sqlite_embedded = daemon.create_embedded(0, initial, Kind::Sqlite).await.unwrap();
+        let sqlite_cell = sqlite_embedded.id();
+        api.resize_cell(ResizeCellRequest {
+            tenant: sqlite_cell.tenant,
+            cell: sqlite_cell.id,
+            capacity: grown,
+        })
+        .await
+        .expect("ResizeCell on open embedded Kind::Sqlite cell must still succeed");
+        assert_eq!(sqlite_embedded.open_cell().info().unwrap().capacity, grown);
+        drop(sqlite_embedded);
+
+        // 3. Once the embedded `Kind::Disk` cell is closed, `ResizeCell` grows both quota and
+        //    the `BlockDevice` image together.
+        drop(blocks);
+        drop(disk_embedded);
+        daemon.embedded_work.done().await;
+        api.resize_cell(ResizeCellRequest {
+            tenant: disk_cell.tenant,
+            cell: disk_cell.id,
+            capacity: grown,
+        })
+        .await
+        .expect("ResizeCell on closed Kind::Disk cell must succeed");
+
+        let reopened = daemon.open_embedded(disk_cell).await.unwrap();
+        let expected_grown_cap = cladefs_core::memory::disk_cell_capacity(grown);
+        assert_eq!(reopened.open_cell().info().unwrap().capacity, expected_grown_cap);
+        let reopened_dev = reopened.cached_device().unwrap();
+        let img_size = tokio::task::spawn_blocking(move || {
+            let bd = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(reopened_dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            bd.size().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(img_size, grown, "closed Kind::Disk resize must grow BlockDevice image too");
+        drop(reopened);
+        daemon.embedded_work.done().await;
+    });
+}

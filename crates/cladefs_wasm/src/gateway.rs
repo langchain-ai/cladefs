@@ -847,15 +847,53 @@ pub fn validate_head_transition(
                 return Err(Error::Corrupt("head takeover must set a non-zero holder".into()));
             }
 
+            if next.owner != prev.owner {
+                return Err(Error::Corrupt("head owner cannot be mutated".into()));
+            }
+
             let prev_keks: BTreeSet<&[u8]> =
                 prev.keks.iter().map(|k| k.wrapped.0.as_slice()).collect();
             if !next.shredded {
                 for pk in &prev.keks {
-                    if !next.keks.iter().any(|nk| nk.wrapped.0 == pk.wrapped.0) {
+                    if !next.keks.iter().any(|nk| nk == pk) {
                         return Err(Error::Corrupt(
-                            "cannot drop existing cell KEKs from head".into(),
+                            "cannot drop or rewrite existing cell KEKs in head".into(),
                         ));
                     }
+                }
+            }
+            if !next.shredded && !is_fork_abandon {
+                if !next.deks.starts_with(&prev.deks) {
+                    return Err(Error::Corrupt(
+                        "cannot drop or rewrite existing cell DEKs in head".into(),
+                    ));
+                }
+                let mut last_dek_gen = prev.deks.last().map_or(0, |d| d.generation);
+                for dek in &next.deks[prev.deks.len()..] {
+                    if dek.generation <= last_dek_gen {
+                        return Err(Error::Corrupt(
+                            "added cell DEK generation must strictly increase".into(),
+                        ));
+                    }
+                    if !next.keks.iter().any(|k| k.generation == dek.kek) {
+                        return Err(Error::Corrupt(
+                            "added cell DEK references unknown KEK generation".into(),
+                        ));
+                    }
+                    last_dek_gen = dek.generation;
+                }
+                let initial_keying =
+                    prev.deks.is_empty() && prev.inherited.is_empty() && !next.deks.is_empty();
+                if next.inherited != prev.inherited
+                    && (!initial_keying
+                        || next
+                            .inherited
+                            .iter()
+                            .any(|inh| !next.keks.iter().any(|k| k.generation == inh.dek.kek)))
+                {
+                    return Err(Error::Corrupt(
+                        "cannot drop or rewrite existing inherited DEKs in head".into(),
+                    ));
                 }
             }
             let added_keks = next

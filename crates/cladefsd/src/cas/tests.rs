@@ -6784,6 +6784,99 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
     assert_eq!(node2.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 }
 
+/// Board 16235 (review 648 #4054) & board 16236 (review 648 #4055):
+/// 1. Resolving a conflict quarantine advances `conflict_quarantined_packs.next_gen`, so a delayed
+///    bucket read from an earlier quarantine generation is still rejected by
+///    `replace_pack_entries_if_current` and `retire_pack_if_current` even after the newer
+///    quarantine entry has been removed from `quarantined.keys`.
+/// 2. `confirm_reconciled_pack_if_current` atomically guards against a pack retirement that landed
+///    after `quarantine_gen()` was captured, leaving `retired_packs` intact and refusing to index
+///    the retired pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenced() {
+    let cluster = Cluster::new();
+    let blob_a = noise(0x4054, 512);
+    let blob_b = noise(0x4055, 512);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let mut pack_a = rec_a.encode();
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+    let mut pack_b = rec_b.encode();
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    let today = format::date(cluster.raw.now());
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004054.pack"));
+
+    cluster.raw.put(&key, pack_b.clone().into(), PutMode::Overwrite).await.unwrap();
+    let node = cluster.node(
+        "node",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    node.cas.indexed().await;
+
+    // 1. Board 16235: quarantine 1 (`q1`) reads old `pack_a` and stalls; quarantine 2 (`q2`)
+    //    reads live `pack_b` and resolves, clearing `key` from `quarantined.keys`.
+    let q1 = node.cas.quarantine_pack(&key);
+    let q2 = node.cas.quarantine_pack(&key);
+    assert!(
+        node.cas.replace_pack_entries_if_current(&key, &table_b, q2),
+        "current quarantine resolution must install replacement table_b"
+    );
+    assert!(!node.cas.is_conflict_quarantined(&key), "quarantine entry is removed once resolved");
+    assert!(
+        !node.cas.replace_pack_entries_if_current(&key, &table_a, q1),
+        "stale replace_pack_entries_if_current must be rejected even after newer quarantine resolved"
+    );
+    assert!(
+        !node.cas.retire_pack_if_current(&key, q1),
+        "stale retire_pack_if_current must be rejected even after newer quarantine resolved"
+    );
+    assert!(!node.cas.is_pack_retired(&key), "stale retire must not retire live pack_b");
+    assert_eq!(node.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "stale blob_a must not be reinstalled over verified replacement table_b"
+    );
+
+    // 2. Board 16236: a pack retired after `q_gen` was captured (between upload verification and
+    //    confirmation) must make `confirm_reconciled_pack_if_current` fail atomically, keeping
+    //    `retired_packs` intact and never indexing the missing pack.
+    let key2: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004055.pack"));
+    cluster.raw.put(&key2, pack_a.into(), PutMode::Overwrite).await.unwrap();
+    let q_before_retire = node.cas.quarantine_gen();
+    node.cas.retire_pack(&key2);
+    assert!(node.cas.is_pack_retired(&key2));
+    assert!(
+        !node.cas.confirm_reconciled_pack_if_current(&key2, &table_a.entries, q_before_retire),
+        "confirm_reconciled_pack_if_current must reject confirmation superseded by pack retirement"
+    );
+    assert!(
+        node.cas.is_pack_retired(&key2),
+        "rejected confirmation must leave retired_packs intact"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "rejected confirmation must not index retired pack's blob"
+    );
+    let _ = rec_a;
+
+    // A fresh generation captured AFTER retirement (followed by a live bucket verification) can
+    // confirm `key2` once no newer quarantine/retirement intervenes.
+    let q_after_retire = node.cas.quarantine_gen();
+    assert!(
+        node.cas.confirm_reconciled_pack_if_current(&key2, &table_a.entries, q_after_retire),
+        "fresh confirmation with no intervening quarantine or retirement must succeed"
+    );
+    assert!(!node.cas.is_pack_retired(&key2));
+    assert_eq!(node.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+}
+
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
 /// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
 /// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.

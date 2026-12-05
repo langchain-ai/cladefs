@@ -780,3 +780,258 @@ fn make_version_and_share_version_fail_and_latch_on_fenced_head_swap() {
         "non-Fenced head::swap error in share_version must latch is_failed()"
     );
 }
+
+/// Board 16167: `validate_head_transition` must refuse dropping or rewriting existing DEKs,
+/// inherited DEKs, existing KEKs, or mutating `owner`, while still allowing appending a rotated
+/// DEK generation and abandoning a `Made::Forking` head.
+#[test]
+fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
+    use bucket_cell::keys::{Dek, InheritedDek};
+    use bucket_cell::layout::{Head, Origin};
+    use bucket_cell::record::Made;
+    use cladefs_wasm::validate_head_transition;
+
+    let bucket = Arc::new(Direct(SimBucket::new()));
+    let master = MasterKeys::parse(MASTER_HEX, "test").unwrap();
+    let kms = GatewayBucketKms::new(bucket.clone(), master);
+    let parent_cell = CellId { tenant: 42, id: (1u64 << 48) | 16167 };
+    let child_cell = CellId { tenant: 42, id: (1u64 << 48) | 16168 };
+    let formats_bytes = bucket_cell::gates::Gates::current().encode();
+
+    // Create a keyed parent cell and fork a keyed child cell so `child_head` has `owner`, `keks`,
+    // `deks`, and `inherited`.
+    let parent = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        parent_cell,
+        Kind::Disk,
+        64 * 1024,
+        10,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        parent.write(0, &vec![0x55u8; 4096]).await.unwrap();
+        parent.flush().await.unwrap();
+    });
+    let parent_ver = block_on(parent.make_version(None)).unwrap();
+    block_on(CladefsCell::<Direct, MemoryPartCache>::fork_version(
+        &bucket,
+        &kms,
+        parent_cell,
+        parent_ver.raw_id_u64(),
+        child_cell,
+    ))
+    .unwrap();
+    let child = block_on(CladefsCell::open_writable(
+        bucket.clone(),
+        &kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        child_cell,
+        Kind::Disk,
+        20,
+        1,
+    ))
+    .unwrap();
+    block_on(child.close()).unwrap();
+    block_on(parent.close()).unwrap();
+
+    let prev_raw = block_on(bucket.get(&layout::head(child_cell))).unwrap().bytes;
+    let prev = Head::decode(child_cell, &prev_raw).unwrap();
+    assert!(!prev.keks.is_empty() && !prev.deks.is_empty() && !prev.inherited.is_empty());
+
+    let encode = |h: &Head| h.encode_for_storage(4).unwrap().1;
+    let next_base = || {
+        let mut h = prev.clone();
+        h.epoch += 1;
+        h.swaps += 1;
+        h.holder = 99;
+        h.token += 1;
+        h
+    };
+
+    // 1. Mutating `owner` is refused.
+    let mut bad_owner = next_base();
+    bad_owner.owner = prev.owner.wrapping_add(1);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&bad_owner),
+        )
+        .is_err(),
+        "mutating owner must be refused"
+    );
+
+    // 2. Dropping an existing DEK is refused.
+    let mut dropped_dek = next_base();
+    dropped_dek.deks.clear();
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&dropped_dek),
+        )
+        .is_err(),
+        "dropping existing DEKs must be refused"
+    );
+
+    // 3. Rewriting an existing DEK's wrapped bytes or KEK generation is refused.
+    let mut rewritten_dek = next_base();
+    rewritten_dek.deks[0].wrapped.0[0] ^= 0xff;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_dek),
+        )
+        .is_err(),
+        "rewriting an existing DEK must be refused"
+    );
+
+    // 4. Appending a rotated DEK generation referencing an existing KEK stays allowed.
+    let mut rotated_dek = next_base();
+    rotated_dek.deks.push(Dek {
+        generation: prev.deks.last().unwrap().generation + 1,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rotated_dek),
+        )
+        .is_ok(),
+        "appending a rotated DEK generation must stay allowed"
+    );
+
+    // 5. Appending a DEK with non-increasing generation or unknown KEK generation is refused.
+    let mut bad_dek_gen = next_base();
+    bad_dek_gen.deks.push(prev.deks[0].clone());
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&bad_dek_gen),
+        )
+        .is_err(),
+        "duplicate DEK generation must be refused"
+    );
+    let mut bad_dek_kek = next_base();
+    bad_dek_kek.deks.push(Dek {
+        generation: prev.deks.last().unwrap().generation + 1,
+        kek: prev.keks[0].generation + 99,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&bad_dek_kek),
+        )
+        .is_err(),
+        "DEK referencing unknown KEK generation must be refused"
+    );
+
+    // 6. Dropping or rewriting an inherited DEK is refused.
+    let mut dropped_inh = next_base();
+    dropped_inh.inherited.clear();
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&dropped_inh),
+        )
+        .is_err(),
+        "dropping inherited DEKs must be refused"
+    );
+    let mut rewritten_inh = next_base();
+    rewritten_inh.inherited[0].dek.wrapped.0[0] ^= 0xff;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_inh),
+        )
+        .is_err(),
+        "rewriting an inherited DEK must be refused"
+    );
+    let mut injected_inh = next_base();
+    injected_inh.inherited.push(InheritedDek {
+        cell: CellId { tenant: 42, id: 999 },
+        dek: Dek {
+            generation: 1,
+            kek: prev.keks[0].generation,
+            wrapped: prev.deks[0].wrapped.clone(),
+        },
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&injected_inh),
+        )
+        .is_err(),
+        "injecting extra inherited DEKs after initial keying must be refused"
+    );
+
+    // 7. Rewriting an existing KEK's generation is refused.
+    let mut rewritten_kek = next_base();
+    rewritten_kek.keks[0].generation += 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_kek),
+        )
+        .is_err(),
+        "rewriting an existing KEK generation must be refused"
+    );
+
+    // 8. Abandoning a `Made::Forking` head may clear `deks` and `inherited`, but still cannot
+    //    mutate `owner`.
+    let mut forking_prev = prev.clone();
+    forking_prev.made = Made::Forking {
+        origin: Origin { parent: parent_cell, at: 0, epoch: 1 },
+        version: parent_ver.raw_id_u64(),
+    };
+    let forking_prev_raw = encode(&forking_prev);
+    let mut abandoned = forking_prev.clone();
+    abandoned.epoch = Head::FINAL;
+    abandoned.deks.clear();
+    abandoned.inherited.clear();
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&forking_prev_raw),
+            &encode(&abandoned),
+        )
+        .is_ok(),
+        "abandoning a Forking head with cleared DEKs/inherited must stay allowed"
+    );
+    let mut abandoned_bad_owner = abandoned;
+    abandoned_bad_owner.owner = forking_prev.owner.wrapping_add(1);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&forking_prev_raw),
+            &encode(&abandoned_bad_owner),
+        )
+        .is_err(),
+        "abandoning a Forking head must still refuse owner mutation"
+    );
+}

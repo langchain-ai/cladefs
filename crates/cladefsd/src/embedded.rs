@@ -270,7 +270,9 @@ impl CellWriter for EmbeddedCell {
     }
 
     /// Its cell's capacity set, as the control API asks: what the cell holds it refuses to shrink
-    /// below (`OpenCell::set_capacity`); its device reads its capacity as it opens.
+    /// below (`OpenCell::set_capacity`); its device reads its capacity as it opens. Refuses open
+    /// embedded `Kind::Disk` cells with `EBUSY` rather than changing quota without resizing the
+    /// live `BlockDevice` image (board 16159).
     fn resize(
         &self,
         capacity: u64,
@@ -280,6 +282,9 @@ impl CellWriter for EmbeddedCell {
                 return Err(Errno::EBUSY);
             }
             let open_cell = self.open_cell.get().ok_or(Errno::EBADF)?;
+            if open_cell.kind() == Some(Kind::Disk) {
+                return Err(Errno::EBUSY);
+            }
             open_cell.set_capacity(capacity).await
         })
     }
