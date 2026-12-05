@@ -447,6 +447,64 @@ impl Uploads {
         }
     }
 
+    /// Forgets every output coordinate pointing to missing bucket pack `pack_key` across all
+    /// queued or in-flight-admission results so a 404 on one blob in `pack_key` prevents any
+    /// sibling output in the same deleted pack from being published (review 564 #3628).
+    pub(crate) fn retire_pack(&self, pack_key: &Arc<str>) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.retire_gen = progress.retire_gen.saturating_add(1);
+        let mut by_sha_entry: HashMap<(Sha, u64), HashSet<usize>> = HashMap::new();
+        let mut strip = |entry_id: u64, kept: &mut Arc<ActionResult>| {
+            let hits: Vec<usize> = kept
+                .outputs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, output)| {
+                    output.at.as_ref().is_some_and(|(key, _)| **key == **pack_key).then_some(idx)
+                })
+                .collect();
+            if hits.is_empty() {
+                return;
+            }
+            let kept_mut = Arc::make_mut(kept);
+            for idx in hits {
+                if let Some(output) = kept_mut.outputs.get_mut(idx) {
+                    let sha = output.sha;
+                    output.at = None;
+                    if !Digest::of_output(output).intrinsic() {
+                        by_sha_entry.entry((sha, entry_id)).or_default().insert(idx);
+                    }
+                }
+            }
+        };
+        for (&entry_id, kept) in &mut progress.pending {
+            strip(entry_id, kept);
+        }
+        for (&entry_id, waiting) in &mut progress.waiting {
+            strip(entry_id, &mut waiting.kept);
+        }
+        for ((sha, entry_id), removed_idxs) in by_sha_entry {
+            if let Some(by_entry) = progress.by_sha.get_mut(&sha) {
+                if let Some(indices) = by_entry.get_mut(&entry_id) {
+                    indices.retain(|i| !removed_idxs.contains(i));
+                    if indices.is_empty() {
+                        by_entry.remove(&entry_id);
+                    }
+                }
+                if by_entry.is_empty() {
+                    progress.by_sha.remove(&sha);
+                }
+            }
+            progress
+                .unplaced_by_sha
+                .entry(sha)
+                .or_default()
+                .entry(entry_id)
+                .or_default()
+                .extend(removed_idxs);
+        }
+    }
+
     /// Attaches a confirmed durable bucket coordinate `remote` to every queued or in-flight
     /// admission output waiting on `sha` with matching length, indexing it in `by_sha` so any
     /// subsequent retirement still strips it atomically (called under strict

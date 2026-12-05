@@ -530,17 +530,31 @@ fn add_holders(holders: &mut Vec<Arc<str>>, more: &[Arc<str>]) {
 }
 
 impl Entry {
-    /// Whether it is anywhere, as far as this host knows.
-    fn anywhere(&self) -> bool {
+    /// Authoritative remote coordinate if its pack has not been retired as missing (`404`)
+    /// (review 564 #3628).
+    fn live_remote<'a>(&'a self, retired_packs: &Bounded<Arc<str>, ()>) -> Option<&'a Remote> {
+        self.remote.as_ref().filter(|remote| retired_packs.peek(&remote.key).is_none())
+    }
+
+    /// Peer-hinted remote coordinate if its pack has not been retired as missing (`404`)
+    /// (review 564 #3628).
+    fn live_hinted<'a>(&'a self, retired_packs: &Bounded<Arc<str>, ()>) -> Option<&'a Remote> {
+        self.hinted.as_ref().filter(|remote| retired_packs.peek(&remote.key).is_none())
+    }
+
+    /// Whether it is anywhere, as far as this host knows, excluding packs proved missing in the
+    /// bucket (review 564 #3628).
+    fn live_anywhere(&self, retired_packs: &Bounded<Arc<str>, ()>) -> bool {
         self.local.is_some()
-            || self.remote.is_some()
-            || self.hinted.is_some()
+            || self.live_remote(retired_packs).is_some()
+            || self.live_hinted(retired_packs).is_some()
             || !self.holders.is_empty()
     }
 
-    /// Where in the bucket it is, as far as this host knows: as the bucket says, or a peer.
-    fn in_bucket(&self) -> Option<&Remote> {
-        self.remote.as_ref().or(self.hinted.as_ref())
+    /// Where in the bucket it is, as far as this host knows (authoritative or hinted), excluding
+    /// packs proved missing in the bucket (review 564 #3628).
+    fn live_in_bucket<'a>(&'a self, retired_packs: &Bounded<Arc<str>, ()>) -> Option<&'a Remote> {
+        self.live_remote(retired_packs).or_else(|| self.live_hinted(retired_packs))
     }
 
     /// Notes that `holder` holds it.
@@ -550,19 +564,20 @@ impl Entry {
         self.holders.truncate(MOST_HOLDERS);
     }
 
-    /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where, or a
-    /// read found it isn't there.
-    fn hint(&mut self, remote: Remote) {
-        if self.remote.is_none() && self.retired.as_ref() != Some(&remote) {
+    /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where (in a
+    /// non-retired pack), or a read found it isn't there.
+    fn hint(&mut self, remote: Remote, retired_packs: &Bounded<Arc<str>, ()>) {
+        if self.live_remote(retired_packs).is_none() && self.retired.as_ref() != Some(&remote) {
             self.hinted = Some(remote);
         }
     }
 
     /// Whether a word that it is `size` bytes long fits what this host knows of it: once its place
-    /// on this host's disk or in the bucket says how long it is, no other length is taken (review
-    /// 509 finding 3225). Otherwise taken, and what was said of another length forgotten.
-    fn sized(&mut self, size: u64) -> bool {
-        if self.local.is_some() || self.remote.is_some() {
+    /// on this host's disk or in the bucket (in a non-retired pack) says how long it is, no other
+    /// length is taken (review 509 finding 3225). Otherwise taken, and what was said of another
+    /// length forgotten.
+    fn sized(&mut self, size: u64, retired_packs: &Bounded<Arc<str>, ()>) -> bool {
+        if self.local.is_some() || self.live_remote(retired_packs).is_some() {
             return self.size == size;
         }
         if self.size != size {
@@ -973,7 +988,11 @@ impl Cas {
         if !self.store.holds(pack.id) {
             return;
         }
+        let remote = remote.filter(|key| self.retired_packs.lock().unwrap().peek(key).is_none());
         for (sha, stored) in pack.entries() {
+            if remote.is_some() {
+                self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
+            }
             index.update(sha, |entry| {
                 entry.size = stored.raw_len;
                 entry.local = Some(Local { pack: pack.id, stored, own });
@@ -985,13 +1004,14 @@ impl Cas {
     }
 
     /// Places `sha`, `size` bytes, on this host's disk at `stored` of pack `pack` (its own blobs'
-    /// if `own`), as the writer answered: unless the pack was given back or `(pack, sha)` was
-    /// concurrently marked corrupt by [`Self::forget_placed`], under `index -> store.packs ->
-    /// pack.corrupt` lock order (review 501 finding 3176, review 563 #3618). Returns `true` if the
-    /// placement was still live and recorded. A cache's place never takes a blob given's.
+    /// if `own`), as the writer answered: unless the pack was given back or the specific
+    /// `(pack, sha, stored)` coordinate was concurrently marked corrupt by [`Self::forget_placed`],
+    /// under `index -> store.packs -> pack.corrupt` lock order (review 501 finding 3176, review 563
+    /// #3618, review 564 #3631). Returns `true` if the placement was still live and recorded. A
+    /// cache's place never takes a blob given's.
     fn place(&self, sha: Sha, size: u64, pack: store::PackId, stored: Stored, own: bool) -> bool {
         let mut index = self.index.lock().unwrap();
-        if !self.store.holds_live_entry(pack, &sha) {
+        if !self.store.holds_live_entry(pack, &sha, stored) {
             return false;
         }
         index.update(sha, |entry| {
@@ -1018,9 +1038,13 @@ impl Cas {
 
     /// Records a whole pack key proved absent (`404 NotFound`) in the bucket so a missing pack
     /// with tens of thousands of entries consumes one retirement slot instead of overflowing
-    /// `retired` (review 563 #3623).
+    /// `retired`, and strips sibling outputs referencing `pack_key` from pending/waiting actions
+    /// under strict `index -> retired_packs -> progress` lock order (review 563 #3623, review 564
+    /// #3628).
     pub(crate) fn retire_pack(&self, pack_key: &Arc<str>) {
+        let _index = self.index.lock().unwrap();
         self.retired_packs.lock().unwrap().insert(Arc::clone(pack_key), ());
+        self.uploads.retire_pack(pack_key);
     }
 
     /// Whether either bounded retirement cache has evicted an older invalidation, requiring
@@ -1036,12 +1060,19 @@ impl Cas {
     /// finding 3224, review 562 #3607), nor one of a length other than what this host knows
     /// (finding 3225).
     pub(crate) fn learn_remote(&self, sha: Sha, remote: Remote) {
+        self.refresher.note_bucket_digest(Digest { sha, size: remote.stored.raw_len });
         let mut index = self.index.lock().unwrap();
-        if self.is_retired(&sha, &remote) {
+        let retired = self.retired.lock().unwrap();
+        let retired_packs = self.retired_packs.lock().unwrap();
+        if retired.peek(&(sha, remote.clone())).is_some()
+            || retired_packs.peek(&remote.key).is_some()
+        {
             return;
         }
         index.update(sha, |entry| {
-            if entry.retired.as_ref() == Some(&remote) || !entry.sized(remote.stored.raw_len) {
+            if entry.retired.as_ref() == Some(&remote)
+                || !entry.sized(remote.stored.raw_len, &retired_packs)
+            {
                 return;
             }
             if entry.hinted.as_ref() == Some(&remote) {
@@ -1056,6 +1087,7 @@ impl Cas {
     /// output waiting on `sha` so small `index_entries` cannot lose post-admission uploads
     /// (review 563 #3620).
     pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
+        self.refresher.note_bucket_digest(Digest { sha, size: remote.stored.raw_len });
         let mut index = self.index.lock().unwrap();
         self.retired.lock().unwrap().remove(&(sha, remote.clone()));
         self.retired_packs.lock().unwrap().remove(&remote.key);
@@ -1086,12 +1118,16 @@ impl Cas {
     /// Notes that a peer says the blob `sha` is in the bucket at `remote`.
     fn learn_hint(&self, sha: Sha, remote: Remote) {
         let mut index = self.index.lock().unwrap();
-        if self.is_retired(&sha, &remote) {
+        let retired = self.retired.lock().unwrap();
+        let retired_packs = self.retired_packs.lock().unwrap();
+        if retired.peek(&(sha, remote.clone())).is_some()
+            || retired_packs.peek(&remote.key).is_some()
+        {
             return;
         }
         index.update(sha, |entry| {
-            if entry.sized(remote.stored.raw_len) {
-                entry.hint(remote);
+            if entry.sized(remote.stored.raw_len, &retired_packs) {
+                entry.hint(remote, &retired_packs);
             }
         });
     }
@@ -1138,16 +1174,18 @@ impl Cas {
         }
     }
 
-    /// Forgets that the blob `sha` is on this host's disk in pack `pack`: it isn't the blob there.
-    /// Acquires `self.index` BEFORE marking `(pack, sha)` corrupt in `self.store` (`index ->
-    /// store.packs -> pack.corrupt`) so concurrent `lookup_local_batch` + `Cas::place` snapshots
-    /// can never reinstall the corrupt placement while `Pack.entries` stays intact for
-    /// `upload::check` `DATA_LOSS` reporting (review 562 #3606, review 563 #3617/#3618).
-    fn forget_placed(&self, sha: &Sha, pack: store::PackId) {
+    /// Forgets that the blob `sha` is on this host's disk at `(pack, stored)`: it isn't the blob
+    /// there. Acquires `self.index` BEFORE marking `(pack, sha, stored)` corrupt in `self.store`
+    /// (`index -> store.packs -> pack.corrupt`) so concurrent `lookup_local_batch` + `Cas::place`
+    /// snapshots can never reinstall the corrupt placement while `Pack.entries` stays intact for
+    /// `upload::check` `DATA_LOSS` reporting AND a repair `PutBlob` appended at a fresh offset in
+    /// the same open pack remains visible (review 562 #3606, review 563 #3617/#3618, review 564
+    /// #3631).
+    fn forget_placed(&self, sha: &Sha, pack: store::PackId, stored: Stored) {
         let mut index = self.index.lock().unwrap();
-        self.store.forget_entry(pack, sha);
+        self.store.forget_entry(pack, sha, stored);
         let Some(entry) = index.map.peek_mut(sha) else { return };
-        if entry.local.is_some_and(|local| local.pack == pack) {
+        if entry.local.is_some_and(|local| local.pack == pack && local.stored == stored) {
             entry.local = None;
         }
     }
@@ -1293,7 +1331,7 @@ impl Cas {
                     "cladefsd: CAS: {} on this host's disk: {err}",
                     format::hex(&digest.sha)
                 );
-                self.forget_placed(&digest.sha, local.pack);
+                self.forget_placed(&digest.sha, local.pack, local.stored);
                 None
             }
             // The disk, or the process, failing a moment: its place kept, read again as the blob
@@ -1333,9 +1371,10 @@ impl Cas {
             }
             let (kept, dirty) = {
                 let index = self.index.lock().unwrap();
+                let retired_packs = self.retired_packs.lock().unwrap();
                 let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size);
                 let own = entry.and_then(|entry| entry.local).is_some_and(|local| local.own);
-                let remote = entry.is_some_and(|entry| entry.remote.is_some());
+                let remote = entry.is_some_and(|entry| entry.live_remote(&retired_packs).is_some());
                 (own || remote, own && !remote)
             };
             if kept {
@@ -1656,16 +1695,24 @@ impl Cas {
         if found.iter().any(Option::is_none) {
             bucket_cell::buggify::probe("cas_peer_miss_bucket_fallback");
             self.indexed().await;
-            let initial_reads: Vec<(usize, Remote)> = (0..wanted.len())
-                .filter(|at| found[*at].is_none())
-                .filter_map(|at| {
-                    let remote = remotes.remove(&at).or_else(|| {
-                        let index = self.index.lock().unwrap();
-                        index.peek(&wanted[at].sha).and_then(|entry| entry.in_bucket().cloned())
-                    })?;
-                    Some((at, remote))
-                })
-                .collect();
+            let initial_reads: Vec<(usize, Remote)> = {
+                let index = self.index.lock().unwrap();
+                let retired_packs = self.retired_packs.lock().unwrap();
+                (0..wanted.len())
+                    .filter(|at| found[*at].is_none())
+                    .filter_map(|at| {
+                        let remote = remotes
+                            .remove(&at)
+                            .filter(|remote| retired_packs.peek(&remote.key).is_none())
+                            .or_else(|| {
+                                index
+                                    .peek(&wanted[at].sha)
+                                    .and_then(|entry| entry.live_in_bucket(&retired_packs).cloned())
+                            })?;
+                        Some((at, remote))
+                    })
+                    .collect()
+            };
             self.read_bucket_batch(wanted, initial_reads, &mut found, &mut unavailable).await;
             let needs_discovery =
                 |found: &[Option<Arc<[u8]>>], unavailable: &HashMap<usize, String>| {
@@ -1706,7 +1753,11 @@ impl Cas {
                     let still_wanted: HashSet<Digest> = (0..wanted.len())
                         .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
                         .map(|at| wanted[at])
+                        .filter(|digest| self.refresher.might_be_in_bucket(digest))
                         .collect();
+                    if still_wanted.is_empty() {
+                        break;
+                    }
                     let (recovered, err) =
                         remote::lookup_evicted(self, &still_wanted, &tried).await;
                     if let Some(err) = err {
@@ -1764,7 +1815,8 @@ impl Cas {
             .collect()
     }
 
-    /// Collects authoritative (`entry.remote`) bucket coordinates for still-unresolved blobs.
+    /// Collects authoritative (`entry.remote`) bucket coordinates for still-unresolved blobs,
+    /// skipping any pack proved missing (`404`) in the bucket (review 564 #3628).
     fn authoritative_reads(
         &self,
         wanted: &[Digest],
@@ -1772,10 +1824,13 @@ impl Cas {
         unavailable: &HashMap<usize, String>,
     ) -> Vec<(usize, Remote)> {
         let index = self.index.lock().unwrap();
+        let retired_packs = self.retired_packs.lock().unwrap();
         (0..wanted.len())
             .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
             .filter_map(|at| {
-                let remote = index.peek(&wanted[at].sha).and_then(|entry| entry.remote.clone())?;
+                let remote = index
+                    .peek(&wanted[at].sha)
+                    .and_then(|entry| entry.live_remote(&retired_packs).cloned())?;
                 Some((at, remote))
             })
             .collect()
@@ -1970,14 +2025,16 @@ impl Cas {
         located
     }
 
-    /// What this host's index says of where `sha` is, if anywhere.
+    /// What this host's index says of where `sha` is, if anywhere (excluding retired packs;
+    /// review 564 #3628).
     fn located_here(&self, sha: &Sha) -> Option<Located> {
         let index = self.index.lock().unwrap();
-        let entry = index.peek(sha).filter(|entry| entry.anywhere())?;
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let entry = index.peek(sha).filter(|entry| entry.live_anywhere(&retired_packs))?;
         Some(Located {
             size: entry.size,
             data: None,
-            remote: entry.in_bucket().cloned(),
+            remote: entry.live_in_bucket(&retired_packs).cloned(),
             holders: entry.holders.clone(),
         })
     }
@@ -1988,9 +2045,12 @@ impl Cas {
     async fn check_hints(&self, wanted: &[Digest]) {
         let hinted: Vec<(Digest, Remote)> = {
             let index = self.index.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
             let hinted = wanted.iter().filter_map(|digest| {
-                let entry = index.peek(&digest.sha).filter(|entry| entry.remote.is_none())?;
-                Some((*digest, entry.hinted.clone()?))
+                let entry = index
+                    .peek(&digest.sha)
+                    .filter(|entry| entry.live_remote(&retired_packs).is_none())?;
+                Some((*digest, entry.live_hinted(&retired_packs).cloned()?))
             });
             hinted.collect()
         };
@@ -2034,6 +2094,7 @@ impl Cas {
     ) -> Result<(Vec<Digest>, HashMap<Sha, Remote>), Status> {
         let mut recovered_remotes: HashMap<Sha, Remote> = HashMap::new();
         let known = |index: &mut Bounded<Sha, Entry>,
+                     retired_packs: &Bounded<Arc<str>, ()>,
                      recovered: &mut HashMap<Sha, Remote>,
                      digest: &Digest| {
             if digest.intrinsic() {
@@ -2045,24 +2106,32 @@ impl Cas {
             if entry.size != digest.size {
                 return false;
             }
-            if let Some(remote) = &entry.remote {
+            let live_remote = entry.live_remote(retired_packs);
+            if let Some(remote) = live_remote {
                 recovered.entry(digest.sha).or_insert_with(|| remote.clone());
             }
             match confirm {
-                false => entry.anywhere(),
-                true => entry.local.is_some() || entry.remote.is_some(),
+                false => entry.live_anywhere(retired_packs),
+                true => entry.local.is_some() || live_remote.is_some(),
             }
         };
-        if !wanted
-            .iter()
-            .all(|digest| known(&mut self.index.lock().unwrap(), &mut recovered_remotes, digest))
-        {
+        let all_known = {
+            let mut index = self.index.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            wanted
+                .iter()
+                .all(|digest| known(&mut index, &retired_packs, &mut recovered_remotes, digest))
+        };
+        if !all_known {
             self.indexed().await;
         }
         let unknown: Vec<usize> = {
             let mut index = self.index.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
             (0..wanted.len())
-                .filter(|at| !known(&mut index, &mut recovered_remotes, &wanted[*at]))
+                .filter(|at| {
+                    !known(&mut index, &retired_packs, &mut recovered_remotes, &wanted[*at])
+                })
                 .collect()
         };
         let located = self.locate(unknown.iter().map(|at| wanted[*at].sha).collect()).await;
@@ -2144,14 +2213,20 @@ impl Cas {
             let mut refresh_err = self.refresher.refresh_manifests().await.err();
             {
                 let mut index = self.index.lock().unwrap();
-                missing.retain(|digest| !known(&mut index, &mut recovered_remotes, digest));
+                let retired_packs = self.retired_packs.lock().unwrap();
+                missing.retain(|digest| {
+                    !known(&mut index, &retired_packs, &mut recovered_remotes, digest)
+                });
             }
             // Match `get()`: discover packs uploaded after `flush_ms` before their host writes a
             // periodic index manifest when a peer is unreachable or crashed (board 16031).
             if !missing.is_empty() && refresh_err.is_none() {
                 refresh_err = self.refresher.refresh_packs().await.err();
                 let mut index = self.index.lock().unwrap();
-                missing.retain(|digest| !known(&mut index, &mut recovered_remotes, digest));
+                let retired_packs = self.retired_packs.lock().unwrap();
+                missing.retain(|digest| {
+                    !known(&mut index, &retired_packs, &mut recovered_remotes, digest)
+                });
             }
             // If the bounded digest index has evicted entries, scan durable local pack tables in
             // ONE batched pass off the worker thread, then run a bounded targeted bucket scan for
@@ -2186,53 +2261,61 @@ impl Cas {
                 }
             }
             if !missing.is_empty() && refresh_err.is_none() && self.index_has_evictions() {
-                let still_wanted: HashSet<Digest> = missing.iter().copied().collect();
-                let empty_exclude = HashSet::new();
-                let (recovered, err) =
-                    remote::lookup_evicted(self, &still_wanted, &empty_exclude).await;
-                // If either bounded retirement map has ever overflowed, conservatively revalidate
-                // recovered manifest coordinates via `remote::read` before trusting them as
-                // present so overflowed negative history can never resurrect known-bad coordinates
-                // (review 563 #3623).
-                let verified: HashMap<Digest, Remote> = if self.retirement_overflowed() {
-                    let mut checks = Vec::with_capacity(recovered.len());
-                    for (digest, remote) in recovered {
-                        checks.push(async move {
-                            match remote::read(self, &digest, &remote).await {
-                                Ok(Some(_)) => Ok(Some((digest, remote))),
-                                Ok(None) => Ok(None),
-                                Err(err) => Err(err),
-                            }
-                        });
-                    }
-                    let mut ok_map = HashMap::new();
-                    let results: Vec<Result<Option<(Digest, Remote)>, String>> =
-                        futures::stream::iter(checks)
-                            .buffer_unordered(HINTS_AT_ONCE)
-                            .collect()
-                            .await;
-                    for res in results {
-                        match res {
-                            Ok(Some((digest, remote))) => {
-                                ok_map.insert(digest, remote);
-                            }
-                            Ok(None) => {}
-                            Err(read_err) => {
-                                refresh_err.get_or_insert(read_err);
+                let still_wanted: HashSet<Digest> = missing
+                    .iter()
+                    .copied()
+                    .filter(|digest| self.refresher.might_be_in_bucket(digest))
+                    .collect();
+                if !still_wanted.is_empty() {
+                    let empty_exclude = HashSet::new();
+                    let (recovered, err) =
+                        remote::lookup_evicted(self, &still_wanted, &empty_exclude).await;
+                    // If either bounded retirement map has ever overflowed, conservatively
+                    // revalidate recovered manifest coordinates via `remote::read` before trusting
+                    // them as present so overflowed negative history can never resurrect known-bad
+                    // coordinates (review 563 #3623).
+                    let verified: HashMap<Digest, Remote> = if self.retirement_overflowed() {
+                        let mut checks = Vec::with_capacity(recovered.len());
+                        for (digest, remote) in recovered {
+                            checks.push(async move {
+                                match remote::read(self, &digest, &remote).await {
+                                    Ok(Some(_)) => Ok(Some((digest, remote))),
+                                    Ok(None) => Ok(None),
+                                    Err(err) => Err(err),
+                                }
+                            });
+                        }
+                        let mut ok_map = HashMap::new();
+                        let results: Vec<Result<Option<(Digest, Remote)>, String>> =
+                            futures::stream::iter(checks)
+                                .buffer_unordered(HINTS_AT_ONCE)
+                                .collect()
+                                .await;
+                        for res in results {
+                            match res {
+                                Ok(Some((digest, remote))) => {
+                                    ok_map.insert(digest, remote);
+                                }
+                                Ok(None) => {}
+                                Err(read_err) => {
+                                    refresh_err.get_or_insert(read_err);
+                                }
                             }
                         }
+                        ok_map
+                    } else {
+                        recovered
+                    };
+                    for (digest, remote) in &verified {
+                        self.learn_remote(digest.sha, remote.clone());
+                        recovered_remotes.insert(digest.sha, remote.clone());
                     }
-                    ok_map
-                } else {
-                    recovered
-                };
-                for (digest, remote) in &verified {
-                    self.learn_remote(digest.sha, remote.clone());
-                    recovered_remotes.insert(digest.sha, remote.clone());
-                }
-                missing.retain(|digest| !verified.contains_key(digest));
-                if !missing.is_empty() && err.is_some() {
-                    refresh_err.get_or_insert_with(|| err.unwrap());
+                    missing.retain(|digest| !verified.contains_key(digest));
+                    if still_wanted.iter().any(|digest| !verified.contains_key(digest))
+                        && let Some(err) = err
+                    {
+                        refresh_err.get_or_insert(err);
+                    }
                 }
             }
             if !missing.is_empty()

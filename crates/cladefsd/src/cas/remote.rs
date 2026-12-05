@@ -23,7 +23,7 @@ use super::{Cas, Digest, Remote};
 use bucket_cell::bucket::{Bucket as _, ByteRange, Error, Listing, Page, PutMode};
 use futures::StreamExt as _;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -141,6 +141,66 @@ enum NextWork {
 ///   scan after the cooldown expires),
 /// - round-robin fairness between manifest and pack scans, and
 /// - deadlock-free, lossless per-generation error propagation when R2 is unreachable or times out.
+/// Fixed 256 KiB lock-free Bloom filter over `(sha, size)` digests observed in the bucket
+/// (`bootstrap`, incremental manifest/pack refreshes, and local uploads/confirmed reads).
+///
+/// Allows `GetBlob` and `FindMissingBlobs` to reject genuinely absent digests in O(1) without
+/// scanning the manifest corpus when the bounded in-memory digest index has evicted entries,
+/// eliminating `UNAVAILABLE` loops on busy buckets with more than `max_manifests` manifests
+/// (review 564 #3629). Only consulted after `bootstrap` completes so it can never return a false
+/// negative.
+const BLOOM_BITS: usize = 1 << 21;
+const BLOOM_WORDS: usize = BLOOM_BITS / 64;
+
+struct BucketBloom {
+    words: Box<[AtomicU64]>,
+}
+
+impl BucketBloom {
+    fn new() -> Self {
+        let mut words = Vec::with_capacity(BLOOM_WORDS);
+        words.resize_with(BLOOM_WORDS, || AtomicU64::new(0));
+        Self { words: words.into_boxed_slice() }
+    }
+
+    #[inline]
+    fn probes(digest: &Digest) -> [(usize, u64); 4] {
+        // SHA-256 already provides four independent 64-bit lanes; mix `digest.size` with distinct
+        // odd golden-ratio multipliers so wrong-length queries hash independently too.
+        const SALTS: [u64; 4] = [
+            0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9,
+            0x94d0_49bb_1331_11eb,
+            0xd6e8_feb8_6659_fd93,
+        ];
+        let mut out = [(0usize, 0u64); 4];
+        for i in 0..4 {
+            let mut lane = [0u8; 8];
+            lane.copy_from_slice(&digest.sha[i * 8..(i + 1) * 8]);
+            let mixed = u64::from_le_bytes(lane)
+                ^ digest.size.wrapping_mul(SALTS[i]).rotate_left((i as u32) * 13);
+            let bit = (mixed as usize) & (BLOOM_BITS - 1);
+            out[i] = (bit >> 6, 1u64 << (bit & 63));
+        }
+        out
+    }
+
+    fn insert(&self, digest: Digest) {
+        for (word, mask) in Self::probes(&digest) {
+            self.words[word].fetch_or(mask, Ordering::Release);
+        }
+    }
+
+    fn might_contain(&self, digest: &Digest) -> bool {
+        for (word, mask) in Self::probes(digest) {
+            if self.words[word].load(Ordering::Acquire) & mask == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub(crate) struct Refresher {
     state: Mutex<RefreshState>,
     kick: Notify,
@@ -152,6 +212,10 @@ pub(crate) struct Refresher {
     /// `max_manifests` advance past the oldest pages instead of repeating them forever (review 563
     /// #3625). Accessed only while holding `evicted_gate`.
     evicted_cursor: Mutex<Option<(String, Option<String>)>>,
+    /// Lock-free filter of every digest observed in the bucket; queried only once `bloom_complete`
+    /// is true (review 564 #3629).
+    bucket_bloom: BucketBloom,
+    bloom_complete: AtomicBool,
 }
 
 impl Refresher {
@@ -161,7 +225,26 @@ impl Refresher {
             kick: Notify::new(),
             evicted_gate: Semaphore::new(1),
             evicted_cursor: Mutex::default(),
+            bucket_bloom: BucketBloom::new(),
+            bloom_complete: AtomicBool::new(false),
         }
+    }
+
+    /// Records `digest` in the bucket presence filter so evicted negative lookups never skip it.
+    pub(crate) fn note_bucket_digest(&self, digest: Digest) {
+        self.bucket_bloom.insert(digest);
+    }
+
+    /// Marks the bucket presence filter complete once initial full-bucket `bootstrap` succeeds.
+    fn mark_bloom_complete(&self) {
+        self.bloom_complete.store(true, Ordering::Release);
+    }
+
+    /// Whether `digest` might exist in the bucket according to the complete bucket filter. Always
+    /// returns `true` until initial `bootstrap` completes so it never causes a false negative
+    /// (review 564 #3629).
+    pub(crate) fn might_be_in_bucket(&self, digest: &Digest) -> bool {
+        !self.bloom_complete.load(Ordering::Acquire) || self.bucket_bloom.might_contain(digest)
     }
 
     /// Requests a linearizable on-demand refresh of unseen `_cas/index/` manifests (today +
@@ -442,6 +525,7 @@ async fn read_bounded_within(
 /// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says.
 fn learn(cas: &Cas, key: &Arc<str>, table: Table) {
     for (sha, stored) in table.entries {
+        cas.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
         cas.learn_remote(sha, Remote { key: Arc::clone(key), stored });
     }
 }
@@ -569,6 +653,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
 async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
     let manifests = read_manifests(cas, &cas.settings.manifests(), known).await?;
     let packs_read = read_unlisted_packs(cas, &cas.settings.packs(), known).await?;
+    cas.refresher.mark_bloom_complete();
     bucket_cell::buggify::probe("cas_bucket_bootstrap");
     log::info!("cladefsd: CAS: read {manifests} index manifests and {packs_read} packs' tables");
     Ok(())
@@ -767,12 +852,21 @@ pub(crate) async fn lookup_evicted_with_budget(
         return (found, None);
     }
 
-    let scan_deadline = Instant::now() + budget.deadline;
-    let remaining = || scan_deadline.saturating_duration_since(Instant::now());
-    let mut pages_used = 0usize;
+    let started_scan = Instant::now();
+    let scan_deadline = started_scan + budget.deadline;
+    // Cap Phase 1 (manifests) to half the wall-clock budget whenever Phase 2 (unlisted packs) is
+    // enabled so a huge manifest corpus never starves Phase 2 pack recovery (review 564 #3629).
+    let phase1_deadline = match budget.max_packs > 0 {
+        true => started_scan + budget.deadline / 2,
+        false => scan_deadline,
+    };
+    let remaining_until = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+    let mut phase1_pages = 0usize;
+    let mut phase2_pages = 0usize;
     let mut manifests_read = 0usize;
     let mut packs_read = 0usize;
-    let mut budget_exhausted = false;
+    let mut phase1_exhausted = false;
+    let mut phase2_exhausted = false;
     let mut first_err: Option<String> = None;
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
 
@@ -857,9 +951,9 @@ pub(crate) async fn lookup_evicted_with_budget(
         cas,
         &cas.settings.manifests(),
         budget,
-        scan_deadline,
-        &mut pages_used,
-        &mut budget_exhausted,
+        phase1_deadline,
+        &mut phase1_pages,
+        &mut phase1_exhausted,
         &mut first_err,
     )
     .await;
@@ -877,7 +971,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                     segs.push((day.clone(), None, None));
                 }
                 // Wrap around to cover newer days and the earlier part of `resume_day` if budget
-                // permits; if budget exhausts before finishing the wrap, `budget_exhausted` stays
+                // permits; if budget exhausts before finishing the wrap, `phase1_exhausted` stays
                 // true so we never falsely report `NOT_FOUND`.
                 for day in &manifest_days[..pos] {
                     segs.push((day.clone(), None, None));
@@ -893,15 +987,15 @@ pub(crate) async fn lookup_evicted_with_budget(
     let mut next_cursor: Option<(String, Option<String>)> = None;
 
     'manifest_days: for (day_prefix, mut after, stop_after) in segments {
-        if found.len() == wanted.len() || budget_exhausted {
+        if found.len() == wanted.len() || phase1_exhausted {
             break;
         }
         loop {
-            if found.len() == wanted.len() || budget_exhausted {
+            if found.len() == wanted.len() || phase1_exhausted {
                 break 'manifest_days;
             }
             if manifests_read >= budget.max_manifests {
-                budget_exhausted = true;
+                phase1_exhausted = true;
                 next_cursor = Some((day_prefix.clone(), after.clone()));
                 break 'manifest_days;
             }
@@ -910,14 +1004,14 @@ pub(crate) async fn lookup_evicted_with_budget(
                 &day_prefix,
                 after.as_deref(),
                 budget,
-                scan_deadline,
-                &mut pages_used,
-                &mut budget_exhausted,
+                phase1_deadline,
+                &mut phase1_pages,
+                &mut phase1_exhausted,
                 &mut first_err,
             )
             .await
             else {
-                if budget_exhausted {
+                if phase1_exhausted {
                     next_cursor = Some((day_prefix.clone(), after.clone()));
                 }
                 break 'manifest_days;
@@ -941,7 +1035,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 // Keep ascending order when truncating mid-page so the saved cursor advances
                 // strictly past the exact last key read with zero skipped manifests (#3625).
                 keys.truncate(room);
-                budget_exhausted = true;
+                phase1_exhausted = true;
                 next_cursor = Some((day_prefix.clone(), keys.last().cloned().or(after.clone())));
             } else {
                 // Entire page fits in budget: check newest-first deterministically (#3608, #3627).
@@ -951,9 +1045,9 @@ pub(crate) async fn lookup_evicted_with_budget(
                 if found.len() == wanted.len() {
                     break 'manifest_days;
                 }
-                let left = remaining();
+                let left = remaining_until(phase1_deadline);
                 if left.is_zero() {
-                    budget_exhausted = true;
+                    phase1_exhausted = true;
                     next_cursor.get_or_insert_with(|| (day_prefix.clone(), after.clone()));
                     break 'manifest_days;
                 }
@@ -976,6 +1070,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                                         }
                                         for (sha, stored) in table.entries {
                                             let digest = Digest { sha, size: stored.raw_len };
+                                            cas.refresher.note_bucket_digest(digest);
                                             if wanted.contains(&digest)
                                                 && !found.contains_key(&digest)
                                             {
@@ -1009,9 +1104,9 @@ pub(crate) async fn lookup_evicted_with_budget(
                 break;
             }
             match listing.next {
-                Some(next) if !budget_exhausted => after = Some(next),
+                Some(next) if !phase1_exhausted => after = Some(next),
                 Some(next) => {
-                    budget_exhausted = true;
+                    phase1_exhausted = true;
                     next_cursor.get_or_insert_with(|| (day_prefix.clone(), Some(next)));
                     break 'manifest_days;
                 }
@@ -1020,13 +1115,13 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
     }
 
-    // Update resumable Phase 1 cursor: preserve progress when budget stopped mid-scan; clear once
+    // Update resumable Phase 1 cursor: preserve progress when Phase 1 stopped mid-scan; clear once
     // all wanted digests are found or the entire manifest corpus has been swept.
     {
         let mut cursor = cas.refresher.evicted_cursor.lock().unwrap();
-        if budget_exhausted && found.len() < wanted.len() {
+        if phase1_exhausted && found.len() < wanted.len() {
             *cursor = next_cursor;
-        } else if started_from_cursor || !budget_exhausted {
+        } else if started_from_cursor || !phase1_exhausted {
             *cursor = None;
         }
     }
@@ -1036,27 +1131,28 @@ pub(crate) async fn lookup_evicted_with_budget(
     }
 
     // Phase 2: stream pack suffix tables not seen in Phase 1, newest day first, page-by-page,
-    // strictly within the remaining time and work budgets.
-    if !budget_exhausted {
+    // with an independent page and time allowance so Phase 1 hitting `max_manifests` never starves
+    // recovery of evicted blobs in unlisted packs (review 564 #3629).
+    if budget.max_packs > 0 && !remaining_until(scan_deadline).is_zero() {
         let packs_root = cas.settings.packs();
         let pack_days = list_day_prefixes(
             cas,
             &packs_root,
             budget,
             scan_deadline,
-            &mut pages_used,
-            &mut budget_exhausted,
+            &mut phase2_pages,
+            &mut phase2_exhausted,
             &mut first_err,
         )
         .await;
 
         'pack_days: for day_prefix in pack_days {
-            if found.len() == wanted.len() || budget_exhausted {
+            if found.len() == wanted.len() || phase2_exhausted {
                 break;
             }
             let mut after: Option<String> = None;
             loop {
-                if found.len() == wanted.len() || budget_exhausted {
+                if found.len() == wanted.len() || phase2_exhausted {
                     break 'pack_days;
                 }
                 let Some(listing) = list_page(
@@ -1065,8 +1161,8 @@ pub(crate) async fn lookup_evicted_with_budget(
                     after.as_deref(),
                     budget,
                     scan_deadline,
-                    &mut pages_used,
-                    &mut budget_exhausted,
+                    &mut phase2_pages,
+                    &mut phase2_exhausted,
                     &mut first_err,
                 )
                 .await
@@ -1084,15 +1180,15 @@ pub(crate) async fn lookup_evicted_with_budget(
                 let room = budget.max_packs.saturating_sub(packs_read);
                 if unlisted.len() > room {
                     unlisted.truncate(room);
-                    budget_exhausted = true;
+                    phase2_exhausted = true;
                 }
                 for batch in unlisted.chunks(READS_AT_ONCE) {
                     if found.len() == wanted.len() {
                         break 'pack_days;
                     }
-                    let left = remaining();
+                    let left = remaining_until(scan_deadline);
                     if left.is_zero() {
-                        budget_exhausted = true;
+                        phase2_exhausted = true;
                         break 'pack_days;
                     }
                     packs_read += batch.len();
@@ -1107,6 +1203,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                             Ok(table) => {
                                 for (sha, stored) in table.entries {
                                     let digest = Digest { sha, size: stored.raw_len };
+                                    cas.refresher.note_bucket_digest(digest);
                                     if wanted.contains(&digest) && !found.contains_key(&digest) {
                                         let remote = Remote { key: Arc::clone(&key), stored };
                                         if acceptable(&sha, &remote) {
@@ -1126,9 +1223,9 @@ pub(crate) async fn lookup_evicted_with_budget(
                     }
                 }
                 match listing.next {
-                    Some(next) if !budget_exhausted => after = Some(next),
+                    Some(next) if !phase2_exhausted => after = Some(next),
                     Some(_) => {
-                        budget_exhausted = true;
+                        phase2_exhausted = true;
                         break 'pack_days;
                     }
                     None => break,
@@ -1137,11 +1234,16 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
     }
 
-    if found.len() < wanted.len() && budget_exhausted {
+    if found.len() == wanted.len() {
+        return (found, None);
+    }
+
+    if phase1_exhausted || phase2_exhausted {
         first_err.get_or_insert_with(|| {
             format!(
-                "evicted coordinate scan exceeded budget ({pages_used} pages, \
-                 {manifests_read} manifests, {packs_read} packs)"
+                "evicted coordinate scan exceeded budget ({} pages, \
+                 {manifests_read} manifests, {packs_read} packs)",
+                phase1_pages + phase2_pages
             )
         });
     }

@@ -1984,23 +1984,35 @@ async fn corrupt_local_blob_not_resurrected_by_evicted_local_lookup() {
     raw[80] ^= 0xff;
     std::fs::write(&pack_path, &raw).unwrap();
 
-    // `GetBlob(b1)` detects corruption and marks `(pack, b1)` corrupt without deleting it from
-    // `Pack.entries`.
+    // `GetBlob(b1)` detects corruption and marks `(pack, b1, stored_corrupt)` corrupt without
+    // deleting it from `Pack.entries`.
     assert_eq!(node.get(&b1).await, Err(tonic::Code::NotFound));
     // `FindMissingBlobs` must report `b1` missing (never restored by `lookup_local_batch`).
     assert_eq!(
         node.cas.find_missing(&[digest(&b1), digest(&b2)], true).await.unwrap(),
         vec![digest(&b1)]
     );
-    // `Flush` MUST still report `DATA_LOSS` for the acknowledged corrupt blob (#3617) while
-    // repacking and uploading intact `b2`.
-    let flush_err = node.cas.flush().await.expect_err("Flush must report DATA_LOSS for corrupt b1");
-    assert_eq!(flush_err.code(), tonic::Code::DataLoss, "{flush_err:?}");
-    // Repair `PutBlob(b1)` must NOT deduplicate against the corrupt copy; reading it back succeeds.
+    // Review 564 #3631: a repair `PutBlob(b1)` BEFORE `Flush` appends healthy `b1` at a fresh
+    // offset in the SAME still-open `.open` pack. The earlier per-offset corruption marker must
+    // NOT hide the repaired record — neither on immediate `GetBlob(b1)` nor after evicting `b1`
+    // from the 1-entry index via `b2`!
     node.put(&[&b1]).await;
-    node.flush().await;
     assert_eq!(node.get(&b1).await.as_deref(), Ok(&b1[..]));
     assert_eq!(node.get(&b2).await.as_deref(), Ok(&b2[..]));
+    assert!(node.entry(&b1).is_none(), "touching b2 must evict repaired b1 from 1-entry index");
+    assert_eq!(node.get(&b1).await.as_deref(), Ok(&b1[..]));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&b1), digest(&b2)], true).await.unwrap(),
+        Vec::<Digest>::new(),
+        "repaired b1 in the same open pack must remain discoverable after index eviction"
+    );
+    // `Flush` MUST still report `DATA_LOSS` for the original corrupt record (#3617) while
+    // repacking and uploading intact `b2` AND the repaired `b1` record into the bucket.
+    let flush_err = node.cas.flush().await.expect_err("Flush must report DATA_LOSS for corrupt b1");
+    assert_eq!(flush_err.code(), tonic::Code::DataLoss, "{flush_err:?}");
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&b1).await.as_deref(), Ok(&b1[..]));
+    assert_eq!(cold.get(&b2).await.as_deref(), Ok(&b2[..]));
 }
 
 /// Review 562 #3607 & #3608 & #3609 & #3611, review 563 #3620 & #3622 & #3623 & #3625 & #3627:
@@ -2119,7 +2131,7 @@ async fn evicted_retirement_fallback_budget_and_action_flush() {
         list_page: 128,
         max_pages: 8,
         max_manifests: 1,
-        max_packs: 1,
+        max_packs: 0,
         max_seen_packs: 64,
     };
     let mut found_b2 = false;
@@ -2219,10 +2231,35 @@ async fn peer_reads_and_locate_serve_evicted_local_only_blobs() {
     holder.put(&[&b2]).await;
     assert!(holder.cas.index_has_evictions());
 
-    // Direct hinted peer read (`CasRead` -> `Cas::held`) serves evicted `b1`.
+    // Direct hinted peer read (`CasRead` -> `Cas::held_with`) serves evicted `b1`.
     let holder_addr = Cluster::address("holder");
     let got = requester.cas.get(&[digest(&b1)], &holder_addr).await;
     assert_eq!(got[0].as_deref().ok(), Some(&b1[..]));
+
+    // Review 564 #3630: a single batched `CasRead` requesting BOTH evicted `b1` AND currently
+    // indexed `b2` (with `index_entries = 1`, `memory_bytes = 0`) must return BOTH blobs —
+    // placing recovered `b1` into the 1-entry index must NOT evict and drop `b2` from the same
+    // batch!
+    holder.put(&[&b2]).await; // Ensure `b2` is the sole entry in `holder`'s 1-entry index.
+    assert!(holder.entry(&b2).is_some() && holder.entry(&b1).is_none());
+    let batch_resp = peer::serve_read(
+        &holder.cas,
+        peer_proto::CasReadRequest {
+            asker: Some(peer_proto::CasAsker {
+                bucket: "test".to_owned(),
+                home: 0,
+                root: 0,
+                address: Cluster::address("requester"),
+                site: String::new(),
+            }),
+            digests: vec![digest(&b1).sha.to_vec(), digest(&b2).sha.to_vec()],
+        },
+    )
+    .await
+    .unwrap();
+    let returned: HashSet<Vec<u8>> = batch_resp.blobs.into_iter().map(|b| b.data).collect();
+    assert!(returned.contains(&b1), "batched peer read must include evicted b1");
+    assert!(returned.contains(&b2), "batched peer read must not evict and omit indexed b2");
 
     // `CasLocate` on `holder` directly also reports `b1` with `holder` listed as a peer holder.
     let loc_resp = peer::serve_locate(
@@ -2242,6 +2279,164 @@ async fn peer_reads_and_locate_serve_evicted_local_only_blobs() {
     assert_eq!(loc_resp.locations.len(), 1);
     assert_eq!(loc_resp.locations[0].size, b1.len() as u64);
     assert!(loc_resp.locations[0].peers.iter().any(|p| p == &holder_addr));
+}
+
+/// Review 564 #3628: when a 404 on blob `b1` retires its bucket pack in `retired_packs`, every
+/// sibling blob `b2` still present in the in-memory `index` pointing to that same deleted pack
+/// must immediately be treated as absent by `FindMissingBlobs`, `located_here`, `PutBlob`, and
+/// pending action uploads so a repair `PutBlob(b2)` writes a fresh copy instead of silently
+/// deduplicating against the deleted pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retired_pack_invalidates_sibling_puts_and_find_missing() {
+    let cluster = Cluster::new();
+    let base = Settings {
+        index_entries: 100,
+        memory_bytes: 0,
+        flush: NEVER,
+        manifest_every: NEVER,
+        ..settings()
+    };
+    let writer = cluster.node("writer", base.clone(), false);
+    let b1 = noise(241, 1024);
+    let b2 = noise(242, 1024);
+    // Put both siblings in the SAME pack and flush.
+    writer.put(&[&b1, &b2]).await;
+    writer.flush().await;
+    let packs = cluster.keys("_cas/packs/").await;
+    assert_eq!(packs.len(), 1, "both siblings must share one pack");
+    let shared_pack = packs[0].clone();
+
+    // Reader with large `index_entries = 100` (no eviction) learns both `b1` and `b2` from the
+    // shared pack.
+    let reader = cluster.node("reader", base, false);
+    reader.cas.indexed().await;
+    assert!(!reader.cas.index_has_evictions());
+    assert!(reader.entry(&b1).is_some() && reader.entry(&b2).is_some());
+
+    // Delete the shared pack; reading `b1` hits 404 and retires `shared_pack`.
+    cluster.raw.delete(&shared_pack).await.unwrap();
+    assert_eq!(reader.get(&b1).await, Err(tonic::Code::NotFound));
+    assert!(reader.cas.is_pack_retired(&shared_pack));
+
+    // Sibling `b2` is still in `index`, but its pack is retired: `FindMissingBlobs` must report
+    // `b2` missing, `located_here` must not advertise the dead pack, and a repair `PutBlob(b2)`
+    // MUST write a new copy rather than deduplicating against `shared_pack`.
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&b2)], true).await.unwrap(),
+        vec![digest(&b2)],
+        "sibling in retired pack must be reported missing"
+    );
+    assert!(
+        reader.cas.located_here(&format::sha256(&b2)).is_none(),
+        "sibling in retired pack must not be advertised by located_here"
+    );
+    reader.put(&[&b2]).await;
+    reader.flush().await;
+
+    let cold = cluster.node("cold", settings(), false);
+    assert_eq!(cold.get(&b2).await.as_deref(), Ok(&b2[..]));
+}
+
+/// Review 564 #3629: with 257 manifests (`> 256` default `EVICTED_BUDGET.max_manifests`) and an
+/// unmanifested pack on a host with evicted index entries (`index_entries = 1`):
+/// - `FindMissingBlobs` and `GetBlob` for a brand-new absent digest must return missing /
+///   `NOT_FOUND` immediately (via the lock-free `BucketBloom`), never looping on `UNAVAILABLE`.
+/// - `FindMissingBlobs` and `GetBlob` for an evicted digest in an unlisted pack must succeed on
+///   the first call because Phase 2 runs independently of Phase 1 exhausting `max_manifests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_manifests_do_not_starve_negative_lookups_or_unlisted_packs() {
+    let cluster = Cluster::new();
+    let writer = cluster.node(
+        "writer",
+        Settings {
+            index_entries: 16,
+            memory_bytes: 0,
+            flush: Duration::from_millis(20),
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    let day = format::date(writer.cas.bucket_now());
+
+    // Seed 257 distinct manifests (`> 256` default `max_manifests`) into the bucket.
+    for i in 0..257u64 {
+        let sha = format::sha256(&format!("many-manifests-blob-{i}").into_bytes());
+        let pack_key: Arc<str> = Arc::from(format!("_cas/packs/{day}/{i:032x}.pack"));
+        let table = Table {
+            entries: vec![(
+                sha,
+                format::Stored {
+                    offset: format::HEADER,
+                    len: 16,
+                    raw_len: 16,
+                    encoding: format::Encoding::Raw,
+                    crc: 0,
+                },
+            )],
+        };
+        let manifest_key = format!("_cas/index/{day}/{i:016x}-0000000000000001.idx");
+        let bytes = format::encode_manifest(&[format::Listed { key: pack_key, table }]);
+        cluster.raw.put(&manifest_key, bytes.into(), PutMode::Create).await.unwrap();
+    }
+    assert_eq!(cluster.keys("_cas/index/").await.len(), 257);
+
+    // Upload one real UNMANIFESTED pack via `writer`'s auto-flush (`manifest_every: NEVER`).
+    let unlisted_blob = noise(251, 2048);
+    writer.put(&[&unlisted_blob]).await;
+    let deadline = Instant::now() + PATIENCE;
+    while cluster.keys("_cas/packs/").await.is_empty() {
+        assert!(Instant::now() < deadline, "unlisted pack never uploaded");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cluster.keys("_cas/index/").await.len(), 257);
+
+    // Boot a reader with `index_entries = 1`: bootstrap ingests all 257 manifests + the unlisted
+    // pack, causing index evictions and marking `BucketBloom` complete.
+    let reader = cluster.node(
+        "reader",
+        Settings {
+            index_entries: 1,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    reader.cas.indexed().await;
+    assert_eq!(
+        reader.cas.counts.corrupt.load(Ordering::Relaxed),
+        0,
+        "all 257 seeded manifests must decode cleanly"
+    );
+    assert!(reader.cas.index_has_evictions());
+
+    // 1. Brand-new absent digest must return missing / NOT_FOUND immediately, never UNAVAILABLE.
+    let brand_new = noise(252, 512);
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&brand_new)], true).await.unwrap(),
+        vec![digest(&brand_new)],
+        "new digest must not fail UNAVAILABLE with 257 manifests"
+    );
+    assert_eq!(reader.get(&brand_new).await, Err(tonic::Code::NotFound));
+
+    // 2. Evict `unlisted_blob` from `reader`'s 1-entry index, then verify BOTH `FindMissingBlobs`
+    //    and `GetBlob` recover it from the unlisted pack on the first call despite 257 manifests.
+    reader.put(&[&noise(253, 512)]).await;
+    assert!(reader.entry(&unlisted_blob).is_none());
+    assert_eq!(
+        reader.cas.find_missing(&[digest(&unlisted_blob)], true).await.unwrap(),
+        Vec::<Digest>::new(),
+        "evicted blob in unlisted pack must be found by FindMissingBlobs despite 257 manifests"
+    );
+    reader.put(&[&noise(254, 512)]).await;
+    assert!(reader.entry(&unlisted_blob).is_none());
+    assert_eq!(
+        reader.get(&unlisted_blob).await.as_deref(),
+        Ok(&unlisted_blob[..]),
+        "evicted blob in unlisted pack must be readable by GetBlob despite 257 manifests"
+    );
 }
 
 /// Review 517 #3312: temporary R2 LIST failure during on-demand discovery returns UNAVAILABLE

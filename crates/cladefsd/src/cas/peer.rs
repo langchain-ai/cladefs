@@ -636,41 +636,54 @@ fn admitted(cas: &Cas, asker: Option<&proto::CasAsker>) -> Result<Arc<str>, Stat
 }
 
 /// Serves a peer's `CasRead`: the blobs asked this host holds, checked, [`MOST_BYTES`] of them at
-/// most. Uses ONE batched off-worker local pack scan per request when the bounded digest index has
-/// evictions (review 562 #3612, review 563 #3626).
+/// most. Snapshots initial local index placements for the whole batch and runs ONE batched
+/// off-worker local pack scan for misses when the bounded digest index has evictions so placing
+/// recovered hits cannot evict an initial hit in the same batch (review 562 #3612, review 563
+/// #3626, review 564 #3630).
 pub(crate) async fn serve_read(
     cas: &Arc<Cas>,
     request: proto::CasReadRequest,
 ) -> Result<proto::CasReadResponse, Status> {
     admitted(cas, request.asker.as_ref())?;
     let shas = digests(&request.digests)?;
-    let local_fallback = if cas.index_has_evictions() {
-        let missed: HashSet<Sha> = shas.iter().copied().filter(|sha| !cas.holds(sha)).collect();
-        if missed.is_empty() {
-            std::collections::HashMap::new()
-        } else {
+    // Capture every initially indexed local placement BEFORE `cas.place` can evict entries from a
+    // tiny bounded index (#3630).
+    let (mut placements, has_evictions) = {
+        let index = cas.index.lock().unwrap();
+        let mut map = std::collections::HashMap::new();
+        for &sha in &shas {
+            if let Some(local) = index.peek(&sha).and_then(|entry| entry.local) {
+                map.insert(sha, local);
+            }
+        }
+        (map, index.evictions() > 0)
+    };
+    if has_evictions {
+        let missed: HashSet<Sha> = {
+            let memory = cas.memory.lock().unwrap();
+            shas.iter()
+                .copied()
+                .filter(|sha| !placements.contains_key(sha) && memory.peek(sha).is_none())
+                .collect()
+        };
+        if !missed.is_empty() {
             let hits = local_cell::upload::blocking(|| {
                 cas.store.lookup_local_batch(&missed, &cas.settings)
             });
             for (&sha, &(pack, stored, own, ref remote_key)) in &hits {
-                cas.place(sha, stored.raw_len, pack, stored, own);
+                if cas.place(sha, stored.raw_len, pack, stored, own) {
+                    placements.insert(sha, super::Local { pack, stored, own });
+                }
                 if let Some(key) = remote_key {
                     cas.learn_remote(sha, Remote { key: Arc::clone(key), stored });
                 }
             }
-            hits
         }
-    } else {
-        std::collections::HashMap::new()
-    };
+    }
     let mut blobs = Vec::new();
     let mut bytes = 0u64;
     for sha in shas {
-        let fallback = local_fallback.get(&sha).map(|&(pack, stored, own, _)| super::Local {
-            pack,
-            stored,
-            own,
-        });
+        let fallback = placements.get(&sha).copied();
         let Some(blob) = cas.held_with(&sha, fallback).await else { continue };
         let more = blob.len() as u64;
         if bytes.saturating_add(more) > MOST_BYTES {
@@ -805,19 +818,27 @@ pub(crate) fn serve_announce(
     }
     for (sha, size, remote, data) in noted {
         let mut taken = false;
-        cas.index.lock().unwrap().update(sha, |entry| {
-            // A length other than the one this host knows is no word of the blob (review 509
-            // finding 3225).
-            if !entry.sized(size) {
-                return;
-            }
-            taken = true;
-            entry.held_by(Arc::clone(&holder));
-            // The asker's say-so: read and checked before anything relies on it but a read.
-            if let Some(remote) = remote {
-                entry.hint(remote);
-            }
-        });
+        {
+            let mut index = cas.index.lock().unwrap();
+            let retired = cas.retired.lock().unwrap();
+            let retired_packs = cas.retired_packs.lock().unwrap();
+            index.update(sha, |entry| {
+                // A length other than the one this host knows is no word of the blob (review 509
+                // finding 3225).
+                if !entry.sized(size, &retired_packs) {
+                    return;
+                }
+                taken = true;
+                entry.held_by(Arc::clone(&holder));
+                // The asker's say-so: read and checked before anything relies on it but a read.
+                if let Some(remote) = remote
+                    && retired.peek(&(sha, remote.clone())).is_none()
+                    && retired_packs.peek(&remote.key).is_none()
+                {
+                    entry.hint(remote, &retired_packs);
+                }
+            });
+        }
         if let Some(data) = data.filter(|_| taken) {
             cas.remember(sha, &data);
         }

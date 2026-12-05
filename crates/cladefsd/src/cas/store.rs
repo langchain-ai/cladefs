@@ -97,10 +97,12 @@ pub(crate) struct Pack {
     /// exposing uncommitted `pack_of` entries before `seal` succeeds (review 562 #3605).
     durable: AtomicBool,
     entries: Mutex<Vec<(Sha, Stored)>>,
-    /// Blobs in this pack whose local bytes failed checksum/digest verification: excluded from
-    /// local lookups and `Cas::place` revalidation while keeping `entries` intact so `seal()` and
-    /// `upload::check()` still detect and report `DATA_LOSS` on `Flush` (review 563 #3617/#3618).
-    corrupt: Mutex<HashSet<Sha>>,
+    /// Specific `(Sha, Stored)` coordinates in this pack whose local bytes failed checksum/digest
+    /// verification: excluded from local lookups and `Cas::place` revalidation while keeping
+    /// `entries` intact for `seal()`/`upload::check()` `DATA_LOSS` reporting AND allowing a repair
+    /// `PutBlob` appended at a fresh offset in the same open pack to succeed (review 563
+    /// #3617/#3618, review 564 #3631).
+    corrupt: Mutex<HashSet<(Sha, Stored)>>,
     /// Its file's length.
     size: AtomicU64,
     /// The bytes of the blobs given it, as admitted ([`Store::admit`]).
@@ -700,33 +702,33 @@ impl Store {
         })
     }
 
-    /// Marks `sha` in pack `id` as proven-corrupt for local lookups and `Cas::place` revalidation
-    /// WITHOUT mutating `pack.entries`, so `seal()` and `upload::check()` still see the full
-    /// original upload inventory and report `DATA_LOSS` on `Flush` (review 562 #3606, review 563
-    /// #3617/#3618).
-    pub(crate) fn forget_entry(&self, id: PackId, sha: &Sha) {
+    /// Marks the specific `(sha, stored)` coordinate in pack `id` as proven-corrupt for local
+    /// lookups and `Cas::place` revalidation WITHOUT mutating `pack.entries` and without hiding a
+    /// repair record appended for `sha` at a fresh offset in the same open pack (review 562 #3606,
+    /// review 563 #3617/#3618, review 564 #3631).
+    pub(crate) fn forget_entry(&self, id: PackId, sha: &Sha, stored: Stored) {
         let packs = self.packs.lock().unwrap();
         if let Some(pack) = packs.by_id.get(&id) {
-            pack.corrupt.lock().unwrap().insert(*sha);
+            pack.corrupt.lock().unwrap().insert((*sha, stored));
         }
     }
 
-    /// Whether `id` is still held by this store AND `sha` has not been marked corrupt inside it
-    /// (called under `Cas::index` to serialize `Cas::place` against concurrent
-    /// `Cas::forget_placed`; strict `index -> store.packs -> pack.corrupt` lock order; review 563
-    /// #3618).
-    pub(crate) fn holds_live_entry(&self, id: PackId, sha: &Sha) -> bool {
+    /// Whether `id` is still held by this store AND the specific `(sha, stored)` coordinate has
+    /// not been marked corrupt inside it (called under `Cas::index` to serialize `Cas::place`
+    /// against concurrent `Cas::forget_placed`; strict `index -> store.packs -> pack.corrupt` lock
+    /// order; review 563 #3618, review 564 #3631).
+    pub(crate) fn holds_live_entry(&self, id: PackId, sha: &Sha, stored: Stored) -> bool {
         let packs = self.packs.lock().unwrap();
         let Some(pack) = packs.by_id.get(&id) else {
             return false;
         };
-        !pack.corrupt.lock().unwrap().contains(sha)
+        !pack.corrupt.lock().unwrap().contains(&(*sha, stored))
     }
 
     /// Scans live durable local packs' in-memory tables in ONE pass for all digests in `wanted`
     /// when the bounded digest index has evicted entries (boards 15954, 15979, review 562
-    /// #3605/#3610, review 563 #3617). Skips uncommitted packs and entries marked corrupt, and
-    /// prefers `Kind::Own` packs over `Kind::Cache`.
+    /// #3605/#3610, review 563 #3617, review 564 #3631). Skips uncommitted packs and corrupt
+    /// `(sha, stored)` coordinates, and prefers `Kind::Own` packs over `Kind::Cache`.
     pub(crate) fn lookup_local_batch(
         &self,
         wanted: &HashSet<Sha>,
@@ -755,7 +757,7 @@ impl Store {
             let corrupt = pack.corrupt.lock().unwrap().clone();
             let entries = pack.entries.lock().unwrap();
             for &(sha, stored) in entries.iter() {
-                if !wanted.contains(&sha) || corrupt.contains(&sha) {
+                if !wanted.contains(&sha) || corrupt.contains(&(sha, stored)) {
                     continue;
                 }
                 match found.get_mut(&sha) {
