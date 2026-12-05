@@ -164,10 +164,13 @@ mod host {
                 "CLADEFS_CELLS_WINDOW_MIB must be an even MiB value >= 320 (XFS minimum), got \
                  {window_mib}"
             );
+            let window = window_mib.checked_mul(MIB).with_context(|| {
+                format!("CLADEFS_CELLS_WINDOW_MIB={window_mib} overflows u64 bytes")
+            })?;
             let settings = Self {
                 vcpus: u8::try_from(count("CLADEFS_CELLS_VCPUS", 1)?)?,
                 vm_mib: u32::try_from(count("CLADEFS_CELLS_VM_MIB", 256)?)?,
-                window: window_mib * MIB,
+                window,
                 step: usize::try_from(count("CLADEFS_CELLS_STEP", 16)?)?,
                 max: usize::try_from(count("CLADEFS_CELLS_MAX", 1000)?)?,
                 floor: usize::try_from(count("CLADEFS_CELLS_FLOOR", 1)?)?,
@@ -175,6 +178,7 @@ mod host {
                 ready_secs: count("CLADEFS_CELLS_READY_SECS", 120)?,
             };
             ensure!(settings.vcpus >= 1, "CLADEFS_CELLS_VCPUS is 1 at least");
+            ensure!(settings.vm_mib >= 1, "CLADEFS_CELLS_VM_MIB is 1 at least");
             ensure!(settings.step >= 1, "CLADEFS_CELLS_STEP is 1 at least");
             ensure!(settings.max >= 1, "CLADEFS_CELLS_MAX is 1 at least");
             ensure!(settings.window_secs >= 1, "CLADEFS_CELLS_WINDOW_SECS is 1 at least");
@@ -289,10 +293,15 @@ mod host {
     }
 
     /// Returns the first exceeded budget (if any) and each probe's `(p99_ms, max_ms)`.
+    /// An empty probe sample set fails budget judgment (`Some("samples")`) rather than passing with
+    /// zero percentiles (hotbed review 542, finding #3496).
     fn past_budget(
         samples: &[[u64; PROBES.len()]],
         boots: &[u64],
     ) -> (Option<&'static str>, Vec<(u64, u64)>) {
+        if samples.is_empty() {
+            return (Some("samples"), vec![(0, 0); PROBES.len()]);
+        }
         let mut past = None;
         let mut judged = Vec::new();
         for (at, (name, budget)) in PROBES.iter().enumerate() {
@@ -478,13 +487,44 @@ mod host {
         restored: Option<Duration>,
     }
 
+    /// Owns the spawned `cladefsd` child process and ensures it is killed and reaped on any early
+    /// return (hotbed review 542, finding #3500).
+    struct DaemonGuard(Option<std::process::Child>);
+
+    impl DaemonGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("daemon still running").id()
+        }
+
+        fn stop(&mut self) -> anyhow::Result<()> {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                child.wait()?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     struct Host<'a> {
         test_setup: &'a TestSetup,
         root: PathBuf,
         socket: PathBuf,
         base: cladefs::CellId,
         base_version: u64,
-        daemon: std::process::Child,
+        daemon: DaemonGuard,
         memory: HostMemory,
         settings: Settings,
         zygote: Option<Zygote>,
@@ -605,8 +645,13 @@ mod host {
             let within = Duration::from_secs(self.settings.ready_secs);
             let stream = (firecracker.accept_within(&listening.listener, Some(within)))
                 .context("the zygote's guest")?;
+            let left = within.saturating_sub(made.elapsed());
+            ensure!(!left.is_zero(), "the zygote's guest wasn't ready within {within:?}");
+            stream.set_read_timeout(Some(left))?;
             let mut said = String::new();
-            BufReader::new(&stream).read_line(&mut said)?;
+            BufReader::new(&stream)
+                .read_line(&mut said)
+                .context("reading the zygote's ready-to-snap greeting")?;
             ensure!(said == "ready-to-snap\n", "the zygote's guest said {said:?}");
             let dir = &self.test_setup.tmp_dir;
             let snapshot = dir.join("zygote.snapshot");
@@ -754,7 +799,9 @@ mod host {
             let metrics = crate::measure::metrics_address()?;
             let metrics_at = metrics.to_string();
             let env = [("CLADEFSD_METRICS", OsStr::new(&metrics_at))];
-            let daemon = crate::common::spawn_daemon(test_setup, &socket, "cladefsd", &env, None)?;
+            let daemon = DaemonGuard::new(crate::common::spawn_daemon(
+                test_setup, &socket, "cladefsd", &env, None,
+            )?);
             let imported = Instant::now();
             let imported_resp = control(&socket)?.call(async |client| {
                 client
@@ -789,9 +836,7 @@ mod host {
                 false => Ok(()),
             }
             .and_then(|()| self.ramp(&host, measured));
-            let mut daemon = host.daemon;
-            daemon.kill()?;
-            daemon.wait()?;
+            host.daemon.stop()?;
             ramped?;
             for entry in std::fs::read_dir(dir)? {
                 let path = entry?.path();
@@ -815,6 +860,7 @@ mod host {
             let kvm_before = kvm_tables()?;
             let mut ramp = Ramp::new(settings, host.room()?);
             let (mut step, mut last, mut full) = (0, None, false);
+            let mut pending_boots: Vec<u64> = Vec::new();
             let limit = loop {
                 if full {
                     break Limit::Full;
@@ -838,6 +884,12 @@ mod host {
                             break;
                         }
                     }
+                }
+                // If an ENOMEM refused the very first fork of a batch (including step 1 with zero
+                // running VMs), stop immediately without observing an empty/unchanged step or
+                // dividing by zero (hotbed review 542, finding #3494).
+                if full && booting.is_empty() {
+                    break Limit::Full;
                 }
                 let spawn_secs = spawned.elapsed().as_secs_f64();
                 let started_count = booting.len();
@@ -881,22 +933,32 @@ mod host {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 };
+                // Retain the batch's boot/restore timings across a recheck window (`added == 0`)
+                // so a failed boot budget cannot be cleared by an empty `boots` slice and a
+                // recovered probe window still reports the batch's real boot p99 (hotbed review
+                // 542, finding #3495).
+                let judged_boots = if boots.is_empty() {
+                    pending_boots.clone()
+                } else {
+                    pending_boots = boots.clone();
+                    boots
+                };
                 let readied_secs = spawned.elapsed().as_secs_f64();
                 heard.lock().unwrap().samples.clear();
                 std::thread::sleep(Duration::from_secs(settings.window_secs));
                 let samples = std::mem::take(&mut heard.lock().unwrap().samples);
                 check(step, &mut cells, &heard, host, measured)?;
-                let (past, judged) = past_budget(&samples, &boots);
+                let (past, judged) = past_budget(&samples, &judged_boots);
                 let running = cells.0.len();
                 let room = host.room()?;
-                let per_vm = ramp.room_before.saturating_sub(room) / running as u64;
+                let per_vm = ramp.room_before.saturating_sub(room) / running.max(1) as u64;
                 let mut line = format!(
                     "cells-per-host: step={step} vms={running} added={started_count} room_mib={} \
                      per_vm_mib={:.1} spawn_s={spawn_secs:.1} ready_s={readied_secs:.1} \
                      boot_p99_ms={} samples={}",
                     room / MIB,
                     per_vm as f64 / MIB as f64,
-                    percentile(&mut boots.clone(), 99),
+                    percentile(&mut judged_boots.clone(), 99),
                     samples.len(),
                 );
                 for ((name, _), (p99, worst)) in PROBES.iter().zip(&judged) {
@@ -909,11 +971,15 @@ mod host {
                 eprintln!("{line}");
                 host.memory.say(running, &format!("step-{step}"), None, "")?;
                 match ramp.judged(running, past) {
-                    Verdict::Held => last = Some((per_vm, boots, judged)),
+                    Verdict::Held => last = Some((per_vm, judged_boots, judged)),
                     Verdict::Again => {}
                     Verdict::Stop(limit) => break limit,
                 }
             };
+            // Verify clean guest shutdown before emitting the completion line consumed by
+            // `scripts/cells-per-host.py` so a failed shutdown can never be certified as passing
+            // (hotbed review 542, finding #3497).
+            self.stop(&mut cells, measured)?;
             eprintln!("cells-per-host: held={} limit={limit}", ramp.held);
             measured.higher("cells.held", "VMs", ramp.held as f64);
             if let Some((per_vm, mut boots, judged)) = last {
@@ -923,7 +989,6 @@ mod host {
                     measured.lower(format!("cells.{name}_p99"), "ms", p99 as f64);
                 }
             }
-            self.stop(&mut cells, measured)?;
             ensure!(
                 ramp.held >= settings.floor,
                 "held {} VMs, fewer than CLADEFS_CELLS_FLOOR's {}",
@@ -1094,6 +1159,7 @@ mod host {
         fn past_budget_picks_first_exceeded_probe_or_boot() {
             let ok = [[1000, 2000, 3000, 4000]];
             assert_eq!(past_budget(&ok, &[500]).0, None);
+            assert_eq!(past_budget(&[], &[500]).0, Some("samples"));
             let slow_fsync = [[1000, 2000, 3000, 300_000]];
             assert_eq!(past_budget(&slow_fsync, &[500]).0, Some("fsync"));
             assert_eq!(past_budget(&ok, &[BOOT_BUDGET_MS + 1]).0, Some("boot"));
@@ -1254,11 +1320,12 @@ mod guest {
             let mut probes = Probes::new();
             // Warm the boot/probe working set before readiness or zygote snapshot.
             probes.round(Duration::ZERO);
-            let ready_ms = match self.zygote {
-                true => be_the_zygote().elapsed().as_millis() as u64,
-                false => uptime_ms(),
-            };
+            let restored_at = self.zygote.then(be_the_zygote);
             let mut to_host = connect();
+            let ready_ms = match restored_at {
+                Some(at) => at.elapsed().as_millis() as u64,
+                None => uptime_ms(),
+            };
             writeln!(to_host, "ready uptime_ms={ready_ms}").expect("telling the host");
             let memory = |to_host: &mut fs::File| {
                 writeln!(to_host, "memory {}", crate::measure::itself()).expect("telling the host")

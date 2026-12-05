@@ -414,6 +414,7 @@ mod outside_tokio {
                 true
             }
         };
+        let mut spawn_err = None;
         if spawn
             && let Err(err) = std::thread::Builder::new()
                 .name("cladefs local io".to_owned())
@@ -422,15 +423,22 @@ mod outside_tokio {
             let mut state = pool.state.lock().unwrap_or_else(|err| err.into_inner());
             state.workers -= 1;
             if state.workers == 0 {
+                // Drop unserviceable queued jobs so waiters fail instead of hanging, then fall
+                // through to `rx.recv()` in case an already-running worker completed this job
+                // before exiting (hotbed review 542, finding #3492).
                 state.queue.clear();
-                return Err(generic(format!("spawning local bucket worker: {err}")));
+                spawn_err = Some(err);
+            } else {
+                pool.wake.notify_one();
             }
-            pool.wake.notify_one();
         }
         match rx.recv() {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(payload)) => std::panic::resume_unwind(payload),
-            Err(_) => Err(generic("local bucket worker stopped before running write".to_owned())),
+            Err(_) => Err(generic(match spawn_err {
+                Some(err) => format!("spawning local bucket worker: {err}"),
+                None => "local bucket worker stopped before running write".to_owned(),
+            })),
         }
     }
 }
@@ -826,7 +834,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
+        let timed = runtime.block_on(async {
             let bucket = file(dir.path());
             let mut keys = Vec::new();
             for i in 0..16u32 {
@@ -858,9 +866,9 @@ mod tests {
                 });
                 futures::future::try_join_all(tasks).await.unwrap();
             };
-            tokio::time::timeout(std::time::Duration::from_secs(10), work)
-                .await
-                .expect("locked writes deadlocked a 1-thread Tokio blocking pool");
+            if tokio::time::timeout(std::time::Duration::from_secs(10), work).await.is_err() {
+                return Err("locked writes deadlocked a 1-thread Tokio blocking pool");
+            }
             for i in 0..16u32 {
                 let key = format!("dir-{i}/object");
                 if i % 2 == 0 {
@@ -869,6 +877,13 @@ mod tests {
                     assert_eq!(bucket.get(&key).await.unwrap().bytes, format!("ov{i}").as_bytes());
                 }
             }
+            Ok(())
         });
+        if let Err(msg) = timed {
+            // Bound runtime teardown on regression so a wedged blocking thread does not hang
+            // `Drop for Runtime` indefinitely (hotbed review 542, finding #3493).
+            runtime.shutdown_background();
+            panic!("{msg}");
+        }
     }
 }
