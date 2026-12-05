@@ -608,6 +608,7 @@ fn volume_size(daemon: &Arc<Daemon>, cell: CellId) -> Result<u64, Errno> {
     }
     let path = cell_dir(daemon, cell)?;
     let working = Arc::clone(daemon);
+    // cladefs: outside the simulation: FUSE, never built under madsim.
     daemon.block_on(daemon.run(async move { cells::logical_capacity(&working, path).await }))
 }
 
@@ -666,6 +667,7 @@ fn roots(daemon: &Daemon) -> Result<Vec<PathBuf>, Errno> {
 
 /// The names in `dir` that `parse` reads, with what it reads of each: none if `dir` isn't there.
 fn listed(dir: &Path, parse: impl Fn(&str) -> Option<u64>) -> Result<Vec<u64>, Errno> {
+    // cladefs: outside the simulation: FUSE, never built under madsim.
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -907,6 +909,7 @@ fn open_volume(daemon: &Arc<Daemon>, cell: CellId, access: Access) -> Result<u64
 /// says.
 fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
     // Its image's size its own while it is open here (see the module docs).
+    // cladefs: outside the simulation: FUSE, never built under madsim.
     let embedded = daemon.block_on(daemon.open_embedded_image(cell))?;
     // The cell its directory keeps, not another misplaced there, its writer now (review 634
     // #3999).
@@ -1065,6 +1068,7 @@ pub(crate) fn fallocate(
             let parts = u64::from(offset % block != 0) + u64::from(end % block != 0);
             disk.changes.add(parts * block);
             let zeroing = disk.blocks.write_zeroes_async(offset, end - offset);
+            // cladefs: outside the simulation: FUSE, never built under madsim.
             futures::executor::block_on(zeroing).map_err(|err| {
                 failed(&disk, format_args!("discarding {len} bytes at {offset}"), &err)
             })
@@ -1100,6 +1104,7 @@ fn sync(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Errno>
 /// Waits for `disk`'s cell's commits so far to reach `level`. Blocks: off the daemon's runtime.
 fn wait_for(daemon: &Arc<Daemon>, disk: &Disk, level: FuseSync) -> Result<(), Errno> {
     let open_cell = Arc::clone(disk.embedded.open_cell());
+    // cladefs: outside the simulation: FUSE, never built under madsim.
     daemon.block_on(daemon.run(async move {
         match level {
             FuseSync::Local => open_cell.flush().await,
@@ -1117,11 +1122,13 @@ fn meta(daemon: &Arc<Daemon>, cell: CellId) -> Result<Vec<u8>, Errno> {
         slot.disk.as_ref().map(|disk| (disk.size, slot.writers > 0))
     };
     let (working, stated) = (Arc::clone(daemon), path.clone());
+    // cladefs: outside the simulation: FUSE, never built under madsim.
     let state = daemon.block_on(daemon.run(async move { cells::stat(&working, stated).await }))?;
     let capacity = match here {
         Some((size, _)) => size,
         None => {
             let working = Arc::clone(daemon);
+            // cladefs: outside the simulation: FUSE, never built under madsim.
             daemon.block_on(
                 daemon.run(async move { cells::logical_capacity(&working, path).await }),
             )?
