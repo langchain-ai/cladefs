@@ -327,11 +327,7 @@ impl Ublk {
         if let Some(Err(errno)) = self.probed.known() {
             return Err(errno);
         }
-        let res = sweep_on(kernel, own, alive);
-        if res == Err(Errno::ENOTSUP) {
-            self.probed.record_unsupported();
-        }
-        res
+        sweep_on_with(kernel, own, alive, Some(&self.probed))
     }
 }
 
@@ -1600,7 +1596,20 @@ impl Drop for Queue {
 /// has a device open still, a filesystem left mounted on it (hotbed review 500 #3135). How many it
 /// deleted; `Err` if any it found couldn't be looked at or deleted, after trying every other.
 /// Blocks: called on a blocking thread.
+#[cfg(test)]
 fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Result<usize, Errno> {
+    sweep_on_with(kernel, own, alive, None)
+}
+
+/// Like [`sweep_on`], also notifying `probed` immediately if any `DEL_DEV_ASYNC` call returns
+/// `ENOTSUP`, even when an earlier device's inspection or deletion returned another error
+/// (review 549 #3545).
+fn sweep_on_with<K: Kernel>(
+    kernel: &K,
+    own: u32,
+    alive: impl Fn(u32) -> bool,
+    probed: Option<&Probed>,
+) -> Result<usize, Errno> {
     let _exclusive = kernel.exclusive()?;
     let (mut swept, mut failed) = (0, None);
     for id in kernel.leftovers().ids() {
@@ -1611,6 +1620,11 @@ fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Res
                     swept += 1;
                 }
                 Err(errno) => {
+                    if errno == Errno::ENOTSUP
+                        && let Some(probed) = probed
+                    {
+                        probed.record_unsupported();
+                    }
                     failed.get_or_insert(errno);
                 }
             },
@@ -1638,6 +1652,11 @@ fn sweep_on<K: Kernel>(kernel: &K, own: u32, alive: impl Fn(u32) -> bool) -> Res
         match remove(kernel, id) {
             Ok(()) => swept += 1,
             Err(errno) => {
+                if errno == Errno::ENOTSUP
+                    && let Some(probed) = probed
+                {
+                    probed.record_unsupported();
+                }
                 failed.get_or_insert(errno);
             }
         }

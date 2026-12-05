@@ -483,6 +483,25 @@ fn a_full_ublk_host_reclaims_orphans_before_probing() {
         assert_eq!(ublk.probed.check(&kernel), Err(Errno::ENOTSUP));
         assert_eq!(kernel.asked(), Vec::<String>::new(), "must not allocate another probe");
     }
+
+    // Even when an earlier device fails inspection (e.g. EACCES) before an orphan's
+    // `delete_async` returns ENOTSUPP/EINVAL, `sweep_on_kernel` still caches `ENOTSUP` so
+    // `probed.check` never leaks another probe on restart (review 549 #3545).
+    for refusal in [Errno::from_raw(sys::ENOTSUPP), Errno::EINVAL] {
+        let kernel = Scripted::default();
+        kernel.hold(0, 0);
+        kernel.hold(1, owner_flags(dead));
+        kernel.fail("info2", [Errno::EACCES]);
+        kernel.fail("delete_async", [refusal]);
+        let ublk = Ublk::default();
+        assert_eq!(ublk.sweep_on_kernel(&kernel, own, |pid| pid == own), Err(Errno::EACCES));
+        assert_eq!(
+            kernel.asked(),
+            ["exclusive 0", "devices 0", "info2 0", "info2 1", "stop 1", "delete_async 1"]
+        );
+        assert_eq!(ublk.probed.check(&kernel), Err(Errno::ENOTSUP));
+        assert_eq!(kernel.asked(), Vec::<String>::new(), "earlier EACCES must not hide ENOTSUP");
+    }
 }
 
 /// A queue whose start finishes after drain's `stop_reads` pass stops its reads immediately on
