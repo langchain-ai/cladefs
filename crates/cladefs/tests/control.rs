@@ -268,7 +268,7 @@ fn read_imported_ext4_file(
         }
         off += len as u64;
     }
-    let out = std::process::Command::new("debugfs")
+    let out = std::process::Command::new(common::debugfs())
         .args(["-R", &format!("cat {file_path}")])
         .arg(scratch.path())
         .output()

@@ -234,9 +234,29 @@ pub fn wait_on<F: std::future::Future>(future: F) -> F::Output {
 
 /// Built bucket runtime together with its test-only parked-worker counter.
 struct BuiltRuntime {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     #[cfg(all(not(madsim), any(test, feature = "testing")))]
     parked_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl BuiltRuntime {
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref().expect("bucket runtime alive until drop")
+    }
+}
+
+#[cfg(not(madsim))]
+impl Drop for BuiltRuntime {
+    fn drop(&mut self) {
+        // Dropping a `Host` inside an async context (for example an embedded daemon dropped inside
+        // a Tokio runtime or `#[tokio::test]`, board 15907 / review 503 #3187) must not panic in
+        // `tokio::runtime::Runtime::drop`; outside a runtime, keep blocking shutdown.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(runtime) = self.runtime.take()
+        {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Per-host bucket Tokio runtime holder, owned by [`crate::Host`].
@@ -318,7 +338,7 @@ fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure>
             .build()
             .map_err(|err| Failure::local(err, "the bucket runtime"))?;
         Ok(BuiltRuntime {
-            runtime,
+            runtime: Some(runtime),
             #[cfg(all(not(madsim), any(test, feature = "testing")))]
             parked_workers,
         })
@@ -326,7 +346,7 @@ fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure>
 }
 
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
-    Ok(&built_bucket_runtime_on(host)?.runtime)
+    Ok(built_bucket_runtime_on(host)?.runtime())
 }
 
 /// Waits until every task on the process's bucket runtime has completed AND every worker thread
@@ -339,12 +359,12 @@ pub fn drain_bucket_runtime_idle(timeout: std::time::Duration) -> bool {
     let Ok(built) = built_bucket_runtime_on(host) else {
         return true;
     };
-    let workers = built.runtime.metrics().num_workers();
+    let workers = built.runtime().metrics().num_workers();
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if built.runtime.metrics().num_alive_tasks() == 0
+        if built.runtime().metrics().num_alive_tasks() == 0
             && built.parked_workers.load(std::sync::atomic::Ordering::Acquire) == workers
-            && built.runtime.metrics().num_alive_tasks() == 0
+            && built.runtime().metrics().num_alive_tasks() == 0
         {
             return true;
         }

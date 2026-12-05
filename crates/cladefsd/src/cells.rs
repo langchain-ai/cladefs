@@ -1864,7 +1864,7 @@ pub(super) fn removed_if_unmade_marked_on(
 /// cladefs: where `daemon` keeps the version `version` of `cell`'s cell open for the forks of it
 /// made here ([`host_cell::version_dir`]). When no part cache is active, prefers the daemon's own
 /// managed [`DiskPool`] root so multiple daemons in one process never collide on `/tmp`.
-fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result<PathBuf, Errno> {
+pub(super) fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result<PathBuf, Errno> {
     if let Some(cache) = part_cache(daemon)? {
         return Ok(cladefs_core::host_cell::version_dir(cell, version, Some(&cache)));
     }

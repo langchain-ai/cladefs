@@ -638,3 +638,18 @@ impl Daemon {
         *slot = Some(Some((config, large_extent)));
     }
 }
+
+#[cfg(not(madsim))]
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Shut down the consolidated runtime without blocking if the last `Arc<Daemon>` drops
+        // inside another Tokio runtime (e.g. an embedded async caller or `#[tokio::test]`, board
+        // 15907), avoiding Tokio's "Cannot drop a runtime in a context where blocking is not
+        // allowed" panic. Outside a runtime, `Runtime::drop` runs normal blocking shutdown.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(runtime) = self.runtime.take()
+        {
+            runtime.shutdown_background();
+        }
+    }
+}

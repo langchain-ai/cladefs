@@ -472,7 +472,10 @@ fn images_imported_mount_and_read_back() {
         .unwrap();
     let cell: cladefs::CellId = imported.trim().parse().unwrap();
     let stat = cladefsctl.run(&[Path::new("stat"), Path::new(imported.trim())]).unwrap();
-    assert!(stat.contains("capacity 67108864\n"), "{stat}");
+    // Board 15833 / 15907: `Kind::Disk` cells pad their `OpenCell` quota with CoW/B-tree headroom
+    // via `disk_cell_capacity`, while the logical `BlockDevice` size stays exactly 64 MiB.
+    let expected_cap = cladefs_core::memory::disk_cell_capacity(67108864);
+    assert!(stat.contains(&format!("capacity {expected_cap}\n")), "{stat}");
     let base = daemon.cell_path(cell);
     let open = daemon.runtime.block_on(OpenCell::open(&base)).unwrap();
     let dev = cladefs::OpenCellDevice::new(std::sync::Arc::new(open), None).unwrap();
@@ -480,6 +483,7 @@ fn images_imported_mount_and_read_back() {
         block_device::BlockDevice::open(storage_device::DeviceHolder::new(dev), Default::default())
             .unwrap();
     let size = blocks.size().unwrap();
+    assert_eq!(size, 67108864);
     let scratch = tempfile::NamedTempFile::new().unwrap();
     scratch.as_file().set_len(size).unwrap();
     let mut buf = vec![0u8; 1 << 20];
@@ -492,7 +496,7 @@ fn images_imported_mount_and_read_back() {
         }
         off += len as u64;
     }
-    let out = std::process::Command::new("debugfs")
+    let out = std::process::Command::new(common::debugfs())
         .args(["-R", "cat /hello"])
         .arg(scratch.path())
         .output()
@@ -543,9 +547,24 @@ async fn commands_through_the_daemon() {
         .join("disk0/cells")
         .join(base32_id::Padded(base_id.tenant).to_string())
         .join(base32_id::Padded(base_id.id).to_string());
-    let base = OpenCell::open(&base_dir).await.unwrap();
-    assert_eq!(base.info().unwrap().capacity, 134217728);
+    let base = std::sync::Arc::new(OpenCell::open(&base_dir).await.unwrap());
+    // Board 15833 / 15907: resized `Kind::Disk` cell carries `disk_cell_capacity` quota headroom
+    // while its persisted `BlockDevice` logical size equals the requested 128 MiB.
+    assert_eq!(base.info().unwrap().capacity, cladefs_core::memory::disk_cell_capacity(134217728));
     assert!(base.is_public());
+    let check_base = std::sync::Arc::clone(&base);
+    let logical_size = tokio::task::spawn_blocking(move || {
+        let dev = cladefs::OpenCellDevice::new(check_base, None).unwrap();
+        let blocks = block_device::BlockDevice::open_read_only(
+            storage_device::DeviceHolder::new(dev),
+            Default::default(),
+        )
+        .unwrap();
+        blocks.size().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(logical_size, 134217728);
 }
 
 /// cladefs TASK-111.4: `stats --json` prints the stats of one moment through the daemon: its build

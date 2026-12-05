@@ -38,11 +38,12 @@ fn a_layer_swapped_once_hashed_is_not_applied() {
     let img = dir.path().join("out.ext4");
     importer.write_to_image_file(&img).unwrap();
 
-    let out = Command::new("debugfs").args(["-R", "cat /hashed"]).arg(&img).output().unwrap();
+    let debugfs = common::debugfs();
+    let out = Command::new(&debugfs).args(["-R", "cat /hashed"]).arg(&img).output().unwrap();
     assert!(out.status.success(), "debugfs cat /hashed: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, b"as hashed");
     let swapped_stat =
-        Command::new("debugfs").args(["-R", "stat /swapped"]).arg(&img).output().unwrap();
+        Command::new(&debugfs).args(["-R", "stat /swapped"]).arg(&img).output().unwrap();
     let stderr = String::from_utf8_lossy(&swapped_stat.stderr);
     assert!(
         stderr.contains("File not found") || !swapped_stat.status.success(),

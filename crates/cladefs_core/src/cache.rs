@@ -461,6 +461,20 @@ impl ExtentCache {
     }
 }
 
+#[cfg(all(not(madsim), not(feature = "shuttle")))]
+impl Drop for ExtentCache {
+    fn drop(&mut self) {
+        // Dropping an `ExtentCache` inside a Tokio runtime (for example via an isolated `Host` or
+        // embedded `Daemon`, board 15907 / review 503 #3187) must not panic in `Runtime::drop`;
+        // outside a runtime, keep blocking shutdown.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(pager) = self.pager.take()
+        {
+            pager.shutdown_background();
+        }
+    }
+}
+
 /// A sealed extent cached.
 pub struct Cached {
     extent: Arc<CachedExtent>,
@@ -4812,6 +4826,17 @@ mod full_host {
         assert_eq!(pager_threads_for(4, Some("100")), 32);
         assert_eq!(pager_threads_for(32, Some("0")), 16);
         assert_eq!(pager_threads_for(32, Some("bogus")), 16);
+    }
+
+    /// Board 15907 / review 503 #3187: dropping an `ExtentCache` whose pager runtime has been
+    /// initialized inside an async Tokio runtime must shut down in the background rather than
+    /// panicking in `tokio::runtime::Runtime::drop`.
+    #[cfg(all(not(madsim), not(feature = "shuttle")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_extent_cache_with_initialized_pager_inside_tokio_does_not_panic() {
+        let cache = ExtentCache::new(slabs::HostSlabs::new());
+        let _ = cache.pager();
+        drop(cache);
     }
 
     /// zero bytes held in the extent cache.

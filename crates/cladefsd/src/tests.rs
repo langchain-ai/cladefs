@@ -3598,8 +3598,16 @@ fn serves_hundreds_of_forks_of_a_base() {
     let resident = after.resident.saturating_sub(before.resident) / FORKS as u64;
     println!("{FORKS} forks open: before {before:?}, after {after:?}");
     println!("per fork: {files:.1} files, {} KiB resident", resident >> 10);
-    // The daemon's threads: its runtimes', and the requests' running, not a set per connection.
-    assert!(after.threads < 64, "{} threads: {:?}", after.threads, thread_names());
+    // The daemon's threads: its runtimes' (`bucket_runtime_threads()` workers + up to 32
+    // `FLUSH_TURNS` blocking threads + daemon/pager/store pools), bounded by host pools rather
+    // than growing with `FORKS` (board 15560, board 15907).
+    let max_threads = local_cell::upload::bucket_runtime_threads() + 80;
+    assert!(
+        after.threads < max_threads,
+        "{} threads (limit {max_threads}): {:?}",
+        after.threads,
+        thread_names()
+    );
     // Each fork's: the connection's two ends here, and the client's, with its kernel's memory, its
     // arena and the default one, read-only (TASK-79.17); its cell's directory, its own since
     // TASK-165.7, its open segment and its commit log (TASK-165.9). And the base's, which it is
@@ -5447,7 +5455,6 @@ fn connections_open_one_cell_at_a_time() {
 /// is served here, as tests' connections are, which says when it is done ([`serve_connection`]).
 #[test]
 fn tenants_connections_are_bounded() {
-    use std::io::Read as _;
     host();
     crate::raise_open_files_limit().unwrap();
     // cladefs: a tenant's most connections 256, not 4096, whose ends this process would hold
@@ -5470,10 +5477,29 @@ fn tenants_connections_are_bounded() {
     let first = first.unwrap();
     let connected: Vec<UnixStream> = (1..TENANTS).map(|_| connect_queued(&socket)).collect();
     let past = connect_queued(&socket);
+    // Board 13873 / 15907: refused connections send a `Told::Refused` frame naming the limit
+    // before closing with EOF.
     let closed = within(std::time::Duration::from_secs(10), move || {
-        (&past).read(&mut [0]).map_err(|err| err.kind())
+        let mut rx = crate::wire::Receiver::new(past);
+        let msg = rx
+            .receive(|| 0)
+            .map_err(|err| err.kind())?
+            .expect("refused connection must send Told::Refused before closing");
+        let told = crate::codec::Told::decode(&msg.header, &msg.payload).expect("valid Told frame");
+        let eof = rx.receive(|| 0).map_err(|err| err.kind())?;
+        Ok::<_, std::io::ErrorKind>((told, eof.is_none()))
     });
-    assert_eq!(closed, Ok(Ok(0)), "a connection past the tenant's was served");
+    match closed {
+        Ok(Ok((crate::codec::Told::Refused { reason }, true))) => {
+            assert!(
+                reason.contains(&format!("its tenant has {TENANTS}")),
+                "unexpected refusal reason: {reason}"
+            );
+        }
+        other => {
+            panic!("a connection past the tenant's was served or did not refuse cleanly: {other:?}")
+        }
+    }
 
     drop(first);
     serving.join().unwrap();
@@ -6301,12 +6327,10 @@ impl GatedReads {
     }
 
     /// Holds the reads from now on, if `held`, or lets them go.
-    #[cfg(target_os = "linux")]
     fn hold(&self, held: bool) {
         self.held.send_replace(held);
     }
 
-    #[cfg(target_os = "linux")]
     fn waiting(&self) -> usize {
         self.waiting.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -6480,48 +6504,95 @@ async fn faults_waiting_for_object_storage_hold_up_no_request() {
 }
 
 /// TASK-443.6: restores of a version, all at once, wait for the one opening it however long its
-/// opening takes, here from object storage 600 ms away, some 11 s, and for each other: none
-/// fails. Each waited `CLOSING_WAIT` (10 s) at most before, its turn at the version's cell
-/// coming after the opening and the turns of those that took it first, and failed `EBUSY`, 11 of
-/// 20 so (3 restores at once wait less: none failed).
+/// opening takes, and for each other: none fails. Each waited `CLOSING_WAIT` (10 s) at most
+/// before, its turn at the version's cell coming after the opening and the turns of those that
+/// took it first, and failed `EBUSY`, 11 of 20 so (3 restores at once wait less: none failed).
+///
+/// Board 15907 / review 503 #3188: deterministically hold the opening bucket read via `GatedReads`,
+/// observe queued restores waiting on the version's cell-table hold, keep the hold past
+/// `CLOSING_WAIT` (10 s), and assert none timed out early before releasing; then time
+/// `connect_forked` alone (excluding post-connect reads) and assert all 20 succeed.
 #[test]
 fn restores_wait_for_a_version_however_long_its_opening_takes() {
+    use std::sync::Arc;
     const RESTORES: usize = 20;
     host();
-    // SAFETY: As in host.
-    unsafe { std::env::set_var("CLADEFS_BUCKET_LATENCY_MS", "600") };
+    let gated = Arc::new(GatedReads::new());
+    let daemon = crate::Daemon::new();
+    daemon.use_bucket(Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(gated.clone(), "cells").unrouted(),
+    ));
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || serve(listener));
+    let serving = Arc::clone(&daemon);
+    let accept_thread = std::thread::spawn(move || serving.serve(listener));
     let client = CellClient::connect(&socket, dir.path().join("store"), 1 << 24).unwrap();
     let extent = ExtentId { cell: client.cell(), sequence: 1 };
     write(&client, extent, 0, &pattern(6, BLOCK)).unwrap();
     client.commit(Some(b"snapshot")).unwrap();
     let version = client.make_version().unwrap();
+    let version_cell = cladefs_core::CellId { tenant: client.tenant(), id: version.cell };
     drop(client);
+    let version_key = crate::cells::cell_dir_key(
+        &crate::cells::version_dir(&daemon, version_cell, version.version).unwrap(),
+    );
+
+    gated.hold(true);
     let restoring: Vec<_> = (0..RESTORES)
         .map(|n| {
             let (socket, to) = (socket.clone(), dir.path().join(format!("restore-{n}")));
             std::thread::spawn(move || {
                 let start = std::time::Instant::now();
                 let restored = CellClient::connect_forked(&socket, to, version, 0);
+                let connect_took = start.elapsed();
                 let root = restored.map_err(|error| error.errno()).and_then(|client| {
                     assert_eq!(read(&client, extent, 0, BLOCK), Ok(pattern(6, BLOCK)));
                     client.root().map_err(Some)
                 });
-                (root, start.elapsed())
+                (root, connect_took)
             })
         })
         .collect();
+
+    // Wait until the first restore holds `version_key` inside `opened_version` (blocked on its
+    // bucket read) and at least one peer restore is queued waiting on `version_key`.
+    let queue_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while gated.waiting() == 0 || !daemon.table.is_waited_for(&version_key) {
+        assert!(
+            std::time::Instant::now() < queue_deadline,
+            "restores did not queue behind held version opening (gated.waiting={}, waited={})",
+            gated.waiting(),
+            daemon.table.is_waited_for(&version_key),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Hold the version opening past `CLOSING_WAIT` while queued restores wait; if `VERSION_WAIT`
+    // regressed to `CLOSING_WAIT`, queued restores would time out with `EBUSY` before release.
+    let contended = std::time::Instant::now();
+    std::thread::sleep(crate::cells::CLOSING_WAIT + std::time::Duration::from_millis(500));
+    assert!(
+        contended.elapsed() > crate::cells::CLOSING_WAIT,
+        "held version opening for {:?}",
+        contended.elapsed(),
+    );
+    let early = restoring.iter().filter(|thread| thread.is_finished()).count();
+    gated.hold(false);
+    assert_eq!(
+        early, 0,
+        "{early} of {RESTORES} restores returned before the held version opening was released",
+    );
+
     let restored: Vec<_> = restoring.into_iter().map(|thread| thread.join().unwrap()).collect();
     println!("{RESTORES} restores at once: {restored:?}");
-    // They took past what they waited for before, or this shows nothing.
     let longest = restored.iter().map(|(_, took)| *took).max().unwrap();
-    assert!(longest > crate::cells::CLOSING_WAIT, "the restores took {longest:?}");
+    assert!(longest > crate::cells::CLOSING_WAIT, "connect_forked took {longest:?}");
     for (n, (root, _)) in restored.iter().enumerate() {
         assert_eq!(root, &Ok(b"snapshot".to_vec()), "restore {n}");
     }
+    crate::server::stop_accepting(&daemon);
+    accept_thread.join().unwrap();
 }
 
 /// TASK-92.5: the restores of a zygote's snapshot, all at once, here with object storage as far
@@ -9983,10 +10054,15 @@ fn embedded_cells_flush_ordered_commits_in_background() {
         open_cell.commit_ordered(Some(b"root")).await.unwrap();
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while open_cell.flush_pending() {
+    // `flush_turn` clears `flush_pending()` inside `OpenCell::flush()` before incrementing
+    // `flush_turns()` via `flush_turned()`, so wait for both to complete (board 15907).
+    while open_cell.flush_pending() || open_cell.flush_turns() == 0 {
         assert!(
             std::time::Instant::now() < deadline,
-            "embedded cell's background flusher did not flush ordered commit within 5s"
+            "embedded cell's background flusher did not finish ordered commit turn within 5s \
+             (pending={}, turns={})",
+            open_cell.flush_pending(),
+            open_cell.flush_turns(),
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -11196,8 +11272,10 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         );
 
         // Cell whose OpenCell capacity is 4 MiB while its populated BlockDevice size is 16 MiB:
-        // resizing to 8 MiB passes CellTable::resize_cell's capacity check (8 MiB >= 4 MiB) and
-        // hits `cells::set_capacity`'s `current > capacity` -> `ENOTSUP`.
+        // since board 15833, `cells::resize` compares against the read-only `BlockDevice` logical
+        // size (`16 MiB`) inside `CellTable::resize_cell` and refuses `8 MiB < 16 MiB` with
+        // `EBUSY` (board 15907), while `set_open_capacity` directly refuses `current > capacity`
+        // with `ENOTSUP`. Neither path may run writable recovery or mutate the cell.
         let shrink_disk = dir.path().join("shrink-disk");
         cladefs_core::OpenCell::create_placed_on(
             &daemon.host,
@@ -11242,15 +11320,16 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         let before_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
         assert_eq!(
             crate::cells::resize(daemon, shrink_disk.clone(), 8 << 20).await,
-            Err(Errno::ENOTSUP)
+            Err(Errno::EBUSY)
         );
         let after_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
         assert_eq!(
             (after_shrink.committed, after_shrink.holding.extents),
             (before_shrink.committed, before_shrink.holding.extents),
-            "board 15626: ENOTSUP shrink rejection must not run recovery or mutate disk cell"
+            "board 15626: EBUSY shrink rejection must not run recovery or mutate disk cell"
         );
-        // Prove the seeded orphan truly triggers writable recovery when `BlockDevice::open` runs.
+        // Also verify `set_open_capacity`'s own read-only `ENOTSUP` guard leaves the seeded orphan
+        // intact before proving that writable `BlockDevice::open` recovers and frees it.
         let verify_cell = Arc::new(
             cladefs_core::OpenCell::open_with(
                 &shrink_disk,
@@ -11258,6 +11337,15 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
             )
             .await
             .unwrap(),
+        );
+        assert_eq!(
+            crate::cells::set_open_capacity(&verify_cell, 8 << 20).await,
+            Err(Errno::ENOTSUP)
+        );
+        assert_eq!(
+            (verify_cell.committed().unwrap(), verify_cell.holding().unwrap().extents),
+            (before_shrink.committed, before_shrink.holding.extents),
+            "board 15626: ENOTSUP shrink rejection in set_open_capacity must not mutate disk cell"
         );
         let verify_open = Arc::clone(&verify_cell);
         tokio::task::spawn_blocking(move || {
