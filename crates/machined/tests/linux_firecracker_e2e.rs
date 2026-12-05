@@ -1057,7 +1057,7 @@ done
         extra_disks: vec![
             proto::ExtraDisk {
                 cell: Some(repo_proto),
-                tag: "repo".into(),
+                tag: "repo-main.1".into(),
                 read_only: false,
                 dax_window_bytes: 0,
             },
@@ -1080,7 +1080,7 @@ done
 
     let out = console_has(client, "fc-extra-1", "EXTRA_DISKS_READY").await;
     assert!(out.contains("VEXT0_TAG=root DEVTAG=root RO=0"), "{out}");
-    assert!(out.contains("VEXT1_TAG=repo DEVTAG=repo RO=0"), "{out}");
+    assert!(out.contains("VEXT1_TAG=repo-main.1 DEVTAG=repo-main.1 RO=0"), "{out}");
     assert!(out.contains("VEXT2_TAG=cache DEVTAG=cache RO=1"), "{out}");
     assert!(out.contains("REPO_MOUNT_RW=0"), "{out}");
     assert!(out.contains("REPO_SEED=repo-seed-v1"), "{out}");
@@ -1147,13 +1147,57 @@ done
     .await
     .unwrap();
 
-    // Unknown extra disk tag on RestoreMachine must be rejected.
+    // Omitting extra_disks, mismatched read_only, or unknown extra disk tag on RestoreMachine
+    // must all be rejected (review 593 #3777).
+    let missing_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc-extra-missing".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            root: Some(root_proto),
+            resume: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err.code(), tonic::Code::InvalidArgument);
+
+    let wrong_ro_err = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "fc-extra-wrong-ro".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            root: Some(root_proto),
+            extra_disks: vec![
+                proto::ExtraDisk {
+                    cell: Some(repo_proto),
+                    tag: "repo-main.1".into(),
+                    read_only: false,
+                    ..Default::default()
+                },
+                proto::ExtraDisk {
+                    cell: Some(cache_proto),
+                    tag: "cache".into(),
+                    read_only: false,
+                    ..Default::default()
+                },
+            ],
+            resume: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_ro_err.code(), tonic::Code::InvalidArgument);
+
     let bad_tag_err = client
         .restore_machine(proto::RestoreMachineRequest {
             name: "fc-extra-bad".into(),
             snapshot_path: snap_path.to_string_lossy().into_owned(),
             memory_path: String::new(),
             memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            root: Some(root_proto),
             extra_disks: vec![proto::ExtraDisk {
                 cell: Some(repo_proto),
                 tag: "bogus".into(),
@@ -1172,6 +1216,21 @@ done
             snapshot_path: snap_path.to_string_lossy().into_owned(),
             memory_path: String::new(),
             memory_backend_socket: mem_sock2.to_string_lossy().into_owned(),
+            root: Some(root_proto),
+            extra_disks: vec![
+                proto::ExtraDisk {
+                    cell: Some(repo_proto),
+                    tag: "repo-main.1".into(),
+                    read_only: false,
+                    ..Default::default()
+                },
+                proto::ExtraDisk {
+                    cell: Some(cache_proto),
+                    tag: "cache".into(),
+                    read_only: true,
+                    ..Default::default()
+                },
+            ],
             resume: true,
             ..Default::default()
         })
@@ -1182,7 +1241,7 @@ done
         .unwrap();
     let restored_spec = restored.spec.unwrap();
     assert_eq!(restored_spec.extra_disks.len(), 2);
-    assert_eq!(restored_spec.extra_disks[0].tag, "repo");
+    assert_eq!(restored_spec.extra_disks[0].tag, "repo-main.1");
     assert!(!restored_spec.extra_disks[0].read_only);
     assert_eq!(restored_spec.extra_disks[1].tag, "cache");
     assert!(restored_spec.extra_disks[1].read_only);

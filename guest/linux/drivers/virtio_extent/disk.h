@@ -27,4 +27,7 @@ int virtio_extent_commit_dirty_vq(struct virtio_extent *vext,
 				  const struct virtio_extent_dirty_run *runs,
 				  unsigned int n_runs);
 
+/* Whether any bound F_DISK device carries the tag "root" (reserves vext0 when present). */
+bool virtio_extent_has_root_disk(void);
+
 #endif

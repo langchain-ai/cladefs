@@ -210,13 +210,31 @@ struct virtio_extent {
 static LIST_HEAD(devices);
 static DEFINE_MUTEX(devices_lock);
 /*
- * cladefs: whether the kernel's initcalls are done, its vsock transport's among them, which a disk's
- * stream needs (board 14870): a module's are, as it loads. Under devices_lock.
+ * cladefs: whether initial probes have finished and F_DISK registration may begin (board 14870):
+ * set by `vext_start_disks` once built-in initcalls finish or after `register_virtio_driver` in
+ * module mode. Under devices_lock.
  */
-static bool vext_booted = IS_MODULE(CONFIG_VIRTIO_EXTENT);
+static bool vext_booted;
 /* Ordered single-thread workqueue so F_DISK gendisks register in deterministic PCI order. */
 #if IS_ENABLED(CONFIG_FS_DAX)
 static struct workqueue_struct *vext_disk_wq;
+
+bool virtio_extent_has_root_disk(void)
+{
+	struct virtio_extent *vext;
+	bool found = false;
+
+	mutex_lock(&devices_lock);
+	list_for_each_entry(vext, &devices, node) {
+		if (virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_DISK) &&
+		    !strcmp(vext->config.tag, "root")) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&devices_lock);
+	return found;
+}
 #endif
 /* cladefs: unbinding, for a device's `users` to go; not the device's, which then goes too. */
 static DECLARE_WAIT_QUEUE_HEAD(devices_unused);
@@ -2259,6 +2277,27 @@ static struct virtio_driver vext_driver = {
 	.config_changed = vext_config_changed,
 };
 
+/*
+ * cladefs: wait for async virtio_extent probes so `devices` holds every initial disk in PCI
+ * attachment order, then queue them serially onto `vext_disk_wq` (board 14870).
+ */
+static void vext_start_disks(void)
+{
+#if IS_ENABLED(CONFIG_FS_DAX)
+	struct virtio_extent *vext;
+
+	wait_for_device_probe();
+#endif
+	mutex_lock(&devices_lock);
+	vext_booted = true;
+#if IS_ENABLED(CONFIG_FS_DAX)
+	list_for_each_entry(vext, &devices, node)
+		if (virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_DISK))
+			queue_work(vext_disk_wq, &vext->disk_work);
+#endif
+	mutex_unlock(&devices_lock);
+}
+
 /* cladefs: the windows' pmem devices claimed first, before the extent devices that map them. */
 static int __init vext_init(void)
 {
@@ -2277,6 +2316,9 @@ static int __init vext_init(void)
 		vext_pmem_unregister();
 		goto err_wq;
 	}
+#ifdef MODULE
+	vext_start_disks();
+#endif
 	return 0;
 
 err_wq:
@@ -2304,24 +2346,11 @@ module_exit(vext_exit);
 #ifndef MODULE
 /*
  * cladefs: the kernel's initcalls done, its vsock transport registered (a device initcall, after
- * this driver's), wait for async virtio_extent probes so `devices` holds every boot-time disk in
- * PCI attachment order, then queue them serially onto `vext_disk_wq` (board 14870).
+ * this driver's), start all bound F_DISK devices in deterministic PCI order (board 14870).
  */
 static int __init vext_boot_done(void)
 {
-#if IS_ENABLED(CONFIG_FS_DAX)
-	struct virtio_extent *vext;
-
-	wait_for_device_probe();
-#endif
-	mutex_lock(&devices_lock);
-	vext_booted = true;
-#if IS_ENABLED(CONFIG_FS_DAX)
-	list_for_each_entry(vext, &devices, node)
-		if (virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_DISK))
-			queue_work(vext_disk_wq, &vext->disk_work);
-#endif
-	mutex_unlock(&devices_lock);
+	vext_start_disks();
 	return 0;
 }
 late_initcall(vext_boot_done);

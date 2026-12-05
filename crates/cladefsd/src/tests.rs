@@ -12308,7 +12308,13 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
     // Validation errors on `serve_vm_socket_for_cells`.
     assert_eq!(
         daemon
-            .block_on(daemon.serve_vm_socket_for_cells(Vec::new(), vm_sock.clone(), None, None))
+            .block_on(daemon.serve_vm_socket_for_cells(
+                Vec::new(),
+                vm_sock.clone(),
+                None,
+                None,
+                None,
+            ))
             .err(),
         Some(Errno::EINVAL),
         "empty grant list must fail with EINVAL"
@@ -12321,6 +12327,7 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
                     crate::VmCellGrant { cell: rw_cell, read_only: true },
                 ],
                 vm_sock.clone(),
+                None,
                 None,
                 None,
             ))
@@ -12341,11 +12348,29 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
                 vm_sock.clone(),
                 None,
                 None,
+                None,
             ))
             .err(),
         Some(Errno::EINVAL),
         "cross-tenant grants must fail with EINVAL"
     );
+
+    // Peer-PID scoping rejects connections from any other PID (review 593 #3787).
+    let wrong_pid_sock = dir.path().join("wrong-pid.sock");
+    let wrong_pid_guard = daemon
+        .block_on(daemon.serve_vm_socket_for_cells(
+            vec![crate::VmCellGrant { cell: rw_cell, read_only: false }],
+            wrong_pid_sock.clone(),
+            None,
+            None,
+            Some(std::process::id().wrapping_add(1)),
+        ))
+        .expect("serve pid-scoped VM socket");
+    assert!(
+        CellClient::connect_cell(&wrong_pid_sock, rw_cell).is_err(),
+        "connection from mismatched peer PID must be refused"
+    );
+    drop(wrong_pid_guard);
 
     let guard = daemon
         .block_on(daemon.serve_vm_socket_for_cells(
@@ -12356,6 +12381,7 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
             vm_sock.clone(),
             None,
             None,
+            Some(std::process::id()),
         ))
         .expect("serve multi-cell VM socket");
 
@@ -12392,10 +12418,10 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
         ro_client.window_mappings_quiescent().is_ok(),
         "quiescent mappings on RO cell must succeed without mutating"
     );
-    assert!(
-        ro_client.make_version().is_ok(),
-        "versioning an RO cell for snapshots must succeed without mutating"
-    );
+    let ro_version = ro_client
+        .make_version()
+        .expect("versioning an RO cell for snapshots must succeed without mutating");
+    let ro_cap = ro_client.capacity();
 
     let bad = pattern(99, ps);
     assert_eq!(
@@ -12427,6 +12453,19 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
         "Firecracker-style connect on RO cell must still enforce EROFS"
     );
     drop(ro_via_connect);
+
+    // Growing an existing RO cell via `Opening::ForkOf` must fail with EROFS without mutating
+    // its capacity (review 593 #3776).
+    assert_eq!(
+        CellClient::connect_forked(&vm_sock, ro_cell.to_string(), ro_version, ro_cap * 2)
+            .err()
+            .and_then(|e| e.errno()),
+        Some(Errno::EROFS),
+        "growing an existing RO cell via ForkOf must fail with EROFS"
+    );
+    let ro_after = CellClient::connect_cell(&vm_sock, ro_cell).expect("reopen ro_cell");
+    assert_eq!(ro_after.capacity(), ro_cap, "RO cell capacity must remain unchanged");
+    drop(ro_after);
     drop(rw_client);
     drop(guard);
     daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();

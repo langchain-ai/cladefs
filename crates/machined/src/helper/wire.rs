@@ -67,6 +67,11 @@ pub(crate) struct Restore {
     pub(crate) extra_disks: Vec<crate::proto::ExtraDisk>,
 }
 
+/// Maximum encoded byte length accepted for [`MacSnapshotMeta`] in `Snapshot::caller_data()`
+/// (8 tags x 36 bytes + framing << 4 KiB; rejects unbounded legacy caller data before decoding;
+/// review 593 #3779).
+pub(crate) const MAX_MAC_SNAPSHOT_META_BYTES: usize = 4096;
+
 /// Snapshot caller metadata stored inside `libmachine`'s `SnapshotOptions::caller_data` on macOS
 /// so `RestoreMachine` preserves per-extra-disk `read_only` enforcement across snapshot/restore.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -76,16 +81,45 @@ pub(crate) struct MacSnapshotMeta {
 }
 
 impl MacSnapshotMeta {
-    /// Decodes `MacSnapshotMeta` from `Snapshot::caller_data()` (empty slice = legacy snapshot
-    /// with no read-only extra disks).
+    /// Decodes and validates `MacSnapshotMeta` from `Snapshot::caller_data()` (empty slice =
+    /// legacy snapshot with no read-only extra disks). Enforces byte length, count, tag syntax, and
+    /// uniqueness before returning (review 593 #3779).
     pub(crate) fn decode_caller_data(caller_data: &[u8]) -> Result<Self, tonic::Status> {
         use prost::Message as _;
         if caller_data.is_empty() {
             return Ok(Self::default());
         }
-        Self::decode(caller_data).map_err(|e| {
+        if caller_data.len() > MAX_MAC_SNAPSHOT_META_BYTES {
+            return Err(tonic::Status::failed_precondition(format!(
+                "macOS snapshot metadata is {} bytes, exceeding maximum \
+                 {MAX_MAC_SNAPSHOT_META_BYTES}",
+                caller_data.len()
+            )));
+        }
+        let meta = Self::decode(caller_data).map_err(|e| {
             tonic::Status::failed_precondition(format!("decoding macOS snapshot metadata: {e}"))
-        })
+        })?;
+        if meta.read_only_tags.len() > crate::checks::MAX_EXTRA_DISKS {
+            return Err(tonic::Status::failed_precondition(format!(
+                "macOS snapshot metadata lists {} read-only tags, exceeding maximum {}",
+                meta.read_only_tags.len(),
+                crate::checks::MAX_EXTRA_DISKS
+            )));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for tag in &meta.read_only_tags {
+            crate::checks::disk_tag(tag).map_err(|e| {
+                tonic::Status::failed_precondition(format!(
+                    "macOS snapshot metadata invalid read-only tag: {e}"
+                ))
+            })?;
+            if !seen.insert(tag.as_str()) {
+                return Err(tonic::Status::failed_precondition(format!(
+                    "macOS snapshot metadata contains duplicate read-only tag {tag:?}"
+                )));
+            }
+        }
+        Ok(meta)
     }
 }
 

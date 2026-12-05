@@ -106,6 +106,10 @@ fn errno_status(what: &str, err: libcladefs::Errno) -> Status {
 /// Sidecar metadata for one secondary `Kind::Disk` cell attached to a snapshotted VM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SnapshotExtraDisk {
+    /// Firecracker internal device ID (always `[A-Za-z0-9_]`, e.g. `extra_0`); empty in older
+    /// sidecars where `id` equaled `tag`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
     tag: String,
     tenant: u64,
     cell: u64,
@@ -135,9 +139,24 @@ struct SnapshotMeta {
 /// One secondary `Kind::Disk` cell attached to a running Linux Firecracker VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AttachedExtraDisk {
+    /// Firecracker resource ID used for `/cladefs/{id}`, `/pmem/{id}`, and `cladefs_overrides`
+    /// (always `[A-Za-z0-9_]` so Firecracker's `checked_id` accepts tags with `.` or `-`;
+    /// review 593 #3785).
+    fc_id: String,
     tag: String,
     cell: libcladefs::CellId,
     read_only: bool,
+}
+
+fn extra_fc_id(idx: usize) -> String {
+    format!("extra_{idx}")
+}
+
+fn valid_fc_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id != checks::ROOT_TAG
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn snapshot_meta_path(snapshot_path: &Path) -> PathBuf {
@@ -828,7 +847,7 @@ impl Vm {
         let mut total_dax_bytes = dax_bytes;
         let mut resolved_extras: Vec<(AttachedExtraDisk, u64, u64)> =
             Vec::with_capacity(plan.extra_disks.len());
-        for extra in &plan.extra_disks {
+        for (idx, extra) in plan.extra_disks.iter().enumerate() {
             let cap = or_cancelled(&mut ctx.cancel, ctx.cladefs.cell_capacity(extra.cell))
                 .await?
                 .map_err(|e| {
@@ -869,6 +888,7 @@ impl Vm {
                 })?;
             resolved_extras.push((
                 AttachedExtraDisk {
+                    fc_id: extra_fc_id(idx),
                     tag: extra.tag.clone(),
                     cell: extra.cell,
                     read_only: extra.read_only,
@@ -933,7 +953,7 @@ impl Vm {
         }
         let vm_cladefs_guard = match or_cancelled(
             &mut ctx.cancel,
-            ctx.cladefs.serve_vm_cells(grants, &vm_cladefs_sock, Some(vm_uid), Some(vm_gid)),
+            ctx.cladefs.serve_vm_cells(grants, &vm_cladefs_sock, Some(vm_uid), Some(vm_gid), None),
         )
         .await
         {
@@ -1190,9 +1210,9 @@ impl Vm {
                 fc_http::request(
                     &api_sock,
                     "PUT",
-                    &format!("/cladefs/{}", disk.tag),
+                    &format!("/cladefs/{}", disk.fc_id),
                     Some(&json!({
-                        "id": disk.tag,
+                        "id": disk.fc_id,
                         "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
                         "path_on_host": disk.cell.to_string(),
                         "capacity": cap,
@@ -1209,9 +1229,9 @@ impl Vm {
                 fc_http::request(
                     &api_sock,
                     "PUT",
-                    &format!("/pmem/{}", disk.tag),
+                    &format!("/pmem/{}", disk.fc_id),
                     Some(&json!({
-                        "id": disk.tag,
+                        "id": disk.fc_id,
                         "size_mib": win >> 20,
                     })),
                     API_TIMEOUT,
@@ -1480,7 +1500,7 @@ impl Vm {
         }
         let vm_cladefs_guard = match or_cancelled(
             &mut ctx.cancel,
-            ctx.cladefs.serve_vm_cells(grants, &vm_cladefs_sock, Some(vm_uid), Some(vm_gid)),
+            ctx.cladefs.serve_vm_cells(grants, &vm_cladefs_sock, Some(vm_uid), Some(vm_gid), None),
         )
         .await
         {
@@ -1607,7 +1627,7 @@ impl Vm {
                 let port = CLADEFS_VSOCK_PORT + 1 + idx as u32;
                 let listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, port);
                 cladefs_overrides.push(json!({
-                    "id": disk.tag,
+                    "id": disk.fc_id,
                     "cladefsd_socket": jail::JAIL_CLADEFS_SOCK,
                     "path_on_host": disk.cell.to_string(),
                     "stream": {
@@ -1972,6 +1992,7 @@ impl Vm {
             .extra_disks
             .iter()
             .map(|d| SnapshotExtraDisk {
+                id: d.fc_id.clone(),
                 tag: d.tag.clone(),
                 tenant: d.cell.tenant,
                 cell: d.cell.id,
@@ -2028,10 +2049,16 @@ impl Vm {
     pub(crate) async fn release_cells(&self) -> Result<(), Status> {
         let mut device_ids = Vec::with_capacity(1 + self.extra_disks.len());
         device_ids.push(checks::ROOT_TAG);
-        device_ids.extend(self.extra_disks.iter().map(|d| d.tag.as_str()));
+        device_ids.extend(self.extra_disks.iter().map(|d| d.fc_id.as_str()));
 
-        let mut released_ids: Vec<&str> = Vec::with_capacity(device_ids.len());
+        // Track every device whose release was *attempted* (including a timed-out/unconfirmed
+        // request that may have succeeded inside Firecracker; review 593 #3782). `PATCH Open` is
+        // idempotent on already-open devices, so rolling back `attempted_ids` reconciles all of
+        // them cleanly; if any rollback fails, leave `released = true` to block `ResumeMachine`
+        // until an explicit `ReopenMachineCells` confirms every device is open.
+        let mut attempted_ids: Vec<&str> = Vec::with_capacity(device_ids.len());
         for id in device_ids {
+            attempted_ids.push(id);
             if let Err(err) = fc_http::request(
                 &self.api_sock,
                 "PATCH",
@@ -2041,11 +2068,8 @@ impl Vm {
             )
             .await
             {
-                // Best-effort rollback of already-released devices so a partial failure leaves
-                // the VM cleanly open if possible; if rollback fails, keep `released = true` to
-                // block ResumeMachine until ReopenMachineCells succeeds.
                 let mut rollback_failed = false;
-                for prev in released_ids.into_iter().rev() {
+                for prev in attempted_ids.into_iter().rev() {
                     if let Err(rb_err) = fc_http::request(
                         &self.api_sock,
                         "PATCH",
@@ -2067,7 +2091,6 @@ impl Vm {
                 }
                 return Err(err);
             }
-            released_ids.push(id);
         }
         self.released.store(true, Ordering::SeqCst);
         Ok(())
@@ -2076,7 +2099,7 @@ impl Vm {
     pub(crate) async fn reopen_cells(&self) -> Result<(), Status> {
         let mut device_ids = Vec::with_capacity(1 + self.extra_disks.len());
         device_ids.push(checks::ROOT_TAG);
-        device_ids.extend(self.extra_disks.iter().map(|d| d.tag.as_str()));
+        device_ids.extend(self.extra_disks.iter().map(|d| d.fc_id.as_str()));
 
         for id in device_ids {
             fc_http::request(
@@ -2181,6 +2204,7 @@ fn resolve_restore_extra_disks(
     }
 
     let mut seen_tags = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     let mut seen_cells = BTreeSet::from([(root_cell.tenant, root_cell.id)]);
     let mut resolved = Vec::with_capacity(meta_extras.len());
     let mut req_dax: HashMap<String, u64> = HashMap::new();
@@ -2189,32 +2213,54 @@ fn resolve_restore_extra_disks(
         checks::disk_tag(&meta_disk.tag).map_err(|e| {
             Status::failed_precondition(format!("snapshot metadata invalid extra disk tag: {e}"))
         })?;
+        let fc_id =
+            if meta_disk.id.is_empty() { meta_disk.tag.clone() } else { meta_disk.id.clone() };
+        if !valid_fc_id(&fc_id) {
+            return Err(Status::failed_precondition(format!(
+                "snapshot metadata extra disk {:?} has invalid Firecracker device id {fc_id:?}",
+                meta_disk.tag
+            )));
+        }
         if !seen_tags.insert(meta_disk.tag.as_str()) {
             return Err(Status::failed_precondition(format!(
                 "snapshot metadata contains duplicate extra disk tag {:?}",
                 meta_disk.tag
             )));
         }
-        let cell = match overrides.remove(meta_disk.tag.as_str()) {
-            Some(req) => {
-                let c = req.cell.ok_or_else(|| {
-                    Status::invalid_argument(format!("extra_disks {:?}: missing cell", req.tag))
-                })?;
-                if req.dax_window_bytes != 0 {
-                    req_dax.insert(meta_disk.tag.clone(), req.dax_window_bytes);
-                }
-                libcladefs::CellId { tenant: c.tenant, id: c.cell }
-            }
-            None => {
-                if meta_disk.cell == 0 {
-                    return Err(Status::failed_precondition(format!(
-                        "snapshot metadata extra disk {:?} has cell 0",
-                        meta_disk.tag
-                    )));
-                }
-                libcladefs::CellId { tenant: meta_disk.tenant, id: meta_disk.cell }
-            }
-        };
+        if !seen_ids.insert(fc_id.clone()) {
+            return Err(Status::failed_precondition(format!(
+                "snapshot metadata contains duplicate Firecracker device id {fc_id:?}"
+            )));
+        }
+        // Require explicit caller authorization in `RestoreMachineRequest.extra_disks` for every
+        // extra disk in the snapshot (never trusting untrusted sidecar cell IDs or allowing
+        // metadata to widen a caller's read-only grant; review 593 #3777).
+        let req = overrides.remove(meta_disk.tag.as_str()).ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "RestoreMachine must specify extra_disks entry for snapshot disk {:?}",
+                meta_disk.tag
+            ))
+        })?;
+        let c = req.cell.ok_or_else(|| {
+            Status::invalid_argument(format!("extra_disks {:?}: missing cell", req.tag))
+        })?;
+        if c.cell == 0 {
+            return Err(Status::invalid_argument(format!(
+                "extra_disks {:?}: cell 0 names no cell",
+                req.tag
+            )));
+        }
+        if req.read_only != meta_disk.read_only {
+            return Err(Status::invalid_argument(format!(
+                "RestoreMachine extra_disks {:?}: read_only={} does not match snapshot \
+                 read_only={}",
+                meta_disk.tag, req.read_only, meta_disk.read_only
+            )));
+        }
+        if req.dax_window_bytes != 0 {
+            req_dax.insert(meta_disk.tag.clone(), req.dax_window_bytes);
+        }
+        let cell = libcladefs::CellId { tenant: c.tenant, id: c.cell };
         if cell.tenant != root_cell.tenant {
             return Err(Status::invalid_argument(format!(
                 "extra_disks {:?}: cell tenant {} does not match root tenant {}",
@@ -2228,9 +2274,10 @@ fn resolve_restore_extra_disks(
             )));
         }
         resolved.push(AttachedExtraDisk {
+            fc_id,
             tag: meta_disk.tag.clone(),
             cell,
-            read_only: meta_disk.read_only,
+            read_only: req.read_only,
         });
     }
     if let Some((unknown, _)) = overrides.into_iter().next() {
@@ -2307,7 +2354,7 @@ fn validate_restored_vm_config(
     }
 
     let expected_ids: Vec<&str> = std::iter::once(checks::ROOT_TAG)
-        .chain(expected_extras.iter().map(|d| d.tag.as_str()))
+        .chain(expected_extras.iter().map(|d| d.fc_id.as_str()))
         .collect();
 
     // Require pmem to contain only backend-served DAX windows for authorized devices (no host
@@ -2377,10 +2424,16 @@ fn validate_restored_vm_config(
             }
         }
     }
-    let root_dax_window_bytes = pmem_sizes.get(checks::ROOT_TAG).copied().unwrap_or(0);
+    let root_dax_window_bytes = pmem_sizes.get(checks::ROOT_TAG).copied().ok_or_else(|| {
+        Status::failed_precondition(format!(
+            "restored snapshot missing required pmem DAX window for {:?}",
+            checks::ROOT_TAG
+        ))
+    })?;
 
-    // Require `cladefs` to match the exact expected set `[root, ...extra_disks]` pointing at this
-    // VM's cell-scoped `cladefsd` socket (never additional unscoped extent devices).
+    // Require `cladefs` to match the exact expected set `[root, ...extra_disks]` in managed
+    // `F_DISK` mode with matching guest-visible tags and pointing at this VM's cell-scoped
+    // `cladefsd` socket (never raw extent devices or unscoped sockets; review 593 #3786).
     let cladefs_devs = vm_cfg
         .get("cladefs")
         .and_then(Value::as_array)
@@ -2392,11 +2445,21 @@ fn validate_restored_vm_config(
             expected_ids.len()
         )));
     }
-    let mut live_by_id: std::collections::HashMap<&str, proto::Cell> =
+    let mut live_by_id: std::collections::HashMap<&str, (proto::Cell, &str)> =
         std::collections::HashMap::with_capacity(cladefs_devs.len());
     for dev in cladefs_devs {
         let id = dev.get("id").and_then(Value::as_str).ok_or_else(|| {
             Status::failed_precondition("restored snapshot cladefs device missing string id")
+        })?;
+        if dev.get("disk").and_then(Value::as_bool) != Some(true) {
+            return Err(Status::failed_precondition(format!(
+                "restored cladefs device {id:?} is not a managed F_DISK device (disk=true required)"
+            )));
+        }
+        let tag = dev.get("tag").and_then(Value::as_str).ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "restored cladefs device {id:?} missing guest-visible tag"
+            ))
         })?;
         let live_sock = dev.get("cladefsd_socket").and_then(Value::as_str);
         if live_sock != Some(expected_cladefs_sock) {
@@ -2413,19 +2476,28 @@ fn validate_restored_vm_config(
                 "unexpected Firecracker cladefs {id:?} path_on_host {cell_path:?}: {e}"
             ))
         })?;
-        if live_by_id.insert(id, proto::Cell { tenant: parsed.tenant, cell: parsed.id }).is_some() {
+        if live_by_id
+            .insert(id, (proto::Cell { tenant: parsed.tenant, cell: parsed.id }, tag))
+            .is_some()
+        {
             return Err(Status::failed_precondition(format!(
                 "restored snapshot contains duplicate cladefs device {id:?}"
             )));
         }
     }
 
-    let live_root = live_by_id.remove(checks::ROOT_TAG).ok_or_else(|| {
+    let (live_root, live_root_tag) = live_by_id.remove(checks::ROOT_TAG).ok_or_else(|| {
         Status::failed_precondition(format!(
             "restored snapshot missing cladefs device {:?}",
             checks::ROOT_TAG
         ))
     })?;
+    if live_root_tag != checks::ROOT_TAG {
+        return Err(Status::failed_precondition(format!(
+            "restored cladefs root device tag {live_root_tag:?} does not match {:?}",
+            checks::ROOT_TAG
+        )));
+    }
     if live_root.tenant != expected_root.tenant || live_root.cell != expected_root.id {
         return Err(Status::failed_precondition(format!(
             "restored cladefs root cell {}/{} does not match expected {expected_root}",
@@ -2435,19 +2507,30 @@ fn validate_restored_vm_config(
 
     let mut restored_extras = Vec::with_capacity(expected_extras.len());
     for expected in expected_extras {
-        let live = live_by_id.remove(expected.tag.as_str()).ok_or_else(|| {
+        let (live, live_tag) = live_by_id.remove(expected.fc_id.as_str()).ok_or_else(|| {
             Status::failed_precondition(format!(
-                "restored snapshot missing cladefs device {:?}",
-                expected.tag
+                "restored snapshot missing cladefs device {:?} (tag {:?})",
+                expected.fc_id, expected.tag
             ))
         })?;
+        if live_tag != expected.tag {
+            return Err(Status::failed_precondition(format!(
+                "restored cladefs device {:?} tag {live_tag:?} does not match expected {:?}",
+                expected.fc_id, expected.tag
+            )));
+        }
         if live.tenant != expected.cell.tenant || live.cell != expected.cell.id {
             return Err(Status::failed_precondition(format!(
                 "restored cladefs device {:?} cell {}/{} does not match expected {}",
                 expected.tag, live.tenant, live.cell, expected.cell
             )));
         }
-        let dax_bytes = pmem_sizes.get(&expected.tag).copied().unwrap_or(0);
+        let dax_bytes = pmem_sizes.get(&expected.fc_id).copied().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "restored snapshot missing required pmem DAX window for extra disk {:?} ({:?})",
+                expected.tag, expected.fc_id
+            ))
+        })?;
         if let Some(&asked_dax) = req_extra_dax.get(&expected.tag)
             && asked_dax != dax_bytes
         {
@@ -2827,8 +2910,20 @@ mod tests {
             root_tenant: 7,
             root_cell: 42,
             extra_disks: vec![
-                SnapshotExtraDisk { tag: "repo".into(), tenant: 7, cell: 43, read_only: false },
-                SnapshotExtraDisk { tag: "cache".into(), tenant: 7, cell: 44, read_only: true },
+                SnapshotExtraDisk {
+                    id: "extra_0".into(),
+                    tag: "repo".into(),
+                    tenant: 7,
+                    cell: 43,
+                    read_only: false,
+                },
+                SnapshotExtraDisk {
+                    id: "extra_1".into(),
+                    tag: "cache".into(),
+                    tenant: 7,
+                    cell: 44,
+                    read_only: true,
+                },
             ],
             has_network: true,
             state_sha256: digest.clone(),
@@ -3014,6 +3109,8 @@ mod tests {
             "drives": [],
             "cladefs": [{
                 "id": "root",
+                "tag": "root",
+                "disk": true,
                 "cladefsd_socket": sock,
                 "path_on_host": cell.to_string(),
             }],
@@ -3123,27 +3220,38 @@ mod tests {
                 .is_err()
         );
 
-        // Multi-disk restore: authorized root + repo (RW) + cache (RO) succeeds, preserves
-        // read_only and reports pmem sizes, and rejects combined pmem > 512 GiB or mismatched dax.
+        // Multi-disk restore: authorized root + repo-main.1 (RW) + cache (RO) succeeds, preserves
+        // read_only and reports pmem sizes, and rejects raw extent devices, missing pmem, tag
+        // mismatches, combined pmem > 512 GiB, or mismatched dax (review 593 #3785, #3786).
         let repo_cell = libcladefs::CellId { tenant: 3, id: 101 };
         let cache_cell = libcladefs::CellId { tenant: 3, id: 102 };
         let expected_extras = vec![
-            AttachedExtraDisk { tag: "repo".into(), cell: repo_cell, read_only: false },
-            AttachedExtraDisk { tag: "cache".into(), cell: cache_cell, read_only: true },
+            AttachedExtraDisk {
+                fc_id: "extra_0".into(),
+                tag: "repo-main.1".into(),
+                cell: repo_cell,
+                read_only: false,
+            },
+            AttachedExtraDisk {
+                fc_id: "extra_1".into(),
+                tag: "cache".into(),
+                cell: cache_cell,
+                read_only: true,
+            },
         ];
         let multi = json!({
             "machine-config": { "vcpu_count": 2, "mem_size_mib": 512 },
             "network-interfaces": [],
             "drives": [],
             "cladefs": [
-                { "id": "root", "cladefsd_socket": sock, "path_on_host": cell.to_string() },
-                { "id": "repo", "cladefsd_socket": sock, "path_on_host": repo_cell.to_string() },
-                { "id": "cache", "cladefsd_socket": sock, "path_on_host": cache_cell.to_string() },
+                { "id": "root", "tag": "root", "disk": true, "cladefsd_socket": sock, "path_on_host": cell.to_string() },
+                { "id": "extra_0", "tag": "repo-main.1", "disk": true, "cladefsd_socket": sock, "path_on_host": repo_cell.to_string() },
+                { "id": "extra_1", "tag": "cache", "disk": true, "cladefsd_socket": sock, "path_on_host": cache_cell.to_string() },
             ],
             "pmem": [
                 { "id": "root", "path_on_host": "", "size_mib": 2048 },
-                { "id": "repo", "path_on_host": "", "size_mib": 1024 },
-                { "id": "cache", "path_on_host": "", "size_mib": 512 },
+                { "id": "extra_0", "path_on_host": "", "size_mib": 1024 },
+                { "id": "extra_1", "path_on_host": "", "size_mib": 512 },
             ],
             "balloon": null
         });
@@ -3151,14 +3259,64 @@ mod tests {
             validate_restored_vm_config(&multi, cell, &expected_extras, &no_dax, sock, false, None)
                 .unwrap();
         assert_eq!(parsed_multi.extra_disks.len(), 2);
-        assert_eq!(parsed_multi.extra_disks[0].tag, "repo");
+        assert_eq!(parsed_multi.extra_disks[0].tag, "repo-main.1");
         assert!(!parsed_multi.extra_disks[0].read_only);
         assert_eq!(parsed_multi.extra_disks[0].dax_window_bytes, 1024 << 20);
         assert_eq!(parsed_multi.extra_disks[1].tag, "cache");
         assert!(parsed_multi.extra_disks[1].read_only);
         assert_eq!(parsed_multi.extra_disks[1].dax_window_bytes, 512 << 20);
 
-        let wrong_dax = std::collections::HashMap::from([("repo".to_owned(), 2048 << 20)]);
+        // Raw extent device (`disk: false`) or missing pmem window is refused (#3786).
+        let mut raw_extra = multi.clone();
+        raw_extra["cladefs"][1]["disk"] = json!(false);
+        assert_eq!(
+            validate_restored_vm_config(
+                &raw_extra,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .unwrap_err()
+            .code(),
+            Code::FailedPrecondition
+        );
+        let mut wrong_tag = multi.clone();
+        wrong_tag["cladefs"][1]["tag"] = json!("tampered");
+        assert_eq!(
+            validate_restored_vm_config(
+                &wrong_tag,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .unwrap_err()
+            .code(),
+            Code::FailedPrecondition
+        );
+        let mut missing_pmem = multi.clone();
+        missing_pmem["pmem"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            validate_restored_vm_config(
+                &missing_pmem,
+                cell,
+                &expected_extras,
+                &no_dax,
+                sock,
+                false,
+                None
+            )
+            .unwrap_err()
+            .code(),
+            Code::FailedPrecondition
+        );
+
+        let wrong_dax = std::collections::HashMap::from([("repo-main.1".to_owned(), 2048 << 20)]);
         assert_eq!(
             validate_restored_vm_config(
                 &multi,
@@ -3195,63 +3353,92 @@ mod tests {
     fn resolve_restore_extra_disks_merges_and_validates() {
         let root = libcladefs::CellId { tenant: 2, id: 10 };
         let meta = vec![
-            SnapshotExtraDisk { tag: "repo".into(), tenant: 2, cell: 11, read_only: false },
-            SnapshotExtraDisk { tag: "cache".into(), tenant: 2, cell: 12, read_only: true },
+            SnapshotExtraDisk {
+                id: "extra_0".into(),
+                tag: "repo-main.1".into(),
+                tenant: 2,
+                cell: 11,
+                read_only: false,
+            },
+            SnapshotExtraDisk {
+                id: "extra_1".into(),
+                tag: "cache".into(),
+                tenant: 2,
+                cell: 12,
+                read_only: true,
+            },
         ];
-        // Omitting overrides falls back to snapshot metadata cells and preserves read_only.
-        let (resolved, dax) = resolve_restore_extra_disks(root, &meta, &[]).unwrap();
-        assert!(dax.is_empty());
+        // Omitting extra_disks on a multi-disk snapshot is refused (no silent fallback to
+        // untrusted sidecar cell IDs; review 593 #3777).
+        assert_eq!(
+            resolve_restore_extra_disks(root, &meta, &[]).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        // Legacy root-only snapshot with no extra_disks still restores cleanly with empty request.
+        assert!(resolve_restore_extra_disks(root, &[], &[]).unwrap().0.is_empty());
+
+        // Explicit matching entries succeed and record requested DAX window checks.
+        let req = vec![
+            proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 2, cell: 11 }),
+                tag: "repo-main.1".into(),
+                read_only: false,
+                dax_window_bytes: 0,
+            },
+            proto::ExtraDisk {
+                cell: Some(proto::Cell { tenant: 2, cell: 99 }),
+                tag: "cache".into(),
+                read_only: true,
+                dax_window_bytes: 64 << 20,
+            },
+        ];
+        let (resolved, dax) = resolve_restore_extra_disks(root, &meta, &req).unwrap();
         assert_eq!(
             resolved,
             vec![
                 AttachedExtraDisk {
-                    tag: "repo".into(),
+                    fc_id: "extra_0".into(),
+                    tag: "repo-main.1".into(),
                     cell: libcladefs::CellId { tenant: 2, id: 11 },
                     read_only: false,
                 },
                 AttachedExtraDisk {
+                    fc_id: "extra_1".into(),
                     tag: "cache".into(),
-                    cell: libcladefs::CellId { tenant: 2, id: 12 },
+                    cell: libcladefs::CellId { tenant: 2, id: 99 },
                     read_only: true,
                 },
             ]
         );
-        // Partial override replaces only the named tag and keeps read_only from metadata.
-        let req = vec![proto::ExtraDisk {
-            cell: Some(proto::Cell { tenant: 2, cell: 99 }),
-            tag: "cache".into(),
-            read_only: false,
-            dax_window_bytes: 64 << 20,
-        }];
-        let (resolved, dax) = resolve_restore_extra_disks(root, &meta, &req).unwrap();
-        assert_eq!(resolved[1].cell, libcladefs::CellId { tenant: 2, id: 99 });
-        assert!(resolved[1].read_only);
         assert_eq!(dax.get("cache"), Some(&(64 << 20)));
 
+        // Mismatched read_only (attempting to widen RO to RW or mismatch tampered metadata) fails.
+        let mut wrong_ro = req.clone();
+        wrong_ro[1].read_only = false;
+        assert_eq!(
+            resolve_restore_extra_disks(root, &meta, &wrong_ro).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
         // Unknown tag, cross-tenant override, and duplicate cell are refused.
-        let unknown = vec![proto::ExtraDisk {
-            cell: Some(proto::Cell { tenant: 2, cell: 99 }),
+        let mut unknown = req.clone();
+        unknown.push(proto::ExtraDisk {
+            cell: Some(proto::Cell { tenant: 2, cell: 100 }),
             tag: "unknown".into(),
             ..Default::default()
-        }];
+        });
         assert_eq!(
             resolve_restore_extra_disks(root, &meta, &unknown).unwrap_err().code(),
             Code::InvalidArgument
         );
-        let xtenant = vec![proto::ExtraDisk {
-            cell: Some(proto::Cell { tenant: 9, cell: 99 }),
-            tag: "repo".into(),
-            ..Default::default()
-        }];
+        let mut xtenant = req.clone();
+        xtenant[0].cell = Some(proto::Cell { tenant: 9, cell: 99 });
         assert_eq!(
             resolve_restore_extra_disks(root, &meta, &xtenant).unwrap_err().code(),
             Code::InvalidArgument
         );
-        let dup_root = vec![proto::ExtraDisk {
-            cell: Some(proto::Cell { tenant: 2, cell: 10 }),
-            tag: "repo".into(),
-            ..Default::default()
-        }];
+        let mut dup_root = req;
+        dup_root[0].cell = Some(proto::Cell { tenant: 2, cell: 10 });
         assert_eq!(
             resolve_restore_extra_disks(root, &meta, &dup_root).unwrap_err().code(),
             Code::InvalidArgument

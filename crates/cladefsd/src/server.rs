@@ -85,7 +85,7 @@ pub(super) fn serve_default_guarded(
 ) {
     let _serving = crate::Serving::begin(daemon);
     let serving = Arc::clone(daemon);
-    serve_as_guarded_with_lock(daemon, listener, None::<()>, stop, accepting, move || {
+    serve_as_guarded_with_lock(daemon, listener, None::<()>, stop, accepting, None, move || {
         default_tenant_on(&serving)
     });
 }
@@ -108,6 +108,7 @@ pub(super) fn serve_default_owned(
         Some(bound._lock),
         stop,
         accepting,
+        None,
         move || default_tenant_on(&serving),
     );
 }
@@ -131,15 +132,26 @@ pub(super) fn serve_with_stop(listener: UnixListener, stop: Arc<StopAccepting>) 
 }
 
 /// Serves `tenant`'s VM socket on `daemon` with a pre-acquired `accepting` drain guard
-/// (board 15191, review 362 #2129).
+/// (board 15191, review 362 #2129). When `peer_pid` is `Some(pid)`, only connections whose OS peer
+/// PID matches `pid` are accepted (macOS per-helper isolation when sibling helpers share a UID;
+/// review 593 #3787).
 pub(super) fn serve_tenant_guarded(
     daemon: &Arc<Daemon>,
     listener: UnixListener,
     tenant: Arc<Tenant>,
     stop: Arc<StopAccepting>,
     accepting: crate::drain::Doing,
+    peer_pid: Option<u32>,
 ) {
-    serve_as_guarded(daemon, listener, stop, accepting, move || Ok(tenant.clone()));
+    serve_as_guarded_with_lock::<()>(
+        daemon,
+        listener,
+        None,
+        stop,
+        accepting,
+        peer_pid,
+        move || Ok(tenant.clone()),
+    );
 }
 
 /// Serves `tenant`'s VM socket on `daemon` while keeping `lock` alive strictly until after
@@ -152,7 +164,7 @@ pub(super) fn serve_tenant_owned<L>(
     stop: Arc<StopAccepting>,
     accepting: crate::drain::Doing,
 ) {
-    serve_as_guarded_with_lock(daemon, listener, Some(lock), stop, accepting, move || {
+    serve_as_guarded_with_lock(daemon, listener, Some(lock), stop, accepting, None, move || {
         Ok(tenant.clone())
     });
 }
@@ -168,7 +180,7 @@ pub fn serve_tenant(listener: UnixListener, tenant: Arc<Tenant>) {
     // Close `listener` before dropping `accepting` on every early return (review 363 #2137, #2144).
     let listener = listener;
     match StopAccepting::once_made_on(&daemon) {
-        Ok(Some(stop)) => serve_tenant_guarded(&daemon, listener, tenant, stop, accepting),
+        Ok(Some(stop)) => serve_tenant_guarded(&daemon, listener, tenant, stop, accepting, None),
         Ok(None) => {}
         Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),
     }
@@ -197,20 +209,51 @@ pub(super) static MAX_MAP_COUNT_GIVEN: std::sync::OnceLock<u64> = std::sync::Onc
 /// cladefs: how long an accept that failed waits to be tried again, as files close (TASK-79.35).
 pub(super) const ACCEPT_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Serves the VM processes of the tenant `tenant` gives, as each connects, that connect to
-/// `listener`, until it listens no more, shut down (`EINVAL`), or `stop` is said: one whose
-/// tenant it fails to give, logged, it closes. An accept that fails otherwise, as with as many
-/// files open as the daemon may, is tried again after [`ACCEPT_AGAIN`], and its connection served
-/// then: given up on, it would leave every VM process that connects to it unserved, a tenant's
-/// socket bound still (TASK-79.35).
-fn serve_as_guarded(
-    daemon: &Arc<Daemon>,
-    listener: UnixListener,
-    stop: Arc<StopAccepting>,
-    accepting_work: crate::drain::Doing,
-    tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
-) {
-    serve_as_guarded_with_lock::<()>(daemon, listener, None, stop, accepting_work, tenant);
+#[cfg(target_os = "macos")]
+fn stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `pid` is a valid writable `pid_t` buffer and `len` is its byte length.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    u32::try_from(pid).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+#[cfg(target_os = "linux")]
+fn stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a valid writable `ucred` buffer and `len` is its byte length.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    u32::try_from(cred.pid).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn stream_peer_pid(_stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
 }
 
 fn serve_as_guarded_with_lock<L>(
@@ -219,6 +262,7 @@ fn serve_as_guarded_with_lock<L>(
     lock: Option<L>,
     stop: Arc<StopAccepting>,
     accepting_work: crate::drain::Doing,
+    peer_pid: Option<u32>,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
     // Keep drop order `_accepting` -> `listener` -> `_lock` -> `_accepting_work`: `_accepting`
@@ -249,6 +293,25 @@ fn serve_as_guarded_with_lock<L>(
         match listener.accept() {
             Ok((stream, _)) => {
                 failing = false;
+                if let Some(expected_pid) = peer_pid {
+                    match stream_peer_pid(&stream) {
+                        Ok(actual) if actual == expected_pid => {}
+                        Ok(actual) => {
+                            log::warn!(
+                                "cladefsd: refusing VM socket connection from unexpected pid \
+                                 {actual} (expected {expected_pid})"
+                            );
+                            continue;
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: refusing VM socket connection without verifiable peer \
+                                 pid (expected {expected_pid}): {err}"
+                            );
+                            continue;
+                        }
+                    }
+                }
                 if let Ok(tenant) = tenant() {
                     drop(start_connection(stream.into(), tenant, Connector::Socket));
                 }
@@ -2731,13 +2794,7 @@ impl Connection {
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
                 Ok(())
             }
-            Request::Unmap { window_offset, len } => {
-                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                if self.is_read_only() && self.is_disk() {
-                    return Err(Errno::EROFS);
-                }
-                open_cell.unmap(*window_offset, *len)
-            }
+            Request::Unmap { window_offset, len } => open_cell.unmap(*window_offset, *len),
             Request::Commit { commit: Commit::Uploaded, root } => {
                 if self.is_read_only() {
                     return Err(Errno::EROFS);
@@ -3383,6 +3440,7 @@ impl Connection {
                 caller_tenant,
                 path,
                 &open_cell,
+                read_only,
             )
             .await
             {

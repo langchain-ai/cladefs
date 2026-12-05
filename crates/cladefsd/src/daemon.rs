@@ -553,6 +553,7 @@ impl Daemon {
             socket,
             uid,
             gid,
+            None,
         )
         .await
     }
@@ -571,6 +572,7 @@ impl Daemon {
         socket: PathBuf,
         uid: Option<u32>,
         gid: Option<u32>,
+        peer_pid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
         let Some(first) = cells.first().copied() else {
             return Err(cladefs_core::Errno::EINVAL);
@@ -610,7 +612,7 @@ impl Daemon {
         let serving = Arc::clone(self);
         let stopping = Arc::clone(&stop);
         if let Err(err) = crate::run::thread("cladefsd vm cell", move || {
-            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting);
+            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, peer_pid);
         }) {
             // Real host Unix socket file cleanup on spawn failure, outside the simulation.
             let _ = std::fs::remove_file(&socket);
@@ -658,7 +660,9 @@ impl Daemon {
         // Close `listener` before dropping `accepting` on every early return (review 363 #2137, #2144).
         let listener = listener;
         match server::StopAccepting::once_made_on(self) {
-            Ok(Some(stop)) => server::serve_tenant_guarded(self, listener, tenant, stop, accepting),
+            Ok(Some(stop)) => {
+                server::serve_tenant_guarded(self, listener, tenant, stop, accepting, None)
+            }
             Ok(None) => {}
             Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),
         }

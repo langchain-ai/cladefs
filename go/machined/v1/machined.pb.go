@@ -2185,12 +2185,12 @@ type RestoreMachineRequest struct {
 	// When true, starts the restored machine RUNNING immediately; when false, leaves it SUSPENDED
 	// until ResumeMachine is called.
 	Resume bool `protobuf:"varint,9,opt,name=resume,proto3" json:"resume,omitempty"`
-	// Replacement cells for secondary `extra_disks` in the snapshot, matched by `tag`.
-	// Required on macOS whenever the snapshot has secondary extent store devices (every snapshot
-	// extra disk tag must be supplied, with no unknown or duplicate tags). On Linux, optional per
-	// tag: if omitted, uses the cell recorded in the snapshot metadata. Only `cell` and `tag` are
-	// used to rebind the backing cell (`read_only` and `dax_window_bytes` come from the snapshot;
-	// if `dax_window_bytes` is non-zero it must match the snapshot's window size).
+	// Authorized backing cells and access modes for secondary `extra_disks` in the snapshot, matched
+	// by `tag`. Required on both Linux and macOS whenever the snapshot has secondary extent store
+	// devices (every snapshot extra disk tag must be supplied with matching `read_only` mode, and no
+	// unknown or duplicate tags; legacy root-only snapshots omit this field). Untrusted snapshot
+	// metadata can never authorize a cell omitted here or widen a `read_only` grant to writable.
+	// If `dax_window_bytes` is non-zero it must match the snapshot's window size.
 	ExtraDisks    []*ExtraDisk `protobuf:"bytes,10,rep,name=extra_disks,json=extraDisks,proto3" json:"extra_disks,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -88,9 +88,8 @@ impl Vm {
         spec: proto::MachineSpec,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
-        let (cladefs_socket, cladefs_guard) = match (&ctx.cladefs, &spec.root) {
+        let cladefs_setup = match (&ctx.cladefs, &spec.root) {
             (Some(daemon), Some(root)) => {
-                let sock = per_vm_cladefs_socket(&ctx.vsock_socket);
                 let mut grants = Vec::with_capacity(1 + spec.extra_disks.len());
                 grants.push(libcladefs::VmCellGrant {
                     cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
@@ -108,24 +107,20 @@ impl Vm {
                         read_only: disk.read_only,
                     });
                 }
-                let guard = daemon
-                    .serve_vm_cells(grants, &sock, None, None)
-                    .await
-                    .map_err(|e| errno_status("serving per-VM cladefs socket", e))?;
-                (sock.to_string_lossy().into_owned(), Some(guard))
+                Some((daemon.clone(), grants))
             }
-            _ => (String::new(), None),
+            _ => None,
         };
         let start = wire::Start {
             protocol: wire::PROTOCOL,
             spec: Some(spec),
             images: ctx.images.to_string_lossy().into_owned(),
             vsock_socket: ctx.vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket,
+            cladefs_socket: String::new(),
             restore: None,
         };
         let (vm, _restored) =
-            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel, cladefs_guard)
+            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel, cladefs_setup)
                 .await?;
         Ok(vm)
     }
@@ -136,21 +131,12 @@ impl Vm {
         restore: RestoreSpec,
         console: impl Write + Send + 'static,
     ) -> Result<(Self, proto::MachineSpec), Status> {
-        let (cladefs_socket, cladefs_guard) = match (&ctx.cladefs, &restore.root) {
+        // Construct per-VM cladefsd grants strictly from the trusted `RestoreMachineRequest`
+        // (never reading the untrusted snapshot in the parent, avoiding both TOCTOU and blocking
+        // on nonregular paths; review 593 #3777, #3778, #3788). The helper verifies that the
+        // snapshot's recorded read-only tags match `restore.extra_disks` before opening any cell.
+        let cladefs_setup = match (&ctx.cladefs, &restore.root) {
             (Some(daemon), Some(root)) => {
-                let snap_path = PathBuf::from(&restore.snapshot_path);
-                let ro_tags =
-                    tokio::task::spawn_blocking(move || -> Result<Vec<String>, Status> {
-                        let snap = libmachine::Snapshot::open_without_ram(&snap_path)
-                            .map_err(crate::errors::status)?;
-                        let meta = wire::MacSnapshotMeta::decode_caller_data(snap.caller_data())?;
-                        Ok(meta.read_only_tags)
-                    })
-                    .await
-                    .map_err(|e| Status::internal(format!("reading snapshot metadata: {e}")))??;
-                let ro_set: std::collections::BTreeSet<&str> =
-                    ro_tags.iter().map(String::as_str).collect();
-                let sock = per_vm_cladefs_socket(&ctx.vsock_socket);
                 let mut grants = Vec::with_capacity(1 + restore.extra_disks.len());
                 grants.push(libcladefs::VmCellGrant {
                     cell: libcladefs::CellId { tenant: root.tenant, id: root.cell },
@@ -165,23 +151,19 @@ impl Vm {
                     })?;
                     grants.push(libcladefs::VmCellGrant {
                         cell: libcladefs::CellId { tenant: cell.tenant, id: cell.cell },
-                        read_only: ro_set.contains(disk.tag.as_str()),
+                        read_only: disk.read_only,
                     });
                 }
-                let guard = daemon
-                    .serve_vm_cells(grants, &sock, None, None)
-                    .await
-                    .map_err(|e| errno_status("serving per-VM cladefs socket for restore", e))?;
-                (sock.to_string_lossy().into_owned(), Some(guard))
+                Some((daemon.clone(), grants))
             }
-            _ => (String::new(), None),
+            _ => None,
         };
         let start = wire::Start {
             protocol: wire::PROTOCOL,
             spec: None,
             images: ctx.images.to_string_lossy().into_owned(),
             vsock_socket: ctx.vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket,
+            cladefs_socket: String::new(),
             restore: Some(wire::Restore {
                 snapshot_path: restore.snapshot_path,
                 memory_path: restore.memory_path,
@@ -194,7 +176,7 @@ impl Vm {
             }),
         };
         let (vm, restored) =
-            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel, cladefs_guard)
+            Self::spawn(&ctx.helper, start, ctx.vsock_socket, console, ctx.cancel, cladefs_setup)
                 .await?;
         let Some(spec) = restored else {
             vm.stop();
@@ -210,7 +192,7 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         cancel: watch::Receiver<bool>,
-        cladefs_guard: Option<libcladefs::VmSocketGuard>,
+        cladefs_setup: Option<(libcladefs::Daemon, Vec<libcladefs::VmCellGrant>)>,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         Self::spawn_with_grace(
             helper,
@@ -218,7 +200,7 @@ impl Vm {
             vsock_socket,
             console,
             cancel,
-            cladefs_guard,
+            cladefs_setup,
             STOP_GRACE,
             KILL_GRACE,
         )
@@ -228,11 +210,11 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with_grace(
         helper: &Path,
-        start: wire::Start,
+        mut start: wire::Start,
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         mut cancel: watch::Receiver<bool>,
-        cladefs_guard: Option<libcladefs::VmSocketGuard>,
+        cladefs_setup: Option<(libcladefs::Daemon, Vec<libcladefs::VmCellGrant>)>,
         stop_grace: Duration,
         kill_grace: Duration,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
@@ -260,6 +242,30 @@ impl Vm {
             })?;
         let pid = child.id().unwrap_or(0);
         let child_pid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        // Bind the per-VM cell-scoped cladefsd socket strictly to this helper's OS peer PID
+        // (`LOCAL_PEERPID`) BEFORE sending `wire::Start` so sibling helpers running under the same
+        // service UID cannot connect to each other's scoped sockets (review 593 #3787).
+        let cladefs_guard = if let Some((daemon, grants)) = cladefs_setup {
+            if pid == 0 {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(Status::internal("spawned helper exited before reporting its PID"));
+            }
+            let sock = per_vm_cladefs_socket(&vsock_socket);
+            match daemon.serve_vm_cells(grants, &sock, None, None, Some(pid)).await {
+                Ok(guard) => {
+                    start.cladefs_socket = sock.to_string_lossy().into_owned();
+                    Some(guard)
+                }
+                Err(e) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(errno_status("serving per-VM cladefs socket", e));
+                }
+            }
+        } else {
+            None
+        };
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<libc::c_int>();
         let shared = Arc::new(Shared {
             pid,
@@ -281,6 +287,7 @@ impl Vm {
             None => {
                 shared.stop_requested.store(true, Ordering::Release);
                 shared.to.lock().await.take();
+                drop(cladefs_guard);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(Status::cancelled("machine start aborted by forced delete"));
@@ -289,6 +296,7 @@ impl Vm {
                 // Reap the spawned helper before returning an error so restore reservations cannot
                 // release while the child process is still alive (review 437 #2766).
                 shared.to.lock().await.take();
+                drop(cladefs_guard);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(Status::internal(format!("starting the helper: {e}")));
@@ -318,6 +326,9 @@ impl Vm {
             };
             reading.to.lock().await.take();
             reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            // Stop and unlink the PID-scoped cladefsd socket BEFORE reaping `child` so the kernel
+            // cannot recycle `pid` while the listener is still open (review 593 #3787).
+            drop(cladefs_guard);
             let status = {
                 let wait_fut = child.wait();
                 tokio::pin!(wait_fut);
@@ -335,7 +346,6 @@ impl Vm {
                     }
                 }
             };
-            drop(cladefs_guard);
             let how = match how {
                 Some(how) => {
                     if let Err(e) = status {

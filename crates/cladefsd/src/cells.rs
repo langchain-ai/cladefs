@@ -2441,6 +2441,7 @@ pub(super) async fn at_version(
     tenant: Option<u64>,
     path: &Path,
     open_cell: &Arc<OpenCell>,
+    read_only: bool,
 ) -> Result<(), Errno> {
     // The snapshotted cell itself: its commits uploaded first, the version's among them, as a
     // version is local as it is made and uploaded behind.
@@ -2558,7 +2559,14 @@ pub(super) async fn at_version(
         return Err(Errno::EEXIST);
     }
     if capacity > 0 {
-        ensure_capacity(open_cell, capacity, source_capacity).await?;
+        if read_only {
+            let current = open_cell.info()?.capacity;
+            if capacity > current {
+                return Err(Errno::EROFS);
+            }
+        } else {
+            ensure_capacity(open_cell, capacity, source_capacity).await?;
+        }
     }
     Ok(())
 }

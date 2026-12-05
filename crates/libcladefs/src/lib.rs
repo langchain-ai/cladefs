@@ -375,6 +375,7 @@ impl Daemon {
             socket,
             Some(uid),
             Some(gid),
+            None,
         )
         .await
     }
@@ -382,7 +383,8 @@ impl Daemon {
     /// Serves VM processes connecting to `socket` scoped exclusively to the authorized managed
     /// cells in `cells` (all belonging to the same tenant, sharing that tenant's arena and DAX
     /// windows, and enforcing per-cell `read_only` with `EROFS`), mode `0600` owned by
-    /// `(uid, gid)` when given or this process's user otherwise. Dropping the returned
+    /// `(uid, gid)` when given or this process's user otherwise. When `peer_pid` is `Some(pid)`,
+    /// only connections whose OS peer PID matches `pid` are accepted. Dropping the returned
     /// [`VmSocketGuard`] stops the listener and unlinks `socket`.
     pub async fn serve_vm_cells(
         &self,
@@ -390,11 +392,14 @@ impl Daemon {
         socket: impl AsRef<Path>,
         uid: Option<u32>,
         gid: Option<u32>,
+        peer_pid: Option<u32>,
     ) -> std::result::Result<VmSocketGuard, Errno> {
         let daemon = Arc::clone(&self.daemon);
         let socket = socket.as_ref().to_owned();
         self.daemon
-            .run(async move { daemon.serve_vm_socket_for_cells(cells, socket, uid, gid).await })
+            .run(async move {
+                daemon.serve_vm_socket_for_cells(cells, socket, uid, gid, peer_pid).await
+            })
             .await
     }
 

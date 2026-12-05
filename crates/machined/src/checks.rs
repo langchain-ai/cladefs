@@ -519,6 +519,19 @@ mod platform {
                     store.tag, store.cache
                 )));
             }
+            // Validate extent stream port stays strictly in machined's reserved sequential range
+            // (`CLADEFS_STREAM_PORT_BASE + idx`) so an imported snapshot cannot collide with
+            // allowed caller `vsock_listen_ports` (review 593 #3789).
+            let expected_port = CLADEFS_STREAM_PORT_BASE + idx as u32;
+            if let Some(port) = store.stream_port
+                && port != expected_port
+            {
+                return Err(invalid(format!(
+                    "snapshot extent store {:?} stream_port {port}: expected reserved port \
+                     {expected_port}",
+                    store.tag
+                )));
+            }
             let dax = match store.dax_window_size {
                 Some(w)
                     if w > 0
@@ -592,15 +605,29 @@ mod platform {
                         store.tag, req_disk.dax_window_bytes
                     )));
                 }
+                let snap_ro = ro_set.contains(store.tag.as_str());
+                if req_disk.read_only != snap_ro {
+                    return Err(invalid(format!(
+                        "RestoreMachine extra_disks {:?}: read_only={} does not match snapshot \
+                         read_only={snap_ro}",
+                        store.tag, req_disk.read_only
+                    )));
+                }
                 let cell = req_disk.cell.expect("validated above");
                 store.cell = ExtentCell::Existing(CellId { tenant: cell.tenant, id: cell.cell });
                 restored_extras.push(proto::ExtraDisk {
                     cell: Some(cell),
                     tag: store.tag.clone(),
-                    read_only: ro_set.contains(store.tag.as_str()),
+                    read_only: req_disk.read_only,
                     dax_window_bytes: dax,
                 });
             }
+        }
+        if let Some(orphan_ro) = ro_set.iter().find(|&&tag| !seen_tags.contains(tag)) {
+            return Err(Status::failed_precondition(format!(
+                "snapshot metadata read_only_tags names {orphan_ro:?}, which is not an extra disk \
+                 in the snapshot"
+            )));
         }
         if seen_tags.len() != extra_by_tag.len() {
             let unknown = restore_extra_disks
@@ -1212,14 +1239,56 @@ mod tests {
             proto::ExtraDisk {
                 cell: Some(proto::Cell { tenant: 1, cell: 8 }),
                 tag: "repo".into(),
+                read_only: false,
                 ..Default::default()
             },
             proto::ExtraDisk {
                 cell: Some(proto::Cell { tenant: 1, cell: 9 }),
                 tag: "cache".into(),
+                read_only: true,
                 ..Default::default()
             },
         ];
+        // Mismatched read_only between request and snapshot metadata is rejected (#3777).
+        let mut wrong_ro = req_extras.clone();
+        wrong_ro[1].read_only = false;
+        assert_eq!(
+            validate_restored_config(
+                &mut multi.clone(),
+                Some(&valid_root),
+                &wrong_ro,
+                &["cache".to_owned()],
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+        // Orphan read-only tag not present in snapshot extent stores is rejected (#3779).
+        assert_eq!(
+            validate_restored_config(
+                &mut multi.clone(),
+                Some(&valid_root),
+                &req_extras,
+                &["cache".to_owned(), "ghost".to_owned()],
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        // Unreserved extent stream_port in imported snapshot is rejected (#3789).
+        let mut bad_port = multi.clone();
+        bad_port.extent_stores[1].stream_port = Some(8080);
+        assert_eq!(
+            validate_restored_config(
+                &mut bad_port,
+                Some(&valid_root),
+                &req_extras,
+                &["cache".to_owned()],
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
         let (_, _, restored_extras) = validate_restored_config(
             &mut multi,
             Some(&valid_root),

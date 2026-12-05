@@ -709,13 +709,18 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 		goto free_bitmaps;
 	vd->size = size;
 	vd->read_only = vext_tag_is_ro(config->tag);
-	/* Reserve vext0 for "root" so secondary disks never race ahead of rootfs. */
+	/*
+	 * Reserve vext0 for "root" whenever a "root"-tagged disk is bound so secondary disks never
+	 * race ahead of rootfs; preserve vext0 for single-disk guests whose tag is not "root".
+	 */
 	if (!strcmp(config->tag, "root")) {
 		vd->index = ida_alloc_range(&vext_disk_ida, 0, 0, GFP_KERNEL);
 		if (vd->index < 0)
 			vd->index = ida_alloc(&vext_disk_ida, GFP_KERNEL);
-	} else {
+	} else if (virtio_extent_has_root_disk()) {
 		vd->index = ida_alloc_min(&vext_disk_ida, 1, GFP_KERNEL);
+	} else {
+		vd->index = ida_alloc(&vext_disk_ida, GFP_KERNEL);
 	}
 	if (vd->index < 0) {
 		err = vd->index;
