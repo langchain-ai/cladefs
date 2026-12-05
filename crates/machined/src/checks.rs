@@ -115,11 +115,33 @@ pub(crate) fn ro_kernel_param(extra_disks: &[proto::ExtraDisk]) -> Option<String
     if tags.is_empty() { None } else { Some(format!("virtio_extent.ro={}", tags.join(","))) }
 }
 
-/// Rejects caller kernel arguments before `--` that try to override `virtio_extent.ro` (or
-/// `virtio-extent.ro`, since Linux matches `-` and `_` identically in module names), while
-/// preserving arbitrary init arguments after `--` (review 601 #3811).
+/// Rejects caller kernel arguments before an unquoted `--` separator that try to override
+/// `virtio_extent.ro` (or `virtio-extent.ro`, since Linux matches `-` and `_` identically in
+/// module names). Tracks double quotes as Linux `lib/cmdline.c: next_arg()` does so a `--` inside
+/// a quoted value cannot terminate validation early, while preserving arbitrary init arguments
+/// after a real unquoted `--` separator (review 601 #3811, review 607 #3843).
 fn reject_reserved_kernel_args(cmdline: &str) -> Result<(), Status> {
-    for token in cmdline.split_ascii_whitespace() {
+    let bytes = cmdline.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quote = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                in_quote = !in_quote;
+            } else if b.is_ascii_whitespace() && !in_quote {
+                break;
+            }
+            i += 1;
+        }
+        let token = &cmdline[start..i];
         if token == "--" {
             break;
         }
@@ -1468,6 +1490,8 @@ mod tests {
             "quiet virtio_extent.ro=other",
             "virtio-extent.ro=cache",
             "\"virtio_extent.ro=none\"",
+            "foo=\" -- \" virtio_extent.ro=",
+            "\"--\" virtio_extent.ro=none",
         ] {
             let mut bad = base_spec();
             bad.boot.as_mut().unwrap().command_line = bad_cmdline.into();

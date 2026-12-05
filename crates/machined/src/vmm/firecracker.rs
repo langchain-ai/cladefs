@@ -2450,11 +2450,13 @@ fn validate_restored_vm_config(
         ))
     })?;
 
-    // Require `cladefs` to match the exact expected attachment order `[root, ...extra_disks]` in
-    // managed `F_DISK` mode with `Writeback` flush durability, matching guest-visible tags, and
-    // pointing at this VM's cell-scoped `cladefsd` socket (never raw extent devices, `Unsafe`
-    // cache mode, reordered PCI slots, or unscoped sockets; review 593 #3786, review 601 #3809,
-    // #3810).
+    // Require `cladefs` to match the exact expected set `[root, ...extra_disks]` in managed
+    // `F_DISK` mode with `Writeback` flush durability, matching guest-visible tags, and pointing
+    // at this VM's cell-scoped `cladefsd` socket (never raw extent devices, `Unsafe` cache mode,
+    // or unscoped sockets; review 593 #3786, review 601 #3810). Match by device ID because
+    // Firecracker's `GET /vm/config` iterates `PciDevices` via a randomized `HashMap` (review 607
+    // #3842), while ordinal IDs (`extra_0`, `extra_1`, ...) and sequential stream ports preserve
+    // canonical attachment order.
     let cladefs_devs = vm_cfg
         .get("cladefs")
         .and_then(Value::as_array)
@@ -2466,8 +2468,8 @@ fn validate_restored_vm_config(
             expected_ids.len()
         )));
     }
-    let mut live_ordered: Vec<(&str, proto::Cell, &str)> = Vec::with_capacity(cladefs_devs.len());
-    let mut seen_live_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut live_by_id: std::collections::HashMap<&str, (proto::Cell, &str, Option<u64>)> =
+        std::collections::HashMap::with_capacity(cladefs_devs.len());
     for dev in cladefs_devs {
         let id = dev.get("id").and_then(Value::as_str).ok_or_else(|| {
             Status::failed_precondition("restored snapshot cladefs device missing string id")
@@ -2506,25 +2508,35 @@ fn validate_restored_vm_config(
                 "unexpected Firecracker cladefs {id:?} path_on_host {cell_path:?}: {e}"
             ))
         })?;
-        if !seen_live_ids.insert(id) {
+        let stream_port = dev.get("stream").and_then(|s| s.get("port")).and_then(Value::as_u64);
+        if live_by_id
+            .insert(id, (proto::Cell { tenant: parsed.tenant, cell: parsed.id }, tag, stream_port))
+            .is_some()
+        {
             return Err(Status::failed_precondition(format!(
                 "restored snapshot contains duplicate cladefs device {id:?}"
             )));
         }
-        live_ordered.push((id, proto::Cell { tenant: parsed.tenant, cell: parsed.id }, tag));
     }
 
-    let (root_id, live_root, live_root_tag) = live_ordered[0];
-    if root_id != checks::ROOT_TAG {
-        return Err(Status::failed_precondition(format!(
-            "restored snapshot first cladefs device is {root_id:?}; expected {:?}",
-            checks::ROOT_TAG
-        )));
-    }
+    let (live_root, live_root_tag, live_root_port) =
+        live_by_id.remove(checks::ROOT_TAG).ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "restored snapshot missing cladefs device {:?}",
+                checks::ROOT_TAG
+            ))
+        })?;
     if live_root_tag != checks::ROOT_TAG {
         return Err(Status::failed_precondition(format!(
             "restored cladefs root device tag {live_root_tag:?} does not match {:?}",
             checks::ROOT_TAG
+        )));
+    }
+    if let Some(port) = live_root_port
+        && port != u64::from(CLADEFS_VSOCK_PORT)
+    {
+        return Err(Status::failed_precondition(format!(
+            "restored cladefs root stream port {port} does not match expected {CLADEFS_VSOCK_PORT}"
         )));
     }
     if live_root.tenant != expected_root.tenant || live_root.cell != expected_root.id {
@@ -2536,20 +2548,27 @@ fn validate_restored_vm_config(
 
     let mut restored_extras = Vec::with_capacity(expected_extras.len());
     for (idx, expected) in expected_extras.iter().enumerate() {
-        let (live_id, live, live_tag) = live_ordered[1 + idx];
-        if live_id != expected.fc_id {
-            return Err(Status::failed_precondition(format!(
-                "restored snapshot cladefs device at slot {} has id {live_id:?}; expected {:?} \
-                 (tag {:?})",
-                1 + idx,
-                expected.fc_id,
-                expected.tag
-            )));
-        }
+        let (live, live_tag, live_port) =
+            live_by_id.remove(expected.fc_id.as_str()).ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "restored snapshot missing cladefs device {:?} (tag {:?})",
+                    expected.fc_id, expected.tag
+                ))
+            })?;
         if live_tag != expected.tag {
             return Err(Status::failed_precondition(format!(
                 "restored cladefs device {:?} tag {live_tag:?} does not match expected {:?}",
                 expected.fc_id, expected.tag
+            )));
+        }
+        let expected_port = u64::from(CLADEFS_VSOCK_PORT + 1 + idx as u32);
+        if let Some(port) = live_port
+            && port != expected_port
+        {
+            return Err(Status::failed_precondition(format!(
+                "restored cladefs device {:?} stream port {port} does not match expected \
+                 {expected_port}",
+                expected.fc_id
             )));
         }
         if live.tenant != expected.cell.tenant || live.cell != expected.cell.id {
@@ -2579,6 +2598,11 @@ fn validate_restored_vm_config(
             read_only: expected.read_only,
             dax_window_bytes: dax_bytes,
         });
+    }
+    if let Some((unexpected, _)) = live_by_id.into_iter().next() {
+        return Err(Status::failed_precondition(format!(
+            "restored snapshot contains unauthorized cladefs device {unexpected:?}"
+        )));
     }
 
     let vcpus = vm_cfg
@@ -3378,12 +3402,30 @@ mod tests {
             .is_ok()
         );
 
-        // Swapped PCI device attachment order in `/vm/config` is refused (#3809).
-        let mut swapped = multi.clone();
-        swapped["cladefs"].as_array_mut().unwrap().swap(1, 2);
+        // Shuffled `/vm/config` cladefs array order (from Firecracker's HashMap iteration) still
+        // succeeds and reports extra_disks in canonical ordinal order (`extra_0`, `extra_1`;
+        // review 607 #3842), while a mismatched stream port fails.
+        let mut shuffled = multi.clone();
+        shuffled["cladefs"].as_array_mut().unwrap().reverse();
+        let parsed_shuffled = validate_restored_vm_config(
+            &shuffled,
+            cell,
+            &expected_extras,
+            &no_dax,
+            sock,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed_shuffled.extra_disks[0].tag, "repo-main.1");
+        assert_eq!(parsed_shuffled.extra_disks[1].tag, "cache");
+
+        let mut bad_stream_port = multi.clone();
+        bad_stream_port["cladefs"][1]["stream"] =
+            json!({ "port": CLADEFS_VSOCK_PORT + 2, "listener": "/run/v" });
         assert_eq!(
             validate_restored_vm_config(
-                &swapped,
+                &bad_stream_port,
                 cell,
                 &expected_extras,
                 &no_dax,
