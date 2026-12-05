@@ -116,7 +116,7 @@ mod host {
     use cladefs::testing::control_path;
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read as _, Write};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -731,18 +731,31 @@ mod host {
             let started = self.boot("zygote".to_owned())?.context("the zygote's fork refused")?;
             let Started { name, mut firecracker, listening, .. } = started;
             let within = Duration::from_secs(self.settings.ready_secs);
-            let left = within.saturating_sub(made.elapsed());
+            let deadline = made + within;
+            let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "the zygote's guest wasn't ready within {within:?}");
             let stream = (firecracker.accept_within(&listening.listener, Some(left)))
                 .context("the zygote's guest")?;
-            let left = within.saturating_sub(made.elapsed());
-            ensure!(!left.is_zero(), "the zygote's guest wasn't ready within {within:?}");
-            stream.set_read_timeout(Some(left))?;
-            let mut said = String::new();
-            BufReader::new(&stream)
-                .read_line(&mut said)
-                .context("reading the zygote's ready-to-snap greeting")?;
-            ensure!(said == "ready-to-snap\n", "the zygote's guest said {said:?}");
+            let mut said = Vec::new();
+            let mut byte = [0u8; 1];
+            while !said.ends_with(b"\n") && said.len() < 64 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(!left.is_zero(), "the zygote's guest wasn't ready within {within:?}");
+                stream.set_read_timeout(Some(left))?;
+                match (&stream).read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => said.push(byte[0]),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(err).context("reading the zygote's ready-to-snap greeting");
+                    }
+                }
+            }
+            ensure!(
+                said == b"ready-to-snap\n",
+                "the zygote's guest said {:?}",
+                String::from_utf8_lossy(&said)
+            );
             let dir = &self.test_setup.tmp_dir;
             let snapshot = dir.join("zygote.snapshot");
             firecracker.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
