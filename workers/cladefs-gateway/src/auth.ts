@@ -65,14 +65,29 @@ export interface AuthContext {
 	writeEvidence: boolean;
 }
 
+export interface ByteSpan {
+	start: number;
+	end: number;
+}
+
+export interface LiveObjectScope {
+	key: string;
+	fullObject: boolean;
+	tailStart: number;
+	tailEnd: number;
+	allowedRanges: ByteSpan[];
+}
+
 export interface ForeignReadScope {
 	/** Exact R2 object keys live in the authorized shared version(s) / fork checkpoint(s). */
 	liveKeys: ReadonlySet<string>;
+	/** Per-object stored byte range scope for packed segments (review 533 #3408). */
+	liveObjects: ReadonlyMap<string, LiveObjectScope>;
 	/** Exact (at, epoch) version points authorized for checkpoints and read evidence. */
 	authorizedPoints: ReadonlyArray<{ at: number; epoch: number }>;
 	/** True when caller holds a verified completed fork referencing this parent (survives unshare). */
 	hasAuthorizedFork: boolean;
-	/** Highest signing DEK generation across authorized checkpoints, or null if none materialized. */
+	/** Highest live data DEK generation across authorized checkpoints, or null if none materialized. */
 	maxDekGen: number | null;
 }
 
@@ -404,9 +419,15 @@ export function authorizeForeignSharedRead(
 
 	if (!classified) return true;
 
-	// Never expose another tenant's private fork references to foreign readers.
+	// Never expose another tenant's private fork references to foreign readers, EXCEPT allow a
+	// caller to read back its OWN writable child's reference so interrupted fork retries can
+	// confirm a prior reference write on `409 AlreadyExists` (review 533 #3416).
 	if (classified.kind === "reference") {
-		return false;
+		if (!classified.referenceChild) return false;
+		const normChild = normalizeCellId(classified.referenceChild);
+		if (!normChild) return false;
+		const [childTenant] = normChild.split("/");
+		return authorizeOwnCell(auth, childTenant, normChild, "write");
 	}
 
 	if (classified.kind === "head") {

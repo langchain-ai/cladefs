@@ -428,9 +428,8 @@ export class CellFenceCoordinator extends DurableObject {
 						}
 						if (
 							!isAdmin &&
-							state.activeClaimSecret !== null &&
-							state.activeClaimSecret !== undefined &&
-							!constantTimeEqualStr(body.claimSecret, state.activeClaimSecret)
+							(!state.activeClaimSecret ||
+								!constantTimeEqualStr(body.claimSecret, state.activeClaimSecret))
 						) {
 							return json(
 								{
@@ -568,17 +567,29 @@ export class CellFenceCoordinator extends DurableObject {
 					: null;
 			const isAdminOrInternal = body.isAdmin === true || body.internalFromHeadPut === true;
 			if (!isAdminOrInternal) {
-				if (pendingMatch && !constantTimeEqualStr(body.claimSecret, pendingMatch.claimSecret)) {
-					return json({ error: "invalid claimSecret for activation" }, 403);
-				}
-				if (
-					!pendingMatch &&
+				// Non-admin activation MUST authenticate against either an active pending claim OR
+				// the already-active writer's claim secret; never reactivate a released (holder,
+				// token) pair that still sits on the R2 head (review 533 #3413).
+				if (pendingMatch) {
+					if (!constantTimeEqualStr(body.claimSecret, pendingMatch.claimSecret)) {
+						return json({ error: "invalid claimSecret for activation" }, 403);
+					}
+				} else if (
 					state.activeHolder === holder.toString() &&
 					state.activeToken === token.toString() &&
 					state.activeClaimSecret &&
-					!constantTimeEqualStr(body.claimSecret, state.activeClaimSecret)
+					constantTimeEqualStr(body.claimSecret, state.activeClaimSecret)
 				) {
-					return json({ error: "invalid claimSecret for active writer" }, 403);
+					// Idempotent re-activation by the already-active authenticated browser holder.
+				} else {
+					return json(
+						{
+							error: "cannot activate without a matching pending or active writer claim",
+							currentHolder: state.activeHolder,
+							currentToken: state.activeToken,
+						},
+						409,
+					);
 				}
 			}
 

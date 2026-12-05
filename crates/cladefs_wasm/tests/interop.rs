@@ -262,7 +262,11 @@ fn memory_cell_kernel_snapshot_save_version_fork_and_restore() {
     .unwrap();
     let loaded = block_on(restored.load_kernel_snapshot()).unwrap();
     assert_eq!(loaded.metadata_json, meta);
-    assert_eq!(loaded.info, saved);
+    assert_eq!(loaded.info.format_version, saved.format_version);
+    assert_eq!(loaded.info.metadata_bytes, saved.metadata_bytes);
+    assert_eq!(loaded.info.metadata_crc32c, saved.metadata_crc32c);
+    assert_eq!(loaded.info.ram_offset, saved.ram_offset);
+    assert_eq!(loaded.info.ram_len, saved.ram_len);
 
     let mut page0 = vec![0u8; 4096];
     let mut hole = vec![0xFFu8; 4096];

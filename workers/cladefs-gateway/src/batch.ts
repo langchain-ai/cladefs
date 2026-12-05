@@ -169,7 +169,11 @@ export async function executeBatch(
 	bucket: R2Bucket,
 	req: BatchRequest,
 	classify: (key: string) => KeyClassification,
-	authorizeRead: (key: string, classified: KeyClassification) => Promise<boolean>,
+	authorizeRead: (
+		key: string,
+		classified: KeyClassification,
+		item: BatchRequestItem,
+	) => Promise<boolean>,
 	maxTotalBytes: number = MAX_BATCH_TOTAL_BYTES,
 ): Promise<BatchExecutionResult> {
 	if (!Array.isArray(req.items)) {
@@ -193,7 +197,7 @@ export async function executeBatch(
 			continue;
 		}
 		const classified = classify(item.key);
-		if (!(await authorizeRead(item.key, classified))) {
+		if (!(await authorizeRead(item.key, classified, item))) {
 			results[i] = { status: 403, bytes: new Uint8Array(0) };
 			continue;
 		}

@@ -306,10 +306,11 @@ export class CladefsBlockDevice implements UnkernelBlockDevice {
 				.materializeCheckpoint(options.cellId, options.versionId)
 				.catch(() => {});
 		}
-		// Attach `X-Cladefs-Fork-Cell` when opening a cell at latest (e.g. a completed fork) so
-		// inherited parent reads continue working even after the parent unshares (review 522 #3335).
+		// Always attach `X-Cladefs-Fork-Cell: options.cellId` so BOTH latest AND pinned-version
+		// read-only opens of a completed fork retain inherited parent access after the parent
+		// unshares (review 522 #3335; review 533 #3417).
 		const scopedGateway = options.gateway.withScope({
-			forkCell: options.versionId ? undefined : options.cellId,
+			forkCell: options.cellId,
 		});
 		const handle = await openReadOnly(
 			scopedGateway,

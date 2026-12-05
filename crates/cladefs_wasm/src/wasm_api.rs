@@ -10,7 +10,7 @@
 use crate::cache::{MemoryPartCache, PartCache};
 use crate::client::{CladefsCell, KernelSnapshotInfo};
 use crate::gateway::{
-    GatewayBucketKms, classify_key, inspect_checkpoint_scope, inspect_head,
+    GatewayBucketKms, classify_key, inspect_authenticated_checkpoint_scope, inspect_head,
     materialize_shared_checkpoint, validate_head_transition, verify_head_kek,
 };
 use crate::kms::KmsBridge;
@@ -899,11 +899,25 @@ pub fn reference_key_js(parent_cell: &str, at: f64, child_cell: &str) -> Result<
     Ok(bucket_cell::layout::reference(parent, at_u64, child))
 }
 
-/// Decodes a checkpoint's live extent keys and signing DEK generation for exact shared-version
-/// object and KEK scoping (review 522 #3334, #3335, #3336).
-#[wasm_bindgen(js_name = "inspectCheckpointScope")]
-pub fn inspect_checkpoint_scope_js(checkpoint_bytes: &[u8]) -> Result<String, JsValue> {
-    let scope = inspect_checkpoint_scope(checkpoint_bytes).map_err(js_err)?;
+/// Authenticates a checkpoint against `target_cell`'s live R2 `head` + KMS ring, verifies
+/// `through == expected_at`, and extracts exact live object byte spans and `maxLiveDekGen`
+/// (review 522 #3334, #3335, #3336; review 533 #3408, #3410, #3411).
+#[wasm_bindgen(js_name = "inspectAuthenticatedCheckpointScope")]
+pub async fn inspect_authenticated_checkpoint_scope_js(
+    bucket: BucketBridge,
+    master_keys_text: &str,
+    target_cell: &str,
+    expected_at: f64,
+    checkpoint_bytes: &[u8],
+) -> Result<String, JsValue> {
+    let bucket = JsBucket::load(bucket).await.map_err(js_err)?;
+    let master_keys = MasterKeys::parse(master_keys_text, "CLADEFS_MASTER_KEY").map_err(js_err)?;
+    let cell = parse_cell(target_cell)?;
+    let at_u64 = parse_js_u64("expected_at", expected_at)?;
+    let scope =
+        inspect_authenticated_checkpoint_scope(bucket, master_keys, cell, at_u64, checkpoint_bytes)
+            .await
+            .map_err(js_err)?;
     serde_json::to_string(&scope).map_err(js_err)
 }
 

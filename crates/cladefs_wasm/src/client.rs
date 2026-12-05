@@ -25,7 +25,7 @@ use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
 use extent_keys::Secret;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage_device::{Device as _, DeviceHolder};
 
@@ -82,6 +82,10 @@ pub struct KernelSnapshotInfo {
     pub metadata_crc32c: u32,
     pub ram_offset: u64,
     pub ram_len: u64,
+    /// Committed + in-handle mutation generation at load/save time so chunked RAM restores never
+    /// mix metadata and RAM across concurrent commits (review 533 #3419).
+    #[serde(default)]
+    pub commit_gen: u64,
 }
 
 /// Loaded `KernelSnapshot` header + validated JSON metadata (guest RAM can then be read eagerly
@@ -126,6 +130,7 @@ pub fn decode_kernel_snapshot_header(page0: &[u8]) -> Result<KernelSnapshotInfo,
         metadata_crc32c,
         ram_offset,
         ram_len,
+        commit_gen: 0,
     })
 }
 
@@ -159,6 +164,9 @@ pub struct CladefsCell<B: Bucket + 'static, C: PartCache + 'static> {
     /// #3354).
     op_lock: futures::lock::Mutex<()>,
     staged_snapshot: Mutex<Option<StagedSnapshot>>,
+    /// Monotonic mutation counter for this handle so `read_snapshot_ram` rejects any intervening
+    /// commit or write between `load_kernel_snapshot` and chunked RAM reads (review 533 #3419).
+    mutation_gen: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -198,14 +206,18 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let existing = head::get(&*bucket, cell).await.map_err(|e| anyhow!("{e}"))?;
         let prewrapped_keys = match existing {
             Some(ref head_val) => {
+                // Allow resuming a partial create owned by `holder` (`end == 0`, no versions)
+                // even when a retry minted a newer fencing token (`token >= head_val.token`;
+                // review 522 #3353, review 533 #3421).
                 let resumable = head_val.end == 0
+                    && head_val.versions.is_empty()
                     && !head_val.deleted()
                     && !head_val.shredded
                     && head_val.made == Made::Root
                     && head_val.owner == holder
                     && head_val.kind.is_none_or(|k| k == kind)
                     && (head_val.holder == 0
-                        || (head_val.holder == holder && head_val.token == token));
+                        || (head_val.holder == holder && token >= head_val.token));
                 ensure!(resumable, "cell {cell} already exists");
                 None
             }
@@ -230,12 +242,13 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                         bail!("cell {cell} disappeared during creation");
                     };
                     let resumable = raced.end == 0
+                        && raced.versions.is_empty()
                         && !raced.deleted()
                         && !raced.shredded
                         && raced.made == Made::Root
                         && raced.owner == holder
                         && raced.kind.is_none_or(|k| k == kind)
-                        && (raced.holder == 0 || (raced.holder == holder && raced.token == token));
+                        && (raced.holder == 0 || (raced.holder == holder && token >= raced.token));
                     ensure!(resumable, "cell {cell} already exists");
                     None
                 } else {
@@ -368,6 +381,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             kind: resolved_kind,
             op_lock: futures::lock::Mutex::new(()),
             staged_snapshot: Mutex::new(None),
+            mutation_gen: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         })
     }
@@ -485,6 +499,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             kind: resolved_kind,
             op_lock: futures::lock::Mutex::new(()),
             staged_snapshot: Mutex::new(None),
+            mutation_gen: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         })
     }
@@ -622,7 +637,14 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     pub async fn info(&self) -> Result<CellInfo, AnyError> {
         let size = self.blocks.size_async().await?;
         let head = self.device.current_head().await;
+        let state = self.device.state_snapshot();
         let origin = head.as_ref().and_then(Head::origin);
+        // Report authoritative committed segment count for BOTH writable and read-only handles
+        // (`head.end` if writer, else `state.through + 1` or 0; review 533 #3418).
+        let committed_end = head
+            .as_ref()
+            .map(|h| h.end)
+            .unwrap_or_else(|| state.through.map_or(0, |t| t.saturating_add(1)));
         Ok(CellInfo {
             cell: self.device.cell_id().to_string(),
             kind: self.kind.name(),
@@ -634,9 +656,15 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             token: head.as_ref().map(|h| h.token.to_string()),
             origin_parent: origin.map(|o| o.parent.to_string()),
             origin_at: origin.map(|o| o.at),
-            end: head.as_ref().map(|h| h.end),
+            end: Some(committed_end),
             swaps: head.as_ref().map(|h| h.swaps),
         })
+    }
+
+    fn current_snapshot_gen(&self) -> u64 {
+        let committed_end = self.device.state_snapshot().through.map_or(0, |t| t.saturating_add(1));
+        let local = self.mutation_gen.load(Ordering::Acquire);
+        committed_end.wrapping_mul(1_000_003).wrapping_add(local)
     }
 
     fn ensure_not_closed_or_staging(&self, op: &str) -> Result<(), AnyError> {
@@ -659,6 +687,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     pub async fn write(&self, offset: u64, data: &[u8]) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("write")?;
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
         self.blocks.write_async(offset, data).await
     }
 
@@ -666,6 +695,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     pub async fn discard(&self, offset: u64, len: u64) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("discard")?;
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
         self.blocks.discard_async(offset, len).await
     }
 
@@ -674,6 +704,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     pub async fn write_zeroes(&self, offset: u64, len: u64) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("write_zeroes")?;
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
         self.blocks.write_zeroes_async(offset, len).await
     }
 
@@ -681,6 +712,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     pub async fn resize(&self, size: u64) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("resize")?;
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
         self.blocks.resize_async(size).await
     }
 
@@ -689,7 +721,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     pub async fn flush(&self) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("flush")?;
-        self.blocks.flush_async().await
+        self.blocks.flush_async().await?;
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Cuts a named read-only version of this cell (flushing pending writes first) and writes its
@@ -969,14 +1003,23 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             let _ = self.blocks.abort_staged_async().await;
             return Err(err);
         }
-        Ok(active.info)
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
+        let mut info = active.info;
+        info.commit_gen = self.current_snapshot_gen();
+        Ok(info)
     }
 
-    /// Aborts an in-progress chunked `KernelSnapshot` save and discards all staged pages/extents.
+    /// Aborts an in-progress chunked `KernelSnapshot` save and discards its staged pages/extents.
+    /// No-op when no snapshot save is active so duplicate SDK cleanup never discards unrelated
+    /// ordinary block writes (review 533 #3420).
     pub async fn abort_kernel_snapshot(&self) -> Result<(), AnyError> {
         let _guard = self.op_lock.lock().await;
-        self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.blocks.abort_staged_async().await
+        let was_active =
+            self.staged_snapshot.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+        if was_active {
+            self.blocks.abort_staged_async().await?;
+        }
+        Ok(())
     }
 
     /// Saves an `unkernel` `KernelSnapshot` (JSON metadata + sparse guest RAM image) into a
@@ -991,10 +1034,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("save_kernel_snapshot")?;
         let result: Result<KernelSnapshotInfo, AnyError> = async {
-            let (info, mut dirty) =
+            let (mut info, mut dirty) =
                 self.stage_snapshot_header_and_meta(metadata_json, ram.len() as u64).await?;
             self.write_ram_slice_staged(info.ram_offset, 0, ram, &mut dirty).await?;
             self.blocks.flush_async().await?;
+            self.mutation_gen.fetch_add(1, Ordering::AcqRel);
+            info.commit_gen = self.current_snapshot_gen();
             Ok(info)
         }
         .await;
@@ -1019,7 +1064,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let mut page0 = [0u8; BLOCK_SIZE as usize];
         let n = self.blocks.read_async(0, &mut page0).await?;
         ensure!(n >= 32, "memory cell too small for kernel snapshot header ({n} bytes)");
-        let info = decode_kernel_snapshot_header(&page0)?;
+        let mut info = decode_kernel_snapshot_header(&page0)?;
+        info.commit_gen = self.current_snapshot_gen();
         let ram_end = info
             .ram_offset
             .checked_add(info.ram_len)
@@ -1061,6 +1107,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     ) -> Result<usize, AnyError> {
         let _guard = self.op_lock.lock().await;
         self.ensure_not_closed_or_staging("read_snapshot_ram")?;
+        let current_gen = self.current_snapshot_gen();
+        ensure!(
+            snapshot.commit_gen == current_gen,
+            "kernel snapshot generation changed during restore (loaded {}, current {current_gen})",
+            snapshot.commit_gen
+        );
         let end =
             guest_ram_offset.checked_add(buf.len() as u64).context("snapshot RAM read overflow")?;
         ensure!(

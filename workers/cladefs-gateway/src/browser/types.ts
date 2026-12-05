@@ -98,6 +98,7 @@ export interface KernelSnapshotInfo {
 	metadataCrc32c: number;
 	ramOffset: number;
 	ramLen: number;
+	commitGen?: number;
 }
 
 export interface LoadedKernelSnapshot<TMeta = unknown> {

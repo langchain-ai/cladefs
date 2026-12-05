@@ -248,17 +248,20 @@ pub async fn create_fork_head(
         },
     };
     if let Some(err) = refused {
-        // Abandon the Forking head and best-effort retire the reference if written.
-        let _ = change(bucket, child, Start::Found(left), |found| match found {
+        // Abandon the Forking head; retire the reference ONLY when abandonment confirms the child
+        // is deleted (NEVER when a concurrent retry already finalized `Made::Clone` or when the
+        // abandonment CAS itself fails; review 533 #3422).
+        let abandoned = change(bucket, child, Start::Found(left), |found| match found {
             Some(h) if !h.deleted() && h.forking().is_some() => Ok(Step::Write(
                 Head { epoch: Head::FINAL, holder: 0, token: u64::MAX, versions: Vec::new(), ..h },
-                (),
+                true,
             )),
-            _ => Ok(Step::Stop(())),
+            Some(h) if h.deleted() => Ok(Step::Stop(true)),
+            _ => Ok(Step::Stop(false)),
         })
         .await;
-        if ref_written && rules().references {
-            // Best-effort cleanup of the abandoned fork's reference; GC reaps any remnant.
+        if ref_written && rules().references && matches!(abandoned, Ok(true)) {
+            // Best-effort cleanup of the confirmed-abandoned fork's reference; GC reaps any remnant.
             let _ = retire_one(bucket, &ref_key).await;
         }
         return Err(err);

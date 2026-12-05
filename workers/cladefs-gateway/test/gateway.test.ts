@@ -943,6 +943,121 @@ describe("Review 522 security, durability, fencing & unkernel regressions (#3334
 		await expect(mem.readSnapshotRam(loaded.info, 0, loaded.info.ramLen + 4096)).rejects.toThrow(
 			RangeError,
 		);
+
+		// #3419: Mutating the handle after loadKernelSnapshot invalidates stale readSnapshotRam!
+		await mem.device.writeBytes(0, new Uint8Array(4096));
+		await expect(mem.readSnapshotRam(loaded.info, 0, 4096)).rejects.toThrow(/generation changed/i);
+		// #3420: Duplicate abortKernelSnapshot when no snapshot is active must NOT discard writes!
+		await mem.device.abortKernelSnapshot();
+		await mem.device.writeBytes(4096, new Uint8Array(4096).fill(0x66));
+		await mem.device.abortKernelSnapshot();
+		expect(await mem.device.readBytes(4096, 4096)).toEqual(new Uint8Array(4096).fill(0x66));
 		await mem.close();
+	});
+
+	it("covers Round 3 fixes: pinned fork reads after unshare (#3417), RO latest snapshotState gen (#3418), delayed activate after release (#3413), and own-child ref read (#3416)", async () => {
+		const admin = makeClient();
+		const parentCell = "p/2";
+		const forkCell = "q/2";
+
+		const parent = await CladefsBlockDevice.create({
+			gateway: admin,
+			cellId: parentCell,
+			size: 128 * 1024,
+			heartbeatIntervalMs: 0,
+		});
+		await parent.writeBytes(0, new Uint8Array(4096).fill(0xab));
+		await parent.flush();
+		const pVer = await parent.makeVersion();
+		await parent.shareVersion(pVer.id, true);
+		await parent.close();
+
+		// #3418: Read-only latest open reports non-zero persistent gen advancing after writes.
+		const roBefore = await CladefsBlockDevice.openReadOnly({
+			gateway: admin,
+			cellId: parentCell,
+		});
+		const stateBefore = roBefore.snapshotState();
+		expect(stateBefore.gen).toBeGreaterThan(0);
+		await roBefore.close();
+
+		const parentWrite2 = await CladefsBlockDevice.open({
+			gateway: admin,
+			cellId: parentCell,
+			heartbeatIntervalMs: 0,
+		});
+		await parentWrite2.writeBytes(4096, new Uint8Array(4096).fill(0xcd));
+		await parentWrite2.flush();
+		await parentWrite2.close();
+
+		const roAfter = await CladefsBlockDevice.openReadOnly({
+			gateway: admin,
+			cellId: parentCell,
+		});
+		expect(roAfter.snapshotState().gen).toBeGreaterThan(stateBefore.gen);
+		await roAfter.close();
+
+		// Fork into q/2, cut a named version on q/2, then unshare parent p/2.
+		const qToken = await mintScopedToken(
+			{ tenant: "q", cells: [forkCell], write: true, readPublicBases: true },
+			SIGNING_SECRET,
+		);
+		const qClient = makeClient(qToken);
+		await CladefsBlockDevice.forkVersion({
+			gateway: qClient,
+			parentCellId: parentCell,
+			versionId: pVer.id,
+			childCellId: forkCell,
+		});
+
+		// #3416: Tenant q can read its OWN child's reference on parent p/2 (for retry confirmation).
+		const ownRefKey = `tenants/000000000000p/cells/0000000000002/refs/${String(pVer.at).padStart(13, "0")}/000000000000q.0000000000002`;
+		const ownRefResp = await SELF.fetch(`${BASE_URL}/v1/objects/${ownRefKey}`, {
+			headers: { authorization: `Bearer ${qToken}` },
+		});
+		expect(ownRefResp.status).toBe(200);
+
+		const childW = await CladefsBlockDevice.open({
+			gateway: qClient,
+			cellId: forkCell,
+			heartbeatIntervalMs: 0,
+		});
+		const childVer = await childW.makeVersion();
+		const childHolder = childW.holder!;
+		const childToken = childW.token!;
+		await childW.close();
+
+		// #3413: Delayed /activate for the just-released (holder, token) MUST fail with 409!
+		const reactivateResp = await SELF.fetch(`${BASE_URL}/v1/cells/q/2/activate`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${qToken}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ holder: childHolder, token: childToken }),
+		});
+		expect(reactivateResp.status).toBe(409);
+
+		// Unshare parent p/2.
+		const pUnshare = await CladefsBlockDevice.open({
+			gateway: admin,
+			cellId: parentCell,
+			heartbeatIntervalMs: 0,
+		});
+		await pUnshare.shareVersion(pVer.id, false);
+		await pUnshare.close();
+
+		// #3417: Cold pinned read-only open of childVer STILL reads inherited parent blocks!
+		const ownOnlyQ = await mintScopedToken(
+			{ tenant: "q", cells: [forkCell], write: false, readPublicBases: false },
+			SIGNING_SECRET,
+		);
+		const pinnedChild = await CladefsBlockDevice.openReadOnly({
+			gateway: makeClient(ownOnlyQ),
+			cellId: forkCell,
+			versionId: childVer.id,
+		});
+		expect(await pinnedChild.readBytes(0, 4096)).toEqual(new Uint8Array(4096).fill(0xab));
+		await pinnedChild.close();
 	});
 });

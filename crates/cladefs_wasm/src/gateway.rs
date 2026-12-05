@@ -15,13 +15,15 @@ use base32_id::Short;
 use bucket_cell::bucket::{self, Bucket, BucketFuture, Created};
 use bucket_cell::checkpoint;
 use bucket_cell::layout::{self, CellId, Head};
+use bucket_cell::object;
 use bucket_cell::record::Made;
 use bucket_cell::{Error, gates, head, identity, keys, recovery};
+use extent_frame::KeyId;
 use extent_keys::kms::bucket::{self as kms_bucket, KekObject, TenantKek};
 use extent_keys::kms::master::MasterKeys;
 use extent_keys::{Secret, Wrapped};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Pure-Rust implementation of `cladefs`'s BucketKms (`tenants/<tenant>/kek` sealed under
@@ -388,30 +390,183 @@ pub fn verify_head_kek(
     })
 }
 
-/// Live object-key scope extracted from an authenticated checkpoint for exact shared-version
-/// object authorization (review 522 #3334, #3335, #3336).
+/// Exclusive byte range `[start, end)` within a stored R2 object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByteSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Authorized stored-byte scope for one live R2 object referenced by an authenticated checkpoint
+/// (review 533 #3408).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveObjectScope {
+    pub key: String,
+    /// True when the entire object is live (own-extent object or segment whose parts are all live).
+    pub full_object: bool,
+    /// Authenticated tail byte span `[tail.start, tail.end)` of the object.
+    pub tail_start: u64,
+    pub tail_end: u64,
+    /// Sorted, merged exclusive stored-byte spans of live parts (plus tail) allowed to foreign
+    /// readers when `full_object` is false.
+    pub allowed_ranges: Vec<ByteSpan>,
+}
+
+/// Authenticated live object-key and DEK-generation scope extracted from a MAC-verified checkpoint
+/// (review 522 #3334, #3335, #3336; review 533 #3408, #3410, #3411).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointScope {
+    pub through: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub through: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth_dek_gen: Option<u32>,
+    pub max_live_dek_gen: Option<u32>,
     pub live_keys: Vec<String>,
+    pub live_objects: Vec<LiveObjectScope>,
 }
 
-/// Decodes a checkpoint object's live extent keys and signing DEK generation so the gateway can
-/// restrict foreign shared-version reads and child-fork parent reads to the exact objects live in
-/// that version (review 522 #3334, #3335, #3336).
-pub fn inspect_checkpoint_scope(checkpoint_bytes: &[u8]) -> Result<CheckpointScope, Error> {
-    let frame = extent_frame::Frame::of(checkpoint_bytes)?;
-    let auth_dek_gen = Some(frame.encryption.keyed().0.generation);
-    let state = checkpoint::decode(checkpoint_bytes)?;
-    let unique: BTreeSet<String> = state.extents.values().map(|loc| loc.key.to_string()).collect();
+fn merge_spans(mut spans: Vec<(u64, u64)>) -> Vec<ByteSpan> {
+    spans.sort_unstable();
+    let mut merged: Vec<ByteSpan> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+        } else {
+            merged.push(ByteSpan { start, end });
+        }
+    }
+    merged
+}
+
+/// Authenticates `checkpoint_bytes` against `target_cell`'s live R2 `head` and KMS ring via
+/// `checkpoint::decode_under`, requires `state.through == Some(expected_at)`, and computes BOTH:
+/// - exact `max_live_dek_gen` from the authenticated tails of `target_cell`'s live data objects
+///   (never trusting an unauthenticated header or a newer rotated private DEK; review 533 #3410,
+///   #3411), and
+/// - exact stored part + tail byte ranges per live object so discarded parts in packed segments
+///   are denied to foreign readers (review 533 #3408).
+pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
+    bucket: Arc<B>,
+    master_keys: MasterKeys,
+    target_cell: CellId,
+    expected_at: u64,
+    checkpoint_bytes: &[u8],
+) -> Result<CheckpointScope, Error> {
+    let Some(target_head) = head::get(&*bucket, target_cell).await? else {
+        return Err(Error::NoCell);
+    };
+    if target_head.deleted() {
+        return Err(Error::Deleted);
+    }
+    if target_head.shredded {
+        return Err(keys::shredded(target_cell));
+    }
+    if target_head.forking().is_some() {
+        return Err(Error::NoCell);
+    }
+    if target_head.promoting.is_some() {
+        return Err(Error::Read(format!("cell {target_cell} is mid-promotion")));
+    }
+    if target_head.deks.is_empty() && !target_head.keks.is_empty() {
+        return Err(Error::Corrupt(format!("cell {target_cell} has KEKs without DEKs")));
+    }
+    if target_head.deks.is_empty() && target_head.origin().is_some() {
+        return Err(Error::Corrupt(format!(
+            "cell {target_cell} has no own DEKs on head for authenticated checkpoint inspection"
+        )));
+    }
+
+    let kms = GatewayBucketKms::new(Arc::clone(&bucket), master_keys);
+    let ring = resolve_ring(&*bucket, &kms, target_cell, &target_head, false).await?;
+    let state = checkpoint::decode_under(checkpoint_bytes, &ring.of(target_cell.id))?;
+    if state.through != Some(expected_at) {
+        return Err(Error::Corrupt(format!(
+            "checkpoint through {:?} does not match expected cut {expected_at}",
+            state.through
+        )));
+    }
+
+    // Group live plaintext extent intervals `[offset, offset + len)` by storage object key.
+    let mut by_key: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    for loc in state.extents.values() {
+        let end = loc.offset.saturating_add(loc.len);
+        by_key.entry(loc.key.to_string()).or_default().push((loc.offset, end));
+    }
+
+    let mut max_live_dek_gen: Option<u32> = None;
+    let mut live_objects = Vec::with_capacity(by_key.len());
+
+    for (key, intervals) in &by_key {
+        let Some(owner) = layout::owner(key) else { continue };
+        let Some(tail) = object::tail(&*bucket, key).await? else { continue };
+        let parts = tail.open(&ring.of(owner.id))?;
+        let obj_dek_gen = parts.frame.encryption.keyed().0.generation;
+        if owner == target_cell {
+            max_live_dek_gen = Some(max_live_dek_gen.map_or(obj_dek_gen, |g| g.max(obj_dek_gen)));
+        }
+        let tail_span = parts.frame.tail();
+        let is_own_extent = matches!(layout::kind(key), layout::Kind::Extent { .. });
+        if is_own_extent {
+            live_objects.push(LiveObjectScope {
+                key: key.clone(),
+                full_object: true,
+                tail_start: tail_span.start,
+                tail_end: tail_span.end,
+                allowed_ranges: vec![ByteSpan { start: 0, end: tail_span.end }],
+            });
+            continue;
+        }
+
+        // Packed segment: include ONLY the stored part byte ranges overlapping at least one live
+        // extent, plus the authenticated tail (review 533 #3408).
+        let mut live_part_indices = BTreeSet::new();
+        for &(start, end) in intervals {
+            if end <= start {
+                continue;
+            }
+            for p_idx in parts.frame.parts_of(start..end) {
+                live_part_indices.insert(p_idx);
+            }
+        }
+        let total_parts = parts.frame.parts();
+        let all_parts_live = total_parts > 0 && live_part_indices.len() as u64 == total_parts;
+        let mut raw_spans = Vec::with_capacity(live_part_indices.len() + 1);
+        for p_idx in live_part_indices {
+            if let Ok(part) = parts.part(p_idx) {
+                raw_spans
+                    .push((part.stored.offset, part.stored.offset.saturating_add(part.stored.len)));
+            }
+        }
+        raw_spans.push((tail_span.start, tail_span.end));
+        let allowed_ranges = merge_spans(raw_spans);
+        live_objects.push(LiveObjectScope {
+            key: key.clone(),
+            full_object: all_parts_live,
+            tail_start: tail_span.start,
+            tail_end: tail_span.end,
+            allowed_ranges,
+        });
+    }
+
+    // If `target_cell` has no own live objects in this version (e.g. empty cut or pure inherited
+    // pass-through), fall back to the authenticated checkpoint's own signing DEK generation.
+    if max_live_dek_gen.is_none()
+        && let Ok(frame) = extent_frame::Frame::of(checkpoint_bytes)
+    {
+        max_live_dek_gen = Some(frame.encryption.keyed().0.generation);
+    }
+
     Ok(CheckpointScope {
-        through: state.through,
-        auth_dek_gen,
-        live_keys: unique.into_iter().collect(),
+        through: expected_at,
+        max_live_dek_gen,
+        live_keys: by_key.into_keys().collect(),
+        live_objects,
     })
 }
 
@@ -551,12 +706,27 @@ pub fn validate_head_transition(
                     next.end, prev.end
                 )));
             }
-            // Preserve every previously committed segment-to-epoch run in `0..prev.end` (review
-            // 522 #3341).
+            // Preserve every previously committed segment-to-epoch run in `0..prev.end`, and
+            // require any newly appended run to start at or beyond `prev.end` under `next.epoch`
+            // so committed segments cannot be remapped (review 522 #3341; review 533 #3414).
             if !next.runs.starts_with(&prev.runs) {
                 return Err(Error::Corrupt(
                     "head update must preserve previously committed segment runs".into(),
                 ));
+            }
+            for &(from, run_epoch) in &next.runs[prev.runs.len()..] {
+                if from < prev.end || from >= next.end {
+                    return Err(Error::Corrupt(format!(
+                        "appended segment run starting at {from} must lie in {}..{}",
+                        prev.end, next.end
+                    )));
+                }
+                if run_epoch != next.epoch {
+                    return Err(Error::Corrupt(format!(
+                        "appended segment run epoch {run_epoch} must match head epoch {}",
+                        next.epoch
+                    )));
+                }
             }
             if next.swaps < prev.swaps {
                 return Err(Error::Corrupt(format!(
@@ -594,12 +764,11 @@ pub fn validate_head_transition(
                 return Err(Error::OtherKind(pk.name()));
             }
             let is_takeover = next.epoch > prev.epoch && !next.deleted();
-            // Refuse browser takeovers or mutations that discard an active Linux fast WAL (review
-            // 522 #3341).
-            if prev.fast_wal.as_ref().is_some_and(|fw| fw.active.is_some()) {
-                let active_cleared =
-                    next.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none();
-                if is_takeover || (!next.deleted() && active_cleared) {
+            // Refuse browser takeovers or mutations that discard OR redirect an active Linux fast
+            // WAL (preserving exact `epoch` and `bucket`; review 522 #3341; review 533 #3415).
+            if let Some(prev_wal) = prev.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()) {
+                let next_wal = next.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+                if is_takeover || (!next.deleted() && next_wal != Some(prev_wal)) {
                     return Err(Error::Read(
                         "cell has an active Linux fast WAL; replay on Linux before browser takeover"
                             .into(),
@@ -731,11 +900,44 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
     }
 
     let recovered = recovery::recover_version(&*bucket, parent, ver.at, &ring).await?;
-    let Some(encrypting) = ring.encrypting_as(parent.id) else {
-        return Err(Error::Kms(format!(
-            "missing DEK for parent {parent} to materialize checkpoint"
-        )));
-    };
+
+    // Sign a missing historical checkpoint with the historical DEK generation actually used by
+    // `ver`'s live data (or the oldest available DEK generation if empty) rather than a newer
+    // post-cut rotated private DEK (review 533 #3411).
+    let mut max_live_gen: Option<u32> = None;
+    let mut unique_own_keys: BTreeSet<String> = BTreeSet::new();
+    for loc in recovered.state.extents.values() {
+        if layout::owner(&loc.key) == Some(parent) {
+            unique_own_keys.insert(loc.key.to_string());
+        }
+    }
+    for key in &unique_own_keys {
+        if let Some(tail) = object::tail(&*bucket, key).await?
+            && let Ok(parts) = tail.open(&ring.of(parent.id))
+        {
+            let g = parts.frame.encryption.keyed().0.generation;
+            max_live_gen = Some(max_live_gen.map_or(g, |cur| cur.max(g)));
+        }
+    }
+    let own_deks: Vec<(u32, Secret)> = ring
+        .clone_deks()
+        .into_iter()
+        .filter(|(c, _, _)| *c == parent)
+        .map(|(_, g, s)| (g, s))
+        .collect();
+    let encrypting = match max_live_gen {
+        Some(target_gen) => own_deks
+            .into_iter()
+            .find(|(g, _)| *g == target_gen)
+            .map(|(g, s)| (Arc::new(s), KeyId { cell: parent.id, generation: g })),
+        None => own_deks
+            .into_iter()
+            .min_by_key(|(g, _)| *g)
+            .map(|(g, s)| (Arc::new(s), KeyId { cell: parent.id, generation: g })),
+    }
+    .ok_or_else(|| {
+        Error::Kms(format!("missing DEK for parent {parent} to materialize checkpoint"))
+    })?;
     let storage = bucket.storage_for(parent).await?;
     let format = layout::format_for_storage(storage);
     let (ckpt_bytes, _) = checkpoint::encode_kept_as(&recovered.state, &encrypting, format);

@@ -11,9 +11,11 @@ import {
 	parseListPrefixCell,
 	type AuthContext,
 	type AuthEnv,
+	type ByteSpan,
 	type ForeignReadScope,
 	type HeadAuthSummary,
 	type KeyClassification,
+	type LiveObjectScope,
 } from "./auth.ts";
 import {
 	BATCH_CONTENT_TYPE,
@@ -28,7 +30,7 @@ import {
 	classifyKey,
 	ensureWasmSync,
 	headKey,
-	inspectCheckpointScope,
+	inspectAuthenticatedCheckpointScope,
 	inspectHead,
 	kmsUnwrap,
 	kmsWrap,
@@ -74,9 +76,10 @@ interface KekHeadCheck {
 }
 
 interface CheckpointScope {
-	through?: number;
-	authDekGen?: number;
+	through: number;
+	maxLiveDekGen?: number;
 	liveKeys: string[];
+	liveObjects: LiveObjectScope[];
 }
 
 interface ForkOriginCheck {
@@ -308,19 +311,30 @@ async function readHeadSummaryByCanonicalCell(
 	return { head, etag: obj.etag ?? null, modifiedMs: obj.uploaded.getTime() };
 }
 
+interface VerifiedForkLineage {
+	/** Direct parent of the caller's child cell (the checkpoint that bounds all inherited extents). */
+	directParent: string;
+	directAt: number;
+	directEpoch: number;
+	/** Matched hop pointing directly at `targetCell`. */
+	targetAt: number;
+	targetEpoch: number;
+	isDirectParent: boolean;
+}
+
 /**
  * Verifies whether `forkCellHeader` names a live, caller-authorized completed fork cell whose
- * durable lineage (with verified R2 `refs/<at>/<child>` objects) reaches `targetCell`, returning
- * the exact `(at, epoch)` point on `targetCell` (review 522 #3335, #3363).
+ * durable lineage (with verified R2 `refs/<at>/<child>` objects at every hop) reaches `targetCell`
+ * (review 522 #3335, #3363; review 533 #3409).
  */
-async function resolveForkLineagePoint(
+async function resolveForkLineage(
 	env: GatewayEnv,
 	auth: AuthContext,
 	targetCell: string,
 	forkCellHeader: string | null | undefined,
 	access: "read" | "write",
 	headCache?: Map<string, HeadSummary | null>,
-): Promise<{ at: number; epoch: number } | null> {
+): Promise<VerifiedForkLineage | null> {
 	if (!forkCellHeader) return null;
 	const canonicalFork = canonicalizeCell(forkCellHeader.trim());
 	if (!canonicalFork || canonicalFork === targetCell) return null;
@@ -331,6 +345,7 @@ async function resolveForkLineagePoint(
 
 	let cur = canonicalFork;
 	const visited = new Set<string>([cur]);
+	let firstHop: { parent: string; at: number; epoch: number } | null = null;
 	for (let depth = 0; depth < MAX_FORK_LINEAGE_DEPTH; depth++) {
 		const info = await readHeadSummaryByCanonicalCell(env.BUCKET, cur, headCache);
 		const h = info?.head;
@@ -344,8 +359,18 @@ async function resolveForkLineagePoint(
 		const refMeta = await env.BUCKET.head(refKey);
 		if (!refMeta) return null;
 
+		if (!firstHop) {
+			firstHop = { parent: h.originParent, at: h.originAt, epoch: h.originEpoch };
+		}
 		if (h.originParent === targetCell) {
-			return { at: h.originAt, epoch: h.originEpoch };
+			return {
+				directParent: firstHop.parent,
+				directAt: firstHop.at,
+				directEpoch: firstHop.epoch,
+				targetAt: h.originAt,
+				targetEpoch: h.originEpoch,
+				isDirectParent: depth === 0,
+			};
 		}
 		if (access === "write") {
 			// Evidence writes only target the child's direct parent origin.
@@ -358,10 +383,59 @@ async function resolveForkLineagePoint(
 	return null;
 }
 
+function mergeByteSpans(a: ByteSpan[], b: ByteSpan[]): ByteSpan[] {
+	const all = [...a, ...b].sort((x, y) => x.start - y.start || x.end - y.end);
+	const out: ByteSpan[] = [];
+	for (const s of all) {
+		if (s.end <= s.start) continue;
+		const last = out[out.length - 1];
+		if (last && s.start <= last.end) {
+			last.end = Math.max(last.end, s.end);
+		} else {
+			out.push({ start: s.start, end: s.end });
+		}
+	}
+	return out;
+}
+
+function isRangeCoveredBySpans(
+	start: number,
+	endExclusive: number,
+	spans: readonly ByteSpan[],
+): boolean {
+	if (endExclusive <= start) return true;
+	let covered = start;
+	for (const s of spans) {
+		if (s.end <= covered) continue;
+		if (s.start > covered) return false;
+		covered = Math.max(covered, s.end);
+		if (covered >= endExclusive) return true;
+	}
+	return covered >= endExclusive;
+}
+
+function addLiveObjectScope(
+	liveKeys: Set<string>,
+	liveObjects: Map<string, LiveObjectScope>,
+	item: LiveObjectScope,
+): void {
+	liveKeys.add(item.key);
+	const prev = liveObjects.get(item.key);
+	if (!prev) {
+		liveObjects.set(item.key, {
+			...item,
+			allowedRanges: item.allowedRanges.map((r) => ({ ...r })),
+		});
+		return;
+	}
+	prev.fullObject = prev.fullObject || item.fullObject;
+	prev.allowedRanges = mergeByteSpans(prev.allowedRanges, item.allowedRanges);
+}
+
 /**
- * Resolves the exact live object keys, authorized `(at, epoch)` points, and signing DEK cap for
- * foreign reads of `targetCell` from its shared version checkpoints and/or the caller's verified
- * completed fork child (review 522 #3334, #3335, #3336).
+ * Resolves the MAC-authenticated live object keys, per-object stored byte ranges, authorized
+ * `(at, epoch)` points, and live data DEK generation cap for foreign reads of `targetCell`
+ * (review 522 #3334, #3335, #3336; review 533 #3408, #3409, #3410, #3411).
  */
 async function resolveForeignReadScope(
 	env: GatewayEnv,
@@ -376,7 +450,7 @@ async function resolveForeignReadScope(
 	const cached = scopeCache?.get(cacheKey);
 	if (cached) return cached;
 
-	const forkPoint = await resolveForkLineagePoint(
+	const forkLineage = await resolveForkLineage(
 		env,
 		auth,
 		targetCell,
@@ -384,12 +458,19 @@ async function resolveForeignReadScope(
 		"read",
 		headCache,
 	);
-	const hasAuthorizedFork = forkPoint !== null;
+	const hasAuthorizedFork = forkLineage !== null;
 	const canPublic = canProbeForeignSharedBase(auth, targetCell);
 
 	const pointMap = new Map<string, { at: number; epoch: number }>();
-	if (forkPoint) {
-		pointMap.set(`${forkPoint.at}:${forkPoint.epoch}`, forkPoint);
+	// For a direct child fork, authorize the parent's exact cut `(targetAt, targetEpoch)`. For a
+	// nested fork (`child -> mid -> targetCell`), DO NOT authorize `targetCell`'s earlier whole
+	// checkpoint — instead intersect via `child`'s direct origin checkpoint on `mid` so data
+	// removed by `mid` before `child`'s cut is never exposed (review 533 #3409).
+	if (forkLineage?.isDirectParent) {
+		pointMap.set(`${forkLineage.targetAt}:${forkLineage.targetEpoch}`, {
+			at: forkLineage.targetAt,
+			epoch: forkLineage.targetEpoch,
+		});
 	}
 	if (canPublic) {
 		for (const v of targetHead.versions) {
@@ -401,37 +482,81 @@ async function resolveForeignReadScope(
 
 	const authorizedPoints = [...pointMap.values()];
 	const liveKeys = new Set<string>();
+	const liveObjects = new Map<string, LiveObjectScope>();
 	let maxDekGen: number | null = null;
 
-	// Decode the exact checkpoints for each authorized version/fork point to enumerate live extent
-	// keys and cap foreign KEK unwraps to signing DEK generations (review 522 #3334, #3336).
-	if (authorizedPoints.length > 0 && (!targetHead.defaultTenant || !canPublic)) {
+	// MAC-authenticate every checkpoint under `CLADEFS_MASTER_KEY` before trusting its live keys,
+	// byte ranges, or DEK generation cap (review 533 #3408, #3410, #3411).
+	if (env.CLADEFS_MASTER_KEY && (!targetHead.defaultTenant || !canPublic)) {
 		ensureWasmSync();
+		const bridge = createR2Bridge(env.BUCKET);
+
+		// 1. Direct checkpoints on `targetCell` (shared versions + direct fork cut).
 		for (const p of authorizedPoints) {
 			const cKey = checkpointKey(targetCell, p.at, p.epoch);
 			const obj = await env.BUCKET.get(cKey);
 			if (!obj) continue;
 			try {
 				const bytes = new Uint8Array(await obj.arrayBuffer());
-				const parsed = JSON.parse(inspectCheckpointScope(bytes)) as CheckpointScope;
-				if (parsed.through !== undefined && parsed.through !== p.at) {
-					continue;
+				const parsed = JSON.parse(
+					await inspectAuthenticatedCheckpointScope(
+						bridge,
+						env.CLADEFS_MASTER_KEY,
+						targetCell,
+						p.at,
+						bytes,
+					),
+				) as CheckpointScope;
+				for (const item of parsed.liveObjects) {
+					addLiveObjectScope(liveKeys, liveObjects, item);
 				}
-				for (const k of parsed.liveKeys) {
-					liveKeys.add(k);
-				}
-				if (parsed.authDekGen !== undefined) {
+				if (parsed.maxLiveDekGen !== undefined) {
 					maxDekGen =
-						maxDekGen === null ? parsed.authDekGen : Math.max(maxDekGen, parsed.authDekGen);
+						maxDekGen === null ? parsed.maxLiveDekGen : Math.max(maxDekGen, parsed.maxLiveDekGen);
 				}
 			} catch {
-				// Ignore corrupt checkpoints so they never broaden liveKeys or maxDekGen.
+				// Fail closed on unauthenticated or mismatched checkpoints (#3410).
+			}
+		}
+
+		// 2. Nested fork (`child -> mid -> targetCell`): inspect ONLY `child`'s direct origin
+		//    checkpoint on `mid` and grant ONLY `targetCell` objects that actually survived into
+		//    `child`'s cut (review 533 #3409).
+		if (forkLineage && !forkLineage.isDirectParent) {
+			const directCkptKey = checkpointKey(
+				forkLineage.directParent,
+				forkLineage.directAt,
+				forkLineage.directEpoch,
+			);
+			const obj = await env.BUCKET.get(directCkptKey);
+			if (obj) {
+				try {
+					const bytes = new Uint8Array(await obj.arrayBuffer());
+					const parsed = JSON.parse(
+						await inspectAuthenticatedCheckpointScope(
+							bridge,
+							env.CLADEFS_MASTER_KEY,
+							forkLineage.directParent,
+							forkLineage.directAt,
+							bytes,
+						),
+					) as CheckpointScope;
+					for (const item of parsed.liveObjects) {
+						const itemClass = classify(item.key);
+						if (itemClass.cell === targetCell) {
+							addLiveObjectScope(liveKeys, liveObjects, item);
+						}
+					}
+				} catch {
+					// Fail closed on unauthenticated or mismatched checkpoints.
+				}
 			}
 		}
 	}
 
 	const scope: ForeignReadScope = {
 		liveKeys,
+		liveObjects,
 		authorizedPoints,
 		hasAuthorizedFork,
 		maxDekGen,
@@ -442,10 +567,91 @@ async function resolveForeignReadScope(
 
 /**
  * Authorizes an object key access asynchronously, verifying foreign shared-base and completed-fork
- * access against authoritative R2 `head` + checkpoint live keys so private foreign cells and
- * overwritten pre-share segments are NEVER exposed (review 514 #3248, #3250; review 522 #3334,
- * #3335, #3363).
+ * access against MAC-authenticated R2 `head` + checkpoint live object scopes (review 514 #3248,
+ * #3250; review 522 #3334, #3335, #3363; review 533 #3408, #3409, #3410, #3416).
  */
+async function authorizeObjectWithScope(
+	env: GatewayEnv,
+	auth: AuthContext,
+	classified: KeyClassification,
+	objectKey: string,
+	access: "read" | "write" | "delete",
+	forkCellHeader?: string | null,
+	headCache?: Map<string, HeadSummary | null>,
+	scopeCache?: Map<string, ForeignReadScope>,
+): Promise<{ allowed: boolean; foreignLiveObject?: LiveObjectScope }> {
+	if (access === "delete") {
+		return { allowed: auth.admin && classified.browserReadable };
+	}
+	if (access === "read") {
+		if (!classified.browserReadable) return { allowed: false };
+		if (!classified.tenant || !classified.cell) {
+			// Bucket-wide readable metadata (`formats`, `identity`, `buckets`).
+			return { allowed: true };
+		}
+		if (authorizeOwnCell(auth, classified.tenant, classified.cell, "read")) {
+			return { allowed: true };
+		}
+		if (!forkCellHeader && !canProbeForeignSharedBase(auth, classified.cell)) {
+			// Still allow a caller to read back its OWN writable child's reference during fork
+			// retry (`409 AlreadyExists` confirmation; review 533 #3416).
+			if (classified.kind !== "reference") {
+				return { allowed: false };
+			}
+		}
+		const headInfo = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
+		if (!headInfo) return { allowed: false };
+		const scope = await resolveForeignReadScope(
+			env,
+			auth,
+			classified.cell,
+			headInfo.head,
+			forkCellHeader,
+			headCache,
+			scopeCache,
+		);
+		const allowed = authorizeForeignSharedRead(auth, headInfo.head, classified, objectKey, scope);
+		if (!allowed) return { allowed: false };
+		const foreignLiveObject =
+			classified.kind === "segment" || classified.kind === "extent"
+				? scope.liveObjects.get(objectKey)
+				: undefined;
+		return { allowed: true, foreignLiveObject };
+	}
+
+	// Write access.
+	if (!classified.browserWritable) return { allowed: false };
+	if (!classified.tenant || !classified.cell) return { allowed: false };
+	if (authorizeOwnCell(auth, classified.tenant, classified.cell, "write")) {
+		return { allowed: true };
+	}
+	// Scoped foreign shared-base writes: ONLY evidence (tied to a writable fork child or explicit
+	// writeEvidence grant) and fork references against a verified shared/default parent version at
+	// the exact segment `at` (review 514 #3250; review 522 #3363).
+	if ((classified.kind === "evidence" || classified.kind === "reference") && auth.write) {
+		if (
+			classified.kind === "reference" &&
+			(!auth.readPublicBases || !canProbeForeignSharedBase(auth, classified.cell))
+		) {
+			return { allowed: false };
+		}
+		const parentHead = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
+		const writableFork =
+			classified.kind === "evidence"
+				? await resolveForkLineage(env, auth, classified.cell, forkCellHeader, "write", headCache)
+				: null;
+		return {
+			allowed: authorizeForeignSharedWrite(
+				auth,
+				classified,
+				parentHead?.head ?? null,
+				writableFork?.targetAt ?? null,
+			),
+		};
+	}
+	return { allowed: false };
+}
+
 async function authorizeObjectAsync(
 	env: GatewayEnv,
 	auth: AuthContext,
@@ -456,71 +662,17 @@ async function authorizeObjectAsync(
 	headCache?: Map<string, HeadSummary | null>,
 	scopeCache?: Map<string, ForeignReadScope>,
 ): Promise<boolean> {
-	if (access === "delete") {
-		return auth.admin && classified.browserReadable;
-	}
-	if (access === "read") {
-		if (!classified.browserReadable) return false;
-		if (!classified.tenant || !classified.cell) {
-			// Bucket-wide readable metadata (`formats`, `identity`, `buckets`).
-			return true;
-		}
-		if (authorizeOwnCell(auth, classified.tenant, classified.cell, "read")) {
-			return true;
-		}
-		if (!forkCellHeader && !canProbeForeignSharedBase(auth, classified.cell)) {
-			return false;
-		}
-		const headInfo = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
-		if (!headInfo) return false;
-		const scope = await resolveForeignReadScope(
-			env,
-			auth,
-			classified.cell,
-			headInfo.head,
-			forkCellHeader,
-			headCache,
-			scopeCache,
-		);
-		return authorizeForeignSharedRead(auth, headInfo.head, classified, objectKey, scope);
-	}
-
-	// Write access.
-	if (!classified.browserWritable) return false;
-	if (!classified.tenant || !classified.cell) return false;
-	if (authorizeOwnCell(auth, classified.tenant, classified.cell, "write")) {
-		return true;
-	}
-	// Scoped foreign shared-base writes: ONLY evidence (tied to a writable fork child or explicit
-	// writeEvidence grant) and fork references against a verified shared/default parent version at
-	// the exact segment `at` (review 514 #3250; review 522 #3363).
-	if ((classified.kind === "evidence" || classified.kind === "reference") && auth.write) {
-		if (
-			classified.kind === "reference" &&
-			(!auth.readPublicBases || !canProbeForeignSharedBase(auth, classified.cell))
-		) {
-			return false;
-		}
-		const parentHead = await readHeadSummaryByCanonicalCell(env.BUCKET, classified.cell, headCache);
-		const writableFork =
-			classified.kind === "evidence"
-				? await resolveForkLineagePoint(
-						env,
-						auth,
-						classified.cell,
-						forkCellHeader,
-						"write",
-						headCache,
-					)
-				: null;
-		return authorizeForeignSharedWrite(
-			auth,
-			classified,
-			parentHead?.head ?? null,
-			writableFork?.at ?? null,
-		);
-	}
-	return false;
+	const res = await authorizeObjectWithScope(
+		env,
+		auth,
+		classified,
+		objectKey,
+		access,
+		forkCellHeader,
+		headCache,
+		scopeCache,
+	);
+	return res.allowed;
 }
 
 async function handleHeadPut(
@@ -740,9 +892,19 @@ async function handleObject(
 	const forkCellHeader = request.headers.get("x-cladefs-fork-cell");
 
 	if (request.method === "GET" || request.method === "HEAD") {
-		if (!(await authorizeObjectAsync(env, auth, classified, key, "read", forkCellHeader))) {
+		const authz = await authorizeObjectWithScope(
+			env,
+			auth,
+			classified,
+			key,
+			"read",
+			forkCellHeader,
+		);
+		if (!authz.allowed) {
 			return jsonResponse(env, { error: "forbidden", kind: classified.kind }, 403);
 		}
+		const liveObj = authz.foreignLiveObject;
+		const partialSegment = liveObj !== undefined && !liveObj.fullObject;
 		const cacheControl = classified.immutable ? IMMUTABLE_CACHE_CONTROL : MUTABLE_CACHE_CONTROL;
 
 		if (request.method === "HEAD") {
@@ -764,6 +926,35 @@ async function handleObject(
 			if (!parsed) {
 				return jsonResponse(env, { error: "invalid range header" }, 416);
 			}
+			// On partially-live packed foreign segments, reject open-ended ranges, oversized
+			// suffix reads, or bounded ranges outside live part/tail spans (review 533 #3408).
+			if (partialSegment) {
+				if (parsed.kind === "open") {
+					return jsonResponse(
+						env,
+						{ error: "open-ended range forbidden on partially-live shared segment" },
+						403,
+					);
+				}
+				if (parsed.kind === "suffix" && parsed.suffix > 256 * 1024) {
+					return jsonResponse(
+						env,
+						{ error: "oversized suffix read forbidden on partially-live shared segment" },
+						403,
+					);
+				}
+				if (
+					parsed.kind === "bounded" &&
+					!isRangeCoveredBySpans(parsed.start, parsed.endInclusive + 1, liveObj.allowedRanges)
+				) {
+					return jsonResponse(
+						env,
+						{ error: "requested byte range includes discarded extents" },
+						403,
+					);
+				}
+			}
+
 			let r2Range: R2Range;
 			if (parsed.kind === "suffix") {
 				if (parsed.suffix === 0) {
@@ -803,6 +994,31 @@ async function handleObject(
 				rangeLen = clampedEnd >= rangeStart ? clampedEnd - rangeStart + 1 : 0;
 			}
 
+			// For suffix tail reads (`object::tail`, `bytes=-65536`) on a partially-live packed
+			// segment, zero-mask any bytes outside `liveObj.allowedRanges` so discarded ciphertext
+			// parts preceding the tail are never sent over the wire while preserving `frame.size()`
+			// alignment for `object::tail` (review 533 #3408).
+			let responseBody: ReadableStream | Uint8Array | null = obj.body;
+			if (partialSegment && parsed.kind === "suffix") {
+				if (rangeLen > 256 * 1024) {
+					return jsonResponse(
+						env,
+						{ error: "oversized suffix read forbidden on partially-live shared segment" },
+						403,
+					);
+				}
+				const raw = new Uint8Array(await obj.arrayBuffer());
+				const masked = new Uint8Array(raw.byteLength);
+				for (const span of liveObj.allowedRanges) {
+					const s = Math.max(span.start, rangeStart);
+					const e = Math.min(span.end, rangeStart + raw.byteLength);
+					if (e > s) {
+						masked.set(raw.subarray(s - rangeStart, e - rangeStart), s - rangeStart);
+					}
+				}
+				responseBody = masked;
+			}
+
 			// Stream R2 range body directly without buffering into Worker memory (review 514 #3280).
 			const headers = baseHeaders(env, {
 				"cache-control": cacheControl,
@@ -818,7 +1034,17 @@ async function handleObject(
 					`bytes ${rangeStart}-${rangeStart + rangeLen - 1}/${obj.size}`,
 				);
 			}
-			return new Response(obj.body, { status: 206, headers });
+			return new Response(responseBody, { status: 206, headers });
+		}
+
+		// Disallow whole-object GET on partially-live packed foreign segments so discarded parts
+		// are never served (review 533 #3408).
+		if (partialSegment) {
+			return jsonResponse(
+				env,
+				{ error: "full-object read forbidden on partially-live shared segment" },
+				403,
+			);
 		}
 
 		const obj = await env.BUCKET.get(key);
@@ -1044,17 +1270,33 @@ async function handleBatchRoute(
 	const headCache = new Map<string, HeadSummary | null>();
 	const scopeCache = new Map<string, ForeignReadScope>();
 	try {
-		const result = await executeBatch(env.BUCKET, parsed.value, classify, (key, classified) =>
-			authorizeObjectAsync(
-				env,
-				auth,
-				classified,
-				key,
-				"read",
-				forkCellHeader,
-				headCache,
-				scopeCache,
-			),
+		const result = await executeBatch(
+			env.BUCKET,
+			parsed.value,
+			classify,
+			async (key, classified, item) => {
+				const authz = await authorizeObjectWithScope(
+					env,
+					auth,
+					classified,
+					key,
+					"read",
+					forkCellHeader,
+					headCache,
+					scopeCache,
+				);
+				if (!authz.allowed) return false;
+				const liveObj = authz.foreignLiveObject;
+				if (liveObj && !liveObj.fullObject) {
+					// On partially-live packed segments, batch items MUST be bounded ranges inside
+					// live part/tail spans (review 533 #3408).
+					if (item.start === undefined || item.end === undefined || item.suffix !== undefined) {
+						return false;
+					}
+					return isRangeCoveredBySpans(item.start, item.end, liveObj.allowedRanges);
+				}
+				return true;
+			},
 		);
 		const payload = encodeBatchResponse(result.items);
 		const headers = baseHeaders(env, {
