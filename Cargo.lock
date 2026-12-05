@@ -883,6 +883,7 @@ dependencies = [
  "backtrace",
  "base32_id",
  "bincode",
+ "bucket_cell",
  "bytes",
  "cladefs_config",
  "extent_frame",

@@ -63,6 +63,9 @@ mimalloc.workspace = true
 getrandom = { version = "0.2.17", features = ["js"] }
 
 [dev-dependencies]
+# Its own testing API (Unframed::frame and the rest) for its integration tests, which a build of
+# this crate alone, as scripts/test-azurite.sh's is, has from nothing else.
+bucket_cell = { path = ".", features = ["testing"] }
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
