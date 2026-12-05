@@ -1096,6 +1096,7 @@ fn release(jobs: &Jobs, job: &Job) -> io::Result<()> {
     let mut table = lock(&jobs.table);
     if table.jobs.get(&job.id).is_some_and(|j| std::ptr::eq(Arc::as_ptr(j), job)) {
         table.jobs.remove(&job.id);
+        table.forgotten.insert(job.id);
     }
     Ok(())
 }
@@ -1203,5 +1204,26 @@ mod tests {
         release_state(&mut st, || Ok(())).unwrap();
         assert!(st.released);
         assert!(st.stdin.is_empty());
+    }
+
+    #[test]
+    fn released_job_id_is_forgotten_to_refuse_delayed_duplicate_exec() {
+        let jobs = Jobs {
+            table: Mutex::new(Table { jobs: HashMap::new(), forgotten: Forgotten::new(FORGOTTEN) }),
+            janitor: Condvar::new(),
+        };
+        let id = 0xfeed_face_u64;
+        let mut st = empty_state();
+        st.exit = Some(Exit::Code(0));
+        let job = Arc::new(Job { id, pid: 0, state: Mutex::new(st), changed: Condvar::new() });
+        lock(&jobs.table).jobs.insert(id, Arc::clone(&job));
+        release(&jobs, &job).unwrap();
+
+        let table = lock(&jobs.table);
+        assert!(!table.jobs.contains_key(&id), "released job must be removed from live table");
+        assert!(
+            table.forgotten.contains(id),
+            "released job ID must be recorded in forgotten table so delayed Exec gets ESRCH"
+        );
     }
 }
