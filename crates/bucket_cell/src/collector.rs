@@ -3866,9 +3866,13 @@ mod tests {
     fn passes_read_a_cells_footers_once_for_all_its_versions() {
         let (segments, ranged, gets) = block_on(pass_over_versions(16));
         assert_eq!(segments, 33);
-        // cladefs: its three reads of the cell's head; the walk to its versions reads none again,
-        // going by the one its recovery read (board 8543).
-        assert_eq!((ranged, gets), (2 * segments + 16, 5));
+        // cladefs: its two of the lease, and four of the cell's head: `passable`'s, which a cell
+        // with no lease is checked by before a pass, as `Collector::take` checks it (review 485
+        // #3066), and the pass's three, read after its listing, never reusing `passable`'s: a
+        // listing of pages may show a version made since that read (TASK-395.16; board 16114,
+        // review 642 #4037). The walk to its versions reads none again, going by the one its
+        // recovery read (board 8543).
+        assert_eq!((ranged, gets), (2 * segments + 16, 6));
     }
 
     /// A pass over a cell with `versions` versions, each cut after a commit of an
