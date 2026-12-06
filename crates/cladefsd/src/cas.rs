@@ -719,6 +719,10 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         self.map.len()
     }
 
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
         let drop_keys: Vec<K> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
         for key in drop_keys {
@@ -1269,6 +1273,10 @@ pub(crate) struct Cas {
     /// `retired` -> `retired_packs` -> `replaced_packs` -> `pending_reconcile_packs` ->
     /// `uploads.progress` lock order; review 563 #3623, board 16140 / review 620 #3910/#3911).
     retired_packs: Mutex<RetiredPacks>,
+    /// Monotonic counter bumped whenever any pack is retired as missing (`404 NotFound`) so
+    /// discovery invalidates cached `pack_day_digests` even if identical bytes (same size and
+    /// ETag) are later restored at the same key (review 769 #4620).
+    not_found_retire_gen: AtomicU64,
     /// Pack keys whose bucket object was replaced by a different valid pack: maps `pack_key` to
     /// either the replacement table's allowed `(sha, stored)` coordinates (`Exact`) or a compact
     /// `RejectAll` marker when the table exceeds the exact-entry budget so a single large legal
@@ -1547,6 +1555,7 @@ impl Cas {
             index: Mutex::new(DigestIndex::new(index_entries)),
             retired: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
+            not_found_retire_gen: AtomicU64::new(0),
             replaced_packs: Mutex::new(ReplacedPacks::new()),
             pending_reconcile_packs: Mutex::new(pending_reconcile_packs),
             conflict_quarantined_packs: Mutex::new(ConflictQuarantine::default()),
@@ -2090,14 +2099,45 @@ impl Cas {
         self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some()
     }
 
-    /// Whether `pack_key` is retired as a corrupt bucket object and a valid live read with
-    /// `meta_hash` proves it was repaired in place (even after `Known::packs` eviction or on weak
-    /// backends lacking ETags; review 724 #4463).
+    /// Monotonic counter incremented whenever a pack is retired as missing (`404 NotFound`), so
+    /// `read_unlisted_packs` invalidates cached `pack_day_digests` and re-checks restored packs
+    /// even when they reappear with the same size and ETag (review 769 #4620).
+    pub(crate) fn not_found_retire_gen(&self) -> u64 {
+        self.not_found_retire_gen.load(Ordering::Acquire)
+    }
+
+    /// Snapshot of pack keys retired due to `404 NotFound` (non-corrupt) that are not currently
+    /// pending startup reconciliation or conflict-quarantined, so `poll_recent_packs` can directly
+    /// probe restored historical packs outside the today/yesterday listing window without
+    /// re-listing old day directories (review 776 #4634).
+    pub(crate) fn not_found_retired_pack_keys(&self) -> Vec<Arc<str>> {
+        let retired_packs = self.retired_packs.lock().unwrap();
+        if retired_packs.is_empty() {
+            return Vec::new();
+        }
+        let pending = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        retired_packs
+            .keys()
+            .filter(|key| {
+                retired_packs.peek(key).is_some_and(|info| !info.corrupt_object)
+                    && !pending.contains(*key)
+                    && !quarantined.keys.contains_key(key.as_ref())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `pack_key` is retired and a valid live read with `meta_hash` proves it was either
+    /// recreated after a `404 NotFound` retirement or repaired in place after a corrupt-object
+    /// retirement (even after `Known::packs` eviction or on weak backends lacking ETags; review
+    /// 724 #4463, review 765).
     pub(crate) fn is_repaired_retired_pack(&self, pack_key: &str, meta_hash: Option<u64>) -> bool {
         self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some_and(
             |retired| {
-                retired.corrupt_object
-                    && (retired.meta_hash.is_none() || meta_hash != retired.meta_hash)
+                !retired.corrupt_object
+                    || retired.meta_hash.is_none()
+                    || meta_hash != retired.meta_hash
             },
         )
     }
@@ -2139,22 +2179,28 @@ impl Cas {
         info: RetiredPack,
     ) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
-        let _index = self.index.lock().unwrap();
-        let mut retired_packs = self.retired_packs.lock().unwrap();
-        let mut replaced_packs = self.replaced_packs.lock().unwrap();
-        let mut pending = self.pending_reconcile_packs.lock().unwrap();
-        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
-            || quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen)
         {
-            return false;
+            let _index = self.index.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let mut replaced_packs = self.replaced_packs.lock().unwrap();
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+                || quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen)
+            {
+                return false;
+            }
+            retired_packs.insert(Arc::clone(pack_key), info);
+            replaced_packs.remove(pack_key);
+            pending.remove(pack_key.as_ref());
+            quarantined.keys.remove(pack_key.as_ref());
+            quarantined.bump_pack(pack_key);
+            self.uploads.retire_pack(pack_key);
+            if !info.corrupt_object {
+                self.not_found_retire_gen.fetch_add(1, Ordering::Release);
+            }
         }
-        retired_packs.insert(Arc::clone(pack_key), info);
-        replaced_packs.remove(pack_key);
-        pending.remove(pack_key.as_ref());
-        quarantined.keys.remove(pack_key.as_ref());
-        quarantined.bump_pack(pack_key);
-        self.uploads.retire_pack(pack_key);
+        self.refresher.uncertify_pack(pack_key);
         true
     }
 
@@ -2853,33 +2899,44 @@ impl Cas {
         seen_gen: u64,
     ) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
-        let mut index = self.index.lock().unwrap();
-        let mut retired = self.retired.lock().unwrap();
-        let mut retired_packs = self.retired_packs.lock().unwrap();
-        let mut replaced_packs = self.replaced_packs.lock().unwrap();
-        let mut pending = self.pending_reconcile_packs.lock().unwrap();
-        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.keys.contains_key(pack_key.as_ref())
-            || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
         {
-            return false;
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let mut replaced_packs = self.replaced_packs.lock().unwrap();
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.contains_key(pack_key.as_ref())
+                || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+            {
+                return false;
+            }
+            // A pack `404 NotFound` proves the pack object was absent, NOT that its payload was
+            // corrupt: record `RetireReason::Replaced` (never downgrading an existing
+            // `PayloadCorrupt`) so a later verified live pack restoration at `pack_key` can
+            // unretire and re-index this coordinate while unverified manifests/hints stay blocked
+            // (review 769 #4620).
+            index.edit(sha, |entry| {
+                if entry.remote.as_ref() == Some(remote) {
+                    entry.remote = None;
+                }
+                if entry.hinted.as_ref() == Some(remote) {
+                    entry.hinted = None;
+                }
+                entry.retire_coord(remote.clone(), RetireReason::Replaced);
+            });
+            if retired.peek(&(*sha, remote.clone())) != Some(&RetireReason::PayloadCorrupt) {
+                retired.insert((*sha, remote.clone()), RetireReason::Replaced);
+            }
+            retired_packs.insert(Arc::clone(pack_key), RetiredPack::NOT_FOUND);
+            replaced_packs.remove(pack_key);
+            pending.remove(pack_key.as_ref());
+            quarantined.bump_pack(pack_key);
+            self.uploads.retire_pack(pack_key);
+            self.uploads.retire(sha, remote);
+            self.not_found_retire_gen.fetch_add(1, Ordering::Release);
         }
-        index.edit(sha, |entry| {
-            if entry.remote.as_ref() == Some(remote) {
-                entry.remote = None;
-            }
-            if entry.hinted.as_ref() == Some(remote) {
-                entry.hinted = None;
-            }
-            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
-        });
-        retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
-        retired_packs.insert(Arc::clone(pack_key), RetiredPack::NOT_FOUND);
-        replaced_packs.remove(pack_key);
-        pending.remove(pack_key.as_ref());
-        quarantined.bump_pack(pack_key);
-        self.uploads.retire_pack(pack_key);
-        self.uploads.retire(sha, remote);
+        self.refresher.uncertify_pack(pack_key);
         true
     }
 

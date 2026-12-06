@@ -11818,6 +11818,251 @@ fn board_15620_make_public_and_stat_cancellation_and_held_instance() {
     });
 }
 
+/// Board 16427: `MakeVersion` (`with_cell_detailed`) and `DeleteCell` (`delete_result` /
+/// `hold_alone_within`) must wait past `CLOSING_WAIT` (10 s) while a going connection finishes its
+/// slow close upload instead of failing `EBUSY`, still abort promptly with `ECONNABORTED` when the
+/// caller disconnects (`until_gone`), and `DeleteCell` must still fail `EBUSY` immediately when a
+/// live non-going writer holds the cell.
+#[cfg(not(madsim))]
+#[test]
+fn board_16427_make_version_and_delete_wait_for_slow_close_and_abort_on_disconnect() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+
+    struct StubWriter {
+        going: bool,
+        cell: Option<Arc<cladefs_core::OpenCell>>,
+    }
+    impl cladefs_core::cell_table::Writer for StubWriter {
+        fn going(&self) -> bool {
+            self.going
+        }
+    }
+    impl crate::cells::CellWriter for StubWriter {
+        fn cell(&self) -> Option<&Arc<cladefs_core::OpenCell>> {
+            self.cell.as_ref()
+        }
+        fn resize(
+            &self,
+            _capacity: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>
+        {
+            Box::pin(async { Err(Errno::EBUSY) })
+        }
+        fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {
+            None
+        }
+    }
+
+    let cell_path = dir.path().join("slow-close");
+    control(async {
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &cell_path,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let key = crate::cells::cell_dir_key(&cell_path);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        // 1. Live non-going writer: `delete_result` fails EBUSY immediately without waiting.
+        let live_writer = Arc::new(StubWriter { going: false, cell: None });
+        let live_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&live_writer) as _;
+        let live_hold = crate::cells::hold_to_write(daemon, &key, live_weak).await.unwrap();
+        let del_busy = crate::cells::delete_result(daemon, cell_path.clone()).await;
+        assert_eq!(
+            del_busy.outcome.unwrap_err().errno,
+            Errno::EBUSY,
+            "DeleteCell must still fail EBUSY immediately for a live non-going writer"
+        );
+        drop(live_hold);
+        drop(live_writer);
+
+        // 2. Going writer holding the cell longer than `CLOSING_WAIT` (10 s): `make_version` must
+        //    keep waiting past `CLOSING_WAIT` and succeed once the close finishes, and a separate
+        //    disconnected caller must abort with `ECONNABORTED`.
+        let going_writer = Arc::new(StubWriter { going: true, cell: None });
+        let going_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&going_writer) as _;
+        let going_hold = crate::cells::hold_to_write(daemon, &key, going_weak).await.unwrap();
+
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
+        let cancel_path = cell_path.clone();
+        let cancel_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::make_version(daemon, cancel_path, None).await;
+            let _ = cancel_tx.send(res);
+        });
+        while !daemon.table.is_waited_for(&key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(cancel_call);
+        let aborted = tokio::time::timeout(std::time::Duration::from_secs(5), cancel_rx)
+            .await
+            .expect("make_version did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            aborted.errno,
+            Errno::ECONNABORTED,
+            "board 16427: make_version must abort with ECONNABORTED when caller disconnects"
+        );
+
+        let mut make_fut = Box::pin(crate::cells::make_version(daemon, cell_path.clone(), None));
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut make_fut => panic!("make_version should wait for going writer: {res:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    if daemon.table.is_waited_for(&key) {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::pause();
+        tokio::select! {
+            biased;
+            res = &mut make_fut => panic!("make_version should wait for going writer: {res:?}"),
+            () = tokio::time::sleep(crate::cells::CLOSING_WAIT + std::time::Duration::from_secs(5)) => {}
+        }
+        tokio::time::resume();
+        drop(going_hold);
+        drop(going_writer);
+        let version_id =
+            make_fut.await.expect("make_version should succeed after slow close finishes");
+        assert!(version_id > 0);
+
+        // 3. Going writer holding the cell longer than `CLOSING_WAIT` (10 s): `delete_result` must
+        //    abort with `ECONNABORTED` if caller disconnects, and otherwise wait past
+        //    `CLOSING_WAIT` and delete cleanly once the going close finishes.
+        let going_writer2 = Arc::new(StubWriter { going: true, cell: None });
+        let going_weak2: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&going_writer2) as _;
+        let going_hold2 = crate::cells::hold_to_write(daemon, &key, going_weak2).await.unwrap();
+
+        let (del_cancel_tx, del_cancel_rx) = futures::channel::oneshot::channel();
+        let del_cancel_path = cell_path.clone();
+        let del_cancel_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, del_cancel_path).await;
+            let _ = del_cancel_tx.send(res.outcome);
+        });
+        while !daemon.table.is_waited_for(&key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(del_cancel_call);
+        let del_aborted = tokio::time::timeout(std::time::Duration::from_secs(5), del_cancel_rx)
+            .await
+            .expect("delete_result did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            del_aborted.errno,
+            Errno::ECONNABORTED,
+            "board 16427: delete_result must abort with ECONNABORTED when caller disconnects"
+        );
+
+        let mut del_fut = Box::pin(crate::cells::delete_result(daemon, cell_path.clone()));
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut del_fut => panic!("delete_result should wait for going writer: {:?}", res.outcome),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    if daemon.table.is_waited_for(&key) {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::pause();
+        tokio::select! {
+            biased;
+            res = &mut del_fut => panic!("delete_result should wait for going writer: {:?}", res.outcome),
+            () = tokio::time::sleep(crate::cells::CLOSING_WAIT + std::time::Duration::from_secs(5)) => {}
+        }
+        tokio::time::resume();
+        drop(going_hold2);
+        drop(going_writer2);
+        let deleted = del_fut.await;
+        assert!(
+            deleted.outcome.is_ok(),
+            "delete_result should succeed after slow close finishes: {:?}",
+            deleted.outcome
+        );
+        assert!(!cell_path.exists(), "deleted cell directory must be removed");
+
+        // 4. Review 765 Finding #5: two concurrent ephemeral `delete_result` calls while a going
+        //    writer holds the cell — the first acquires `migration::target::taking_cancelable` and
+        //    parks on `hold_alone_within`, while the second queues on `taking_cancelable` and must
+        //    abort immediately with `ECONNABORTED` when its caller disconnects.
+        let eph_path = dir.path().join("slow-close-ephemeral");
+        cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &eph_path,
+            4 << 20,
+            0,
+            Kind::Disk,
+            &keeping,
+        )
+        .await
+        .unwrap();
+        let eph_key = crate::cells::cell_dir_key(&eph_path);
+        let eph_writer = Arc::new(StubWriter { going: true, cell: None });
+        let eph_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&eph_writer) as _;
+        let eph_hold = crate::cells::hold_to_write(daemon, &eph_key, eph_weak).await.unwrap();
+
+        let (first_tx, first_rx) = futures::channel::oneshot::channel();
+        let first_path = eph_path.clone();
+        let _first_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, first_path).await;
+            let _ = first_tx.send(res.outcome);
+        });
+        while !daemon.table.is_waited_for(&eph_key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // First delete now holds `taking(child)` and is parked on `hold_alone_within`. Start a
+        // second delete that queues on `taking_cancelable(child)` and disconnect its caller.
+        let (second_tx, second_rx) = futures::channel::oneshot::channel();
+        let second_path = eph_path.clone();
+        let second_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, second_path).await;
+            let _ = second_tx.send(res.outcome);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        drop(second_call);
+        let second_aborted = tokio::time::timeout(std::time::Duration::from_secs(5), second_rx)
+            .await
+            .expect("queued ephemeral delete did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            second_aborted.errno,
+            Errno::ECONNABORTED,
+            "review 765: queued ephemeral delete waiting on taking() must abort with ECONNABORTED"
+        );
+        drop(eph_hold);
+        drop(eph_writer);
+        let first_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), first_rx)
+            .await
+            .expect("first ephemeral delete did not finish after close released")
+            .unwrap();
+        assert!(
+            first_outcome.is_ok(),
+            "first ephemeral delete should succeed: {first_outcome:?}"
+        );
+        assert!(!eph_path.exists(), "deleted ephemeral cell directory must be removed");
+    });
+}
+
 /// Board 15630: `DeleteCell` resuming an interrupted `DropCell` (whose `store` was already renamed
 /// to `store.deleted`, or already unlinked right before `rmdir`) must never return `Ok(())` while
 /// leaving the bucket branch live.

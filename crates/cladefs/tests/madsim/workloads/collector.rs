@@ -12,10 +12,12 @@
 //! cell fences the one before it, which deletes nothing more. Once healed, sweeps run until they
 //! do nothing, and nothing is left that no live cell needs, nor gone that one does.
 //!
-//! Not ported, as the madsim world has no way to ask for them: the bucket's clock stepped by a
-//! `tick` (it is madsim's own, which moves as the simulation sleeps), and `relocate`, a writer's
-//! relocation round (doc-27), which cladefsd runs itself at a checkpoint, every 64 segments
-//! (`Options::checkpoint_every`), where a writer's rounds here are a few commits of one block each.
+//! local_cell::sim's `relocate`, a writer's relocation round (doc-27), is cladefsd's own here: its
+//! uploader runs one after each checkpoint, which a BUGGIFY site makes after any segment rather
+//! than every 64 (`Options::checkpoint_every`), and the rounds copy out of what frees left sparse
+//! ([`relocations_needs_a_round_that_relocates`]). Not ported, as the madsim world has no way to
+//! ask for it: the bucket's clock stepped by a `tick` (it is madsim's own, which moves as the
+//! simulation sleeps).
 
 use super::{Healed, Round};
 use crate::{Blocks, Profile, SEARCHED};
@@ -266,6 +268,14 @@ pub(crate) const COLLECTOR_DIES: Profile = Profile { collector_dies: true, ..Pro
 /// (`workloads::forks`): a record being made of a version dropped is given up on
 /// (`collector_abandons`).
 pub(crate) const COLLECTOR_DIES_FORKING: Profile = Profile { forks: true, ..COLLECTOR_DIES };
+
+/// cladefs: [`COLLECTOR_DIES_FORKING`], hosts losing their disks as they are killed, which
+/// `workloads::forks` reads as forks abandoned as their records are made, their versions dropped
+/// (`Mix::Abandoning`): what such a fork wrote is the collector's alone, and the last sweeps leave
+/// none of it, a reference whose record never landed among it (`clones_record_first`,
+/// `retirements_marked`, board 14567).
+pub(crate) const COLLECTOR_DIES_ABANDONING: Profile =
+    Profile { lose: true, ..COLLECTOR_DIES_FORKING };
 
 /// cladefs: the collector killed midway, a fast WAL cell taken over by hosts of either zone, their
 /// disks lost at times: the collector keeps the large extents of the epoch the active fast WAL is
@@ -767,7 +777,100 @@ needs!(dying_collectors_needs_epochs, collector_epochs, COLLECTOR_DIES);
 // leaves for the next. Depends on `workloads::forks` making restores that a version's drop
 // interrupts; not measured yet.
 needs!(dying_collectors_needs_abandoning_restores, collector_abandons, COLLECTOR_DIES_FORKING);
+/// cladefs: board 14567: [`COLLECTOR_DIES_FORKING`]: versions forked, dropped as they are, hosts
+/// killed as they fork, beside collectors killed midway: what every fork told made holds reads
+/// back, and the last sweeps leave nothing no live cell needs, no reference of a fork gone among
+/// it.
+#[madsim::test]
+async fn collectors_killed_midway_leave_no_forks_behind() {
+    crate::survives(COLLECTOR_DIES_FORKING).await;
+}
+
+/// cladefs: board 14567: [`COLLECTOR_DIES_ABANDONING`]: forks abandoned as their records are made,
+/// their hosts' disks lost, their versions dropped: the last sweeps leave nothing of them.
+#[madsim::test]
+async fn collectors_killed_midway_leave_no_abandoned_forks_behind() {
+    crate::survives(COLLECTOR_DIES_ABANDONING).await;
+}
+
+// A clone's record written before its reference (local_cell::sim's
+// `forgotten_restores_need_clones_record_first`, TASK-395.10): written first, a reference whose
+// record never landed, its fork abandoned, stays for ever, garbage no pass retires.
+leaks!(abandoned_forks_needs_clones_record_first, clones_record_first, COLLECTOR_DIES_ABANDONING);
+// A reference a pass retired marked so (local_cell::sim's `restores_need_retirements_marked`,
+// TASK-395.13): a slow host's, written after its retirement, stays for ever unmarked, no pass of
+// its child's cell looking at it again.
+leaks!(dying_collectors_needs_retirements_marked, retirements_marked, COLLECTOR_DIES_FORKING);
 // The collector keeps the large extents of the fast WAL's active epoch past a take's bump of the
 // head's, until the taker flushes. Not measured yet (local_cell::sim's search needed zombie
 // creates held to find it).
 needs!(dying_collectors_needs_the_wal_epoch, protect_wal_epoch, COLLECTOR_DIES_FAST_WAL);
+
+/// What a seed's process of a reaching search ([`reached`]) says on its standard output before how
+/// many times it reached its case, on a line.
+const REACHED: &str = "cladefs-madsim-collector reached: ";
+
+/// cladefs: the search `name` that some seed of `profile` reaches its case, `count` times it did
+/// since its process began, and keeps what is live: were none to reach it, the profile's tests
+/// would check nothing of it and pass. A seed that loses what it was told fails it, as does one
+/// that runs past its time, every rule on: a run that never ends. Each seed a process of its own,
+/// as the rules' searches' are ([`crate::searched`]), and run once, as they are (`_needs_`).
+fn reached(name: &str, profile: Profile, count: fn() -> u64) {
+    let name = crate::test_path(module_path!(), name);
+    if let Ok(seed) = std::env::var(crate::SEARCH_SEED) {
+        let seed = seed.parse().expect("a search's seed is a number");
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+        match runtime.block_on(crate::attrition(profile)) {
+            Ok(()) => println!("{REACHED}{}", count()),
+            Err(lost) => println!("{}{lost}", crate::LOST),
+        }
+        return;
+    }
+    let binary = std::env::current_exe().unwrap();
+    for seed in 1..=SEARCHED {
+        let said = crate::searched(&binary, &name, seed, crate::SEARCH_SEED_TIME)
+            .unwrap_or_else(|| panic!("seed {seed} ran past {:?}", crate::SEARCH_SEED_TIME));
+        if let Some((_, lost)) = said.split_once(crate::LOST) {
+            panic!("seed {seed}: {}", lost.lines().next().unwrap_or_default());
+        }
+        let times: u64 = said
+            .split_once(REACHED)
+            .and_then(|(_, line)| line.lines().next()?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("seed {seed} said nothing of what it reached: {said}"));
+        if times > 0 {
+            eprintln!("seed {seed} reached it {times} times");
+            return;
+        }
+    }
+    panic!("no seed of {SEARCHED} of {profile:?} reached what {name} searches for");
+}
+
+/// cladefs: board 14568, from local_cell::sim's `relocations_keep_what_recoveries_need`: some seed
+/// of [`COLLECTOR_DIES`] relocates, its writers' rounds (doc-27) copying out of what frees left
+/// sparse while collectors die midway and committing the moves, durably
+/// (`local_cell::relocations_committed`), and keeps what is live, as
+/// [`collectors_killed_midway_keep_what_is_live`] checks ([`reached`]). Its writers commit in
+/// bursts, segments of several blocks, which frees leave sparse (`Told::bursts`); seed 802 is the
+/// first that relocates (2026-12-06).
+#[test]
+fn relocations_needs_a_round_that_relocates() {
+    reached(
+        "relocations_needs_a_round_that_relocates",
+        COLLECTOR_DIES,
+        local_cell::relocations_committed,
+    );
+}
+
+/// cladefs: board 14567, from local_cell::sim's `passes_over_cells_being_made` (`fresh_cells`,
+/// TASK-395.4): some seed of [`COLLECTOR_DIES_FORKING`] has a pass of the collector's, holding its
+/// cell's lease, read the cell's head as a fork's child being made, live
+/// (`bucket_cell::collector::forking_passes`, hotbed review 775), and keeps what is live, as
+/// [`collectors_killed_midway_leave_no_forks_behind`] checks ([`reached`]).
+#[test]
+fn one_cell_passes_needs_one_over_a_cell_being_made() {
+    reached(
+        "one_cell_passes_needs_one_over_a_cell_being_made",
+        COLLECTOR_DIES_FORKING,
+        bucket_cell::collector::forking_passes,
+    );
+}

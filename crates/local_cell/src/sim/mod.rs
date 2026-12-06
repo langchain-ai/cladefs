@@ -77,24 +77,34 @@ fn replays(profile: Profile, seeds: Range<u64>) {
     }
 }
 
-/// Runs `seeds`, failing at the first that finds a violation. `SIM_SOAK` multiplies how many.
-fn holds(profile: Profile, seeds: Range<u64>) {
+/// Runs `seeds` of the profile [`named`] `profile`, failing at the first that finds a violation.
+/// `SIM_SOAK` multiplies how many.
+fn holds(profile: &str, seeds: Range<u64>) {
     holds_with(profile, seeds, &[]);
 }
 
 /// Runs `seeds` as [`holds`] does, and `found` first, seeds past them that found a bug once, which
-/// every run replays; then [`fresh`] seeds, which no run before ran.
-fn holds_with(profile: Profile, seeds: Range<u64>, found: &[u64]) {
+/// every run replays; then [`fresh`] seeds, which no run before ran. A seed that finds a violation
+/// is told with the profile's name, as [`one`] replays it: the seed alone runs another profile
+/// (board 16482: a fast WAL seed replayed without its profile passed, and was taken for one that
+/// ran two ways).
+fn holds_with(profile: &str, seeds: Range<u64>, found: &[u64]) {
+    let named = named(profile);
     for seed in found.iter().copied().chain(soaked(seeds)) {
-        let (found, description) = violations(seed, profile);
-        assert!(found.is_empty(), "seed {seed}: {found:#?}\n{description}");
+        let (found, description) = violations(seed, named);
+        assert!(
+            found.is_empty(),
+            "seed {seed}: replay it with SIM_PROFILE={profile} SIM_SEED={seed}: {found:#?}\n\
+             {description}"
+        );
     }
     for seed in fresh() {
-        let (found, description) = violations(seed, profile);
+        let (found, description) = violations(seed, named);
         assert!(
             found.is_empty(),
             "fresh seed {seed}, found by this run alone: keep it with the test's seeds that found a \
-             bug once, and replay it with SIM_SEED={seed}: {found:#?}\n{description}"
+             bug once, and replay it with SIM_PROFILE={profile} SIM_SEED={seed}: {found:#?}\n\
+             {description}"
         );
     }
 }
@@ -131,16 +141,17 @@ fn needed(rules: Rules, profile: Profile, seeds: Range<u64>) {
     println!("seed {seed}: {found:#?}");
 }
 
-/// A test that 200 seeds of `$profile` find no violation, and the seeds past them `$found`, each of
-/// which found a bug once.
+/// A test that 200 seeds of the profile `$profile` makes find no violation, and the seeds past
+/// them `$found`, each of which found a bug once: `$profile` by the name [`named`] knows it by,
+/// which replays a seed.
 macro_rules! test_holds {
-    ($name:ident, $profile:expr) => {
+    ($name:ident, $profile:ident) => {
         test_holds!($name, $profile, []);
     };
-    ($name:ident, $profile:expr, [$($found:expr),*]) => {
+    ($name:ident, $profile:ident, [$($found:expr),*]) => {
         #[test]
         fn $name() {
-            holds_with($profile, 0..200, &[$($found),*]);
+            holds_with(stringify!($profile), 0..200, &[$($found),*]);
         }
     };
 }
@@ -159,46 +170,49 @@ macro_rules! test_needs {
     };
 }
 
-/// cladefs: a test that `$rule` keeps the bucket from holding for ever what no pass collects: that
-/// one of 20,000 seeds of `$profile` without it leaves a reference no record names
-/// ([`leaked`], TASK-395.10), a lesser failure than those [`test_needs`] finds.
-macro_rules! test_leaks {
-    ($name:ident, $rule:ident, $profile:expr) => {
-        test_leaks!($name, $rule, $profile, 0..20_000);
-    };
-    ($name:ident, $rule:ident, $profile:expr, $seeds:expr) => {
-        #[test]
-        fn $name() {
-            leaked(Rules { $rule: false, ..Rules::ALL }, $profile, $seeds);
-        }
-    };
-}
-
-/// Runs `seeds` with `rules`, expecting one of them to leave a reference behind, its child's
-/// record naming another origin or none, garbage no pass retires (TASK-395.10).
-fn leaked(rules: Rules, profile: Profile, seeds: Range<u64>) {
-    set_rules(rules);
-    let found = seeds.clone().find_map(|seed| {
-        let (found, _) = violations(seed, profile);
-        let leaked = found
-            .iter()
-            .any(|violation| violation.starts_with("garbage left") && violation.contains("/refs/"));
-        leaked.then_some((seed, found))
-    });
-    set_rules(Rules::ALL);
-    let (seed, found) = found.unwrap_or_else(|| panic!("no seed of {seeds:?} leaked a reference"));
-    println!("seed {seed}: {found:#?}");
-}
-
 fn weights(change: impl FnOnce(&mut Weights)) -> Profile {
     let mut profile = Profile::default();
     change(&mut profile.weights);
     profile
 }
 
-/// `SIM_SEEDS` seeds (1 by default) from `SIM_SEED` of one profile, as `SIM_PROFILE` says, with
-/// the rules `SIM_OFF` names (separated by commas) off, to debug them; with `SIM_JOURNAL` set, each
-/// seed's requests of the bucket printed first, in order, as they took effect.
+/// The profile named `name`: by the function that makes it, as [`test_holds`] names it, or by a
+/// shorter name `SIM_PROFILE` knew it by.
+fn named(name: &str) -> Profile {
+    match name {
+        "everything" => Profile::default(),
+        "deleted_bases" => deleted_bases(),
+        "twin_restores" => twin_restores(),
+        "forgotten_restores" => forgotten_restores(),
+        "spanning_wals" => spanning_wals(),
+        "forks" => forks(),
+        "bases" => deleted_bases(),
+        "takeovers" => takeovers(),
+        "recreated" => recreated(),
+        "crashes" => crashes(),
+        "taken" => taken(),
+        "children" => children(),
+        "fresh_cells" => fresh_cells(),
+        "twins" => twin_restores(),
+        "restores" => restores(),
+        "forgotten" => forgotten_restores(),
+        "whole_restores" => whole_restores(),
+        "wals" => wals(),
+        "versioned_wals" => versioned_wals(),
+        "versions" => versions(),
+        "regions" => regions(),
+        "mirrors" => mirrors(),
+        "fast_wals" => fast_wals(),
+        "fast_wal_takeovers" => fast_wal_takeovers(),
+        "fast_wal_zombies" => fast_wal_zombies(),
+        other => panic!("no profile {other}"),
+    }
+}
+
+/// `SIM_SEEDS` seeds (1 by default) from `SIM_SEED` of one profile, as `SIM_PROFILE` says ([`named`],
+/// or `swarm` for each seed's [`swarm`]), with the rules `SIM_OFF` names (separated by commas) off,
+/// to debug them; with `SIM_JOURNAL` set, each seed's requests of the bucket printed first, in
+/// order, as they took effect.
 #[test]
 #[ignore = "debugs one seed (SIM_SEED, SIM_PROFILE, SIM_OFF): the sim part runs the soaks"]
 fn one() {
@@ -210,43 +224,23 @@ fn one() {
         assert!(rules.turn_off(name), "no rule {name}");
     }
     set_rules(rules);
-    let profile = match std::env::var("SIM_PROFILE").as_deref().unwrap_or("everything") {
-        "everything" => Profile::default(),
-        "forks" => forks(),
-        "bases" => deleted_bases(),
-        "collected" => collected(),
-        "takeovers" => takeovers(),
-        "recreated" => recreated(),
-        "crashes" => crashes(),
-        "collectors" => collectors(),
-        "taken" => taken(),
-        "children" => children(),
-        "fresh_cells" => fresh_cells(),
-        "recovering" => recovering(),
-        "twins" => twin_restores(),
-        "restores" => restores(),
-        "forgotten" => forgotten_restores(),
-        "whole_restores" => whole_restores(),
-        "wals" => wals(),
-        "versioned_wals" => versioned_wals(),
-        "versions" => versions(),
-        "regions" => regions(),
-        "mirrors" => mirrors(),
-        "relocations" => relocations(),
-        "fast_wals" => fast_wals(),
-        "fast_wal_takeovers" => fast_wal_takeovers(),
-        "fast_wal_zombies" => fast_wal_zombies(),
-        other => panic!("no profile {other}"),
+    let name = std::env::var("SIM_PROFILE").unwrap_or_else(|_| "everything".into());
+    let profile = |seed| match name.as_str() {
+        "swarm" => swarm(seed),
+        name => named(name),
     };
     let count = std::env::var("SIM_SEEDS").map_or(1, |count| count.parse().unwrap());
     if std::env::var_os("SIM_JOURNAL").is_some() {
         for seed in seed..seed + count {
-            for (at, asked) in replay(seed, profile).0.iter().enumerate() {
+            for (at, asked) in replay(seed, profile(seed)).0.iter().enumerate() {
                 println!("seed {seed} request {at}: {asked}");
             }
         }
     }
-    holds(profile, seed..seed + count);
+    for seed in seed..seed + count {
+        let (found, description) = violations(seed, profile(seed));
+        assert!(found.is_empty(), "seed {seed}: {found:#?}\n{description}");
+    }
 }
 
 /// Seeds of every profile replay as they ran.
@@ -295,12 +289,11 @@ fn buggify_sites_are_reached() {
 fn swarm(seed: u64) -> Profile {
     use rand::{RngExt as _, SeedableRng as _};
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a5a_f00d);
-    let bases: [fn() -> Profile; 22] = [
+    let bases: [fn() -> Profile; 19] = [
         Profile::default,
         forks,
         deleted_bases,
         regions,
-        collected,
         children,
         fresh_cells,
         takeovers,
@@ -314,8 +307,6 @@ fn swarm(seed: u64) -> Profile {
         forgotten_restores,
         twin_restores,
         whole_restores,
-        collectors,
-        recovering,
         versions,
         fast_wals,
     ];
@@ -350,7 +341,11 @@ fn swarms() {
     for seed in soaked(0..200).chain(fresh()) {
         let profile = swarm(seed);
         let (found, description) = violations(seed, profile);
-        assert!(found.is_empty(), "seed {seed} of {profile:#?}: {found:#?}\n{description}");
+        assert!(
+            found.is_empty(),
+            "seed {seed}: replay it with SIM_PROFILE=swarm SIM_SEED={seed}: {found:#?}\n\
+             {profile:#?}\n{description}"
+        );
     }
     for seed in 0..10 {
         replays(swarm(seed), seed..seed + 1);
@@ -360,7 +355,7 @@ fn swarms() {
 /// Everything, at the default rates.
 #[test]
 fn everything() {
-    holds(Profile::default(), 0..300);
+    holds("everything", 0..300);
 }
 
 /// Case 1: frees before and after versions, by parents and the children restored from them. Case
@@ -372,33 +367,6 @@ fn forks() -> Profile {
         weights.open = 6;
         weights.delete = 2;
     })
-}
-
-test_holds!(forks_and_frees, forks());
-
-/// cladefs: doc-27 (board 6214): writers relocate out of their cells' sparse segments as guests
-/// free and write, versions are cut, restored and dropped, checkpoints land, and cells are taken
-/// over and crash: what recoveries need stays (`NothingNeededGone`), and every commit reads as
-/// committed.
-fn relocations() -> Profile {
-    weights(|weights| {
-        weights.relocate = 4;
-        weights.version = 2;
-        weights.drop_version = 1;
-        weights.restore_version = 2;
-        weights.checkpoint = 4;
-        weights.collect = 3;
-        weights.open = 4;
-    })
-}
-
-/// cladefs: [`relocations`] holds, its seeds relocating: not a property of rounds that never
-/// copied anything.
-#[test]
-fn relocations_keep_what_recoveries_need() {
-    let before = crate::written::written().relocated;
-    holds(relocations(), 0..200);
-    assert!(crate::written::written().relocated > before, "no seed relocated anything");
 }
 
 /// Bases deleted while the cells restored from their versions live (TASK-39.4): those write, cut
@@ -415,8 +383,6 @@ fn deleted_bases() -> Profile {
     })
 }
 
-test_holds!(bases_deleted_under_live_forks, deleted_bases(), [6496]);
-
 /// cladefs: cells across the buckets of three cloud regions (TASK-633.10): each cell in the bucket
 /// of the host that made it, versions restored by hosts of other regions into their own buckets,
 /// bases deleted and collected while their children elsewhere live, a region's bucket down for
@@ -425,7 +391,7 @@ fn regions() -> Profile {
     Profile { regions: 3, ..deleted_bases() }
 }
 
-test_holds!(cells_across_regions, regions(), [2325]);
+test_holds!(cells_across_regions, regions, [2325]);
 
 /// cladefs: versions mirrored across the buckets of three regions (TASK-633.10, TASK-633.8):
 /// restores as [`restores`] makes them, by hosts of three regions, two each, so that most land in
@@ -449,7 +415,7 @@ fn mirrors() -> Profile {
     profile
 }
 
-test_holds!(versions_mirrored_across_regions, mirrors());
+test_holds!(versions_mirrored_across_regions, mirrors);
 
 /// cladefs: the mirrors' runs reach mirrors (TASK-633.10): versions forked into other regions'
 /// buckets mirrored there, some by a second host as one is under way, others dropped first, their
@@ -476,20 +442,6 @@ fn mirrors_are_reached_across_regions() {
 // reference, in the parent's bucket, and the parent's collector keeps its origins.
 test_needs!(references_hold_across_regions, references, regions());
 test_needs!(origins_are_kept_across_regions, origins_kept, regions());
-
-/// Case 3: restores racing collection.
-fn collected() -> Profile {
-    weights(|weights| {
-        weights.version = 2;
-        weights.restore_version = 3;
-        weights.open = 6;
-        weights.collect = 8;
-        weights.checkpoint = 6;
-        weights.tick = 6;
-    })
-}
-
-test_holds!(forks_racing_collection, collected());
 
 /// Restores whose children open soon after, while collectors run: a child's record and head come
 /// while a pass reads cells.
@@ -521,16 +473,6 @@ fn fresh_cells() -> Profile {
     profile
 }
 
-test_holds!(forks_with_children_opening, children());
-
-// cladefs: a pass over a child's cell begun before the child's head (TASK-395.4): every restore is
-// to a cell of its own here. A cell's one head says whether it lives (TASK-515), so a pass reading
-// none finds no writer's objects to lose; what the rule `candidates_first` keeps, a child's head
-// made after the pass read none, the simulation finds no seed for, nor does a cell's own writer
-// lose anything without it, the head's epoch keeping what it may yet name: specs/bucket's
-// NoCandidatesFirst shows it needed.
-test_holds!(passes_over_cells_being_made, fresh_cells());
-
 /// Case 4: takeovers while the writer before is still uploading. Case 9: a stale writer
 /// recreating what the collector deleted.
 fn takeovers() -> Profile {
@@ -544,16 +486,6 @@ fn takeovers() -> Profile {
     profile.fail_after = 0.15;
     profile
 }
-
-test_holds!(takeovers_while_uploading, takeovers());
-
-// A writer acknowledging what it uploaded by swapping the head, with the condition that it is its
-// own taking still (TASK-407): written whatever is there, a writer taken over writes it over its
-// successor's, whose acknowledged commits the cell then holds not.
-test_needs!(takeovers_need_head_swaps, head_swap, takeovers());
-
-// Keys naming their writers' epochs (TASK-407): two writers' segments of one number at one key.
-test_needs!(takeovers_need_epoch_keys, epoch_keys, takeovers());
 
 /// Case 9: a stale writer's create of a segment in flight while a later writer's takes its place,
 /// which the collector deletes, landing then: it recreates the segment, holding other extents than
@@ -579,13 +511,9 @@ fn recreated() -> Profile {
 }
 
 // Seed 453: a writer taken over creating where a void segment was, which a pass deleted below its
-// successor's fence (TASK-383), before keys were written once (TASK-407).
-test_holds!(stale_creates_landing_past_deletions, recreated(), [453]);
-
-// The collector keeping what a live cell's head may yet name (TASK-407): of its epoch, segments
-// and extents of their own at or past its end, checkpoints newer than its own; deleted, a writer's
-// swap names what is gone.
-test_needs!(collection_needs_epochs, collector_epochs, recreated());
+// successor's fence (TASK-383), before keys were written once (TASK-407). cladefs: kept until a
+// madsim seed shows that ordering (hotbed review 760).
+test_holds!(stale_creates_landing_past_deletions, recreated, [453]);
 
 /// Takeovers while collectors run: an extent of the writer taken over, uploaded, its segment not
 /// yet.
@@ -601,10 +529,9 @@ fn taken() -> Profile {
     profile
 }
 
-test_holds!(takeovers_racing_collection, taken());
-
-// Case 10: extents minted after a takeover.
-test_needs!(takeovers_need_epoch_sequences, epoch_sequences, takeovers());
+// cladefs: kept until a madsim seed shows a pass between the extent's upload and its segment's
+// (hotbed review 760).
+test_holds!(takeovers_racing_collection, taken);
 
 /// Case 5: crashes between a segment's upload and the next, and amid restores. Case 6: frees in
 /// commits never made durable.
@@ -620,7 +547,7 @@ fn crashes() -> Profile {
     profile
 }
 
-test_holds!(crashes_anywhere, crashes());
+test_holds!(crashes_anywhere, crashes);
 
 /// Hosts crashing, keeping their write-ahead logs or losing them, and taking their cells back,
 /// at once as they start again or later, while other hosts take them over and write, and the
@@ -658,9 +585,9 @@ fn versioned_wals() -> Profile {
     profile
 }
 
-test_holds!(logs_put_after_takeovers, wals());
+test_holds!(logs_put_after_takeovers, wals);
 
-test_holds!(logs_of_versions_put_after_takeovers, versioned_wals());
+test_holds!(logs_of_versions_put_after_takeovers, versioned_wals);
 
 // A host's log put after another host's acknowledged commit, which it loses.
 test_needs!(logs_need_to_follow, wal_follows, wals());
@@ -675,7 +602,7 @@ fn spanning_wals() -> Profile {
     profile
 }
 
-test_holds!(spanning_logs_put_after_takeovers, spanning_wals());
+test_holds!(spanning_logs_put_after_takeovers, spanning_wals);
 
 /// Case 11: versions restored on several hosts at once (doc-20): forks of one racing each other,
 /// passes of the collector, and the version's drop, whose hosts die at each step, what they leave
@@ -701,14 +628,6 @@ fn restores() -> Profile {
     profile
 }
 
-test_holds!(versions_restored_on_many_hosts_at_once, restores());
-
-test_needs!(restores_need_versions_read_after_their_records, forks_check_versions, restores());
-
-test_needs!(restores_need_records_saying_they_are_being_made, forks_pending, restores());
-
-test_needs!(collection_needs_abandoning_restores, collector_abandons, restores());
-
 /// cladefs: restores as [`restores`] makes them, half of those a crash stopped forgotten, as a host
 /// deleting the directory it left unmade knows nothing of the child (TASK-395.10): what they wrote
 /// is the collector's alone, a record being made given up on once its version goes, and the
@@ -719,15 +638,6 @@ fn forgotten_restores() -> Profile {
     profile
 }
 
-test_holds!(restores_forgotten_leave_nothing_behind, forgotten_restores());
-
-// Written first, a reference whose record never landed stays for ever.
-test_leaks!(forgotten_restores_need_clones_record_first, clones_record_first, forgotten_restores());
-
-// A slow host's reference, written after its retirement, stays for ever unmarked: no pass of its
-// child's cell, skipping it, looks at it again (TASK-395.13, TASK-395.14).
-test_leaks!(restores_need_retirements_marked, retirements_marked, restores());
-
 /// Restores as [`restores`] makes them, and pairs of them to one child, as guests may name any ID:
 /// whichever's record comes first takes it, the other refused (TASK-79.82, TASK-173).
 fn twin_restores() -> Profile {
@@ -737,25 +647,7 @@ fn twin_restores() -> Profile {
     profile
 }
 
-test_holds!(restores_racing_for_one_child, twin_restores());
-
-// cladefs: the per-cell collector's rules (TASK-395.3, TASK-395.4), every restore of the
-// simulation's to a cell of its own. A base's cell's pass, the base deleted, keeps what its forks
-// inherited only by their references...
-test_needs!(collection_needs_references, references, deleted_bases());
-
-// ...and its state at their origins whole, what recovering it reads too: a fork with no
-// checkpoint of its own recovers through it...
-test_needs!(collection_needs_origins_kept, origins_kept, deleted_bases());
-
-// ...and a reference stays while its child's cell holds references of its own, a generation's
-// forks inheriting through it: no seed of the simulation's shows it since a cell's one head
-// (TASK-515); specs/bucket's NoReferencesHeld does.
-
-// A clone's reference written before it reads its version has no search here: collector::tests'
-// direct one shows it needed
-// (`clones_keeping_what_they_inherit_as_their_versions_go_need_clones_refer_first`), as does
-// specs/bucket's NoForksReferFirst; references listed after the states, NoReferencesRelisted alone.
+test_holds!(restores_racing_for_one_child, twin_restores);
 
 /// Restores as [`restores`] makes them, but no host dying, no collector stopped and no request
 /// failing once it took effect: a pass that misses a restored cell then reclaims what it inherited,
@@ -768,37 +660,6 @@ fn whole_restores() -> Profile {
     profile.fail_after = 0.0;
     profile
 }
-
-/// Case 7: collectors stopping midway, two at once, one fenced by another.
-fn collectors() -> Profile {
-    weights(|weights| {
-        weights.collect = 10;
-        weights.stop_collector = 4;
-        weights.checkpoint = 4;
-        weights.tick = 8;
-    })
-}
-
-test_holds!(collectors_stopping_and_racing, collectors());
-
-/// Writers taking cells over, recovering them, while checkpoints come and collectors delete
-/// what they cover.
-fn recovering() -> Profile {
-    let mut profile = weights(|weights| {
-        weights.commit = 20;
-        weights.close = 15;
-        weights.checkpoint = 3;
-        weights.takeover = 8;
-        weights.open = 8;
-        weights.collect = 10;
-        weights.tick = 6;
-    });
-    profile.steps = 800;
-    profile.ticks = 1;
-    profile
-}
-
-test_holds!(recoveries_racing_collection, recovering());
 
 /// cladefs: versions (doc-18, TASK-476): cut by cells' writers, their cells quiescent,
 /// acknowledged with their segments, carried by takeovers, dropped, uploaded or local, restored on
@@ -823,16 +684,6 @@ fn versions() -> Profile {
     profile.ticks = 1;
     profile
 }
-
-test_holds!(versions_cut_dropped_and_restored, versions());
-
-test_needs!(versions_need_their_states_kept, versions_kept, versions());
-
-test_needs!(versions_need_takeovers_to_carry_them, versions_carried, versions());
-
-test_needs!(versions_need_naming_with_their_segments, versions_acked, versions());
-
-test_needs!(restores_of_versions_need_their_heads_read, forks_check_versions, versions());
 
 /// cladefs: fast WAL cells (doc-29, board 14433), most of a world's, beside plain ones, on four
 /// hosts in two zones: their writers appending to their zones' fast buckets, which fail appends
@@ -860,11 +711,7 @@ fn fast_wals() -> Profile {
 
 // 746552858810797012: a crash tore a framed file its cache had renamed its segment's unsynced,
 // its raw file and log gone: refused as another build's frame (board 16487).
-test_holds!(
-    fast_wal_commits_survive_takes_crashes_and_lost_hosts,
-    fast_wals(),
-    [746552858810797012]
-);
+test_holds!(fast_wal_commits_survive_takes_crashes_and_lost_hosts, fast_wals, [746552858810797012]);
 
 /// cladefs: [`fast_wals`] with writers taken over while their appends are in flight, and their
 /// hosts lost: what doc-29's fencing is for. Half the takeovers hold the creates of segments the
@@ -881,7 +728,7 @@ fn fast_wal_takeovers() -> Profile {
     profile
 }
 
-test_holds!(fast_wal_takeovers_fence_writers_in_flight, fast_wal_takeovers());
+test_holds!(fast_wal_takeovers_fence_writers_in_flight, fast_wal_takeovers);
 
 /// cladefs: [`fast_wal_takeovers`] whose every takeover holds the creates of the writer taken
 /// over, many of its appends landing with their answers lost: its create of a segment that landed,
@@ -894,7 +741,7 @@ fn fast_wal_zombies() -> Profile {
     profile
 }
 
-test_holds!(fast_wal_zombies_land_on_tombstones, fast_wal_zombies());
+test_holds!(fast_wal_zombies_land_on_tombstones, fast_wal_zombies);
 
 // specs/fast-wal's rules, each turned off: some seed loses a commit told durable, finds a large
 // extent missing, or a take that never ends.
@@ -928,12 +775,6 @@ test_needs!(
 test_needs!(
     fast_wal_batches_need_their_large_extents,
     wal_after_large,
-    fast_wal_takeovers(),
-    0..2_000
-);
-test_needs!(
-    fast_wal_collectors_need_the_wal_epoch,
-    protect_wal_epoch,
     fast_wal_takeovers(),
     0..2_000
 );

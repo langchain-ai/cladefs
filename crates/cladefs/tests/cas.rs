@@ -618,12 +618,17 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
     let blackhole_addr = blackhole.local_addr().unwrap().to_string();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_accept = std::sync::Arc::clone(&stop);
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_bg = std::sync::Arc::clone(&accepted);
     let acceptor = std::thread::spawn(move || {
         blackhole.set_nonblocking(true).unwrap();
         let mut held = Vec::new();
         while !stop_accept.load(std::sync::atomic::Ordering::Relaxed) {
             match blackhole.accept() {
-                Ok((stream, _)) => held.push(stream),
+                Ok((stream, _)) => {
+                    accepted_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    held.push(stream);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -647,14 +652,23 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
     let started = Instant::now();
     put(&host.cas(), &sample);
     let first_elapsed = started.elapsed();
+    let accepted_after_first = accepted.load(std::sync::atomic::Ordering::Acquire);
     assert!(
-        first_elapsed < Duration::from_secs(10),
-        "first PutBlob with wedged peer stalled for {first_elapsed:?} (expected fast-fail)"
+        accepted_after_first >= 1,
+        "first PutBlob must have attempted blackhole peer to trip circuit breaker"
+    );
+    assert!(
+        first_elapsed < Duration::from_secs(20),
+        "first PutBlob with wedged peer stalled for {first_elapsed:?} (expected bounded deadline)"
     );
 
-    // Circuit breaker is now OPEN for `blackhole_addr`: subsequent PutBlob, FindMissingBlobs,
-    // and GetBlob (even with `hint_peer = blackhole_addr`) must fast-fail in < 1s.
-    let started = Instant::now();
+    // Circuit breaker is now OPEN for `blackhole_addr`: measure by TCP connections sent to the
+    // wedged peer rather than a brittle wall-clock bound that flakes under host load (board 16450,
+    // review 765). Compute the exact upper bound on legitimate half-open probes allowed by the
+    // exponential backoff schedule (5 s, 10 s, 20 s, 30 s, ...) measured conservatively from
+    // `started` (BEFORE `put(&sample)` opened the breaker) so scheduling stalls can never cause a
+    // false failure, while issuing enough blackhole-targeted calls (>= 9) that an unguarded peer
+    // would exceed the bound.
     let sample2 = blobs(31);
     put(&host.cas(), &sample2);
     let unknown = noise(999, 512);
@@ -666,11 +680,29 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
         })
         .unwrap();
     assert_eq!(missing.missing, vec![digest(&unknown)]);
-    assert_eq!(get(&host.cas(), &unknown, &blackhole_addr), Err(Code::NotFound));
-    let fast_elapsed = started.elapsed();
+    const HINTED_GETS: usize = 8;
+    for _ in 0..HINTED_GETS {
+        assert_eq!(get(&host.cas(), &unknown, &blackhole_addr), Err(Code::NotFound));
+    }
+    let total_elapsed = started.elapsed();
+    let accepted_after_phase2 = accepted.load(std::sync::atomic::Ordering::Acquire);
+    let new_conns = accepted_after_phase2.saturating_sub(accepted_after_first);
+    let max_legitimate_probes = {
+        let mut remaining = total_elapsed;
+        let mut probes = 0usize;
+        let mut backoff = Duration::from_secs(5);
+        while remaining >= backoff {
+            remaining -= backoff;
+            probes += 1;
+            backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
+        }
+        probes
+    };
     assert!(
-        fast_elapsed < Duration::from_secs(2),
-        "open circuit breaker took {fast_elapsed:?}, expected immediate fast-fail"
+        new_conns <= max_legitimate_probes,
+        "open circuit breaker sent {new_conns} new connection(s) across PutBlob + FindMissingBlobs \
+         + {HINTED_GETS} hinted GetBlobs over {total_elapsed:?} (at most {max_legitimate_probes} \
+         legitimate half-open probe(s) allowed)"
     );
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

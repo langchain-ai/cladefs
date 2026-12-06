@@ -12,6 +12,7 @@ exports_files([
     "build-guest-kernel.sh",
     "build-node-wasm-dax.sh",
     "check-tla.sh",
+    "lib/user-cache.sh",
     "node-wasm-dax-key.sh",
     "node-wasm-dax.sh",
     "bpftrace/cladefs-latency.bt",

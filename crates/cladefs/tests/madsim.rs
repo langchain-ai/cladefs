@@ -1149,7 +1149,10 @@ struct Told {
     /// cladefs: whether writers commit in bursts, as the seed says, blocks committed ordered and the
     /// burst's last uploaded, all told durable by it alone (board 14565): what a fast WAL writer's
     /// batch dropped while degraded leaves a gap in, a later batch's durability covering it
-    /// (`wal_contiguous`).
+    /// (`wal_contiguous`). cladefs: and, for the collector's family, segments holding several
+    /// blocks, which frees leave sparse, under half live, for writers to relocate out of
+    /// (board 14568, `workloads::collector`): a block a commit, uploaded, is a segment of its own,
+    /// which a free leaves empty, never sparse.
     bursts: bool,
 }
 
@@ -1506,6 +1509,37 @@ macro_rules! needs {
                 off,
                 $profile,
                 $seeds,
+                |_| true,
+            );
+        }
+    };
+}
+
+/// cladefs: board 14567: a test that a rule of the protocol keeps the bucket from holding for ever
+/// what no pass collects, as [`needs`] has a rule needed: that one of [`SEARCHED`] seeds of
+/// `$profile`, the rule off, leaves a reference behind once the last sweeps are done, garbage no
+/// pass retires (local_cell::sim's `test_leaks!`). Only that loss counts: another, of a rule left
+/// on, finds nothing of this one's.
+macro_rules! leaks {
+    ($name:ident, $rule:ident, $profile:expr) => {
+        const _: () = assert!(
+            crate::names_a_search(stringify!($name)),
+            "a rule search's name holds `_needs_`"
+        );
+        #[test]
+        fn $name() {
+            let off = || {
+                bucket_cell::set_rules(bucket_cell::Rules {
+                    $rule: false,
+                    ..bucket_cell::Rules::ALL
+                })
+            };
+            crate::needed(
+                &crate::test_path(module_path!(), stringify!($name)),
+                off,
+                $profile,
+                SEARCHED,
+                |lost| lost.contains("left garbage") && lost.contains("/refs/"),
             );
         }
     };
@@ -1581,12 +1615,13 @@ fn searched(binary: &Path, name: &str, seed: u64, within: Duration) -> Option<St
 }
 
 /// The search `name`: runs seeds 1 to `seeds` of `profile`'s attrition, the rules `off` turns off,
-/// until one loses what a guest was told; failing if none does. Each seed in a process of its own,
+/// until one loses what a guest was told, as `finds` says of the loss (cladefs: a leak's search
+/// counts its garbage alone, board 14567); failing if none does. Each seed in a process of its own,
 /// this test's binary started again for it (`SEARCH_SEED`), as scripts/test.sh runs each seed:
 /// what a simulation's hosts held, leaked as their node-local values are, stays in its process
 /// (board 2890), which thousands of seeds in one would fill. A seed that panics finds nothing: the
 /// search asks for the checker's finding, not for a failure of any kind.
-fn needed(name: &str, off: fn(), profile: Profile, seeds: u64) {
+fn needed(name: &str, off: fn(), profile: Profile, seeds: u64, finds: fn(&str) -> bool) {
     if let Ok(seed) = std::env::var(SEARCH_SEED) {
         off();
         let seed = seed.parse().expect("a search's seed is a number");
@@ -1607,7 +1642,8 @@ fn needed(name: &str, off: fn(), profile: Profile, seeds: u64) {
         let said = searched(&binary, name, seed, SEARCH_SEED_TIME)?;
         // Where in its line: libtest's own `test NAME ... ` comes before it there.
         let (_, lost) = said.split_once(LOST)?;
-        Some((seed, lost.lines().next().unwrap_or_default().to_owned()))
+        let lost = lost.lines().next().unwrap_or_default();
+        finds(lost).then(|| (seed, lost.to_owned()))
     });
     let (seed, lost) =
         found.unwrap_or_else(|| panic!("no seed of {seeds} of {profile:?} lost what it was told"));
@@ -1677,6 +1713,7 @@ fn search_named_rule() {
         "freed" => workloads::forks::FREED,
         "collector_dies" => workloads::collector::COLLECTOR_DIES,
         "collector_dies_forking" => workloads::collector::COLLECTOR_DIES_FORKING,
+        "collector_dies_abandoning" => workloads::collector::COLLECTOR_DIES_ABANDONING,
         "collector_dies_fast_wal" => workloads::collector::COLLECTOR_DIES_FAST_WAL,
         "fast_collected" => workloads::zombies::FAST_COLLECTED,
         "forked_late" => workloads::forks::FORKED_LATE,
@@ -1685,7 +1722,7 @@ fn search_named_rule() {
         other => panic!("no profile {other}"),
     };
     let seeds = var("CLADEFS_MADSIM_SEEDS").map_or(SEARCHED, |seeds| seeds.parse().unwrap());
-    needed("search_named_rule", off, profile, seeds);
+    needed("search_named_rule", off, profile, seeds, |_| true);
 }
 
 /// How a profile cuts its hosts off the network a while, at each round, as the seed says (doc-24,
@@ -2201,7 +2238,7 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     let (nodes, _roots) = hosts_keeping(3, &bucket, kept, fast.clone());
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
-    let bursts = profile.fast_wal && profile.zombies;
+    let bursts = (profile.fast_wal && profile.zombies) || profile.collector_dies;
     let told = Arc::new(Told { versioning: versions, freeing: frees, bursts, ..Told::default() });
     let manager = manager();
     let mut cell = None;

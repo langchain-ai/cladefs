@@ -275,7 +275,7 @@ switch, and a `test_needs!` case turns it off and expects a seed to find what it
 | `keepOldWalInHead` | `wal_kept_on_take` | `fast_wal_takes_need_the_old_wal_named` |
 | `activateAfterFlush` | `wal_activates_after_flush` | `fast_wal_takes_need_to_flush_first` |
 | `largeBeforeWal` | `wal_after_large` | `fast_wal_batches_need_their_large_extents` |
-| `protectWalEpoch` | `protect_wal_epoch` | `fast_wal_collectors_need_the_wal_epoch` |
+| `protectWalEpoch` | `protect_wal_epoch` | the madsim world's `dying_collectors_needs_the_wal_epoch` (board 14568) |
 | `deleteWalAfterAck` | `wal_reclaims_after_ack` | `fast_wal_reclaims_need_acknowledgements` |
 | `tombstoneOnSweep` | `wal_sweep_tombstones` | `fast_wal::tests::sweeps_need_tombstones`, scripted: its retried create in flight across a whole take and sweep, no seed of 5,000 reached |
 | `rolledTombstoneOnDelete` | `wal_rolled_tombstones` | `fast_wal_reclaims_need_tombstones` |

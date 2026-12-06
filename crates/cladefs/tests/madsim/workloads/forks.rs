@@ -116,7 +116,8 @@ async fn versions_cut_in_bursts_survive_takeovers() {
 // A fork of a version reads its cell's head after it creates its own record: a version dropped
 // first fails it. Measured over versions dropped alone and forked after the collector passed: with
 // the rule off, the fork is made of what it deleted since the version was dropped, its extents among
-// it (the writers' frees leave them garbage), and reads it not.
+// it (the writers' frees leave them garbage), and reads it not. Found at seed 208 (2026-12-06,
+// board 14567), though none of 2,000 did on 2026-11-28.
 needs!(forking_needs_versions_read_after_records, forks_check_versions, FORKED_LATE);
 // A fork's record says it is being made until that read found the version named, so that what
 // never was made holds up no pass. A fork whose host died after its record, before its reference,
@@ -144,11 +145,11 @@ needs!(versions_needs_takeovers_to_carry_them, versions_carried, CUTTING);
 // commits, one segment's acknowledgement naming those of later segments, a takeover or a fork
 // between that and theirs finding the head naming a version at a segment it does not hold.
 needs!(versions_needs_naming_with_their_segments, versions_acked, CUTTING);
-// No search of `clones_refer_first`, `references_held`, `clones_record_first` nor
-// `retirements_marked`: local_cell::sim found none of the first two either (`clones_refer_first`
-// by collector::tests' direct test, both by specs/bucket's mutations), and found the last two only
-// as leaks (`test_leaks!`), which a check of what is left over once every cell is deleted finds,
-// not this world's check of what was lost.
+// No search of `clones_refer_first` nor `references_held`: local_cell::sim found neither
+// (`clones_refer_first` by collector::tests' direct test, both by specs/bucket's mutations).
+// `clones_record_first` and `retirements_marked` leave garbage, not losses: the collector family's
+// last sweeps find it (`workloads::collector::abandoned_forks_needs_clones_record_first`,
+// `dying_collectors_needs_retirements_marked`, board 14567).
 
 /// A fork told made of a version of the writers' cell, or of a cell of the family's own: what its
 /// version held, which it reads.
@@ -278,6 +279,27 @@ async fn synced(host: u8, child: u64) -> bool {
     }
 }
 
+/// cladefs: a chain of three generations ([`Plan::generations`], board 14567): a base, its child
+/// on another host, which freed one of the blocks it inherited and wrote one of its own, and was
+/// deleted, its grandchild on a third living on; and the base, which freed another after the fork.
+struct Generation {
+    /// The base, and the host (0-based) it is on.
+    base: (usize, u64),
+    /// The grandchild, and the host it is on.
+    grandchild: (usize, u64),
+    /// The child, and the block it wrote, by its sequence.
+    child: (u64, Blocks),
+    /// Whether the child's deletion, racing the grandchild's fork, was told done: a chain whose
+    /// middle is gone, which the family's runs must reach (hotbed review 767).
+    middle_deleted: bool,
+    /// The base's blocks freed by none, which both read.
+    kept: Blocks,
+    /// The block the child freed before its version: the grandchild reads it not; the base does.
+    freed_by_child: Blocks,
+    /// The block the base freed after the fork: the base reads it not; the grandchild does.
+    freed_by_base: Blocks,
+}
+
 /// A version cut in a cell of the family's own ([`Plan::cut`]).
 struct Cut {
     /// Its cell.
@@ -302,6 +324,8 @@ pub(crate) struct Forks {
     heirs: Mutex<Vec<Heir>>,
     /// The versions cut in cells of the family's own, each cell made by [`Plan::cut`].
     cuts: Mutex<Vec<Cut>>,
+    /// The chains of generations made, their middle ones deleted ([`Plan::generations`]).
+    generations: Mutex<Vec<Generation>>,
     /// The versions of the writers' cell dropped, as `(cell, version, held)`, forked since or not.
     dropped: Mutex<Vec<(u64, u64, Blocks)>>,
 }
@@ -436,6 +460,9 @@ enum Step {
     /// disk, and is started again: the fork, its record perhaps made and its reference not, is
     /// nobody's but the collector's (`forgotten_restores`).
     Abandoned,
+    /// A base forked, its child freeing what it inherited and forked in turn, then deleted, the
+    /// base freeing after the fork (local_cell::sim's `forks_and_frees`).
+    Generations,
 }
 
 /// What a profile's rounds draw their fork steps from, as its fields say (the family's profiles
@@ -468,7 +495,14 @@ impl Mix {
     /// The steps a round draws from, some of them more often than others.
     fn steps(self) -> &'static [Step] {
         match self {
-            Self::Whole => &[Step::Restore, Step::Pair, Step::Dropped, Step::Killed, Step::Base],
+            Self::Whole => &[
+                Step::Restore,
+                Step::Pair,
+                Step::Dropped,
+                Step::Killed,
+                Step::Base,
+                Step::Generations,
+            ],
             // Versions dropped as they are forked too, the forks' records held back by BUGGIFY past
             // the collector's passes (`bucket_cell::lifecycle::fork_version_keyed`).
             Self::Late => &[
@@ -532,6 +566,7 @@ impl Plan {
             Step::Late => self.late().await,
             Step::Cut => self.cut().await,
             Step::Abandoned => self.abandoned().await,
+            Step::Generations => self.generations().await,
         }
     }
 
@@ -818,6 +853,127 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// cladefs: board 14567, local_cell::sim's `forks_and_frees` (doc-7's cases 1 and 2): a base
+    /// made on the writer's host, three blocks committed uploaded, a version cut; forked on another
+    /// host, whose child frees one block it inherited, writes one of its own, commits uploaded and
+    /// cuts a version; the base freeing another block meanwhile; the child's version forked on a
+    /// third host, and the child deleted as it is. A chain made whole is noted: its grandchild reads
+    /// what the base held but what the child freed, and the child's own block, its middle gone; the
+    /// base reads what it held but what it freed.
+    async fn generations(&self) {
+        let (source, one, other) = (self.writer, self.targets[0], self.targets[1]);
+        let node = |host: usize| madsim::runtime::Handle::current().get_node(self.nodes[host]);
+        let blocks: Blocks =
+            (1..=3).map(|sequence| (sequence, block_of(5000 + self.round, sequence))).collect();
+        let written = blocks.clone();
+        let made = node(source).unwrap().spawn(async move {
+            let guest = guest().await;
+            let cell = guest.open_new(0, 64 << 20).await.ok()?;
+            for (&sequence, block) in &written {
+                guest.write(cladefs::ExtentId { cell, sequence }, 0, block).await.ok()?;
+            }
+            guest.commit(cladefs::Commit::Uploaded).await.ok()?;
+            let version = guest.make_version().await.ok()?;
+            guest.close();
+            Some((cell, version))
+        });
+        let Ok(Some((base, version))) = made.await else {
+            return log::info!("round {}: generations: no base made", self.round);
+        };
+        let synced = ask(source as u8 + 1, move |mut daemon| async move {
+            daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.map(drop)
+        });
+        if let Err(errno) = synced.await {
+            return log::info!(
+                "round {}: generations: base {base} not synced: {errno:?}",
+                self.round
+            );
+        }
+        let child = match fork(one as u8 + 1, base, version).await {
+            Ok(child) => child,
+            Err(errno) => {
+                return log::info!(
+                    "round {}: generations: base {base} not forked: {errno:?}",
+                    self.round
+                );
+            }
+        };
+        // The child frees block 1, which it inherited, and writes one of its own; the base frees
+        // block 2 meanwhile.
+        let own = block_of(5500 + self.round, 1);
+        let wrote = own.clone();
+        let childs = node(one).unwrap().spawn(async move {
+            let guest = guest().await;
+            guest.open_cell(cladefs::CellId { tenant: 0, id: child }).await.ok()?;
+            guest.free(cladefs::ExtentId { cell: base, sequence: 1 }).await.ok()?;
+            let sequence = guest.next_sequence().await.ok()?;
+            guest.write(cladefs::ExtentId { cell: child, sequence }, 0, &wrote).await.ok()?;
+            guest.commit(cladefs::Commit::Uploaded).await.ok()?;
+            let version = guest.make_version().await.ok()?;
+            guest.close();
+            Some((sequence, version))
+        });
+        let bases = node(source).unwrap().spawn(async move {
+            let guest = guest().await;
+            guest.open_cell(cladefs::CellId { tenant: 0, id: base }).await.ok()?;
+            guest.free(cladefs::ExtentId { cell: base, sequence: 2 }).await.ok()?;
+            guest.commit(cladefs::Commit::Uploaded).await.ok()?;
+            guest.close();
+            Some(())
+        });
+        let (childs, bases) = futures::join!(childs, bases);
+        let (Ok(Some((sequence, child_version))), Ok(Some(()))) = (childs, bases) else {
+            return log::info!(
+                "round {}: generations: child {child} or base {base} not freed",
+                self.round
+            );
+        };
+        let synced = ask(one as u8 + 1, move |mut daemon| async move {
+            daemon.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await.map(drop)
+        });
+        if let Err(errno) = synced.await {
+            return log::info!(
+                "round {}: generations: child {child} not synced: {errno:?}",
+                self.round
+            );
+        }
+        let after = self.after.min(Duration::from_millis(100));
+        let deleting = async move {
+            madsim::time::sleep(after).await;
+            ask(one as u8 + 1, move |mut daemon| async move {
+                daemon.delete_cell(DeleteCellRequest { tenant: 0, cell: child }).await.map(drop)
+            })
+            .await
+        };
+        let (forked, deleted) =
+            futures::join!(fork(other as u8 + 1, child, child_version), deleting);
+        log::info!(
+            "round {}: generations: child {child} deleted as it was forked: {deleted:?}",
+            self.round
+        );
+        let grandchild = match forked {
+            Ok(grandchild) => grandchild,
+            Err(errno) => {
+                return log::info!(
+                    "round {}: generations: child {child} not forked: {errno:?}",
+                    self.round
+                );
+            }
+        };
+        let only = |sequence: u64| Blocks::from([(sequence, blocks[&sequence].clone())]);
+        self.forks.generations.lock().unwrap().push(Generation {
+            base: (source, base),
+            grandchild: (other, grandchild),
+            child: (child, Blocks::from([(sequence, own)])),
+            middle_deleted: deleted.is_ok(),
+            kept: only(3),
+            freed_by_child: only(1),
+            freed_by_base: only(2),
+        });
+    }
+}
+
 /// On this host, a cell of the family's own made and cut into versions in a burst, as a VM's
 /// snapshots are: a few blocks, each written and committed locally, not waiting for the bucket, one or
 /// two versions cut after each, back to back, so that several segments are cut before the uploader
@@ -964,6 +1120,63 @@ async fn read_on_host(
     panic!("host {} never read cell {opened}", host + 1)
 }
 
+/// cladefs: what a chain of generations reads once healed ([`Generation`]): its grandchild, the
+/// base's blocks but the one its deleted child freed, and the child's own; the base, its blocks
+/// but the one it freed after the fork.
+async fn generation_reads(
+    nodes: &[madsim::runtime::NodeHandle],
+    generation: &Generation,
+) -> Result<(), String> {
+    let Generation { base, grandchild, child, kept, freed_by_child, freed_by_base, .. } =
+        generation;
+    let (base_host, base) = *base;
+    let (grandchild_host, grandchild) = *grandchild;
+    let (child, own) = child;
+    let reads = |host: usize, cell: u64, of: u64, blocks: &Blocks| {
+        let blocks = blocks.clone();
+        async move {
+            read_on_host(nodes, host, cell, of, &blocks).await.map_err(|errno| {
+                format!("cell {cell}, of the generations of base {base}, did not open: {errno:?}")
+            })
+        }
+    };
+    let whole = |cell: u64, what: &str, lost: Vec<u64>| match lost.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "cell {cell}, of the generations of base {base} (child {child} deleted), lost {what}: \
+             {lost:?}"
+        )),
+    };
+    let gone = |cell: u64, what: &str, blocks: &Blocks, lost: Vec<u64>| match lost.len()
+        == blocks.len()
+    {
+        true => Ok(()),
+        false => Err(format!(
+            "cell {cell}, of the generations of base {base} (child {child} deleted), read {what} \
+             as written: {:?}",
+            blocks.keys().filter(|sequence| !lost.contains(sequence)).collect::<Vec<_>>()
+        )),
+    };
+    let base_held: Blocks =
+        kept.iter().chain(freed_by_child).map(|(&s, b)| (s, b.clone())).collect();
+    whole(grandchild, "the base's blocks", reads(grandchild_host, grandchild, base, kept).await?)?;
+    whole(
+        grandchild,
+        "a block the base freed after",
+        reads(grandchild_host, grandchild, base, freed_by_base).await?,
+    )?;
+    whole(
+        grandchild,
+        "its deleted parent's own block",
+        reads(grandchild_host, grandchild, *child, own).await?,
+    )?;
+    let freed = reads(grandchild_host, grandchild, base, freed_by_child).await?;
+    gone(grandchild, "a block its parent freed", freed_by_child, freed)?;
+    whole(base, "its blocks", reads(base_host, base, base, &base_held).await?)?;
+    let freed = reads(base_host, base, base, freed_by_base).await?;
+    gone(base, "a block it freed", freed_by_base, freed)
+}
+
 /// What this family checks of the buckets whole again, beyond the forks' reads, when its profile asks
 /// for more than the writers' own versions ([`Mix`]):
 ///
@@ -1084,6 +1297,15 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                 eprintln!("{why}");
             }
         }
+    }
+    let generations = std::mem::take(&mut *forks.generations.lock().unwrap());
+    let middles = generations.iter().filter(|generation| generation.middle_deleted).count();
+    eprintln!(
+        "chains of generations made: {}, their middles deleted: {middles}",
+        generations.len()
+    );
+    for generation in &generations {
+        generation_reads(healed.nodes, generation).await?;
     }
     for Heir { host, child, base, version, block, settling } in &heirs {
         let held = Blocks::from([(1, block.clone())]);

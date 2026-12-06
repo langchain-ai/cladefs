@@ -1728,10 +1728,10 @@ impl<D: Dir> ClaimedReadOnly<D> {
                 self.file.cell, state.cell
             )));
         }
-        let recovered = crate::wal::recover_read_only(&*self.dir, self.file.cell, None)?;
-        // Authenticate EVERY recovered segment (both unframed raw/log segments AND whole framed
-        // segment footers) under `keys` BEFORE rebasing or applying any commit, and collect their
-        // verified data lengths (including `Runs::Held` bytes; #4454, #4460, review 730 #4471).
+        let recovered = crate::wal::recover_read_only(&*self.dir, self.file.cell, None, keys)?;
+        // Collect verified data lengths (including `Runs::Held` bytes) and double-check every
+        // retained segment under `keys` before rebasing or applying any commit (#4454, #4460,
+        // review 730 #4471, board 16456).
         let segment_sizes = recovered.verify_read_only(&*self.dir, self.file.cell, keys)?;
         let mut wal = Wal::of(recovered.start, recovered.segments);
         if wal.rebase(taken).is_err() {

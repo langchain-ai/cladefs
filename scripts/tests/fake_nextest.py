@@ -4,7 +4,8 @@
 
 """`cargo nextest run`, as scripts/madsim-seeds.py runs it, for its tests (test_madsim_seeds.py).
 
-$FAKE_NEXTEST/runs.json says each seed's run, by its MADSIM_TEST_SEED: a list of its tests'
+$FAKE_NEXTEST/runs.json says each seed's run, by its MADSIM_TEST_SEED ("searches" for the rule
+searches' run, which sets none): a list of its tests'
 outcomes, `[BINARY, TEST, FAILURE]` (FAILURE null for a pass), which it writes to
 $FAKE_NEXTEST_JUNIT as nextest 0.9's JUnit report, exiting 100 if any failed; or a status, which it
 exits with, writing nothing, as nextest does when it fails before its tests run. A seed it doesn't
@@ -44,7 +45,7 @@ def main(argv):
     if argv[:2] != ["nextest", "run"]:
         sys.exit(f"fake cargo: no such call: {' '.join(argv)}")
     state = Path(os.environ["FAKE_NEXTEST"])
-    seed = os.environ["MADSIM_TEST_SEED"]
+    seed = os.environ.get("MADSIM_TEST_SEED", "searches")
     with open(state / "calls", "a") as calls:
         checked = os.environ.get("MADSIM_TEST_CHECK_DETERMINISM") == "1"
         print(json.dumps({"seed": seed, "args": argv[2:], "checked": checked}), file=calls)

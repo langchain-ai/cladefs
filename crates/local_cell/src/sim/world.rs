@@ -90,9 +90,6 @@ pub struct Weights {
     pub restore_version: u32,
     /// The cell's clock advances.
     pub tick: u32,
-    /// cladefs: a cell's writer runs a relocation round, as its uploader does at its checkpoint
-    /// rounds, of an allowance of its own (doc-27, board 6214).
-    pub relocate: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -163,8 +160,7 @@ impl Weights {
             version,
             drop_version,
             restore_version,
-            tick,
-            relocate
+            tick
         );
     }
 }
@@ -210,7 +206,6 @@ impl Default for Profile {
                 drop_version: 0,
                 restore_version: 1,
                 tick: 3,
-                relocate: 0,
             },
             ticks: 4,
         }
@@ -451,7 +446,7 @@ struct Session {
     running: AbortHandle,
     guest: Guest,
     /// cladefs: the tasks its uploader runs beside it, its keeper ([`Spawn`]), until the world
-    /// spawns them; and once it did, each one's; and its relocation rounds' ([`World::relocate`]).
+    /// spawns them; and once it did, each one's.
     kept: Arc<Mutex<Vec<BoxFuture<'static, ()>>>>,
     keepers: Vec<AbortHandle>,
 }
@@ -472,13 +467,6 @@ enum Event {
         cell: u64,
         session: u64,
         error: Error,
-    },
-    /// cladefs: a writer's relocation round committed, at `epoch` of its session's cell
-    /// (doc-27): a commit of the cell's state as of its commit before, its extents elsewhere.
-    Relocated {
-        lineage: u64,
-        cell: u64,
-        epoch: u64,
     },
     Deleted {
         cell: u64,
@@ -782,7 +770,6 @@ impl World {
             w.drop_version,
             w.restore_version,
             w.tick,
-            w.relocate,
         ];
         let mut roll = self.rng.random_range(0..choices.iter().sum::<u32>());
         let choice = choices.iter().position(|&weight| {
@@ -808,11 +795,10 @@ impl World {
             14 => self.cut_version().await,
             15 => self.drop_version(),
             16 => self.restore_version(),
-            17 => {
+            _ => {
                 let ticks = self.rng.random_range(1..=self.profile.ticks);
                 self.bucket.advance(ticks);
             }
-            _ => self.relocate(),
         }
         self.settle_tasks();
     }
@@ -854,18 +840,6 @@ impl World {
                     self.violation(format!("cell {cell}'s writer: {error}", cell = Short(cell)));
                 }
                 self.end(host, cell, session);
-            }
-            // Into the history its session's cell held then, its session over or not: what it
-            // committed, its log keeps (the verifying review of fa1912379).
-            Event::Relocated { lineage, cell, epoch } => {
-                let history = self.lineages.get_mut(&lineage).unwrap();
-                match history.range(..epoch).next_back() {
-                    Some((_, &before)) => drop(history.insert(epoch, before)),
-                    None => self.violation(format!(
-                        "cell {cell} relocated at {epoch}, its guest having committed nothing",
-                        cell = Short(cell)
-                    )),
-                }
             }
             Event::Deleted { cell, result } => match result {
                 Ok(()) => {}
@@ -1134,8 +1108,8 @@ impl World {
             // commits, its commits uploading, is what the world's clock can't wait for
             // (TASK-92.41).
             filling_wait: Duration::ZERO,
-            // cladefs: the world's own op runs relocation rounds ([`World::relocate`]), which its
-            // model follows: its uploaders run none, whose commits it would not know of.
+            // cladefs: none, whose commits its model would not know of: the madsim world's daemons
+            // run theirs (board 14568, `workloads::collector`).
             relocate: false,
             fetching: None,
             fast_wal: self.cells.get(&cell).and_then(|found| found.fast_wal).map(Some),
@@ -1584,35 +1558,6 @@ impl World {
                 events.borrow_mut().push(Event::Failed { host, cell, session: id, error });
             }
         });
-    }
-
-    /// cladefs: a cell's writer relocates out of its sparse segments, as its uploader's rounds do
-    /// (`relocations::round`), of an allowance of a few blocks to many segments: what a round of
-    /// its own would copy at once, its cell's frees and commits going on beside it (doc-27).
-    fn relocate(&mut self) {
-        let Some((host, cell)) = self.ready() else { return };
-        let session = &self.hosts[host].sessions[&cell];
-        let (open_cell, writer) =
-            (session.cell.clone().unwrap(), session.uploader.writer().unwrap());
-        let (bucket, uploads) = (self.host_bucket(host), self.hosts[host].uploads.clone());
-        let allowance = self.rng.random_range(1..=64) << 14;
-        let (lineage, events) = (session.lineage, self.events.clone());
-        let round = self.spawn(async move {
-            let pins = crate::relocations::Pins::default();
-            // A round failing fails nothing (doc-27): it says so in the trace alone.
-            let budgets =
-                crate::relocations::Budgets { uploads: &uploads, fetching: None, cache: None };
-            let places = (&bucket, budgets);
-            let ended =
-                crate::relocations::round(&open_cell, &writer, places, &pins, allowance).await;
-            trace!("cell {cell} relocated {ended:?}", cell = Short(cell));
-            if let Some(epoch) = crate::relocations::relocated(&ended).commit {
-                events.borrow_mut().push(Event::Relocated { lineage, cell, epoch });
-            }
-        });
-        // Its uploader's, as its own rounds are, which its stopping waits for: ended with the
-        // session, holding its cell no more.
-        self.hosts[host].sessions.get_mut(&cell).unwrap().keepers.push(round);
     }
 
     /// A writer takes a cell on a host: one with no writer, or, `takeover`, one with. Only a
@@ -2473,7 +2418,7 @@ impl World {
             applied.push(commits.clone());
         }
         // cladefs: a relocation's commit holds the state of the commit before it, under a tag of
-        // its own (doc-27, [`Event::Relocated`]): one commit of the guest's, applied once.
+        // its own (doc-27): one commit of the guest's, applied once.
         let mut truths: Vec<(u64, u64)> = Vec::new();
         for tag in applied.concat() {
             let truth = self.truth_of(cell.id, Some(tag))?.unwrap();

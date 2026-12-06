@@ -6,3 +6,7 @@
 	path = gpl/unkernel
 	url = https://github.com/semistrict/unkernel.git
 	branch = feat/xfs-fs-dax-kwdax
+[submodule "vendor/tlx"]
+	path = vendor/tlx
+	url = https://github.com/semistrict/tlx.git
+	branch = main

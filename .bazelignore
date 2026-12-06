@@ -6,3 +6,4 @@ guide/dist
 explainer/node_modules
 vendor/firecracker/build
 vendor/unkernel
+vendor/tlx

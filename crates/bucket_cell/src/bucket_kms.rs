@@ -1673,6 +1673,13 @@ mod tests {
     use crate::testing::{Direct, SimBucket};
     use extent_keys::kms::trust::LOCAL_VAR;
     use futures::executor::block_on;
+    use futures::stream::BoxStream;
+    use object_store::path::Path as ObjectPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::sync::atomic::Ordering;
 
     /// The host's variables `pairs` name, as [`ByBucket`] keeps them.
     fn vars_of(pairs: &[(String, String)]) -> Arc<Vars> {
@@ -2257,16 +2264,34 @@ mod tests {
         use crate::identity::Details;
         use crate::keys::CachingKms;
         use crate::layout::CellId;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        // In memory, under a paused clock: a reachable bucket never races the wait that says the
+        // bucket out of reach failed (board 16501, as board 16196's shred test).
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
         runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let url = |name: &str| {
-                std::fs::create_dir(dir.path().join(name)).unwrap();
-                format!("file://{}", dir.path().join(name).display())
+            let urls = ["home", "other", "plain"].map(|name| format!("memory:///rotations-{name}"));
+            let hanging = Arc::new(AtomicBool::new(false));
+            let hung_calls = Arc::new(AtomicUsize::new(0));
+            let stores: [Arc<dyn ObjectStore>; 3] = [
+                Arc::new(object_store::memory::InMemory::new()),
+                Arc::new(object_store::memory::InMemory::new()),
+                Arc::new(SwitchableStore {
+                    inner: Arc::new(object_store::memory::InMemory::new()),
+                    hanging: Arc::clone(&hanging),
+                    hung_calls: Arc::clone(&hung_calls),
+                }),
+            ];
+            let registered = |vars: Vec<(String, String)>| {
+                Arc::new(Registered::with_test_stores(
+                    vars,
+                    urls.iter().cloned().zip(stores.iter().cloned()),
+                ))
             };
-            let urls = [url("home"), url("other"), url("plain")];
-            let [home, other, plain] =
-                urls.clone().map(|url| ObjectBucket::from_url(&url).unwrap());
+            let [home, other, plain] = stores.clone().map(|store| ObjectBucket::new(store, ""));
             let (ours, old, new) = ("11".repeat(32), "22".repeat(32), "33".repeat(32));
             let parsed = |hex: &str| MasterKeys::parse(hex, "a test's").unwrap();
             let id = |hex: &str| parsed(hex).newest().id().to_string();
@@ -2290,8 +2315,8 @@ mod tests {
             let host = |keys: &str| {
                 let vars =
                     vec![("CLADEFSD_BUCKET_2_CLADEFS_MASTER_KEY".to_owned(), keys.to_owned())];
-                let home = ObjectBucket::from_url(&urls[0]).unwrap();
-                let home = Arc::new(home.routed(Arc::new(Registered::new(vars.clone()))));
+                let home = ObjectBucket::new(Arc::clone(&stores[0]), "");
+                let home = Arc::new(home.routed(registered(vars.clone())));
                 let own = HostKms::Bucket(Arc::new(BucketKms::new(home.own(), parsed(&ours))));
                 Arc::new(ByBucket::new(home, own, vars_of(&vars)))
             };
@@ -2299,11 +2324,12 @@ mod tests {
             let (secret, wrapped) = CachingKms::over(host(&old), None).new_kek(cell).await.unwrap();
 
             // Rotated where bucket 2 is the home bucket, as cladefs-gc runs.
-            let gc = |url: &str| {
-                ObjectBucket::from_url(url).unwrap().routed(Arc::new(Registered::new(Vec::new())))
+            let gc = |number: usize| {
+                ObjectBucket::new(Arc::clone(&stores[number - 1]), "")
+                    .routed(registered(Vec::new()))
             };
             let both = parsed(&format!("{new},{old}"));
-            let (rotated, recorded) = rotate_recorded(&gc(&urls[1]), &both).await.unwrap();
+            let (rotated, recorded) = rotate_recorded(&gc(2), &both).await.unwrap();
             assert_eq!((rotated.rewrapped, rotated.refused.len()), (1, 0));
             assert_eq!(recorded, Recorded::Recorded { failed: vec![] });
             for bucket in [&home, &other, &plain] {
@@ -2316,13 +2342,13 @@ mod tests {
             assert_eq!(second.unwrap_dyn(7, &wrapped).await.unwrap().expose(), secret.expose());
 
             // A bucket recorded with no master key records none.
-            let (_, recorded) = rotate_recorded(&gc(&urls[2]), &both).await.unwrap();
+            let (_, recorded) = rotate_recorded(&gc(3), &both).await.unwrap();
             assert_eq!(recorded, Recorded::Unrecorded);
             let copy = identity::registry(&home).await.unwrap().unwrap();
             assert_eq!(copy.bucket(3).unwrap().details.master_key_id, None);
             // A rotation refusing a KEK object records nothing.
             let wrong = parsed(&"44".repeat(32));
-            let (rotated, recorded) = rotate_recorded(&gc(&urls[1]), &wrong).await.unwrap();
+            let (rotated, recorded) = rotate_recorded(&gc(2), &wrong).await.unwrap();
             assert_eq!((rotated.refused.len(), recorded), (1, Recorded::Refused));
             let copy = identity::registry(&home).await.unwrap().unwrap();
             assert_eq!(copy.bucket(2).unwrap().details.master_key_id, Some(id(&new)));
@@ -2331,11 +2357,9 @@ mod tests {
             // again until it answers, is said failed within the wait; the other copies record
             // the rotation all the same.
             let newer = "55".repeat(32);
-            let rotating = gc(&urls[1]);
+            let rotating = gc(2);
             rotating.numbered(3).await.unwrap();
-            let plain_dir = dir.path().join("plain");
-            std::fs::rename(&plain_dir, dir.path().join("gone")).unwrap();
-            std::fs::write(&plain_dir, b"").unwrap();
+            hanging.store(true, Ordering::Release);
             let keys = parsed(&format!("{newer},{new}"));
             let within = Duration::from_secs(1);
             let (rotated, recorded) =
@@ -2343,6 +2367,7 @@ mod tests {
             assert_eq!(rotated.rewrapped, 1);
             let failed = vec![(3, "no answer within 1s".to_owned())];
             assert_eq!(recorded, Recorded::Recorded { failed });
+            assert!(hung_calls.load(Ordering::Acquire) > 0, "bucket 3's own store was asked");
             for bucket in [&home, &other] {
                 let copy = identity::registry(bucket).await.unwrap().unwrap();
                 assert_eq!(copy.bucket(2).unwrap().details.master_key_id, Some(id(&newer)));
@@ -2611,6 +2636,108 @@ mod tests {
         });
     }
 
+    /// An in-memory store that hangs every request, as a bucket out of reach, once `hanging` is
+    /// set, counting them (`hung_calls`): for tests of waits on buckets out of reach under a paused
+    /// clock, which reachable buckets on disk would race (boards 16196, 16501).
+    #[derive(Debug)]
+    struct SwitchableStore {
+        inner: Arc<object_store::memory::InMemory>,
+        hanging: Arc<std::sync::atomic::AtomicBool>,
+        hung_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl std::fmt::Display for SwitchableStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SwitchableStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SwitchableStore {
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return std::future::pending().await;
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return std::future::pending().await;
+            }
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return std::future::pending().await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return futures::stream::pending().boxed();
+            }
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return futures::stream::pending().boxed();
+            }
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return std::future::pending().await;
+            }
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            if self.hanging.load(Ordering::Acquire) {
+                self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                return std::future::pending().await;
+            }
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
     /// board 5528, board 16196, board 16265: shredding a tenant goes on past buckets out of reach,
     /// saying each failed, and shreds those after them: of four buckets, the host's (1), one under
     /// its bucket KMS out of reach since that KMS was opened (2), one under its bucket KMS (3),
@@ -2621,113 +2748,7 @@ mod tests {
     #[test]
     fn shreds_go_on_past_buckets_out_of_reach() {
         use crate::identity::Details;
-        use futures::StreamExt as _;
-        use futures::stream::BoxStream;
-        use object_store::path::Path as ObjectPath;
-        use object_store::{
-            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        #[derive(Debug)]
-        struct SwitchableStore {
-            inner: Arc<object_store::memory::InMemory>,
-            hanging: Arc<AtomicBool>,
-            hung_calls: Arc<AtomicUsize>,
-        }
-
-        impl std::fmt::Display for SwitchableStore {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("SwitchableStore")
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl ObjectStore for SwitchableStore {
-            async fn put_opts(
-                &self,
-                location: &ObjectPath,
-                payload: PutPayload,
-                opts: PutOptions,
-            ) -> object_store::Result<PutResult> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return std::future::pending().await;
-                }
-                self.inner.put_opts(location, payload, opts).await
-            }
-
-            async fn put_multipart_opts(
-                &self,
-                location: &ObjectPath,
-                opts: PutMultipartOptions,
-            ) -> object_store::Result<Box<dyn MultipartUpload>> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return std::future::pending().await;
-                }
-                self.inner.put_multipart_opts(location, opts).await
-            }
-
-            async fn get_opts(
-                &self,
-                location: &ObjectPath,
-                options: GetOptions,
-            ) -> object_store::Result<GetResult> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return std::future::pending().await;
-                }
-                self.inner.get_opts(location, options).await
-            }
-
-            fn delete_stream(
-                &self,
-                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
-            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return futures::stream::pending().boxed();
-                }
-                self.inner.delete_stream(locations)
-            }
-
-            fn list(
-                &self,
-                prefix: Option<&ObjectPath>,
-            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return futures::stream::pending().boxed();
-                }
-                self.inner.list(prefix)
-            }
-
-            async fn list_with_delimiter(
-                &self,
-                prefix: Option<&ObjectPath>,
-            ) -> object_store::Result<ListResult> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return std::future::pending().await;
-                }
-                self.inner.list_with_delimiter(prefix).await
-            }
-
-            async fn copy_opts(
-                &self,
-                from: &ObjectPath,
-                to: &ObjectPath,
-                options: CopyOptions,
-            ) -> object_store::Result<()> {
-                if self.hanging.load(Ordering::Acquire) {
-                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
-                    return std::future::pending().await;
-                }
-                self.inner.copy_opts(from, to, options).await
-            }
-        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("kms");

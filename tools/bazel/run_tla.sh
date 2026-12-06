@@ -3,35 +3,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Hermetic Bazel runner for scripts/check-tla.sh: stages Bazel's fetched tla2tools.jar
-# into a temporary HOME cache and resolves the hermetic JDK from runfiles so check-tla.sh
-# never accesses the network or host JDK.
+# Bazel runner for scripts/check-tla.sh using tlx (built from vendor/tlx, or $TLX).
 set -euo pipefail
 
-jar_src="$1"
-java_src="$2"
-shift 2
-
-resolve_runfile() {
-    local p="$1"
-    if [[ -e "$p" ]]; then
-        printf '%s/%s\n' "$(cd "$(dirname "$p")" && pwd)" "$(basename "$p")"
-    elif [[ "$p" == external/* && -e "../${p#external/}" ]]; then
-        local rel="../${p#external/}"
-        printf '%s/%s\n' "$(cd "$(dirname "$rel")" && pwd)" "$(basename "$rel")"
-    else
-        echo "run_tla.sh: cannot locate runfile: $p (pwd=$PWD)" >&2
-        exit 1
+# Locate vendor/tlx in the real workspace (scripts/check-tla.sh in Bazel runfiles is a symlink to
+# the source checkout) when TLX and TLX_SRC are not explicitly set.
+if [[ -z ${TLX:-} && -z ${TLX_SRC:-} ]]; then
+    real_script=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' scripts/check-tla.sh)
+    ws_root=$(cd "$(dirname "$real_script")/.." && pwd)
+    if [[ -d "$ws_root/vendor/tlx" ]]; then
+        export TLX_SRC="$ws_root/vendor/tlx"
     fi
-}
+fi
 
-export JAVA="$(resolve_runfile "$java_src")"
-jar_abs="$(resolve_runfile "$jar_src")"
-
-tla_version="$(sed -n 's/^tla_version=//p' scripts/check-tla.sh)"
-fake_home="${TEST_TMPDIR}/tla-home"
-mkdir -p "${fake_home}/.cache/cladefs/tla"
-ln -sf "${jar_abs}" "${fake_home}/.cache/cladefs/tla/tla2tools-${tla_version}.jar"
-export HOME="${fake_home}"
+# Keep tlx's per-run C-codegen cache isolated inside TEST_TMPDIR if TLX_CACHE is unset.
+if [[ -n ${TEST_TMPDIR:-} && -z ${TLX_CACHE:-} ]]; then
+    export TLX_CACHE="${TEST_TMPDIR}/tlx-cache"
+fi
 
 exec bash scripts/check-tla.sh "$@"

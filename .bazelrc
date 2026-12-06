@@ -22,8 +22,6 @@ build --per_file_copt=external/.*v8@-fno-exceptions,-Wno-error,-Wno-invalid-offs
 build --per_file_copt=external/.*v8/src/torque@-fexceptions
 build --per_file_copt=external/.*v8/src@-O3
 
-# Use hermetic remote JDK 21 for TLA+ (TLC) model checking (zero host JDK needed).
-build --java_runtime_version=remotejdk_21
 build --incompatible_default_to_explicit_init_py
 
 # Always show error output on failing tests and send glibc fatal errors to stderr (TASK-100).
