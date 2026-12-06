@@ -1717,9 +1717,10 @@ impl<D: Dir> ClaimedReadOnly<D> {
             )));
         }
         let recovered = crate::wal::recover_read_only(&*self.dir, self.file.cell, None)?;
-        // Authenticate every unframed raw/log segment under `keys` BEFORE trusting its footers,
-        // and collect reconstructed data lengths (including `Runs::Held` bytes; #4454, #4460).
-        let closing_sizes = recovered.verify_closing_read_only(&*self.dir, self.file.cell, keys)?;
+        // Authenticate EVERY recovered segment (both unframed raw/log segments AND whole framed
+        // segment footers) under `keys` BEFORE rebasing or applying any commit, and collect their
+        // verified data lengths (including `Runs::Held` bytes; #4454, #4460, review 730 #4471).
+        let segment_sizes = recovered.verify_read_only(&*self.dir, self.file.cell, keys)?;
         let mut wal = Wal::of(recovered.start, recovered.segments);
         if wal.rebase(taken).is_err() {
             return Err(bucket_cell::Error::Diverged.into());
@@ -1727,15 +1728,9 @@ impl<D: Dir> ClaimedReadOnly<D> {
         let mut pending_bytes = 0u64;
         for (footer, number) in wal.segments() {
             state.apply_contents(footer.segment, footer.epoch, &footer.contents);
-            let seg_bytes = if let Some(&end) = closing_sizes.get(number) {
-                end
-            } else {
-                let path = segment_path(SegmentId { cell: self.file.cell.id, number: *number });
-                let file = self.dir.open(&path, true).with_context(|| format!("segment {path}"))?;
-                let parts = crate::framed::read_parts(&file, &keys.of(self.file.cell.id))?
-                    .ok_or_else(|| anyhow!("{path} is not a whole framed file"))?;
-                parts.frame.data_len
-            };
+            let seg_bytes = *segment_sizes
+                .get(number)
+                .with_context(|| format!("segment {number} missing verified size"))?;
             let own_bytes = footer.contents.own.iter().try_fold(0u64, |acc, &(_, len)| {
                 acc.checked_add(len)
                     .with_context(|| format!("segment {number} own extent bytes overflow"))

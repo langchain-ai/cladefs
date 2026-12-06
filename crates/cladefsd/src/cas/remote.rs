@@ -418,6 +418,11 @@ pub(crate) struct Refresher {
     /// is true (review 564 #3629).
     bucket_bloom: BucketBloom,
     bloom_complete: AtomicBool,
+    /// Leaf cache of live-verified `(pack_key -> (table_fp, meta_version_hash))` updated by
+    /// `read_unlisted_packs` so `lookup_evicted_inner` Phase 2 only skips a manifest-seen pack
+    /// when its current bucket listing object version is already certified against that exact
+    /// manifest table fingerprint (review 730 #4474). Leaf lock: never acquire with other locks.
+    certified_packs: Mutex<super::Bounded<Arc<str>, ([u8; 32], u64)>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -437,6 +442,7 @@ impl Refresher {
             has_evicted_progress: AtomicBool::new(false),
             bucket_bloom: BucketBloom::new(),
             bloom_complete: AtomicBool::new(false),
+            certified_packs: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -444,6 +450,32 @@ impl Refresher {
             #[cfg(test)]
             known_packs_evictions: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn certify_pack(&self, key: &Arc<str>, table_fp: [u8; 32], meta_hash: Option<u64>) {
+        let mut certified = self.certified_packs.lock().unwrap();
+        if let Some(mh) = meta_hash {
+            certified.insert(Arc::clone(key), (table_fp, mh));
+        } else {
+            certified.remove(key);
+        }
+    }
+
+    pub(crate) fn uncertify_pack(&self, key: &Arc<str>) {
+        self.certified_packs.lock().unwrap().remove(key);
+    }
+
+    pub(crate) fn is_pack_certified_at(
+        &self,
+        key: &str,
+        expected_fp: [u8; 32],
+        meta_hash: u64,
+    ) -> bool {
+        self.certified_packs
+            .lock()
+            .unwrap()
+            .peek(&Arc::<str>::from(key))
+            .is_some_and(|&(fp, mh)| fp == expected_fp && mh == meta_hash)
     }
 
     #[cfg(test)]
@@ -793,8 +825,11 @@ pub(super) fn table_fingerprint_entries(entries: &[(Sha, format::Stored)]) -> [u
 pub(super) enum ReconciledTable {
     /// Remote object still has the exact size and table fingerprint verified at reconciliation.
     Matched(Table),
-    /// Remote object disappeared (`404`) or is corrupt: retire `key` and discard the local `.up`.
-    GoneOrCorrupt,
+    /// Remote object disappeared (`404`): retire `key` as missing and discard the local `.up`.
+    Gone,
+    /// Remote object is corrupt: retire `key` as corrupt (preserving repair eligibility; review
+    /// 730 #4473) and discard the local `.up`.
+    Corrupt,
     /// Remote object was replaced by a different valid pack (different size or table fingerprint):
     /// invalidate stale coordinates for `key`, learn the replacement's table, and discard the
     /// stale local `.up` WITHOUT blacklisting `key` so the replacement stays visible.
@@ -892,11 +927,11 @@ pub(super) async fn read_reconciled_table(
             log::info!(
                 "cladefsd: CAS: reconciled {key} disappeared before manifest write: retiring"
             );
-            Ok(ReconciledTable::GoneOrCorrupt)
+            Ok(ReconciledTable::Gone)
         }
         StableTable::Corrupt(err) => {
             log::warn!("cladefsd: CAS: {err}: discarding reconciled .up pack");
-            Ok(ReconciledTable::GoneOrCorrupt)
+            Ok(ReconciledTable::Corrupt)
         }
     }
 }
@@ -1081,6 +1116,12 @@ fn key_day<'a>(key: &'a str, root: &str) -> Option<&'a str> {
 /// `read_unlisted_packs` detects in-place pack overwrites (including same-length ones) even while
 /// the pack key is still cached in `Known::packs` (board 16397). Returns `None` if the backend
 /// omits both `e_tag` and `version`.
+/// Returns the day-directory prefix (including trailing `/`) for a pack object key such as
+/// `_cas/packs/20261206/<id>.pack` (matching the keys of `Known::pack_day_digests`).
+fn pack_day_prefix(pack_key: &str) -> Option<&str> {
+    pack_key.rfind('/').map(|slash| &pack_key[..=slash])
+}
+
 fn meta_version_hash(meta: &bucket_cell::bucket::Meta) -> Option<u64> {
     let e_tag = meta.version.e_tag.as_deref().filter(|s| !s.is_empty());
     let version = meta.version.version.as_deref().filter(|s| !s.is_empty());
@@ -1340,6 +1381,12 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                                 if cas.replace_pack_entries_if_current(
                                                     &pack_key, &actual, q_gen,
                                                 ) {
+                                                    cas.refresher.uncertify_pack(&pack_key);
+                                                    if let Some(day_prefix) =
+                                                        pack_day_prefix(&pack_key)
+                                                    {
+                                                        known.pack_day_digests.remove(day_prefix);
+                                                    }
                                                     known.packs.insert(
                                                         pack_key,
                                                         KnownPack::Manifest(Some(actual_fp)),
@@ -1354,8 +1401,38 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                                     manifest_ok = false;
                                                 }
                                             }
-                                            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                            Ok(StableTable::NotFound) => {
                                                 if cas.retire_pack_if_current(&pack_key, q_gen) {
+                                                    cas.refresher.uncertify_pack(&pack_key);
+                                                    if let Some(day_prefix) =
+                                                        pack_day_prefix(&pack_key)
+                                                    {
+                                                        known.pack_day_digests.remove(day_prefix);
+                                                    }
+                                                    known.packs.insert(
+                                                        pack_key,
+                                                        KnownPack::Manifest(None),
+                                                    );
+                                                } else {
+                                                    first_err.get_or_insert_with(|| {
+                                                        format!(
+                                                            "retire of {pack_key} superseded by \
+                                                             newer quarantine"
+                                                        )
+                                                    });
+                                                    manifest_ok = false;
+                                                }
+                                            }
+                                            Ok(StableTable::Corrupt(_)) => {
+                                                if cas.retire_corrupt_pack_if_current(
+                                                    &pack_key, q_gen, None,
+                                                ) {
+                                                    cas.refresher.uncertify_pack(&pack_key);
+                                                    if let Some(day_prefix) =
+                                                        pack_day_prefix(&pack_key)
+                                                    {
+                                                        known.pack_day_digests.remove(day_prefix);
+                                                    }
                                                     known.packs.insert(
                                                         pack_key,
                                                         KnownPack::Manifest(None),
@@ -1380,6 +1457,13 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                         Some(KnownPack::Listed { table_fp: Some(prev), .. })
                                             if *prev == fp
                                     ) {
+                                        // Invalidate the affected day digest so the next
+                                        // `read_unlisted_packs` verifies this newly learned
+                                        // manifest entry against the live pack suffix even if no
+                                        // bucket pack listing changed (review 730 #4472).
+                                        if let Some(day_prefix) = pack_day_prefix(&pack_key) {
+                                            known.pack_day_digests.remove(day_prefix);
+                                        }
                                         known.packs.insert(pack_key, KnownPack::Manifest(Some(fp)));
                                     }
                                 }
@@ -1446,6 +1530,10 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
             Ok(StableTable::Present { table: actual, .. }) => {
                 let actual_fp = table_fingerprint(&actual);
                 if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                    cas.refresher.uncertify_pack(&key);
+                    if let Some(day_prefix) = pack_day_prefix(&key) {
+                        known.pack_day_digests.remove(day_prefix);
+                    }
                     known.packs.insert(key, KnownPack::Manifest(Some(actual_fp)));
                     learned = learned.saturating_add(1);
                 } else {
@@ -1454,8 +1542,25 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
                     });
                 }
             }
-            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+            Ok(StableTable::NotFound) => {
                 if cas.retire_pack_if_current(&key, q_gen) {
+                    cas.refresher.uncertify_pack(&key);
+                    if let Some(day_prefix) = pack_day_prefix(&key) {
+                        known.pack_day_digests.remove(day_prefix);
+                    }
+                    known.packs.insert(key, KnownPack::Manifest(None));
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of quarantined {key} superseded by newer quarantine")
+                    });
+                }
+            }
+            Ok(StableTable::Corrupt(_)) => {
+                if cas.retire_corrupt_pack_if_current(&key, q_gen, None) {
+                    cas.refresher.uncertify_pack(&key);
+                    if let Some(day_prefix) = pack_day_prefix(&key) {
+                        known.pack_day_digests.remove(day_prefix);
+                    }
                     known.packs.insert(key, KnownPack::Manifest(None));
                 } else {
                     first_err.get_or_insert_with(|| {
@@ -1567,6 +1672,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 Ok(StableTable::Present { table: actual, .. }) => {
                                     let actual_fp = table_fingerprint(&actual);
                                     if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                        cas.refresher.certify_pack(&key, actual_fp, meta_hash);
                                         known.packs.insert(
                                             key,
                                             KnownPack::Listed {
@@ -1585,6 +1691,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 }
                                 Ok(StableTable::NotFound) => {
                                     if cas.retire_pack_if_current(&key, q_gen) {
+                                        cas.refresher.uncertify_pack(&key);
                                         known.packs.insert(
                                             key,
                                             KnownPack::Listed { table_fp: None, meta_hash },
@@ -1599,6 +1706,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 }
                                 Ok(StableTable::Corrupt(_)) => {
                                     if cas.retire_corrupt_pack_if_current(&key, q_gen, meta_hash) {
+                                        cas.refresher.uncertify_pack(&key);
                                         known.packs.insert(
                                             key,
                                             KnownPack::Listed { table_fp: None, meta_hash },
@@ -1618,10 +1726,12 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                         } else if cas.is_pack_retired(&key) {
                             // Record the retired object's metadata hash so a subsequent in-place
                             // replacement with a new ETag/version triggers reconciliation (#4433).
+                            cas.refresher.uncertify_pack(&key);
                             known
                                 .packs
                                 .insert(key, KnownPack::Listed { table_fp: None, meta_hash });
                         } else {
+                            cas.refresher.certify_pack(&key, fp, meta_hash);
                             known
                                 .packs
                                 .insert(key, KnownPack::Listed { table_fp: Some(fp), meta_hash });
@@ -1640,6 +1750,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                             Ok(StableTable::Present { table: actual, .. }) => {
                                 let actual_fp = table_fingerprint(&actual);
                                 if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                    cas.refresher.certify_pack(&key, actual_fp, meta_hash);
                                     known.packs.insert(
                                         key,
                                         KnownPack::Listed { table_fp: Some(actual_fp), meta_hash },
@@ -1653,6 +1764,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                             }
                             Ok(StableTable::NotFound) => {
                                 if cas.retire_pack_if_current(&key, q_gen) {
+                                    cas.refresher.uncertify_pack(&key);
                                     known.packs.insert(
                                         key,
                                         KnownPack::Listed { table_fp: None, meta_hash },
@@ -1665,6 +1777,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                             }
                             Ok(StableTable::Corrupt(_)) => {
                                 if cas.retire_corrupt_pack_if_current(&key, q_gen, meta_hash) {
+                                    cas.refresher.uncertify_pack(&key);
                                     known.packs.insert(
                                         key,
                                         KnownPack::Listed { table_fp: None, meta_hash },
@@ -2316,6 +2429,11 @@ async fn lookup_evicted_inner(
     let mut p2_io_err = false;
     let mut first_err: Option<String> = None;
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
+    // Packs skipped in Phase 1 solely because a manifest did not contain `wanted`: maps
+    // `pack_key -> manifest_fp` so Phase 2 skips the pack ONLY if its current live listing object
+    // version is already certified in `Refresher::certified_packs` with that exact fingerprint
+    // (review 730 #4474).
+    let mut manifest_skipped: HashMap<Arc<str>, [u8; 32]> = HashMap::new();
     // Fingerprints observed per pack across Phase 1 manifests (`None` = conflicting manifests
     // seen for that pack, so leave it out of `seen_packs` for Phase 2 live suffix verification;
     // review 705 #4381).
@@ -2691,6 +2809,7 @@ async fn lookup_evicted_inner(
                                                             .insert(Arc::clone(&pack_key), None);
                                                     }
                                                     seen_packs.remove(&pack_key);
+                                                    manifest_skipped.remove(&pack_key);
                                                     found.retain(|_, (remote, _)| {
                                                         remote.key.as_ref() != pack_key.as_ref()
                                                     });
@@ -2715,14 +2834,18 @@ async fn lookup_evicted_inner(
                                                     }
                                                 }
                                                 if !matches_wanted {
-                                                    // Leave large `RejectAll` replacement packs out
-                                                    // of `seen_packs` so Phase 2 scans their live
-                                                    // suffix table directly instead of trusting
-                                                    // manifests (review 623 #3929).
-                                                    if seen_packs.len() < budget.max_seen_packs
+                                                    // Record the manifest fingerprint instead of
+                                                    // unconditionally adding to `seen_packs`: Phase
+                                                    // 2 skips `pack_key` only if its live listing
+                                                    // version is already certified at `fp` (review
+                                                    // 730 #4474), and never skips `RejectAll`
+                                                    // replacement packs (review 623 #3929).
+                                                    if manifest_skipped.len()
+                                                        < budget.max_seen_packs
                                                         && !cas.is_replaced_reject_all(&pack_key)
                                                     {
-                                                        seen_packs.insert(Arc::clone(&pack_key));
+                                                        manifest_skipped
+                                                            .insert(Arc::clone(&pack_key), fp);
                                                     }
                                                     continue;
                                                 }
@@ -2819,6 +2942,7 @@ async fn lookup_evicted_inner(
                                                             .insert(Arc::clone(&pack_key), None);
                                                     }
                                                     seen_packs.remove(&pack_key);
+                                                    manifest_skipped.remove(&pack_key);
                                                     found.retain(|_, (remote, _)| {
                                                         remote.key.as_ref() != pack_key.as_ref()
                                                     });
@@ -3082,7 +3206,18 @@ async fn lookup_evicted_inner(
                             format::is_pack_key(&meta.key, &packs_root)
                                 && after_key.as_deref().is_none_or(|skip| meta.key.as_str() > skip)
                         })
-                        .filter(|meta| !seen_packs.contains(meta.key.as_str()))
+                        .filter(|meta| {
+                            if seen_packs.contains(meta.key.as_str()) {
+                                return false;
+                            }
+                            if let Some(&fp) = manifest_skipped.get(meta.key.as_str())
+                                && let Some(mh) = meta_version_hash(meta)
+                                && cas.refresher.is_pack_certified_at(meta.key.as_str(), fp, mh)
+                            {
+                                return false;
+                            }
+                            true
+                        })
                         .map(|meta| (Arc::<str>::from(meta.key), meta.size))
                         .collect();
                     unlisted.sort_unstable_by(|a, b| a.0.cmp(&b.0));

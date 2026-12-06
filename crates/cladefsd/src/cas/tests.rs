@@ -7561,6 +7561,65 @@ async fn same_size_unlisted_pack_replacement_invalidates_day_digest() {
         Ok(&blob_mc[..]),
         "review 724 #4463: repaired pack after known.packs eviction must become readable"
     );
+
+    // 6. Review 730 #4472: after `pack_day_digests[today]` is cached and `known.packs` has
+    //    evicted entries, a newly learned stale manifest advertising absent `blob_ghost` under
+    //    existing `key_m` (without modifying any pack object!) must invalidate `pack_day_digests`
+    //    so the next `refresh_packs()` verifies `key_m` live and strips `blob_ghost`.
+    let blob_ghost = noise(0x4472_01, 1024);
+    let rec_ghost = format::Record::of(format::sha256(&blob_ghost), &blob_ghost, 0);
+    let table_ghost = Table { entries: vec![(rec_ghost.sha, rec_ghost.stored_at(0))] };
+    let fillers3: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/d{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    let m_evict3 = format!("_cas/index/{today}/0000000000000005-000000000004472a.idx");
+    cluster
+        .raw
+        .put(&m_evict3, format::encode_manifest(&fillers3).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    // Re-cache `pack_day_digests[today]` with `key_m` holding `blob_mc`.
+    node.cas.refresher.refresh_packs().await.unwrap();
+    // Evict `key_m` again while keeping `pack_day_digests[today]` cached, then publish a NEW stale
+    // manifest advertising `blob_ghost` under `key_m` (bucket pack object unchanged!).
+    let fillers4: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/c{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    let m_evict4 = format!("_cas/index/{today}/0000000000000006-000000000004472b.idx");
+    cluster
+        .raw
+        .put(&m_evict4, format::encode_manifest(&fillers4).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    let m_ghost = format!("_cas/index/{today}/0000000000000007-000000000004472c.idx");
+    cluster
+        .raw
+        .put(
+            &m_ghost,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&key_m),
+                table: table_ghost,
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_ghost)], false).await.unwrap(),
+        vec![digest(&blob_ghost)],
+        "review 730 #4472: newly learned stale manifest must invalidate day digest so next refresh_packs strips absent blob_ghost"
+    );
 }
 
 /// Board 16410 (review 714 #4420): a resumed `lookup_evicted` manifest scan (whose per-pack
@@ -7705,6 +7764,55 @@ async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack()
     assert!(
         fresh.cas.get_action(action).await.unwrap().is_none(),
         "board 16410: action must not be published with missing output blob_b"
+    );
+
+    // Review 730 #4474: an unverified stale manifest that OMITS the live blob (`blob_live`) in a
+    // pack must NOT cause Phase 2 to skip that pack and miss `blob_live`.
+    let omit_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/0000000000000000000000000004474a.pack"));
+    let blob_stale_only = noise(0x4474_01, 1024);
+    let blob_live = noise(0x4474_02, 1024);
+    let rec_stale_only = format::Record::of(format::sha256(&blob_stale_only), &blob_stale_only, 0);
+    let rec_live = format::Record::of(format::sha256(&blob_live), &blob_live, 0);
+    let table_stale_only =
+        Table { entries: vec![(rec_stale_only.sha, rec_stale_only.stored_at(0))] };
+    let table_live = Table { entries: vec![(rec_live.sha, rec_live.stored_at(0))] };
+    let mut pack_live = rec_live.encode();
+    pack_live.extend_from_slice(&table_live.encode(pack_live.len() as u64));
+    cluster.raw.put(&omit_key, pack_live.into(), PutMode::Overwrite).await.unwrap();
+    let m_omit = format!("_cas/index/{today}/0000000000000003-000000000004474a.idx");
+    cluster
+        .raw
+        .put(
+            &m_omit,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&omit_key),
+                table: table_stale_only,
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    let full_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 16,
+        max_packs: 16,
+        max_seen_packs: 64,
+    };
+    let (found_live, err_live) = remote::lookup_evicted_with_budget(
+        &node.cas,
+        &HashSet::from([digest(&blob_live)]),
+        &empty_exclude,
+        full_budget,
+    )
+    .await;
+    assert!(err_live.is_none(), "lookup for omitted live blob failed: {err_live:?}");
+    assert!(
+        found_live.contains_key(&digest(&blob_live)),
+        "review 730 #4474: Phase 2 must inspect uncertified pack omitted by stale manifest and find blob_live"
     );
 }
 

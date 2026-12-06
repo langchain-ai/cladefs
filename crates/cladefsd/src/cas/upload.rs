@@ -1758,11 +1758,26 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                     match super::remote::read_reconciled_table(cas, &item.key, size, table_fp).await
                     {
                         Ok(super::remote::ReconciledTable::Matched(table)) => table,
-                        Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
+                        Ok(super::remote::ReconciledTable::Gone) => {
                             if !cas.retire_pack_if_current(&item.key, q_gen) {
                                 // A newer manifest conflict quarantine superseded this read: retry
                                 // this item later without starving independent earlier items
                                 // (review 645 #4048, review 691 #4323).
+                                retry_listed.push(item);
+                                had_error = true;
+                                continue;
+                            }
+                            if let Some(pack) = &item.pack {
+                                local_cell::upload::blocking(|| {
+                                    let _unlink = cas.unlink_lock.lock().unwrap();
+                                    cas.store.discard(pack);
+                                    cas.forget_local_pack(pack);
+                                });
+                            }
+                            continue;
+                        }
+                        Ok(super::remote::ReconciledTable::Corrupt) => {
+                            if !cas.retire_corrupt_pack_if_current(&item.key, q_gen, None) {
                                 retry_listed.push(item);
                                 had_error = true;
                                 continue;
@@ -2040,8 +2055,27 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                 }
-                Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
+                Ok(super::remote::ReconciledTable::Gone) => {
                     if !cas.retire_pack_if_current(&key, q_gen) {
+                        if let PendingSource::ReconciledUp { manifest_published, .. } =
+                            &mut item.source
+                        {
+                            *manifest_published = true;
+                        }
+                        retry_listed.push(item);
+                        had_error = true;
+                        continue;
+                    }
+                    if let Some(pack) = &pack {
+                        local_cell::upload::blocking(|| {
+                            let _unlink = cas.unlink_lock.lock().unwrap();
+                            cas.store.discard(pack);
+                            cas.forget_local_pack(pack);
+                        });
+                    }
+                }
+                Ok(super::remote::ReconciledTable::Corrupt) => {
+                    if !cas.retire_corrupt_pack_if_current(&key, q_gen, None) {
                         if let PendingSource::ReconciledUp { manifest_published, .. } =
                             &mut item.source
                         {

@@ -762,11 +762,11 @@ impl Recovered {
     /// their raw files and logs removed, as the commits they hold are durable in the framed files
     /// then. Recovery frames nothing itself: it holds no key yet, and a sealed cell's segment
     /// framed in the clear and resealed later left its data on the host's disk in the clear
-    /// Authenticates every unframed segment in `self.closing` strictly in memory under `keys`
-    /// without mutating or syncing any local files, returning each closing segment's reconstructed
-    /// data length (including bytes restored from `Runs::Held`; board 16190, review 724 #4454,
-    /// #4460).
-    pub fn verify_closing_read_only<D: Dir>(
+    /// Authenticates every recovered segment (both unframed raw/log segments in `self.closing` AND
+    /// whole framed segments) strictly in memory under `keys` without mutating or syncing any local
+    /// files, returning each segment's verified data length (including bytes restored from
+    /// `Runs::Held`; board 16190, review 724 #4454/#4460, review 730 #4471).
+    pub fn verify_read_only<D: Dir>(
         &self,
         dir: &D,
         cell: CellId,
@@ -774,28 +774,50 @@ impl Recovered {
     ) -> Result<BTreeMap<u64, u64>, Error> {
         let mut sizes = BTreeMap::new();
         for (footer, number) in &self.segments {
-            let Some(kept) = self.closing.get(number) else { continue };
             let segment = SegmentId { cell: cell.id, number: *number };
-            let Logged { records, data, encryption, .. } = log_records(dir, segment, Some(keys))?;
-            ensure!(
-                records.get(..kept.len()) == Some(&kept[..]),
-                "{segment:?}'s log changed since its recovery"
-            );
-            let end = footer.contents.runs().try_fold(0u64, |max_end, &(_, offset, len)| {
-                let run_end = offset
-                    .checked_add(len)
-                    .context("recovered segment run offset + len overflows u64")?;
-                Ok::<u64, Error>(max_end.max(run_end))
-            })?;
-            ensure!(
-                end <= data.len() as u64,
-                "{segment:?}'s runs end at {end}, past raw file length {}",
-                data.len()
-            );
-            footer.validate_runs_within(end).with_context(|| format!("{segment:?}'s footer"))?;
-            let _encryption = encryption.with_context(|| format!("{segment:?} has no log"))?;
-            ensure!(end.is_multiple_of(SECTOR), "{segment:?}'s runs end at {end}, inside a sector");
-            sizes.insert(*number, end);
+            if let Some(kept) = self.closing.get(number) {
+                let Logged { records, data, encryption, .. } =
+                    log_records(dir, segment, Some(keys))?;
+                ensure!(
+                    records.get(..kept.len()) == Some(&kept[..]),
+                    "{segment:?}'s log changed since its recovery"
+                );
+                let end = footer.contents.runs().try_fold(0u64, |max_end, &(_, offset, len)| {
+                    let run_end = offset
+                        .checked_add(len)
+                        .context("recovered segment run offset + len overflows u64")?;
+                    Ok::<u64, Error>(max_end.max(run_end))
+                })?;
+                ensure!(
+                    end <= data.len() as u64,
+                    "{segment:?}'s runs end at {end}, past raw file length {}",
+                    data.len()
+                );
+                footer
+                    .validate_runs_within(end)
+                    .with_context(|| format!("{segment:?}'s footer"))?;
+                let _encryption = encryption.with_context(|| format!("{segment:?} has no log"))?;
+                ensure!(
+                    end.is_multiple_of(SECTOR),
+                    "{segment:?}'s runs end at {end}, inside a sector"
+                );
+                sizes.insert(*number, end);
+            } else {
+                // Authenticate the whole framed segment's trailer, table, and footer MAC under
+                // `keys.of(cell.id)` before trusting its keyless pass-1 footer (review 730 #4471).
+                let path = segment_path(segment);
+                let file = dir.open(&path, true).with_context(|| format!("segment {path}"))?;
+                let Some((parts, raw_footer)) = read_frame(&file, &keys.of(cell.id))? else {
+                    anyhow::bail!("{path} is not a whole authenticated framed file");
+                };
+                let authenticated = segment_footer(&raw_footer).with_context(|| path.clone())?;
+                ensure!(
+                    authenticated.as_ref() == Some(footer),
+                    "{path}'s authenticated footer does not match recovered footer"
+                );
+                footer.validate_runs_within(parts.frame.data_len).with_context(|| path.clone())?;
+                sizes.insert(*number, parts.frame.data_len);
+            }
         }
         Ok(sizes)
     }
@@ -3038,7 +3060,7 @@ mod tests {
         let ring = bucket_cell::testing::ring([CELL]);
         let recovered = recover_read_only(&dir, CELL, None).unwrap();
         assert_eq!(recovered.segments.len(), 1);
-        let sizes = recovered.verify_closing_read_only(&dir, CELL, &ring).unwrap();
+        let sizes = recovered.verify_read_only(&dir, CELL, &ring).unwrap();
         assert_eq!(
             sizes.get(&0).copied(),
             Some(4096),
@@ -3047,7 +3069,7 @@ mod tests {
 
         // Write a syntactically valid, CRC-valid log record MACed under a forged DEK (same key id)
         // after an authentic header: keyless recovery accepts the framing CRC, while
-        // `verify_closing_read_only` MUST reject the unauthentic record MAC (#4454).
+        // `verify_read_only` MUST reject the unauthentic record MAC (#4454).
         let (dek, key_id) = bucket_cell::testing::encrypting(CELL);
         let mut wrong_bytes = *dek.expose();
         wrong_bytes[0] ^= 0xFF;
@@ -3070,8 +3092,26 @@ mod tests {
             "keyless recovery pass does not check MAC"
         );
         assert!(
-            recovered_tampered.verify_closing_read_only(&dir, CELL, &ring).is_err(),
-            "review 724 #4454: verify_closing_read_only must reject a tampered raw/log MAC"
+            recovered_tampered.verify_read_only(&dir, CELL, &ring).is_err(),
+            "review 724 #4454: verify_read_only must reject a tampered raw/log MAC"
+        );
+
+        // Review 730 #4471: a whole framed segment whose footer passes CRC checks under NoKeys
+        // but fails its keyed footer MAC MUST also be rejected by `verify_read_only`.
+        let framed_dir = MemDir::new();
+        create_cell_dirs(&framed_dir, CELL.id).unwrap();
+        left_open(&framed_dir, 0, 1, &[commit(1, 0, 0)]);
+        let _ = recover_closing(&framed_dir).unwrap();
+        let rec_ok = recover_read_only(&framed_dir, CELL, None).unwrap();
+        assert!(rec_ok.closing.is_empty());
+        assert_eq!(rec_ok.verify_read_only(&framed_dir, CELL, &ring).unwrap().get(&0), Some(&4096));
+        let wrong_ring = bucket_cell::keys::Ring::writing_under(
+            CELL,
+            extent_frame::Secret::from_bytes(&wrong_bytes),
+        );
+        assert!(
+            rec_ok.verify_read_only(&framed_dir, CELL, &wrong_ring).is_err(),
+            "review 730 #4471: verify_read_only must reject a whole framed segment whose footer MAC fails under the cell key"
         );
     }
 }
