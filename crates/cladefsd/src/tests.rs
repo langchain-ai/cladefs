@@ -5997,6 +5997,45 @@ fn versions_shared_right_after_their_writer_went_use_the_cell_still_closing() {
     );
 }
 
+/// The stack a cell's opening fits in, in a debug build: a quarter of the 2 MiB a runtime thread of
+/// cladefsd's has, on which a VM process's opening runs, its connection's layers above it.
+const OPENING_STACK: usize = 512 << 10;
+
+/// board 16379: a cell's opening, a new cell's making and an existing cell's, runs within
+/// [`OPENING_STACK`] of a thread's stack, so that its futures growing (each held inline is copied,
+/// wrapper by wrapper, onto the stack of what polls it) fails here before it overflows cladefsd's
+/// runtime threads, as it did once a new cell came to be made on its host (board 16305): about 30
+/// tests aborted. And the opening future the daemon's callers wait on is a box's, so that waiting
+/// on it at many places, as a VM process's opening does, costs its caller's stack nothing.
+#[test]
+fn cells_open_within_a_bounded_stack() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process().clone();
+    let path = dir.path().join("store");
+    let waited = crate::cells::open_cell_at(&daemon, &path, None, None);
+    assert!(std::mem::size_of_val(&waited) <= 1024, "{}", std::mem::size_of_val(&waited));
+    drop(waited);
+    let opening = std::thread::Builder::new().stack_size(OPENING_STACK).spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let new = crate::cells::New {
+                capacity: 1 << 24,
+                kind: Kind::Disk,
+                tenant: cladefs_core::host_cell::DEFAULT_TENANT,
+                cell: None,
+                ephemeral: false,
+            };
+            let made = crate::cells::open_cell_at(&daemon, &path, Some(new), None).await?;
+            made.close().await;
+            let opened = crate::cells::open_cell_at(&daemon, &path, None, None).await?;
+            opened.close().await;
+            Ok::<_, Errno>(())
+        })
+    });
+    assert_eq!(opening.unwrap().join().unwrap(), Ok(()));
+}
+
 /// TASK-44.10: a restore, a fork of a version, which commits nothing, failing once its child's
 /// record is made, its cleanup failing with it, leaves nothing at the restore's path, and in the
 /// bucket an orphan, the child's record live (doc-14): a restore there forks anew. Before, it left

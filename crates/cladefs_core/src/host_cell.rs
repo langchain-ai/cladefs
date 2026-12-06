@@ -1084,10 +1084,11 @@ pub async fn create_unmade_with_kind_on(
     };
     // Leave nothing half made behind. Retire any newly minted root head matching our pre-persisted
     // `created_owned_head` before discarding the local directory via descriptor-bound cleanup
-    // (review 439 #2797, review 444 #2813/#2814).
-    let made = made.await;
+    // (review 439 #2797, review 444 #2813/#2814). Boxed (board 16379): a making's future is large,
+    // and every making of a cell, a create's or a take's, is wrapped in several more.
+    let made = Box::pin(made).await;
     if made.is_err() && created_dir {
-        retire_and_discard_created_on(
+        let retiring = retire_and_discard_created_on(
             host,
             path,
             created_bucket.as_deref(),
@@ -1095,8 +1096,8 @@ pub async fn create_unmade_with_kind_on(
             keeping_token,
             created_dir_inode,
             created_owned_head,
-        )
-        .await;
+        );
+        Box::pin(retiring).await;
     }
     made
 }
@@ -1341,7 +1342,9 @@ async fn opened_with_head_and_holder_on(
         first,
         crate::caller::cancelled(),
     );
-    let (local, uploader) = opening.await?;
+    // Boxed (board 16379): every opening of a cell, of every kind, waits on it, each wrapper of
+    // which held it inline, copied frame by frame onto the stack of what polls it.
+    let (local, uploader) = Box::pin(opening).await?;
     Ok(Opened {
         local,
         bucket,

@@ -1366,7 +1366,10 @@ pub(super) async fn open_cell_at(
     arena: Option<&Arc<Arena>>,
 ) -> Result<OpenCell, Errno> {
     let arena = arena.cloned();
-    attached(daemon, path, async |keeping| {
+    // Boxed (board 16379): a cell's opening is a large future, which a VM process's opening
+    // (`server::Connection::open_held`) waits on at each of its kinds' arms, each its own slot of
+    // its caller's stack in a debug build: inline, they overflowed cladefsd's runtime threads.
+    let opening = attached(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(arena);
         // A stat that fails is no answer: nothing made over what may be there (board 14795).
         let there = match new {

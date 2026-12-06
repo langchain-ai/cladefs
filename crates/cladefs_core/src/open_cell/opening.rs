@@ -131,7 +131,9 @@ impl Opening {
             span.set_cell(cell.cell());
             Ok(cell)
         };
-        span.run_async(opened).await
+        // Boxed (board 16379): an opening is a large future, which every caller's wrapper would
+        // hold inline, copied frame by frame onto the stack of what polls it.
+        Box::pin(span.run_async(opened)).await
     }
 
     /// Creates a new disk cell directory at `path`, of `capacity` bytes and the cell `of` says,
@@ -156,14 +158,15 @@ impl Opening {
         kind: Kind,
     ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
-        OpenCell::creating(path, async |span| {
+        let creating = OpenCell::creating(path, async |span| {
             let keeping = self.keeping.clone();
             let opened =
                 host_cell::create_on(&self.host, path, capacity, of, kind, keeping).await?;
             span.set_cell(opened.local.description().cell);
             OpenCell::new(path, opened, self).await
-        })
-        .await
+        });
+        // Boxed, as an opening is (board 16379).
+        Box::pin(creating).await
     }
 
     /// Creates a new standalone (parentless) host-local ephemeral cell directory at `path`, of
@@ -177,7 +180,7 @@ impl Opening {
         kind: Kind,
     ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
-        OpenCell::creating(path, async |span| {
+        let creating = OpenCell::creating(path, async |span| {
             let (local, bucket, keys) = host_cell::create_ephemeral_on(
                 &self.host,
                 path,
@@ -191,8 +194,9 @@ impl Opening {
             let mut opened = OpenCell::assemble(path, (local, bucket, None), None, self).await?;
             opened.keys = Some(keys);
             Ok(opened)
-        })
-        .await
+        });
+        // Boxed, as an opening is (board 16379).
+        Box::pin(creating).await
     }
 
     /// Takes `cell` into the cell directory at `path`, of `capacity` bytes until a commit of the
@@ -417,7 +421,9 @@ impl OpenCell {
             Err(err) => {
                 drop((local, bucket));
                 if let Some(uploader) = uploader {
-                    uploader.close().await;
+                    // Boxed (board 16379): a close is a large future, held inline in every
+                    // opening's otherwise.
+                    Box::pin(uploader.close()).await;
                 }
                 return Err(err);
             }
@@ -449,7 +455,7 @@ impl OpenCell {
         if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
             drop((hydration, evidence, local, bucket));
             if let Some(uploader) = uploader {
-                uploader.close().await;
+                Box::pin(uploader.close()).await;
             }
             return Err(Errno::EACCES.into());
         }

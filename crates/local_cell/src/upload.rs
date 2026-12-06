@@ -788,17 +788,19 @@ pub async fn open_first_cancellable<D: Dir>(
             // Its conditional writes checked before any is relied on (doc-7, The head).
             match cancel.run(async { uploads.probed(holder).await.map_err(Failure::msg) }).await {
                 Ok(()) => {
-                    uploader
-                        .run_cancellable(
-                            recovering,
-                            cell_options,
-                            uploads,
-                            holder,
-                            started,
-                            first,
-                            cancel,
-                        )
-                        .await
+                    // Boxed (board 16379): the uploader's run is the largest future of a cell's
+                    // opening; held inline, this task, made on the opener's stack before it is
+                    // spawned, overflowed the 2 MiB stacks of cladefsd's runtime threads.
+                    let running = uploader.run_cancellable(
+                        recovering,
+                        cell_options,
+                        uploads,
+                        holder,
+                        started,
+                        first,
+                        cancel,
+                    );
+                    Box::pin(running).await
                 }
                 // Its opener gone or not, it says why it stopped to whoever listens.
                 Err(err) => drop(started.send(Err(err))),
