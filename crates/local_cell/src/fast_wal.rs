@@ -1835,7 +1835,7 @@ pub(crate) enum InspectWalOutcome {
 /// acknowledged resize.
 pub(crate) async fn inspect_read_only<F: Bucket>(
     fast_bucket: &Arc<F>,
-    cell: CellId,
+    (cell, paths): (CellId, layout::Paths),
     old_active: &ActiveWal,
     keys: &Arc<Ring>,
     state: &mut bucket_cell::State,
@@ -1852,7 +1852,7 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
     loop {
         let key = match old_active.shared {
             Some(shared) => layout::shared_wal(shared.host_incarnation, shared.stream_epoch, seg),
-            None => layout::wal(cell, old_epoch, seg),
+            None => paths.wal(cell, old_epoch, seg),
         };
         let head_meta = bucket::head(&**fast_bucket, &key).await?;
         let (obj_opt, _seg_slot) = match head_meta {
@@ -2000,7 +2000,7 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
                 continued: None,
                 versions: commit.versions,
             };
-            state.apply_contents(seg, old_epoch, &contents);
+            state.apply_contents(seg, old_epoch, &contents, paths);
         }
 
         if done {
@@ -2047,15 +2047,6 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     // or the segment at its appends' limit, which lasts; refused `FENCE_REFUSALS` times, backing off
     // between, the take fails rather than try for ever (board 14433).
     let mut refused: Option<(u64, u64, u32)> = None;
-    // cladefs: a per-cell WAL's keys, of the format of the writer that wrote it (doc-33, Layout:
-    // Keys): 38's, or, of a writer of format 39, 39's. A cell of 38 converted by a take of 39 has
-    // epochs of both behind it, its states saying not which: a writer of 39 walks and fences both,
-    // the one its old writer never wrote fenced empty, so that no writer of either appends after.
-    let forms: &[layout::WalKeys] = match writer.of_states() {
-        true => &[layout::WalKeys::Cell, layout::WalKeys::Epoch],
-        false => &[layout::WalKeys::Cell],
-    };
-    let mut form = 0usize;
     if !rules().wal_activates_after_flush {
         writer.activate_fast_wal(target_fast_wal.clone()).await?;
     }
@@ -2448,11 +2439,6 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
         }
 
         if done {
-            // The per-cell WAL's other keys' form, walked and fenced from its start.
-            if old_active.shared.is_none() && form + 1 < forms.len() {
-                (form, seg, refused) = (form + 1, 0, None);
-                continue;
-            }
             break;
         }
         seg += 1;
@@ -3192,12 +3178,14 @@ mod tests {
                     fast_wal: Some(Some(Fsync::FastWal)),
                     ..Default::default()
                 };
-                let made = bucket_cell::layout::Head::joined(
+                let layout::Joined::Head(made) = bucket_cell::layout::Head::joined(
                     cell,
                     layout::Record::decode(cell, &made).unwrap(),
                     None,
                 )
-                .unwrap();
+                .unwrap() else {
+                    panic!("a record alone is never behind itself")
+                };
                 let wal = ActiveWal { epoch: 1, bucket: "memory:///fast-az1".into(), shared: None };
                 let claimed = bucket_cell::head::claim_made(&*zones.cold, cell, made, &taking, wal);
                 assert!(claimed.await.unwrap().is_some());
@@ -3217,7 +3205,10 @@ mod tests {
                 named.map(|a| (a.epoch, a.bucket.as_str())),
                 Some((epoch, "memory:///fast-az2"))
             );
-            let fence = bucket::get(&*zones.az1, &layout::epoch_wal(cell, 1, 0)).await.unwrap();
+            let fence =
+                bucket::get(&*zones.az1, &layout::Keys::wal(layout::Paths::NEW, cell, 1, 0))
+                    .await
+                    .unwrap();
             let fence = fence.unwrap();
             assert_eq!(fence.bytes.len(), TOMBSTONE_LEN, "the maker's WAL fenced at its start");
             assert!(!zones.made(cell, true).await, "the zonal made record left behind");
@@ -3234,8 +3225,16 @@ mod tests {
                         bucket_cell::keys::ring(&*zones.cold, &maker_keys, cell, &held.head, true)
                             .await
                             .unwrap();
-                    let writer =
-                        Writer::holding(zones.cold.clone(), cell, held, None, ring).await.unwrap();
+                    let writer = Writer::holding(
+                        zones.cold.clone(),
+                        cell,
+                        held,
+                        None,
+                        ring,
+                        bucket_cell::writer::Open::Eager,
+                    )
+                    .await
+                    .unwrap();
                     let stated = writer.write_first_state().await;
                     assert!(stated.is_err(), "the maker's state counted after the take");
                 }
@@ -3317,7 +3316,12 @@ mod tests {
         made.flush().await.unwrap();
         up.fast_wal(made.last_commit().unwrap()).await.unwrap();
         assert_eq!(up.last_uploaded(), 0, "durable in the WAL alone");
-        assert!(bucket::head(&*zones.az1, &layout::wal(cell, 1, 0)).await.unwrap().is_some());
+        assert!(
+            bucket::head(&*zones.az1, &layout::Keys::wal(layout::Paths::NEW, cell, 1, 0))
+                .await
+                .unwrap()
+                .is_some()
+        );
         up.cut_short()();
         drop(made);
         up.close().await;

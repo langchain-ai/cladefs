@@ -476,16 +476,6 @@ impl<B: Bucket> Writer<B> {
         Self { budget, ..self }
     }
 
-    /// cladefs: the keys of its own per-cell fast WAL (doc-33, Layout: Keys): a writer of format
-    /// 39's, `<C>e/<E>/wal/<seg>`; of format 38's, `<C>wal/<E>/<seg>`. The WAL of an epoch before
-    /// it may be of either, its cell converted by a take since ([`Writer::of_states`]).
-    pub fn wal_keys(&self) -> layout::WalKeys {
-        match self.states {
-            true => layout::WalKeys::Epoch,
-            false => layout::WalKeys::Cell,
-        }
-    }
-
     /// cladefs: whether it is a writer of format 39, its progress in states (doc-33).
     pub fn of_states(&self) -> bool {
         self.states
@@ -2628,7 +2618,7 @@ mod tests {
                 .add_segment(Objects { footer, segment: seg_bytes.into(), own: vec![], data_len })
                 .unwrap();
             w_exists.upload(seg).await.unwrap();
-            let ckpt_key = layout::checkpoint(cell2, seg, w_exists.epoch());
+            let ckpt_key = w_exists.paths().checkpoint(cell2, seg, w_exists.epoch());
             bucket2
                 .put(&ckpt_key, b"colliding-checkpoint".as_slice().into(), PutMode::Create)
                 .await

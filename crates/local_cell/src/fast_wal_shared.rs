@@ -297,10 +297,6 @@ pub trait SharedLargeUploader: Send + Sync + 'static {
     fn is_writer_stopped(&self) -> bool {
         false
     }
-
-    fn paths(&self) -> layout::Paths {
-        Writer::paths(self)
-    }
 }
 
 /// Wraps an `Arc<Writer<C>>` and its cold bucket to upload large extents, verify cold-head
@@ -1765,9 +1761,8 @@ impl SharedFastWalDriver {
         if !rules().wal_shared_degrade_on_fence {
             return;
         }
-        let target = self.hub.current_stream();
         let (to_start, to_urge): (
-            Vec<(u64, CellId, Arc<FastWalSink>, Arc<dyn SharedLargeUploader>)>,
+            Vec<(u64, CellId, Arc<FastWalSink>, Arc<dyn SharedLargeUploader>, Arc<Ring>)>,
             Vec<Arc<FastWalSink>>,
         ) = {
             let mut s = self.hub.state.lock().unwrap();
@@ -1810,21 +1805,36 @@ impl SharedFastWalDriver {
                     continue;
                 }
                 reg.reactivating = true;
-                list.push((reg_id, reg.cell, reg.sink.clone(), reg.large_uploader.clone()));
+                list.push((
+                    reg_id,
+                    reg.cell,
+                    reg.sink.clone(),
+                    reg.large_uploader.clone(),
+                    reg.keys.clone(),
+                ));
             }
             (list, urge)
         };
         for sink in to_urge {
             sink.urge_cold_now();
         }
-        for (reg_id, cell, sink, cold) in to_start {
+        for (reg_id, cell, sink, cold, keys) in to_start {
             let cold_for_outcome = cold.clone();
+            // cladefs: the stream as this cell names it: of v3, its key wrapped under the cell's
+            // DEK (doc-33, board 16189), so drawn for each cell, outside the hub's lock.
+            let (target, wrapped) = match self.hub.current_stream(&keys) {
+                Ok(target) => (target.stream_epoch, Ok(target)),
+                Err(err) => (self.hub.state.lock().unwrap().stream_epoch, Err(err)),
+            };
             let fut = async move {
-                let result = cold.reactivate_shared_stream(target).await;
+                let result = match wrapped {
+                    Ok(target) => cold.reactivate_shared_stream(target).await,
+                    Err(err) => Err(Failure::from(err)),
+                };
                 ReactivationOutcome {
                     reg_id,
                     cell,
-                    target_stream: target.stream_epoch,
+                    target_stream: target,
                     sink,
                     cold: cold_for_outcome,
                     result,
@@ -2059,10 +2069,7 @@ impl SharedFastWalDriver {
                         segment,
                     )
                 };
-                self.fast_bucket
-                    .put(&key, Bytes::from(tomb), PutMode::Overwrite)
-                    .await
-                    .map(|_| ())
+                self.fast_bucket.put(&key, Bytes::from(tomb), PutMode::Overwrite).await.map(|_| ())
             };
             match outcome {
                 Ok(()) => {
@@ -2106,6 +2113,7 @@ impl SharedFastWalDriver {
             let deps: Vec<RolledDep> = closed.cell_max_epochs.into_values().collect();
             self.rolled.push(RolledSharedSegment {
                 stream_epoch: closed.stream_epoch,
+                codec: self.codec.clone(),
                 segment: closed.segment,
                 was_rolled: false,
                 any_dep_acked: false,
@@ -2374,7 +2382,7 @@ impl SharedFastWalDriver {
                         let mut uploads = Vec::new();
                         for commit in &mut commits {
                             for large in &mut commit.large_extents {
-                                let key = layout::extent(
+                                let key = reg.large_uploader.paths().extent(
                                     reg.cell,
                                     reg.wal_epoch,
                                     large.bucket_segment,
@@ -3774,7 +3782,7 @@ mod tests {
             capacity: None,
             next_sequence: seq + 1,
         });
-        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
+        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.framing());
         let seg_num = writer.add_segment(objects).unwrap();
         writer.upload(seg_num).await.unwrap();
         writer.acknowledge().await.unwrap();
@@ -5059,6 +5067,10 @@ mod tests {
     fn shared_fast_wal_dropped_batch_halts_cell_until_cold_ack() {
         struct FailOnceUploader(std::sync::atomic::AtomicBool);
         impl SharedLargeUploader for FailOnceUploader {
+            fn paths(&self) -> layout::Paths {
+                layout::Paths::FLAT
+            }
+
             fn upload_large(
                 &self,
                 _uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
@@ -5173,6 +5185,10 @@ mod tests {
     fn shared_fast_wal_isolated_large_upload_does_not_stall_inline_cell() {
         struct GatedUploader(Arc<tokio::sync::Notify>);
         impl SharedLargeUploader for GatedUploader {
+            fn paths(&self) -> layout::Paths {
+                layout::Paths::FLAT
+            }
+
             fn upload_large(
                 &self,
                 _uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
@@ -5704,6 +5720,10 @@ mod tests {
             fail_terminal: bool,
         }
         impl SharedLargeUploader for FlakyReactivator {
+            fn paths(&self) -> layout::Paths {
+                layout::Paths::FLAT
+            }
+
             fn upload_large(
                 &self,
                 _uploads: Vec<(String, u64, bucket_cell::writer::Body)>,

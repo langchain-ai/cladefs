@@ -8208,6 +8208,7 @@ mod tests {
                             host_incarnation: 2,
                             stream_epoch: 1,
                             start_seg: 0,
+                            key: None,
                         }),
                     }),
                 }))

@@ -1737,8 +1737,10 @@ impl<D: Dir> ClaimedReadOnly<D> {
             return Err(bucket_cell::Error::Diverged.into());
         }
         let mut pending_bytes = 0u64;
+        // cladefs: its objects at the keys its head's paths give its epochs (doc-33, Keys).
+        let paths = taken.head.paths;
         for (footer, number) in wal.segments() {
-            state.apply_contents(footer.segment, footer.epoch, &footer.contents);
+            state.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
             let seg_bytes = *segment_sizes
                 .get(number)
                 .with_context(|| format!("segment {number} missing verified size"))?;

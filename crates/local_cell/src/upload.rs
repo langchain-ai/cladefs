@@ -1054,7 +1054,7 @@ pub async fn inspect_cancellable<D: Dir>(
             let outcome = cancel
                 .run(crate::fast_wal::inspect_read_only(
                     &fast_bucket,
-                    cell,
+                    (cell, found.paths),
                     active,
                     &ring,
                     &mut recovered.state,
@@ -3401,7 +3401,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
-        let writer = Box::pin(Writer::holding(bucket.clone(), cell, held, None, keys, bucket_cell::writer::Open::Eager)).await?;
+        let writer = Box::pin(Writer::holding(
+            bucket.clone(),
+            cell,
+            held,
+            None,
+            keys,
+            bucket_cell::writer::Open::Eager,
+        ))
+        .await?;
         Box::pin(self.opened(writer, recovering, options, (bucket, placement), false)).await
     }
 
@@ -3483,7 +3491,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if head.fast_wal.is_some() && !zonal {
             let held = lifecycle::create_taken(&**bucket, cell, head).await?;
             kms.refill(cell);
-            let writer = Writer::holding(bucket.clone(), cell, held, None, keys, bucket_cell::writer::Open::Eager).await?;
+            let writer = Writer::holding(
+                bucket.clone(),
+                cell,
+                held,
+                None,
+                keys,
+                bucket_cell::writer::Open::Eager,
+            )
+            .await?;
             let opened = self.opened(writer, recovering, options, (bucket, placement), false);
             return Box::pin(opened).await.map(Some).map(Started::Writer);
         }
@@ -3801,7 +3817,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             freed: None,
         };
         let keys = unborn.keys.clone();
-        let writer = Writer::holding(bucket.clone(), cell, held, Some(before), keys, bucket_cell::writer::Open::Eager).await?;
+        let writer = Writer::holding(
+            bucket.clone(),
+            cell,
+            held,
+            Some(before),
+            keys,
+            bucket_cell::writer::Open::Eager,
+        )
+        .await?;
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
         // cladefs: a cell made at the Fast WAL level (doc-33): its first state names its WAL,
         // counted by a GET of the record, which a take since fails; then its zonal made record
@@ -3853,7 +3877,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 continue;
             };
             let record = layout::Record::decode(cell, &found.bytes)?;
-            let made = Head::joined(cell, record, None)?;
+            let layout::Joined::Head(made) = Head::joined(cell, record, None)? else {
+                return Err(bucket_cell::Error::Corrupt(format!(
+                    "{cell}: its zonal made record past itself"
+                ))
+                .into());
+            };
             let wal =
                 bucket_cell::layout::ActiveWal { epoch: made.epoch, bucket: url, shared: None };
             return Ok(Some((made, wal, zonal)));

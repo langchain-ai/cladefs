@@ -249,7 +249,7 @@ pub const SEGMENTS: &str = "seg/";
 pub const CHECKPOINTS: &str = "ckpt/";
 /// cladefs: under a cell's prefix in a zonal bucket, its zonal made record ([`made`], doc-33).
 const MADE: &str = "made";
-/// cladefs: under a format-39 cell's prefix, its epochs' paths ([`epoch_prefix`], doc-33).
+/// cladefs: under a format-39 cell's prefix, its epochs' paths ([`Paths`], doc-33).
 const EPOCHS: &str = extent_frame::segment::EPOCHS;
 /// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
 /// ([`shared_wal`], `storage` v5).
@@ -441,48 +441,17 @@ impl Keys for Paths {
 /// cladefs: root prefix of host-shared multi-cell fast WAL streams (`hosts/`, `storage` v5).
 pub const SHARED_WAL_HOSTS_PREFIX: &str = HOSTS;
 
-/// cladefs: under a cell's prefix, a format-39 cell's objects of one epoch (doc-33, Layout: Keys):
-/// `<C>e/<epoch>/`.
-pub fn epoch_prefix(cell: CellId, epoch: u64) -> String {
-    format!("{}{EPOCHS}{}/", cell.prefix(), Padded(epoch))
-}
-
-/// cladefs: fast WAL segment `segment` of a format-39 cell's writer of `epoch` (doc-33, Layout:
-/// Keys): `<C>e/<epoch>/wal/<segment>`, every object of an epoch under one path, as S3 Express
-/// directory buckets and GCS Rapid buckets list them.
-pub fn epoch_wal(cell: CellId, epoch: u64, segment: u64) -> String {
-    format!("{}{WAL}{}", epoch_prefix(cell, epoch), Padded(segment))
-}
-
 /// cladefs: the prefixes, each ending in `/`, under which `cell`'s per-cell fast WAL segments are
-/// in a zonal bucket, of either format's keys ([`wal`], [`epoch_wal`]): what a listing of them
+/// in a zonal bucket, of either layout's keys ([`flat::wal`], [`Keys::wal`]): what a listing of them
 /// lists, its order unrelied on.
 pub fn wal_prefixes(cell: CellId) -> [String; 2] {
-    [wal_prefix(cell), format!("{}{EPOCHS}", cell.prefix())]
-}
-
-/// cladefs: which keys a per-cell fast WAL is at: format 38's ([`wal`]) or 39's ([`epoch_wal`]),
-/// as its writer's cell's format says (doc-33, Layout: Keys).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WalKeys {
-    Cell,
-    Epoch,
-}
-
-impl WalKeys {
-    /// Segment `segment` of `cell`'s WAL of `epoch`.
-    pub fn key(self, cell: CellId, epoch: u64, segment: u64) -> String {
-        match self {
-            Self::Cell => wal(cell, epoch, segment),
-            Self::Epoch => epoch_wal(cell, epoch, segment),
-        }
-    }
+    [flat::wal_prefix(cell), format!("{}{EPOCHS}", cell.prefix())]
 }
 
 /// cladefs: `cell`'s zonal made record (doc-33, "Cells made off the bucket path", board 16305): in
 /// the appendable zonal bucket of its maker's fast WAL, created once, before its cold record, holding
 /// its taking record's bytes unchanged ([`Record::encode`]), so that a cell made at the Fast WAL
-/// level outlives its host; its epoch's WAL is the per-cell one of that bucket ([`wal`]). Deleted
+/// level outlives its host; its epoch's WAL is the per-cell one of that bucket ([`Keys::wal`]). Deleted
 /// once its cold record and a state naming that WAL exist.
 pub fn made(cell: CellId) -> String {
     format!("{}{MADE}", cell.prefix())
