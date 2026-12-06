@@ -560,6 +560,17 @@ pub async fn collect_with_own(
     Collector::new().collect_with_own(bucket, Some(own), holder).await
 }
 
+// The process's count, every simulated host's together, as a process's metrics are.
+static FORKING_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// cladefs: the passes of this process's collectors that, holding their cell's lease, read its head
+/// as a fork's child being made, live (`Made::Forking`): what tells a simulation its passes met
+/// cells being made (board 14567, the madsim world's
+/// `one_cell_passes_needs_one_over_a_cell_being_made`).
+pub fn forking_passes() -> u64 {
+    FORKING_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// cladefs: one pass of the collector over `cell`, as `holder`, which must differ from every other
 /// pass's over the cell: of a collector of its own, which remembers nothing of it; tests', as
 /// [`collect`] is.
@@ -2941,6 +2952,15 @@ impl Remembered {
         live: &mut Live,
         writes: Writes,
     ) -> Result<(), Error> {
+        // A pass holding its cell's lease, as only one that writes does: no dry run (hotbed review
+        // 777).
+        if matches!(writes, Writes::Some)
+            && record.as_ref().is_some_and(|head| {
+                !head.deleted() && matches!(head.made, crate::record::Made::Forking { .. })
+            })
+        {
+            FORKING_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if rules().collector_abandons {
             abandon(bucket, cell, record, writes).await?;
         }

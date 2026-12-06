@@ -644,28 +644,22 @@ leaks!(dying_collectors_needs_retirements_marked, retirements_marked, COLLECTOR_
 // creates held to find it).
 needs!(dying_collectors_needs_the_wal_epoch, protect_wal_epoch, COLLECTOR_DIES_FAST_WAL);
 
-/// What a seed's process of [`relocations_needs_a_round_that_relocates`] says on its standard
-/// output before the relocation rounds its writers committed, on a line.
-const RELOCATED: &str = "cladefs-madsim-collector relocated: ";
+/// What a seed's process of a reaching search ([`reached`]) says on its standard output before how
+/// many times it reached its case, on a line.
+const REACHED: &str = "cladefs-madsim-collector reached: ";
 
-/// cladefs: board 14568, from local_cell::sim's `relocations_keep_what_recoveries_need`: some seed
-/// of [`COLLECTOR_DIES`] relocates, its writers' rounds (doc-27) copying out of what frees left
-/// sparse while collectors die midway and committing the moves, durably
-/// (`local_cell::relocations_committed`), and keeps what is live, as
-/// [`collectors_killed_midway_keep_what_is_live`] checks; were no seed to relocate, that would
-/// check nothing of relocations and pass. A seed that loses what it was told fails it too, as does
-/// one that runs past its time, every rule on: a run that never ends. Each
-/// seed a process of its own, as the rules' searches' are ([`crate::searched`]), and run once, as
-/// they are (`_needs_`). Its writers commit in bursts, segments of several blocks, which frees
-/// leave sparse (`Told::bursts`); seed 802 is the first that relocates (2026-12-06).
-#[test]
-fn relocations_needs_a_round_that_relocates() {
-    let name = crate::test_path(module_path!(), "relocations_needs_a_round_that_relocates");
+/// cladefs: the search `name` that some seed of `profile` reaches its case, `count` times it did
+/// since its process began, and keeps what is live: were none to reach it, the profile's tests
+/// would check nothing of it and pass. A seed that loses what it was told fails it, as does one
+/// that runs past its time, every rule on: a run that never ends. Each seed a process of its own,
+/// as the rules' searches' are ([`crate::searched`]), and run once, as they are (`_needs_`).
+fn reached(name: &str, profile: Profile, count: fn() -> u64) {
+    let name = crate::test_path(module_path!(), name);
     if let Ok(seed) = std::env::var(crate::SEARCH_SEED) {
         let seed = seed.parse().expect("a search's seed is a number");
         let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-        match runtime.block_on(crate::attrition(COLLECTOR_DIES)) {
-            Ok(()) => println!("{RELOCATED}{}", local_cell::relocations_committed()),
+        match runtime.block_on(crate::attrition(profile)) {
+            Ok(()) => println!("{REACHED}{}", count()),
             Err(lost) => println!("{}{lost}", crate::LOST),
         }
         return;
@@ -677,14 +671,44 @@ fn relocations_needs_a_round_that_relocates() {
         if let Some((_, lost)) = said.split_once(crate::LOST) {
             panic!("seed {seed}: {}", lost.lines().next().unwrap_or_default());
         }
-        let rounds: u64 = said
-            .split_once(RELOCATED)
+        let times: u64 = said
+            .split_once(REACHED)
             .and_then(|(_, line)| line.lines().next()?.trim().parse().ok())
-            .unwrap_or_else(|| panic!("seed {seed} said nothing of what it relocated: {said}"));
-        if rounds > 0 {
-            eprintln!("seed {seed} committed {rounds} relocation rounds");
+            .unwrap_or_else(|| panic!("seed {seed} said nothing of what it reached: {said}"));
+        if times > 0 {
+            eprintln!("seed {seed} reached it {times} times");
             return;
         }
     }
-    panic!("no seed of {SEARCHED} of {COLLECTOR_DIES:?} relocated anything");
+    panic!("no seed of {SEARCHED} of {profile:?} reached what {name} searches for");
+}
+
+/// cladefs: board 14568, from local_cell::sim's `relocations_keep_what_recoveries_need`: some seed
+/// of [`COLLECTOR_DIES`] relocates, its writers' rounds (doc-27) copying out of what frees left
+/// sparse while collectors die midway and committing the moves, durably
+/// (`local_cell::relocations_committed`), and keeps what is live, as
+/// [`collectors_killed_midway_keep_what_is_live`] checks ([`reached`]). Its writers commit in
+/// bursts, segments of several blocks, which frees leave sparse (`Told::bursts`); seed 802 is the
+/// first that relocates (2026-12-06).
+#[test]
+fn relocations_needs_a_round_that_relocates() {
+    reached(
+        "relocations_needs_a_round_that_relocates",
+        COLLECTOR_DIES,
+        local_cell::relocations_committed,
+    );
+}
+
+/// cladefs: board 14567, from local_cell::sim's `passes_over_cells_being_made` (`fresh_cells`,
+/// TASK-395.4): some seed of [`COLLECTOR_DIES_FORKING`] has a pass of the collector's, holding its
+/// cell's lease, read the cell's head as a fork's child being made, live
+/// (`bucket_cell::collector::forking_passes`, hotbed review 775), and keeps what is live, as
+/// [`collectors_killed_midway_leave_no_forks_behind`] checks ([`reached`]).
+#[test]
+fn one_cell_passes_needs_one_over_a_cell_being_made() {
+    reached(
+        "one_cell_passes_needs_one_over_a_cell_being_made",
+        COLLECTOR_DIES_FORKING,
+        bucket_cell::collector::forking_passes,
+    );
 }

@@ -471,14 +471,6 @@ fn fresh_cells() -> Profile {
     profile
 }
 
-// cladefs: a pass over a child's cell begun before the child's head (TASK-395.4): every restore is
-// to a cell of its own here. A cell's one head says whether it lives (TASK-515), so a pass reading
-// none finds no writer's objects to lose; what the rule `candidates_first` keeps, a child's head
-// made after the pass read none, the simulation finds no seed for, nor does a cell's own writer
-// lose anything without it, the head's epoch keeping what it may yet name: specs/bucket's
-// NoCandidatesFirst shows it needed.
-test_holds!(passes_over_cells_being_made, fresh_cells);
-
 /// Case 4: takeovers while the writer before is still uploading. Case 9: a stale writer
 /// recreating what the collector deleted.
 fn takeovers() -> Profile {
