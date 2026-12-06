@@ -1443,9 +1443,23 @@ fn fast_wal_refused_without_bucket_and_on_invalid_combinations() {
     }
 }
 
-/// doc-29: Fast WAL cells created, written, stated, and taken through the control API.
+/// doc-29: Fast WAL cells created, written, stated, and taken through the control API, in a
+/// bucket at storage 5 (layout 38), whose host-shared stream is fast WAL v2 (`CFWAL002`).
 #[test]
 fn cells_are_made_fast_wal_through_the_control_api() {
+    fast_wal_cells_through_the_control_api(bucket_cell::layout::STORAGE_SHARED_FAST_WAL);
+}
+
+/// [`cells_are_made_fast_wal_through_the_control_api`] in a bucket at storage 6 (layout 39), whose
+/// host-shared stream is fast WAL v3 (`CFWAL003`, doc-33, Fast WAL v3: Gating).
+#[test]
+fn cells_are_made_fast_wal_through_the_control_api_at_layout_39() {
+    fast_wal_cells_through_the_control_api(bucket_cell::layout::STORAGE_EPOCH_STATES);
+}
+
+/// Fast WAL cells created, written, stated, and taken through the control API, in a bucket
+/// formatted at `storage`.
+fn fast_wal_cells_through_the_control_api(storage: u32) {
     let dir = tempfile::tempdir().unwrap();
     let cold_dir = dir.path().join("cold-store");
     let fast_wal_dir = dir.path().join("fast-wal-store");
@@ -1453,6 +1467,29 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     std::fs::create_dir_all(&fast_wal_dir).unwrap();
     let cold_url = format!("file://{}", cold_dir.display());
     let fast_wal_url = format!("file://{}", fast_wal_dir.display());
+    // The bucket's gates, written before any host formats it: its storage `storage`.
+    let gates = bucket_cell::gates::Gates {
+        storage,
+        removed_fxfs: bucket_cell::gates::Gates::current().removed_fxfs,
+    };
+    let cold = bucket_cell::object_bucket::ObjectBucket::from_url(&cold_url).unwrap();
+    let formats = bucket_cell::Bucket::put(
+        &cold,
+        bucket_cell::layout::FORMATS,
+        gates.encode().into(),
+        bucket_cell::bucket::PutMode::Create,
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(formats).unwrap();
+    let (stream_magic, stream_header) = match storage >= bucket_cell::layout::STORAGE_EPOCH_STATES {
+        true => (
+            local_cell::fast_wal_shared::SHARED_V3_HEADER_MAGIC,
+            local_cell::fast_wal_shared::SHARED_V3_HEADER_LEN,
+        ),
+        false => (
+            local_cell::fast_wal_shared::SHARED_HEADER_MAGIC,
+            local_cell::fast_wal_shared::SHARED_HEADER_LEN,
+        ),
+    };
     // SAFETY: nextest runs each test in a process of its own.
     unsafe {
         std::env::set_var("CLADEFSD_BUCKET", &cold_url);
@@ -1649,7 +1686,8 @@ fn cells_are_made_fast_wal_through_the_control_api() {
         "cold upload was paused, so cold head must still have 0 uploaded segments"
     );
 
-    // Verify a storage v5 host-shared fast WAL segment (`CFWAL002`) was written before return.
+    // Verify a host-shared fast WAL segment of the bucket's storage (`CFWAL002` at 5, `CFWAL003`
+    // at 6) was written before return.
     let shared_wal_segments = |root: &std::path::Path| -> Vec<(std::path::PathBuf, u64)> {
         let mut out = Vec::new();
         let mut stack = vec![root.join(bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)];
@@ -1677,12 +1715,10 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     let snap_segments = shared_wal_segments(&wal_snap);
     assert!(
         snap_segments.iter().any(|(path, len)| {
-            *len > local_cell::fast_wal_shared::SHARED_HEADER_LEN as u64
-                && std::fs::read(path)
-                    .unwrap()
-                    .starts_with(&local_cell::fast_wal_shared::SHARED_HEADER_MAGIC)
+            *len > stream_header as u64 && std::fs::read(path).unwrap().starts_with(&stream_magic)
         }),
-        "shared fast WAL snapshot {snap_segments:?} must hold a CFWAL002 header + committed record"
+        "shared fast WAL snapshot {snap_segments:?} must hold a {} header + committed record",
+        String::from_utf8_lossy(&stream_magic)
     );
 
     drop(test_guards);

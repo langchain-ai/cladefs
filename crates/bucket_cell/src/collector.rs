@@ -8138,7 +8138,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         /// Wrapper around a fast bucket that creates `cell`'s live head in `cold` the first time
-        /// `list(wal_prefix)` is called, reproducing the #3064 absent-head-to-live race.
+        /// a prefix under `wal_prefix`, the cell's, is listed, reproducing the #3064
+        /// absent-head-to-live race.
         struct RaceOnFastList {
             fast: Arc<ObjectBucket>,
             cold: Arc<ObjectBucket>,
@@ -8174,7 +8175,10 @@ mod tests {
                 prefix: &str,
             ) -> impl std::future::Future<Output = Result<Vec<Meta>, bucket::Error>> + Send
             {
-                let trigger = prefix == self.wal_prefix && !self.fired.swap(true, Ordering::AcqRel);
+                // The first listing of the cell's WAL, of whichever of its prefixes: a sweep lists
+                // format 38's `<C>wal/` and 39's `<C>e/` (doc-33, Keys; `layout::wal_prefixes`).
+                let trigger = prefix.starts_with(&self.wal_prefix)
+                    && !self.fired.swap(true, Ordering::AcqRel);
                 let cold = self.cold.clone();
                 let cell = self.cell;
                 let fast = self.fast.clone();

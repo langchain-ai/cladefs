@@ -940,12 +940,14 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
     use bucket_cell::record::Made;
     use cladefs_wasm::validate_head_transition;
 
-    let bucket = Arc::new(Direct(SimBucket::new()));
-    let master = MasterKeys::parse(MASTER_HEX, "test").unwrap();
+    // cladefs: at storage 5 (layout 38), whose heads the browser client makes and swaps: from 6
+    // on it makes no cell (board 16391), and a record's CAS keeps its keys as a head's swap does
+    // (doc-33, Readers: "each record CAS as today").
+    let (bucket, master) = init_bucket();
     let kms = GatewayBucketKms::new(bucket.clone(), master);
     let parent_cell = CellId { tenant: 42, id: (1u64 << 48) | 16167 };
     let child_cell = CellId { tenant: 42, id: (1u64 << 48) | 16168 };
-    let formats_bytes = bucket_cell::gates::Gates::current().encode();
+    let formats_bytes = block_on(bucket.get(layout::FORMATS)).unwrap().bytes;
 
     // Create a keyed parent cell and fork a keyed child cell so `child_head` has `owner`, `keks`,
     // `deks`, and `inherited`.

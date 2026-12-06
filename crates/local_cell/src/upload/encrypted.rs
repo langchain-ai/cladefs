@@ -62,6 +62,15 @@ impl World {
         local.create(TENANT).unwrap();
         World { _kms: Some(dir), ..World::with_kms(local) }
     }
+
+    /// [`World::new`], its bucket's hosts gated at `storage`: 5's cells of layout 38, whose heads
+    /// hold their progress; 6's of 39, whose records hold none (doc-33).
+    fn at(storage: u32) -> Self {
+        let world = World::new();
+        let ratchet = bucket_cell::testing::ratchet_at(storage);
+        let bucket = ObjectBucket::new(world.objects.clone(), "").with_ratchet(ratchet).unrouted();
+        World { bucket: Arc::new(bucket), ..world }
+    }
 }
 
 impl<K: Kms> World<K> {
@@ -1507,10 +1516,25 @@ async fn shredded_tenants_leave_none_of_their_cells_readable_on_any_host() {
 /// cell reads on, there and afresh. The collector passes over it, holding no key, not failing
 /// (doc-27). The cell's object as it was before, put back, as a bucket
 /// keeping non-current versions would let someone do, opens the cell again: why a cell's
-/// shredding needs non-current versions of its object expired, or versioning off.
+/// shredding needs non-current versions of its object expired, or versioning off. At storage 5,
+/// the cell's head of layout 38, which the collector recovers as live.
 #[tokio::test(flavor = "multi_thread")]
 async fn shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_readable() {
-    let world = World::new();
+    shredded_cells_at(layout::STORAGE_SHARED_FAST_WAL).await;
+}
+
+/// [`shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_readable`] at storage 6,
+/// the cell's head a taking record of layout 39: the collector's pass takes a shredded record for a
+/// terminal cell's (doc-33, Collector: "Terminal cells (`FINAL` or `shredded`)"), deleting all of
+/// it the record does not name live, so that its record put back as it was opens nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn shredded_cells_of_layout_39_are_collected() {
+    shredded_cells_at(layout::STORAGE_EPOCH_STATES).await;
+}
+
+/// A cell shredded, of a bucket at `storage` ([`World::at`]), and the tenant's other cell.
+async fn shredded_cells_at(storage: u32) {
+    let world = World::at(storage);
     let (writer, reader) = (world.host(5), world.host(6));
     let ours = test_cell(7);
     let sibling = CellId { tenant: TENANT, id: 8 };
@@ -1579,12 +1603,20 @@ async fn shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_read
     let report = collector.collect_cell(&*world.bucket, ours, 0x51).await.unwrap();
     assert_eq!(report.skipped, 0, "{report:?}");
 
-    // Its object as it was before, put back: the cell opens.
+    // Its object as it was before, put back: of 38, the cell opens; of 39, the pass collected what
+    // its record's states named, a terminal cell's (doc-33, Collector), and nothing opens.
     for (key, bytes) in slots.iter().zip(before) {
         world.put(key, bytes).await;
     }
     let host = world.host(8);
-    let (open_cell, _uploader) = open_on(&world, &host, &dirs[0].crash(0)).await.unwrap();
+    let opened = open_on(&world, &host, &dirs[0].crash(0)).await;
+    if storage >= layout::STORAGE_EPOCH_STATES {
+        assert!(report.deleted > 0, "{report:?}");
+        let refused = opened.map(drop).unwrap_err();
+        assert!(matches!(refused, Failure::Bucket(bucket_cell::Error::Lost(_))), "{refused:?}");
+        return;
+    }
+    let (open_cell, _uploader) = opened.unwrap();
     assert_eq!(read(&world, &host, &open_cell, *ours_extent, 4096).await, Ok(noise(7, 4096)));
 }
 

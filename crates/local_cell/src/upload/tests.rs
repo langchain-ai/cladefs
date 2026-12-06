@@ -758,31 +758,14 @@ async fn uploaders_whose_progress_a_panic_poisoned_fail_and_stop() {
 /// store takes it, however fast the cell commits: a guest waiting for each commit's upload,
 /// then one closing segment after segment. Each swap names all uploaded since the last, the
 /// uploads going on as it waits; the cell refuses no write of the head. doc-27 step 4 (board
-/// 6220's AC #2): the head one object, swapped about once a second, as often as GCS takes it.
+/// 6220's AC #2): the head one object, swapped about once a second, as often as GCS takes it. Of
+/// layout 38 (storage 5), whose heads are swapped; 39's commits swap none
+/// (`commits_wait_for_no_head_on_gcs`).
 #[tokio::test(flavor = "multi_thread")]
 async fn heads_are_swapped_as_fast_as_gcs_takes_them() {
-    use bucket_cell::faults::{Fault, Faults, Faulty};
     use bucket_cell::object_bucket::Request;
-    let host = Runtime {
-        handle: tokio::runtime::Handle::current(),
-        uploads: Budget::new(Limits::UNBOUNDED),
-        keys: bucket_cell::keys::testing::host(),
-    };
     let second = Duration::from_secs(1);
-    let faults = Faults::new(Duration::ZERO, None);
-    faults.set(Fault { rewrite_every: second, ..Fault::default() });
-    let gcs = Faulty::new(Arc::new(object_store::memory::InMemory::new()), faults);
-    let bucket = Arc::new(ObjectBucket::new(Arc::new(gcs), "").rewriting_every(second).unrouted());
-    let dir = MemDir::new();
-    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
-    LocalCell::make(&dir, description, Some("memory:///gcs"), None).unwrap();
-    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let recovering = LocalCell::recover_unmade(dir).unwrap();
-    let (cell, uploader) =
-        open(recovering, crate::Options::default(), bucket.clone(), (1, Options::default()), &host)
-            .await
-            .unwrap();
-    cell.made().unwrap();
+    let (bucket, cell, uploader) = on_gcs(layout::STORAGE_SHARED_FAST_WAL, second).await;
     // Its updates from now on: the head's swaps, the bucket's probe and the taking done.
     let updates = || bucket.stats().requests(Request::Update);
     let opened = updates();
@@ -826,6 +809,66 @@ async fn heads_are_swapped_as_fast_as_gcs_takes_them() {
     let state = bucket_cell::recover(&*bucket, CELL, None).await.unwrap().state;
     let sequences: Vec<u64> = state.extents.keys().map(|extent| extent.sequence).collect();
     assert_eq!(sequences, (1..=last).collect::<Vec<_>>());
+}
+
+/// doc-33 (Costs: "Uploaded commit, GCS | PUT, GET"; "Writes of a hot object | none"): of layout
+/// 39 (storage 6), on the bucket of GCS's object store [`heads_are_swapped_as_fast_as_gcs_takes_them`]
+/// commits on, a commit's upload is acknowledged by a GET of the cell's record, which no commit
+/// writes: none waits for the head's next write, however fast the guest syncs.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_wait_for_no_head_on_gcs() {
+    use bucket_cell::object_bucket::Request;
+    let second = Duration::from_secs(1);
+    let (bucket, cell, uploader) = on_gcs(layout::STORAGE_EPOCH_STATES, second).await;
+    let updates = || bucket.stats().requests(Request::Update);
+    let opened = updates();
+    let mut waits = Vec::new();
+    for sequence in 1..=20 {
+        cell.write(ExtentId::new(CELL.id, sequence), 0, &[sequence as u8; 4096]).await.unwrap();
+        cell.commit(None).await.unwrap();
+        let waiting = std::time::Instant::now();
+        uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+        waits.push(waiting.elapsed());
+    }
+    assert_eq!(updates() - opened, 0, "writes of the record by commits");
+    let longest = waits.iter().max().unwrap();
+    assert!(*longest < second / 2, "a commit waited {longest:?}: {waits:?}");
+    drop(uploader);
+    let state = bucket_cell::recover(&*bucket, CELL, None).await.unwrap().state;
+    let sequences: Vec<u64> = state.extents.keys().map(|extent| extent.sequence).collect();
+    assert_eq!(sequences, (1..=20).collect::<Vec<_>>());
+}
+
+/// [`CELL`] made and opened on a bucket of GCS's object store, which takes a write of an object
+/// once every `spacing`, its hosts gated at `storage`: the bucket, the cell, and its uploader.
+async fn on_gcs(
+    storage: u32,
+    spacing: Duration,
+) -> (Arc<RoutedBucket>, Arc<LocalCell<MemDir>>, Uploader<MemDir>) {
+    use bucket_cell::faults::{Fault, Faults, Faulty};
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let faults = Faults::new(Duration::ZERO, None);
+    faults.set(Fault { rewrite_every: spacing, ..Fault::default() });
+    let gcs = Faulty::new(Arc::new(object_store::memory::InMemory::new()), faults);
+    let ratchet = bucket_cell::testing::ratchet_at(storage);
+    let bucket =
+        ObjectBucket::new(Arc::new(gcs), "").rewriting_every(spacing).with_ratchet(ratchet);
+    let bucket = Arc::new(bucket.unrouted());
+    let dir = MemDir::new();
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///gcs"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = LocalCell::recover_unmade(dir).unwrap();
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), (1, Options::default()), &host)
+            .await
+            .unwrap();
+    cell.made().unwrap();
+    (bucket, cell, uploader)
 }
 
 /// TASK-79.19: a gather takes no more of the segments the cell closed than may upload at once,
