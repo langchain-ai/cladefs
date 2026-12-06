@@ -264,7 +264,7 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
 - **Fast WAL.** As Ordered, and the record's bytes are appended to the fast WAL as the cell's first
   commit (one zonal append, ~2-3 ms) before the call returns: a cell told made survives the host.
   A taker of a cell with no cold record finds it in the zonal record (`<C>made`, create-only, in the
-  allowed fast bucket), then creates the cold record itself, at its own epoch, create-if-absent,
+  allowed fast bucket; its format, the taking record's bytes unchanged, approved by the user in conversation, 2026-12-06), then creates the cold record itself, at its own epoch, create-if-absent,
   and goes on as any take, fencing and replaying epoch 1's WAL. The maker's background create then
   finds the key taken, and its writer is fenced as by any take (its GETs see the taker's epoch).
 - **ForkCell of a version.** The child is made as above, its writer recovering the parent's state
@@ -450,7 +450,7 @@ they already list.
 
 ## Fast WAL v3: an authenticated host-shared stream (board 16189)
 
-Folded into storage 6 (the user's decision, 2026-12-05); **its format awaits the user's approval.**
+Folded into storage 6 (the user's decision, 2026-12-05); **its format approved by the user in conversation, 2026-12-06.**
 Review 624 (#3932, #3933) on the host-shared stream (fast WAL v2, `CFWAL002`): recovery filters a
 batch's entries by `(tenant, cell, cell_epoch)` read in the clear before it verifies anything, so a
 flipped bit skips a durable commit silently; the rolled marker `CFWS` carries no authenticator, the
