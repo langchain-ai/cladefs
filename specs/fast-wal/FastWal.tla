@@ -13,9 +13,10 @@
 (* What is modelled, per doc-29:                                           *)
 (*                                                                         *)
 (* - The cold regional bucket holds the cell's taking record (`rec`,      *)
-(*   doc-33: epoch, the epoch opened last, and the history of the epochs   *)
-(*   closed before it), each epoch's state (`states`: its active fast-WAL  *)
-(*   epoch), each epoch's cold segments (`cold`, landing whenever, though  *)
+(*   doc-33: its epoch), each epoch's state (`states`: its active fast-WAL *)
+(*   epoch and the history of the epochs closed before it; the newest      *)
+(*   epoch with one is the opened one), each epoch's cold segments (`cold`, *)
+(*   landing whenever, though                                              *)
 (*   their writer has gone: `coldIF`), and large extents (`coldExt`:       *)
 (*   extents >= threshold uploaded directly to the cold bucket so they     *)
 (*   never traverse or bloat the fast zonal bucket).                       *)
@@ -39,8 +40,9 @@
 (*   WAL (walking past `rolled` segments and appending `fence` at the      *)
 (*   open/empty segment); replays its commits past the frozen end         *)
 (*   (copying any unacked large extents to the new epoch), flushed as the *)
-(*   taker's own cold segments; then its first state, naming its own WAL, *)
-(*   and the record swapped open, F closed at the frozen end (`Activate`). *)
+(*   taker's own cold segments; then its first state, naming its own WAL *)
+(*   and F closed at the frozen end, open once it landed and a GET finds   *)
+(*   the claim its own (`Activate`; no open swap, 2026-12-05).             *)
 (* - Failures: compute hosts can crash at any point (`CrashHost`), losing  *)
 (*   all in-memory and local disk state; in-flight network requests from   *)
 (*   zombie or crashed writers remain in `inFlight` and may arrive late.   *)
@@ -58,9 +60,9 @@
 (* - rollBeforeLimit: writer stops appending batches to `seg` while at     *)
 (*   least one part slot remains for `rolled` or `fence`                   *)
 (*   (NoRollBeforeLimit).                                                  *)
-(* - keepOldWalInHead: `Take` leaves the record's epoch opened at F, whose *)
-(*   state names the old WAL, until `Activate` (ClearWalOnTake: the claim  *)
-(*   opens the taker's epoch at once).                                     *)
+(* - keepOldWalInHead: `Take` leaves F the epoch opened, its state naming *)
+(*   the old WAL, until the taker's own state lands in `Activate`          *)
+(*   (ClearWalOnTake: the claim writes the taker's state at once).         *)
 (* - activateAfterFlush: the take's first state and open come only after   *)
 (*   the old WAL's commits are flushed cold (ActivateBeforeFlush).         *)
 (* - frozenEnd: the replay deduplicates against F's end frozen before the  *)
@@ -176,10 +178,11 @@ NoSes == [
 ]
 
 VARIABLES
-    rec,        \* the taking record in the cold regional bucket (doc-33): [epoch, opened,
-                \* closed]: closed the history of the epochs closed before opened, each [c, x]: a
+    rec,        \* the taking record in the cold regional bucket (doc-33): [epoch, opened]: opened
+                \* set by a cell's first claim alone (no open swap: the user's decision, 2026-12-05)
+    states,     \* the epochs' states landed: [ep, wal, closed], each epoch's first, naming its
+                \* active WAL and the history of the epochs closed before it, each [c, x]: a
                 \* commit, and the epoch whose cold key holds its large extent, if it has one
-    states,     \* the epochs' states landed: [ep, wal], each epoch's first, naming its active WAL
     cold,       \* cold[ep]: the commits writer ep's cold segments landed, in order
     coldIF,     \* the cold PUTs in flight: [ep, ids], landing whenever, though their writer has gone
     lateCold,   \* whether a cold PUT landed after a later take claimed its cell (ReachesLateCold)
@@ -213,26 +216,30 @@ IdsOf(hist) == [i \in 1..Len(hist) |-> hist[i].c]
 \* The history of epoch F's cold segments landed, each its large extent under F's key.
 ColdOf(F) == IF F = 0 THEN <<>> ELSE [i \in 1..Len(cold[F]) |-> [c |-> cold[F][i], x |-> F]]
 
-\* The cell as a reader of the record finds it: the epochs closed, then the opened epoch's cold
+\* The epoch opened last: the newest epoch with a state; with none, the record's `opened`.
+OpenedEp == IF states = {} THEN rec.opened
+            ELSE (CHOOSE x \in states : \A y \in states : x.ep >= y.ep).ep
+StateOfEp(e) == LET S == {x \in states : x.ep = e} IN
+                IF S = {} THEN [ep |-> e, wal |-> 0, closed |-> <<>>] ELSE CHOOSE x \in S : TRUE
+
+\* The cell as a reader finds it: the epochs its newest state closed, then the opened epoch's cold
 \* segments landed; the opened epoch's active WAL, as its state names it (0: none).
-View == rec.closed \o ColdOf(rec.opened)
-ActiveWal ==
-    LET S == {x \in states : x.ep = rec.opened} IN
-    IF S = {} THEN 0 ELSE (CHOOSE x \in S : TRUE).wal
+View == StateOfEp(OpenedEp).closed \o ColdOf(OpenedEp)
+ActiveWal == StateOfEp(OpenedEp).wal
 
 \* The large extents the cell's history names, at the keys holding them.
 NamedExt == {[ep |-> v.x, c |-> v.c] : v \in {v \in Range(View) : v.c \in large}}
 
 TypeOK ==
     /\ rec.epoch \in 0..MaxTakes
-    /\ rec.opened \in 0..MaxTakes
+    /\ OpenedEp \in 0..MaxTakes
     /\ \A h \in Hosts : ses[h].st \in {"none", "freezing", "fencing", "recovering", "activating",
                                        "serving"}
     /\ told \subseteq Ids
     /\ large \subseteq Ids
 
 Init ==
-    /\ rec = [epoch |-> 0, opened |-> 0, closed |-> <<>>]
+    /\ rec = [epoch |-> 0, opened |-> 0]
     /\ states = {}
     /\ cold = [ep \in Epochs |-> <<>>]
     /\ coldIF = {}
@@ -253,22 +260,23 @@ Init ==
 (***************************************************************************)
 
 \* A compute host claims the cell's record, the next epoch, by a conditional swap. By
-\* keepOldWalInHead, the epoch opened stays F, whose state names the old WAL, until Activate; a
-\* cell no take opened opens in the claim.
+\* keepOldWalInHead, the epoch opened stays F, whose state names the old WAL, until the taker's
+\* own state lands (Activate); without, the claim writes a state of the taker's at once, naming its
+\* own WAL. A cell no take opened opens in the claim (its record's `opened`).
 Take(h) ==
     LET e == rec.epoch + 1
-        F == rec.opened
+        F == OpenedEp
         fresh == F = 0
     IN
     /\ ses[h].st = "none"
     /\ e <= MaxTakes
-    /\ rec' = [rec EXCEPT !.epoch = e,
-                          !.opened = IF fresh \/ ~R("keepOldWalInHead") THEN e ELSE F]
+    /\ rec' = [rec EXCEPT !.epoch = e, !.opened = IF fresh THEN e ELSE @]
+    /\ states' = IF fresh \/ R("keepOldWalInHead") THEN states
+                 ELSE states \cup {[ep |-> e, wal |-> e, closed |-> StateOfEp(F).closed]}
     /\ ses' = [ses EXCEPT ![h] =
         IF fresh THEN [NoSes EXCEPT !.st = "activating", !.ep = e]
         ELSE [NoSes EXCEPT !.st = "freezing", !.ep = e, !.from = F]]
-    /\ UNCHANGED <<states, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next,
-                   crashes>>
+    /\ UNCHANGED <<coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next, crashes>>
 
 \* The take freezes where F ends, once (frozenEnd, review 625): the history closed, then F's cold
 \* segments landed; and F's active WAL, as F's state names it. Then it fences that WAL. By
@@ -278,7 +286,7 @@ Freeze(h) ==
         F == s.from
         S == {x \in states : x.ep = F}
         old == IF S = {} THEN 0 ELSE (CHOOSE x \in S : TRUE).wal
-        base == rec.closed \o ColdOf(F)
+        base == StateOfEp(F).closed \o ColdOf(F)
     IN
     /\ s.st = "freezing"
     /\ ses' = [ses EXCEPT ![h] =
@@ -348,27 +356,29 @@ RecoverAndFlush(h) ==
     /\ UNCHANGED <<rec, states, coldIF, lateCold, walObj, inFlight, doneReqs, told, large, pred,
                    next, crashes>>
 
-\* Taker h writes its first state, naming its own WAL, then swaps the record open with the
-\* condition that it is its claim still: its epoch opened, F closed at the end it froze
-\* (frozenEnd; without, at F's cold segments landed by now). Its history so far is acknowledged.
+\* Taker h writes its first state, naming its own WAL and the history closed: F's at the end it froze
+\* (frozenEnd; without, F's cold segments landed by now). Once it landed, a GET of the record finds
+\* the claim h's still: h is open, its history so far acknowledged; else h stops, its state left,
+\* a lower epoch's than the claim's.
 Activate(h) ==
     LET s == ses[h]
-        closed == IF s.from = 0 THEN rec.closed
+        closed == IF s.from = 0 THEN <<>>
                   ELSE IF R("frozenEnd") THEN s.base
-                  ELSE rec.closed \o ColdOf(s.from)
+                  ELSE StateOfEp(s.from).closed \o ColdOf(s.from)
     IN
     /\ s.st = "activating"
-    /\ rec.epoch = s.ep
-    /\ states' = states \cup {[ep |-> s.ep, wal |-> s.ep]}
-    /\ rec' = [rec EXCEPT !.opened = s.ep, !.closed = closed]
-    /\ ses' = [ses EXCEPT ![h].st = "serving",
-                          ![h].oldWal = 0,
-                          ![h].curSeg = 0,
-                          ![h].walOff = 0,
-                          ![h].walSent = Len(s.log),
-                          ![h].walAcked = Len(s.log),
-                          ![h].headAcked = Len(s.log)]
-    /\ UNCHANGED <<coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next, crashes>>
+    /\ states' = states \cup {[ep |-> s.ep, wal |-> s.ep, closed |-> closed]}
+    /\ ses' = IF rec.epoch = s.ep
+              THEN [ses EXCEPT ![h].st = "serving",
+                               ![h].oldWal = 0,
+                               ![h].curSeg = 0,
+                               ![h].walOff = 0,
+                               ![h].walSent = Len(s.log),
+                               ![h].walAcked = Len(s.log),
+                               ![h].headAcked = Len(s.log)]
+              ELSE [ses EXCEPT ![h] = NoSes]
+    /\ UNCHANGED <<rec, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next,
+                   crashes>>
 
 (***************************************************************************)
 (* Serving writer: commits, large extents, adaptive batching, rolling      *)
@@ -632,7 +642,7 @@ Symmetry == Permutations(Hosts)
 (***************************************************************************)
 
 \* The writer whose taking the record is, opened.
-Serving(h) == ses[h].st = "serving" /\ ses[h].ep = rec.epoch /\ rec.opened = rec.epoch
+Serving(h) == ses[h].st = "serving" /\ ses[h].ep = rec.epoch /\ OpenedEp = rec.epoch
 
 \* Every commit acknowledged to the guest (FastWal or Uploaded) is in the history of the
 \* serving writer named by the record.

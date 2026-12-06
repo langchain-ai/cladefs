@@ -26,7 +26,9 @@
 (* newest state, then F's segments walked past its end to the first one    *)
 (* missing; writes F's writer made before the claim all landed before it, *)
 (* and the walk finds them; any after were never acknowledged. It writes   *)
-(* its first state and swaps the record open (openCas). Readers read the   *)
+(* its first state, and is open once it landed and a GET finds the record *)
+(* its claim still (no open swap: the user's decision, 2026-12-05, after   *)
+(* NoOpenCas found nothing). Readers read the   *)
 (* record, then the opened epoch's newest state, and walk past its end; a *)
 (* reader acting on a state (the collector, a fork) trusts it only with no *)
 (* take mid-way (statesTrusted), and the collector reads the record again  *)
@@ -117,10 +119,6 @@
 (* - prefixBeforeGet (NoPrefixBeforeGet): the segments an acknowledgement  *)
 (*   names are fixed as its GET is sent: one landing between the GET and   *)
 (*   its answer, after a take froze the cell, is otherwise told uploaded.  *)
-(* - openCas (NoOpenCas): a take opens by swapping the record to name its  *)
-(*   epoch opened and the runs it closed, after its first state landed;    *)
-(*   readers take the cell's epoch from the record, never from the newest  *)
-(*   state they list, which a crashed taker's late one may be.             *)
 (* - statesTrusted (NoStatesTrusted): a reader acting on a state (the      *)
 (*   collector, a fork) does so only with no take mid-way: a state of F    *)
 (*   landing after the take's walk, never counted, is newer than what the  *)
@@ -141,7 +139,7 @@
 (*   with its dead cell fails. Without it, each version of the record is a *)
 (*   create-only key of its own (head/<k>), which a create of the next     *)
 (*   finds free once the collector removed the cell whole, no tombstone    *)
-(*   left: a take slow to open brings the removed cell back                *)
+(*   left: a claim slow to write ("slowClaim") brings the removed cell back *)
 (*   (RemovedStayGone; the retired specs/head-slots's slotsAtBirth found   *)
 (*   the same of slots created as their turns came).                       *)
 (* - epochKeys (NoEpochKeys): a segment's and a checkpoint's key names its *)
@@ -323,12 +321,13 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "references", "forksReferFirst", "referencesHeld", "referencesRelisted",
              "originsKept", "forksRecordFirst", "retirementsMarked",
              "versionsKept", "versionsCarried", "versionsAcked",
-             "prefixBeforeGet", "openCas", "statesTrusted", "collectorReread", "contiguousPrefix",
+             "prefixBeforeGet", "statesTrusted", "collectorReread", "contiguousPrefix",
              "droppedNamed", "collectorToStateEnd"}
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
-           "deleteRoot", "landInOrder", "version", "dropVersion", "state", "ackSplit", "lateStates"}
+           "deleteRoot", "landInOrder", "version", "dropVersion", "state", "ackSplit", "lateStates",
+           "slowClaim"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -517,18 +516,16 @@ NewestState(b, e) ==
     LET S == {x \in states[b] : x.e = e} IN
     IF S = {} THEN None ELSE CHOOSE x \in S : \A y \in S : x.n >= y.n
 
-\* The epoch readers of b take as its last opened, as the record rec says: rec's `opened`, which
-\* only a take's open swaps (openCas); without the rule, the newest epoch any state of b landed of
-\* (rec's, if none did): a take is open once its first state lands.
+\* The epoch readers of b take as its last opened (doc-33, the user's decision of 2026-12-05: no
+\* open swap): the newest epoch any state of b landed of; with none, the record's `opened`, which a
+\* cell's first take, with nothing to carry, sets in its claim.
 OpenedFor(b, rec) ==
-    IF R("openCas") THEN rec.opened
-    ELSE LET E == {x.e : x \in states[b]} IN IF E = {} THEN rec.opened ELSE Max(E)
+    LET E == {x.e : x \in states[b]} IN IF E = {} THEN rec.opened ELSE Max(E)
 
-\* The runs of the epochs closed before it: the record's (openCas); without the rule, its newest
-\* state's, which the take wrote.
+\* The runs of the epochs closed before it: its newest state's, which its take wrote (<<>> before
+\* any).
 RunsFor(b, rec) ==
-    LET st == NewestState(b, OpenedFor(b, rec)) IN
-    IF R("openCas") \/ st = None THEN rec.runs ELSE st.runs
+    LET st == NewestState(b, OpenedFor(b, rec)) IN IF st = None THEN rec.runs ELSE st.runs
 
 \* Whether the segment s of b by the writer of epoch e is there, and the object there.
 SegAt(b, s, e) == e \in Epochs /\ s \in Seqs /\ seg[b][s][KE(e)] # None
@@ -594,7 +591,7 @@ EpochAt(b, s) ==
 ChainTo(b, at) == [i \in 1..(at + 1) |-> EpochAt(b, i - 1)]
 RunsTouched(b) ==
     LET st == NewestState(b, OpenedFor(b, head[b])) IN
-    IF R("openCas") \/ st = None THEN {} ELSE {StateKeyOf(st, b)}
+    IF st = None THEN {} ELSE {StateKeyOf(st, b)}
 
 RECURSIVE StateAt(_, _)
 \* b's state as of its segment at, a version's or an origin's: its newest checkpoint to there,
@@ -702,11 +699,6 @@ RefsUnder(c) == {r \in refs : r.p = c}
 
 Stopped(h, b) == ses' = [ses EXCEPT ![h][b].pc = "stopped"]
 
-\* Whether the writer whose session is s may swap b's record (its take's open): it is its taking
-\* still; or, without swapsInPlace, the record is gone, removed with its cell, and a create of the
-\* next version's key finds it free.
-Swappable(s, b) == Taking(s, b) \/ (~R("swapsInPlace") /\ head[b] = None)
-
 \* Whether a write of the writer whose session is s counts: a GET of the record, after the write
 \* returned, finds it the writer's taking (headSwap, doc-33). Without the rule, it counts unread.
 Counts(s, b) == Taking(s, b) \/ ~R("headSwap")
@@ -729,21 +721,18 @@ Started(s, b) ==
 \* epoch opened unchanged (F, which it goes on from). Not a deleted cell's, nor a fork's being made;
 \* nor, its token higher, a later placement's (tokens). A cell no take opened yet (a root, a fork
 \* just made: nothing to carry) opens in the claim itself, its recovery starting from its origin.
-Claim(h, b) ==
+ClaimAs(h, b, rec) ==
     /\ takes < MaxTakes
-    /\ IF ses[h][b] = None THEN TRUE ELSE ses[h][b].pc = "stopped"
-    /\ LiveRec(b)
-    /\ R("tokens") => head[b].token <= tok[h][b]
-    /\ LET e == head[b].epoch + 1
-           F == OpenedFor(b, head[b])
+    /\ LET e == rec.epoch + 1
+           F == OpenedFor(b, rec)
            fresh == F = 0
            s == [gen |-> gen + 1, pc |-> "walk", epoch |-> e, token |-> tok[h][b],
-                 origin |-> head[b].origin, from |-> F, st |-> Fresh, at |-> 0, end |-> 0,
+                 origin |-> rec.origin, from |-> F, st |-> Fresh, at |-> 0, end |-> 0,
                  runs |-> <<>>, chain |-> <<>>, hckpt |-> <<>>, seq |-> 0, next |-> <<0, 0>>,
                  up |-> {}, done |-> {}, open |-> {}, ckptThrough |-> -1, ckptPut |-> None,
                  durable |-> None, vers |-> {}, dropped |-> {}, pdrops |-> {}, get |-> None,
-                 sn |-> 0, sput |-> None, dirty |-> FALSE, rec |-> head[b]]
-       IN /\ head' = [head EXCEPT ![b] = [@ EXCEPT !.epoch = e, !.token = tok[h][b],
+                 sn |-> 0, sput |-> None, dirty |-> FALSE, rec |-> rec]
+       IN /\ head' = [head EXCEPT ![b] = [rec EXCEPT !.epoch = e, !.token = tok[h][b],
                                                    !.holder = gen + 1,
                                                    !.opened = IF fresh THEN e ELSE @]]
           /\ ses' = [ses EXCEPT ![h][b] = IF fresh THEN Started(s, b) ELSE s]
@@ -755,6 +744,35 @@ Claim(h, b) ==
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, doomed, placed, errors>>
     /\ UNCHANGED <<passes, places, crashes, mints>>
 
+\* Whether h may claim b from the record rec, as it read it: rec live, not a deleted cell's nor a
+\* fork's being made; nor, its token higher, a later placement's (tokens); h's writer of b, if any,
+\* stopped.
+Claimable(h, b, rec) ==
+    /\ IF ses[h][b] = None THEN TRUE ELSE ses[h][b].pc = "stopped"
+    /\ rec # None /\ ~Deleted(rec) /\ rec.kind \in {"root", "fork"}
+    /\ R("tokens") => rec.token <= tok[h][b]
+
+\* A claim, its read and its conditional write in one step; with "slowClaim", two (ClaimRead,
+\* ClaimWrite), the cell deleted and removed whole between them (swapsInPlace).
+Claim(h, b) == "slowClaim" \notin Can /\ Claimable(h, b, head[b]) /\ ClaimAs(h, b, head[b])
+
+ClaimRead(h, b) ==
+    /\ "slowClaim" \in Can /\ takes < MaxTakes /\ Claimable(h, b, head[b])
+    /\ ses' = [ses EXCEPT ![h][b] = [pc |-> "claiming", rec |-> head[b], gen |-> 0,
+                                     ckptPut |-> None, sput |-> None, get |-> None]]
+    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+
+\* Its write, conditional on the record it read (swapsInPlace): the record changed since, it stops.
+\* Without the rule, a create-only key per version of the record, which a create finds free once the
+\* collector removed the cell whole: the claim brings the removed cell back.
+ClaimWrite(h, b) ==
+    LET s == ses[h][b] IN
+    /\ s # None /\ s.pc = "claiming"
+    /\ IF head[b] = s.rec \/ (~R("swapsInPlace") /\ head[b] = None)
+       THEN ClaimAs(h, b, s.rec)
+       ELSE /\ Stopped(h, b)
+            /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+
 \* The take freezes where F ends, once, in one read of the bucket (its GETs and LISTs one after
 \* another are this read: a write landing between them is one landing after): F's newest state,
 \* then F's segments walked past its end. What it carries: the runs to there, the checkpoint, the
@@ -763,7 +781,7 @@ Freeze(h, b) ==
     LET s == ses[h][b]
         F == s.from
         st == NewestState(b, F)
-        rn == IF R("openCas") \/ st = None THEN s.rec.runs ELSE st.runs
+        rn == IF st = None THEN s.rec.runs ELSE st.runs
         base == IF st = None THEN Len(rn) ELSE st.end
         end == WalkEnd(b, F, base)
         cuts == {[id |-> seg[b][q][KE(F)].ver, at |-> q] :
@@ -881,24 +899,17 @@ OpenState(h, b) ==
     /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
                    wal, tok, proc, gc, truthVars, countVars>>
 
-\* The take's open, once its first state landed: the record swapped, with the condition that it is
-\* its taking still, to name the epoch opened and the runs closed (openCas): the take's commit
-\* point. Without the rule, a GET of the record alone: the take open once its state landed. Then
-\* the writer opened. Failing, it stops, having acknowledged nothing.
-OpenCas(h, b) ==
+\* The take's open, once its first state landed: a GET of the record finds it its claim still
+\* (doc-33, no open swap: the state landed is the open, readers taking the newest epoch with a
+\* state as the cell's). Then the writer opened. Failing, it stops, having acknowledged nothing.
+OpenGet(h, b) ==
     LET s == ses[h][b] IN
     /\ s # None /\ s.pc = "opening" /\ s.sput.landed
-    /\ IF ~Swappable(s, b) THEN /\ Stopped(h, b) /\ UNCHANGED <<head, wal, acked, errors>>
-                                /\ seen' = seen \cup {"openRefused"}
+    /\ IF ~Taking(s, b) THEN /\ Stopped(h, b) /\ UNCHANGED <<wal, acked, errors>>
+                             /\ seen' = seen \cup {"openRefused"}
        ELSE /\ UNCHANGED seen
-            /\ LET rec == IF head[b] # None THEN head[b]
-                          ELSE [s.rec EXCEPT !.epoch = s.epoch, !.token = s.token, !.holder = s.gen]
-               IN head' = IF R("openCas")
-                          THEN [head EXCEPT ![b] = [rec EXCEPT !.opened = s.epoch, !.runs = s.runs]]
-                          ELSE head
             /\ Opened(h, b, [s EXCEPT !.sput = None])
-    /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone,
-                   tok, proc, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
     /\ UNCHANGED <<commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed>>
 
 Ready(h, b) == ses[h][b] # None /\ ses[h][b].pc = "ready"
@@ -1194,7 +1205,7 @@ StateCount(h, b) ==
 
 WriterNext ==
     \/ \E h \in Hosts, b \in Cells :
-          \/ Claim(h, b) \/ Freeze(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenCas(h, b)
+          \/ Claim(h, b) \/ ClaimRead(h, b) \/ ClaimWrite(h, b) \/ Freeze(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenGet(h, b)
           \/ Mint(h, b) \/ Commit(h, b) \/ Upload(h, b) \/ AckGet(h, b) \/ AckApply(h, b) \/ AckNow(h, b)
           \/ Checkpoint(h, b) \/ CheckpointLand(h, b) \/ WriteState(h, b) \/ StateCount(h, b)
           \/ DropVersion(h, b)
@@ -1763,8 +1774,10 @@ DeletedUntaken ==
 NamedEpochsStay ==
     [][\A b \in Cells :
           head[b] # None /\ head'[b] # None =>
-              /\ Len(head[b].runs) <= Len(head'[b].runs)
-              /\ \A q \in 1..Len(head[b].runs) : head'[b].runs[q] = head[b].runs[q]
+              LET r == RunsFor(b, head[b])
+                  r2 == RunsFor(b, head[b])'
+              IN /\ Len(r) <= Len(r2)
+                 /\ \A q \in 1..Len(r) : r2[q] = r[q]
       ]_vars
 
 \* Every fork made has its reference under its parent's cell, naming its origin (TASK-395):
