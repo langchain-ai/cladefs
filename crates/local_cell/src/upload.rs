@@ -3211,10 +3211,35 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return Box::pin(fork).await;
             }
         };
+        if let Some(id) = recovering.version() {
+            // cladefs: whether the cell holds the version, decided by a trusted read alone (doc-33,
+            // "Trusting a state"; board 16480), as a fork of it decides: no take mid-way, its record
+            // read again. Not a reader's untrusted read first: mid-take, that joins the record with
+            // a predecessor's newest state, which may name a version the live take never carries,
+            // told uploaded here, then lost; and it would cost a reader's read more than doc-33's
+            // trusted reader asks (Readers: GET record, LIST states, GET state, GET record).
+            let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell);
+            let found = cancel.run(trusted).await?;
+            // A fork's child its fork is still making is no cell yet, as `first_read` says.
+            if found.as_ref().is_some_and(|found| !found.deleted() && found.forking().is_some()) {
+                return Err(bucket_cell::Error::NoCell.into());
+            }
+            let Some(found) = found else { return Err(Failure::VersionDropped) };
+            let (Recovered { state, layer, .. }, keys) =
+                cancel.run(self.version(bucket, cell, found, id)).await?;
+            cancel.check()?;
+            let opening =
+                Opening { state, layer, taken: None, cache, keys: keys.clone(), held: parts };
+            let open_cell = blocking(|| recovering.open(options, opening))?;
+            assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
+            self.hold_ring(&keys);
+            let mut progress = self.progress();
+            progress.uploaded_through(u64::MAX);
+            return Ok(Started::Writer(None));
+        }
         // cladefs: a cell made here, its head's making not done as its last opening here closed:
         // adopted, opened at once on what that opening left (board 16305).
-        if recovering.version().is_none()
-            && !matches!(self.options.fast_wal, Some(Some(_)))
+        if !matches!(self.options.fast_wal, Some(Some(_)))
             && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
         {
@@ -3228,8 +3253,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // child, making the fork first (board 16393).
         let mut made = None;
         // Boxed, as each opening's large futures are (board 16216).
-        if recovering.version().is_none()
-            && read.head()?.as_ref().is_none_or(names_no_wal)
+        if read.head()?.as_ref().is_none_or(names_no_wal)
             && let Some((record, wal, zonal)) = Box::pin(cancel.run(self.zonal_made(cell))).await?
         {
             if read.head()?.is_none() {
@@ -3248,7 +3272,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 read = cancel.run(first_read(&**bucket, cell, None)).await?;
             }
             made = Some((wal, zonal));
-        } else if recovering.version().is_none() && read.head()?.is_none() {
+        } else if read.head()?.is_none() {
             // cladefs: no zonal made record, and no cold record when read: its maker deletes the
             // one only once the other is there, so a cell made since is read again (review 716).
             read = cancel.run(first_read(&**bucket, cell, None)).await?;
@@ -3270,10 +3294,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // `levelInRecord`). Its maker deletes the made record only once a state exists
         // (`madeKeptForState`): one found since names the WAL itself, so the record is read again.
         let unstated = |found: &Head| found.unstated_level().filter(|_| !found.deleted());
-        if made.is_none()
-            && recovering.version().is_none()
-            && read.head()?.as_ref().and_then(unstated).is_some()
-        {
+        if made.is_none() && read.head()?.as_ref().and_then(unstated).is_some() {
             read = cancel.run(first_read(&**bucket, cell, None)).await?;
             if let Some(level) = read.head()?.as_ref().and_then(unstated) {
                 let why = match self.options.fast_wal_config {
@@ -3288,33 +3309,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         // A cell with no head is none: its maker makes it before its cell first opens.
         let Some(found) = read.head()? else {
-            return Err(match recovering.version() {
-                Some(_) => Failure::VersionDropped,
-                None => bucket_cell::Error::NoCell.into(),
-            });
+            return Err(bucket_cell::Error::NoCell.into());
         };
-        if let Some(id) = recovering.version() {
-            // cladefs: whether the cell holds the version, decided by a trusted read (doc-33,
-            // "Trusting a state"; board 16480), as a fork of it decides: no take mid-way, its record
-            // read again. The head read above joins the record with its newest state, which mid-take
-            // may be a predecessor's naming a version the live take never carries: told uploaded
-            // here, then lost.
-            let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell);
-            let Some(found) = cancel.run(trusted).await? else {
-                return Err(Failure::VersionDropped);
-            };
-            let (Recovered { state, layer, .. }, keys) =
-                cancel.run(self.version(bucket, cell, found, id)).await?;
-            cancel.check()?;
-            let opening =
-                Opening { state, layer, taken: None, cache, keys: keys.clone(), held: parts };
-            let open_cell = blocking(|| recovering.open(options, opening))?;
-            assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
-            self.hold_ring(&keys);
-            let mut progress = self.progress();
-            progress.uploaded_through(u64::MAX);
-            return Ok(Started::Writer(None));
-        }
         // cladefs: refuse deleted, forking, shredded, promoting, stale (`head.token > placement`),
         // legacy-replicated, or wrong-kind cells immediately after the head read, before unwrapping
         // keys or downloading checkpoints/segments from object storage (board 14867).

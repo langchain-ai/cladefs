@@ -54,8 +54,26 @@ pub enum Newest {
 }
 
 /// `cell`'s newest state, of any epoch, if it has one, its `record` read first, at its object's
+/// `version`: none of a record never claimed (epoch 0, not deleted), as a state of an epoch is
+/// written only after its claim, and a claim since changed the record, which every reader acting
+/// on what it read reads again or writes conditionally on; else by every epoch ([`newest_listed`]).
+/// A fork's child before its first open, and a cell made and never taken, so read with the record
+/// alone (doc-33, Take: "a warm fork's open stays at today's two round trips").
+pub async fn newest(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, &Record),
+) -> Result<Newest, Error> {
+    if record.epoch == 0 && !record.deleted() {
+        return Ok(Newest::Found(None));
+    }
+    newest_listed(bucket, cell, (version, record)).await
+}
+
+/// `cell`'s newest state, of any epoch, if it has one, its `record` read first, at its object's
 /// `version`. cladefs: its epochs' paths listed, then each epoch's states from the newest epoch
-/// down, the first with any holding it: no order a listing gives is relied on (doc-33, Keys).
+/// down, the first with any holding it: no order a listing gives is relied on (doc-33, Keys). What
+/// every reader of a record ever claimed reads ([`newest`]), and a take's freeze.
 ///
 /// No listing is a snapshot (unordered, paged, its objects coming and going between pages), and an
 /// epoch read with none may write its first state just after, a pass then deleting the states of
@@ -67,7 +85,7 @@ pub enum Newest {
 /// its first path) is read again by its key, oldest first, the newest found kept, no listing
 /// between; then the record again, by a GET: unchanged, no state past it was written, and what
 /// the pass found is the newest; changed, [`Newest::Taken`].
-pub async fn newest(
+pub async fn newest_listed(
     bucket: &impl Bucket,
     cell: CellId,
     (version, record): (&bucket::Version, &Record),

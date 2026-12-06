@@ -326,16 +326,28 @@ pub async fn live(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Er
 /// with no progress of a record of 39's, whose states it reads none of (doc-33): one GET a cell,
 /// for a look over many (`cladefs-gc --cells`, the Worker's `liveCell`). A head of 38 whole.
 pub async fn live_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
-    let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else { return Ok(None) };
-    let head = match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
-        false => Head::decode(cell, &object.bytes)?,
-        true => match Head::joined(cell, Record::decode(cell, &object.bytes)?, None)? {
-            Joined::Head(head) => head,
-            // No state read: none past the record.
-            Joined::Behind => return Err(Error::Corrupt(format!("{cell}: a record behind none"))),
-        },
+    Ok(read_record(bucket, cell).await?.head()?.filter(|head| !head.deleted()))
+}
+
+/// cladefs: `cell`'s head as its object alone says it, one GET: of a taking record of 39, the
+/// record, joined with no state, its progress none (doc-33); a head of 38 or older whole. What a
+/// change the record alone decides and writes reads ([`Start::ReadRecord`]), and a look at a
+/// cell's taking ([`live_record`]).
+pub(crate) async fn read_record(bucket: &impl Bucket, cell: CellId) -> Result<Read, Error> {
+    let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
+        return Ok(Read::none());
     };
-    Ok(Some(head).filter(|head| !head.deleted()))
+    let head = match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
+        false => Head::decode(cell, &object.bytes),
+        true => Record::decode(cell, &object.bytes).and_then(|record| {
+            match Head::joined(cell, record, None)? {
+                Joined::Head(head) => Ok(head),
+                // No state read: none past the record.
+                Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+            }
+        }),
+    };
+    Ok(Read { version: Some(object.meta.version), head: head.map(Some) })
 }
 
 /// cladefs: whether `now`, a head read now, is still `was` as a recovery from `was` needs it: the
@@ -849,8 +861,10 @@ pub(crate) async fn change_leaving<R>(
     start: Start<Read>,
     mut step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
 ) -> Result<(R, Read), Error> {
+    let record_only = matches!(start, Start::ReadRecord);
     let mut found = match start {
         Start::Read => read(bucket, cell).await?,
+        Start::ReadRecord => read_record(bucket, cell).await?,
         Start::Create => Read::none(),
         Start::Found(found) => found,
     };
@@ -866,6 +880,7 @@ pub(crate) async fn change_leaving<R>(
         };
         match written {
             Ok(held) => return Ok((result, held.read())),
+            Err(Unwritten::Changed) if record_only => found = read_record(bucket, cell).await?,
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),
