@@ -522,7 +522,8 @@ set of the cases each guards):
 | `contiguousPrefix` | NoContiguousPrefix, NothingNeededGone | ReachesPastEndWalked |
 | `droppedNamed` | NoDroppedNamed, DropsStay | ReachesDroppedPastEnd |
 | `collectorToStateEnd` | NoCollectorToStateEnd, NothingNeededGone | ReachesPastStateEnd |
-| `recordBeforeUpload` (cells made off the bucket path) | NoRecordBeforeUpload, NothingNeededGone | ReachesLocalMade, ReachesPassOverUnmade, ReachesLocalForkFailed |
+| fast-wal `trustedCleanup` (no zonal sweep nor cold GC mid-take) | NoTrustedCleanup, LargeExtentsPresent | ReachesSupersededNewest |
+| `recordBeforeUpload` (cells made off the bucket path) | NoRecordBeforeUpload, NoAckedLost | ReachesLocalMade, ReachesPassOverUnmade, ReachesLocalForkFailed |
 
 An acknowledgement's GET and its answer are one step but where a model names `"ackSplit"`, and a
 state lands and counts as it is written but where it names `"lateStates"`: the race models
