@@ -134,6 +134,19 @@ pub async fn spread(gates: Gates, bucket: &impl Bucket) -> Result<(), Error> {
     }
 }
 
+/// Like [`spread`], checking first that `bucket`'s identity matches `entry` so ratcheting a
+/// cluster never advances an unrelated bucket if a recorded member URL was repointed (board
+/// 16294, review 662 #4169).
+#[cfg(feature = "full")]
+pub async fn spread_to(
+    gates: Gates,
+    entry: &crate::identity::Entry,
+    bucket: &impl Bucket,
+) -> Result<(), Error> {
+    crate::identity::verified(entry, crate::identity::get(bucket).await?)?;
+    spread(gates, bucket).await
+}
+
 /// Monotonically advances the bucket's [`layout::FORMATS`] ratchet for `storage` and/or
 /// `removed_fxfs` using CAS create/update. Returns `(resulting_gates, changed)`.
 pub async fn ratchet(
@@ -386,6 +399,28 @@ mod tests {
             // Downgrade is refused by ratchet().
             let err = self::ratchet(&root, Some(0), None).await.unwrap_err();
             assert!(matches!(err, Error::Gates(formats::GateError::CannotDowngrade { .. })));
+
+            // Board 16294: spread_to refuses to advance an unrelated older bucket when a recorded
+            // member URL has been repointed.
+            let reg = identity::registry(&root).await.unwrap().unwrap();
+            let member_entry = reg.bucket(2).unwrap();
+            let unrelated = memory();
+            let old_gates = Gates {
+                storage: formats::gates::OLDEST_STORAGE,
+                removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
+            };
+            bucket::create(&unrelated, layout::FORMATS, old_gates.encode()).await.unwrap();
+            let _ = identity::format(&unrelated, &identity::Details::default()).await.unwrap();
+            let err = spread_to(Gates::current(), member_entry, &unrelated).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Mismatched { number: 2, found: Some(1) }),
+                "expected Mismatched, got {err:?}"
+            );
+            assert_eq!(
+                get(&unrelated).await.unwrap(),
+                Some(old_gates),
+                "unrelated bucket's gates must remain untouched when identity verification fails"
+            );
         });
     }
 }

@@ -1562,7 +1562,10 @@ fn forget_pinned_on(host: &crate::Host, pinned: Option<PinnedDir>) {
         return;
     };
     forget_pinned_id_on(host, pinned.id);
-    drop(pinned);
+    // Keep `_fd` open across `forget_pinned_id_on` so the inode cannot be reused before the
+    // ledger entry is removed; on `madsim` / non-Unix `PinnedDir` holds only `id` (board 16317).
+    #[cfg(all(unix, not(madsim)))]
+    drop(pinned._fd);
 }
 
 /// Removes and forgets the footprint for a directory whose `(dev, ino)` is pinned open by the

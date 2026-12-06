@@ -2610,29 +2610,163 @@ mod tests {
         });
     }
 
-    /// board 5528: shredding a tenant goes on past buckets out of reach, saying each failed, and
-    /// shreds those after them: of four buckets, the host's (1), one under its bucket KMS out of
-    /// reach since that KMS was opened (2), one under its bucket KMS (3), one under a KMS its entry
-    /// names, out of reach and never opened (4). 2 failed within the wait; 1 and 3 destroyed; 4
-    /// named, its bucket never asked (asked, it would have failed).
+    /// board 5528, board 16196, board 16265: shredding a tenant goes on past buckets out of reach,
+    /// saying each failed, and shreds those after them: of four buckets, the host's (1), one under
+    /// its bucket KMS out of reach since that KMS was opened (2), one under its bucket KMS (3),
+    /// one under a KMS its entry names, out of reach and never opened (4). 2 failed within the
+    /// wait; 1 and 3 destroyed; 4 named, its bucket never asked (asked, it would have failed).
+    /// Uses in-memory stores with a switchable hanging backend and Tokio's paused virtual clock so
+    /// reachable buckets never race a 1 s wall-clock deadline against disk I/O.
     #[test]
     fn shreds_go_on_past_buckets_out_of_reach() {
         use crate::identity::Details;
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        use futures::StreamExt as _;
+        use futures::stream::BoxStream;
+        use object_store::path::Path as ObjectPath;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct SwitchableStore {
+            inner: Arc<object_store::memory::InMemory>,
+            hanging: Arc<AtomicBool>,
+            hung_calls: Arc<AtomicUsize>,
+        }
+
+        impl std::fmt::Display for SwitchableStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("SwitchableStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for SwitchableStore {
+            async fn put_opts(
+                &self,
+                location: &ObjectPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return std::future::pending().await;
+                }
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjectPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return std::future::pending().await;
+                }
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjectPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return std::future::pending().await;
+                }
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return futures::stream::pending().boxed();
+                }
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return futures::stream::pending().boxed();
+                }
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjectPath>,
+            ) -> object_store::Result<ListResult> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return std::future::pending().await;
+                }
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjectPath,
+                to: &ObjectPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                if self.hanging.load(Ordering::Acquire) {
+                    self.hung_calls.fetch_add(1, Ordering::AcqRel);
+                    return std::future::pending().await;
+                }
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("kms");
+        extent_keys::kms::LocalKms::open(&local).unwrap().create(7).unwrap();
+        let local = format!("local://{}", local.display());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
         runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let path = |number: u16| dir.path().join(format!("bucket-{number}"));
-            let url = |number| format!("file://{}", path(number).display());
-            let buckets = [1, 2, 3, 4].map(|number| {
-                std::fs::create_dir(path(number)).unwrap();
-                ObjectBucket::from_url(&url(number)).unwrap()
+            let url = |number: u16| format!("memory:///shred-bucket-{number}");
+            let store1: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let hang2 = Arc::new(AtomicBool::new(false));
+            let hung_calls2 = Arc::new(AtomicUsize::new(0));
+            let store2: Arc<dyn ObjectStore> = Arc::new(SwitchableStore {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                hanging: Arc::clone(&hang2),
+                hung_calls: Arc::clone(&hung_calls2),
             });
-            let local = dir.path().join("kms");
-            extent_keys::kms::LocalKms::open(&local).unwrap().create(7).unwrap();
-            let local = format!("local://{}", local.display());
+            let store3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let hang4 = Arc::new(AtomicBool::new(false));
+            let hung_calls4 = Arc::new(AtomicUsize::new(0));
+            let store4: Arc<dyn ObjectStore> = Arc::new(SwitchableStore {
+                inner: Arc::new(object_store::memory::InMemory::new()),
+                hanging: Arc::clone(&hang4),
+                hung_calls: Arc::clone(&hung_calls4),
+            });
+            let stores = [
+                Arc::clone(&store1),
+                Arc::clone(&store2),
+                Arc::clone(&store3),
+                Arc::clone(&store4),
+            ];
+            let buckets: Vec<ObjectBucket> =
+                stores.iter().map(|store| ObjectBucket::new(Arc::clone(store), "")).collect();
             let root = &buckets[0];
             identity::format(root, &Details::default()).await.unwrap();
-            for (number, bucket) in (2..).zip(&buckets[1..]) {
+            for (number, bucket) in (2u16..).zip(&buckets[1..]) {
                 let kms = (number == 4).then(|| local.clone());
                 let details = Details { url: Some(url(number)), kms, ..Details::default() };
                 identity::add(root, &Details::default(), bucket, details).await.unwrap();
@@ -2642,24 +2776,34 @@ mod tests {
                 (MASTER_KEY_VAR.to_owned(), master.clone()),
                 (LOCAL_VAR.to_owned(), "1".to_owned()),
             ];
-            let home = ObjectBucket::from_url(&url(1)).unwrap();
-            let home = Arc::new(home.routed(Arc::new(Registered::new(vars.clone()))));
+            let registered = Registered::with_test_stores(
+                vars.clone(),
+                (1u16..=4).zip(stores).map(|(n, store)| (url(n), store)),
+            );
+            let home = Arc::new(ObjectBucket::new(store1, "").routed(Arc::new(registered)));
             let keys = MasterKeys::parse(&master, "a test's").unwrap();
             let own = HostKms::Bucket(Arc::new(BucketKms::new(home.own().clone(), keys)));
             let mut by_bucket = ByBucket::new(home, own, vars_of(&vars));
             by_bucket.shred_within = std::time::Duration::from_secs(1);
             by_bucket.of(2).await.unwrap();
-            // 2 and 4 out of reach: their directories files.
-            for number in [2, 4] {
-                std::fs::rename(path(number), dir.path().join(format!("gone-{number}"))).unwrap();
-                std::fs::write(path(number), b"").unwrap();
-            }
+            // 2 and 4 out of reach: any bucket request hangs forever.
+            hang2.store(true, Ordering::Release);
+            hang4.store(true, Ordering::Release);
             let expected = Shredded {
                 destroyed: vec![(1, Destroyed::Now), (3, Destroyed::Now)],
                 named: vec![(4, local.clone())],
                 failed: vec![(2, "no answer within 1s".to_owned())],
             };
             assert_eq!(by_bucket.shred(7).await, expected);
+            assert!(
+                hung_calls2.load(Ordering::Acquire) > 0,
+                "bucket 2 must have been attempted and timed out"
+            );
+            assert_eq!(
+                hung_calls4.load(Ordering::Acquire),
+                0,
+                "bucket 4 under a named external KMS must never be contacted"
+            );
         });
     }
 

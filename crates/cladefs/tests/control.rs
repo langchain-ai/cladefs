@@ -1331,12 +1331,15 @@ fn fast_wal_refused_without_bucket_and_on_invalid_combinations() {
 #[test]
 fn cells_are_made_fast_wal_through_the_control_api() {
     let dir = tempfile::tempdir().unwrap();
+    let cold_dir = dir.path().join("cold-store");
     let fast_wal_dir = dir.path().join("fast-wal-store");
+    std::fs::create_dir_all(&cold_dir).unwrap();
     std::fs::create_dir_all(&fast_wal_dir).unwrap();
+    let cold_url = format!("file://{}", cold_dir.display());
     let fast_wal_url = format!("file://{}", fast_wal_dir.display());
     // SAFETY: nextest runs each test in a process of its own.
     unsafe {
-        std::env::set_var("CLADEFSD_BUCKET", "memory:///fast-wal-ctl");
+        std::env::set_var("CLADEFSD_BUCKET", &cold_url);
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir2 = tempfile::tempdir().unwrap();
@@ -1411,28 +1414,95 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     )
     .unwrap();
     let zero_rep = CellId { tenant: made3.tenant, id: made3.cell };
+    let cell3 = bucket_cell::layout::CellId { tenant: made3.tenant, id: made3.cell };
     let vm3 = daemon2.open(zero_rep);
-    // Exercise guest fsync (`commit_ordered` -> `Waiting::FastWal` via `head.fast_wal.fsync`).
+    // Hold back cold uploads while `vm3.commit_ordered` runs so `FSYNC_LEVEL_FAST_WAL` cannot
+    // race ahead via cold acknowledgement (board 16281, review 693 #4326).
+    struct PauseColdUpload;
+    impl Drop for PauseColdUpload {
+        fn drop(&mut self) {
+            fail::remove("upload::turn");
+        }
+    }
+    fail::cfg("upload::turn", "pause").unwrap();
+    let cold_pause = PauseColdUpload;
+
     let extent = cladefs::ExtentId { cell: vm3.cell(), sequence: 1 };
     let data = pattern(2);
     vm3.write(extent, 0, &[cladefs::VolatileSlice::from(&data[..])]).unwrap();
     vm3.commit_ordered(Some(b"zero-rep-fw")).unwrap();
-    let cell3 = bucket_cell::layout::CellId { tenant: made3.tenant, id: made3.cell };
-    // Epoch 1 (from `create_cell`) was empty and fenced by epoch 2 with the 36-byte `CFTF`
-    // tombstone; epoch 2's segment 0 must already contain the committed record before returning.
-    let wal_ep1 = fast_wal_dir.join(bucket_cell::layout::wal(cell3, 1, 0));
+
+    // Snapshot BOTH the cold bucket (still missing `zero-rep-fw` because cold upload is paused)
+    // and the shared fast WAL bucket BEFORE releasing cold uploads or closing `vm3`.
+    fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if from.is_dir() {
+                copy_tree(&from, &to);
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+    let cold_snap = dir.path().join("cold-snap");
+    let wal_snap = dir.path().join("wal-snap");
+    copy_tree(&cold_dir, &cold_snap);
+    copy_tree(&fast_wal_dir, &wal_snap);
+
+    // Prove cold storage had NOT acknowledged `zero-rep-fw` when `commit_ordered` returned.
+    let cold_snap_url = format!("file://{}", cold_snap.display());
+    let cold_snap_bucket =
+        bucket_cell::object_bucket::ObjectBucket::from_url(&cold_snap_url).unwrap();
+    let cold_head = daemon2
+        .runtime
+        .block_on(bucket_cell::head::get(&cold_snap_bucket, cell3))
+        .unwrap()
+        .expect("cold head must exist for created cell");
     assert_eq!(
-        std::fs::metadata(&wal_ep1).unwrap().len(),
-        local_cell::fast_wal::TOMBSTONE_LEN as u64
+        cold_head.end, 0,
+        "cold upload was paused, so cold head must still have 0 uploaded segments"
     );
-    let wal_ep2 = fast_wal_dir.join(bucket_cell::layout::wal(cell3, 2, 0));
-    let wal_len = std::fs::metadata(&wal_ep2)
-        .expect("FSYNC_LEVEL_FAST_WAL must append to fast WAL before returning")
-        .len();
+
+    // Verify a storage v5 host-shared fast WAL segment (`CFWAL002`) was written before return.
+    let shared_wal_segments = |root: &std::path::Path| -> Vec<(std::path::PathBuf, u64)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.join(bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(rel) = path.strip_prefix(root)
+                    && matches!(
+                        bucket_cell::layout::kind(rel.to_str().unwrap()),
+                        bucket_cell::layout::Kind::SharedWal { .. }
+                    )
+                {
+                    let len = std::fs::metadata(&path).unwrap().len();
+                    out.push((path, len));
+                }
+            }
+        }
+        out
+    };
+    let snap_segments = shared_wal_segments(&wal_snap);
     assert!(
-        wal_len > local_cell::fast_wal::HEADER_LEN as u64,
-        "fast WAL segment {wal_ep2:?} must contain the committed record (len={wal_len})"
+        snap_segments.iter().any(|(path, len)| {
+            *len > local_cell::fast_wal_shared::SHARED_HEADER_LEN as u64
+                && std::fs::read(path)
+                    .unwrap()
+                    .starts_with(&local_cell::fast_wal_shared::SHARED_HEADER_MAGIC)
+        }),
+        "shared fast WAL snapshot {snap_segments:?} must hold a CFWAL002 header + committed record"
     );
+
+    drop(cold_pause);
     let stat3 = daemon2.stat(zero_rep).unwrap();
     assert!(stat3.fast_wal);
     assert_eq!(stat3.fsync(), FsyncLevel::FastWal);
@@ -1446,6 +1516,49 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     let vm3_reopened = daemon2.open(zero_rep);
     assert_eq!(vm3_reopened.root().unwrap(), b"zero-rep-fw");
     drop(vm3_reopened);
+    daemon2.wait_closed(zero_rep);
+
+    // Review 693 #4326: recover `cell3` from the pre-close `(cold_snap, wal_snap)` snapshot on a
+    // brand-new cold daemon (token 2) to prove `cell3`'s own `zero-rep-fw` root and data were
+    // durably recorded in the shared fast WAL at fsync return (before cold acknowledgement).
+    let fast_wal_after = dir.path().join("fast-wal-after");
+    std::fs::rename(&fast_wal_dir, &fast_wal_after).unwrap();
+    std::fs::rename(&wal_snap, &fast_wal_dir).unwrap();
+    let cold_daemon_dir = tempfile::tempdir().unwrap();
+    let mut daemon_cold = Daemon::cold(cold_daemon_dir.path());
+    let mut cold_cfg = cladefs::config::Config::default();
+    cold_cfg.bucket.url = Some(cold_snap_url);
+    cold_cfg.daemon.token = Some(2);
+    cold_cfg.fast_wal.bucket = Some(fast_wal_url.clone());
+    daemon_cold.inner.host().configure(&cold_cfg).unwrap();
+    daemon_cold.runtime.block_on(daemon_cold.inner.open_fast_wal(&cold_cfg.fast_wal)).unwrap();
+    create(
+        &mut daemon_cold,
+        CreateCellRequest {
+            capacity: CAPACITY,
+            tenant: made3.tenant,
+            cell: made3.cell,
+            token: Some(2),
+            ..CreateCellRequest::default()
+        },
+    )
+    .unwrap();
+    let vm3_wal_recovered = daemon_cold.open(zero_rep);
+    assert_eq!(
+        vm3_wal_recovered.root().unwrap(),
+        b"zero-rep-fw",
+        "cell3's own root must be recoverable from the shared fast WAL snapshot alone"
+    );
+    let mut got = vec![0u8; data.len()];
+    vm3_wal_recovered
+        .read(
+            cladefs::ExtentId { cell: vm3_wal_recovered.cell(), sequence: 1 },
+            0,
+            &mut [cladefs::VolatileSliceMut::from(&mut got[..])],
+        )
+        .unwrap();
+    assert_eq!(got, data, "cell3's committed extent bytes must recover from shared fast WAL");
+    drop(vm3_wal_recovered);
 }
 
 /// hotbed question 547: multi-disk JBOD governance via `ListDisks` and `SetDiskGovernance`:

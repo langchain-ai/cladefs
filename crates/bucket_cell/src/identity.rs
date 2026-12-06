@@ -343,8 +343,9 @@ async fn recorded(
 }
 
 /// Makes `bucket`'s registry follow its root identity `identity`: one made with `details` if it
-/// has none, a formatting's of another ID made to record the identity's, keeping its details.
-/// Another's registry (a root's after additions) is left as it is.
+/// has none, or a registry whose root entry records another ID (including after a mixed-version
+/// `add-bucket` appended a member before `follow` ran; board 16303, review 675 #4250) updated to
+/// record `identity.id` while preserving its details and any member entries.
 #[cfg(feature = "full")]
 async fn follow(
     bucket: &impl Bucket,
@@ -363,12 +364,12 @@ async fn follow(
                 }
             }
             Some((registry, version)) => {
-                let Some(entry) = formatting(&registry).filter(|entry| entry.id != identity.id)
+                let Some(entry) = registry.bucket(ROOT).filter(|entry| entry.id != identity.id)
                 else {
                     return Ok(());
                 };
                 log::warn!(
-                    "cladefs: {}: a formatting's registry of root ID {:x} beside identity {:x}: \
+                    "cladefs: {}: registry records root ID {:x} beside root identity {:x}: \
                      recording the identity's",
                     layout::BUCKETS,
                     entry.id,
@@ -379,7 +380,7 @@ async fn follow(
                 changed.version = changed.version.checked_add(1).ok_or_else(|| {
                     Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
                 })?;
-                for entry in &mut changed.buckets {
+                for entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
                     entry.id = identity.id;
                 }
                 let bytes = layout::encode(&changed);
@@ -485,6 +486,11 @@ pub async fn add_with<E: From<Error>>(
             None => registry.added(url),
         };
         if let Some(entry) = added {
+            if registry.bucket(ROOT).is_some_and(|r| r.id != ours.id) {
+                follow(root, ours, root_details, layout::format_for_storage(root_gates.storage))
+                    .await?;
+                continue;
+            }
             break (entry.clone(), registry);
         }
         if let Some(found) = found {
@@ -510,6 +516,7 @@ pub async fn add_with<E: From<Error>>(
             Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
         })?;
         for root_entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
+            root_entry.id = ours.id;
             root_entry.details = std::mem::take(&mut root_entry.details).filled(root_details);
         }
         changed.buckets.push(entry.clone());
@@ -1090,5 +1097,43 @@ mod tests {
                 assert_eq!(res.unwrap().version, version);
             }
         }
+    }
+
+    /// Board 16303 (review 675 #4250): if a mixed-version `add-bucket` grows a root registry whose
+    /// root entry still carries a stale formatting ID `R != S` alongside the committed root
+    /// identity `S`, `format()` (`follow`) must repair the root entry to `S` while preserving the
+    /// added member entries so root boot verification succeeds.
+    #[test]
+    fn follow_repairs_mismatched_root_id_in_multi_bucket_registry() {
+        futures::executor::block_on(async {
+            let root = memory();
+            let gates = crate::gates::ensure_formatted(&root).await.unwrap();
+            let fmt = layout::format_for_storage(gates.storage);
+            let root_id = Identity { format: fmt, number: ROOT, id: 0x5555 };
+            bucket::create(&root, layout::IDENTITY, layout::encode(&root_id)).await.unwrap();
+            let mismatched = Registry {
+                format: fmt,
+                version: 2,
+                buckets: vec![
+                    Entry { number: ROOT, id: 0x1111, details: at("memory:///root", "here") },
+                    Entry { number: 2, id: 0x2222, details: at("memory:///member", "east") },
+                ],
+            };
+            bucket::create(&root, layout::BUCKETS, layout::encode(&mismatched)).await.unwrap();
+
+            let id = format(&root, &Details::default()).await.unwrap();
+            assert_eq!(id, root_id);
+
+            let repaired = registry(&root).await.unwrap().expect("repaired registry");
+            assert_eq!(repaired.version, 3);
+            assert_eq!(repaired.buckets.len(), 2);
+            let root_entry = repaired.bucket(ROOT).expect("root entry");
+            assert_eq!(root_entry.id, root_id.id);
+            assert_eq!(root_entry.details, at("memory:///root", "here"));
+            verified(root_entry, Some(root_id)).unwrap();
+            let member = repaired.bucket(2).expect("member entry preserved");
+            assert_eq!(member.id, 0x2222);
+            assert_eq!(member.details, at("memory:///member", "east"));
+        });
     }
 }

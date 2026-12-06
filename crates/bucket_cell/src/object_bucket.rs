@@ -1140,6 +1140,8 @@ fn resolve_option_values(
 #[derive(Clone)]
 pub struct Registered {
     vars: Arc<[(String, OptionValue)]>,
+    #[cfg(test)]
+    test_stores: Arc<std::collections::HashMap<String, Arc<dyn ObjectStore>>>,
 }
 
 impl std::fmt::Debug for Registered {
@@ -1159,11 +1161,19 @@ impl Registered {
                 is_bucket_option(unnumbered(&name)).then_some((name, OptionValue::Valid(value)))
             })
             .collect();
-        Self { vars: filtered.into() }
+        Self {
+            vars: filtered.into(),
+            #[cfg(test)]
+            test_stores: Arc::default(),
+        }
     }
 
     pub fn from_env() -> Self {
-        Self { vars: env_bucket_options().into() }
+        Self {
+            vars: env_bucket_options().into(),
+            #[cfg(test)]
+            test_stores: Arc::default(),
+        }
     }
 
     /// Combines ambient cloud bucket-option environment variables (`AWS_*`, `GOOGLE_*`, `AZURE_*`,
@@ -1177,14 +1187,28 @@ impl Registered {
                 vars.push((name, OptionValue::Valid(value)));
             }
         }
-        Self { vars: vars.into() }
+        Self {
+            vars: vars.into(),
+            #[cfg(test)]
+            test_stores: Arc::default(),
+        }
     }
 
     #[cfg(test)]
     fn from_os_vars(
         vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Self {
-        Self { vars: filter_os_bucket_options(vars).into() }
+        Self { vars: filter_os_bucket_options(vars).into(), test_stores: Arc::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_stores(
+        vars: impl IntoIterator<Item = (String, String)>,
+        stores: impl IntoIterator<Item = (String, Arc<dyn ObjectStore>)>,
+    ) -> Self {
+        let mut reg = Self::new(vars);
+        reg.test_stores = Arc::new(stores.into_iter().collect());
+        reg
     }
 
     /// Opens the bucket at `url` using the host's unnumbered options in this shared snapshot.
@@ -1212,12 +1236,16 @@ impl Registered {
     ) -> Result<ObjectBucket, crate::Error> {
         let number = entry.number;
         let url = entry.details.url.as_deref().ok_or(crate::Error::NoBucket(number))?;
-        let options =
-            resolve_option_values(numbered_option_values(self.vars.iter().cloned(), number))
-                .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?;
-        let reached = reach(url, options, &Client::DEFAULT)
-            .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?;
-        let bucket = ObjectBucket::reached(reached);
+        #[cfg(test)]
+        let test_store = self.test_stores.get(url).cloned();
+        #[cfg(not(test))]
+        let test_store: Option<Arc<dyn ObjectStore>> = None;
+        let bucket = match test_store {
+            Some(store) => ObjectBucket::new(store, ""),
+            None => self
+                .open_url_numbered(url, number)
+                .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?,
+        };
         crate::identity::verified(entry, crate::identity::get_once(&bucket).await?)?;
         // Load and validate the member bucket's storage format gate (board 15151): rejects
         // future-ratcheted member buckets with `Error::Gates` and pins storage-1 / pre-ratchet
