@@ -2169,14 +2169,23 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
 /// Sweeps superseded fast WAL segments of `cell` in `fast_bucket`, overwriting each segment of an
 /// epoch strictly older than `head.epoch` and not equal to `head.fast_wal.active.epoch` with an
 /// authenticated 36-byte `CFTS` swept tombstone (`tombstoneOnSweep`, `sweepChecksActive`,
-/// `sweepKeepsFence`, board 12299).
+/// `sweepKeepsFence`, board 12299). cladefs: none while a take of the cell is mid-way, as a
+/// trusted read of `cold`, the cell's cold bucket, finds it (rule `trusted_cleanup`, doc-33): a
+/// superseded taker's state may be the newest then, naming its own WAL.
 pub async fn sweep_superseded<F: Bucket>(
     fast_bucket: &Arc<F>,
+    cold: &impl bucket_cell::Bucket,
     cell: CellId,
     head_epoch: u64,
     active_wal_epoch: Option<u64>,
     keys: &Ring,
 ) -> Result<usize, Failure> {
+    if rules().trusted_cleanup {
+        let head = bucket_cell::states::trusted(cold, cell).await?;
+        if head.as_ref().is_none_or(|head| !head.trusted()) {
+            return Ok(0);
+        }
+    }
     let prefix = layout::wal_prefix(cell);
     let listed = bucket::list(&**fast_bucket, &prefix).await?;
     let mut swept = 0usize;
@@ -2414,9 +2423,10 @@ mod tests {
             assert_eq!(read_back, large_data);
 
             // Sweep superseded epoch 1 -> overwrites with 36-byte authenticated `CFTS` tombstone.
-            let swept = sweep_superseded(&fast, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
-                .await
-                .unwrap();
+            let swept =
+                sweep_superseded(&fast, &*cold, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
+                    .await
+                    .unwrap();
             assert_eq!(swept, 2);
             let tomb = fast.get(&layout::wal(cell, w1.epoch(), 1)).await.unwrap();
             assert_eq!(tomb.bytes.len(), TOMBSTONE_LEN);
@@ -2506,7 +2516,7 @@ mod tests {
                 let recovered =
                     fence_and_recover(&w2, &cold, &fast, &active1, fast_wal(active2)).await;
                 assert_eq!(recovered.unwrap(), 1);
-                sweep_superseded(&fast, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
+                sweep_superseded(&fast, &*cold, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
                     .await
                     .unwrap();
 
@@ -4602,5 +4612,33 @@ mod tests {
             assert_eq!(reads1.load(Ordering::Acquire), 1);
             assert!(bucket::head(&*cold, &own_key1).await.unwrap().is_some());
         });
+    }
+
+    /// Rule `trusted_cleanup` (doc-33): no superseded fast WAL is swept while a take of the cell
+    /// is mid-way, the record's epoch past the newest state's. Without it, the sweep goes by a
+    /// taking that a later claim superseded, whose state may yet be the newest.
+    #[tokio::test]
+    async fn sweeps_wait_out_takes_mid_way() {
+        async fn swept(rules: bucket_cell::Rules) -> usize {
+            bucket_cell::set_rules(rules);
+            let (cold, fast) = (memory_bucket(), memory_bucket());
+            let cell = layout::test_cell(5);
+            lifecycle::create(&*cold, cell, 0).await.unwrap();
+            let _w1 = Writer::open(cold.clone(), cell, 10, 0).await.unwrap();
+            let w2 = Writer::open(cold.clone(), cell, 20, 0).await.unwrap();
+            let superseded = layout::wal(cell, 1, 0);
+            let body = Bytes::from(vec![7u8; 4 * TOMBSTONE_LEN]);
+            fast.put(&superseded, body, bucket::PutMode::Create).await.unwrap();
+            // A later claim, its taker yet to open: a take mid-way.
+            let read = bucket_cell::head::read(&*cold, cell).await.unwrap();
+            let taking = bucket_cell::head::Taking { holder: 30, ..Default::default() };
+            bucket_cell::head::take(&*cold, cell, read, &taking).await.unwrap();
+            let swept = sweep_superseded(&fast, &*cold, cell, 2, Some(2), w2.keys()).await;
+            bucket_cell::set_rules(bucket_cell::Rules::ALL);
+            swept.unwrap()
+        }
+        assert_eq!(swept(bucket_cell::Rules::ALL).await, 0);
+        let untrusting = bucket_cell::Rules { trusted_cleanup: false, ..bucket_cell::Rules::ALL };
+        assert_eq!(swept(untrusting).await, 1);
     }
 }

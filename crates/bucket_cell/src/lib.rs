@@ -834,8 +834,15 @@ pub struct Rules {
     /// cladefs: a cell made off the bucket path uploads nothing before its record is made
     /// (doc-33, Cells made off the bucket path; board 16305): without it, a host lost before the
     /// record leaves objects no record names, which a pass deletes from under a later maker.
+    /// Nothing makes a cell off the bucket path yet: board 16305's local makes read it.
     /// TLA+: `specs/bucket/mutations/NoRecordBeforeUpload.cfg`.
     pub record_before_upload: bool,
+    /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
+    /// past the newest state's (doc-33, `statesTrusted` for the zonal sweep and the cold GC): a
+    /// superseded taker's state, landed, may be the newest then, naming its own WAL and extents it
+    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`).
+    /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
+    pub trusted_cleanup: bool,
 }
 
 impl Rules {
@@ -881,6 +888,7 @@ impl Rules {
         dropped_named: true,
         collector_to_state_end: true,
         record_before_upload: true,
+        trusted_cleanup: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -930,6 +938,7 @@ impl Rules {
             "dropped_named" => rules.dropped_named = false,
             "collector_to_state_end" => rules.collector_to_state_end = false,
             "record_before_upload" => rules.record_before_upload = false,
+            "trusted_cleanup" => rules.trusted_cleanup = false,
             _ => return false,
         }
         true
