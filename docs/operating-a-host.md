@@ -251,9 +251,12 @@ direct-to-cold-bucket threshold. For cross-AZ takeover recovery, set
 refuses any bucket URL in a cell head outside `[fast_wal].bucket` and that
 allowlist. Fast WAL cells
 (`CreateCellRequest.fast_wal = true`, `FsyncLevel.FSYNC_LEVEL_FAST_WAL`) perform
-zero local disk `fsync`s and keep compute nodes 100% stateless cache-only; losing
-any node at any time loses zero acknowledged commits, and takeover from another
-host fences and recovers the active WAL automatically.
+zero local disk `fsync`s on the commit path and keep compute nodes 100% stateless
+cache-only; losing any node at any time loses zero acknowledged commits, and
+takeover from another host fences and recovers the active WAL automatically.
+The cell directory, a cache, has each framed segment synced, and its entry,
+in the background as the segment's framing ends, off every commit, so that a
+crash leaves a directory that opens again (board 16487).
 
 ### Buckets and their numbers
 
