@@ -51,7 +51,7 @@ pub(super) fn collector_node(
         .create_node()
         .name(format!("collector {number}"))
         .ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, number)));
-    node.init(move || {
+    node_local::build_node(node, move || {
         let bucket = bucket.clone();
         async move {
             // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
@@ -67,7 +67,6 @@ pub(super) fn collector_node(
             std::future::pending::<()>().await;
         }
     })
-    .build()
 }
 
 /// A cell for a pass over one cell: one the bucket lists, as the seed picks, or `own`, the

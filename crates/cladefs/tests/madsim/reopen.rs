@@ -973,15 +973,13 @@ async fn shadowed(
     let ip = shadow_ip(number);
     let seat = Seat { ip, token: u64::from(HOST), peers: Some(vec![ip]) };
     let root = world.root.clone();
-    let shadow = handle
-        .create_node()
-        .name(format!("shadow {number}"))
-        .ip(ip)
-        .init(move || {
+    let shadow = node_local::build_node(
+        handle.create_node().name(format!("shadow {number}")).ip(ip),
+        move || {
             let (seat, root, home) = (seat.clone(), root.clone(), Home::Shared(bucket.clone()));
             async move { crate::boot_at(seat, &root, home, KEPT, None).await }
-        })
-        .build();
+        },
+    );
     host_fs::copy_disk(world.host, shadow.id());
     let before = host_fs::walk_disk(shadow.id());
     let compared = compared_on(&shadow, &held, decided, &before, &world.root).await;

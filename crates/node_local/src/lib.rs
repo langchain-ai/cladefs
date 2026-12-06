@@ -21,16 +21,18 @@ pub mod env;
 /// simulated node incarnation under `--cfg madsim` so co-located simulated hosts never overwrite
 /// each other's settings (review 424 #2646, review 427 #2670).
 ///
-/// Retains at most one slot per `(ThreadId, Option<NodeId>)`, updating in place and treating
-/// mismatched generations as reset to `default` so repeated node restarts never leak entries.
+/// Retains at most one slot per `(Option<RuntimeId>, ThreadId, Option<NodeId>)`, updating in place
+/// and treating mismatched generations as reset to `default` so repeated node restarts never leak
+/// entries.
 pub struct NodeAtomicI32 {
     #[cfg(not(madsim))]
     value: std::sync::atomic::AtomicI32,
     #[cfg(madsim)]
     default: i32,
     #[cfg(madsim)]
-    by_node:
-        std::sync::Mutex<Vec<((std::thread::ThreadId, Option<madsim::task::NodeId>), u64, i32)>>,
+    by_node: std::sync::Mutex<
+        Vec<((Option<RuntimeId>, std::thread::ThreadId, Option<madsim::task::NodeId>), u64, i32)>,
+    >,
 }
 
 impl NodeAtomicI32 {
@@ -89,68 +91,130 @@ impl NodeAtomicI32 {
     }
 
     #[cfg(madsim)]
-    fn key() -> (std::thread::ThreadId, Option<madsim::task::NodeId>) {
-        let node = madsim::runtime::Handle::try_current().ok().map(|_| madsim::plugin::node());
-        (std::thread::current().id(), node)
+    fn key() -> (Option<RuntimeId>, std::thread::ThreadId, Option<madsim::task::NodeId>) {
+        let runtime = current_runtime_id();
+        let node = runtime.map(|_| madsim::plugin::node());
+        (runtime, std::thread::current().id(), node)
     }
 }
 
-/// A simulated node, among those of every simulation the process ran: the thread its simulation
-/// runs on, and its node there.
+/// Unique identity of a live madsim [`Runtime`](madsim::runtime::Runtime), distinguishing distinct
+/// runtimes driven on the same thread (review 697 #4338).
 #[cfg(madsim)]
-pub(crate) type Node = (std::thread::ThreadId, madsim::task::NodeId);
+pub(crate) type RuntimeId = u64;
 
-/// Each simulated node's boot generation, bumped on [`starting`] and [`kill`] so that `host_fs`
-/// knows when a restarted node first touches its disk after a crash.
+/// A simulated node, unique across every simulation runtime the process creates: its runtime
+/// identity and its node ID within that runtime (review 697 #4338).
 #[cfg(madsim)]
-static GENERATIONS: std::sync::Mutex<Vec<(Node, u64)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) type Node = (RuntimeId, madsim::task::NodeId);
+
+/// Identifies the currently entered madsim runtime via its per-runtime [`NetSim`] allocation,
+/// pruning dropped runtimes before matching so reused addresses never alias an older runtime
+/// (review 697 #4338).
+#[cfg(madsim)]
+fn current_runtime_id() -> Option<RuntimeId> {
+    madsim::runtime::Handle::try_current().ok()?;
+    let net = madsim::net::NetSim::current();
+    let ptr = std::sync::Arc::as_ptr(&net);
+    static RUNTIMES: std::sync::Mutex<Vec<(std::sync::Weak<madsim::net::NetSim>, RuntimeId)>> =
+        std::sync::Mutex::new(Vec::new());
+    static NEXT_RUNTIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut runtimes = RUNTIMES.lock().unwrap();
+    runtimes.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, id)) = runtimes.iter().find(|(weak, _)| weak.as_ptr() == ptr) {
+        return Some(*id);
+    }
+    let id = NEXT_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    runtimes.push((std::sync::Arc::downgrade(&net), id));
+    Some(id)
+}
+
+#[cfg(madsim)]
+pub(crate) fn current_node() -> Option<Node> {
+    Some((current_runtime_id()?, madsim::plugin::node()))
+}
+
+#[cfg(madsim)]
+fn node_of(id: madsim::task::NodeId) -> Node {
+    (current_runtime_id().expect("node_local called outside a madsim runtime"), id)
+}
+
+#[cfg(madsim)]
+struct NodeState {
+    generation: u64,
+    starts: u64,
+    /// Generation already reset synchronously inside [`build_node`]'s restart hook, so the new
+    /// `init` future's leading [`starting`] call does not double-bump `generation` and invalidate
+    /// incarnations captured on the replacement node before `init` was first polled (review 697
+    /// #4337).
+    sync_reset_gen: Option<u64>,
+}
+
+/// Each simulated node's boot generation and start count, updated on [`starting`], [`kill`],
+/// [`start`], and [`build_node`] restarts so `host_fs` crashes disks on restart, [`kill`] detects
+/// concurrent starts, and [`Incarnation`] detects killed/replaced incarnations immediately.
+#[cfg(madsim)]
+static NODES: std::sync::Mutex<Vec<(Node, NodeState)>> = std::sync::Mutex::new(Vec::new());
 
 /// The current simulated node's boot generation: `0` outside a simulation node, incremented each
-/// time the node is killed or started anew ([`kill`], [`starting`]).
+/// time the node is killed or started anew ([`kill`], [`starting`], [`build_node`]).
 #[cfg(madsim)]
 pub fn generation() -> u64 {
-    if madsim::runtime::Handle::try_current().is_err() {
+    let Some(node) = current_node() else {
         return 0;
-    }
-    let node = (std::thread::current().id(), madsim::plugin::node());
+    };
     generation_of(node)
 }
 
 #[cfg(madsim)]
 fn generation_of(node: Node) -> u64 {
-    GENERATIONS.lock().unwrap().iter().find(|(of, _)| *of == node).map_or(0, |(_, count)| *count)
+    NODES.lock().unwrap().iter().find(|(of, _)| *of == node).map_or(0, |(_, s)| s.generation)
 }
 
 /// Clears `node`'s simulated environment and advances its generation.
 #[cfg(madsim)]
 fn reset(node: Node) {
     env::clear(node);
-    let mut gens = GENERATIONS.lock().unwrap();
-    match gens.iter_mut().find(|(of, _)| *of == node) {
-        Some((_, count)) => *count += 1,
-        None => gens.push((node, 1)),
+    let mut nodes = NODES.lock().unwrap();
+    match nodes.iter_mut().find(|(of, _)| *of == node) {
+        Some((_, state)) => {
+            state.generation += 1;
+            state.sync_reset_gen = None;
+        }
+        None => nodes.push((node, NodeState { generation: 1, starts: 0, sync_reset_gen: None })),
     }
 }
-
-/// cladefs: how many times each simulated node was started ([`start`], [`starting`]): what a
-/// [`kill`] compares across its drain to tell whether the node it leaves down, or up, is still the
-/// incarnation it killed (board 16186).
-#[cfg(madsim)]
-static STARTS: std::sync::Mutex<Vec<(Node, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// How many times `node` was started.
 #[cfg(madsim)]
 fn starts(node: Node) -> u64 {
-    STARTS.lock().unwrap().iter().find(|(of, _)| *of == node).map_or(0, |(_, count)| *count)
+    NODES.lock().unwrap().iter().find(|(of, _)| *of == node).map_or(0, |(_, s)| s.starts)
 }
 
 /// Counts `node` started once more.
 #[cfg(madsim)]
 fn started(node: Node) {
-    let mut starts = STARTS.lock().unwrap();
-    match starts.iter_mut().find(|(of, _)| *of == node) {
-        Some((_, count)) => *count += 1,
-        None => starts.push((node, 1)),
+    let mut nodes = NODES.lock().unwrap();
+    match nodes.iter_mut().find(|(of, _)| *of == node) {
+        Some((_, state)) => state.starts += 1,
+        None => nodes.push((node, NodeState { generation: 0, starts: 1, sync_reset_gen: None })),
+    }
+}
+
+/// Synchronously advances `node`'s start count and generation inside madsim's
+/// `TaskHandle::restart`, marking `sync_reset_gen` so the replacement `init` future's leading
+/// [`starting`] call does not double-bump (review 697 #4337).
+#[cfg(madsim)]
+fn sync_restart(node: Node) {
+    env::clear(node);
+    let mut nodes = NODES.lock().unwrap();
+    match nodes.iter_mut().find(|(of, _)| *of == node) {
+        Some((_, state)) => {
+            state.starts += 1;
+            state.generation += 1;
+            state.sync_reset_gen = Some(state.generation);
+        }
+        None => nodes.push((node, NodeState { generation: 1, starts: 1, sync_reset_gen: Some(1) })),
     }
 }
 
@@ -201,8 +265,11 @@ impl Incarnation {
             Ok(handle) => {
                 let id = madsim::plugin::node();
                 // Runner node 0 cannot be killed and is absent from madsim's `nodes` map.
-                (!is_runner_node(id) && handle.get_node(id).is_some())
-                    .then(|| (std::thread::current().id(), id))
+                if !is_runner_node(id) && handle.get_node(id).is_some() {
+                    current_node()
+                } else {
+                    None
+                }
             }
             // Outside a madsim runtime there is no simulated node to track.
             Err(_) => None,
@@ -222,7 +289,7 @@ impl Incarnation {
             if generation_of(node) != self.generation {
                 return true;
             }
-            if node.0 == std::thread::current().id()
+            if current_runtime_id() == Some(node.0)
                 && let Ok(handle) = madsim::runtime::Handle::try_current()
                 && !is_runner_node(node.1)
                 && handle.get_node(node.1).is_some()
@@ -258,10 +325,61 @@ pub fn dying() -> bool {
     false
 }
 
+/// Builds a simulated node whose `init` factory synchronously closes sockets, clears the
+/// environment, and advances the node's start count and generation inside madsim's
+/// `TaskHandle::restart` — *before* any killed task of the replaced incarnation can be dropped or
+/// the replacement `init` future is first polled (review 697 #4337).
+#[cfg(madsim)]
+pub fn build_node<F, Fut>(
+    builder: madsim::runtime::NodeBuilder<'_>,
+    new_task: F,
+) -> madsim::runtime::NodeHandle
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future + 'static,
+{
+    let slot: std::sync::Arc<std::sync::OnceLock<(Node, std::sync::Weak<madsim::net::NetSim>)>> =
+        std::sync::Arc::new(std::sync::OnceLock::new());
+    let slot_init = slot.clone();
+    let handle = builder
+        .init(move || {
+            if let Some((node, net)) = slot_init.get() {
+                // Runs synchronously inside `TaskHandle::restart`, while `TaskHandle.nodes` is
+                // locked and before any killed task of the replaced incarnation can be popped and
+                // dropped. `NetSim::reset_node` locks only `NetSim.network`, never `TaskHandle`.
+                if let Some(net) = net.upgrade() {
+                    net.reset_node(node.1);
+                }
+                sync_restart(*node);
+            }
+            let fut = new_task();
+            let slot_poll = slot_init.clone();
+            async move {
+                // Populates `slot` on first poll when `build_node` ran outside `block_on`.
+                slot_poll.get_or_init(|| {
+                    (
+                        current_node().expect("madsim init task runs inside a runtime"),
+                        std::sync::Arc::downgrade(&madsim::net::NetSim::current()),
+                    )
+                });
+                fut.await
+            }
+        })
+        .build();
+    if let Some(runtime) = current_runtime_id() {
+        let net = std::sync::Arc::downgrade(&madsim::net::NetSim::current());
+        // `slot` is populated once; `get_or_init` handles both `build_node` and first-poll paths.
+        slot.get_or_init(|| ((runtime, handle.id()), net));
+    }
+    handle
+}
+
 /// Clears the simulated node's environment and sockets and advances its generation, as it starts:
 /// what a node's `init` calls first, so that a node madsim starts again itself, as one whose panic
 /// its `restart_on_panic` matches, starts afresh as a process does at its boot. One [`kill`] or
-/// [`restart`] killed was reset already.
+/// [`restart`] killed was reset already; one built with [`build_node`] was already reset
+/// synchronously inside `TaskHandle::restart` and consumes that marker here without bumping
+/// generation a second time (review 697 #4337).
 ///
 /// cladefs: its sockets closed here, whoever started it: madsim's own restart (its
 /// `restart_on_panic` timer's) kills the incarnation it replaces without closing that one's
@@ -271,9 +389,18 @@ pub fn dying() -> bool {
 /// node is this incarnation's yet: its `init` runs this first.
 #[cfg(madsim)]
 pub fn starting() {
-    let node = madsim::plugin::node();
-    madsim::net::NetSim::current().reset_node(node);
-    let node = (std::thread::current().id(), node);
+    let id = madsim::plugin::node();
+    let node = node_of(id);
+    {
+        let mut nodes = NODES.lock().unwrap();
+        if let Some((_, state)) = nodes.iter_mut().find(|(of, _)| *of == node)
+            && state.sync_reset_gen == Some(state.generation)
+        {
+            state.sync_reset_gen = None;
+            return;
+        }
+    }
+    madsim::net::NetSim::current().reset_node(id);
     started(node);
     reset(node);
 }
@@ -287,7 +414,7 @@ pub fn starting() {
 /// cladefs: whether `node` is down still, as this kill left it: not if another's [`restart`], or
 /// madsim's own, started it again as its tasks drained, an incarnation of no kill of this one's,
 /// which it leaves as it is, resetting nothing of it, whether it runs or another kill took it down
-/// again (counted by [`STARTS`], and whether it is down: review 636 #4003, review 640 #4031). What a kill goes on to do to a host down
+/// again (counted by [`NODES`], and whether it is down: review 636 #4003, review 640 #4031). What a kill goes on to do to a host down
 /// (`host_fs::lose`, its disk replaced) waits for `true`: done to the incarnation started meanwhile,
 /// it took that one's disk from under it as it ran, and its generation bumped crashed its disk at
 /// its next call (board 16186, seed 63: a running daemon's cell directories on a disk made anew,
@@ -295,7 +422,7 @@ pub fn starting() {
 #[cfg(madsim)]
 pub async fn kill(node: madsim::task::NodeId) -> bool {
     let handle = madsim::runtime::Handle::current();
-    let key = (std::thread::current().id(), node);
+    let key = node_of(node);
     let before = starts(key);
     handle.kill(node);
     madsim::time::sleep(DRAINED).await;
@@ -337,7 +464,7 @@ pub async fn restart(node: madsim::task::NodeId) {
 #[cfg(madsim)]
 pub fn start(node: madsim::task::NodeId) {
     let handle = madsim::runtime::Handle::current();
-    let key = (std::thread::current().id(), node);
+    let key = node_of(node);
     handle.kill(node);
     reset(key);
     started(key);

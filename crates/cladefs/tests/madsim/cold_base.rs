@@ -841,10 +841,12 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
         "expected host1 to serve peers from local part_cache with 0 bucket pass-throughs \
          (part_cache={h1_served_cache}, bucket={h1_served_bucket})"
     );
-    assert!(
-        cold_peers_served_bucket >= 16,
+    let expected_cold_peer_bucket_parts = s1_deltas[2].bucket_parts + s1_deltas[3].bucket_parts;
+    assert_eq!(
+        cold_peers_served_bucket, expected_cold_peer_bucket_parts,
         "expected Prometheus peer_served_parts_by_source{{source=\"bucket\"}} on cold host3+host4 \
-         to expose R2 pass-throughs (got {cold_peers_served_bucket})"
+         to match every cold-peer R2 pass-through (got {cold_peers_served_bucket}, expected \
+         {expected_cold_peer_bucket_parts})"
     );
 
     // --- Step 2: host3 forks the same base and reads the SAME half A (now warm in cluster!) ---

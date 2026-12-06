@@ -744,7 +744,7 @@ pub(super) async fn migrate_on(
     if crate::drain::draining(daemon) {
         return Err(draining_status());
     }
-    let migration = rand::random::<u64>() | 1;
+    let migration = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
     let (mut client, channel) = client(daemon, &peer).map_err(control_errno)?;
     let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
     let entry = {
@@ -2862,7 +2862,8 @@ pub(super) mod target {
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
         }
-        let token = token.unwrap_or_else(|| rand::random::<u64>() | 1);
+        let token =
+            token.unwrap_or_else(|| node_local::sim_random_u64().unwrap_or_else(rand::random) | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
         let entry = Entry { child, origin, path, bucket, epoch, migrating };
         local_cell::upload::blocking(|| host.note(&entry))

@@ -86,12 +86,18 @@ pub fn var(name: impl AsRef<OsStr>) -> Result<String, VarError> {
 }
 
 #[cfg(madsim)]
-type Key = (std::thread::ThreadId, Option<madsim::task::NodeId>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Node(crate::Node),
+    Thread(std::thread::ThreadId),
+}
 
 #[cfg(madsim)]
 fn key() -> Key {
-    let node = madsim::runtime::Handle::try_current().ok().map(|_| madsim::plugin::node());
-    (std::thread::current().id(), node)
+    match crate::current_node() {
+        Some(node) => Key::Node(node),
+        None => Key::Thread(std::thread::current().id()),
+    }
 }
 
 /// Each simulated node's environment, if it was given one ([`set_vars`]).
@@ -117,5 +123,5 @@ pub fn set_vars<K: Into<OsString>, V: Into<OsString>>(vars: impl IntoIterator<It
 /// Clears `node`'s simulated environment ([`crate::reset`]).
 #[cfg(madsim)]
 pub(crate) fn clear(node: crate::Node) {
-    VARS.lock().unwrap().retain(|(of, _)| *of != (node.0, Some(node.1)));
+    VARS.lock().unwrap().retain(|(of, _)| *of != Key::Node(node));
 }

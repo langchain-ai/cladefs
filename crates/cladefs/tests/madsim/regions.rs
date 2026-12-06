@@ -413,16 +413,17 @@ impl Regions {
                     peers: peers.clone(),
                     part_cache: true,
                 };
-                handle
-                    .create_node()
-                    .name(format!("host{host}"))
-                    .ip(control(host).ip())
-                    .restart_on_panic_matching(BOOT_FAILED)
-                    .init(move || {
+                node_local::build_node(
+                    handle
+                        .create_node()
+                        .name(format!("host{host}"))
+                        .ip(control(host).ip())
+                        .restart_on_panic_matching(BOOT_FAILED),
+                    move || {
                         let (root, home) = (root.clone(), home.clone());
                         async move { boot(host, &root, home, Kept::NONE, None).await }
-                    })
-                    .build()
+                    },
+                )
             })
             .collect();
         Self { regions, nodes, _kmses: kms_dirs }

@@ -9,7 +9,7 @@
 #![cfg(madsim)]
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -171,5 +171,193 @@ fn incarnation_tracks_its_origin_node_across_kill_and_restart() {
         let runner_inc = node_local::Incarnation::now();
         assert!(!runner_inc.is_gone(), "runner incarnation must not be gone");
         assert!(!node_local::dying(), "runner must not report dying");
+    });
+}
+
+/// Records `inc.is_gone()` and whether the replacement `init` future had been polled yet when a
+/// task of the replaced incarnation is dropped (review 697 #4337).
+struct RestartDropGuard {
+    inc: node_local::Incarnation,
+    new_init_polled: Arc<AtomicBool>,
+    observed: Arc<Mutex<Vec<(bool, bool)>>>,
+}
+
+impl Drop for RestartDropGuard {
+    fn drop(&mut self) {
+        self.observed
+            .lock()
+            .unwrap()
+            .push((self.inc.is_gone(), self.new_init_polled.load(Ordering::SeqCst)));
+    }
+}
+
+/// Review 697 #4337: a direct `Handle::restart` (as madsim's `restart_on_panic_matching` timer
+/// executes) replaces `node.info` before old tasks drop and before the replacement `init` future
+/// is first polled. `node_local::build_node` must invalidate the replaced incarnation synchronously
+/// inside `TaskHandle::restart` so every dropped old task sees `is_gone() == true` even before the
+/// replacement `init` polls `starting()`, and `starting()` must not double-bump generation on an
+/// incarnation captured on the replacement before `init` ran.
+#[test]
+fn supervised_restart_invalidates_incarnation_before_new_init_polls() {
+    const OLD_TASKS: usize = 64;
+    let runtime = madsim::runtime::Runtime::new();
+    runtime.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let boot = Arc::new(AtomicU64::new(0));
+        let new_init_polled = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let first_inc = Arc::new(Mutex::new(None));
+
+        let (boot_init, new_init_polled_init, observed_init, first_inc_init) =
+            (boot.clone(), new_init_polled.clone(), observed.clone(), first_inc.clone());
+        let node = node_local::build_node(
+            handle.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            move || {
+                let (boot, new_init_polled, observed, first_inc) = (
+                    boot_init.clone(),
+                    new_init_polled_init.clone(),
+                    observed_init.clone(),
+                    first_inc_init.clone(),
+                );
+                async move {
+                    let n = boot.fetch_add(1, Ordering::SeqCst);
+                    if n > 0 {
+                        new_init_polled.store(true, Ordering::SeqCst);
+                    }
+                    node_local::starting();
+                    if n == 0 {
+                        let inc = node_local::Incarnation::now();
+                        *first_inc.lock().unwrap() = Some(inc);
+                        for _ in 0..OLD_TASKS {
+                            let guard = RestartDropGuard {
+                                inc,
+                                new_init_polled: new_init_polled.clone(),
+                                observed: observed.clone(),
+                            };
+                            drop(madsim::task::spawn(async move {
+                                std::future::pending::<()>().await;
+                                drop(guard);
+                            }));
+                        }
+                    }
+                    std::future::pending::<()>().await
+                }
+            },
+        );
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        let old_inc = first_inc.lock().unwrap().expect("first incarnation recorded");
+        assert!(!old_inc.is_gone(), "live incarnation must not be gone before restart");
+
+        // Trigger madsim's raw `Handle::restart` directly (same path as `restart_on_panic*`).
+        handle.restart(node.id());
+        // Synchronously after `restart`, BEFORE the replacement `init` future has been polled:
+        assert!(
+            !new_init_polled.load(Ordering::SeqCst),
+            "replacement init must not have been polled synchronously during restart"
+        );
+        assert!(
+            old_inc.is_gone(),
+            "old incarnation must already report gone before the replacement init's first poll"
+        );
+
+        // Capture an incarnation on the replacement node before its `init` calls `starting()`.
+        let replacement_inc = handle
+            .get_node(node.id())
+            .unwrap()
+            .spawn(async { node_local::Incarnation::now() })
+            .await
+            .unwrap();
+        madsim::time::sleep(Duration::from_millis(10)).await;
+
+        assert!(new_init_polled.load(Ordering::SeqCst), "replacement init must have run");
+        assert!(
+            !replacement_inc.is_gone(),
+            "replacement init's starting() must not double-bump and invalidate its own incarnation"
+        );
+        let drops = observed.lock().unwrap();
+        assert_eq!(drops.len(), OLD_TASKS, "every replaced task must have been dropped");
+        assert!(
+            drops.iter().all(|(gone, _)| *gone),
+            "every dropped task of the replaced incarnation must observe is_gone() == true"
+        );
+        assert!(
+            drops.iter().any(|(_, init_polled)| !*init_polled),
+            "test must cover teardown occurring before the replacement init's first poll"
+        );
+    });
+}
+
+/// Review 697 #4338: two live madsim runtimes driven on the same thread both allocate `NodeId(1)`.
+/// Starting, killing, or restarting host 1 in runtime B must never perturb runtime A's live host 1
+/// incarnation, generation, or environment.
+#[test]
+fn two_runtimes_on_one_thread_isolate_incarnations() {
+    let rt_a = madsim::runtime::Runtime::new();
+    let rt_b = madsim::runtime::Runtime::new();
+
+    let (node_a, inc_a) = rt_a.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let node = node_local::build_node(
+            handle.create_node().name("host-a").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            || async {
+                node_local::starting();
+                node_local::env::set_vars([("RT", "A")]);
+                std::future::pending::<()>().await;
+            },
+        );
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        let inc = handle
+            .get_node(node.id())
+            .unwrap()
+            .spawn(async { node_local::Incarnation::now() })
+            .await
+            .unwrap();
+        assert!(!inc.is_gone());
+        (node.id(), inc)
+    });
+
+    rt_b.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let node_b = node_local::build_node(
+            handle.create_node().name("host-b").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            || async {
+                node_local::starting();
+                node_local::env::set_vars([("RT", "B")]);
+                std::future::pending::<()>().await;
+            },
+        );
+        assert_eq!(node_b.id(), node_a, "both runtimes allocate the same NodeId");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        let inc_b = handle
+            .get_node(node_b.id())
+            .unwrap()
+            .spawn(async { node_local::Incarnation::now() })
+            .await
+            .unwrap();
+        assert!(!inc_b.is_gone());
+        assert!(!inc_a.is_gone(), "starting node 1 in runtime B must not invalidate runtime A");
+
+        assert!(node_local::kill(node_b.id()).await);
+        assert!(inc_b.is_gone());
+        assert!(!inc_a.is_gone(), "killing node 1 in runtime B must not invalidate runtime A");
+
+        node_local::start(node_b.id());
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        assert!(!inc_a.is_gone(), "restarting node 1 in runtime B must not invalidate runtime A");
+    });
+
+    rt_a.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let (gone_on_a, env_a) = handle
+            .get_node(node_a)
+            .unwrap()
+            .spawn(async move { (inc_a.is_gone(), node_local::env::var("RT").ok()) })
+            .await
+            .unwrap();
+        assert!(!gone_on_a, "runtime A's live incarnation must still be alive back in runtime A");
+        assert_eq!(env_a.as_deref(), Some("A"), "runtime B must not clear runtime A's env");
+
+        assert!(node_local::kill(node_a).await);
+        assert!(inc_a.is_gone(), "killing node 1 in runtime A must invalidate inc_a");
     });
 }

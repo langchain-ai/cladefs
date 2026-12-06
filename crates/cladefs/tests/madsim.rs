@@ -581,18 +581,19 @@ fn hosts_keeping(
         .zip(&roots)
         .map(|(host, root)| {
             let (root, bucket, fast) = (root.clone(), bucket.clone(), fast.clone());
-            handle
-                .create_node()
-                .name(format!("host{host}"))
-                .ip(control(host).ip())
-                .restart_on_panic_matching(BOOT_FAILED)
-                .restart_on_panic_matching(cladefs::cladefsd::EXITS)
-                .init(move || {
+            node_local::build_node(
+                handle
+                    .create_node()
+                    .name(format!("host{host}"))
+                    .ip(control(host).ip())
+                    .restart_on_panic_matching(BOOT_FAILED)
+                    .restart_on_panic_matching(cladefs::cladefsd::EXITS),
+                move || {
                     let (root, home) = (root.clone(), Home::Shared(bucket.clone()));
                     let fast = fast.clone();
                     async move { boot(host, &root, home, kept, fast).await }
-                })
-                .build()
+                },
+            )
         })
         .collect();
     (nodes, roots)
@@ -1593,7 +1594,7 @@ fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
     let handle = madsim::runtime::Handle::current();
     let bucket = bucket.clone();
     let node = handle.create_node().name("collector").ip("10.0.0.101".parse().unwrap());
-    node.init(move || {
+    node_local::build_node(node, move || {
         let bucket = bucket.clone();
         async move {
             // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
@@ -1608,7 +1609,6 @@ fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
             std::future::pending::<()>().await;
         }
     })
-    .build()
 }
 
 /// A pass of the collector over `bucket`, as `holder`, which no other pass is: what it did,
@@ -2836,20 +2836,18 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
             let fresh_host = fresh as u8 + 1;
             let fresh_root = Path::new(ROOTS).join(format!("host{fresh_host}"));
             let (root_init, bucket_init) = (fresh_root.clone(), bucket.clone());
-            let fresh_node =
+            let fresh_node = node_local::build_node(
                 handle
                     .create_node()
                     .name(format!("host{fresh_host}"))
                     .ip(control(fresh_host).ip())
                     .restart_on_panic_matching(BOOT_FAILED)
-                    .restart_on_panic_matching(cladefs::cladefsd::EXITS)
-                    .init(move || {
-                        let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
-                        async move {
-                            boot(fresh_host, &root, home, Kept::ephemeral(fresh_host), None).await
-                        }
-                    })
-                    .build();
+                    .restart_on_panic_matching(cladefs::cladefsd::EXITS),
+                move || {
+                    let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
+                    async move { boot(fresh_host, &root, home, Kept::ephemeral(fresh_host), None).await }
+                },
+            );
             nodes.push(fresh_node);
             roots.push(fresh_root);
             handle
