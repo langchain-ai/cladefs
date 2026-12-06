@@ -62,4 +62,5 @@ Record {
     legacy: None,
     paths_from: 1,
     origin_paths_from: None,
+    level: None,
 }
