@@ -1,6 +1,8 @@
 # TASK-560 (board 2516) put back: an eviction reaps every evicting part of its extent, another
 # eviction's too, freeing that one's slab before its unmaps were sent: a VM process that acknowledged
 # all it was sent keeps a freed slab mapped (spec rule ownTokens).
+# Today's eviction otherwise, for its own parts: homing, punches outside the extent's lock, late
+# scrubs (reviews 743, 747); another's parts, their slabs kept in their slots again, it frees.
 # Kind: concurrency
 # Features: shuttle
 # Killer: cache::shuttle_tests::evictions_race_page_ins_and_maps_in_any_order
@@ -11,35 +13,23 @@
      /// Being evicted, by the eviction holding the token, which holds the slab: unmapped from the
      /// windows that map it, then freed.
 -    Evicting(EvictionToken),
-+    Evicting(PartSlab),
++    Evicting(Option<PartSlab>),
      /// Its read in failed, as the next waiting for it are told; asked for again, it is read in
      /// anew.
      Failed(Errno),
-@@ -3031,9 +3031,9 @@
-     }
- 
-     fn evict_pages_with_cause(&self, pages: Range<u64>, by_governor: bool) -> u64 {
--        let (evictions, windows) = {
-+        let (runs, windows) = {
-             let mut parts = self.parts.with(Mutex::lock);
--            let mut evictions = Vec::new();
-+            let mut runs = std::collections::BTreeMap::new();
-             for part in self.parts_of(pages) {
-                 // One pinned stays in memory, where its lists' VM process maps it with nothing
-                 // to fault it in again (board 15017); revocation still evicts it.
-@@ -3044,22 +3044,22 @@
+@@ -3044,17 +3044,18 @@
                  if !matches!(slot, PartSlot::Present(_)) {
                      continue;
                  }
 -                let token = EvictionToken::new();
 -                let PartSlot::Present(slab) = std::mem::replace(slot, PartSlot::Evicting(token))
--                else {
-+                let PartSlot::Present(slab) = std::mem::replace(slot, PartSlot::Absent) else {
++                let PartSlot::Present(slab) = std::mem::replace(slot, PartSlot::Evicting(None))
+                 else {
                      unreachable!("a part present")
                  };
 +                let at = slab.location().offset;
-+                runs.insert(at, at + slab.len());
-+                *slot = PartSlot::Evicting(slab);
++                evictions.push((part, at, at + slab.len()));
++                parts.slots[part] = PartSlot::Evicting(Some(slab));
                  parts.cold_strikes[part] = 0;
                  self.present.fetch_sub(1, Ordering::SeqCst);
                  if parts.pins[part] == 0 {
@@ -49,134 +39,50 @@
              }
              parts.windows.retain(|_, window| window.strong_count() > 0);
              let mapped = !parts.windows.is_empty();
-             let was_mapped = self.mapped.swap(mapped, Ordering::Relaxed);
--            if !evictions.is_empty() && parts.evictable == 0 {
-+            if !runs.is_empty() && parts.evictable == 0 {
-                 if let Some(cache) = self.cache.upgrade() {
-                     cache.eviction_remove(self.eviction_id);
-                 }
-@@ -3072,110 +3072,33 @@
-                     );
-                 }
-             }
--            (evictions, parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>())
-+            (runs, parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>())
-         };
--        if evictions.is_empty() {
-+        if runs.is_empty() {
+@@ -3077,11 +3078,25 @@
+         if evictions.is_empty() {
              return 0;
          }
 -        let evicted = Evicted::new(self.arena, &evictions);
++        let own: Vec<usize> = evictions.iter().map(|&(part, _, _)| part).collect();
++        let runs = evictions.into_iter().map(|(_, start, end)| (start, end)).collect();
 +        let evicted = Evicted { arena: self.arena, runs };
          let identity = self as *const Self as *const () as usize;
          for window in windows {
              window.unmap_pages_of(identity, &|at| evicted.contains(at));
          }
--        let bytes = evictions.iter().map(|eviction| eviction.slab.len()).sum();
--        let evictions = {
-+        let reaped: Vec<PartSlab> = {
-             let at_ms =
-                 self.cache.upgrade().map_or(1, |cache| cache.clock_ms.load(Ordering::Relaxed));
--            // cladefs: a part lists place keeps its slab as its home (board 14629), punched out
--            // while its slot still says it is being evicted, so that neither a page-in nor a
--            // placement takes it before its punch; and past the extent's lock, as the slabs are
--            // called nowhere under it. One staged to a VM process, which may map it shared until
--            // it has made what took it away, waits for that in quarantine, as any: a refill goes
--            // elsewhere, and the lists' handler copies; and, listed ([`PartSlab::list`]), it is
--            // punched as it comes out, which takes it out of the lists' VMs too.
--            // Decide per eviction whether to depopulate and/or keep the slab as a home:
--            // - Unstaged placed parts (not revoked) or unstaged revoked pinned parts: depopulate
--            //   (punching plaintext immediately) and retain as a home.
--            // - Staged parts that are NOT revoked: never depopulate or keep as a home (they go
--            //   through quarantine on drop; any newly-arrived pin waiting in `home_of` will
--            //   allocate a fresh unstaged home once `Evicting` completes; review 281 finding 1607).
--            // - Staged parts that ARE revoked AND pinned: schedule post-quarantine depopulation via
--            //   `depopulate_after_quarantine()` while keeping the `PartSlab` in `homes` so plaintext
--            //   is punched as soon as staged VMs acknowledge unmap yet the pinned eager VM's arena
--            //   offset stays reserved until `unplace_pinned` drops `pins` to 0 (board 15260,
--            //   review 283 finding 1632).
--            let homing: Vec<(bool, bool, bool)> = {
--                let parts = self.parts.with(Mutex::lock);
--                (evictions.iter())
--                    .map(|eviction| {
--                        if parts.revoked || parts.evict_on_unpin {
--                            // Revoked and closed-cell-retired slabs must always be punched on drop,
--                            // never parked unpunched in `ArenaState::spares` (board 15087, 15861).
--                            eviction.slab.list();
--                        }
--                        let staged = eviction.slab.is_staged();
--                        let depopulate_non_revoked = !staged
--                            && parts.placements[eviction.part] > 0
--                            && !parts.revoked
--                            && !parts.evict_on_unpin;
--                        let depopulate_revoked_pinned =
--                            parts.revoked && parts.pins[eviction.part] > 0;
--                        let keep_home = depopulate_non_revoked || depopulate_revoked_pinned;
--                        (depopulate_non_revoked, depopulate_revoked_pinned, keep_home)
--                    })
--                    .collect()
--            };
--            for (eviction, &(depopulate_non_revoked, depopulate_revoked_pinned, _)) in
--                evictions.iter().zip(&homing)
--            {
--                if depopulate_non_revoked {
--                    eviction.slab.depopulate();
--                } else if depopulate_revoked_pinned {
--                    eviction.slab.depopulate_after_quarantine();
--                }
--            }
-             let mut parts = self.parts.with(Mutex::lock);
--            let mut freed = Vec::with_capacity(evictions.len());
--            let mut late_revoked_scrubs = Vec::new();
--            for (eviction, &(_, depopulate_revoked_pinned, keep_home)) in
--                evictions.into_iter().zip(&homing)
--            {
--                if parts.revoked || parts.evict_on_unpin {
--                    eviction.slab.list();
--                }
--                let slot = &mut parts.slots[eviction.part];
--                assert!(
--                    matches!(slot, PartSlot::Evicting(token) if *token == eviction.token),
--                    "part {} of {:?} changed under its eviction",
--                    eviction.part,
--                    self.extent
--                );
--                *slot = PartSlot::Evicted { at_ms, by_governor };
--                // Placed by none since, or revoked and unpinned: freed after all, punched already.
--                let still = ((parts.placements[eviction.part] > 0 && !parts.revoked)
--                    || parts.pins[eviction.part] > 0)
--                    && parts.homes[eviction.part].is_none();
--                if keep_home && still {
--                    if parts.revoked
--                        && !depopulate_revoked_pinned
--                        && let Some(scrub) = eviction.slab.prepare_revoked_depopulate()
--                    {
--                        late_revoked_scrubs.push(scrub);
-+            (parts.slots.iter_mut())
-+                .filter_map(|slot| match std::mem::replace(slot, PartSlot::Evicted { at_ms, by_governor }) {
-+                    PartSlot::Evicting(slab) => Some(slab),
-+                    other => {
-+                        *slot = other;
-+                        None
-                     }
--                    parts.homes[eviction.part] = Some(eviction.slab);
--                } else {
--                    freed.push(eviction);
--                }
--            }
--            drop(parts);
--            for scrub in late_revoked_scrubs {
--                scrub.run();
--            }
--            freed
++        // Every part evicting, another eviction's too, its unmaps maybe not sent yet.
++        let evictions: Vec<Eviction> = {
++            let mut parts = self.parts.with(Mutex::lock);
++            (parts.slots.iter_mut().enumerate())
++                .filter_map(|(part, slot)| match slot {
++                    PartSlot::Evicting(slab) => slab
++                        .take()
++                        .map(|slab| Eviction { part, slab, token: EvictionToken::new() }),
++                    _ => None,
 +                })
 +                .collect()
-         };
-         self.changed.notify(usize::MAX);
--        // Freed past the extent's lock, each into quarantine if it was staged.
--        drop(evictions);
-+        let bytes = reaped.iter().map(PartSlab::len).sum();
-+        drop(reaped);
-         // Once a promoted tenant copy's last resident part (e.g. a previously pinned page) is
-         // evicted, immediately release its own `resident` slot on the default entry in O(1) so the
-         // tenant copy is reclaimed without waiting for cache trimming or scanning sibling sources
++        };
+         let bytes = evictions.iter().map(|eviction| eviction.slab.len()).sum();
+         let evictions = {
+             let at_ms =
+@@ -3113,6 +3128,10 @@
+                             // never parked unpunched in `ArenaState::spares` (board 15087, 15861).
+                             eviction.slab.list();
+                         }
++                        // Another eviction's part, reaped before its unmaps: freed, as before tokens.
++                        if !own.contains(&eviction.part) {
++                            return (false, false, false);
++                        }
+                         let staged = eviction.slab.is_staged();
+                         let depopulate_non_revoked = !staged
+                             && parts.placements[eviction.part] > 0
+@@ -3145,7 +3164,7 @@
+                 }
+                 let slot = &mut parts.slots[eviction.part];
+                 assert!(
+-                    matches!(slot, PartSlot::Evicting(token) if *token == eviction.token),
++                    matches!(slot, PartSlot::Evicting(None)),
+                     "part {} of {:?} changed under its eviction",
+                     eviction.part,
+                     self.extent
