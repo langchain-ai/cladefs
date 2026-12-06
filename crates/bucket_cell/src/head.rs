@@ -142,6 +142,7 @@ impl Held {
     /// cladefs: of a claim whose writer is yet to open it, the WAL the cell's zonal made record
     /// names ([`layout::made`], doc-33): the WAL of the epoch it opens from, if that epoch has no
     /// state yet ([`Opening::apply`]).
+    #[cfg(feature = "full")]
     pub fn made_at(mut self, wal: layout::ActiveWal) -> Self {
         if let Some(opening) = &mut self.opening {
             opening.made_wal = Some(wal);
@@ -151,6 +152,7 @@ impl Held {
 
     /// cladefs: held, its writer opening it as `opening` says: a claim's going by a zonal made
     /// record, made by a fork's protocol ([`crate::lifecycle::claim_made`]).
+    #[cfg(feature = "full")]
     pub(crate) fn opening(mut self, opening: Opening) -> Self {
         self.opening = Some(opening);
         self
@@ -202,7 +204,12 @@ impl Read {
     /// write of its child's head is the child writer's taking).
     pub fn into_held(self) -> Result<Option<Held>, Error> {
         Ok(match (self.head?, self.version) {
-            (Some(head), Some(version)) => Some(Held { head, version, opening: None }),
+            (Some(head), Some(version)) => Some(Held {
+                head,
+                version,
+                #[cfg(feature = "full")]
+                opening: None,
+            }),
             _ => None,
         })
     }
@@ -572,6 +579,7 @@ pub async fn take(
 /// there, the maker's or another taker's, which a [`take`] then claims as any. The maker's own
 /// create, after, finds the key taken, and its writer is fenced. Refused for a fork's child being
 /// made, whose claim makes the fork too ([`crate::lifecycle::claim_made`]).
+#[cfg(feature = "full")]
 pub async fn claim_made(
     bucket: &impl Bucket,
     cell: CellId,
@@ -592,6 +600,7 @@ pub async fn claim_made(
 /// taking's holder, token and kind, its fork still being made if `made` is a fork's child's.
 /// Refused below layout 39, for a record or WAL its maker never writes, and as [`check_takeable`]
 /// refuses but for a fork being made.
+#[cfg(feature = "full")]
 pub(crate) async fn made_claim(
     bucket: &impl Bucket,
     cell: CellId,

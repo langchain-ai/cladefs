@@ -1209,6 +1209,7 @@ mod full_ops {
     /// maker's or another taker's, whose fork this claim made if it was being made still, which a
     /// [`head::take`] then claims as any. A fork that can't be made (its version dropped) gives its
     /// child up ([`give_up_fork`]), and fails.
+    #[cfg(feature = "full")]
     pub async fn claim_made(
         bucket: &impl Bucket,
         cell: CellId,
