@@ -31,8 +31,8 @@
 
 use super::{
     DecodedSharedSegment, MAX_SHARED_BATCH_ENTRIES, SHARED_BATCH_MAGIC, SHARED_EMPTY_FENCE_MAGIC,
-    SHARED_FENCE_MAGIC, SHARED_ROLLED_MAGIC, SHARED_ROLLED_TOMBSTONE_MAGIC, SharedTombstone,
-    SharedWalHeader,
+    SHARED_FENCE_MAGIC, SHARED_ROLLED_MAGIC, SHARED_ROLLED_TOMBSTONE_MAGIC, SegmentInspection,
+    SharedBatchInput, SharedTombstone, SharedWalHeader,
 };
 use crate::fast_wal::{FORMAT, FastWalCommit, MAX_RECORD_PAYLOAD};
 use crate::untrusted::Cursor;
@@ -77,11 +77,17 @@ const DIRECTORY_ENTRY_LEN: usize = 52;
 /// An entry's bytes before its ciphertext: `dek_generation(4) + salt(32)`.
 const ENTRY_PREFIX_LEN: usize = 36;
 
+/// A batch's bytes besides its entries': `magic(4) + count(4)` and its directory's MAC.
+const BATCH_FIXED_LEN: usize = 8 + MAC_LEN;
+
+/// An entry's bytes besides its ciphertext: its directory entry and its prefix.
+const ENTRY_FIXED_LEN: usize = DIRECTORY_ENTRY_LEN + ENTRY_PREFIX_LEN;
+
 /// A rolled marker: `magic(4) + next_segment(8) + mac(16)`.
-const ROLLED_LEN: usize = 28;
+pub(crate) const ROLLED_LEN: usize = 28;
 
 /// A fence: `magic(4) + tenant(8) + cell(8) + by_epoch(8) + mac(16)`.
-const FENCE_LEN: usize = 44;
+pub(crate) const FENCE_LEN: usize = 44;
 
 /// What of each record its MAC follows.
 const HEADER_SIGNED: usize = 40;
@@ -377,7 +383,7 @@ struct Sealed {
 pub(crate) fn encode_batch(
     header: &SharedWalHeader,
     start_offset: u64,
-    entries: &[super::wire::SharedBatchInput<'_>],
+    entries: &[SharedBatchInput<'_>],
     key: &StreamKey,
 ) -> Result<Vec<u8>, Error> {
     if entries.is_empty() || entries.len() > MAX_SHARED_BATCH_ENTRIES {
@@ -484,22 +490,29 @@ struct Entry {
     tag: [u8; TAG_LEN],
 }
 
-/// The segment `bytes` hold, of the segment `expected` names, its commits of
-/// `(target_cell, target_epoch)` decrypted under `target_keys`: every record's MAC verified, in
-/// order, before anything of it is read; any record failing is corruption.
-pub(crate) fn decode_segment(
+/// What a walk of a segment's records found: every record's MAC verified, in order.
+struct Walked {
+    header: SharedWalHeader,
+    batches: u32,
+    ended_by_roll: bool,
+    /// The taker that fenced it, and at what epoch.
+    fence: Option<(CellId, u64)>,
+}
+
+/// Walks the segment `bytes` hold, of the segment `expected` names: its header, then each record,
+/// its MAC verified before anything of it is read, giving each batch's entries to `entry` with
+/// their bytes; any record failing, or bytes past its terminal record, is corruption.
+fn walk(
     bytes: &[u8],
     expected: &SharedWalHeader,
-    (target_cell, target_epoch): (CellId, u64),
-    target_keys: &Ring,
     key: &StreamKey,
-) -> Result<DecodedSharedSegment, Error> {
+    mut entry: impl FnMut(&SharedWalHeader, &Entry, &[u8]) -> Result<(), Error>,
+) -> Result<Walked, Error> {
     let header = decode_header(bytes, expected, key)?;
     let rest = bytes.get(HEADER_LEN..).ok_or_else(|| corrupt("missing body"))?;
     let mut cursor = Cursor::new(rest);
     let mut consumed = HEADER_LEN as u64;
-    let mut commits = Vec::new();
-    let (mut ended_by_roll, mut ended_by_fence) = (false, false);
+    let mut walked = Walked { header, batches: 0, ended_by_roll: false, fence: None };
     let overflow = || corrupt("segment offset overflow");
     while !cursor.rest().is_empty() {
         let rec_offset = consumed;
@@ -514,7 +527,7 @@ pub(crate) fn decode_segment(
             if next != header.segment.checked_add(1) {
                 return Err(corrupt(&format!("rolled to {next:?} from {}", header.segment)));
             }
-            ended_by_roll = true;
+            walked.ended_by_roll = true;
             break;
         }
         if magic == SHARED_FENCE_MAGIC {
@@ -528,12 +541,7 @@ pub(crate) fn decode_segment(
             if by_epoch == 0 {
                 return Err(corrupt("fence of epoch 0"));
             }
-            if (CellId { tenant, id }) == target_cell && by_epoch <= target_epoch {
-                return Err(corrupt(&format!(
-                    "fence of epoch {by_epoch} <= target epoch {target_epoch}"
-                )));
-            }
-            ended_by_fence = true;
+            walked.fence = Some((CellId { tenant, id }, by_epoch));
             break;
         }
         if magic != SHARED_BATCH_MAGIC {
@@ -574,33 +582,95 @@ pub(crate) fn decode_segment(
             next = next.checked_add(u64::from(length)).ok_or_else(overflow)?;
             entries.push(Entry { cell: CellId { tenant, id }, cell_epoch, offset, length, tag });
         }
-        for entry in entries {
-            let bytes = cursor.take(entry.length as usize).ok_or_else(|| corrupt("short entry"))?;
-            if (entry.cell, entry.cell_epoch) != (target_cell, target_epoch) {
-                continue;
-            }
-            let mut fields = Cursor::new(bytes);
-            let generation = fields.u32().ok_or_else(|| corrupt("entry generation"))?;
-            let salt = Salt(fields.array::<32>().ok_or_else(|| corrupt("entry salt"))?);
-            let mut plaintext = fields.rest().to_vec();
-            let ct_len = u32::try_from(plaintext.len()).map_err(|_| overflow())?;
-            let owner = (entry.cell, entry.cell_epoch);
-            let aead = entry_aead(&header, owner, generation, &salt, target_keys)?;
-            let aad = entry_aad(&header, owner, generation, &salt, (entry.offset, ct_len));
-            aead.open(entry.offset, &aad, &mut plaintext, &entry.tag)
-                .map_err(|err| corrupt(&format!("entry at {}: {err}", entry.offset)))?;
-            let decoded: Vec<FastWalCommit> = bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .with_limit(MAX_RECORD_PAYLOAD as u64)
-                .reject_trailing_bytes()
-                .deserialize(&plaintext)
-                .map_err(|err| corrupt(&format!("decoding commits: {err}")))?;
-            commits.extend(decoded);
+        for each in &entries {
+            let bytes = cursor.take(each.length as usize).ok_or_else(|| corrupt("short entry"))?;
+            entry(&header, each, bytes)?;
         }
+        walked.batches = walked.batches.saturating_add(1);
         consumed = next;
     }
     if !cursor.rest().is_empty() {
         return Err(corrupt("trailing bytes after its terminal record"));
     }
-    Ok(DecodedSharedSegment { header, commits, ended_by_roll, ended_by_fence })
+    Ok(walked)
+}
+
+/// The segment `bytes` hold, of the segment `expected` names, its commits of
+/// `(target_cell, target_epoch)` decrypted under `target_keys`: every record's MAC verified, in
+/// order, before anything of it is read; any record failing is corruption.
+pub(crate) fn decode_segment(
+    bytes: &[u8],
+    expected: &SharedWalHeader,
+    (target_cell, target_epoch): (CellId, u64),
+    target_keys: &Ring,
+    key: &StreamKey,
+) -> Result<DecodedSharedSegment, Error> {
+    let mut commits = Vec::new();
+    let walked = walk(bytes, expected, key, |header, entry, bytes| {
+        if (entry.cell, entry.cell_epoch) != (target_cell, target_epoch) {
+            return Ok(());
+        }
+        let mut fields = Cursor::new(bytes);
+        let generation = fields.u32().ok_or_else(|| corrupt("entry generation"))?;
+        let salt = Salt(fields.array::<32>().ok_or_else(|| corrupt("entry salt"))?);
+        let mut plaintext = fields.rest().to_vec();
+        let ct_len =
+            u32::try_from(plaintext.len()).map_err(|_| corrupt("segment offset overflow"))?;
+        let owner = (entry.cell, entry.cell_epoch);
+        let aead = entry_aead(header, owner, generation, &salt, target_keys)?;
+        let aad = entry_aad(header, owner, generation, &salt, (entry.offset, ct_len));
+        aead.open(entry.offset, &aad, &mut plaintext, &entry.tag)
+            .map_err(|err| corrupt(&format!("entry at {}: {err}", entry.offset)))?;
+        let decoded: Vec<FastWalCommit> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_RECORD_PAYLOAD as u64)
+            .reject_trailing_bytes()
+            .deserialize(&plaintext)
+            .map_err(|err| corrupt(&format!("decoding commits: {err}")))?;
+        commits.extend(decoded);
+        Ok(())
+    })?;
+    if let Some((cell, by_epoch)) = walked.fence
+        && cell == target_cell
+        && by_epoch <= target_epoch
+    {
+        return Err(corrupt(&format!("fence of epoch {by_epoch} <= target epoch {target_epoch}")));
+    }
+    Ok(DecodedSharedSegment {
+        header: walked.header,
+        commits,
+        ended_by_roll: walked.ended_by_roll,
+        ended_by_fence: walked.fence.is_some(),
+    })
+}
+
+/// The segment `bytes` hold, of the segment `expected` names, inspected for a writer reconciling
+/// a refused append (`#3937`): every record's MAC verified under the stream's key, as
+/// [`decode_segment`] does, but no entry decrypted, as the writer holds no cell's DEK but its
+/// own; and whether `expected_payload` lies at `start_offset`, a reply lost after it landed.
+pub(crate) fn inspect_segment(
+    bytes: &[u8],
+    expected: &SharedWalHeader,
+    start_offset: u64,
+    expected_payload: &[u8],
+    key: &StreamKey,
+) -> Result<SegmentInspection, Error> {
+    let walked = walk(bytes, expected, key, |_, _, _| Ok(()))?;
+    Ok(SegmentInspection {
+        batch_count: walked.batches,
+        ended_by_roll: walked.ended_by_roll,
+        ended_by_fence: walked.fence.is_some(),
+        matches_at_offset: super::lies_at(bytes, start_offset, expected_payload),
+    })
+}
+
+/// The exact length of a batch record whose entries' commits serialize to `payload_lens` bytes,
+/// the header before it when `include_header`: [`encode_batch`]'s, byte for byte (`#3938`).
+pub(crate) fn batch_len(include_header: bool, payload_lens: &[u64]) -> Option<u64> {
+    let header = if include_header { HEADER_LEN as u64 } else { 0 };
+    let mut total = header.checked_add(BATCH_FIXED_LEN as u64)?;
+    for &len in payload_lens {
+        total = total.checked_add(ENTRY_FIXED_LEN as u64)?.checked_add(len)?;
+    }
+    Some(total)
 }

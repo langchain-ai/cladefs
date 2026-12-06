@@ -258,21 +258,25 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
         // As the host whose token it has: its zone's, its threshold.
         let (mut config, large_extent) = fast.config(u8::try_from(token).unwrap());
         if fast.shared {
-            let mut incarnation: u64 = madsim::rand::random();
-            if incarnation == 0 {
-                incarnation = 1;
+            // A hub of each stream format, as cladefsd's (board 16189): `fast wal` v2 for cells
+            // of buckets at `storage` 5, v3 for those at 6, each its own incarnation's streams.
+            use local_cell::fast_wal_shared::{SharedFastWalHub, StreamVersion};
+            for version in [StreamVersion::V2, StreamVersion::V3] {
+                let incarnation = madsim::rand::random::<u64>().max(1);
+                let clock: local_cell::upload::Clock =
+                    Arc::new(|d| Box::pin(madsim::time::sleep(d)));
+                let (shared_hub, shared_driver) = SharedFastWalHub::new(
+                    incarnation,
+                    version,
+                    config.bucket_url.clone(),
+                    config.bucket.clone(),
+                    config.max_writer_appends,
+                    config.max_segment_bytes,
+                    clock,
+                );
+                tokio::spawn(shared_driver.run());
+                config = config.with_shared(shared_hub);
             }
-            let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(madsim::time::sleep(d)));
-            let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
-                incarnation,
-                config.bucket_url.clone(),
-                config.bucket.clone(),
-                config.max_writer_appends,
-                config.max_segment_bytes,
-                clock,
-            );
-            tokio::spawn(shared_driver.run());
-            config = config.with_shared(shared_hub);
         }
         daemon.use_fast_wal(config, large_extent);
     }
