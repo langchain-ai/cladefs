@@ -3,6 +3,6 @@
 	url = https://github.com/semistrict/firecracker.git
 	branch = cladefs-v1.18.0-r9
 [submodule "vendor/unkernel"]
-	path = vendor/unkernel
+	path = gpl/unkernel
 	url = https://github.com/semistrict/unkernel.git
 	branch = feat/xfs-fs-dax-kwdax

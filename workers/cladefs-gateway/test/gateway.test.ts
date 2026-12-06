@@ -4,11 +4,11 @@
 
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
-import type { BlockDevice as VendoredBlockDevice } from "../../../vendor/unkernel/js/core/block.ts";
+import type { BlockDevice as VendoredBlockDevice } from "../../../gpl/unkernel/js/core/block.ts";
 import {
 	snapshotDiskMismatch,
 	type KernelSnapshot as VendoredKernelSnapshot,
-} from "../../../vendor/unkernel/js/core/snapshot.ts";
+} from "../../../gpl/unkernel/js/core/snapshot.ts";
 import {
 	CladefsBlockDevice,
 	CladefsMemoryCell,

@@ -16,14 +16,14 @@ export type { HeadSummary } from "../gateway.ts";
 export type {
 	BlockDevice as UnkernelBlockDevice,
 	DiskSnapshotState,
-} from "../../../../vendor/unkernel/js/core/block.ts";
+} from "../../../../gpl/unkernel/js/core/block.ts";
 export type {
 	DeviceSnapshots as UnkernelDeviceSnapshots,
 	KernelSnapshot as UnkernelKernelSnapshot,
-} from "../../../../vendor/unkernel/js/core/snapshot.ts";
-export type { TtySessionSnapshot as UnkernelTtySessionSnapshot } from "../../../../vendor/unkernel/js/core/tty.ts";
+} from "../../../../gpl/unkernel/js/core/snapshot.ts";
+export type { TtySessionSnapshot as UnkernelTtySessionSnapshot } from "../../../../gpl/unkernel/js/core/tty.ts";
 
-/** `unkernel` kwblk feature flags (`vendor/unkernel/js/core/block.ts`). */
+/** `unkernel` kwblk feature flags (`gpl/unkernel/js/core/block.ts`). */
 export const UNKERNEL_BLK_F_RO = 1;
 export const UNKERNEL_BLK_F_FLUSH = 2;
 export const UNKERNEL_BLK_F_DISCARD = 4;

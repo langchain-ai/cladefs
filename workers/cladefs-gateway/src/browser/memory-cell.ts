@@ -125,7 +125,7 @@ export class CladefsMemoryCell {
 	}
 
 	/**
-	 * Typed bridge for vendored `unkernel` `KernelSnapshot` (`vendor/unkernel/js/core/snapshot.ts`),
+	 * Typed bridge for vendored `unkernel` `KernelSnapshot` (`gpl/unkernel/js/core/snapshot.ts`),
 	 * preserving `input: Uint8Array` cleanly alongside `memory: Uint8Array` (review 514 #3260).
 	 */
 	async saveUnkernelSnapshot(snapshot: UnkernelKernelSnapshot): Promise<KernelSnapshotInfo> {
