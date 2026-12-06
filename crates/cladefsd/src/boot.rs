@@ -433,10 +433,12 @@ fn serve_control(
         drop(tokio::spawn(async move {
             if let Err(err) = crate::control::serve_control_on(serving, address, tenants).await {
                 log::error!("cladefsd: serving the control API: {err}");
-                // As the process exits outside the simulation: its node dies, which the simulation
-                // starts again as a host's supervisor does (board 14567). Logging alone left a
-                // simulated daemon running on with no control API, every call to it refused.
-                panic!("{}: serving the control API: {err}", crate::EXITS);
+                // As the process exits outside the simulation: its node dies and its supervisor
+                // restarts it via `node_local::restart` after backoff (board 14567, board 16201,
+                // review 698 #4339). Logging alone left a simulated daemon running on with no
+                // control API, every call to it refused.
+                node_local::exit_and_restart();
+                std::future::pending::<()>().await;
             }
         }));
     }

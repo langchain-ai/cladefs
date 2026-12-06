@@ -211,7 +211,7 @@ fn supervised_restart_invalidates_incarnation_before_new_init_polls() {
         let (boot_init, new_init_polled_init, observed_init, first_inc_init) =
             (boot.clone(), new_init_polled.clone(), observed.clone(), first_inc.clone());
         let node = node_local::build_node(
-            handle.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            |b| b.name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             move || {
                 let (boot, new_init_polled, observed, first_inc) = (
                     boot_init.clone(),
@@ -298,7 +298,7 @@ fn two_runtimes_on_one_thread_isolate_incarnations() {
     let (node_a, inc_a) = rt_a.block_on(async {
         let handle = madsim::runtime::Handle::current();
         let node = node_local::build_node(
-            handle.create_node().name("host-a").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            |b| b.name("host-a").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             || async {
                 node_local::starting();
                 node_local::env::set_vars([("RT", "A")]);
@@ -319,7 +319,7 @@ fn two_runtimes_on_one_thread_isolate_incarnations() {
     rt_b.block_on(async {
         let handle = madsim::runtime::Handle::current();
         let node_b = node_local::build_node(
-            handle.create_node().name("host-b").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            |b| b.name("host-b").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             || async {
                 node_local::starting();
                 node_local::env::set_vars([("RT", "B")]);
@@ -359,5 +359,134 @@ fn two_runtimes_on_one_thread_isolate_incarnations() {
 
         assert!(node_local::kill(node_a).await);
         assert!(inc_a.is_gone(), "killing node 1 in runtime A must invalidate inc_a");
+    });
+}
+
+/// Drop guard verifying `inc.is_gone()` when a queued paused task is disposed by `kill`, `start`,
+/// or `kill_now` without deadlocking on `TaskHandle.nodes` (review 698 #4339).
+struct PausedDropGuard {
+    inc: node_local::Incarnation,
+    observed: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Drop for PausedDropGuard {
+    fn drop(&mut self) {
+        self.observed.lock().unwrap().push(self.inc.is_gone());
+    }
+}
+
+/// Review 698 #4339 & board 16201: killing or starting a paused host with queued runnables in
+/// `node.paused` must not deadlock on `TaskHandle.nodes` and must report `is_gone() == true` to
+/// every disposed task; `exit_and_restart` must reboot via `node_local::restart` unless a newer
+/// incarnation or explicit kill already superseded it.
+#[test]
+fn paused_host_kill_start_and_exit_restart_do_not_deadlock() {
+    let runtime = madsim::runtime::Runtime::new();
+    runtime.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let boots = Arc::new(AtomicU64::new(0));
+        let fail_first = Arc::new(AtomicBool::new(false));
+        let (boots_init, fail_init) = (boots.clone(), fail_first.clone());
+        let node = node_local::build_node(
+            |b| b.name("paused-host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            move || {
+                let (boots, fail_first) = (boots_init.clone(), fail_init.clone());
+                async move {
+                    node_local::starting();
+                    boots.fetch_add(1, Ordering::Relaxed);
+                    if fail_first.swap(false, Ordering::SeqCst) {
+                        node_local::exit_and_restart();
+                    }
+                    std::future::pending::<()>().await
+                }
+            },
+        );
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 1);
+
+        // 1. Queue a paused runnable holding an `Incarnation` drop guard, then `kill` while paused.
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let inc1 = handle
+            .get_node(node.id())
+            .unwrap()
+            .spawn({
+                let observed = observed.clone();
+                async move {
+                    let inc = node_local::Incarnation::now();
+                    let guard = PausedDropGuard { inc, observed };
+                    drop(madsim::task::spawn(async move {
+                        madsim::time::sleep(Duration::from_millis(5)).await;
+                        std::future::pending::<()>().await;
+                        drop(guard);
+                    }));
+                    inc
+                }
+            })
+            .await
+            .unwrap();
+        node_local::pause(node.id());
+        // Advance past the 5 ms sleep so madsim moves the awakened task into `node.paused`.
+        madsim::time::sleep(Duration::from_millis(20)).await;
+        assert!(!inc1.is_gone(), "live paused host must not report gone before kill");
+        assert!(node_local::kill(node.id()).await);
+        assert_eq!(*observed.lock().unwrap(), vec![true]);
+
+        // 2. Restart, queue another paused runnable, and `start` directly while paused.
+        node_local::start(node.id());
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 2);
+        observed.lock().unwrap().clear();
+        let _inc2 = handle
+            .get_node(node.id())
+            .unwrap()
+            .spawn({
+                let observed = observed.clone();
+                async move {
+                    let inc = node_local::Incarnation::now();
+                    let guard = PausedDropGuard { inc, observed };
+                    drop(madsim::task::spawn(async move {
+                        madsim::time::sleep(Duration::from_millis(5)).await;
+                        std::future::pending::<()>().await;
+                        drop(guard);
+                    }));
+                    inc
+                }
+            })
+            .await
+            .unwrap();
+        node_local::pause(node.id());
+        madsim::time::sleep(Duration::from_millis(20)).await;
+        node_local::start(node.id());
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(*observed.lock().unwrap(), vec![true]);
+        assert_eq!(boots.load(Ordering::Relaxed), 3);
+
+        // 3. `exit_and_restart` schedules a supervisor `node_local::restart` after 1..10 s.
+        fail_first.store(true, Ordering::SeqCst);
+        node_local::restart(node.id()).await;
+        madsim::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(
+            boots.load(Ordering::Relaxed),
+            5,
+            "failed boot 4 must be rebooted by supervisor to boot 5"
+        );
+
+        // 4. If a replacement starts during `exit_and_restart`'s backoff, the stale timer must not
+        // clobber the replacement (even if the replacement is paused).
+        fail_first.store(true, Ordering::SeqCst);
+        node_local::restart(node.id()).await;
+        madsim::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 6);
+        node_local::start(node.id());
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 7);
+        node_local::pause(node.id());
+        madsim::time::sleep(Duration::from_secs(12)).await;
+        assert_eq!(
+            boots.load(Ordering::Relaxed),
+            7,
+            "stale exit_and_restart timer must not clobber a superseded paused replacement"
+        );
+        node_local::resume(node.id());
     });
 }

@@ -395,7 +395,6 @@ impl Regions {
         for region in &regions {
             region.faults.set(odds);
         }
-        let handle = madsim::runtime::Handle::current();
         let hosts = count as u8 * HOSTS_EACH;
         // Every host told every host, of its region or not: a host's peers are its region's
         // alone, whatever its list says (TASK-633.4).
@@ -414,11 +413,7 @@ impl Regions {
                     part_cache: true,
                 };
                 node_local::build_node(
-                    handle
-                        .create_node()
-                        .name(format!("host{host}"))
-                        .ip(control(host).ip())
-                        .restart_on_panic_matching(BOOT_FAILED),
+                    |b| b.name(format!("host{host}")).ip(control(host).ip()),
                     move || {
                         let (root, home) = (root.clone(), home.clone());
                         async move { boot(host, &root, home, Kept::NONE, None).await }
@@ -1034,7 +1029,7 @@ fn stop_at(
         let node = madsim::plugin::node();
         let mut at = at.lock().unwrap();
         if at.is_none() && hosts.contains(&node) {
-            madsim::runtime::Handle::current().pause(node);
+            node_local::pause(node);
             *at = Some(node);
         }
     };
@@ -1067,7 +1062,6 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     let within = |most: u64| Duration::from_millis(madsim::rand::thread_rng().gen_range(0..most));
     let world = Regions::boot(vec![Kms::trusting(); usize::from(REGIONS)], FAULTY).await;
     let manager = manager();
-    let handle = madsim::runtime::Handle::current();
     let mut reached = Reached::new();
     let collectors: Vec<NodeHandle> = (1..=REGIONS).map(collector_of).collect();
     // How long a pin stands, and a while more: what a mirror stopped waits to be begun again.
@@ -1238,7 +1232,7 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
                 *reached.entry("crashed at a step").or_default() += 1;
             } else {
                 madsim::time::sleep(stale).await;
-                handle.resume(node);
+                node_local::resume(node);
                 *reached.entry("stalled past its lease").or_default() += 1;
             }
         }

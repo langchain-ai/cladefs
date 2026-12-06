@@ -275,8 +275,12 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
         daemon.use_fast_wal(config, large_extent);
     }
     if let Err(err) = daemon.boot_embedded(cfg).await {
-        // As its supervisor starts a daemon whose boot failed again: its node, started anew.
-        panic!("{BOOT_FAILED}: {err:#}");
+        // As its supervisor starts a daemon whose boot failed again: kill immediately and let
+        // `node_local::exit_and_restart` schedule a `node_local::restart` backoff (board 16201,
+        // review 698 #4339).
+        log::error!("madsim: {BOOT_FAILED}: {err:#}");
+        node_local::exit_and_restart();
+        std::future::pending::<()>().await;
     }
     // Every world's buckets are this build's, made empty or given their gates first: none is
     // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells. A daemon booting
@@ -574,7 +578,6 @@ fn hosts_keeping(
     kept: Kept,
     fast: Option<Arc<FastBuckets>>,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
-    let handle = madsim::runtime::Handle::current();
     let roots: Vec<PathBuf> =
         (1..=count).map(|host| Path::new(ROOTS).join(format!("host{host}"))).collect();
     let nodes = (1..=count)
@@ -582,12 +585,7 @@ fn hosts_keeping(
         .map(|(host, root)| {
             let (root, bucket, fast) = (root.clone(), bucket.clone(), fast.clone());
             node_local::build_node(
-                handle
-                    .create_node()
-                    .name(format!("host{host}"))
-                    .ip(control(host).ip())
-                    .restart_on_panic_matching(BOOT_FAILED)
-                    .restart_on_panic_matching(cladefs::cladefsd::EXITS),
+                |b| b.name(format!("host{host}")).ip(control(host).ip()),
                 move || {
                     let (root, home) = (root.clone(), Home::Shared(bucket.clone()));
                     let fast = fast.clone();
@@ -1591,24 +1589,25 @@ async fn base_round(
 /// the hosts' KMS: its environment a host's, as far as the bucket goes, which the KMS keeps
 /// tenants' KEKs in.
 fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
-    let handle = madsim::runtime::Handle::current();
     let bucket = bucket.clone();
-    let node = handle.create_node().name("collector").ip("10.0.0.101".parse().unwrap());
-    node_local::build_node(node, move || {
-        let bucket = bucket.clone();
-        async move {
-            // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
-            let vars = [
-                ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
-                ("CLADEFSD_TOKEN", "1000".to_owned()),
-                ("CLADEFS_MASTER_KEY", master_key()),
-            ];
-            node_local::env::set_vars(vars);
-            let daemon = cladefs::cladefsd::Daemon::new();
-            daemon.use_bucket(bucket);
-            std::future::pending::<()>().await;
-        }
-    })
+    node_local::build_node(
+        |b| b.name("collector").ip("10.0.0.101".parse().unwrap()),
+        move || {
+            let bucket = bucket.clone();
+            async move {
+                // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
+                let vars = [
+                    ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
+                    ("CLADEFSD_TOKEN", "1000".to_owned()),
+                    ("CLADEFS_MASTER_KEY", master_key()),
+                ];
+                node_local::env::set_vars(vars);
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket);
+                std::future::pending::<()>().await;
+            }
+        },
+    )
 }
 
 /// A pass of the collector over `bucket`, as `holder`, which no other pass is: what it did,
@@ -1754,11 +1753,11 @@ struct Ended(Vec<madsim::task::NodeId>);
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let handle = madsim::runtime::Handle::current();
         for &node in &self.0 {
-            // Kill first so `OpenCell`/`Uploader`/`LocalCell` dropped by `forget_daemon` see the
-            // node as gone rather than alive, then clear host harness tables for subsequent runs.
-            handle.kill(node);
+            // Kill first (marking killing before `Handle::kill` clears paused tasks, review 698
+            // #4339) so `OpenCell`/`Uploader`/`LocalCell` dropped by `forget_daemon` see the node
+            // as gone rather than alive, then clear host harness tables for subsequent runs.
+            node_local::kill_now(node);
             forget_daemon(node);
             unfence_host(node);
         }
@@ -2837,12 +2836,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
             let fresh_root = Path::new(ROOTS).join(format!("host{fresh_host}"));
             let (root_init, bucket_init) = (fresh_root.clone(), bucket.clone());
             let fresh_node = node_local::build_node(
-                handle
-                    .create_node()
-                    .name(format!("host{fresh_host}"))
-                    .ip(control(fresh_host).ip())
-                    .restart_on_panic_matching(BOOT_FAILED)
-                    .restart_on_panic_matching(cladefs::cladefsd::EXITS),
+                |b| b.name(format!("host{fresh_host}")).ip(control(fresh_host).ip()),
                 move || {
                     let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
                     async move { boot(fresh_host, &root, home, Kept::ephemeral(fresh_host), None).await }

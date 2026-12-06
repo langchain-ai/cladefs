@@ -45,28 +45,26 @@ pub(super) fn collector_node(
     bucket: &Arc<RoutedBucket>,
     number: u8,
 ) -> madsim::runtime::NodeHandle {
-    let handle = madsim::runtime::Handle::current();
     let bucket = bucket.clone();
-    let node = handle
-        .create_node()
-        .name(format!("collector {number}"))
-        .ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, number)));
-    node_local::build_node(node, move || {
-        let bucket = bucket.clone();
-        async move {
-            // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
-            // And the hosts' KMS master key, which their tenants' KEKs are under ([`crate::master_key`]).
-            let vars = [
-                ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
-                ("CLADEFSD_TOKEN", "1000".to_owned()),
-                ("CLADEFS_MASTER_KEY", crate::master_key()),
-            ];
-            node_local::env::set_vars(vars);
-            let daemon = cladefs::cladefsd::Daemon::new();
-            daemon.use_bucket(bucket);
-            std::future::pending::<()>().await;
-        }
-    })
+    node_local::build_node(
+        |b| b.name(format!("collector {number}")).ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, number))),
+        move || {
+            let bucket = bucket.clone();
+            async move {
+                // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
+                // And the hosts' KMS master key, which their tenants' KEKs are under ([`crate::master_key`]).
+                let vars = [
+                    ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
+                    ("CLADEFSD_TOKEN", "1000".to_owned()),
+                    ("CLADEFS_MASTER_KEY", crate::master_key()),
+                ];
+                node_local::env::set_vars(vars);
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket);
+                std::future::pending::<()>().await;
+            }
+        },
+    )
 }
 
 /// A cell for a pass over one cell: one the bucket lists, as the seed picks, or `own`, the

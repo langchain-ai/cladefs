@@ -963,7 +963,6 @@ async fn shadowed(
     number: usize,
     decided: &BTreeMap<CellId, Decided>,
 ) -> Result<Vec<String>, String> {
-    let handle = madsim::runtime::Handle::current();
     // Not between a crashed boot and the next, whose daemon holds nothing yet.
     let live = served(world.host, crate::STARTED_WITHIN).await?;
     // One instant, nothing awaited: what the live daemon holds, its disk, the bucket's objects.
@@ -974,7 +973,7 @@ async fn shadowed(
     let seat = Seat { ip, token: u64::from(HOST), peers: Some(vec![ip]) };
     let root = world.root.clone();
     let shadow = node_local::build_node(
-        handle.create_node().name(format!("shadow {number}")).ip(ip),
+        |b| b.name(format!("shadow {number}")).ip(ip),
         move || {
             let (seat, root, home) = (seat.clone(), root.clone(), Home::Shared(bucket.clone()));
             async move { crate::boot_at(seat, &root, home, KEPT, None).await }
