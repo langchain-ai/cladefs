@@ -461,7 +461,13 @@ TakeForking, GiveUpMadeFork, ReachesForkTaken, ReachesMadeForkFailed). Board 163
 close keeping its taking and its host's next opening going on with the WAL at the same epoch
 (`rollOnClose`, `keepAfterAck`: FastWalKeep, FastWalKeepMake, NoRollOnClose, NoKeepAfterAck,
 ReachesContinued); and SharedFastWal.tla's `CloseCell` and `ReopenCell` on the host-shared stream
-(`sharedDegradeOnFence` on a reopen: SharedFastWalReopen, NoDegradeOnReopen, ReachesReopened).
+(`sharedDegradeOnFence` on a reopen: SharedFastWalReopen, NoDegradeOnReopen, ReachesReopened),
+beside the collector's keyless sweep of v3 shared streams (board 16490): a take's claim ends the
+kept taking, and the sweep reads a closed cell's state, which names its stream, as any cell's,
+keeping the stream (SharedFastWalSweepReopen, ReachesSweepMeetsClosed). With 16490's two-step takes
+the reopen model's first bounds run past ten minutes: SharedFastWalReopen checks one commit a cell,
+SharedFastWalReopenOneCell one cell's history on both sides of its closes, and SharedFastWalReopenDeep,
+by name, the first bounds.
 
 ## Why we did not find this first
 
