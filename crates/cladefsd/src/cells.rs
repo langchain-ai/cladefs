@@ -232,11 +232,10 @@ impl Here {
     /// `OpenCell` asynchronously if the open completes after drop (board 15620, review 404 #2470).
     /// Like [`Here::open`], preserving the detailed [`CellError`] reason when opening fails
     /// (board 14314, review 487 #3072).
-    async fn open_mode(
+    async fn open_detailed(
         daemon: &Arc<Daemon>,
         path: &Path,
         hold: Hold,
-        read_only: bool,
     ) -> Result<Self, CellError> {
         let daemon_bg = Arc::clone(daemon);
         let path_bg = path.to_owned();
@@ -246,11 +245,7 @@ impl Here {
             let _cleanup = cleanup;
             #[cfg(all(test, not(madsim)))]
             maybe_pause_open(&path_bg).await;
-            let open_res = match read_only {
-                true => open_here_read_only_detailed(&daemon_bg, &path_bg).await,
-                false => open_here_detailed(&daemon_bg, &path_bg).await,
-            };
-            match open_res {
+            match open_here_detailed(&daemon_bg, &path_bg).await {
                 Ok(open_cell) => Ok(Arc::new(HeldCell::new(Arc::new(open_cell), Some(hold)))),
                 Err(err) => {
                     drop(hold);
@@ -284,22 +279,8 @@ impl Here {
         Ok(Self { daemon: Arc::clone(daemon), held: Some(res?) })
     }
 
-    async fn open_detailed(
-        daemon: &Arc<Daemon>,
-        path: &Path,
-        hold: Hold,
-    ) -> Result<Self, CellError> {
-        Self::open_mode(daemon, path, hold, false).await
-    }
-
     async fn open(daemon: &Arc<Daemon>, path: &Path, hold: Hold) -> Result<Self, Errno> {
         Self::open_detailed(daemon, path, hold).await.map_err(|err| err.errno)
-    }
-
-    /// Opens a closed cell read-only for metadata inspection without taking its bucket head or
-    /// fencing a remote writer (board 16190).
-    async fn open_read_only(daemon: &Arc<Daemon>, path: &Path, hold: Hold) -> Result<Self, Errno> {
-        Self::open_mode(daemon, path, hold, true).await.map_err(|err| err.errno)
     }
 
     /// `open_cell`, which `hold` holds, if anything does: one open for connections, or opened here.
@@ -1522,17 +1503,35 @@ async fn open_here_detailed(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenCel
     .await
 }
 
-/// Like [`open_here_detailed`], opening a closed cell read-only without taking its bucket head or
-/// fencing a remote writer (board 16190).
-async fn open_here_read_only_detailed(
+/// Inspects a closed cell's metadata strictly read-only without taking its bucket head, mutating
+/// local disk, fencing an active writer/Fast WAL, or constructing an [`OpenCell`] (board 16190,
+/// review 724 #4453–#4461). Runs in a daemon-owned task holding `hold` + `cleanup_work` while
+/// inheriting caller cancellation so dropping the outer future never releases `hold` prematurely.
+async fn inspect_closed(
     daemon: &Arc<Daemon>,
     path: &Path,
-) -> Result<OpenCell, CellError> {
-    attached_detailed(daemon, path, async |keeping| {
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false).read_only();
-        OpenCell::open_with(path, opening).await
+    hold: Hold,
+) -> Result<cladefs_core::InspectedCell, Errno> {
+    let daemon_bg = Arc::clone(daemon);
+    let path_bg = path.to_owned();
+    let cleanup = daemon.cleanup_work.track();
+    let parent = bucket_cell::trace::Parent::current();
+    let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
+        let _cleanup = cleanup;
+        let _hold = hold;
+        #[cfg(all(test, not(madsim)))]
+        maybe_pause_open(&path_bg).await;
+        attached_detailed(&daemon_bg, &path_bg, async |keeping| {
+            let opening = Opening::keeping_on(daemon_bg.host.clone(), keeping).guest(false);
+            opening.inspect(&path_bg).await
+        })
+        .await
+        .map_err(|err| err.errno)
+    })));
+    task.await.unwrap_or_else(|err| {
+        log::error!("cladefsd: inspecting closed cell task: {err}");
+        Err(Errno::EIO)
     })
-    .await
 }
 
 /// The cell at `path` as `daemon` opens it to work on it, not a VM.
@@ -3558,7 +3557,7 @@ fn state_of(
         open,
         committed: open_cell.committed()?,
         upload: open_cell.upload_status()?,
-        durable: open_cell.inspected_durability().cloned(),
+        durable: None,
         ephemeral,
         placement: (!ephemeral).then(|| placement_token_on(daemon, path)).transpose()?,
         disk: Charged::of(open_cell),
@@ -3669,9 +3668,17 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
-    let here = Here::open_read_only(daemon, &path, held).await?;
-    let cap = logical_capacity_of(&here.held().open_cell);
-    finish_here(here, cap).await
+    let inspected = inspect_closed(daemon, &path, held).await?;
+    if matches!(inspected.kind, None | Some(Kind::Disk)) {
+        let disk_size = block_device::root_image_size(&inspected.root).map_err(|err| {
+            log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", inspected.cell);
+            Errno::EIO
+        })?;
+        if let Some(size) = disk_size.filter(|&size| size > 0) {
+            return Ok(size);
+        }
+    }
+    Ok(inspected.info.capacity)
 }
 
 /// What the cell at `path` on `daemon` is, and holds.
@@ -3691,9 +3698,26 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
-    let here = Here::open_read_only(daemon, &path, held).await?;
-    let state = state_of(daemon, &here.held().open_cell, &path, false);
-    finish_here(here, state).await
+    let inspected = inspect_closed(daemon, &path, held).await?;
+    let placement =
+        (!inspected.ephemeral).then(|| placement_token_on(daemon, &path)).transpose()?;
+    Ok(CellState {
+        cell: inspected.cell,
+        info: inspected.info,
+        holding: inspected.holding,
+        public: inspected.public,
+        open: false,
+        committed: inspected.committed,
+        upload: None,
+        durable: inspected.durable,
+        ephemeral: inspected.ephemeral,
+        placement,
+        disk: Charged {
+            bytes: inspected.disk_bytes,
+            charged: inspected.disk_charged,
+            granted: inspected.granted,
+        },
+    })
 }
 
 /// How many cells connections have open on `daemon`, to write (`metrics`).

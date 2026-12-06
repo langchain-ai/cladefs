@@ -572,22 +572,44 @@ fn add_holders(holders: &mut Vec<Arc<str>>, more: &[Arc<str>]) {
     }
 }
 
+/// Whole-pack retirement metadata preserved in `Cas::retired_packs` (review 563 #3623, review 724
+/// #4463).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetiredPack {
+    /// Whether this retirement resulted from observing a corrupt pack object in the bucket rather
+    /// than `404 NotFound`, allowing a later valid suffix read (even after `Known::packs` eviction
+    /// or on backends without ETags) to recognize an in-place repair.
+    pub(crate) corrupt_object: bool,
+    /// Object version hash (`meta_version_hash`) of the corrupt object when known.
+    pub(crate) meta_hash: Option<u64>,
+}
+
+impl RetiredPack {
+    pub(crate) const NOT_FOUND: Self = Self { corrupt_object: false, meta_hash: None };
+
+    pub(crate) const fn corrupt(meta_hash: Option<u64>) -> Self {
+        Self { corrupt_object: true, meta_hash }
+    }
+}
+
+type RetiredPacks = Bounded<Arc<str>, RetiredPack>;
+
 impl Entry {
     /// Authoritative remote coordinate if its pack has not been retired as missing (`404`)
     /// (review 564 #3628).
-    fn live_remote<'a>(&'a self, retired_packs: &Bounded<Arc<str>, ()>) -> Option<&'a Remote> {
+    fn live_remote<'a>(&'a self, retired_packs: &RetiredPacks) -> Option<&'a Remote> {
         self.remote.as_ref().filter(|remote| retired_packs.peek(&remote.key).is_none())
     }
 
     /// Peer-hinted remote coordinate if its pack has not been retired as missing (`404`)
     /// (review 564 #3628).
-    fn live_hinted<'a>(&'a self, retired_packs: &Bounded<Arc<str>, ()>) -> Option<&'a Remote> {
+    fn live_hinted<'a>(&'a self, retired_packs: &RetiredPacks) -> Option<&'a Remote> {
         self.hinted.as_ref().filter(|remote| retired_packs.peek(&remote.key).is_none())
     }
 
     /// Whether it is anywhere, as far as this host knows, excluding packs proved missing in the
     /// bucket (review 564 #3628).
-    fn live_anywhere(&self, retired_packs: &Bounded<Arc<str>, ()>) -> bool {
+    fn live_anywhere(&self, retired_packs: &RetiredPacks) -> bool {
         self.local.is_some()
             || self.live_remote(retired_packs).is_some()
             || self.live_hinted(retired_packs).is_some()
@@ -596,7 +618,7 @@ impl Entry {
 
     /// Where in the bucket it is, as far as this host knows (authoritative or hinted), excluding
     /// packs proved missing in the bucket (review 564 #3628).
-    fn live_in_bucket<'a>(&'a self, retired_packs: &Bounded<Arc<str>, ()>) -> Option<&'a Remote> {
+    fn live_in_bucket<'a>(&'a self, retired_packs: &RetiredPacks) -> Option<&'a Remote> {
         self.live_remote(retired_packs).or_else(|| self.live_hinted(retired_packs))
     }
 
@@ -636,7 +658,7 @@ impl Entry {
 
     /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where (in a
     /// non-retired pack), or a read found it isn't there.
-    fn hint(&mut self, remote: Remote, retired_packs: &Bounded<Arc<str>, ()>) {
+    fn hint(&mut self, remote: Remote, retired_packs: &RetiredPacks) {
         if self.live_remote(retired_packs).is_none() && !self.is_retired_coord(&remote) {
             self.hinted = Some(remote);
         }
@@ -646,7 +668,7 @@ impl Entry {
     /// on this host's disk or in the bucket (in a non-retired pack) says how long it is, no other
     /// length is taken (review 509 finding 3225). Otherwise taken, and what was said of another
     /// length forgotten.
-    fn sized(&mut self, size: u64, retired_packs: &Bounded<Arc<str>, ()>) -> bool {
+    fn sized(&mut self, size: u64, retired_packs: &RetiredPacks) -> bool {
         if self.local.is_some() || self.live_remote(retired_packs).is_some() {
             return self.size == size;
         }
@@ -1246,7 +1268,7 @@ pub(crate) struct Cas {
     /// entries consumes 1 retirement slot instead of overflowing `retired` (strict `index` ->
     /// `retired` -> `retired_packs` -> `replaced_packs` -> `pending_reconcile_packs` ->
     /// `uploads.progress` lock order; review 563 #3623, board 16140 / review 620 #3910/#3911).
-    retired_packs: Mutex<Bounded<Arc<str>, ()>>,
+    retired_packs: Mutex<RetiredPacks>,
     /// Pack keys whose bucket object was replaced by a different valid pack: maps `pack_key` to
     /// either the replacement table's allowed `(sha, stored)` coordinates (`Exact`) or a compact
     /// `RejectAll` marker when the table exceeds the exact-entry budget so a single large legal
@@ -2062,9 +2084,22 @@ impl Cas {
         }
     }
 
-    /// Whether `pack_key` was retired as a missing (`404 NotFound`) bucket pack (review 563 #3623).
+    /// Whether `pack_key` was retired as a missing (`404 NotFound`) or corrupt bucket pack
+    /// (review 563 #3623).
     pub(crate) fn is_pack_retired(&self, pack_key: &str) -> bool {
         self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some()
+    }
+
+    /// Whether `pack_key` is retired as a corrupt bucket object and a valid live read with
+    /// `meta_hash` proves it was repaired in place (even after `Known::packs` eviction or on weak
+    /// backends lacking ETags; review 724 #4463).
+    pub(crate) fn is_repaired_retired_pack(&self, pack_key: &str, meta_hash: Option<u64>) -> bool {
+        self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some_and(
+            |retired| {
+                retired.corrupt_object
+                    && (retired.meta_hash.is_none() || meta_hash != retired.meta_hash)
+            },
+        )
     }
 
     /// Records a whole pack key proved absent (`404 NotFound`) in the bucket so a missing pack
@@ -2082,6 +2117,27 @@ impl Cas {
     /// on commit so any concurrent confirmation or stale read is rejected (review 645 #4048,
     /// board 16235 / review 648 #4054, board 16236 / review 648 #4055).
     pub(crate) fn retire_pack_if_current(&self, pack_key: &Arc<str>, seen_gen: u64) -> bool {
+        self.retire_pack_if_current_with(pack_key, seen_gen, RetiredPack::NOT_FOUND)
+    }
+
+    /// Like [`Self::retire_pack_if_current`], recording that `pack_key` was retired because of a
+    /// corrupt bucket object (with optional `meta_hash`) so a subsequent repair can unmask it even
+    /// after `Known::packs` eviction or on weak backends (review 724 #4463).
+    pub(crate) fn retire_corrupt_pack_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        seen_gen: u64,
+        meta_hash: Option<u64>,
+    ) -> bool {
+        self.retire_pack_if_current_with(pack_key, seen_gen, RetiredPack::corrupt(meta_hash))
+    }
+
+    fn retire_pack_if_current_with(
+        &self,
+        pack_key: &Arc<str>,
+        seen_gen: u64,
+        info: RetiredPack,
+    ) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
         let _index = self.index.lock().unwrap();
         let mut retired_packs = self.retired_packs.lock().unwrap();
@@ -2093,7 +2149,7 @@ impl Cas {
         {
             return false;
         }
-        retired_packs.insert(Arc::clone(pack_key), ());
+        retired_packs.insert(Arc::clone(pack_key), info);
         replaced_packs.remove(pack_key);
         pending.remove(pack_key.as_ref());
         quarantined.keys.remove(pack_key.as_ref());
@@ -2252,7 +2308,7 @@ impl Cas {
         live_pack_verified: bool,
         index: &mut DigestIndex,
         retired: &mut Bounded<(Sha, Remote), RetireReason>,
-        retired_packs: &mut Bounded<Arc<str>, ()>,
+        retired_packs: &mut RetiredPacks,
         replaced: &mut ReplacedPacks,
         pending: &mut HashSet<Arc<str>>,
         quarantined: &mut ConflictQuarantine,
@@ -2612,7 +2668,7 @@ impl Cas {
     }
 
     fn local_upload_manifest_status(
-        retired_packs: &Bounded<Arc<str>, ()>,
+        retired_packs: &RetiredPacks,
         replaced: &ReplacedPacks,
         pending_reconcile: &HashSet<Arc<str>>,
         quarantined: &ConflictQuarantine,
@@ -2818,7 +2874,7 @@ impl Cas {
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
         });
         retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
-        retired_packs.insert(Arc::clone(pack_key), ());
+        retired_packs.insert(Arc::clone(pack_key), RetiredPack::NOT_FOUND);
         replaced_packs.remove(pack_key);
         pending.remove(pack_key.as_ref());
         quarantined.bump_pack(pack_key);
@@ -4261,7 +4317,7 @@ impl Cas {
     ) -> Result<(Vec<Digest>, HashMap<Sha, Remote>), Status> {
         let mut recovered_remotes: HashMap<Sha, Remote> = HashMap::new();
         let known = |index: &mut DigestIndex,
-                     retired_packs: &Bounded<Arc<str>, ()>,
+                     retired_packs: &RetiredPacks,
                      recovered: &mut HashMap<Sha, Remote>,
                      digest: &Digest| {
             if digest.intrinsic() {
@@ -4691,7 +4747,7 @@ impl Cas {
     fn outputs_known_in(
         index: &DigestIndex,
         retired: &Bounded<(Sha, Remote), RetireReason>,
-        retired_packs: &Bounded<Arc<str>, ()>,
+        retired_packs: &RetiredPacks,
         replaced_packs: &ReplacedPacks,
         pending_reconcile: &HashSet<Arc<str>>,
         outputs: &[Output],

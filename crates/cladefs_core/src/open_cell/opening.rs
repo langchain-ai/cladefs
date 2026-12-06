@@ -4,7 +4,7 @@
 
 //! Opening, creating, taking, placing, and deleting [`OpenCell`]s through [`Opening`].
 
-use super::{Arenas, OpenCell};
+use super::{Arenas, CellHolding, ExtentInfo, OpenCell, Whose};
 use crate::cell_dir;
 use crate::dax::WindowChanges;
 use crate::error::{Errno, Error, Result};
@@ -31,16 +31,32 @@ pub struct Opening {
     pub guest: bool,
     /// How its uploader keeps its cell in its bucket, taking its head.
     pub keeping: local_cell::upload::Options,
-    /// Opens a closed bucket-backed cell read-only for metadata inspection without taking its
-    /// bucket head or fencing a remote writer (board 16190).
-    pub read_only: bool,
+}
+
+/// Metadata-only snapshot returned by [`Opening::inspect`] for a closed cell (board 16190,
+/// review 724 #4459): carries cell metadata and durability counters without exposing an
+/// [`OpenCell`] or readable extent coordinates.
+#[derive(Clone, Debug)]
+pub struct InspectedCell {
+    pub cell: CellId,
+    pub kind: Option<Kind>,
+    pub info: ExtentInfo,
+    pub holding: CellHolding,
+    pub root: Vec<u8>,
+    pub public: bool,
+    pub committed: u64,
+    pub durable: Option<local_cell::upload::InspectedDurability>,
+    pub ephemeral: bool,
+    pub disk_bytes: u64,
+    pub disk_charged: u64,
+    pub granted: u64,
 }
 
 impl Opening {
     /// As `host` opens open cells where no host's daemon serves them.
     pub fn here_on(host: Arc<crate::Host>) -> Result<Self, Error> {
         let keeping = host_cell::keeping_on(&host)?;
-        Ok(Self { host, arena: None, guest: true, keeping, read_only: false })
+        Ok(Self { host, arena: None, guest: true, keeping })
     }
 
     /// As this process opens open cells where no host's daemon serves them, as [`crate::Storage`]
@@ -54,7 +70,7 @@ impl Opening {
 
     /// Opens on `host` with uploader options `keeping`: the default arena, a guest booting from it.
     pub fn keeping_on(host: Arc<crate::Host>, keeping: local_cell::upload::Options) -> Self {
-        Self { host, arena: None, guest: true, keeping, read_only: false }
+        Self { host, arena: None, guest: true, keeping }
     }
 
     /// Opens with uploader options `keeping`: the default arena, a guest booting from it.
@@ -87,11 +103,84 @@ impl Opening {
         self
     }
 
-    /// Opens a closed cell read-only for metadata inspection without taking its bucket head or
-    /// fencing a remote writer (board 16190).
-    pub fn read_only(mut self) -> Self {
-        self.read_only = true;
-        self
+    /// Inspects metadata of the closed cell at `path` strictly read-only without taking its bucket
+    /// head, mutating local disk, fencing an active writer/Fast WAL, or returning an [`OpenCell`]
+    /// (board 16190, review 724 #4453–#4461).
+    pub async fn inspect(self, path: impl AsRef<Path>) -> Result<InspectedCell, Error> {
+        let path = path.as_ref();
+        let span = trace::Span::start("store.inspect");
+        span.set_with(trace::STORE, || path.display().to_string());
+        let inspected = async {
+            let (ephemeral, busy) = local_cell::upload::blocking(|| -> Result<_, Error> {
+                let ephemeral = host_cell::is_ephemeral(path)?;
+                let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
+                    || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
+                        .map_err(Error::new)?;
+                Ok((ephemeral, busy))
+            })?;
+            if busy {
+                return Err(Errno::EBUSY.into());
+            }
+            if ephemeral {
+                let open_cell = self.open(path).await?;
+                let res = (|| -> Result<InspectedCell, Error> {
+                    Ok(InspectedCell {
+                        cell: open_cell.cell(),
+                        kind: open_cell.kind(),
+                        info: open_cell.info()?,
+                        holding: open_cell.holding()?,
+                        root: open_cell.root()?,
+                        public: open_cell.is_public(),
+                        committed: open_cell.committed()?,
+                        durable: None,
+                        ephemeral: true,
+                        disk_bytes: open_cell.disk_bytes(),
+                        disk_charged: open_cell.disk_charged(),
+                        granted: open_cell.granted()?.unwrap_or(0),
+                    })
+                })();
+                open_cell.close().await;
+                let cell = res?;
+                span.set_cell(cell.cell);
+                return Ok(cell);
+            }
+            let meta = host_cell::inspect_on(&self.host, path, self.keeping.clone()).await?;
+            if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
+                return Err(Errno::EACCES.into());
+            }
+            let public = local_cell::upload::blocking(|| -> Result<_, Error> {
+                Ok(cell_dir::public_cells(path)?.contains(&meta.cell.id))
+            })?;
+            let cell = InspectedCell {
+                cell: meta.cell,
+                kind: meta.kind,
+                info: ExtentInfo {
+                    capacity: meta.info.capacity,
+                    used: meta.info.used,
+                    available: meta.info.available,
+                    next_sequence: meta.info.next_sequence,
+                    sequence_floor: 0,
+                },
+                holding: CellHolding {
+                    bytes: Whose { own: meta.info.own, inherited: meta.info.inherited },
+                    extents: Whose {
+                        own: meta.info.own_extents,
+                        inherited: meta.info.inherited_extents,
+                    },
+                },
+                root: meta.root,
+                public,
+                committed: meta.committed,
+                durable: meta.durability,
+                ephemeral: false,
+                disk_bytes: meta.disk_bytes,
+                disk_charged: meta.disk_charged,
+                granted: meta.granted,
+            };
+            span.set_cell(cell.cell);
+            Ok(cell)
+        };
+        span.run_async(inspected).await
     }
 
     /// Opens the cell directory at `path`, as of its last commit, as this [`Opening`] configures:
@@ -124,8 +213,8 @@ impl Opening {
             if busy {
                 return Err(Errno::EBUSY.into());
             }
-            let cell = match (ephemeral, self.read_only) {
-                (true, _) => {
+            let cell = match ephemeral {
+                true => {
                     let (local, bucket, keys, forked) =
                         host_cell::open_ephemeral_on(&self.host, path, &self.keeping).await?;
                     let assembling = OpenCell::assemble(path, (local, bucket, None), forked, self);
@@ -133,16 +222,7 @@ impl Opening {
                     opened.keys = Some(keys);
                     opened
                 }
-                (false, true) => {
-                    let (local, bucket, keys, durability) =
-                        host_cell::inspect_on(&self.host, path, self.keeping.clone()).await?;
-                    let assembling = OpenCell::assemble(path, (local, bucket, None), None, self);
-                    let mut opened = assembling.await?;
-                    opened.keys = Some(keys);
-                    opened.inspected_durability = durability;
-                    opened
-                }
-                (false, false) => {
+                false => {
                     let opened = host_cell::open_on(&self.host, path, self.keeping.clone()).await?;
                     OpenCell::new(path, opened, self).await?
                 }
@@ -441,7 +521,7 @@ impl OpenCell {
                 return Err(err);
             }
         };
-        let Opening { host, arena, guest, keeping: _, read_only } = opening;
+        let Opening { host, arena, guest, keeping: _ } = opening;
         let arenas = Arenas { host: host.clone(), own: arena, public: Arc::new(public) };
         let cell = local.description().cell;
         // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).
@@ -455,7 +535,7 @@ impl OpenCell {
             let reading = crate::evidence::Reading { local, arenas: arenas.clone(), fetcher };
             crate::evidence::Evidence::opened_on(&host, forked, cell, bucket, reading)
         });
-        let halt = if local.is_ephemeral() {
+        let halt = if uploader.is_none() {
             Halt::new_ephemeral_on(&host, path, cell)
         } else {
             Halt::new_on(&host, path, cell)
@@ -484,8 +564,6 @@ impl OpenCell {
             path: path.to_owned(),
             dax: CellMutex::new("dax", None),
             uploader,
-            read_only,
-            inspected_durability: None,
             keys: None,
             opening: CellRwLock::new("opening", ()),
             versions_ops: CellRwLock::new("versions_ops", ()),

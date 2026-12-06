@@ -166,6 +166,13 @@ pub trait FastWalOpener: Send + Sync + 'static {
     }
 
     fn open(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>>;
+
+    /// Opens `url` read-only for metadata inspection without issuing write/append probes (board
+    /// 16190, review 724 #4457). Production URL openers override this to skip `probed_append`
+    /// while preserving `is_allowed` validation.
+    fn open_read_only(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>> {
+        self.open(url)
+    }
 }
 
 /// Configuration passed into `upload::Options` for fast WAL cells.
@@ -1759,23 +1766,40 @@ fn reclaimable(max_epoch: u64, acked: u64) -> bool {
     max_epoch <= acked || !rules().wal_reclaims_after_ack
 }
 
-/// Fences every WAL segment of `old_active.epoch` in `old_active.bucket`, recovers all commits
-/// past `writer.state().last_commit`, fetches & verifies any `LargeRef` own-extents from the cold
-/// regional bucket, streams recovered cold segment(s) in bounded memory, and atomically switches
+/// Result of a non-fencing read-only Fast WAL scan (`inspect_read_only`, board 16190, review 724
+/// #4456, #4458, #4460).
+pub(crate) enum InspectWalOutcome {
+    /// Scan reached the current WAL tail cleanly; `pending_bytes` is the total committed extent
+    /// payload bytes above the cold snapshot frontier.
+    Complete { pending_bytes: u64 },
+    /// The WAL moved concurrently (swept or segment mutated in flight); caller should re-read the
+    /// cold head and retry.
+    Stale,
+    /// A per-cell `Rolled` tombstone advertised a commit epoch beyond `last_seen_epoch`: either
+    /// the cold head advanced concurrently (detectable by post-scan cold-head recheck) or the
+    /// tombstone is genuinely corrupt.
+    RolledAhead { key: String, max_commit_epoch: u64, last_seen_epoch: u64 },
+}
+
 /// Reads an active Fast WAL strictly read-only (zero writes, zero fencing) and applies every
 /// committed record newer than `state.last_commit` onto `state` in memory (board 16190, review
-/// 719 #4429). Returns the highest commit epoch observed across cold + Fast WAL, or
-/// [`bucket_cell::Error::Stale`] if an active segment keeps changing concurrently across retries.
-pub async fn inspect_read_only<F: Bucket>(
+/// 719 #4429, review 724 #4456, #4458, #4460). Acquires a demand slot from `budgets` before
+/// downloading each segment and holds it while its bytes remain in memory. Callers MUST recheck
+/// the cold head afterwards so concurrent cold upload + WAL reclamation cannot hide an
+/// acknowledged resize.
+pub(crate) async fn inspect_read_only<F: Bucket>(
     fast_bucket: &Arc<F>,
     cell: CellId,
     old_active: &ActiveWal,
     keys: &Arc<Ring>,
     state: &mut bucket_cell::State,
-) -> Result<u64, Failure> {
+    budgets: Option<&bucket_cell::fetch::Budgets>,
+    fallback_budget: &Arc<bucket_cell::fetch::Budget>,
+) -> Result<InspectWalOutcome, Failure> {
     const MAX_STABLE_READS: usize = 4;
     let old_epoch = old_active.epoch;
     let mut last_seen_epoch = state.last_commit.map_or(0, epoch_of);
+    let mut pending_bytes = 0u64;
     let mut seg = old_active.shared.map_or(0, |s| s.start_seg);
     let mut unstable_retries = 0usize;
 
@@ -1785,8 +1809,8 @@ pub async fn inspect_read_only<F: Bucket>(
             None => layout::wal(cell, old_epoch, seg),
         };
         let head_meta = bucket::head(&**fast_bucket, &key).await?;
-        let obj_opt = match head_meta {
-            None => None,
+        let (obj_opt, _seg_slot) = match head_meta {
+            None => (None, None),
             Some(meta) => {
                 if meta.size > MAX_RECOVERY_WAL_OBJECT_BYTES {
                     return Err(bucket_cell::Error::Corrupt(format!(
@@ -1796,13 +1820,15 @@ pub async fn inspect_read_only<F: Bucket>(
                     ))
                     .into());
                 }
+                let budget = budgets.map_or_else(|| Arc::clone(fallback_budget), |b| b.of(&key));
+                let slot = budget.hold(Priority::Demand, meta.size).await;
                 let range = bucket::ByteRange::Bounded(0..meta.size);
                 let bytes = match bucket::get_range(&**fast_bucket, &key, range).await {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) | Err(bucket::Unread::Past(_)) => {
                         unstable_retries += 1;
                         if unstable_retries >= MAX_STABLE_READS {
-                            return Err(bucket_cell::Error::Stale.into());
+                            return Ok(InspectWalOutcome::Stale);
                         }
                         continue;
                     }
@@ -1814,12 +1840,12 @@ pub async fn inspect_read_only<F: Bucket>(
                             && after.size == meta.size
                             && bytes.len() as u64 == meta.size =>
                     {
-                        Some(bucket::Object { meta: after, bytes })
+                        (Some(bucket::Object { meta: after, bytes }), Some(slot))
                     }
                     _ => {
                         unstable_retries += 1;
                         if unstable_retries >= MAX_STABLE_READS {
-                            return Err(bucket_cell::Error::Stale.into());
+                            return Ok(InspectWalOutcome::Stale);
                         }
                         continue;
                     }
@@ -1867,11 +1893,11 @@ pub async fn inspect_read_only<F: Bucket>(
                         Tombstone::EmptyFence { .. } => (Vec::new(), true),
                         Tombstone::Rolled { max_commit_epoch } => {
                             if max_commit_epoch > last_seen_epoch {
-                                return Err(bucket_cell::Error::Corrupt(format!(
-                                    "fast WAL rolled tombstone on {key} covers commit epoch \
-                                     {max_commit_epoch}, past recovered epoch {last_seen_epoch}"
-                                ))
-                                .into());
+                                return Ok(InspectWalOutcome::RolledAhead {
+                                    key,
+                                    max_commit_epoch,
+                                    last_seen_epoch,
+                                });
                             }
                             seg = seg.checked_add(1).ok_or_else(|| {
                                 bucket_cell::Error::Corrupt(
@@ -1880,7 +1906,7 @@ pub async fn inspect_read_only<F: Bucket>(
                             })?;
                             continue;
                         }
-                        Tombstone::Swept { .. } => return Err(bucket_cell::Error::Stale.into()),
+                        Tombstone::Swept { .. } => return Ok(InspectWalOutcome::Stale),
                     }
                 }
                 Some(obj) => {
@@ -1906,6 +1932,13 @@ pub async fn inspect_read_only<F: Bucket>(
                 continue;
             }
             last_seen_epoch = commit.epoch;
+            let inline_bytes = commit
+                .inline_extents
+                .iter()
+                .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes.len() as u64));
+            let large_bytes =
+                commit.large_refs.iter().fold(0u64, |acc, lr| acc.saturating_add(lr.logical_len));
+            pending_bytes = pending_bytes.saturating_add(inline_bytes).saturating_add(large_bytes);
             let contents = extent_frame::segment::Contents {
                 commits: vec![commit.tag],
                 extents: commit
@@ -1925,7 +1958,7 @@ pub async fn inspect_read_only<F: Bucket>(
         }
 
         if done {
-            return Ok(last_seen_epoch);
+            return Ok(InspectWalOutcome::Complete { pending_bytes });
         }
         seg = seg.checked_add(1).ok_or_else(|| {
             bucket_cell::Error::Corrupt("fast WAL segment counter overflow".into())
@@ -1933,6 +1966,9 @@ pub async fn inspect_read_only<F: Bucket>(
     }
 }
 
+/// Fences every WAL segment of `old_active.epoch` in `old_active.bucket`, recovers all commits
+/// past `writer.state().last_commit`, fetches & verifies any `LargeRef` own-extents from the cold
+/// regional bucket, streams recovered cold segment(s) in bounded memory, and atomically switches
 /// `head.fast_wal` to `target_fast_wal` in the same head CAS (`activateAfterFlush`,
 /// `fenceFollowsRoll`).
 pub async fn fence_and_recover<C: Bucket, F: Bucket>(

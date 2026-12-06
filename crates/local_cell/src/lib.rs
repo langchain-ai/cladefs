@@ -219,11 +219,11 @@ pub use cell::UNKEPT_DEK;
 #[cfg(any(test, feature = "testing"))]
 pub use cell::test_hooks;
 pub use cell::{
-    BucketData, CapacityGrowth, DirHold, EphemeralDelta, EphemeralOpening, Info, LastSequence,
-    LocalCell, LocalCheckpoint, LocatedParts, NoSpace, NotQuiescent, Opening, Options,
-    PROMOTE_PREPARED_MARKER, PROMOTED_MARKER, PROMOTING_MARKER, Parent, PartlyRelocated,
-    Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage,
-    Write,
+    BucketData, CapacityGrowth, ClaimedReadOnly, DirHold, EphemeralDelta, EphemeralOpening, Info,
+    InspectedMetadata, LastSequence, LocalCell, LocalCheckpoint, LocatedParts, NoSpace,
+    NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER, PROMOTING_MARKER,
+    Parent, PartlyRelocated, Recovering, Relocated, Relocating, SpentExtent, TooLong, TooSmall,
+    Unaligned, Unmade, Usage, Write,
 };
 #[cfg(not(madsim))]
 pub use dir::closed;

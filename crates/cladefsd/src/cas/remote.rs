@@ -1499,7 +1499,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             .list_delimited(prefix, page)
             .await
             .map_err(|err| format!("listing {prefix}: {err}"))?;
-        let mut unlisted: Vec<(Arc<str>, u64, Option<u64>, bool)> = Vec::new();
+        let mut unlisted: Vec<(Arc<str>, u64, Option<u64>, Option<[u8; 32]>, bool)> = Vec::new();
         for meta in listing.objects {
             if format::is_pack_key(&meta.key, &packs_root) {
                 digest.push(&meta);
@@ -1512,39 +1512,54 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                     skipped_pending = true;
                 } else {
                     match known.packs.peek(&key).copied() {
-                        None => unlisted.push((key, meta.size, meta_hash, false)),
+                        None => unlisted.push((key, meta.size, meta_hash, None, false)),
+                        // First listing of a pack only seen through a manifest: read and verify its
+                        // live suffix before caching a listing identity or certifying `DayDigest`
+                        // (review 724 #4462).
+                        Some(KnownPack::Manifest(manifest_fp)) => {
+                            unlisted.push((key, meta.size, meta_hash, manifest_fp, false));
+                        }
                         // Re-read any listed pack whose object version changed in place, or when
                         // the backend cannot supply an ETag/version (board 16397, review 719
-                        // #4432). Never stamp an unverified listing ETag onto a `Manifest` entry.
+                        // #4432).
                         Some(KnownPack::Listed { table_fp, meta_hash: prev })
                             if prev.is_none() || meta_hash != prev =>
                         {
-                            let repaired_retired =
+                            let version_changed =
                                 table_fp.is_none() && prev.is_some() && meta_hash != prev;
-                            unlisted.push((key, meta.size, meta_hash, repaired_retired));
+                            unlisted.push((key, meta.size, meta_hash, table_fp, version_changed));
                         }
-                        Some(KnownPack::Listed { .. } | KnownPack::Manifest(_)) => {}
+                        Some(KnownPack::Listed { .. }) => {}
                     }
                 }
             }
         }
         if !unlisted.is_empty() {
             let mut reads = futures::stream::iter(unlisted)
-                .map(|(key, size, meta_hash, repaired_retired)| async move {
+                .map(|(key, size, meta_hash, expected_fp, version_changed)| async move {
                     let table = read_table(cas, &key, size).await;
-                    (key, meta_hash, repaired_retired, table)
+                    (key, meta_hash, expected_fp, version_changed, table)
                 })
                 .buffer_unordered(READS_AT_ONCE);
-            while let Some((key, meta_hash, repaired_retired, table)) = reads.next().await {
+            while let Some((key, meta_hash, expected_fp, version_changed, table)) =
+                reads.next().await
+            {
                 match table {
                     Ok(table) => {
                         let fp = table_fingerprint(&table);
-                        // Reconcile via generation-checked live read when a previously-retired
-                        // pack was replaced in place with a new object version (review 719 #4433)
-                        // or when `learn` detects a fingerprint conflict against indexed entries /
-                        // waiting actions (board 16219, review 705 #4376, board 16397). Never
-                        // un-retire an unchanged retired pack whose object version did not change.
-                        let needs_reconcile = (repaired_retired && cas.is_pack_retired(&key))
+                        // Reconcile via generation-checked live read when:
+                        // - a retired pack was repaired in place (either via changed listing ETag
+                        //   or persisted corrupt-object retirement evidence after `Known::packs`
+                        //   eviction / on weak backends; review 719 #4433, review 724 #4463),
+                        // - the live table fingerprint disagrees with the manifest/previous
+                        //   fingerprint (even if `DigestIndex` evicted all SHAs; review 724 #4462),
+                        // - or `learn` detects a fingerprint conflict against indexed entries /
+                        //   waiting actions (board 16219, review 705 #4376, board 16397).
+                        let repaired_retired = (version_changed && cas.is_pack_retired(&key))
+                            || cas.is_repaired_retired_pack(&key, meta_hash);
+                        let fp_mismatch = expected_fp.is_some_and(|prev_fp| prev_fp != fp);
+                        let needs_reconcile = repaired_retired
+                            || fp_mismatch
                             || matches!(learn(cas, &key, table, fp), super::LearnOutcome::Conflict);
                         if needs_reconcile {
                             let q_gen = cas.quarantine_pack(&key);
@@ -1568,8 +1583,22 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                         });
                                     }
                                 }
-                                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                Ok(StableTable::NotFound) => {
                                     if cas.retire_pack_if_current(&key, q_gen) {
+                                        known.packs.insert(
+                                            key,
+                                            KnownPack::Listed { table_fp: None, meta_hash },
+                                        );
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "retire of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Ok(StableTable::Corrupt(_)) => {
+                                    if cas.retire_corrupt_pack_if_current(&key, q_gen, meta_hash) {
                                         known.packs.insert(
                                             key,
                                             KnownPack::Listed { table_fp: None, meta_hash },
@@ -1622,8 +1651,20 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                     });
                                 }
                             }
-                            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                            Ok(StableTable::NotFound) => {
                                 if cas.retire_pack_if_current(&key, q_gen) {
+                                    known.packs.insert(
+                                        key,
+                                        KnownPack::Listed { table_fp: None, meta_hash },
+                                    );
+                                } else {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("retire of {key} superseded by newer quarantine")
+                                    });
+                                }
+                            }
+                            Ok(StableTable::Corrupt(_)) => {
+                                if cas.retire_corrupt_pack_if_current(&key, q_gen, meta_hash) {
                                     known.packs.insert(
                                         key,
                                         KnownPack::Listed { table_fp: None, meta_hash },
@@ -2573,7 +2614,7 @@ async fn lookup_evicted_inner(
                                     cas,
                                     &key,
                                     format::MAX_MANIFEST_BYTES,
-                                    left,
+                                    remaining_until(phase1_deadline),
                                 )
                                 .await;
                                 (key, res)
@@ -2588,10 +2629,23 @@ async fn lookup_evicted_inner(
                         } else {
                             budget.max_manifests.max(1)
                         };
-                        while let Some((key, res)) = reads.next().await {
-                            if batch_io_err || batch_timed_out {
+                        while !batch_io_err && !batch_timed_out {
+                            let step_left = remaining_until(phase1_deadline);
+                            if step_left.is_zero() {
+                                batch_timed_out = true;
+                                phase1_exhausted = true;
                                 break;
                             }
+                            let (key, res) =
+                                match tokio::time::timeout(step_left, reads.next()).await {
+                                    Ok(Some(item)) => item,
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        batch_timed_out = true;
+                                        phase1_exhausted = true;
+                                        break;
+                                    }
+                                };
                             let mut manifest_completed = true;
                             match res {
                                 Ok(Some(bytes)) => {
@@ -2837,13 +2891,16 @@ async fn lookup_evicted_inner(
                                                                 }
                                                             }
                                                         }
-                                                        Ok(Ok(
-                                                            StableTable::NotFound
-                                                            | StableTable::Corrupt(_),
-                                                        )) => {
+                                                        Ok(Ok(StableTable::NotFound)) => {
                                                             let _ = cas.retire_pack_if_current(
                                                                 &pack_key, q_gen,
                                                             );
+                                                        }
+                                                        Ok(Ok(StableTable::Corrupt(_))) => {
+                                                            let _ = cas
+                                                                .retire_corrupt_pack_if_current(
+                                                                    &pack_key, q_gen, None,
+                                                                );
                                                         }
                                                         Ok(Err(err)) => {
                                                             batch_io_err = true;

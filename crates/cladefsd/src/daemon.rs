@@ -116,13 +116,10 @@ pub struct Daemon {
     pub(super) default_upload_interval: OnceLock<std::time::Duration>,
     /// The daemon's bucket handle, initialized on first use or injected in tests.
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
-    /// The daemon's appendable zonal fast WAL bucket and large-extent threshold
-    /// (`CLADEFSD_FAST_WAL_BUCKET`, `CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES`, doc-29).
-    pub(super) fast_wal: Mutex<Option<Option<(local_cell::fast_wal::FastWalConfig, u64)>>>,
-    /// Completion signal for the host-shared Fast WAL driver spawned by `storage::open_fast_wal`,
-    /// awaited by [`Daemon::stop_fast_wal`] so callers/tests can stop it deterministically
-    /// (board 16366, review 719 #4441).
-    pub(super) fast_wal_driver: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// The daemon's appendable zonal fast WAL bucket, large-extent threshold, and shared driver
+    /// completion state (`CLADEFSD_FAST_WAL_BUCKET`, `CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES`,
+    /// doc-29, board 16366, review 724 #4465).
+    pub(super) fast_wal: Mutex<FastWalSlot>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
@@ -261,8 +258,7 @@ impl Daemon {
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
             bucket: OnceLock::new(),
-            fast_wal: Mutex::new(None),
-            fast_wal_driver: Mutex::new(None),
+            fast_wal: Mutex::new(FastWalSlot::default()),
             part_cache: Mutex::new(None),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
@@ -719,19 +715,27 @@ impl Daemon {
 
     /// Stops this daemon's shared Fast WAL driver (if running) and awaits its background task
     /// exit so no driver writes remain in flight against the Fast WAL bucket (board 16366,
-    /// review 719 #4441).
+    /// review 719 #4441, review 724 #4465). Concurrent stop callers all observe the same driver
+    /// completion, and a concurrent `open_fast_wal` cannot swap the awaited handle.
     pub async fn stop_fast_wal(&self) {
-        if let Some(Some((cfg, _))) =
-            self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-            && let Some(hub) = cfg.shared
-        {
-            hub.stop();
+        let pending: Vec<tokio::sync::watch::Receiver<bool>> = {
+            let mut slot = self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(Some(state)) = slot.active.take() {
+                if let Some(hub) = state.config.shared {
+                    hub.stop();
+                }
+                if let Some(done) = state.driver_done {
+                    slot.stopping.push(done);
+                }
+            }
+            slot.stopping.retain(|rx| !*rx.borrow());
+            slot.stopping.clone()
+        };
+        for mut done in pending {
+            let _ = done.wait_for(|&finished| finished).await;
         }
-        let handle =
-            self.fast_wal_driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
-        }
+        let mut slot = self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.stopping.retain(|rx| !*rx.borrow());
     }
 
     /// cladefs: the fast WAL bucket its fast WAL cells append to, given rather than opened from
@@ -739,16 +743,32 @@ impl Daemon {
     /// its hosts share (board 14495). Set before it boots.
     pub fn use_fast_wal(&self, config: local_cell::fast_wal::FastWalConfig, large_extent: u64) {
         let mut slot = self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = Some(Some((config, large_extent)));
+        slot.active = Some(Some(FastWalState { config, large_extent, driver_done: None }));
     }
+}
+
+/// Active fast WAL configuration paired with its shared driver completion watch channel, plus
+/// in-flight stopping drivers under one lock so `open_fast_wal` and concurrent `stop_fast_wal`
+/// calls cannot race on mismatched handles (review 724 #4465).
+#[derive(Default)]
+pub(super) struct FastWalSlot {
+    pub(super) active: Option<Option<FastWalState>>,
+    pub(super) stopping: Vec<tokio::sync::watch::Receiver<bool>>,
+}
+
+#[derive(Clone)]
+pub(super) struct FastWalState {
+    pub(super) config: local_cell::fast_wal::FastWalConfig,
+    pub(super) large_extent: u64,
+    pub(super) driver_done: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[cfg(not(madsim))]
 impl Drop for Daemon {
     fn drop(&mut self) {
-        if let Some(Some((cfg, _))) =
-            self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-            && let Some(hub) = cfg.shared
+        if let Some(Some(state)) =
+            self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active.take()
+            && let Some(hub) = state.config.shared
         {
             hub.stop();
         }

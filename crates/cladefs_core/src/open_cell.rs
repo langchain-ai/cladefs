@@ -29,7 +29,7 @@ mod opening;
 #[cfg(test)]
 mod tests;
 
-pub use opening::Opening;
+pub use opening::{InspectedCell, Opening};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
@@ -241,11 +241,6 @@ pub struct OpenCell {
     /// head, or holds its version: what doc-4's `COMMIT_UPLOADED` commits wait for (TASK-165.9);
     /// none once its close took it.
     uploader: Option<local_cell::upload::Uploader<HostDir>>,
-    /// Opened read-only for metadata inspection without taking the bucket head (board 16190).
-    read_only: bool,
-    /// Read-only cold/Fast-WAL durability metadata populated by [`Opening::read_only`] when no
-    /// live uploader is running (board 16190, review 719 #4430).
-    inspected_durability: Option<local_cell::upload::InspectedDurability>,
     /// cladefs: of an ephemeral cell's open cell, its keys held among the host's while it is open,
     /// as an uploader holds a bucket cell's (doc-25, TASK-698.7).
     keys: Option<bucket_cell::keys::RingHold>,
@@ -718,7 +713,7 @@ impl OpenCell {
     pub fn access(&self) -> CellAccess {
         let at_version =
             self.uploader.as_ref().is_some_and(local_cell::upload::Uploader::is_at_version);
-        let role = if at_version || self.read_only { CellRole::Version } else { CellRole::Writer };
+        let role = if at_version { CellRole::Version } else { CellRole::Writer };
         CellAccess { role, public: self.is_public() }
     }
 
@@ -1575,19 +1570,8 @@ impl OpenCell {
     /// cladefs: what the open cell's uploader has done, and has left to do, if it has one
     /// (TASK-50.5).
     pub fn upload_status(&self) -> Result<Option<local_cell::upload::UploadStatus>> {
-        if let Some(uploader) = self.uploader.as_ref() {
-            if uploader.is_at_version() {
-                return Ok(None);
-            }
-            return uploader.status().map(Some).map_err(upload_errno);
-        }
-        Ok(None)
-    }
-
-    /// Cold/Fast-WAL durability metadata observed during read-only inspection when no live
-    /// uploader is running on this host (board 16190, review 719 #4430).
-    pub fn inspected_durability(&self) -> Option<&local_cell::upload::InspectedDurability> {
-        self.inspected_durability.as_ref()
+        let uploading = self.uploader.as_ref().filter(|uploader| !uploader.is_at_version());
+        uploading.map(|uploader| uploader.status().map_err(upload_errno)).transpose()
     }
 
     /// cladefs: waits until every commit ordered so far is uploaded, as before

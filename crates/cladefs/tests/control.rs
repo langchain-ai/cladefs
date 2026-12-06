@@ -1577,9 +1577,14 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     daemon2.wait_closed(zero_rep);
 
     // Hotbed review 118 #426: corrupt local WAL files of an active Fast WAL cell and verify
-    // reopening recovers cleanly from the remote cold + fast WAL buckets.
+    // closed-cell `StatCell` (#4455) and reopening both recover cleanly from the remote cold +
+    // fast WAL buckets without parsing the damaged local WAL.
     let zero_rep_dir = daemon2.cell_path(zero_rep);
     std::fs::write(zero_rep_dir.join("wal"), b"corrupt-local-wal-start-file").unwrap();
+    let stat3_damaged = daemon2.stat(zero_rep).unwrap();
+    assert!(stat3_damaged.fast_wal);
+    assert_eq!(stat3_damaged.fsync(), FsyncLevel::FastWal);
+    assert!(!stat3_damaged.uploading);
     let vm3_reopened = daemon2.open(zero_rep);
     assert_eq!(vm3_reopened.root().unwrap(), b"zero-rep-fw");
     drop(vm3_reopened);

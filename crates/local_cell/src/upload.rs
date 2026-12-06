@@ -884,33 +884,39 @@ pub struct InspectedDurability {
 /// taking the bucket head, or fencing an active Fast WAL (board 16190, review 719 #4428–#4431).
 /// Returns the opened [`LocalCell`], its [`RingHold`], and cold/Fast-WAL durability metadata
 /// (none for a kept version copy).
+/// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
+/// head, mutating local disk, or fencing an active writer/Fast WAL (board 16190, review 719
+/// #4428–#4431, review 724 #4453–#4460).
+///
+/// Returns metadata-only [`crate::InspectedMetadata`] rather than an `OpenCell`/`LocalCell` so no
+/// reader can follow synthetic Fast WAL coordinates (`#4459`). Local WAL recovery is deferred until
+/// the bucket head establishes that no active Fast WAL owns the cell (`#4455`), and Fast WAL scans
+/// recheck the cold head afterwards to retry cleanly if concurrent upload + WAL reclamation moved
+/// the frontier (`#4456`).
 pub async fn inspect_cancellable<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
+    claimed: crate::ClaimedReadOnly<D>,
     bucket: Arc<RoutedBucket>,
     options: Options,
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<(Arc<LocalCell<D>>, RingHold, Option<InspectedDurability>), Failure> {
+) -> Result<crate::InspectedMetadata, Failure> {
+    const MAX_INSPECT_RETRIES: usize = 4;
     let mut cancel = Cancel::new(cancel);
-    let cell = recovering.cell();
-    let (cache, parts) = (options.cache.clone(), options.held.clone());
-    let placement = recovering.token().unwrap_or(options.token);
+    let cell = claimed.cell();
+    let placement = claimed.token().unwrap_or(options.token);
     let kms = &runtime.keys.kms;
-    let read = cancel.run(first_read(&*bucket, cell, None)).await?;
-    let Some(found) = read.head()? else {
-        return Err(match recovering.version() {
-            Some(_) => Failure::VersionDropped,
-            None => bucket_cell::Error::NoCell.into(),
-        });
-    };
-    if let Some(id) = recovering.version() {
+
+    if let Some(id) = claimed.version() {
+        let read = cancel.run(first_read(&*bucket, cell, None)).await?;
+        let Some(found) = read.head()? else {
+            return Err(Failure::VersionDropped);
+        };
         let Some(version) = found.version(id).copied() else {
             return Err(Failure::VersionDropped);
         };
         let cell_keys = CellKeys::of(cell, &found, kms.clone());
         let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, false)).await?;
-        let (Recovered { state, layer, .. }, _) = cancel
+        let (Recovered { state, .. }, _) = cancel
             .run(bucket_cell::recovery::recover_version_with_head(
                 &*bucket,
                 cell,
@@ -920,80 +926,109 @@ pub async fn inspect_cancellable<D: Dir>(
             ))
             .await?;
         cancel.check()?;
-        let ring = ring.for_version(cell);
-        let holding = runtime.keys.ring.hold(ring.clone());
-        let opening = Opening { state, layer, taken: None, cache, keys: ring, held: parts };
-        let open_cell =
-            Arc::new(blocking(|| recovering.open_read_only(cell_options, opening, true))?);
-        return Ok((open_cell, holding, None));
+        return Ok(blocking(|| claimed.inspect_remote(state, None))?);
     }
-    head::check_takeable(cell, &found, placement, recovering.kind(), false)?;
-    let has_deks = !found.deks.is_empty();
-    let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
-    let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, has_deks)).await?;
-    let mut recovered = cancel
-        .run(bucket_cell::recovery::recover_under_from(
-            &*bucket,
-            cell,
-            found.origin(),
-            Some(found.clone()),
-            &ring,
-        ))
-        .await?;
-    let cold_uploaded = recovered.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
-    let old_active = found.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
-    if let Some(active) = old_active {
-        // Active Fast WAL cells treat local disk WAL as cache-only, and cold storage may lag
-        // acknowledged Fast WAL commits: read the active Fast WAL read-only (non-fencing) so
-        // metadata reflects committed Fast WAL state without taking or fencing (review 719 #4429).
-        let cfg = options.fast_wal_config.as_ref().ok_or_else(|| {
-            Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
-        })?;
-        let fast_bucket = if cfg.bucket_url == active.bucket {
-            Arc::clone(&cfg.bucket)
-        } else {
-            cfg.opener.is_allowed(&active.bucket).map_err(Failure::msg)?;
-            cancel
-                .run(async { cfg.opener.open(&active.bucket).await.map_err(Failure::msg) })
-                .await?
+
+    for _attempt in 0..MAX_INSPECT_RETRIES {
+        let read = cancel.run(first_read(&*bucket, cell, None)).await?;
+        let head_version = read.version().cloned();
+        let Some(found) = read.head()? else {
+            return Err(bucket_cell::Error::NoCell.into());
         };
-        cancel
-            .run(crate::fast_wal::inspect_read_only(
-                &fast_bucket,
+        head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
+        let has_deks = !found.deks.is_empty();
+        let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
+        let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, has_deks)).await?;
+        let mut recovered = cancel
+            .run(bucket_cell::recovery::recover_under_from(
+                &*bucket,
                 cell,
-                active,
+                found.origin(),
+                Some(found.clone()),
                 &ring,
-                &mut recovered.state,
             ))
             .await?;
+        // If `recover_under_from` restarted from a newer cold head, restart from that head so the
+        // cold state and active Fast WAL snapshot share a consistent head (review 724 #4456).
+        if recovered.head.as_ref() != Some(&found) {
+            continue;
+        }
+        let cold_uploaded = recovered.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
+        let old_active = found.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+        if let Some(active) = old_active {
+            // Active Fast WAL cells treat local disk WAL as cache-only, and cold storage may lag
+            // acknowledged Fast WAL commits: read the active Fast WAL read-only without fencing
+            // or writing append probes (review 719 #4429, review 724 #4455, #4457, #4458).
+            let cfg = options.fast_wal_config.as_ref().ok_or_else(|| {
+                Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
+            })?;
+            let fast_bucket = if cfg.bucket_url == active.bucket {
+                Arc::clone(&cfg.bucket)
+            } else {
+                cfg.opener.is_allowed(&active.bucket).map_err(Failure::msg)?;
+                cancel
+                    .run(async {
+                        cfg.opener.open_read_only(&active.bucket).await.map_err(Failure::msg)
+                    })
+                    .await?
+            };
+            let outcome = cancel
+                .run(crate::fast_wal::inspect_read_only(
+                    &fast_bucket,
+                    cell,
+                    active,
+                    &ring,
+                    &mut recovered.state,
+                    options.fetching.as_ref().map(|f| &f.budgets),
+                    &runtime.uploads,
+                ))
+                .await?;
+            // Recheck the cold head after scanning the Fast WAL: if a concurrent cold upload and
+            // WAL reclamation advanced the head (or switched active WALs), retry the entire
+            // snapshot so a rolled tombstone can never hide an acknowledged resize (#4456).
+            let after = cancel.run(first_read(&*bucket, cell, None)).await?;
+            if after.version() != head_version.as_ref() || after.head()? != Some(found.clone()) {
+                continue;
+            }
+            let pending_bytes = match outcome {
+                crate::fast_wal::InspectWalOutcome::Complete { pending_bytes } => pending_bytes,
+                crate::fast_wal::InspectWalOutcome::Stale => continue,
+                crate::fast_wal::InspectWalOutcome::RolledAhead {
+                    key,
+                    max_commit_epoch,
+                    last_seen_epoch,
+                } => {
+                    return Err(bucket_cell::Error::Corrupt(format!(
+                        "fast WAL rolled tombstone on {key} covers commit epoch \
+                         {max_commit_epoch}, past recovered epoch {last_seen_epoch}"
+                    ))
+                    .into());
+                }
+            };
+            cancel.check()?;
+            let durability = InspectedDurability {
+                uploaded: cold_uploaded,
+                pending_bytes,
+                fast_wal: found.fast_wal.clone(),
+            };
+            return Ok(blocking(|| claimed.inspect_remote(recovered.state, Some(durability)))?);
+        }
+        let chain = Chain::new(cell, found.epoch, recovered.end(), 0);
+        let head_state = recovered.head.clone().unwrap_or_default();
+        let taken_cell = TakenCell::of(head_state, &recovered.state, chain);
+        cancel.check()?;
+        let ring = if has_deks { ring } else { ring.for_version(cell) };
+        return blocking(|| {
+            claimed.inspect_local(
+                recovered.state,
+                &taken_cell,
+                &ring,
+                cold_uploaded,
+                found.fast_wal.clone(),
+            )
+        });
     }
-    let chain = Chain::new(cell, found.epoch, recovered.end(), 0);
-    let head_state = recovered.head.clone().unwrap_or_default();
-    let taken_cell = TakenCell::of(head_state, &recovered.state, chain);
-    if old_active.is_none() && !recovering.follows(&taken_cell) {
-        return Err(bucket_cell::Error::Diverged.into());
-    }
-    cancel.check()?;
-    let ring = if has_deks { ring } else { ring.for_version(cell) };
-    let holding = runtime.keys.ring.hold(ring.clone());
-    let opening = Opening {
-        state: recovered.state,
-        layer: recovered.layer,
-        taken: Some(taken_cell),
-        cache,
-        keys: ring,
-        held: parts,
-    };
-    let ignore_local_wal = old_active.is_some();
-    let open_cell =
-        Arc::new(blocking(|| recovering.open_read_only(cell_options, opening, ignore_local_wal))?);
-    let pending_bytes = if ignore_local_wal { 0 } else { blocking(|| open_cell.wal_bytes())? };
-    let durability = InspectedDurability {
-        uploaded: cold_uploaded,
-        pending_bytes,
-        fast_wal: found.fast_wal.clone(),
-    };
-    Ok((open_cell, holding, Some(durability)))
+    Err(bucket_cell::Error::Stale.into())
 }
 
 /// Like [`open_ephemeral`], stopping pre-open KMS/bucket waits with [`Failure::Cancelled`] if

@@ -7481,6 +7481,86 @@ async fn same_size_unlisted_pack_replacement_invalidates_day_digest() {
         Ok(&blob_repaired[..]),
         "review 719 #4433: repaired pack must become readable after discovery"
     );
+
+    // 4. Review 724 #4462: a pack first learned via manifest (`KnownPack::Manifest`) whose live
+    //    bucket object already holds a same-length replacement (WITHOUT evicting `known.packs`)
+    //    must still be live-verified on its first `refresh_packs()` listing.
+    let key_m: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/0000000000000000000000000004462a.pack"));
+    let blob_ma = noise(0x4462_01, 1024);
+    let blob_mb = noise(0x4462_02, 1024);
+    let rec_ma = format::Record::of(format::sha256(&blob_ma), &blob_ma, 0);
+    let rec_mb = format::Record::of(format::sha256(&blob_mb), &blob_mb, 0);
+    let table_ma = Table { entries: vec![(rec_ma.sha, rec_ma.stored_at(0))] };
+    let table_mb = Table { entries: vec![(rec_mb.sha, rec_mb.stored_at(0))] };
+    let mut pack_mb = rec_mb.encode();
+    pack_mb.extend_from_slice(&table_mb.encode(pack_mb.len() as u64));
+    // Bucket holds `pack_mb`, while manifest advertises `table_ma`.
+    cluster.raw.put(&key_m, pack_mb.into(), PutMode::Overwrite).await.unwrap();
+    let m_stale = format!("_cas/index/{today}/0000000000000003-000000000004462a.idx");
+    cluster
+        .raw
+        .put(
+            &m_stale,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key_m), table: table_ma }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_ma)], false).await.unwrap(),
+        vec![digest(&blob_ma)],
+        "review 724 #4462: first listing of manifest-derived pack must reconcile stale blob_ma"
+    );
+    assert_eq!(
+        node.get(&blob_mb).await.as_deref(),
+        Ok(&blob_mb[..]),
+        "review 724 #4462: first listing of manifest-derived pack must index live blob_mb"
+    );
+
+    // 5. Review 724 #4463: corrupt a pack so it is retired, evict its `known.packs` entry, then
+    //    repair the pack in place: next `refresh_packs()` must still recognize the repair via
+    //    `retired_packs` evidence and unmask it.
+    cluster.raw.put(&key_m, b"corrupt-4463".to_vec().into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(node.cas.is_pack_retired(&key_m), "corrupt key_m must be retired");
+    let evict_before = node.cas.refresher.known_packs_evictions();
+    let fillers2: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/e{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    let m_evict2 = format!("_cas/index/{today}/0000000000000004-000000000004463a.idx");
+    cluster
+        .raw
+        .put(&m_evict2, format::encode_manifest(&fillers2).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    assert!(
+        node.cas.refresher.known_packs_evictions() > evict_before,
+        "review 724 #4463: fillers2 must evict key_m from known.packs before repair"
+    );
+    let blob_mc = noise(0x4463_03, 1024);
+    let rec_mc = format::Record::of(format::sha256(&blob_mc), &blob_mc, 0);
+    let table_mc = Table { entries: vec![(rec_mc.sha, rec_mc.stored_at(0))] };
+    let mut pack_mc = rec_mc.encode();
+    pack_mc.extend_from_slice(&table_mc.encode(pack_mc.len() as u64));
+    cluster.raw.put(&key_m, pack_mc.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        !node.cas.is_pack_retired(&key_m),
+        "review 724 #4463: repaired pack must clear retirement even after known.packs eviction"
+    );
+    assert_eq!(
+        node.get(&blob_mc).await.as_deref(),
+        Ok(&blob_mc[..]),
+        "review 724 #4463: repaired pack after known.packs eviction must become readable"
+    );
 }
 
 /// Board 16410 (review 714 #4420): a resumed `lookup_evicted` manifest scan (whose per-pack
@@ -8347,7 +8427,10 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
     {
         let mut rp = node.cas.retired_packs.lock().unwrap();
         for i in 0u32..65_537 {
-            rp.insert(Arc::from(format!("_cas/packs/20200101/{i:032x}.pack")), ());
+            rp.insert(
+                Arc::from(format!("_cas/packs/20200101/{i:032x}.pack")),
+                RetiredPack::NOT_FOUND,
+            );
         }
     }
     assert!(

@@ -791,7 +791,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             "TASK-451: deleting an unwritten fork must take <= 2 serial RTTs (got {:?})",
             del_unw_asked.cost()
         );
-        drop(taken);
+        taken.close().await;
         (del_asked.down, del_unw_asked.down)
     };
 
