@@ -3252,6 +3252,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             });
         };
         if let Some(id) = recovering.version() {
+            // cladefs: whether the cell holds the version, decided by a trusted read (doc-33,
+            // "Trusting a state"; board 16480), as a fork of it decides: no take mid-way, its record
+            // read again. The head read above joins the record with its newest state, which mid-take
+            // may be a predecessor's naming a version the live take never carries: told uploaded
+            // here, then lost.
+            let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell);
+            let Some(found) = cancel.run(trusted).await? else {
+                return Err(Failure::VersionDropped);
+            };
             let (Recovered { state, layer, .. }, keys) =
                 cancel.run(self.version(bucket, cell, found, id)).await?;
             cancel.check()?;
