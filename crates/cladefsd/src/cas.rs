@@ -936,11 +936,18 @@ const MAX_EVICTED_RETRIES: usize = 4;
 struct ConflictQuarantine {
     next_gen: u64,
     keys: HashMap<Arc<str>, u64>,
-    /// Bounded per-pack last-mutated generation so unrelated pack retirements/reconciliations
-    /// never spuriously reject each other (review 678 #4262), with `evicted_gen` as a monotonic
-    /// conservative floor whenever more than `RETIRED_LIMIT` distinct packs mutate.
+    /// Bounded per-pack last-mutated generation (whole-pack quarantine, replacement,
+    /// reconciliation, whole-pack retirement, and fresh upload confirmation) so unrelated pack
+    /// mutations never spuriously reject each other (review 678 #4262), with `evicted_pack_gen`
+    /// as a monotonic conservative floor whenever more than `RETIRED_LIMIT` distinct packs mutate.
     pack_gens: Bounded<Arc<str>, u64>,
-    evicted_gen: u64,
+    evicted_pack_gen: u64,
+    /// Bounded per-coordinate last-mutated generation (per-coordinate corruption retirement and
+    /// positive revalidation clearing a prior retirement) kept separate from `pack_gens` so one
+    /// bad coordinate never masks a concurrent bad sibling or whole-pack 404 in the same pack
+    /// (review 680 #4289, #4290).
+    coord_gens: Bounded<(Sha, Remote), u64>,
+    evicted_coord_gen: u64,
 }
 
 impl Default for ConflictQuarantine {
@@ -949,25 +956,53 @@ impl Default for ConflictQuarantine {
             next_gen: 0,
             keys: HashMap::new(),
             pack_gens: Bounded::new(RETIRED_LIMIT, |_| 1),
-            evicted_gen: 0,
+            evicted_pack_gen: 0,
+            coord_gens: Bounded::new(RETIRED_LIMIT, |_| 1),
+            evicted_coord_gen: 0,
         }
     }
 }
 
 impl ConflictQuarantine {
     fn pack_gen(&self, pack_key: &str) -> u64 {
-        self.pack_gens.peek(&Arc::<str>::from(pack_key)).copied().unwrap_or(self.evicted_gen)
+        self.pack_gens.peek(&Arc::<str>::from(pack_key)).copied().unwrap_or(self.evicted_pack_gen)
+    }
+
+    fn coord_gen(&self, sha: Sha, remote: &Remote) -> u64 {
+        self.coord_gens.peek(&(sha, remote.clone())).copied().unwrap_or(self.evicted_coord_gen)
     }
 
     fn bump_pack(&mut self, pack_key: &Arc<str>) -> u64 {
         self.next_gen = self.next_gen.saturating_add(1);
         let epoch = self.next_gen;
-        let evicted_gen = &mut self.evicted_gen;
+        let evicted = &mut self.evicted_pack_gen;
         self.pack_gens.insert_with_evicted(Arc::clone(pack_key), epoch, |_, old_gen| {
-            *evicted_gen = (*evicted_gen).max(old_gen);
+            *evicted = (*evicted).max(old_gen);
         });
         epoch
     }
+
+    fn bump_coord(&mut self, sha: Sha, remote: &Remote) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        let epoch = self.next_gen;
+        let evicted = &mut self.evicted_coord_gen;
+        self.coord_gens.insert_with_evicted((sha, remote.clone()), epoch, |_, old_gen| {
+            *evicted = (*evicted).max(old_gen);
+        });
+        epoch
+    }
+}
+
+/// Metadata-commit outcome of [`Cas::confirm_remote_if_current`] (review 680 #4288).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConfirmOutcome {
+    /// Coordinate was confirmed into `index` and waiting uploads (false for `RejectAll`, retired,
+    /// quarantined, or generation-fenced packs).
+    pub(crate) confirmed: bool,
+    /// Coordinate is valid at the current generation under direct live-suffix rules (true when
+    /// `confirmed` is true, OR when the pack is `RejectAll` and neither quarantined, superseded,
+    /// whole-pack retired, pending reconcile, nor coordinate-retired).
+    pub(crate) verified_direct: bool,
 }
 
 /// The daemon's CAS. See the module docs.
@@ -2070,6 +2105,7 @@ impl Cas {
             let mut retired_packs = self.retired_packs.lock().unwrap();
             let replaced = self.replaced_packs.lock().unwrap();
             let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
             if replaced.rejects(sha, &remote) || pending_reconcile.contains(&remote.key) {
                 return;
             }
@@ -2085,6 +2121,9 @@ impl Cas {
                 }
                 entry.remote = Some(remote.clone());
             });
+            // Advance this pack's fence epoch so a delayed 404 from before this upload completed
+            // cannot retire the newly uploaded pack (review 680 #4290).
+            quarantined.bump_pack(&remote.key);
             self.uploads.confirm_output(&sha, &remote);
         }
         self.refresher.note_bucket_digest(digest);
@@ -2135,27 +2174,37 @@ impl Cas {
         sha: Sha,
         remote: Remote,
         seen_gen: u64,
-    ) -> bool {
+    ) -> ConfirmOutcome {
         let digest = Digest { sha, size: remote.stored.raw_len };
-        let committed = {
+        let outcome = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
             let retired_packs = self.retired_packs.lock().unwrap();
             let replaced = self.replaced_packs.lock().unwrap();
             let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
-            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
             if quarantined.keys.contains_key(remote.key.as_ref())
                 || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
+                || quarantined.coord_gen(sha, &remote) > seen_gen
                 || retired_packs.peek(&remote.key).is_some()
-                || replaced.rejects(sha, &remote)
                 || pending_reconcile.contains(&remote.key)
             {
-                false
+                ConfirmOutcome { confirmed: false, verified_direct: false }
+            } else if replaced.rejects(sha, &remote) {
+                // `RejectAll` packs cannot be indexed or promoted from unverified hints, but a
+                // live-suffix-discovered coordinate whose payload just passed SHA-256 at the
+                // current generation (and is not coordinate-retired) stays valid for direct
+                // verification (review 680 #4288).
+                let verified_direct = !replaced.rejects_direct(sha, &remote)
+                    && retired.peek(&(sha, remote.clone())).is_none()
+                    && !index.peek(&sha).is_some_and(|entry| entry.is_retired_coord(&remote));
+                ConfirmOutcome { confirmed: false, verified_direct }
             } else {
-                retired.remove(&(sha, remote.clone()));
+                let mut cleared_retirement = retired.remove(&(sha, remote.clone())).is_some();
                 index.update(sha, |entry| {
                     if entry.is_retired_coord(&remote) {
                         entry.retired = None;
+                        cleared_retirement = true;
                     }
                     entry.size = remote.stored.raw_len;
                     if entry.hinted.as_ref() == Some(&remote) {
@@ -2163,15 +2212,22 @@ impl Cas {
                     }
                     entry.remote = Some(remote.clone());
                 });
+                if cleared_retirement {
+                    // Advance this coordinate's fence epoch on a positive state transition
+                    // clearing a prior retirement so a delayed earlier corrupt/416 read cannot
+                    // undo this newer revalidation, without bumping on repeated reads of an
+                    // unchanged live coordinate (review 680 #4290).
+                    quarantined.bump_coord(sha, &remote);
+                }
                 self.uploads.confirm_output(&sha, &remote);
-                true
+                ConfirmOutcome { confirmed: true, verified_direct: true }
             }
         };
-        if committed {
+        if outcome.confirmed {
             self.refresher.note_bucket_digest(digest);
             self.refresher.capture_discovered(digest, &remote);
         }
-        committed
+        outcome
     }
 
     /// Generation-checked whole-pack + coordinate retirement for ordinary bucket range GET 404s
@@ -2218,14 +2274,17 @@ impl Cas {
 
     /// Generation-checked per-coordinate payload retirement for ordinary bucket range GET 416 /
     /// corruption failures (board 16259, review 652 #4081): refuses to mark a coordinate corrupt
-    /// if `remote.key` is quarantined or superseded after `seen_gen`, and advances this pack's
-    /// epoch on commit so delayed earlier GETs cannot resurrect the retired coordinate.
+    /// if `remote.key` is quarantined or either the pack or this specific coordinate was
+    /// superseded after `seen_gen`, and advances ONLY this coordinate's epoch so sibling
+    /// coordinates or a concurrent whole-pack 404 in the same pack are never masked (review 680
+    /// #4289).
     pub(crate) fn retire_if_current(&self, sha: &Sha, remote: &Remote, seen_gen: u64) -> bool {
         let mut index = self.index.lock().unwrap();
         let mut retired = self.retired.lock().unwrap();
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
         if quarantined.keys.contains_key(remote.key.as_ref())
             || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
+            || quarantined.coord_gen(*sha, remote) > seen_gen
         {
             return false;
         }
@@ -2239,7 +2298,7 @@ impl Cas {
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
         }
         retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
-        quarantined.bump_pack(&remote.key);
+        quarantined.bump_coord(*sha, remote);
         self.uploads.retire(sha, remote);
         true
     }
@@ -2261,7 +2320,7 @@ impl Cas {
         }
         self.retired.lock().unwrap().insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        quarantined.bump_pack(&remote.key);
+        quarantined.bump_coord(*sha, remote);
         // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
         // waiting / in-flight action admissions happen atomically under strict
         // `index` -> `retired` -> `conflict_quarantined_packs` -> `progress` lock order (review
@@ -3830,17 +3889,24 @@ impl Cas {
                 if !still_wanted.is_empty() {
                     let empty_exclude = HashSet::new();
                     let (recovered, err) =
-                        remote::lookup_evicted(self, &still_wanted, &empty_exclude).await;
+                        remote::lookup_evicted_with_provenance(self, &still_wanted, &empty_exclude)
+                            .await;
                     // If either bounded retirement map has ever overflowed, conservatively
-                    // revalidate recovered manifest coordinates via `remote::read` before trusting
-                    // them as present so overflowed negative history can never resurrect known-bad
-                    // coordinates (review 563 #3623).
+                    // revalidate recovered coordinates via `remote::read` before trusting them as
+                    // present so overflowed negative history can never resurrect known-bad
+                    // coordinates (review 563 #3623). Coordinates read directly from a live pack
+                    // suffix (Phase 2) may also validate under `RejectAll` (`verified_direct`),
+                    // whereas manifest-sourced coordinates require full `confirmed` (review 680
+                    // #4288).
                     let verified: HashMap<Digest, Remote> = if self.retirement_overflowed() {
                         let mut checks = Vec::with_capacity(recovered.len());
-                        for (digest, remote) in recovered {
+                        for (digest, (remote, from_live_suffix)) in recovered {
                             checks.push(async move {
                                 match remote::read(self, &digest, &remote).await {
-                                    Ok(Some(outcome)) if outcome.confirmed => {
+                                    Ok(Some(outcome))
+                                        if outcome.confirmed
+                                            || (from_live_suffix && outcome.verified_direct) =>
+                                    {
                                         Ok(Some((digest, remote)))
                                     }
                                     Ok(Some(_) | None) => Ok(None),
@@ -3867,7 +3933,7 @@ impl Cas {
                         }
                         ok_map
                     } else {
-                        recovered
+                        recovered.into_iter().map(|(d, (r, _))| (d, r)).collect()
                     };
                     for (digest, remote) in &verified {
                         self.learn_remote(digest.sha, remote.clone());

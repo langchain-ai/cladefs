@@ -7276,13 +7276,13 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
     let gen_before_retire = node.cas.quarantine_gen();
     node.cas.retire_pack(&key1);
     assert!(
-        !node.cas.confirm_remote_if_current(rec1.sha, remote1.clone(), gen_before_retire),
+        !node.cas.confirm_remote_if_current(rec1.sha, remote1.clone(), gen_before_retire).confirmed,
         "delayed GET from before pack retirement must not clear retired_packs"
     );
     // Even a fresh single-blob GET must NOT clear a whole-pack retirement (which masks siblings).
     let gen_after_retire = node.cas.quarantine_gen();
     assert!(
-        !node.cas.confirm_remote_if_current(rec1.sha, remote1.clone(), gen_after_retire),
+        !node.cas.confirm_remote_if_current(rec1.sha, remote1.clone(), gen_after_retire).confirmed,
         "single-blob GET must never unmask a whole-pack retirement in retired_packs"
     );
     assert_eq!(
@@ -7319,7 +7319,7 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
     let gen_current = node.cas.quarantine_gen();
     assert!(node.cas.retire_if_current(&rec2.sha, &remote2, gen_current));
     assert!(
-        !node.cas.confirm_remote_if_current(rec2.sha, remote2.clone(), gen_current),
+        !node.cas.confirm_remote_if_current(rec2.sha, remote2.clone(), gen_current).confirmed,
         "confirm_remote_if_current from before retire_if_current must be rejected"
     );
     assert_eq!(
@@ -7398,6 +7398,113 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
     assert!(
         !outcome.confirmed,
         "remote::read on a retired pack must report confirmed == false (#4263)"
+    );
+    assert!(!outcome.verified_direct);
+
+    // 7. Review 680 #4289: per-coordinate corruption retirement must NOT mask a concurrent bad
+    //    sibling or whole-pack 404 in the SAME pack started at the same `seen_gen`.
+    let key5: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004289.pack"));
+    let blob5a = noise(0x4289, 256);
+    let blob5b = noise(0x428a, 256);
+    let blob5c = noise(0x428b, 256);
+    let rec5a = format::Record::of(format::sha256(&blob5a), &blob5a, 0);
+    let rec5b = format::Record::of(format::sha256(&blob5b), &blob5b, 0);
+    let rec5c = format::Record::of(format::sha256(&blob5c), &blob5c, 0);
+    let off_b = rec5a.encode().len() as u64;
+    let off_c = off_b + rec5b.encode().len() as u64;
+    let remote5a = Remote { key: Arc::clone(&key5), stored: rec5a.stored_at(0) };
+    let remote5b = Remote { key: Arc::clone(&key5), stored: rec5b.stored_at(off_b) };
+    let remote5c = Remote { key: Arc::clone(&key5), stored: rec5c.stored_at(off_c) };
+    node.cas.learn_remote(rec5a.sha, remote5a.clone());
+    node.cas.learn_remote(rec5b.sha, remote5b.clone());
+    node.cas.learn_remote(rec5c.sha, remote5c.clone());
+    let same_pack_gen = node.cas.quarantine_gen();
+    assert!(node.cas.retire_if_current(&rec5a.sha, &remote5a, same_pack_gen));
+    assert!(
+        node.cas.retire_if_current(&rec5b.sha, &remote5b, same_pack_gen),
+        "retiring one bad coordinate must not mask a concurrent bad sibling in the same pack (#4289)"
+    );
+    assert!(
+        node.cas.retire_pack_and_coord_if_current(&key5, &rec5c.sha, &remote5c, same_pack_gen),
+        "per-coordinate retirement must not mask a concurrent whole-pack 404 on the same pack (#4289)"
+    );
+
+    // 8. Review 680 #4290: (a) fresh upload `confirm_remote` advances the pack epoch so a delayed
+    //    pre-upload 404 cannot retire the newly uploaded pack; (b) a positive `confirm_remote_if_current`
+    //    that clears a prior retirement advances the coordinate epoch so a delayed corrupt read
+    //    cannot re-retire it.
+    let key6: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004290.pack"));
+    let blob6 = noise(0x4290, 256);
+    let rec6 = format::Record::of(format::sha256(&blob6), &blob6, 0);
+    let remote6 = Remote { key: Arc::clone(&key6), stored: rec6.stored_at(0) };
+    let gen_pre_upload = node.cas.quarantine_gen();
+    node.cas.confirm_remote(rec6.sha, remote6.clone());
+    assert!(
+        !node.cas.retire_pack_and_coord_if_current(&key6, &rec6.sha, &remote6, gen_pre_upload),
+        "delayed 404 from before confirm_remote upload must not retire the uploaded pack (#4290)"
+    );
+    let gen_before_reval = node.cas.quarantine_gen();
+    node.cas.retire(&rec6.sha, &remote6);
+    let gen_after_ret = node.cas.quarantine_gen();
+    assert!(node.cas.confirm_remote_if_current(rec6.sha, remote6.clone(), gen_after_ret).confirmed);
+    assert!(
+        !node.cas.retire_if_current(&rec6.sha, &remote6, gen_after_ret),
+        "stale corrupt read from before positive retirement-clearing GET must be rejected (#4290)"
+    );
+    assert!(
+        !node.cas.retire_if_current(&rec6.sha, &remote6, gen_before_reval),
+        "older corrupt read must also be rejected"
+    );
+
+    // 9. Review 680 #4288: after a bounded retirement map overflows, `FindMissingBlobs` must still
+    //    find a blob whose only copy lives in a verified `RejectAll` pack via Phase 2 live suffix
+    //    provenance + `verified_direct` without promoting stale manifests.
+    let key7: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004288.pack"));
+    let blob7 = noise(0x4288, 256);
+    let rec7 = format::Record::of(format::sha256(&blob7), &blob7, 0);
+    let enc7 = rec7.encode();
+    let stored7 = rec7.stored_at(0);
+    let base_off = enc7.len() as u64;
+    let stride = format::HEADER + 1;
+    let mut entries7 = Vec::with_capacity(65_537);
+    entries7.push((rec7.sha, stored7));
+    for i in 0u64..65_536 {
+        let mut sha = [0u8; 32];
+        sha[..8].copy_from_slice(&i.to_le_bytes());
+        sha[8] = 0x88;
+        entries7.push((
+            sha,
+            format::Stored {
+                offset: base_off + i * stride + format::HEADER,
+                len: 1,
+                raw_len: 1,
+                encoding: format::Encoding::Raw,
+                crc: 0,
+            },
+        ));
+    }
+    let table7 = Table { entries: entries7 };
+    let mut pack7 = Vec::with_capacity((base_off + 65_536 * stride) as usize + 4_000_000);
+    pack7.extend_from_slice(&enc7);
+    pack7.resize((base_off + 65_536 * stride) as usize, 0);
+    let off7 = pack7.len() as u64;
+    pack7.extend_from_slice(&table7.encode(off7));
+    cluster.raw.put(&key7, pack7.into(), PutMode::Overwrite).await.unwrap();
+    let q7 = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key7, &table7, q7));
+    // Force `retired_packs` overflow (>RETIRED_LIMIT = 65_536) so `retirement_overflowed()` is true.
+    {
+        let mut rp = node.cas.retired_packs.lock().unwrap();
+        for i in 0u32..65_537 {
+            rp.insert(Arc::from(format!("_cas/packs/20200101/{i:032x}.pack")), ());
+        }
+    }
+    assert!(
+        node.cas.find_missing(&[digest(&blob7)], false).await.unwrap().is_empty(),
+        "FindMissingBlobs after retirement overflow must still find live-suffix RejectAll blob (#4288)"
     );
 }
 

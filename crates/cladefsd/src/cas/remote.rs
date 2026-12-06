@@ -585,11 +585,12 @@ impl Refresher {
 
 /// Result of an ordinary bucket range GET (`remote::read`): separates verified payload bytes (safe
 /// to return to byte readers) from whether `confirm_remote_if_current` confirmed the coordinate as
-/// a current durable bucket location (required by `FindMissingBlobs` and action-output verification;
-/// review 678 #4263).
+/// a current durable bucket location (`confirmed`) or validated it under direct live-suffix rules
+/// for `RejectAll` packs (`verified_direct`; review 678 #4263, review 680 #4288).
 pub(crate) struct ReadOutcome {
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) confirmed: bool,
+    pub(crate) verified_direct: bool,
 }
 
 /// The blob `digest` from the bucket at `remote`, checked: none if it isn't there (its pack gone,
@@ -608,10 +609,11 @@ pub(crate) async fn read(
         return Ok(None);
     }
     if stored.len == 0 {
-        return Ok(stored
-            .unpack(&digest.sha, &[])
-            .ok()
-            .map(|bytes| ReadOutcome { bytes: Arc::from(bytes), confirmed: true }));
+        return Ok(stored.unpack(&digest.sha, &[]).ok().map(|bytes| ReadOutcome {
+            bytes: Arc::from(bytes),
+            confirmed: true,
+            verified_direct: true,
+        }));
     }
     let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
     // Capture the CAS quarantine/replacement/retirement epoch BEFORE issuing the bucket read so
@@ -677,8 +679,12 @@ pub(crate) async fn read(
         Ok(blob) => {
             bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
-            let confirmed = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
-            Ok(Some(ReadOutcome { bytes: blob.into(), confirmed }))
+            let outcome = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
+            Ok(Some(ReadOutcome {
+                bytes: blob.into(),
+                confirmed: outcome.confirmed,
+                verified_direct: outcome.verified_direct,
+            }))
         }
         Err(err) => {
             bucket_cell::buggify::probe("cas_corrupt_detected");
@@ -1794,13 +1800,35 @@ pub(crate) async fn lookup_evicted(
     lookup_evicted_with_budget(cas, wanted, exclude, EVICTED_BUDGET).await
 }
 
+/// Like [`lookup_evicted`], preserving whether each recovered coordinate came from a Phase 2 live
+/// pack suffix read (`true`) vs. an index/manifest/captured source (`false`), so retirement
+/// overflow revalidation can accept live-suffix `RejectAll` packs without accepting stale
+/// manifests (review 680 #4288).
+pub(crate) async fn lookup_evicted_with_provenance(
+    cas: &Cas,
+    wanted: &HashSet<Digest>,
+    exclude: &HashSet<(Sha, Remote)>,
+) -> (HashMap<Digest, (Remote, bool)>, Option<String>) {
+    lookup_evicted_inner(cas, wanted, exclude, EVICTED_BUDGET).await
+}
+
 pub(crate) async fn lookup_evicted_with_budget(
     cas: &Cas,
     wanted: &HashSet<Digest>,
     exclude: &HashSet<(Sha, Remote)>,
     budget: EvictedBudget,
 ) -> (HashMap<Digest, Remote>, Option<String>) {
-    let mut found: HashMap<Digest, Remote> = HashMap::new();
+    let (found, err) = lookup_evicted_inner(cas, wanted, exclude, budget).await;
+    (found.into_iter().map(|(d, (r, _))| (d, r)).collect(), err)
+}
+
+async fn lookup_evicted_inner(
+    cas: &Cas,
+    wanted: &HashSet<Digest>,
+    exclude: &HashSet<(Sha, Remote)>,
+    budget: EvictedBudget,
+) -> (HashMap<Digest, (Remote, bool)>, Option<String>) {
+    let mut found: HashMap<Digest, (Remote, bool)> = HashMap::new();
     if wanted.is_empty() {
         return (found, None);
     }
@@ -1832,7 +1860,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 .filter(|remote| remote.stored.raw_len == digest.size)
                 && acceptable(&digest.sha, &remote)
             {
-                found.insert(digest, remote);
+                found.insert(digest, (remote, false));
             }
         }
     }
@@ -1850,7 +1878,7 @@ pub(crate) async fn lookup_evicted_with_budget(
     for &digest in wanted {
         if let Some(remote) = progress_map.get(&digest).and_then(|p| p.discovered.as_ref()) {
             if acceptable(&digest.sha, remote) {
-                found.entry(digest).or_insert_with(|| remote.clone());
+                found.entry(digest).or_insert_with(|| (remote.clone(), false));
             } else {
                 // Retained or captured coordinate was retired/excluded since the prior attempt:
                 // reset its scan progress to `NotStarted` so we search for any alternate live
@@ -2301,7 +2329,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                                                             stored,
                                                         };
                                                         if acceptable(&sha, &remote) {
-                                                            found.insert(digest, remote);
+                                                            found.insert(digest, (remote, false));
                                                         }
                                                     }
                                                 }
@@ -2520,7 +2548,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                                             if !exclude.contains(&(sha, remote.clone()))
                                                 && !cas.is_retired_pack_direct(&sha, &remote)
                                             {
-                                                found.insert(digest, remote);
+                                                found.insert(digest, (remote, true));
                                             }
                                         }
                                     }
@@ -2594,7 +2622,7 @@ pub(crate) async fn lookup_evicted_with_budget(
     };
     for (digest, remote) in concurrent_hits {
         if !found.contains_key(&digest) && acceptable(&digest.sha, &remote) {
-            found.insert(digest, remote);
+            found.insert(digest, (remote, false));
         }
     }
 
@@ -2651,7 +2679,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
         let returning_err = found.len() < wanted.len() && (any_incomplete || first_err.is_some());
         if returning_err {
-            for (&digest, remote) in &found {
+            for (&digest, (remote, _)) in &found {
                 let reg_gen = progress_map.get(&digest).map_or(new_reg_gen, |p| p.registered_gen);
                 progress.insert(
                     digest,
