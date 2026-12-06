@@ -12,8 +12,12 @@
 #   go/generate.sh [--check]
 #
 # buf compiles the .proto, in Go, as protox does for the Rust side: no protoc, whose version
-# would be in every generated file. Its version is pinned by go/buf.sh; the generators' by go.mod.
+# would be in every generated file. Its version is pinned by go/buf.sh; the generators' by go.mod;
+# and GOTOOLCHAIN is pinned here so `protoc-gen-go`'s `go/format.Source` formats doc-comment lists
+# identically across hosts with different installed Go versions (board 16464).
 set -euo pipefail
+
+export GOTOOLCHAIN=go1.27.4
 
 dir=$(cd "$(dirname "$0")" && pwd)
 cd "$dir"

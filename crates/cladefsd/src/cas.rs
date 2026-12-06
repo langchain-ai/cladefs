@@ -531,6 +531,9 @@ pub(crate) struct Entry {
     /// action's wrapper read from it, or the blob read there and checked. What an action's result
     /// written to the bucket names (review 501 finding 3152).
     pub remote: Option<Remote>,
+    /// Whether `remote` was confirmed against a live bucket pack/upload/read rather than learned
+    /// solely from an unverified manifest (board 16446).
+    pub remote_verified: bool,
     /// Where in the bucket a peer says it is: read there, checked, before it counts for more.
     pub hinted: Option<Remote>,
     /// The peers that said they hold it, most recent first: as its owner, told by them.
@@ -599,6 +602,29 @@ impl Entry {
     /// (review 564 #3628).
     fn live_remote<'a>(&'a self, retired_packs: &RetiredPacks) -> Option<&'a Remote> {
         self.remote.as_ref().filter(|remote| retired_packs.peek(&remote.key).is_none())
+    }
+
+    /// Sets `self.remote` while preserving live-verified provenance if `remote` matches an already
+    /// live-verified coordinate (board 16446).
+    fn set_remote(&mut self, remote: Remote, verified: bool) {
+        let keep_verified = self.remote_verified && self.remote.as_ref() == Some(&remote);
+        self.remote = Some(remote);
+        self.remote_verified = verified || keep_verified;
+    }
+
+    /// Clears `self.remote` and resets its live-verified provenance (board 16446).
+    fn clear_remote(&mut self) {
+        self.remote = None;
+        self.remote_verified = false;
+    }
+
+    /// Takes `self.remote` if `pred` matches, resetting `remote_verified` when taken.
+    fn take_remote_if(&mut self, pred: impl FnOnce(&mut Remote) -> bool) -> Option<Remote> {
+        let taken = self.remote.take_if(pred);
+        if taken.is_some() {
+            self.remote_verified = false;
+        }
+        taken
     }
 
     /// Peer-hinted remote coordinate if its pack has not been retired as missing (`404`)
@@ -1754,7 +1780,7 @@ impl Cas {
                     if entry.hinted.as_ref() == Some(&r) {
                         entry.hinted = None;
                     }
-                    entry.remote = Some(r);
+                    entry.set_remote(r, false);
                     installed_remote = true;
                 }
             });
@@ -1856,6 +1882,7 @@ impl Cas {
         pack_key: &Arc<str>,
         table: format::Table,
         fp: [u8; 32],
+        live_verified: bool,
     ) -> LearnOutcome {
         const LEARN_BATCH: usize = 512;
         if table.entries.is_empty() {
@@ -1933,7 +1960,7 @@ impl Cas {
                         if entry.hinted.as_ref() == Some(&remote) {
                             entry.hinted = None;
                         }
-                        entry.remote = Some(remote.clone());
+                        entry.set_remote(remote.clone(), live_verified);
                         accepted = true;
                     });
                     if accepted {
@@ -1944,7 +1971,12 @@ impl Cas {
             }
             for (digest, remote) in batch.drain(..) {
                 self.refresher.note_bucket_digest(digest);
-                self.refresher.capture_discovered(digest, &remote);
+                if live_verified {
+                    // Only capture live-verified pack coordinates into `evicted_progress` so
+                    // unverified manifests can never bypass Phase 1 live verification (board
+                    // 16446).
+                    self.refresher.capture_discovered(digest, &remote);
+                }
             }
         }
         LearnOutcome::Applied
@@ -2056,7 +2088,7 @@ impl Cas {
                         if entry.hinted.as_ref() == Some(&remote) {
                             entry.hinted = None;
                         }
-                        entry.remote = Some(remote.clone());
+                        entry.set_remote(remote.clone(), true);
                         accepted = true;
                     });
                     if accepted {
@@ -2227,7 +2259,7 @@ impl Cas {
         let affected = index.shas_for_pack(pack_key);
         for sha in affected {
             index.edit(&sha, |entry| {
-                entry.remote.take_if(|r| r.key == *pack_key);
+                entry.take_remote_if(|r| r.key == *pack_key);
                 entry.hinted.take_if(|r| r.key == *pack_key);
             });
         }
@@ -2333,7 +2365,9 @@ impl Cas {
         if installed_exact {
             for (digest, remote) in discovered {
                 self.refresher.note_bucket_digest(digest);
-                self.refresher.capture_discovered(digest, &remote);
+                if live_pack_verified {
+                    self.refresher.capture_discovered(digest, &remote);
+                }
             }
         } else {
             // Keep the Bloom filter aware of valid blobs in a large `RejectAll` replacement pack
@@ -2371,7 +2405,7 @@ impl Cas {
         for sha in stale_shas {
             index.edit(&sha, |entry| {
                 if let Some(old) =
-                    entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
+                    entry.take_remote_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
                 {
                     // Record membership invalidation as `RetireReason::Replaced` (never downgrading a
                     // `PayloadCorrupt` record) when `installed_exact` proved `(sha, old)` absent from
@@ -2427,7 +2461,7 @@ impl Cas {
                     if entry.hinted.as_ref() == Some(&remote) {
                         entry.hinted = None;
                     }
-                    entry.remote = Some(remote.clone());
+                    entry.set_remote(remote.clone(), live_pack_verified);
                     accepted = true;
                 });
                 if accepted {
@@ -2524,7 +2558,7 @@ impl Cas {
                 if entry.hinted.as_ref() == Some(&remote) {
                     entry.hinted = None;
                 }
-                entry.remote = Some(remote.clone());
+                entry.set_remote(remote.clone(), true);
                 accepted = true;
             });
         }
@@ -2637,7 +2671,7 @@ impl Cas {
                     if entry.hinted.as_ref() == Some(&remote) {
                         entry.hinted = None;
                     }
-                    entry.remote = Some(remote.clone());
+                    entry.set_remote(remote.clone(), true);
                 });
                 self.uploads.confirm_output(&sha, &remote);
             }
@@ -2776,7 +2810,7 @@ impl Cas {
                 if entry.hinted.as_ref() == Some(&remote) {
                     entry.hinted = None;
                 }
-                entry.remote = Some(remote.clone());
+                entry.set_remote(remote.clone(), true);
             });
             // Advance this pack's fence epoch so a delayed 404 from before this upload completed
             // cannot retire the newly uploaded pack (review 680 #4290).
@@ -2867,7 +2901,7 @@ impl Cas {
                     if entry.hinted.as_ref() == Some(&remote) {
                         entry.hinted = None;
                     }
-                    entry.remote = Some(remote.clone());
+                    entry.set_remote(remote.clone(), true);
                 });
                 if cleared_retirement {
                     // Advance this coordinate's fence epoch on a positive state transition
@@ -2918,7 +2952,7 @@ impl Cas {
             // (review 769 #4620).
             index.edit(sha, |entry| {
                 if entry.remote.as_ref() == Some(remote) {
-                    entry.remote = None;
+                    entry.clear_remote();
                 }
                 if entry.hinted.as_ref() == Some(remote) {
                     entry.hinted = None;
@@ -2958,7 +2992,7 @@ impl Cas {
         }
         index.edit(sha, |entry| {
             if entry.remote.as_ref() == Some(remote) {
-                entry.remote = None;
+                entry.clear_remote();
             }
             if entry.hinted.as_ref() == Some(remote) {
                 entry.hinted = None;
@@ -2979,7 +3013,7 @@ impl Cas {
         let mut index = self.index.lock().unwrap();
         index.edit(sha, |entry| {
             if entry.remote.as_ref() == Some(remote) {
-                entry.remote = None;
+                entry.clear_remote();
             }
             if entry.hinted.as_ref() == Some(remote) {
                 entry.hinted = None;
@@ -3923,6 +3957,7 @@ impl Cas {
         // 3. Propagate any bucket/discovery error only to blobs that remain unresolved as
         //    UNAVAILABLE rather than NOT_FOUND (review 517 #3312).
         let mut unavailable: HashMap<usize, String> = HashMap::new();
+        let mut failed_coords: HashSet<usize> = HashSet::new();
         let mut discovery_err: Option<String> = None;
         if found.iter().any(Option::is_none) {
             bucket_cell::buggify::probe("cas_peer_miss_bucket_fallback");
@@ -3945,7 +3980,14 @@ impl Cas {
                     })
                     .collect()
             };
-            self.read_bucket_batch(wanted, initial_reads, &mut found, &mut unavailable).await;
+            self.read_bucket_batch(
+                wanted,
+                initial_reads,
+                &mut found,
+                &mut unavailable,
+                &mut failed_coords,
+            )
+            .await;
             let needs_discovery =
                 |found: &[Option<Arc<[u8]>>], unavailable: &HashMap<usize, String>| {
                     (0..wanted.len())
@@ -3956,26 +3998,48 @@ impl Cas {
                     discovery_err.get_or_insert(err);
                 }
                 let reads = self.authoritative_reads(wanted, &found, &unavailable);
-                self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
+                self.read_bucket_batch(
+                    wanted,
+                    reads,
+                    &mut found,
+                    &mut unavailable,
+                    &mut failed_coords,
+                )
+                .await;
             }
             if discovery_err.is_none() && needs_discovery(&found, &unavailable) {
+                self.prioritize_retired_packs_for_digests(
+                    (0..wanted.len())
+                        .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
+                        .map(|at| wanted[at]),
+                );
                 if let Err(err) = self.refresher.refresh_packs().await {
                     discovery_err.get_or_insert(err);
                 }
                 let reads = self.authoritative_reads(wanted, &found, &unavailable);
-                self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
+                self.read_bucket_batch(
+                    wanted,
+                    reads,
+                    &mut found,
+                    &mut unavailable,
+                    &mut failed_coords,
+                )
+                .await;
             }
-            // If the bounded digest index has evicted entries, previously-read manifests/packs
-            // skipped by incremental refresh may hold unresolved digests: run a bounded, targeted
-            // on-demand scan for ONLY the still-missing digests, retrying up to
-            // `MAX_EVICTED_RETRIES` times if a newer manifest's candidate was stale/retired so an
-            // older intact copy is still discovered. If the retry cap is exhausted while stale
-            // candidates were still being returned, mark those digests `UNAVAILABLE` rather than
-            // falsely reporting `NOT_FOUND` (boards 15954, 15979, review 562 #3607/#3608/#3609,
-            // review 563 #3621/#3622).
+            // If the bounded digest index has evicted entries, a `RejectAll` replacement exists,
+            // OR a bucket read failed and retired a coordinate during this call (board 16481: an
+            // alternate intact pack in the bucket may hold the same blob because `Entry` stores
+            // only one `remote` coordinate per SHA), run a bounded, targeted on-demand scan for
+            // ONLY the still-missing digests, retrying up to `MAX_EVICTED_RETRIES` times if a
+            // newer candidate was stale/retired so an alternate intact copy is still discovered.
+            let scan_all_evicted =
+                self.index_has_evictions() || self.has_reject_all_replaced_packs();
+            let scan_failed_coords = failed_coords
+                .iter()
+                .any(|&at| found[at].is_none() && !unavailable.contains_key(&at));
             if discovery_err.is_none()
                 && needs_discovery(&found, &unavailable)
-                && (self.index_has_evictions() || self.has_reject_all_replaced_packs())
+                && (scan_all_evicted || scan_failed_coords)
             {
                 let mut tried: HashSet<(Sha, Remote)> = HashSet::new();
                 for round in 0..MAX_EVICTED_RETRIES {
@@ -3983,7 +4047,11 @@ impl Cas {
                         break;
                     }
                     let still_wanted: HashSet<Digest> = (0..wanted.len())
-                        .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
+                        .filter(|at| {
+                            found[*at].is_none()
+                                && !unavailable.contains_key(at)
+                                && (scan_all_evicted || failed_coords.contains(at))
+                        })
                         .map(|at| wanted[at])
                         .filter(|digest| {
                             if self.refresher.might_be_in_bucket(digest) {
@@ -4019,7 +4087,14 @@ impl Cas {
                     for (at, remote) in &reads {
                         tried.insert((wanted[*at].sha, remote.clone()));
                     }
-                    self.read_bucket_batch(wanted, reads, &mut found, &mut unavailable).await;
+                    self.read_bucket_batch(
+                        wanted,
+                        reads,
+                        &mut found,
+                        &mut unavailable,
+                        &mut failed_coords,
+                    )
+                    .await;
                     if round + 1 == MAX_EVICTED_RETRIES {
                         for at in attempted {
                             if found[at].is_none() {
@@ -4075,14 +4150,45 @@ impl Cas {
             .collect()
     }
 
-    /// Reads `reads` from the bucket up to 32 at a time, caching successful blobs and recording
-    /// per-digest bucket outages in `unavailable`.
+    /// Prioritizes any historical `404 NotFound`-retired pack keys previously known to hold any
+    /// digest in `digests` (from `entry.retired`) so `reconcile_not_found_retired_packs` probes
+    /// them first within its bounded per-refresh budget instead of waiting behind unrelated
+    /// deleted packs (board 16551, review 781 #4657).
+    fn prioritize_retired_packs_for_digests(&self, digests: impl IntoIterator<Item = Digest>) {
+        let keys: Vec<Arc<str>> = {
+            let index = self.index.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            if retired_packs.is_empty() {
+                return;
+            }
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for digest in digests {
+                if let Some((remote, RetireReason::Replaced)) =
+                    index.peek(&digest.sha).and_then(|entry| entry.retired.as_ref())
+                    && retired_packs.peek(&remote.key).is_some_and(|info| !info.corrupt_object)
+                    && seen.insert(Arc::clone(&remote.key))
+                {
+                    out.push(Arc::clone(&remote.key));
+                }
+            }
+            out
+        };
+        if !keys.is_empty() {
+            self.refresher.prioritize_retired_probes(keys);
+        }
+    }
+
+    /// Reads `reads` from the bucket up to 32 at a time, caching successful blobs, recording
+    /// per-digest bucket outages in `unavailable`, and noting indexes whose coordinate failed
+    /// verification or returned 404 in `failed_coords` (board 16481).
     async fn read_bucket_batch(
         self: &Arc<Self>,
         wanted: &[Digest],
         reads: Vec<(usize, Remote)>,
         found: &mut [Option<Arc<[u8]>>],
         unavailable: &mut HashMap<usize, String>,
+        failed_coords: &mut HashSet<usize>,
     ) {
         if reads.is_empty() {
             return;
@@ -4107,7 +4213,9 @@ impl Cas {
         for (at, blob) in read {
             match blob {
                 Ok(Some(blob)) => found[at] = Some(blob),
-                Ok(None) => {}
+                Ok(None) => {
+                    failed_coords.insert(at);
+                }
                 Err(why) => drop(unavailable.insert(at, why)),
             }
         }
@@ -4502,6 +4610,7 @@ impl Cas {
             // Match `get()`: discover packs uploaded after `flush_ms` before their host writes a
             // periodic index manifest when a peer is unreachable or crashed (board 16031).
             if !missing.is_empty() && refresh_err.is_none() {
+                self.prioritize_retired_packs_for_digests(missing.iter().copied());
                 refresh_err = self.refresher.refresh_packs().await.err();
                 let mut index = self.index.lock().unwrap();
                 let retired_packs = self.retired_packs.lock().unwrap();

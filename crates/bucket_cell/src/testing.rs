@@ -1039,11 +1039,16 @@ pub async fn collect_until_quiet(
     let mut collector = crate::collector::Collector::new();
     let (mut total, mut quiet) = (crate::collector::Report::default(), 0);
     for sweep in 0..SWEEPS {
-        let report = collector.collect(bucket, 1 << 40 | sweep).await?;
+        let (report, left) = collector.collect_with_left(bucket, 1 << 40 | sweep).await?;
         total += report;
-        quiet = if report.deleted == 0 { quiet + 1 } else { 0 };
+        // A sweep that left a cell (`Error::Left`, e.g. because a concurrent uploader/writer
+        // updated its head mid-pass) did not establish quiescence (board 16472).
+        quiet = if report.deleted == 0 && left == 0 { quiet + 1 } else { 0 };
         if quiet == 2 {
             return Ok(total);
+        }
+        if left > 0 {
+            tokio::task::yield_now().await;
         }
     }
     panic!("{SWEEPS} sweeps of the collector, which kept doing something: {total:?}");

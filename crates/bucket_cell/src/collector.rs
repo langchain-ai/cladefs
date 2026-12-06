@@ -1053,7 +1053,18 @@ impl Collector {
     /// of the others; the first error is returned once all ran, what they did then unsaid. A cell
     /// another pass holds it leaves ([`Error::Left`]), as no failure.
     pub async fn collect<B: Bucket>(&mut self, bucket: &B, holder: u64) -> Result<Report, Error> {
-        self.collect_with_own(bucket, None::<&B>, holder).await
+        self.collect_with_own_counted(bucket, None::<&B>, holder).await.map(|(report, _)| report)
+    }
+
+    /// Like [`Collector::collect`], also returning how many cells returned [`Error::Left`]
+    /// (board 16472) so test helpers like `collect_until_quiet` do not mistake a sweep that left
+    /// a busy cell for a quiet bucket.
+    pub async fn collect_with_left<B: Bucket>(
+        &mut self,
+        bucket: &B,
+        holder: u64,
+    ) -> Result<(Report, usize), Error> {
+        self.collect_with_own_counted(bucket, None::<&B>, holder).await
     }
 
     /// cladefs: as [`Collector::collect`], `bucket` routed, `own` its own bucket, unrouted, if
@@ -1065,6 +1076,15 @@ impl Collector {
         own: Option<&O>,
         holder: u64,
     ) -> Result<Report, Error> {
+        self.collect_with_own_counted(bucket, own, holder).await.map(|(report, _)| report)
+    }
+
+    async fn collect_with_own_counted<B: Bucket, O: Bucket>(
+        &mut self,
+        bucket: &B,
+        own: Option<&O>,
+        holder: u64,
+    ) -> Result<(Report, usize), Error> {
         #[cfg(feature = "full")]
         let number = match own {
             Some(own) => crate::identity::get(own).await?.map(|identity| identity.number),
@@ -1079,6 +1099,7 @@ impl Collector {
         }
         let mut cells = std::pin::pin!(crate::cell::listed(bucket));
         let mut report = Report::default();
+        let mut left = 0usize;
         let mut failed = None;
         while let Some(cell) = cells.next().await {
             // cladefs: the listing refused, the sweep stops, failed (board 5861).
@@ -1101,7 +1122,7 @@ impl Collector {
             }
             match self.collect_cell(bucket, cell, holder).await {
                 Ok(done) => report += done,
-                Err(Error::Left(_)) => {}
+                Err(Error::Left(_)) => left += 1,
                 Err(error) => drop(failed.get_or_insert(error)),
             }
         }
@@ -1114,7 +1135,7 @@ impl Collector {
                 }
             }
         }
-        failed.map_or(Ok(report), Err)
+        failed.map_or(Ok((report, left)), Err)
     }
 
     /// Gathers `<cell>wal/` deletion candidates in configured fast buckets (plus each of
@@ -9176,5 +9197,28 @@ mod tests {
                 assert_eq!(states, Vec::new(), "its states left");
             });
         }
+    }
+
+    /// Board 16472: `Collector::collect_with_left` must count cells that returned `Error::Left`
+    /// (such as a cell whose collector lease is held by another pass) so `collect_until_quiet`
+    /// never mistakes a skipped busy cell for a quiet bucket.
+    #[test]
+    fn collect_with_left_counts_left_cells() {
+        block_on(async {
+            let bucket = memory_bucket();
+            let cell = test_cell(1);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let holder = Collector::new().holding(Holding { lease: 60_000, since: None });
+            let taken = holder.take(&*bucket, cell, 1, None).await.unwrap().unwrap();
+
+            let mut other = Collector::new();
+            let (report, left) = other.collect_with_left(&*bucket, 2).await.unwrap();
+            assert_eq!(report.deleted, 0);
+            assert_eq!(left, 1, "held cell must be counted in left");
+
+            holder.release(&*bucket, cell, &taken, PassEnd::Failed).await.unwrap();
+            let (_report, left) = other.collect_with_left(&*bucket, 3).await.unwrap();
+            assert_eq!(left, 0, "released cell must not be counted in left");
+        });
     }
 }
