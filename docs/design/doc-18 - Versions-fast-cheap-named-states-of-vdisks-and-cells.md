@@ -294,7 +294,8 @@ kills (`mutants.sh`).
   (step 4). A pass over C's cell in between finds it lost. C holds nothing yet, nothing relies on
   it, and its reference keeps what it would inherit in S's cell: the pass takes it as lost nothing
   and decides again next time (`collector::lost_is_ok`). The simulation found it (seed 25 of
-  `sim::versions_cut_dropped_and_restored`). A point's fork never meets it: the point's recording
+  local_cell::sim's `versions_cut_dropped_and_restored`, whose family is the madsim world's
+  `workloads::forks` since board 14567). A point's fork never meets it: the point's recording
   writes the checkpoint before any fork.
 - **Dropping a local version** puts its ID in the writer's set of dropped versions, which no
   acknowledgement names, and the cell forgets it. A host crashing before the acknowledgement

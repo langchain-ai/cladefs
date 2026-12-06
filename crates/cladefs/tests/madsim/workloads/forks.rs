@@ -116,7 +116,8 @@ async fn versions_cut_in_bursts_survive_takeovers() {
 // A fork of a version reads its cell's head after it creates its own record: a version dropped
 // first fails it. Measured over versions dropped alone and forked after the collector passed: with
 // the rule off, the fork is made of what it deleted since the version was dropped, its extents among
-// it (the writers' frees leave them garbage), and reads it not.
+// it (the writers' frees leave them garbage), and reads it not. Found at seed 208 (2026-12-06,
+// board 14567), though none of 2,000 did on 2026-11-28.
 needs!(forking_needs_versions_read_after_records, forks_check_versions, FORKED_LATE);
 // A fork's record says it is being made until that read found the version named, so that what
 // never was made holds up no pass. A fork whose host died after its record, before its reference,

@@ -1,7 +1,7 @@
 # A version named at the segment after the one its cut closed (TASK-476): its state, which the
 # version names, holds a commit made after its cut, or the head names it past its end, which the
 # check of every version a head names finds.
-# Killer: sim::versions_cut_dropped_and_restored
+# Killer: sim::everything
 --- a/crates/bucket_cell/src/writer.rs
 +++ b/crates/bucket_cell/src/writer.rs
 @@ -537,7 +537,7 @@

@@ -400,6 +400,8 @@ fn forks() -> Profile {
     })
 }
 
+// cladefs: kept until the madsim world frees blocks of restored children and deletes a generation
+// between a grandchild and its base (hotbed review 758): `workloads::forks` does neither.
 test_holds!(forks_and_frees, forks);
 
 /// Bases deleted while the cells restored from their versions live (TASK-39.4): those write, cut
@@ -415,8 +417,6 @@ fn deleted_bases() -> Profile {
         weights.takeover = 2;
     })
 }
-
-test_holds!(bases_deleted_under_live_forks, deleted_bases, [6496]);
 
 /// cladefs: cells across the buckets of three cloud regions (TASK-633.10): each cell in the bucket
 /// of the host that made it, versions restored by hosts of other regions into their own buckets,
@@ -505,8 +505,6 @@ fn fresh_cells() -> Profile {
     profile.one_cell = 1.0;
     profile
 }
-
-test_holds!(forks_with_children_opening, children);
 
 // cladefs: a pass over a child's cell begun before the child's head (TASK-395.4): every restore is
 // to a cell of its own here. A cell's one head says whether it lives (TASK-515), so a pass reading
@@ -681,12 +679,6 @@ fn restores() -> Profile {
     profile
 }
 
-test_holds!(versions_restored_on_many_hosts_at_once, restores);
-
-test_needs!(restores_need_versions_read_after_their_records, forks_check_versions, restores());
-
-test_needs!(restores_need_records_saying_they_are_being_made, forks_pending, restores());
-
 /// cladefs: restores as [`restores`] makes them, half of those a crash stopped forgotten, as a host
 /// deleting the directory it left unmade knows nothing of the child (TASK-395.10): what they wrote
 /// is the collector's alone, a record being made given up on once its version goes, and the
@@ -716,24 +708,6 @@ fn twin_restores() -> Profile {
 }
 
 test_holds!(restores_racing_for_one_child, twin_restores);
-
-// cladefs: the per-cell collector's rules (TASK-395.3, TASK-395.4), every restore of the
-// simulation's to a cell of its own. A base's cell's pass, the base deleted, keeps what its forks
-// inherited only by their references...
-test_needs!(collection_needs_references, references, deleted_bases());
-
-// ...and its state at their origins whole, what recovering it reads too: a fork with no
-// checkpoint of its own recovers through it...
-test_needs!(collection_needs_origins_kept, origins_kept, deleted_bases());
-
-// ...and a reference stays while its child's cell holds references of its own, a generation's
-// forks inheriting through it: no seed of the simulation's shows it since a cell's one head
-// (TASK-515); specs/bucket's NoReferencesHeld does.
-
-// A clone's reference written before it reads its version has no search here: collector::tests'
-// direct one shows it needed
-// (`clones_keeping_what_they_inherit_as_their_versions_go_need_clones_refer_first`), as does
-// specs/bucket's NoForksReferFirst; references listed after the states, NoReferencesRelisted alone.
 
 /// Restores as [`restores`] makes them, but no host dying, no collector stopped and no request
 /// failing once it took effect: a pass that misses a restored cell then reclaims what it inherited,
@@ -770,16 +744,6 @@ fn versions() -> Profile {
     profile.ticks = 1;
     profile
 }
-
-test_holds!(versions_cut_dropped_and_restored, versions);
-
-test_needs!(versions_need_their_states_kept, versions_kept, versions());
-
-test_needs!(versions_need_takeovers_to_carry_them, versions_carried, versions());
-
-test_needs!(versions_need_naming_with_their_segments, versions_acked, versions());
-
-test_needs!(restores_of_versions_need_their_heads_read, forks_check_versions, versions());
 
 /// cladefs: fast WAL cells (doc-29, board 14433), most of a world's, beside plain ones, on four
 /// hosts in two zones: their writers appending to their zones' fast buckets, which fail appends
