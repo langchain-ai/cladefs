@@ -2231,8 +2231,10 @@ async fn attrition(profile: Profile) -> Result<(), String> {
             }
         })
     });
-    // The tasks that cut, limit or reconfigure hosts a while, which the heal aborts.
+    // The tasks that cut, limit or reconfigure hosts a while, which the heal aborts; and the
+    // families' kills and starts again, which it waits for.
     let mut meanwhile: Vec<madsim::task::JoinHandle<()>> = Vec::new();
+    let restarts = Arc::new(workloads::Restarts::default());
     let sim = madsim::net::NetSim::current();
     if loss {
         let mut rng = madsim::rand::thread_rng();
@@ -2302,6 +2304,7 @@ async fn attrition(profile: Profile) -> Result<(), String> {
                 round,
                 host,
                 told: &told,
+                restarts: &restarts,
             };
             meanwhile.extend(workloads::during(&at));
         }
@@ -2375,6 +2378,8 @@ async fn attrition(profile: Profile) -> Result<(), String> {
             sim.unclog_link(node, other);
         }
     }
+    // Every host the families killed started again before the last take, none killed after it.
+    restarts.settled().await;
     let healing = manager.spawn(async move {
         for host in 1..=3 {
             if profile.pressure {
