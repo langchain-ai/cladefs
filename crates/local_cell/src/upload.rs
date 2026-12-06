@@ -3173,7 +3173,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
         // cladefs: Fast WAL takeover fencing, recovery, and activation (doc-29).
         let taken_head = writer.head().await;
-        let old_active = taken_head.fast_wal.as_ref().and_then(|fw| fw.active.clone());
+        // cladefs: a fast WAL active at the writer's own epoch is its own, not one to fence: a cell
+        // made here, its head created with its WAL active (`start_root`, board 16305). Fenced at
+        // the epoch it was written in, it left the next taker a fence tombstone of its own epoch,
+        // which that taker refused as corrupt (the madsim world's fast WAL boot).
+        let old_active = (taken_head.fast_wal.as_ref())
+            .and_then(|fw| fw.active.clone())
+            .filter(|active| active.epoch != writer.epoch());
         let want_fast_wal = match self.options.fast_wal {
             Some(Some(fsync)) => Some(fsync),
             Some(None) => None,
