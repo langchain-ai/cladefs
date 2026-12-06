@@ -1071,6 +1071,13 @@ fn chain_of(cell: CellId, epoch: u64, end: u64, state: &State) -> Chain {
     Chain::new(cell, epoch, end, state.next_sequence.max(floor))
 }
 
+/// cladefs: the chain of the writer of `cell` at `epoch`, its first, holding no segment yet, its
+/// state `state`, as recovered before its taking (board 16305: a local fork's child, its state its
+/// origin's).
+pub fn newborn_of(cell: CellId, epoch: u64, state: &State) -> Chain {
+    chain_of(cell, epoch, 0, state)
+}
+
 /// cladefs: the state and chain the writer of a new root cell's first taking, of epoch `epoch`,
 /// opens on: what [`Writer::holding`] recovers of a head naming nothing, with no request, so that a
 /// cell made on its host opens before its head is created (board 16305, doc-33 "Cells made off the

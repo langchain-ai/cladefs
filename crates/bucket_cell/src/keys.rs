@@ -2437,6 +2437,30 @@ impl Inheriting {
         let (secret, kek) = self.kek;
         self.kms.made(self.child, None, &kek, secret, self.issued);
     }
+
+    /// cladefs: `planned`, the head of the child, a local fork's, in the form its making creates it
+    /// in, already claimed by the child's first writer (its epoch, holder, token and kind set by
+    /// the caller), given the keys this gives on the host alone ([`Inheriting::spend`]: no request),
+    /// as [`root_taken`] gives a new root's (board 16305, doc-33 "Cells made off the bucket path").
+    /// Writes nothing. Returns the head and its keys for that taking, whose KEK the KMS holds from
+    /// now on, as a taking's that wrote it would.
+    pub fn taken(self, planned: Head) -> Result<(Head, CellKeys), Error> {
+        let child = self.child;
+        if !planned.keks.is_empty() || !planned.deks.is_empty() || !planned.inherited.is_empty() {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: a local fork's head is given its keys here"
+            )));
+        }
+        let given = self.spend()?;
+        let mut head = planned;
+        head.keks.extend(given.kek);
+        (head.deks, head.inherited) = given.deks.unwrap_or_default();
+        let (secret, kek) = self.kek;
+        let keys = CellKeys::of(child, &head, self.kms.clone());
+        keys.hold(secret.clone());
+        self.kms.made(child, Some((head.epoch, head.holder)), &kek, secret, self.issued);
+        Ok((head, keys))
+    }
 }
 
 /// What a fork of `parent`, whose cell holds `source`, to `child` gives its child ([`Inheriting`]).

@@ -374,6 +374,16 @@ impl<S> Recovered<S> {
     }
 }
 
+/// cladefs: what recovering `child`, a fork whose origin's state is `parent`, finds before any
+/// segment of its own: as [`recover_from`] finds it from its origin's checkpoint, its extents those
+/// it inherits, its map sharing `parent`'s, which is its layer; read of no bucket (board 16305, a
+/// local fork: its host holds the version's state, its cell kept open at the version).
+pub fn forked(parent: Arc<State>, child: CellId) -> Recovered {
+    let state = Layered::inheriting(parent.clone(), child);
+    let touched = BTreeSet::new();
+    Recovered { state, head: None, touched, layer: Some(parent), freed: None }.flatten()
+}
+
 impl Recovered<Layers> {
     /// The cell's state, its layers in one.
     pub(crate) fn flatten(self) -> Recovered {
