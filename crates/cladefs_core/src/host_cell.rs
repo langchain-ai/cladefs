@@ -3379,6 +3379,9 @@ mod tests {
         .unwrap();
         let live_id = opened.local.description().cell;
         upload::blocking(|| local_cell::made_host_on(host.local(), &p_live)).unwrap();
+        // A cell made here: its head created behind its opening (board 16305), which a close
+        // doesn't wait for; the live branch this deletes is the one its making leaves.
+        opened.uploader.born().await.unwrap();
         opened.close().await;
         assert!(bucket_cell::head::live(&*bucket, live_id).await.unwrap().is_some());
         let outcome =
