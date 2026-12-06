@@ -195,14 +195,16 @@ pub fn format_bucket_on(
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
     // Only skip the KMS-pin requirement when the bucket is already completely formatted: either a
-    // non-root member identity already exists, or the root registry entry already exists. If a
-    // prior `format-bucket` crashed after writing `identity` and before writing `buckets`, we
-    // still enforce `require_pin` so retry cannot publish an unpinned root (review 427 #2655).
+    // non-root member identity already exists, or a root identity and its registry entry do. A
+    // formatting cut short, before its identity (this build's, which writes the registry first,
+    // board 16149) or before its registry (an older build's), is finished under `require_pin`, so
+    // that a retry never publishes an unpinned root (review 427 #2655); `identity::format`
+    // records the pin given if the registry there records none.
     let existing_id = on_buckets(bucket_cell::identity::get(&*bucket))?;
     let has_root_entry = on_buckets(bucket_cell::identity::registry(&*bucket))?
         .is_some_and(|r| r.bucket(bucket_cell::identity::ROOT).is_some());
-    let already_complete =
-        existing_id.is_some_and(|id| id.number != bucket_cell::identity::ROOT) || has_root_entry;
+    let already_complete = existing_id.is_some_and(|id| id.number != bucket_cell::identity::ROOT)
+        || (existing_id.is_some() && has_root_entry);
     resolve_kms_pin(
         &mut details,
         &vars,
@@ -1291,6 +1293,10 @@ async fn publish_peers_on(
     addresses: Vec<String>,
 ) -> Result<u64, bucket_cell::Error> {
     let (auth, number) = bucket_cell::events::resolve_authority(bucket).await?;
+    // The bucket's `formats` first, as this build writes it before any other object of a bucket
+    // (board 16149): `events` alone in a new bucket, set up before its first daemon, would make
+    // the bucket pass for pre-ratchet to that daemon, pinning storage 1 and refusing disk cells.
+    bucket_cell::gates::ensure_formatted(&*auth).await?;
     let log = bucket_cell::events::publish(
         &*auth,
         bucket_cell::events::Publish::PeersUpdated { bucket: number, addresses },

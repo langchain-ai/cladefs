@@ -282,29 +282,34 @@ async fn load_home_bucket_metadata(
 
     // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
     // review 424 #2634): once an identity object exists, require a matching registry entry (both
-    // number and random ID) rather than silently treating incomplete metadata as unformatted. This
-    // build's formatting writes the registry before the identity (`identity::format`, board
+    // number and random ID) rather than silently treating incomplete metadata as unformatted.
+    // This build's formatting writes the registry before the identity (`identity::format`, board
     // 16149), so neither a crash nor a host formatting beside this boot leaves a root's identity
-    // without its registry: only a formatting by an older build cut short does, which
-    // `cladefsctl format-bucket` finishes with the KMS pin its operator gives it.
+    // without its registry; a registry with no identity is a formatting's, under way or cut short,
+    // whose KMS pin this host holds to as it would the identity's entry.
     let identity = bucket_cell::identity::get(&*home_bucket.own())
         .await
         .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
-    let Some(identity) = identity else {
-        return Ok(None);
-    };
     let registry = bucket_cell::identity::registry(&*home_bucket.own())
         .await
-        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
-                 refusing to boot with incomplete cluster metadata; run `cladefsctl format-bucket` \
-                 to finish its formatting",
-                identity.number,
-                identity.id
-            )
-        })?;
+        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
+    let Some(identity) = identity else {
+        return Ok(registry.as_ref().and_then(bucket_cell::identity::formatting).cloned());
+    };
+    let registry = registry.ok_or_else(|| {
+        // An older build's formatting, or an addition, cut short: its operator finishes it.
+        let finish = if identity.number == bucket_cell::identity::ROOT {
+            "run `cladefsctl format-bucket` to finish its formatting"
+        } else {
+            "run `cladefsctl add-bucket` from the root bucket again to finish its addition"
+        };
+        anyhow::anyhow!(
+            "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
+             refusing to boot with incomplete cluster metadata; {finish}",
+            identity.number,
+            identity.id
+        )
+    })?;
     let entry = registry.bucket(identity.number).ok_or_else(|| {
         anyhow::anyhow!(
             "home bucket {} has an identity object ({}) missing from its buckets registry: \

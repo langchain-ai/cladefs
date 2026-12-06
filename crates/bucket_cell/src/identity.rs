@@ -246,13 +246,18 @@ async fn registry_versioned(
 /// [`ROOT`], its registry recording it alone, with `details`. Its identity either way. Formattings
 /// at once agree on the one that landed first.
 ///
-/// The registry is written before the identity that names it, so that no crash, and no host
-/// reading the bucket meanwhile (a daemon's boot, which refuses a root's identity without its
-/// registry, review 424 #2634), sees one without the other (board 16149): a bucket holding a
-/// registry and no identity is unformatted to every reader, and the next formatting finishes it,
-/// taking the identity's random ID from the registry, the KMS pin the first formatting recorded
-/// kept. A root's identity without a registry, which builds before this one left when cut short,
-/// is finished too, with `details`.
+/// The registry is written before the identity that names it (board 16149), so that no crash, and
+/// no host reading the bucket meanwhile, finds a root's identity without its registry, which a
+/// daemon's boot refuses (review 424 #2634). A bucket holding a formatting's registry and no
+/// identity ([`formatting`]) is unformatted to every reader but for its KMS pin, which a booting
+/// host holds to as it would the identity's entry; the next formatting finishes it, taking the
+/// identity's random ID from the registry and keeping the pin it records, or recording `details`'
+/// if it records none (a formatting with a pin finishing one without, review 427 #2655).
+///
+/// The identity is the bucket's for good, and its registry follows it: a root's identity without a
+/// registry (an older build's formatting cut short) is given one with `details`, and a
+/// formatting's registry of another ID (an older build's formatting racing this one, whose
+/// identity, written first, landed first) is made to record the identity's.
 #[cfg(feature = "full")]
 pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity, Error> {
     // Its gates made, or found to be ones this build reads: encode identity and registry at the
@@ -260,61 +265,164 @@ pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity,
     // finding 1244).
     let gates = crate::gates::ensure_formatted(bucket).await?;
     let write_format = layout::format_for_storage(gates.storage);
-    let registry_of = |id: u64| {
-        let entry = Entry { number: ROOT, id, details: details.clone() };
-        Registry { format: write_format, version: 1, buckets: vec![entry] }
-    };
-    if let Some(found) = get(bucket).await? {
-        if found.number == ROOT && registry_versioned(bucket).await?.is_none() {
-            // Another formatting's, first, if it exists: of the same identity.
-            bucket::create(bucket, layout::BUCKETS, layout::encode(&registry_of(found.id))).await?;
-        }
-        return Ok(found);
-    }
-    let id = match registry_versioned(bucket).await? {
-        // Another formatting's, landed first or cut short before its identity.
-        Some((registry, _)) => formatting_of(&registry)?,
-        None => {
-            let id = bucket.random_u64();
-            match bucket::create(bucket, layout::BUCKETS, layout::encode(&registry_of(id))).await? {
-                Created::Created(_) => id,
-                Created::Exists(object) => formatting_of(&parse_registry(&object.bytes)?)?,
+    let identity = match get(bucket).await? {
+        Some(found) => found,
+        None => match recorded(bucket, details, write_format).await? {
+            Recorded::Formatting(id) => {
+                // cladefs: BUGGIFY (board 16149): the identity written long after the registry, as
+                // a slow network or a paused process writes it, so that hosts booting, formatting
+                // and adding meanwhile find the registry alone.
+                if crate::buggify!(0.3) {
+                    crate::buggify::hold(FORMAT_HOLD).await;
+                }
+                let made = Identity { format: write_format, number: ROOT, id };
+                match bucket::create(bucket, layout::IDENTITY, layout::encode(&made)).await? {
+                    Created::Created(_) => made,
+                    // Another formatting's, or an addition's, first.
+                    Created::Exists(object) => parse(&object.bytes)?,
+                }
             }
-        }
+            Recorded::Identified(found) => found,
+        },
     };
-    // cladefs: BUGGIFY (board 16149): the identity written long after the registry, as a slow
-    // network or a paused process writes it, so that hosts booting, formatting and adding meanwhile
-    // find the registry alone.
-    if crate::buggify!(0.3) {
-        crate::buggify::hold(FORMAT_HOLD).await;
+    if identity.number == ROOT {
+        follow(bucket, identity, details, write_format).await?;
     }
-    let made = Identity { format: write_format, number: ROOT, id };
-    match bucket::create(bucket, layout::IDENTITY, layout::encode(&made)).await? {
-        Created::Created(_) => Ok(made),
-        // Another formatting's, of the same ID, or an addition's, first.
-        Created::Exists(object) => parse(&object.bytes),
-    }
+    Ok(identity)
 }
 
 /// The most [`format`]'s BUGGIFY site holds its identity back.
 #[cfg(feature = "full")]
 const FORMAT_HOLD: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// The random ID of the root a formatting recorded in `registry`, found in a bucket with no
-/// identity: a formatting's registry records the root alone. One recording any other bucket is a
-/// root's after an addition, or a copy of it, which no formatting finishes, as an identity of
-/// that root's ID would make this bucket pass for it.
+/// What [`recorded`] found a bucket with no identity to record.
 #[cfg(feature = "full")]
-fn formatting_of(registry: &Registry) -> Result<u64, Error> {
-    match registry.buckets.as_slice() {
-        [entry] if entry.number == ROOT => Ok(entry.id),
-        _ => Err(Error::Corrupt(format!(
-            "{}: a registry of {} buckets in a bucket with no {}",
-            layout::BUCKETS,
-            registry.buckets.len(),
-            layout::IDENTITY
-        ))),
+enum Recorded {
+    /// A formatting's registry, made now or before, of this root ID: the identity to write.
+    Formatting(u64),
+    /// An identity, landed since the bucket was found with none.
+    Identified(Identity),
+}
+
+/// The registry of a formatting of `bucket`, found with no identity: the one there, or one made
+/// with `details`, as [`format`] says, and the root ID it records. A registry of more than a root
+/// alone is another's (a root's after an addition, or a copy of one): the bucket's identity is
+/// read again, as it may have landed since, and the registry refused if it did not, as an
+/// identity of that root's ID would make the bucket pass for it.
+#[cfg(feature = "full")]
+async fn recorded(
+    bucket: &impl Bucket,
+    details: &Details,
+    write_format: u32,
+) -> Result<Recorded, Error> {
+    loop {
+        let (registry, version) = match registry_versioned(bucket).await? {
+            Some(found) => found,
+            None => {
+                let id = bucket.random_u64();
+                let entry = Entry { number: ROOT, id, details: details.clone() };
+                let made = Registry { format: write_format, version: 1, buckets: vec![entry] };
+                match bucket::create(bucket, layout::BUCKETS, layout::encode(&made)).await? {
+                    Created::Created(_) => return Ok(Recorded::Formatting(id)),
+                    // Another formatting's, first.
+                    Created::Exists(_) => continue,
+                }
+            }
+        };
+        let Some(entry) = formatting(&registry) else {
+            return match get(bucket).await? {
+                Some(found) => Ok(Recorded::Identified(found)),
+                None => Err(Error::Corrupt(format!(
+                    "{}: a registry of {} buckets in a bucket with no {}",
+                    layout::BUCKETS,
+                    registry.buckets.len(),
+                    layout::IDENTITY
+                ))),
+            };
+        };
+        if pinned(&entry.details) || !pinned(details) {
+            return Ok(Recorded::Formatting(entry.id));
+        }
+        // A formatting with a KMS pin finishing one that recorded none: its pin recorded first.
+        let mut changed = registry.clone();
+        changed.format = write_format;
+        changed.version = changed.version.checked_add(1).ok_or_else(|| {
+            Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
+        })?;
+        let id = entry.id;
+        for entry in &mut changed.buckets {
+            entry.details = details.clone().or(&entry.details);
+        }
+        match bucket::update(bucket, layout::BUCKETS, layout::encode(&changed), &version).await? {
+            Updated::Updated(_) => return Ok(Recorded::Formatting(id)),
+            Updated::Changed => {}
+        }
     }
+}
+
+/// Makes `bucket`'s registry follow its root identity `identity`: one made with `details` if it
+/// has none, a formatting's of another ID made to record the identity's, keeping its details.
+/// Another's registry (a root's after additions) is left as it is.
+#[cfg(feature = "full")]
+async fn follow(
+    bucket: &impl Bucket,
+    identity: Identity,
+    details: &Details,
+    write_format: u32,
+) -> Result<(), Error> {
+    loop {
+        match registry_versioned(bucket).await? {
+            None => {
+                let entry = Entry { number: ROOT, id: identity.id, details: details.clone() };
+                let made = Registry { format: write_format, version: 1, buckets: vec![entry] };
+                match bucket::create(bucket, layout::BUCKETS, layout::encode(&made)).await? {
+                    Created::Created(_) => return Ok(()),
+                    Created::Exists(_) => {}
+                }
+            }
+            Some((registry, version)) => {
+                let Some(entry) = formatting(&registry).filter(|entry| entry.id != identity.id)
+                else {
+                    return Ok(());
+                };
+                log::warn!(
+                    "cladefs: {}: a formatting's registry of root ID {:x} beside identity {:x}: \
+                     recording the identity's",
+                    layout::BUCKETS,
+                    entry.id,
+                    identity.id
+                );
+                let mut changed = registry.clone();
+                changed.format = write_format;
+                changed.version = changed.version.checked_add(1).ok_or_else(|| {
+                    Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
+                })?;
+                for entry in &mut changed.buckets {
+                    entry.id = identity.id;
+                }
+                let bytes = layout::encode(&changed);
+                match bucket::update(bucket, layout::BUCKETS, bytes, &version).await? {
+                    Updated::Updated(_) => return Ok(()),
+                    Updated::Changed => {}
+                }
+            }
+        }
+    }
+}
+
+/// The root's entry of `registry` if it is a formatting's, recording the root alone: one
+/// recording any other bucket is a root's after an addition, or a copy of one.
+pub fn formatting(registry: &Registry) -> Option<&Entry> {
+    match registry.buckets.as_slice() {
+        [entry] if entry.number == ROOT => Some(entry),
+        _ => None,
+    }
+}
+
+/// Whether `details` pin a KMS: name one, or a master key of the bucket KMS.
+#[cfg(feature = "full")]
+fn pinned(details: &Details) -> bool {
+    details.kms.is_some() || details.master_key_id.is_some()
 }
 
 /// How many decommissioned-host tombstones [`copy_tombstones`] writes into a newly added bucket at
@@ -383,17 +491,13 @@ pub async fn add_with<E: From<Error>>(
     }
     let root_gates = crate::gates::ensure_formatted(root).await?;
     let found = get(new).await?;
-    // A bucket a daemon booted on before its addition holds its build's gates, written first
-    // (board 16149): ahead of a root not yet ratcheted to them, it is refused before anything is
-    // recorded. Its gates never go back (a host that loaded them writes by them, and objects of
-    // theirs may be in it already, which a host of the root's gates may not read), and the root's
-    // go forward by the operator's ratchet alone, once every host runs a build that reads them.
-    if found.is_none()
-        && let Some(ours) = crate::gates::get(new).await?
-        && (ours.storage > root_gates.storage || ours.removed_fxfs > root_gates.removed_fxfs)
-    {
-        return Err(Error::AheadOfRoot { ours, root: root_gates }.into());
+    // A bucket with no identity holding a registry is a root's formatting, under way or cut short
+    // before its identity (`format` writes the registry first, board 16149): a root, whose
+    // registry, and the KMS pin it records, an addition's copy would replace.
+    if found.is_none() && registry_versioned(new).await?.is_some() {
+        return Err(Error::Formatted(ROOT).into());
     }
+    let new_gates = crate::gates::get(new).await?;
     let (entry, registry) = loop {
         let (registry, version) = registry_versioned(root)
             .await?
@@ -409,6 +513,17 @@ pub async fn add_with<E: From<Error>>(
         }
         if let Some(found) = found {
             return Err(Error::Formatted(found.number).into());
+        }
+        // A bucket a daemon booted on before its addition holds its build's gates, written first
+        // (board 16149): ahead of a root not yet ratcheted to them, it is refused before it is
+        // recorded (an addition recorded is finished whatever the bucket's gates). Its gates never
+        // go back (a host that loaded them writes by them, and objects of theirs may be in it
+        // already, which a host of the root's gates may not read), and the root's go forward by
+        // the operator's ratchet alone, once every host runs a build that reads them.
+        if let Some(ours) = new_gates
+            && (ours.storage > root_gates.storage || ours.removed_fxfs > root_gates.removed_fxfs)
+        {
+            return Err(Error::AheadOfRoot { ours, root: root_gates }.into());
         }
         let number = registry.next()?;
         let details = make_details(number)?;
@@ -634,6 +749,69 @@ mod tests {
             assert_eq!((made.number, made.id), (ROOT, 0x52));
             assert_eq!(get(&bucket).await, Ok(Some(made)));
             assert_eq!(registry(&bucket).await, Ok(Some(left)));
+        });
+    }
+
+    /// A formatting with a KMS pin finishing one cut short that recorded none records its pin;
+    /// one without a pin keeps the pin the registry records (review 427 #2655, board 16149).
+    #[test]
+    fn formattings_finished_keep_or_record_a_pin() {
+        futures::executor::block_on(async {
+            let bucket = memory();
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
+            let entry = Entry { number: ROOT, id: 0x62, details: Details::default() };
+            let left =
+                Registry { format: layout::FORMAT.current, version: 1, buckets: vec![entry] };
+            bucket::create(&bucket, layout::BUCKETS, layout::encode(&left)).await.unwrap();
+            let pinned = Details { kms: Some("kms://pinned".into()), ..Details::default() };
+            let made = format(&bucket, &pinned).await.unwrap();
+            assert_eq!((made.number, made.id), (ROOT, 0x62));
+            let recorded = registry(&bucket).await.unwrap().unwrap();
+            assert_eq!(recorded.bucket(ROOT).unwrap().details.kms.as_deref(), Some("kms://pinned"));
+        });
+    }
+
+    /// An older build's formatting, writing its identity first, racing this build's, which wrote
+    /// its registry first: the identity, landed first, is the bucket's, and the registry is made
+    /// to record its ID, keeping its pin, so that the root boots (board 16149, review 662).
+    #[test]
+    fn registries_follow_identities_an_older_formatting_landed_first() {
+        futures::executor::block_on(async {
+            let bucket = memory();
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
+            let pinned = Details { kms: Some("kms://pinned".into()), ..Details::default() };
+            let entry = Entry { number: ROOT, id: 0x60, details: pinned.clone() };
+            let ours =
+                Registry { format: layout::FORMAT.current, version: 1, buckets: vec![entry] };
+            bucket::create(&bucket, layout::BUCKETS, layout::encode(&ours)).await.unwrap();
+            let theirs = Identity { format: layout::FORMAT.current, number: ROOT, id: 0x61 };
+            bucket::create(&bucket, layout::IDENTITY, layout::encode(&theirs)).await.unwrap();
+            assert_eq!(format(&bucket, &Details::default()).await, Ok(theirs));
+            let followed = registry(&bucket).await.unwrap().unwrap();
+            let entry = followed.bucket(ROOT).unwrap();
+            assert_eq!((entry.id, entry.details.clone()), (0x61, pinned));
+            assert_eq!(verified(entry, get(&bucket).await.unwrap()), Ok(theirs));
+        });
+    }
+
+    /// A bucket a root's formatting began, its registry written and not its identity, is no bucket
+    /// to add: the addition's copy of its root's registry would replace the one recording its pin
+    /// (board 16149, review 662).
+    #[test]
+    fn additions_refuse_buckets_a_formatting_began() {
+        futures::executor::block_on(async {
+            let (root, begun) = (memory(), memory());
+            format(&root, &Details::default()).await.unwrap();
+            crate::gates::ensure_formatted(&begun).await.unwrap();
+            let entry = Entry { number: ROOT, id: 0x63, details: Details::default() };
+            let left =
+                Registry { format: layout::FORMAT.current, version: 1, buckets: vec![entry] };
+            bucket::create(&begun, layout::BUCKETS, layout::encode(&left)).await.unwrap();
+            let before = registry(&root).await.unwrap();
+            let refused =
+                add(&root, &Details::default(), &begun, at("memory:///begun", "here")).await;
+            assert_eq!(refused, Err(Error::Formatted(ROOT)));
+            assert_eq!(registry(&root).await.unwrap(), before);
         });
     }
 
