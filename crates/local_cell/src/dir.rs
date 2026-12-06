@@ -987,10 +987,12 @@ impl File for DiskFile {
         }
     }
 
-    /// Held as no write is in flight, as [`DiskFile::size`] is: a write of part of a block writes
-    /// it whole.
+    /// Held as no write is in flight, as [`DiskFile::size`] is: clears the shared per-inode
+    /// direct-I/O tail cache atomically under `tail_lock` before punching so sibling handles
+    /// cannot restore pre-punch bytes during a partial-block write (review 713).
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
-        let _writes = self.tail_lock();
+        let mut tail = self.tail_lock();
+        tail.clear();
         host_fs::punch_hole(&self.file, offset, len)
     }
 
@@ -1120,5 +1122,23 @@ mod tests {
             !host.dirs.file_tails.lock().unwrap().contains_key(&inode),
             "file_tails entry must be cleared when last DiskFile drops"
         );
+
+        // Review 713: punching a hole via one handle must clear the shared cached tail block so a
+        // subsequent partial-block write does not resurrect pre-punch bytes.
+        let p1 = disk.create("punched", false).unwrap();
+        let p2 = disk.open("punched", false).unwrap();
+        p1.write_at(&vec![0xEE; 1000], 0).unwrap();
+        // Best-effort punch (only assert when the backing FS supports hole punching on block 0).
+        if p2.punch(0, 4096).is_ok() {
+            p1.write_at(&[0x55; 16], 200).unwrap();
+            let mut got = vec![0u8; 1000];
+            p1.read_at(&mut got, 0).unwrap();
+            assert_eq!(
+                &got[..200],
+                &vec![0u8; 200][..],
+                "pre-punch bytes 0..200 must stay zero after sibling punch + write"
+            );
+            assert_eq!(&got[200..216], &[0x55; 16][..]);
+        }
     }
 }

@@ -235,12 +235,28 @@ impl<F: File> File for MeteredFile<F> {
     }
 
     /// Counted as far as it went: one failing may have grown the file part way, as a partial
-    /// write does, which its size and allocated blocks say.
+    /// write does, which its size and allocated blocks say. For reopened or hole-punched sparse
+    /// files (`state.len < state.size`), reconciles upward against `allocated()` so retries
+    /// overwriting already-allocated blocks remain idempotent while newly filled holes are
+    /// charged accurately (review 705 #4377, review 713).
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        let was_sparse = !buf.is_empty() && self.len.is_sparse();
         let written = self.file.write_at(buf, offset);
         if !buf.is_empty() {
             match &written {
-                Ok(()) => self.len.grow_range(&self.footprint, offset, buf.len() as u64),
+                Ok(()) => {
+                    self.len.grow(&self.footprint, offset + buf.len() as u64);
+                    if was_sparse {
+                        match self.file.allocated() {
+                            Ok(allocated) => self.len.settle_up(&self.footprint, allocated),
+                            // If `allocated()` fails on a sparse file, fall back conservatively to
+                            // charging the written span so newly filled holes are not missed.
+                            Err(_) => {
+                                self.len.grow_range(&self.footprint, offset, buf.len() as u64);
+                            }
+                        }
+                    }
+                }
                 // Failed: its length/blocks what the file holds now; the error is the caller's.
                 Err(_) => {
                     if let Ok(size) = self.file.size() {

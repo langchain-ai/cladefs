@@ -5146,7 +5146,7 @@ pub(super) mod target {
                 &reopened,
                 MigrateFileRequest {
                     migration: 1,
-                    path: reopened_name,
+                    path: reopened_name.clone(),
                     offset: 4096,
                     bytes: vec![0x44; 56 * 1024],
                     len: 64 * 1024,
@@ -5159,6 +5159,45 @@ pub(super) mod target {
                 after_fill >= before_fill + 48 * 1024,
                 "filling interior of trimmed reopened sparse segment must increase footprint \
                  (before={before_fill}, after={after_fill})"
+            );
+
+            // Review 713: replaying an already-allocated interior piece on a reopened sparse
+            // segment must be idempotent and never inflate footprint across retries.
+            let reopened_replay_name = "segments/1/reopened-replay".to_owned();
+            write(
+                &reopened,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: reopened_replay_name.clone(),
+                    offset: 0,
+                    bytes: vec![0x55; 4096],
+                    len: 128 * 1024,
+                    holes: vec![Range { offset: 4096, len: 120 * 1024 }],
+                },
+            )
+            .unwrap();
+            drop(reopened);
+            let reopened2 = local_cell::HostDir::new(dir.path()).unwrap();
+            let before_replay = reopened2.footprint().bytes();
+            for _ in 0..8 {
+                write(
+                    &reopened2,
+                    MigrateFileRequest {
+                        migration: 1,
+                        path: reopened_replay_name.clone(),
+                        offset: 0,
+                        bytes: vec![0x55; 4096],
+                        len: 128 * 1024,
+                        holes: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                reopened2.footprint().bytes(),
+                before_replay,
+                "replaying an already-allocated piece on a reopened sparse segment must not \
+                 inflate footprint"
             );
         }
 

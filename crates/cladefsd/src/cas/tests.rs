@@ -7259,6 +7259,83 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
         fresh_q.cas.get_action(q_action).await.unwrap().is_none(),
         "action must not publish with coordinates in a corrupt pack evicted from DigestIndex (#4379)"
     );
+
+    // Review 713: same evicted-index waiting-action scenario, but replacing the pack with a VALID
+    // pack holding a different blob (`blob_v_other`, different size) instead of corrupt bytes.
+    // `learn_table` must still detect the mismatch against waiting outputs, trigger reconciliation
+    // + `uploads.retire_pack`, and prevent publishing the action with the missing output.
+    let v_cluster = Cluster::new();
+    let v_node = v_cluster.node(
+        "valid-repl",
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 4,
+            action_patience: Duration::from_millis(200),
+            ..settings()
+        },
+        false,
+    );
+    let v_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004382.pack"));
+    let blob_v1 = noise(0x4382_01, 2048);
+    let blob_v2 = noise(0x4382_02, 1024);
+    let blob_v_other = noise(0x4382_03, 4096);
+    let rec_v1 = format::Record::of(format::sha256(&blob_v1), &blob_v1, 0);
+    let rec_v_other = format::Record::of(format::sha256(&blob_v_other), &blob_v_other, 0);
+    let table_v1 = Table { entries: vec![(rec_v1.sha, rec_v1.stored_at(0))] };
+    let table_v_other = Table { entries: vec![(rec_v_other.sha, rec_v_other.stored_at(0))] };
+    let mut pack_v1 = rec_v1.encode();
+    pack_v1.extend_from_slice(&table_v1.encode(pack_v1.len() as u64));
+    let mut pack_v_other = rec_v_other.encode();
+    pack_v_other.extend_from_slice(&table_v_other.encode(pack_v_other.len() as u64));
+    v_cluster.raw.put(&v_key, pack_v1.into(), PutMode::Overwrite).await.unwrap();
+    let m_v1 = format!("_cas/index/{today}/0000000000000001-0000000000004382.idx");
+    v_cluster
+        .raw
+        .put(
+            &m_v1,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&v_key), table: table_v1 }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    v_node.cas.refresher.refresh_manifests().await.unwrap();
+    v_node.put(&[&blob_v2]).await;
+    let v_action = format::sha256(b"action-4382");
+    v_node
+        .cas
+        .put_action(v_action, b"res-4382".to_vec(), &[digest(&blob_v1), digest(&blob_v2)])
+        .await
+        .unwrap();
+    let m_v_evict = format!("_cas/index/{today}/0000000000000002-0000000000004382.idx");
+    v_cluster
+        .raw
+        .put(&m_v_evict, format::encode_manifest(&q_fillers).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    v_node.cas.refresher.refresh_manifests().await.unwrap();
+    assert!(
+        v_node.cas.index.lock().unwrap().peek(&rec_v1.sha).is_none(),
+        "blob_v1 must be evicted from DigestIndex before valid-pack replacement refresh"
+    );
+    v_cluster.raw.put(&v_key, pack_v_other.into(), PutMode::Overwrite).await.unwrap();
+    v_node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        v_node.cas.flush().await.is_err(),
+        "flush must report given-up action after valid replacement strips waiting output"
+    );
+    let fresh_v = v_cluster.node(
+        "fresh-v",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    assert!(
+        fresh_v.cas.get_action(v_action).await.unwrap().is_none(),
+        "action must not publish with coordinates in a validly replaced pack evicted from DigestIndex"
+    );
 }
 
 /// Board 16235 (review 648 #4054) & board 16236 (review 648 #4055):

@@ -625,6 +625,45 @@ impl Uploads {
         }
     }
 
+    /// Whether any queued (`waiting`) or in-flight-admission (`pending`) action output holds a
+    /// coordinate in `pack_key` that is absent from `entries` (review 713). Allocates only for
+    /// waiting outputs referencing `pack_key`, never copying `entries`.
+    pub(crate) fn has_waiting_mismatch(
+        &self,
+        pack_key: &str,
+        entries: &[(Sha, format::Stored)],
+    ) -> bool {
+        let mut needed: HashSet<(Sha, format::Stored)> = HashSet::new();
+        {
+            let progress = self.progress.lock().unwrap();
+            let mut collect = |kept: &ActionResult| {
+                for output in &kept.outputs {
+                    if let Some((key, stored)) = &output.at
+                        && key.as_ref() == pack_key
+                    {
+                        needed.insert((output.sha, *stored));
+                    }
+                }
+            };
+            for kept in progress.pending.values() {
+                collect(kept);
+            }
+            for waiting in progress.waiting.values() {
+                collect(&waiting.kept);
+            }
+        }
+        if needed.is_empty() {
+            return false;
+        }
+        for entry in entries {
+            needed.remove(entry);
+            if needed.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Forgets every output coordinate pointing to missing bucket pack `pack_key` across all
     /// queued or in-flight-admission results so a 404 on one blob in `pack_key` prevents any
     /// sibling output in the same deleted pack from being published (review 564 #3628).

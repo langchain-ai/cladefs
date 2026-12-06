@@ -1401,6 +1401,13 @@ impl FileLen {
         write_delta.saturating_add(extra_tail)
     }
 
+    /// Whether `state.len < state.size` (e.g. a reopened or hole-punched sparse file where an
+    /// interior write below EOF may allocate new blocks; review 713).
+    pub(crate) fn is_sparse(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.len < state.size
+    }
+
     /// It goes as far as `end` at least: counted, if it has a name, as far as that.
     pub(crate) fn grow(&self, footprint: &Footprint, end: u64) {
         let mut state = self.state.lock().unwrap();

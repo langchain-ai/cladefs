@@ -801,26 +801,34 @@ impl DigestIndex {
         if let Some(prev_fp) = pack.fingerprint {
             return prev_fp != fp;
         }
-        // Pack entries were learned only from individual hints/reads without a full table: check
-        // exact `(Sha, Stored)` membership so duplicate digest records at distinct non-overlapping
-        // offsets never falsely quarantine a healthy pack (review 702 #4360).
-        let expected: HashSet<(Sha, Stored)> = table.entries.iter().copied().collect();
+        // Pack entries were learned only from individual hints/reads without a full table: collect
+        // only the retained `(Sha, Stored)` coordinates in `pack.shas` (bounded by `DigestIndex`'s
+        // own capacity, never `table.entries.len()`) and scan `table.entries` once so a small index
+        // never copies a million-entry table under CAS locks (review 702 #4360, review 713).
+        let mut needed: HashSet<(Sha, Stored)> = HashSet::with_capacity(pack.shas.len());
         for sha in &pack.shas {
             let Some(entry) = self.peek(sha) else { continue };
             if let Some(remote) = &entry.remote
                 && remote.key.as_ref() == pack_key
-                && !expected.contains(&(*sha, remote.stored))
             {
-                return true;
+                needed.insert((*sha, remote.stored));
             }
             if let Some(hinted) = &entry.hinted
                 && hinted.key.as_ref() == pack_key
-                && !expected.contains(&(*sha, hinted.stored))
             {
-                return true;
+                needed.insert((*sha, hinted.stored));
             }
         }
-        false
+        if needed.is_empty() {
+            return false;
+        }
+        for entry in &table.entries {
+            needed.remove(entry);
+            if needed.is_empty() {
+                return false;
+            }
+        }
+        true
     }
 
     fn shas_for_pack(&self, pack_key: &str) -> Vec<Sha> {
@@ -1835,6 +1843,7 @@ impl Cas {
             if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
                 || replaced_packs.is_reject_all(pack_key.as_ref())
                 || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
+                || self.uploads.has_waiting_mismatch(pack_key.as_ref(), &table.entries)
             {
                 return LearnOutcome::Conflict;
             }
@@ -1862,6 +1871,7 @@ impl Cas {
                         if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
                             || replaced_packs.is_reject_all(pack_key.as_ref())
                             || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
+                            || self.uploads.has_waiting_mismatch(pack_key.as_ref(), &table.entries)
                         {
                             return LearnOutcome::Conflict;
                         }
@@ -1920,6 +1930,7 @@ impl Cas {
         table: &format::Table,
     ) -> bool {
         self.index.lock().unwrap().pack_table_conflicts_locked(pack_key, fp, table)
+            || self.uploads.has_waiting_mismatch(pack_key, &table.entries)
     }
 
     /// Atomically clears `pack_key` from `pending_reconcile_packs` and confirms all verified

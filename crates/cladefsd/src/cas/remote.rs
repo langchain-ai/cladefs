@@ -2450,14 +2450,18 @@ async fn lookup_evicted_inner(
                                                     manifest_fps.get(&pack_key)
                                                 {
                                                     *prev != Some(fp)
-                                                } else {
-                                                    if manifest_fps.len() < budget.max_seen_packs {
-                                                        manifest_fps.insert(
-                                                            Arc::clone(&pack_key),
-                                                            Some(fp),
-                                                        );
-                                                    }
+                                                } else if manifest_fps.len() < budget.max_seen_packs
+                                                {
+                                                    manifest_fps
+                                                        .insert(Arc::clone(&pack_key), Some(fp));
                                                     false
+                                                } else {
+                                                    // Fingerprint cache full: cannot prove no
+                                                    // earlier manifest disagreed for `pack_key`,
+                                                    // so refuse to trust this manifest and leave
+                                                    // `pack_key` out of `seen_packs` for Phase 2
+                                                    // live suffix verification (review 713).
+                                                    true
                                                 };
                                                 if manifest_mismatch {
                                                     if manifest_fps.len() < budget.max_seen_packs
