@@ -60,15 +60,16 @@ fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
     for _ in 0..3 {
         let cell = within_budget("CreateCell", || daemon.create(NEW, Some(7)).unwrap());
         within_budget("PlaceCell", || daemon.place(cell, 7).unwrap());
+        // Closed, stated read-only, or opened if its head's making is not done (review 736).
         let stat = within_budget("StatCell", || daemon.stat(cell).unwrap());
-        assert_eq!((stat.taken_token, stat.taken_epoch), (7, 1), "{stat:?}");
+        assert_eq!(stat.placement_token, 7, "{stat:?}");
         let vm = within_budget("a VM's opening", || daemon.open(cell));
         write(&vm, &pattern(2), b"made");
+        // Its VM went on from its making's taking, epoch 1, taking nothing again.
+        let stat = daemon.stat(cell).unwrap();
+        assert_eq!((stat.taken_token, stat.taken_epoch), (7, 1), "{stat:?}");
         drop(vm);
-        // Its VM went on from its making's taking; the stat of it closed, which uploaded a
-        // commit, takes it.
-        let stat = daemon.wait_closed(cell);
-        assert_eq!(stat.taken_epoch, 2, "{stat:?}");
+        daemon.wait_closed(cell);
     }
     // The bucket does space a head's writes: a commit uploaded right after its cell was made
     // waits out the second since its head was created.
@@ -107,23 +108,22 @@ fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
     });
     let forked = CellId { tenant: forked.tenant, id: forked.cell };
     let stat = within_budget("StatCell", || daemon.stat(forked).unwrap());
-    assert_eq!(
-        (stat.placement_token, stat.taken_token, stat.taken_epoch, stat.capacity),
-        (9, 9, 1, 2 * CAPACITY),
-        "{stat:?}"
-    );
+    assert_eq!((stat.placement_token, stat.capacity), (9, 2 * CAPACITY), "{stat:?}");
     within_budget("ResizeCell", || daemon.resize(forked, 4 * CAPACITY).unwrap());
     within_budget("PlaceCell", || daemon.place(forked, 10).unwrap());
     let stat = within_budget("StatCell", || daemon.stat(forked).unwrap());
     assert_eq!((stat.placement_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
     let vm = within_budget("a VM's opening", || daemon.open(forked));
     write(&vm, &pattern(4), b"forked");
+    // Its writer's taking carries its last placement's token.
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.taken_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
     drop(vm);
-    // Its commits uploaded once its fork is made, its head carrying its last placement's token.
+    // Its commits uploaded once its fork is made.
     daemon.wait_closed(forked);
     daemon.sync(forked).unwrap();
     let stat = daemon.stat(forked).unwrap();
-    assert_eq!((stat.taken_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
+    assert_eq!((stat.placement_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
     assert!(stat.uploaded >= 1, "{stat:?}");
     // A fork deleted before it is made: here at once, its head ended behind.
     let doomed = within_budget("ForkCell", || {
@@ -172,13 +172,12 @@ fn cells_through_the_control_api() {
             own_extents: 1,
             inherited_extents: 0,
             committed: 1,
-            // Closed, the stat opens it, as the daemon opens any cell, taking its cell's head
-            // (TASK-165.9): what it committed, uploaded. Its VM's opening went on from its
-            // making's taking, which uploaded nothing (board 16305): the stat's is the second.
-            uploading: true,
-            taken_token: 1,
-            taken_epoch: 2,
-            taken_unix_ms: stat.taken_unix_ms,
+            // Closed, the stat inspects it read-only without taking its bucket head or starting an
+            // uploader (board 16190, review 719 #4430): what it committed is already uploaded.
+            uploading: false,
+            taken_token: 0,
+            taken_epoch: 0,
+            taken_unix_ms: 0,
             uploaded: 1,
             pending_upload_bytes: 0,
             oldest_pending_ms: 0,
@@ -1600,16 +1599,34 @@ fn cells_are_made_fast_wal_through_the_control_api() {
 
     // Snapshot the shared fast WAL bucket FIRST and the cold bucket SECOND (still missing
     // `zero-rep-fw` because cold upload is paused) BEFORE releasing cold uploads or closing `vm3`.
+    // Skip local lock files (`.cladefs-lock.*`) and transient object-store staging files that may
+    // be unlinked/renamed concurrently while copying (board 16366).
     fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
         std::fs::create_dir_all(dst).unwrap();
         for entry in std::fs::read_dir(src).unwrap() {
             let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|s| s.starts_with(bucket_cell::local::LOCK) || s.contains('#'))
+            {
+                continue;
+            }
             let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if from.is_dir() {
+            let to = dst.join(&name);
+            let meta = match std::fs::symlink_metadata(&from) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("stat {from:?}: {err}"),
+            };
+            if meta.is_dir() {
                 copy_tree(&from, &to);
             } else {
-                std::fs::copy(&from, &to).unwrap();
+                match std::fs::copy(&from, &to) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => panic!("copy {from:?} -> {to:?}: {err}"),
+                }
             }
         }
     }
@@ -1676,9 +1693,14 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     daemon2.wait_closed(zero_rep);
 
     // Hotbed review 118 #426: corrupt local WAL files of an active Fast WAL cell and verify
-    // reopening recovers cleanly from the remote cold + fast WAL buckets.
+    // closed-cell `StatCell` (#4455) and reopening both recover cleanly from the remote cold +
+    // fast WAL buckets without parsing the damaged local WAL.
     let zero_rep_dir = daemon2.cell_path(zero_rep);
     std::fs::write(zero_rep_dir.join("wal"), b"corrupt-local-wal-start-file").unwrap();
+    let stat3_damaged = daemon2.stat(zero_rep).unwrap();
+    assert!(stat3_damaged.fast_wal);
+    assert_eq!(stat3_damaged.fsync(), FsyncLevel::FastWal);
+    assert!(!stat3_damaged.uploading);
     let vm3_reopened = daemon2.open(zero_rep);
     assert_eq!(vm3_reopened.root().unwrap(), b"zero-rep-fw");
     drop(vm3_reopened);
@@ -1687,6 +1709,10 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     // Review 693 #4326: recover `cell3` from the pre-close `(cold_snap, wal_snap)` snapshot on a
     // brand-new cold daemon (token 2) to prove `cell3`'s own `zero-rep-fw` root and data were
     // durably recorded in the shared fast WAL at fsync return (before cold acknowledgement).
+    // Explicitly stop and await `daemon2`'s shared Fast WAL driver BEFORE renaming `fast_wal_dir`
+    // so no background driver write can race the directory swap (board 16366, review 719 #4441).
+    daemon2.runtime.block_on(daemon2.inner.stop_fast_wal());
+    drop(daemon2);
     let fast_wal_after = dir.path().join("fast-wal-after");
     std::fs::rename(&fast_wal_dir, &fast_wal_after).unwrap();
     std::fs::rename(&wal_snap, &fast_wal_dir).unwrap();

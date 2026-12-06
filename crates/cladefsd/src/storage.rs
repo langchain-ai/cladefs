@@ -173,6 +173,18 @@ impl FastWalOpener for UrlFastWalOpener {
         }
         .boxed()
     }
+
+    fn open_read_only(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>> {
+        if let Err(msg) = self.is_allowed(url) {
+            return async move { Err(msg) }.boxed();
+        }
+        let url = url.to_owned();
+        async move {
+            let bucket = Arc::new(ObjectBucket::from_url(&url)?);
+            Ok(Arc::new(AnyBucket::new(bucket)))
+        }
+        .boxed()
+    }
 }
 
 /// Parses `[fast_wal]` TOML settings into `(bucket_url, large_extent_bytes, allowed_buckets)`.
@@ -213,13 +225,19 @@ pub(super) async fn open_fast_wal(
     daemon: &Daemon,
     cfg: &cladefs_config::FastWalSectionConfig,
 ) -> Result<Option<(FastWalConfig, u64)>, String> {
-    if let Some(found) =
-        daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    if let Some(found) = daemon
+        .fast_wal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active
+        .as_ref()
+        .map(|inner| inner.as_ref().map(|s| (s.config.clone(), s.large_extent)))
     {
         return Ok(found);
     }
     let Some((url, large_extent, allowed)) = fast_wal_from_config(cfg)? else {
-        *daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(None);
+        daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active =
+            Some(None);
         return Ok(None);
     };
     let bucket = Arc::new(
@@ -245,23 +263,31 @@ pub(super) async fn open_fast_wal(
     );
     let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }))
         .with_shared(shared_hub);
-    // Install under lock BEFORE spawning so concurrent `open_fast_wal` callers never leak a
-    // losing driver and the winning driver's lifetime is bound to `daemon`'s own runtime
-    // (Hotbed review 624 #3942).
+    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    // Install hub + completion watch receiver atomically under one lock BEFORE spawning so
+    // concurrent `open_fast_wal` / `stop_fast_wal` callers never leak a driver or await the wrong
+    // handle (Hotbed review 624 #3942, review 724 #4465).
     let (installed, result) = {
         let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = slot.clone() {
-            (false, existing)
+        if let Some(existing) = &slot.active {
+            (false, existing.as_ref().map(|s| (s.config.clone(), s.large_extent)))
         } else {
-            let value = Some((config, large_extent));
-            *slot = Some(value.clone());
+            let value = Some((config.clone(), large_extent));
+            slot.active = Some(Some(crate::daemon::FastWalState {
+                config,
+                large_extent,
+                driver_done: Some(done_rx),
+            }));
             (true, value)
         }
     };
     if installed {
-        crate::run::Runtime::of(daemon).spawn(shared_driver.run());
+        crate::run::Runtime::of(daemon).spawn(async move {
+            shared_driver.run().await;
+            let _ = done_tx.send(true);
+        });
     } else {
-        drop(shared_driver);
+        drop((shared_driver, done_tx));
     }
     Ok(result)
 }
@@ -269,7 +295,14 @@ pub(super) async fn open_fast_wal(
 /// Returns `daemon`'s fast WAL configuration, opened at boot from TOML `[fast_wal]` (or injected
 /// via `Daemon::use_fast_wal`).
 pub(super) fn fast_wal_config(daemon: &Daemon) -> Result<Option<(FastWalConfig, u64)>, Errno> {
-    Ok(daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().flatten())
+    Ok(daemon
+        .fast_wal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active
+        .as_ref()
+        .and_then(|inner| inner.as_ref())
+        .map(|s| (s.config.clone(), s.large_extent)))
 }
 
 #[cfg(test)]

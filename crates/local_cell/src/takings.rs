@@ -180,6 +180,13 @@ impl Takings {
         Some(unborn)
     }
 
+    /// Whether `cell`, of the bucket `bucket` names, is unborn as an opening here left it, for an
+    /// opening to adopt, which this leaves it for.
+    pub(crate) fn unborn(&self, cell: CellId, bucket: Option<&str>) -> bool {
+        let left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(left.get(&key(cell, bucket)), Some(Left::Unborn(_)))
+    }
+
     /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, given up on, as
     /// its deletion does: adopted by no opening after; its making, which its deleter waits for to
     /// end what it made.

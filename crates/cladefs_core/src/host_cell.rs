@@ -1158,6 +1158,40 @@ pub async fn open_on(
     open_with_head_on(host, path, keeping, None).await
 }
 
+/// Inspects the closed bucket-backed cell at `path` on `host` strictly read-only without mutating
+/// the local directory, taking its bucket head, or fencing an active writer/Fast WAL (board 16190,
+/// review 719 #4428–#4431, review 724 #4453–#4461).
+///
+/// Wraps both `closed_on` and `bucket_loaded_on` in [`crate::caller::until_gone`] so a cancelled
+/// caller immediately releases the directory claim instead of waiting on an uncached bucket gate
+/// load (`#4461`).
+///
+/// None for a cell made on `host` whose head's making is not done (board 16305): its bucket holds
+/// nothing of it yet, and its opening here adopts it with no request (review 736 #4483).
+pub async fn inspect_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+) -> Result<Option<local_cell::InspectedMetadata>, Failure> {
+    crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
+    let claimed = upload::blocking(|| -> Result<_, Failure> {
+        Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
+    })?;
+    let url = claimed.bucket().map(str::to_owned);
+    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
+    if host.local().holds_unborn(claimed.cell(), Some(&url)) {
+        return Ok(None);
+    }
+    let bucket = crate::caller::until_gone(bucket_loaded_on(host, &url))
+        .await
+        .ok_or(Failure::Cancelled)?
+        .with_context(|| format!("opening the bucket {url}"))?;
+    let runtime = crate::bucket::runtime_on(host)?;
+    upload::inspect_cancellable(claimed, bucket, keeping, &runtime, crate::caller::cancelled())
+        .await
+        .map(Some)
+}
+
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
 /// callers that already read the head (such as `cladefsd::cells::opened_version`) avoid a
 /// redundant bucket GET (board 15702).

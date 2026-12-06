@@ -12765,3 +12765,177 @@ fn resize_cell_refuses_open_embedded_disk_cell_via_control_api() {
         daemon.embedded_work.done().await;
     });
 }
+
+/// Board 16190: reading metadata (`cells::logical_capacity`, `cells::stat`) of a closed local
+/// cell copy must open read-only without taking the bucket head or fencing a live remote writer,
+/// even when the local copy has no explicit placement token or a newer token than the remote
+/// writer's head.
+#[cfg(not(madsim))]
+#[test]
+fn metadata_lookup_does_not_fence_remote_writer() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+
+    let path1 = dir.path().join("host1-copy");
+    let path2 = dir.path().join("host2-writer");
+    let quota = 16u64 << 20;
+    let image_size = 8u64 << 20;
+
+    control(async {
+        use std::sync::Arc;
+
+        // 1. Host 1 creates a Kind::Disk cell with no explicit placement token, initializes a
+        //    smaller 8 MiB BlockDevice image inside the 16 MiB quota, uploads, and closes.
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path1,
+            (quota, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let initial = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &path1,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let init_cell = Arc::clone(&initial);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(init_cell, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(image_size).unwrap();
+            blocks.write(0, &vec![0x5au8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        initial.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(initial).await;
+
+        // 2. Host 2 takes the cell at placement token 5 and keeps its writer open.
+        let writer2 = Arc::new(
+            cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone())
+                .for_host()
+                .take(&path2, quota, cell_id, Some(5))
+                .await
+                .unwrap(),
+        );
+        let head_before = bucket_cell::head::live(&*bucket, cell_id)
+            .await
+            .unwrap()
+            .expect("live head after Host 2 take");
+        assert_eq!(head_before.token, 5);
+
+        // 3. Give Host 1's closed local copy a newer token (10 > 5) so a taking `Here::open` would
+        //    have passed `head::check_takeable` and fenced Host 2, snapshot the local directory
+        //    tree before inspection, then run both metadata lookups.
+        let snapshot_dir = |root: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let mut out = std::collections::BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                        out.insert(rel, std::fs::read(&p).unwrap());
+                    }
+                }
+            }
+            out
+        };
+        local_cell::upload::blocking(|| cladefs_core::OpenCell::place_on(&daemon.host, &path1, 10))
+            .unwrap();
+        let files_before = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        let cap = crate::cells::logical_capacity(daemon, path1.clone()).await.unwrap();
+        assert_eq!(cap, image_size, "logical_capacity must report the 8 MiB BlockDevice image");
+        let st = crate::cells::stat(daemon, path1.clone()).await.unwrap();
+        assert_eq!(st.cell, cell_id);
+        assert!(!st.open, "closed local copy inspected read-only must report open=false");
+        assert!(
+            st.upload.is_none(),
+            "review 719 #4430: closed-cell stat must not report a live uploader"
+        );
+        assert_eq!(
+            st.durable.as_ref().map(|d| d.uploaded),
+            Some(st.committed),
+            "review 719 #4430: closed-cell uploaded epoch must match recovered commit epoch"
+        );
+        let files_after = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        assert_eq!(
+            files_before, files_after,
+            "review 719 #4428: read-only metadata inspection must not mutate the cell directory"
+        );
+
+        // Also verify refusal (stale placement token 1 < head token 5) leaves the directory
+        // untouched and never fences Host 2.
+        local_cell::upload::blocking(|| cladefs_core::OpenCell::place_on(&daemon.host, &path1, 1))
+            .unwrap();
+        let files_before_stale = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        assert_eq!(
+            crate::cells::stat(daemon, path1.clone()).await.unwrap_err(),
+            Errno::ESTALE,
+            "stale placement token must be refused with ESTALE"
+        );
+        let files_after_stale = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        assert_eq!(
+            files_before_stale, files_after_stale,
+            "review 719 #4428: refused inspection must leave cell directory untouched"
+        );
+        local_cell::upload::blocking(|| cladefs_core::OpenCell::place_on(&daemon.host, &path1, 10))
+            .unwrap();
+
+        // 4. Bucket head ownership must be untouched (0 head takes) and Host 2's live writer must
+        //    commit and upload cleanly without ESTALE.
+        let head_after = bucket_cell::head::live(&*bucket, cell_id)
+            .await
+            .unwrap()
+            .expect("live head after metadata lookups");
+        assert_eq!(
+            (head_after.epoch, head_after.holder, head_after.token),
+            (head_before.epoch, head_before.holder, head_before.token),
+            "board 16190: metadata lookup must not take the bucket head or change ownership"
+        );
+
+        let w2 = Arc::clone(&writer2);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(w2, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.write(4096, &vec![0xa5u8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        writer2
+            .wait_uploaded()
+            .await
+            .expect("board 16190: live remote writer must upload cleanly without ESTALE");
+        let head_final = bucket_cell::head::live(&*bucket, cell_id)
+            .await
+            .unwrap()
+            .expect("live head after Host 2 upload");
+        assert_eq!(
+            (head_final.epoch, head_final.holder, head_final.token),
+            (head_before.epoch, head_before.holder, head_before.token),
+            "Host 2 must remain the sole head holder throughout"
+        );
+        cladefs_core::open_cell::release(writer2).await;
+    });
+}

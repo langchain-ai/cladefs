@@ -29,7 +29,7 @@ mod opening;
 #[cfg(test)]
 mod tests;
 
-pub use opening::Opening;
+pub use opening::{InspectedCell, Opening};
 
 use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;

@@ -718,6 +718,97 @@ async fn restores_ask_the_bucket_what_the_protocol_needs() {
     drop((vm, cold, taken));
 }
 
+/// TASK-451 (board 2200) & TASK-452 (board 2202): deleting a closed fork downloads no checkpoint
+/// (bytes downloaded stay constant regardless of base extent count) and takes at most 2 serial
+/// bucket round trips (down from 9), while taking a version snapshot (`make_version`) performs 0
+/// synchronous bucket round trips and downloads/re-uploads none of its own state (down from 18
+/// serial RTTs and double checkpoint upload).
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
+    let measure = async |extents: u64| {
+        let (objects, mut run) = recorded(memory(), extents, Duration::from_millis(5));
+        let made = Made::new(extents, &objects, &mut run).await;
+        let bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+        host(&bucket).await;
+        let at = |name: &str| made.at(name);
+        run.late(true);
+        let taken = made.copied(&bucket, "copy").await;
+        taken.fork(at("vm"), DEFAULT_TENANT).await.unwrap();
+        let vm = open(&at("vm")).await;
+        write_and_commit(&vm).await;
+        let (snap_id, snap_asked, snap_events) =
+            run.asked(async || vm.make_version(None).await.unwrap()).await;
+        assert!(snap_id > 0);
+        assert_eq!(
+            snap_asked.cost(),
+            (0, 0),
+            "TASK-452: make_version must perform 0 synchronous bucket requests/RTTs"
+        );
+        assert_eq!(snap_asked.up, 0);
+        assert_eq!(snap_asked.down, 0);
+        assert!(snap_events.is_empty());
+        vm.drop_versions(&[snap_id].into()).await.unwrap();
+        vm.close().await;
+
+        let (_, del_asked, del_events) = run
+            .asked(async || host_cell::delete(&at("vm"), Some(&bucket), || Ok(1)).await.unwrap())
+            .await;
+        let del_checkpoints = del_events
+            .iter()
+            .filter(|ev| matches!(ev.kind, "get" | "get-range") && ev.key.contains("/checkpoints/"))
+            .count();
+        assert_eq!(
+            del_checkpoints, 0,
+            "TASK-451: deleting a closed fork must download no checkpoints (get or get-range)"
+        );
+        assert!(
+            del_asked.cost().1 <= 2,
+            "TASK-451: deleting a closed fork must take <= 2 serial RTTs (got {:?})",
+            del_asked.cost()
+        );
+
+        // Also check deleting an unwritten closed fork.
+        taken.fork(at("unwritten"), DEFAULT_TENANT).await.unwrap();
+        let unwritten = open(&at("unwritten")).await;
+        unwritten.close().await;
+        let (_, del_unw_asked, del_unw_events) = run
+            .asked(async || {
+                host_cell::delete(&at("unwritten"), Some(&bucket), || Ok(1)).await.unwrap()
+            })
+            .await;
+        assert_eq!(
+            del_unw_events
+                .iter()
+                .filter(|ev| {
+                    matches!(ev.kind, "get" | "get-range") && ev.key.contains("/checkpoints/")
+                })
+                .count(),
+            0,
+            "TASK-451: deleting an unwritten fork must download no checkpoints (get or get-range)"
+        );
+        assert!(
+            del_unw_asked.cost().1 <= 2,
+            "TASK-451: deleting an unwritten fork must take <= 2 serial RTTs (got {:?})",
+            del_unw_asked.cost()
+        );
+        taken.close().await;
+        (del_asked.down, del_unw_asked.down)
+    };
+
+    let (written_small, unwritten_small) = measure(64).await;
+    let (written_large, unwritten_large) = measure(512).await;
+    assert_eq!(
+        written_small, written_large,
+        "TASK-451: written-fork delete download bytes must not grow with base extent count \
+         (64={written_small}, 512={written_large})"
+    );
+    assert_eq!(
+        unwritten_small, unwritten_large,
+        "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
+         (64={unwritten_small}, 512={unwritten_large})"
+    );
+}
+
 /// TASK-449's review: a host's fork remembers the clone's cell as it held it, which the clone's
 /// first open here starts its holding from, a read less. Another host placed later, its token
 /// higher, holding the cell meanwhile (for another of its cells, the clone's head not taken),

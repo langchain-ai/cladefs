@@ -4,7 +4,7 @@
 
 //! Opening, creating, taking, placing, and deleting [`OpenCell`]s through [`Opening`].
 
-use super::{Arenas, OpenCell};
+use super::{Arenas, CellHolding, ExtentInfo, OpenCell, Whose};
 use crate::cell_dir;
 use crate::dax::WindowChanges;
 use crate::error::{Errno, Error, Result};
@@ -31,6 +31,25 @@ pub struct Opening {
     pub guest: bool,
     /// How its uploader keeps its cell in its bucket, taking its head.
     pub keeping: local_cell::upload::Options,
+}
+
+/// Metadata-only snapshot returned by [`Opening::inspect`] for a closed cell (board 16190,
+/// review 724 #4459): carries cell metadata and durability counters without exposing an
+/// [`OpenCell`] or readable extent coordinates.
+#[derive(Clone, Debug)]
+pub struct InspectedCell {
+    pub cell: CellId,
+    pub kind: Option<Kind>,
+    pub info: ExtentInfo,
+    pub holding: CellHolding,
+    pub root: Vec<u8>,
+    pub public: bool,
+    pub committed: u64,
+    pub durable: Option<local_cell::upload::InspectedDurability>,
+    pub ephemeral: bool,
+    pub disk_bytes: u64,
+    pub disk_charged: u64,
+    pub granted: u64,
 }
 
 impl Opening {
@@ -82,6 +101,106 @@ impl Opening {
     pub fn with_keeping(mut self, keeping: local_cell::upload::Options) -> Self {
         self.keeping = keeping;
         self
+    }
+
+    /// Inspects metadata of the closed cell at `path` strictly read-only without taking its bucket
+    /// head, mutating local disk, fencing an active writer/Fast WAL, or returning an [`OpenCell`]
+    /// (board 16190, review 724 #4453–#4461).
+    pub async fn inspect(self, path: impl AsRef<Path>) -> Result<InspectedCell, Error> {
+        let path = path.as_ref();
+        let span = trace::Span::start("store.inspect");
+        span.set_with(trace::STORE, || path.display().to_string());
+        let inspected = async {
+            let (ephemeral, busy) = local_cell::upload::blocking(|| -> Result<_, Error> {
+                let ephemeral = host_cell::is_ephemeral(path)?;
+                let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
+                    || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
+                        .map_err(Error::new)?;
+                Ok((ephemeral, busy))
+            })?;
+            if busy {
+                return Err(Errno::EBUSY.into());
+            }
+            if ephemeral {
+                return self.inspect_opened(path, &span).await;
+            }
+            let keeping = self.keeping.clone();
+            let Some(meta) = host_cell::inspect_on(&self.host, path, keeping).await? else {
+                // Made here, its head's making not done: nothing of it in its bucket to inspect;
+                // its opening here adopts it with no request (board 16305, review 736 #4483).
+                return self.inspect_opened(path, &span).await;
+            };
+            if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
+                return Err(Errno::EACCES.into());
+            }
+            let public = local_cell::upload::blocking(|| -> Result<_, Error> {
+                Ok(cell_dir::public_cells(path)?.contains(&meta.cell.id))
+            })?;
+            let cell = InspectedCell {
+                cell: meta.cell,
+                kind: meta.kind,
+                info: ExtentInfo {
+                    capacity: meta.info.capacity,
+                    used: meta.info.used,
+                    available: meta.info.available,
+                    next_sequence: meta.info.next_sequence,
+                    sequence_floor: 0,
+                },
+                holding: CellHolding {
+                    bytes: Whose { own: meta.info.own, inherited: meta.info.inherited },
+                    extents: Whose {
+                        own: meta.info.own_extents,
+                        inherited: meta.info.inherited_extents,
+                    },
+                },
+                root: meta.root,
+                public,
+                committed: meta.committed,
+                durable: meta.durability,
+                ephemeral: false,
+                disk_bytes: meta.disk_bytes,
+                disk_charged: meta.disk_charged,
+                granted: meta.granted,
+            };
+            span.set_cell(cell.cell);
+            Ok(cell)
+        };
+        span.run_async(inspected).await
+    }
+
+    /// The closed cell at `path` inspected by opening it, as [`Opening::inspect`] does a cell no
+    /// bucket keeps, an ephemeral one, or one its bucket has no head of yet, made here: what it
+    /// is, read of the open cell, which closes after.
+    async fn inspect_opened(self, path: &Path, span: &trace::Span) -> Result<InspectedCell, Error> {
+        let open_cell = self.open(path).await?;
+        let res = (|| -> Result<InspectedCell, Error> {
+            Ok(InspectedCell {
+                cell: open_cell.cell(),
+                kind: open_cell.kind(),
+                info: open_cell.info()?,
+                holding: open_cell.holding()?,
+                root: open_cell.root()?,
+                public: open_cell.is_public(),
+                committed: open_cell.committed()?,
+                // An unborn cell's commits in its log, uploaded once its head is made: what its
+                // uploader has left (review 737 #4486). No Fast WAL cell is left unborn.
+                durable: open_cell.upload_status()?.map(|upload| {
+                    local_cell::upload::InspectedDurability {
+                        uploaded: upload.uploaded,
+                        pending_bytes: upload.pending_bytes,
+                        fast_wal: None,
+                    }
+                }),
+                ephemeral: open_cell.is_ephemeral(),
+                disk_bytes: open_cell.disk_bytes(),
+                disk_charged: open_cell.disk_charged(),
+                granted: open_cell.granted()?.unwrap_or(0),
+            })
+        })();
+        open_cell.close().await;
+        let cell = res?;
+        span.set_cell(cell.cell);
+        Ok(cell)
     }
 
     /// Opens the cell directory at `path`, as of its last commit, as this [`Opening`] configures:

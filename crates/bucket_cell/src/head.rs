@@ -97,6 +97,11 @@ impl Read {
             _ => None,
         })
     }
+
+    /// The bucket object version observed when this head was read, if any.
+    pub fn version(&self) -> Option<&Version> {
+        self.version.as_ref()
+    }
 }
 
 /// Reads `cell`'s head, one GET, for a taking of it after ([`take`]), as with other reads a taking

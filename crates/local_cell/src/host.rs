@@ -87,6 +87,13 @@ impl Host {
         self.takings.on_unuploaded(told);
     }
 
+    /// cladefs: whether `cell`, of the bucket `bucket` names, made here, had its head's making not
+    /// done as its last opening here closed (board 16305): its bucket may hold nothing of it yet,
+    /// and its next opening here adopts it with no request.
+    pub fn holds_unborn(&self, cell: bucket_cell::layout::CellId, bucket: Option<&str>) -> bool {
+        self.takings.unborn(cell, bucket)
+    }
+
     /// cladefs: `cell`, of the bucket `bucket` names, made here, its head's making not done as its
     /// last opening here closed, given up on, as its deletion does (board 16305): no opening adopts
     /// it after. Returns what its making made once done, the token its head carries, none if it
