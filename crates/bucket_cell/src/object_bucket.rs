@@ -2088,6 +2088,84 @@ impl ObjectBucket {
         get
     }
 
+    /// Reads `range` of `key` and returns both the bytes and the [`Meta`] (exact size and
+    /// ETag/version of the object version that supplied those bytes). When `if_match` carries an
+    /// ETag or version, binds the GET with `If-Match` / `version` (falling back to a plain GET +
+    /// local version check if the backend returns `NotSupported`, matching
+    /// [`Self::object_get_if_changed`]) so concurrent replacements or ABA rollbacks fail with
+    /// [`Error::Precondition`] instead of pairing bytes with another version (board 16455, review
+    /// 765).
+    pub async fn get_range_meta(
+        &self,
+        key: &str,
+        range: ByteRange,
+        if_match: Option<&Version>,
+    ) -> Result<(Vec<u8>, Meta), Error> {
+        let (backend, path) = (self.backend.clone(), self.path(key));
+        let range = match range {
+            ByteRange::Bounded(range) => GetRange::Bounded(range),
+            ByteRange::Suffix(n) => GetRange::Suffix(n),
+        };
+        let expected = if_match.filter(|v| {
+            v.e_tag.as_deref().is_some_and(|s| !s.is_empty())
+                || v.version.as_deref().is_some_and(|s| !s.is_empty())
+        });
+        let make_opts = |range: GetRange, ver: Option<&Version>| GetOptions {
+            range: Some(range),
+            if_match: ver.and_then(|v| v.e_tag.clone()),
+            version: ver.and_then(|v| v.version.clone()),
+            ..GetOptions::default()
+        };
+        let timed = self.counts.request(Request::GetRange, Some(&path));
+        let got = async {
+            let result = match backend.get_opts(&path, make_opts(range.clone(), expected)).await {
+                Err(object_store::Error::NotSupported { .. }) => {
+                    let eff_range = if let GetRange::Suffix(len) = range {
+                        let _head = self.counts.request(Request::Head, Some(&path));
+                        let head = GetOptions { head: true, ..GetOptions::default() };
+                        let head_meta = backend.get_opts(&path, head).await?.meta;
+                        if let Some(exp) = expected
+                            && self.meta(head_meta.clone()).version != *exp
+                        {
+                            return Err(object_store::Error::Precondition {
+                                path: path.to_string(),
+                                source: "version changed before bounded suffix fallback".into(),
+                            });
+                        }
+                        GetRange::Bounded(head_meta.size.saturating_sub(len)..head_meta.size)
+                    } else {
+                        range
+                    };
+                    match backend.get_opts(&path, make_opts(eff_range.clone(), expected)).await {
+                        Err(object_store::Error::NotSupported { .. }) => {
+                            backend
+                                .get_opts(
+                                    &path,
+                                    GetOptions { range: Some(eff_range), ..GetOptions::default() },
+                                )
+                                .await?
+                        }
+                        res => res?,
+                    }
+                }
+                result => result?,
+            };
+            let meta = self.meta(result.meta.clone());
+            if let Some(exp) = expected
+                && meta.version != *exp
+            {
+                return Err(object_store::Error::Precondition {
+                    path: path.to_string(),
+                    source: "GET response version did not match expected version".into(),
+                });
+            }
+            let bytes = result.bytes().await?;
+            self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            Ok((Vec::from(bytes), meta))
+        };
+        timed.answered(got.await, |(bytes, _)| bytes.len())
+    }
+
     fn object_head(&self, key: &str) -> impl Future<Output = Result<Meta, Error>> + Send {
         let (backend, path) = (self.backend.clone(), self.path(key));
         let head = async move {

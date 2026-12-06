@@ -2229,6 +2229,23 @@ pub(super) mod target {
         Taking { daemon: Arc::clone(daemon), child, held: Some(lock.lock_owned().await) }
     }
 
+    /// Like [`taking`], aborting promptly with `ECONNABORTED` when the RPC caller disconnects
+    /// (`cladefs_core::caller::until_gone`) and cleaning up the per-cell map entry on cancellation
+    /// (board 16427, review 765).
+    pub(crate) async fn taking_cancelable(
+        daemon: &Arc<Daemon>,
+        child: CellId,
+    ) -> Result<Taking, Errno> {
+        // Declare `guard` before `lock` so `lock` (and its `lock_owned` future) drops before
+        // `Taking::drop` checks `Arc::strong_count == 1` on cancellation.
+        let mut guard = Taking { daemon: Arc::clone(daemon), child, held: None };
+        let lock = daemon.migrations.taking.lock().unwrap().entry(child).or_default().clone();
+        let held =
+            cladefs_core::caller::until_gone(lock.lock_owned()).await.ok_or(Errno::ECONNABORTED)?;
+        guard.held = Some(held);
+        Ok(guard)
+    }
+
     /// Holds `child` ([`Taking`]) unless `daemon` is draining or begins draining while waiting
     /// (board 15769): cleans up the per-cell lock entry on early exit or cancellation.
     pub(super) async fn taking_unless_draining(

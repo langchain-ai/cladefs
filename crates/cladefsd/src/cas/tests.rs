@@ -9737,6 +9737,73 @@ async fn read_unlisted_packs_does_not_certify_replacement_under_listed_version()
         "board 16455: replacement B's table fingerprint should be certified under its verified version B hash"
     );
     assert_eq!(reader.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+
+    // Review 765 Finding #1: `meta_version_hash` must ignore sub-second `modified` differences
+    // between S3 LIST (ms precision) and HEAD/GET (whole-second HTTP-date).
+    let mut meta_list = meta_b.clone();
+    meta_list.modified = 1_700_000_000_456;
+    let mut meta_head = meta_b.clone();
+    meta_head.modified = 1_700_000_000_000;
+    assert_eq!(
+        remote::meta_version_hash(&meta_list),
+        remote::meta_version_hash(&meta_head),
+        "review 765: LIST ms timestamp and HEAD whole-second timestamp must hash identically"
+    );
+}
+
+/// Review 765 Finding #3: a pack that disappears (`404`) during discovery (retired as `NOT_FOUND`
+/// and recorded as `KnownPack::Absent`) and is later recreated at the same key must be reconciled,
+/// unretired, and readable on the next poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_then_recreated_pack_becomes_readable_on_next_poll() {
+    let cluster = Cluster::new();
+    let blob_a = noise(7650301, 2048);
+    let blob_b = noise(7650302, 2048);
+
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let mut pack_a = rec_a.encode();
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000007653.pack"));
+    cluster.raw.put(&key, pack_a.into(), PutMode::Create).await.unwrap();
+
+    // Pause the suffix GET after LIST sees A, delete A so discovery confirms `404` and records
+    // `KnownPack::Absent` + `RetiredPack::NOT_FOUND`.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let reading = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(Op::Get, &key, 1, Act::Hold(Arc::clone(&gate), Arc::clone(&reading)));
+
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reading.notified().await;
+    cluster.raw.delete(&key).await.unwrap();
+    gate.add_permits(1);
+    reader.cas.indexed().await;
+    assert!(reader.cas.is_pack_retired(&key), "missing pack must be retired");
+
+    // Recreate `key` with `pack_b` and trigger a fresh pack refresh: `pack_b` must be reconciled
+    // and readable rather than remaining retired.
+    cluster.raw.put(&key, pack_b.into(), PutMode::Create).await.unwrap();
+    reader.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        !reader.cas.is_pack_retired(&key),
+        "review 765: recreated pack at previously-404 key must be unretired"
+    );
+    assert_eq!(
+        reader.get(&blob_b).await.as_deref(),
+        Ok(&blob_b[..]),
+        "review 765: recreated pack blobs must be readable after next poll"
+    );
 }
 
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the

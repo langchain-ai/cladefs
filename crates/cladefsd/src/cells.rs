@@ -3164,7 +3164,12 @@ async fn delete_alone(
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
         let taking = match child {
-            Some(c) => Some(crate::migration::target::taking(daemon, c).await),
+            Some(c) => match crate::migration::target::taking_cancelable(daemon, c).await {
+                Ok(taking) => Some(taking),
+                Err(errno) => {
+                    return DeleteResult { outcome: Err(errno.into()), local_removed: false };
+                }
+            },
             None => None,
         };
         let held = match hold_alone_within(daemon, &path, CLOSE_WAIT).await {

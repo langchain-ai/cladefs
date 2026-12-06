@@ -663,12 +663,12 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
     );
 
     // Circuit breaker is now OPEN for `blackhole_addr`: measure by TCP connections sent to the
-    // wedged peer rather than a brittle wall-clock bound that flakes under host load (board
-    // 16450). Subsequent PutBlob, FindMissingBlobs, and hinted GetBlob calls must NOT dial
-    // `blackhole_addr` while the circuit is open (at most 1 half-open probe if a loaded host
-    // crossed the 5 s base cooldown, after which backoff doubles to 10 s and the final hinted
-    // GetBlob must send 0 new connections).
-    let phase2_started = Instant::now();
+    // wedged peer rather than a brittle wall-clock bound that flakes under host load (board 16450,
+    // review 765). Compute the exact upper bound on legitimate half-open probes allowed by the
+    // exponential backoff schedule (5 s, 10 s, 20 s, 30 s, ...) measured conservatively from
+    // `started` (BEFORE `put(&sample)` opened the breaker) so scheduling stalls can never cause a
+    // false failure, while issuing enough blackhole-targeted calls (>= 9) that an unguarded peer
+    // would exceed the bound.
     let sample2 = blobs(31);
     put(&host.cas(), &sample2);
     let unknown = noise(999, 512);
@@ -680,30 +680,29 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
         })
         .unwrap();
     assert_eq!(missing.missing, vec![digest(&unknown)]);
-    assert_eq!(get(&host.cas(), &unknown, &blackhole_addr), Err(Code::NotFound));
-    let phase2_elapsed = phase2_started.elapsed();
+    const HINTED_GETS: usize = 8;
+    for _ in 0..HINTED_GETS {
+        assert_eq!(get(&host.cas(), &unknown, &blackhole_addr), Err(Code::NotFound));
+    }
+    let total_elapsed = started.elapsed();
     let accepted_after_phase2 = accepted.load(std::sync::atomic::Ordering::Acquire);
     let new_conns = accepted_after_phase2.saturating_sub(accepted_after_first);
-    if phase2_elapsed < Duration::from_secs(5) {
-        assert_eq!(
-            new_conns, 0,
-            "open circuit breaker sent {new_conns} new connection(s) within {phase2_elapsed:?}"
-        );
-    } else {
-        assert!(
-            new_conns <= 1,
-            "open circuit breaker sent {new_conns} new connections across PutBlob + \
-             FindMissingBlobs + GetBlob in {phase2_elapsed:?} (expected at most 1 half-open probe)"
-        );
-    }
-    // Even if a half-open probe fired under load, the breaker is freshly reopened (10 s backoff),
-    // so an immediate follow-up hinted GetBlob MUST fast-fail with 0 new dials.
-    let before_followup = accepted.load(std::sync::atomic::Ordering::Acquire);
-    assert_eq!(get(&host.cas(), &unknown, &blackhole_addr), Err(Code::NotFound));
-    assert_eq!(
-        accepted.load(std::sync::atomic::Ordering::Acquire),
-        before_followup,
-        "follow-up hinted GetBlob dialed wedged peer despite open circuit breaker"
+    let max_legitimate_probes = {
+        let mut remaining = total_elapsed;
+        let mut probes = 0usize;
+        let mut backoff = Duration::from_secs(5);
+        while remaining >= backoff {
+            remaining -= backoff;
+            probes += 1;
+            backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
+        }
+        probes
+    };
+    assert!(
+        new_conns <= max_legitimate_probes && new_conns < HINTED_GETS,
+        "open circuit breaker sent {new_conns} new connection(s) across PutBlob + FindMissingBlobs \
+         + {HINTED_GETS} hinted GetBlobs over {total_elapsed:?} (at most {max_legitimate_probes} \
+         legitimate half-open probe(s) allowed)"
     );
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

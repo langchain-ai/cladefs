@@ -2090,14 +2090,16 @@ impl Cas {
         self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some()
     }
 
-    /// Whether `pack_key` is retired as a corrupt bucket object and a valid live read with
-    /// `meta_hash` proves it was repaired in place (even after `Known::packs` eviction or on weak
-    /// backends lacking ETags; review 724 #4463).
+    /// Whether `pack_key` is retired and a valid live read with `meta_hash` proves it was either
+    /// recreated after a `404 NotFound` retirement or repaired in place after a corrupt-object
+    /// retirement (even after `Known::packs` eviction or on weak backends lacking ETags; review
+    /// 724 #4463, review 765).
     pub(crate) fn is_repaired_retired_pack(&self, pack_key: &str, meta_hash: Option<u64>) -> bool {
         self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some_and(
             |retired| {
-                retired.corrupt_object
-                    && (retired.meta_hash.is_none() || meta_hash != retired.meta_hash)
+                !retired.corrupt_object
+                    || retired.meta_hash.is_none()
+                    || meta_hash != retired.meta_hash
             },
         )
     }

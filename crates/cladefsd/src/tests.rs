@@ -11844,6 +11844,68 @@ fn board_16427_make_version_and_delete_wait_for_slow_close_and_abort_on_disconne
             deleted.outcome
         );
         assert!(!cell_path.exists(), "deleted cell directory must be removed");
+
+        // 4. Review 765 Finding #5: two concurrent ephemeral `delete_result` calls while a going
+        //    writer holds the cell — the first acquires `migration::target::taking_cancelable` and
+        //    parks on `hold_alone_within`, while the second queues on `taking_cancelable` and must
+        //    abort immediately with `ECONNABORTED` when its caller disconnects.
+        let eph_path = dir.path().join("slow-close-ephemeral");
+        cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &eph_path,
+            4 << 20,
+            0,
+            Kind::Disk,
+            &keeping,
+        )
+        .await
+        .unwrap();
+        let eph_key = crate::cells::cell_dir_key(&eph_path);
+        let eph_writer = Arc::new(StubWriter { going: true, cell: None });
+        let eph_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&eph_writer) as _;
+        let eph_hold = crate::cells::hold_to_write(daemon, &eph_key, eph_weak).await.unwrap();
+
+        let (first_tx, first_rx) = futures::channel::oneshot::channel();
+        let first_path = eph_path.clone();
+        let _first_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, first_path).await;
+            let _ = first_tx.send(res.outcome);
+        });
+        while !daemon.table.is_waited_for(&eph_key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // First delete now holds `taking(child)` and is parked on `hold_alone_within`. Start a
+        // second delete that queues on `taking_cancelable(child)` and disconnect its caller.
+        let (second_tx, second_rx) = futures::channel::oneshot::channel();
+        let second_path = eph_path.clone();
+        let second_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, second_path).await;
+            let _ = second_tx.send(res.outcome);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        drop(second_call);
+        let second_aborted = tokio::time::timeout(std::time::Duration::from_secs(5), second_rx)
+            .await
+            .expect("queued ephemeral delete did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            second_aborted.errno,
+            Errno::ECONNABORTED,
+            "review 765: queued ephemeral delete waiting on taking() must abort with ECONNABORTED"
+        );
+        drop(eph_hold);
+        drop(eph_writer);
+        let first_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), first_rx)
+            .await
+            .expect("first ephemeral delete did not finish after close released")
+            .unwrap();
+        assert!(
+            first_outcome.is_ok(),
+            "first ephemeral delete should succeed: {first_outcome:?}"
+        );
+        assert!(!eph_path.exists(), "deleted ephemeral cell directory must be removed");
     });
 }
 
