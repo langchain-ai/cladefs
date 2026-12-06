@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage_device::ExtentId;
 
 /// Frozen fast WAL segment and tombstone format family (doc-28, doc-29, board 12297):
@@ -1447,7 +1447,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             self.open = Some(seg);
         }
 
-        let started = Instant::now();
+        // Use tokio's clock so madsim's adaptive batcher observes simulated RTT deterministically
+        // instead of host wall-clock jitter (board 16322).
+        let started = tokio::time::Instant::now();
         let landed = self.append_record(&record, last_epoch).await?;
         put_large(&self.cold_writer, large_uploads).await?;
         if landed {

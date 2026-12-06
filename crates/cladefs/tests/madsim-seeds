@@ -37,3 +37,6 @@
 111     board 16149: a host booted after others had written their first objects to the unformatted bucket took it for pre-ratchet, pinned its gates to storage 1 and refused disk cells (ENOTSUP), its writers opening no cell
 177     board 16149: board 16149's pre-ratchet pin, disk cells refused (ENOTSUP) and a zombie round's cell left unopened (ENOENT)
 8       board 16149: identity::format's BUGGIFY hold between registry and identity put a host's boot inside the window; with the identity written first (main's order) it refused to boot (identity without registry)
+13      board 16323: killing a host with an open cell dropped LocalCell unclosed while its close waited, panicking inside Drop under madsim
+47      board 16323: same unclosed LocalCell::drop panic during host kill in shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages
+14      board 16324: stale non-owner host cold uploader waking after sweep_until_quiet uploaded an old-epoch segment flagged as leftover garbage

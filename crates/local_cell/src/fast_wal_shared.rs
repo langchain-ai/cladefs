@@ -26,10 +26,10 @@ use bucket_cell::{Bytes, Writer, rules};
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::FuturesUnordered;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use storage_device::ExtentId;
 
 /// Format version written in `CFWAL002` shared headers and tombstones.
@@ -1103,7 +1103,7 @@ impl SharedFastWalHub {
             open: None,
             next_segment: 0,
             rolled: Vec::new(),
-            cold_check_state: HashMap::new(),
+            cold_check_state: BTreeMap::new(),
             large_uploads: FuturesUnordered::new(),
             reactivations: FuturesUnordered::new(),
             cold_checks: FuturesUnordered::new(),
@@ -1289,7 +1289,7 @@ struct OpenSharedSegment {
     /// Per-cell highest commit epoch appended into this shared segment, paired with its sink and
     /// cold-head verifier so rolled/retired segments are reclaimed only after EVERY referenced
     /// cell's cold head catches up or moves off the stream (`sharedReclaimAllCells`, board 16164).
-    cell_max_epochs: HashMap<CellId, RolledDep>,
+    cell_max_epochs: BTreeMap<CellId, RolledDep>,
 }
 
 struct RolledSharedSegment {
@@ -1390,7 +1390,7 @@ pub struct SharedFastWalDriver {
     rolled: Vec<RolledSharedSegment>,
     /// Deduplicated per-`(cell, wal_epoch, stream_epoch)` stopped-sink cold-head check backoff
     /// state (`#4065`).
-    cold_check_state: HashMap<(CellId, u64, u64), ColdCheckState>,
+    cold_check_state: BTreeMap<(CellId, u64, u64), ColdCheckState>,
     large_uploads: FuturesUnordered<BoxFuture<'static, LargeUploadOutcome>>,
     reactivations: FuturesUnordered<BoxFuture<'static, ReactivationOutcome>>,
     cold_checks: FuturesUnordered<BoxFuture<'static, ColdCheckOutcome>>,
@@ -1768,7 +1768,7 @@ impl SharedFastWalDriver {
     /// local sink has stopped or failed (board 16164, review 624 #3941, review 649 #4065).
     fn poll_stopped_rolled_deps(&mut self) {
         let host_incarnation = self.hub.host_incarnation;
-        let mut needed: HashSet<(CellId, u64, u64)> = HashSet::new();
+        let mut needed: BTreeSet<(CellId, u64, u64)> = BTreeSet::new();
         let mut to_spawn: Vec<(CellId, u64, u64, u64, Arc<dyn SharedLargeUploader>)> = Vec::new();
         for seg in &mut self.rolled {
             let before = seg.deps.len();
@@ -1986,8 +1986,12 @@ impl SharedFastWalDriver {
                 None => std::future::pending().await,
             }
         };
+        // Deterministic branch polling (`biased;`) so madsim determinism checks never draw from
+        // tokio's non-seeded `select!` PRNG (board 16322). Poll `timer_fut` first so an expired
+        // linger timer breaks immediately, then background completions, then `notified`.
         tokio::select! {
-            _ = notified => false,
+            biased;
+            _ = timer_fut => true,
             Some(outcome) = large_fut => {
                 self.finish_large_upload(outcome);
                 false
@@ -2004,7 +2008,7 @@ impl SharedFastWalDriver {
                 self.handle_retry_wake(wake);
                 false
             }
-            _ = timer_fut => true,
+            _ = notified => false,
         }
     }
 
@@ -2382,6 +2386,7 @@ impl SharedFastWalDriver {
                 }
             };
             tokio::select! {
+                biased;
                 permit = &mut hold => return permit,
                 Some(outcome) = large_fut => self.finish_large_upload(outcome),
                 Some(outcome) = react_fut => self.finish_reactivation(outcome),
@@ -2507,7 +2512,7 @@ impl SharedFastWalDriver {
                 segment: seg,
                 offset: 0,
                 appends: 0,
-                cell_max_epochs: HashMap::new(),
+                cell_max_epochs: BTreeMap::new(),
             });
         }
 
@@ -2544,7 +2549,9 @@ impl SharedFastWalDriver {
         let mut key =
             layout::shared_wal(header.host_incarnation, header.stream_epoch, header.segment);
 
-        let started = Instant::now();
+        // Use tokio's clock so madsim's adaptive batcher observes simulated RTT deterministically
+        // instead of host wall-clock jitter (board 16322).
+        let started = tokio::time::Instant::now();
         let mut transient_failures = 0u32;
         let mut in_progress = 0u32;
         loop {
@@ -2614,7 +2621,7 @@ impl SharedFastWalDriver {
                                                 segment: seg,
                                                 offset: 0,
                                                 appends: 0,
-                                                cell_max_epochs: HashMap::new(),
+                                                cell_max_epochs: BTreeMap::new(),
                                             });
                                             header = SharedWalHeader {
                                                 host_incarnation: self.hub.host_incarnation,
@@ -2762,7 +2769,7 @@ impl SharedFastWalDriver {
                                             segment: seg,
                                             offset: 0,
                                             appends: 0,
-                                            cell_max_epochs: HashMap::new(),
+                                            cell_max_epochs: BTreeMap::new(),
                                         });
                                         header = SharedWalHeader {
                                             host_incarnation: self.hub.host_incarnation,
@@ -2828,7 +2835,7 @@ impl SharedFastWalDriver {
                                             segment: seg,
                                             offset: 0,
                                             appends: 0,
-                                            cell_max_epochs: HashMap::new(),
+                                            cell_max_epochs: BTreeMap::new(),
                                         });
                                         header = SharedWalHeader {
                                             host_incarnation: self.hub.host_incarnation,
@@ -4288,7 +4295,7 @@ mod tests {
                         bar.wait().await;
                         let mut lats = Vec::with_capacity(COMMITS_PER_CELL as usize);
                         for seq in 1..=COMMITS_PER_CELL {
-                            let t0 = Instant::now();
+                            let t0 = std::time::Instant::now();
                             sink.push(vec![make_commit(cell, wal_epoch, seq, &payload)], seq);
                             wait_durable(&sink, &changed, seq).await;
                             lats.push(t0.elapsed());
@@ -4297,7 +4304,7 @@ mod tests {
                     }));
                 }
 
-                let t_all = Instant::now();
+                let t_all = std::time::Instant::now();
                 let mut all_lats = Vec::with_capacity(num_cells * COMMITS_PER_CELL as usize);
                 for h in handles {
                     all_lats.extend(h.await.unwrap());

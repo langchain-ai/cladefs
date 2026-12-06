@@ -1089,6 +1089,7 @@ impl HostHydrator {
                 Action::ExitSilent => break,
                 Action::SleepFor(dur, notify) => {
                     tokio::select! {
+                        biased;
                         _ = notify.notified() => {}
                         _ = tokio::time::sleep(dur) => {}
                     }
@@ -1096,6 +1097,7 @@ impl HostHydrator {
                 Action::WaitNotify(notify, timeout) => match timeout {
                     Some(dur) => {
                         tokio::select! {
+                            biased;
                             _ = notify.notified() => {}
                             _ = tokio::time::sleep(dur) => {}
                         }

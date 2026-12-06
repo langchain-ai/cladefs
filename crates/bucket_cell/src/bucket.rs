@@ -427,8 +427,10 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
     /// The keyless build (`gc_wasm`) draws none, and has no `rand` (board 13575).
     #[cfg(feature = "full")]
     fn random_u64(&self) -> u64 {
-        // Outside the simulation: `SimBucket` overrides this with a deterministic PRNG.
-        rand::random()
+        // Under madsim, draw from the simulator's seeded RNG so replays and determinism checks
+        // match (board 16322); outside the simulation fall back to process RNG (`SimBucket`
+        // overrides this with its own deterministic PRNG).
+        node_local::sim_random_u64().unwrap_or_else(rand::random)
     }
 
     #[cfg(all(feature = "wasm-client", not(feature = "full")))]

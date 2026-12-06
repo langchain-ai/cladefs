@@ -113,6 +113,11 @@ pub fn generation() -> u64 {
         return 0;
     }
     let node = (std::thread::current().id(), madsim::plugin::node());
+    generation_of(node)
+}
+
+#[cfg(madsim)]
+fn generation_of(node: Node) -> u64 {
     GENERATIONS.lock().unwrap().iter().find(|(of, _)| *of == node).map_or(0, |(_, count)| *count)
 }
 
@@ -157,26 +162,54 @@ fn started(node: Node) {
 #[derive(Clone, Copy, Debug)]
 pub struct Incarnation {
     #[cfg(madsim)]
+    node: Option<Node>,
+    #[cfg(madsim)]
     generation: u64,
 }
 
 impl Incarnation {
     /// The incarnation of the host this runs on.
     pub fn now() -> Self {
+        #[cfg(madsim)]
+        let node = match madsim::runtime::Handle::try_current() {
+            Ok(_) => Some((std::thread::current().id(), madsim::plugin::node())),
+            // Outside a madsim runtime there is no simulated node to track.
+            Err(_) => None,
+        };
         Self {
             #[cfg(madsim)]
-            generation: generation(),
+            generation: node.map_or(0, generation_of),
+            #[cfg(madsim)]
+            node,
         }
     }
 
     /// Whether it died: its host dying, or started anew since.
     pub fn is_gone(&self) -> bool {
         #[cfg(madsim)]
-        if dying() || self.generation != generation() {
-            return true;
+        if let Some(node) = self.node {
+            if let Ok(handle) = madsim::runtime::Handle::try_current()
+                && handle.is_exit(node.1)
+            {
+                return true;
+            }
+            if generation_of(node) != self.generation {
+                return true;
+            }
         }
         false
     }
+}
+
+/// Draws a 64-bit random value from madsim's seeded simulator RNG when inside a simulation runtime
+/// under `--cfg madsim`, so determinism checks replay identically without drawing from process
+/// entropy (board 16322). Returns `None` outside madsim so callers fall back to `rand::random()`.
+pub fn sim_random_u64() -> Option<u64> {
+    #[cfg(madsim)]
+    if madsim::runtime::Handle::try_current().is_ok() {
+        return Some(madsim::rand::random());
+    }
+    None
 }
 
 /// Whether the simulated node this runs in is dying: killed, its tasks dropped, as a host's process

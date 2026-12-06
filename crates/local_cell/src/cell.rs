@@ -294,6 +294,9 @@ pub struct LocalCell<D: Dir> {
     /// Per-segment active read pins for ephemeral cells so `give_back` defers hole punches on
     /// segments with in-flight located reads (board 15828, review 460 #2930).
     punch_pins: Arc<PunchPins>,
+    /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
+    /// host dies skips `close()` just as a killed process does (doc-24, board 16323).
+    incarnation: node_local::Incarnation,
 }
 
 /// Active read pins per ephemeral segment number, shared across all openings of a cell directory
@@ -1777,6 +1780,7 @@ impl<D: Dir> LocalCell<D> {
             ephemeral: ephemeral.map(std::sync::Mutex::new),
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
             punch_pins,
+            incarnation: node_local::Incarnation::now(),
         }
     }
 }
@@ -6205,6 +6209,12 @@ fn remove_unheld<D: Dir>(
 // lose them though nothing crashed.
 impl<D: Dir> Drop for LocalCell<D> {
     fn drop(&mut self) {
+        // cladefs: its host dying, killed, as a simulated host is, nothing closes or waits: a
+        // killed process drops its cells without flushing or running `close()` (doc-24,
+        // board 16323). Matches `Uploader::drop` and `OpenCell::drop`.
+        if self.incarnation.is_gone() {
+            return;
+        }
         // cladefs: dropped unclosed, closed here: at once, as a close that waits for nothing goes,
         // as one does where the cell's work runs on its caller's thread (madsim's); or waiting on
         // the dropping thread for what it waits on, an outermost entry's (board 2944).

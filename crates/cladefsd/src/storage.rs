@@ -168,7 +168,7 @@ impl FastWalOpener for UrlFastWalOpener {
         let url = url.to_owned();
         async move {
             let bucket = Arc::new(ObjectBucket::from_url(&url)?);
-            bucket.probed_append(rand::random()).await?;
+            bucket.probed_append(node_local::sim_random_u64().unwrap_or_else(rand::random)).await?;
             Ok(Arc::new(AnyBucket::new(bucket)))
         }
         .boxed()
@@ -226,11 +226,11 @@ pub(super) async fn open_fast_wal(
         ObjectBucket::from_url(&url).map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?,
     );
     bucket
-        .probed_append(rand::random())
+        .probed_append(node_local::sim_random_u64().unwrap_or_else(rand::random))
         .await
         .map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?;
     let bucket = Arc::new(AnyBucket::new(bucket));
-    let mut incarnation: u64 = rand::random();
+    let mut incarnation: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
     if incarnation == 0 {
         incarnation = 1;
     }

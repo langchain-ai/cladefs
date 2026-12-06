@@ -114,3 +114,56 @@ fn a_node_starts_again_once_what_its_kill_left_is_gone() {
         assert!(after > before, "generation must advance across restart: {before} -> {after}");
     });
 }
+
+/// Board 16323: `Incarnation` tracks the node it was captured on, so `is_gone` stays `false`
+/// while that node is alive (even when checked from another node) and flips to `true` once the
+/// node is killed or restarted (even when checked from the test runner or a peer node).
+#[test]
+fn incarnation_tracks_its_origin_node_across_kill_and_restart() {
+    let runtime = madsim::runtime::Runtime::new();
+    runtime.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let node = handle
+            .create_node()
+            .name("host")
+            .ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            .init(|| async {
+                node_local::starting();
+                std::future::pending::<()>().await;
+            })
+            .build();
+        let peer = handle
+            .create_node()
+            .name("peer")
+            .ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+            .init(|| async {
+                node_local::starting();
+                std::future::pending::<()>().await;
+            })
+            .build();
+        madsim::time::sleep(Duration::from_millis(10)).await;
+
+        let inc = handle
+            .get_node(node.id())
+            .unwrap()
+            .spawn(async { node_local::Incarnation::now() })
+            .await
+            .unwrap();
+        assert!(!inc.is_gone(), "live node incarnation checked from runner must not be gone");
+        let on_peer =
+            handle.get_node(peer.id()).unwrap().spawn(async move { inc.is_gone() }).await.unwrap();
+        assert!(!on_peer, "live node incarnation checked from peer must not be gone");
+
+        assert!(node_local::kill(node.id()).await);
+        assert!(inc.is_gone(), "killed node incarnation checked from runner must be gone");
+        let on_peer =
+            handle.get_node(peer.id()).unwrap().spawn(async move { inc.is_gone() }).await.unwrap();
+        assert!(on_peer, "killed node incarnation checked from peer must be gone");
+
+        node_local::start(node.id());
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        let on_restarted =
+            handle.get_node(node.id()).unwrap().spawn(async move { inc.is_gone() }).await.unwrap();
+        assert!(on_restarted, "pre-restart incarnation must stay gone on restarted node");
+    });
+}

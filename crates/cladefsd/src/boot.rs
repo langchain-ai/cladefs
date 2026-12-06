@@ -368,8 +368,11 @@ fn spawn_bucket_warm(daemon: &Arc<Daemon>) {
     drop(daemon.spawn(async move {
         let _work = work;
         let warm = async {
-            let (probed, ids) =
-                futures::future::join(bucket.probed(rand::random()), bucket.warm_objectid()).await;
+            let (probed, ids) = futures::future::join(
+                bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
+                bucket.warm_objectid(),
+            )
+            .await;
             if let Err(err) = probed {
                 log::debug!("cladefsd: background bucket probe deferred: {err}");
             }

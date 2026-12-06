@@ -846,7 +846,10 @@ impl OpenCell {
             return Err(Errno::EINVAL.into());
         }
         let cell = self.new_child(tenant).await?;
-        let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+        let child = bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
             Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
         };
@@ -877,7 +880,10 @@ impl OpenCell {
         }
         let cell = self.new_child(tenant).await?;
         let path = parent_dir.as_ref().join(base32_id::Padded(cell.id).to_string());
-        let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+        let child = bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
             Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
         };
@@ -953,7 +959,10 @@ impl OpenCell {
         // cladefs: the child's owner, which every record of it in object storage names, whoever
         // writes it, so that another fork to its ID, whose owner differs, is told apart
         // (TASK-79.82, TASK-153.9).
-        let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+        let child = bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
         // cladefs: what is attached to it stays attached to the fork, a restored VM's too; and what
         // is public of it, and what it was forked from.
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
@@ -2388,7 +2397,7 @@ impl OpenCell {
         quiescent: bool,
     ) -> Result<u64, Error> {
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
-        let id = rand::random::<u64>().max(1);
+        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
         let version = bucket_cell::layout::NewVersion { id, keep_last };
         admitted.local().commit_version(version, quiescent).await.map_err(|err| match err
             .is::<NotQuiescent>(

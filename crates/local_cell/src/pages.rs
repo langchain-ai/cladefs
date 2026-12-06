@@ -73,7 +73,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 #[cfg(not(feature = "shuttle"))]
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(not(madsim), test))]
+use std::time::Instant;
+
+#[cfg(madsim)]
+type PageInstant = tokio::time::Instant;
+#[cfg(not(madsim))]
+type PageInstant = Instant;
 
 /// The cache's page: what it holds, writes back and evicts. A cell's data files are written in
 /// whole sectors of this size (TASK-411.8), so a write fills its pages whole but at a file's end.
@@ -297,7 +304,7 @@ impl PageCache {
                 loop {
                     tokio::time::sleep(interval).await;
                     let Some(cache) = ticking.upgrade() else { return };
-                    host_fs::may_block(|| cache.flush_pass(Instant::now()));
+                    host_fs::may_block(|| cache.flush_pass(PageInstant::now()));
                 }
             }));
             cache
@@ -823,7 +830,7 @@ impl DiskFlusher {
 impl PageCache {
     /// A pass across all disks, as of `now` (used by `madsim` and unit tests).
     #[cfg(any(madsim, test))]
-    fn flush_pass(&self, now: Instant) {
+    fn flush_pass(&self, now: PageInstant) {
         let flushers: Vec<Arc<DiskFlusher>> =
             self.flushers.lock().unwrap().values().cloned().collect();
         for flusher in flushers {
@@ -941,7 +948,7 @@ impl Drop for Dying {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DirtyKey {
     Order(u64),
-    At(Instant),
+    At(PageInstant),
 }
 
 trait Paged: Send + Sync {
@@ -954,7 +961,7 @@ trait Paged: Send + Sync {
     /// When it was used last ([`PageCache::used`]).
     fn used(&self) -> u64;
     /// When its oldest dirty page was dirtied, if it has one.
-    fn dirtied(&self) -> Option<Instant>;
+    fn dirtied(&self) -> Option<PageInstant>;
     /// cladefs: deterministic dirty ordering key; or, if it has no dirty page, none, having run
     /// `unlist` with no write dirtying it meanwhile ([`PageCache::dirty_files`]): under its pages'
     /// lock.
@@ -1003,7 +1010,7 @@ struct Pages {
     size: u64,
     /// When the oldest of its dirty pages was dirtied, and the cache's logical write sequence at
     /// that moment (for deterministic ordering in `dirty_files_by_age`; board 14753).
-    dirtied: Option<(Instant, u64)>,
+    dirtied: Option<(PageInstant, u64)>,
     /// A write-back that failed, which the next sync reports, once.
     failed: Option<io::Error>,
     /// Whether its write-back is failing: the last failure, until a write-back succeeds. Its
@@ -1627,7 +1634,7 @@ impl<F: File> Paged for Shared<F> {
         self.used.load(Ordering::Relaxed)
     }
 
-    fn dirtied(&self) -> Option<Instant> {
+    fn dirtied(&self) -> Option<PageInstant> {
         self.read_pages().dirtied.map(|(at, _)| at)
     }
 
@@ -1831,7 +1838,7 @@ impl<F: File> File for Cached<F> {
             }
             if pages.dirtied.is_none() {
                 let dirty_order = shared.cache.dirty_order.fetch_add(1, Ordering::Relaxed) + 1;
-                pages.dirtied = Some((Instant::now(), dirty_order));
+                pages.dirtied = Some((PageInstant::now(), dirty_order));
                 shared.listed_dirty.store(true, Ordering::Relaxed);
                 let paged: Arc<dyn Paged> = self.shared.clone();
                 shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
@@ -1930,7 +1937,7 @@ impl<F: File> File for Cached<F> {
         }
         if at > offset && pages.dirtied.is_none() {
             let dirty_order = shared.cache.dirty_order.fetch_add(1, Ordering::Relaxed) + 1;
-            pages.dirtied = Some((Instant::now(), dirty_order));
+            pages.dirtied = Some((PageInstant::now(), dirty_order));
             shared.listed_dirty.store(true, Ordering::Relaxed);
             let paged: Arc<dyn Paged> = self.shared.clone();
             shared.cache.list_dirty(shared.id, Arc::downgrade(&paged));
@@ -2259,7 +2266,7 @@ mod tests {
             file.write_at(&pattern(2, PAGE as usize), PAGE).unwrap();
         }
         assert_eq!((listed(), cache.dirty_files_by_age().count()), (10, 10));
-        cache.flush_pass(Instant::now() + 2 * expire);
+        cache.flush_pass(PageInstant::now() + 2 * expire);
         assert_eq!(cache.usage().dirty, 0);
         assert_eq!((cache.dirty_files_by_age().count(), listed()), (0, 0));
         files[500].write_at(&pattern(3, PAGE as usize), 0).unwrap();
@@ -2483,7 +2490,7 @@ mod tests {
             self.read()
         }
 
-        fn dirtied(&self) -> Option<Instant> {
+        fn dirtied(&self) -> Option<PageInstant> {
             Some(self.since + Duration::from_nanos(self.read() >> 4))
         }
 
@@ -2518,7 +2525,7 @@ mod tests {
 
     /// `count` [`Shifting`] files, held by the caller, in `cache`.
     fn shifting(cache: &PageCache, count: usize) -> Vec<Arc<Shifting>> {
-        let (reads, since) = (Arc::new(AtomicU64::new(0)), Instant::now());
+        let (reads, since) = (Arc::new(AtomicU64::new(0)), PageInstant::now());
         let files: Vec<Arc<Shifting>> = (0..count)
             .map(|_| {
                 let file = Shifting { reads: reads.clone(), since, asked: AtomicU64::new(0) };
@@ -2556,7 +2563,7 @@ mod tests {
             cache.dirty.store(u64::MAX / 2, Ordering::Relaxed);
             cache.write_back_to(0);
             asked_each(&files, 2);
-            cache.flush_pass(Instant::now());
+            cache.flush_pass(PageInstant::now());
             asked_each(&files, 3);
         }
     }
@@ -2569,7 +2576,7 @@ mod tests {
             0
         }
 
-        fn dirtied(&self) -> Option<Instant> {
+        fn dirtied(&self) -> Option<PageInstant> {
             panic!("a bug in a file's pages, as a test's");
         }
 
@@ -3145,7 +3152,7 @@ mod tests {
 
         // Simulate `fresh` holding a lower logical dirty order than `expired` while having a
         // newer `Instant` (review 449 #2870): `flush_pass` must still write back `expired`.
-        let now = Instant::now() + expire + Duration::from_secs(1);
+        let now = PageInstant::now() + expire + Duration::from_secs(1);
         fresh.shared.pages().dirtied = Some((now, 1));
         expired.shared.pages().dirtied = Some((now - expire - Duration::from_millis(1), 2));
 

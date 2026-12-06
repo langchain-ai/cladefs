@@ -14,10 +14,11 @@ use crate::bucket::{
 };
 use crate::layout;
 use crate::object_bucket::{ObjectBucket, Registered, Stats};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// How long a routed bucket goes by what it last listed of a cell's mirror markers here before
 /// listing them again ([`RoutedBucket::mirrored`]).
@@ -53,7 +54,7 @@ struct Route<B: Bucket> {
 pub struct RoutedBucket<B: Bucket = ObjectBucket> {
     home: Arc<B>,
     route: Option<Route<B>>,
-    mirrored: Mutex<HashMap<layout::CellId, (bool, Instant)>>,
+    mirrored: Mutex<BTreeMap<layout::CellId, (bool, Instant)>>,
     mirrors: crate::mirror::Mirrors,
 }
 

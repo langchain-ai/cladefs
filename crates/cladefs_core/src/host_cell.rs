@@ -1094,7 +1094,13 @@ async fn make_keys_on(
     cell: CellId,
 ) -> Result<bool, Failure> {
     let kms = crate::bucket::kms_on(host)?;
-    Ok(bucket_cell::keys::make(bucket, &kms, cell, rand::random()).await?)
+    Ok(bucket_cell::keys::make(
+        bucket,
+        &kms,
+        cell,
+        node_local::sim_random_u64().unwrap_or_else(rand::random),
+    )
+    .await?)
 }
 
 /// Reads `cell`'s head to check whether the bucket holds it, returning the [`head::Read`] so the
@@ -1258,7 +1264,7 @@ pub async fn take_with_head_on(
 
 fn next_holder() -> u64 {
     loop {
-        let holder: u64 = rand::random();
+        let holder: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
         if holder != 0 {
             return holder;
         }
@@ -1745,9 +1751,14 @@ pub async fn create_ephemeral_unmade_on(
     let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
-    let (checkpoint, ring, ring_hold) =
-        upload::create_standalone_ephemeral(&*bucket, &runtime, cell, capacity, rand::random())
-            .await?;
+    let (checkpoint, ring, ring_hold) = upload::create_standalone_ephemeral(
+        &*bucket,
+        &runtime,
+        cell,
+        capacity,
+        node_local::sim_random_u64().unwrap_or_else(rand::random),
+    )
+    .await?;
     upload::blocking(|| local_cell::create_cell_dir(path))
         .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
     let made = upload::blocking(|| -> anyhow::Result<LocalCell<HostDir>> {

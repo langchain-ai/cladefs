@@ -1270,6 +1270,7 @@ async fn run_connection(
             // its VM told so, as at the daemon's exit, and its cell closed as a connection going
             // closes it (TASK-141.4).
             let ended = tokio::select! {
+                biased;
                 ended = &mut went => ended,
                 exited = peer.exited() => {
                     match exited {
@@ -2345,6 +2346,7 @@ impl Connection {
         let ending = self.ending.listen();
         if !self.ended.load(Ordering::Acquire) {
             tokio::select! {
+                biased;
                 turn = self.asking_mappings.clone().acquire_owned() => {
                     return Ok(turn.expect("a connection's MAPPINGS turns are never closed"));
                 }
@@ -2379,6 +2381,7 @@ impl Connection {
         let ending = self.ending.listen();
         if !self.ended.load(Ordering::Acquire) {
             tokio::select! {
+                biased;
                 () = self.tenant.in_flight().take(bytes) => return Ok(()),
                 () = ending => {}
             }
