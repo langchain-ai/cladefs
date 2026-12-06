@@ -528,16 +528,6 @@ fn takeovers() -> Profile {
     profile
 }
 
-test_holds!(takeovers_while_uploading, takeovers);
-
-// A writer acknowledging what it uploaded by swapping the head, with the condition that it is its
-// own taking still (TASK-407): written whatever is there, a writer taken over writes it over its
-// successor's, whose acknowledged commits the cell then holds not.
-test_needs!(takeovers_need_head_swaps, head_swap, takeovers());
-
-// Keys naming their writers' epochs (TASK-407): two writers' segments of one number at one key.
-test_needs!(takeovers_need_epoch_keys, epoch_keys, takeovers());
-
 /// Case 9: a stale writer's create of a segment in flight while a later writer's takes its place,
 /// which the collector deletes, landing then: it recreates the segment, holding other extents than
 /// readers whose indexes are older look for there (TASK-79.18).
@@ -562,7 +552,8 @@ fn recreated() -> Profile {
 }
 
 // Seed 453: a writer taken over creating where a void segment was, which a pass deleted below its
-// successor's fence (TASK-383), before keys were written once (TASK-407).
+// successor's fence (TASK-383), before keys were written once (TASK-407). cladefs: kept until a
+// madsim seed shows that ordering (hotbed review 760).
 test_holds!(stale_creates_landing_past_deletions, recreated, [453]);
 
 /// Takeovers while collectors run: an extent of the writer taken over, uploaded, its segment not
@@ -579,10 +570,9 @@ fn taken() -> Profile {
     profile
 }
 
+// cladefs: kept until a madsim seed shows a pass between the extent's upload and its segment's
+// (hotbed review 760).
 test_holds!(takeovers_racing_collection, taken);
-
-// Case 10: extents minted after a takeover.
-test_needs!(takeovers_need_epoch_sequences, epoch_sequences, takeovers());
 
 /// Case 5: crashes between a segment's upload and the next, and amid restores. Case 6: frees in
 /// commits never made durable.

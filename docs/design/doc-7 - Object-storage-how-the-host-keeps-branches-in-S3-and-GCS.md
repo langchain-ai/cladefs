@@ -1698,8 +1698,8 @@ extent_store's and their uploaders `extent_store::upload`'s, on its own clock.
   2. chains of generations, with branches in the middle deleted (`forks_and_frees`);
   3. a fork racing collection and compaction (the madsim world's `workloads::collector`, board
      14568);
-  4. a takeover while the old writer is still uploading (`takeovers_while_uploading`,
-     `takeovers_racing_collection`);
+  4. a takeover while the old writer is still uploading (the madsim world's
+     `uploaded_commits_survive_zombie_writers`; `takeovers_racing_collection`);
   5. crashes between uploads, and between a fork and its record (`crashes_anywhere`);
   6. frees in commits a crash lost (`crashes_anywhere`);
   7. collectors crashing, running twice, or fenced (the madsim world's
@@ -1722,7 +1722,7 @@ extent_store's and their uploaders `extent_store::upload`'s, on its own clock.
      fork segments in flight (`branches_deleted_twice_while_forking`, TASK-183).
 - **Each rule** has a test that turns it off and expects a seed to find what it violates: the head's
   swap on its condition, keys naming their writers' epochs, the collector keeping what a head may
-  yet name (`takeovers_need_head_swaps`, `takeovers_need_epoch_keys`, the madsim world's
+  yet name (the madsim world's `takeovers_needs_head_swaps`, `takeovers_needs_epoch_keys`,
   `collection_needs_epochs`, TASK-407), minting from the epoch's range,
   recording forks after their acknowledgement, listing before reading states, finding forks in
   states, deleting an earlier writer's extents only after a later one's segment, readers
