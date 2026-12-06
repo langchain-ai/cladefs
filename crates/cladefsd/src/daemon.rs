@@ -119,6 +119,10 @@ pub struct Daemon {
     /// The daemon's appendable zonal fast WAL bucket and large-extent threshold
     /// (`CLADEFSD_FAST_WAL_BUCKET`, `CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES`, doc-29).
     pub(super) fast_wal: Mutex<Option<Option<(local_cell::fast_wal::FastWalConfig, u64)>>>,
+    /// Completion signal for the host-shared Fast WAL driver spawned by `storage::open_fast_wal`,
+    /// awaited by [`Daemon::stop_fast_wal`] so callers/tests can stop it deterministically
+    /// (board 16366, review 719 #4441).
+    pub(super) fast_wal_driver: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
@@ -258,6 +262,7 @@ impl Daemon {
             default_upload_interval: OnceLock::new(),
             bucket: OnceLock::new(),
             fast_wal: Mutex::new(None),
+            fast_wal_driver: Mutex::new(None),
             part_cache: Mutex::new(None),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
@@ -710,6 +715,23 @@ impl Daemon {
         cfg: &cladefs_config::FastWalSectionConfig,
     ) -> Result<(), String> {
         crate::storage::open_fast_wal(self, cfg).await.map(|_| ())
+    }
+
+    /// Stops this daemon's shared Fast WAL driver (if running) and awaits its background task
+    /// exit so no driver writes remain in flight against the Fast WAL bucket (board 16366,
+    /// review 719 #4441).
+    pub async fn stop_fast_wal(&self) {
+        if let Some(Some((cfg, _))) =
+            self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+            && let Some(hub) = cfg.shared
+        {
+            hub.stop();
+        }
+        let handle =
+            self.fast_wal_driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
     }
 
     /// cladefs: the fast WAL bucket its fast WAL cells append to, given rather than opened from

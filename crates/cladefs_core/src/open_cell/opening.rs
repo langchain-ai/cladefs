@@ -134,12 +134,12 @@ impl Opening {
                     opened
                 }
                 (false, true) => {
-                    let (local, bucket, keys, upload_status) =
+                    let (local, bucket, keys, durability) =
                         host_cell::inspect_on(&self.host, path, self.keeping.clone()).await?;
                     let assembling = OpenCell::assemble(path, (local, bucket, None), None, self);
                     let mut opened = assembling.await?;
                     opened.keys = Some(keys);
-                    opened.inspected_upload = upload_status;
+                    opened.inspected_durability = durability;
                     opened
                 }
                 (false, false) => {
@@ -485,7 +485,7 @@ impl OpenCell {
             dax: CellMutex::new("dax", None),
             uploader,
             read_only,
-            inspected_upload: None,
+            inspected_durability: None,
             keys: None,
             opening: CellRwLock::new("opening", ()),
             versions_ops: CellRwLock::new("versions_ops", ()),

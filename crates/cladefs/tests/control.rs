@@ -56,12 +56,12 @@ fn cells_through_the_control_api() {
             own_extents: 1,
             inherited_extents: 0,
             committed: 1,
-            // Closed, the stat opens it, as the daemon opens any cell, taking its cell's head
-            // after its making's and its VM's (TASK-165.9): what it committed, uploaded.
-            uploading: true,
-            taken_token: 1,
-            taken_epoch: 3,
-            taken_unix_ms: stat.taken_unix_ms,
+            // Closed, the stat inspects it read-only without taking its bucket head or starting an
+            // uploader (board 16190, review 719 #4430): what it committed is already uploaded.
+            uploading: false,
+            taken_token: 0,
+            taken_epoch: 0,
+            taken_unix_ms: 0,
             uploaded: 1,
             pending_upload_bytes: 0,
             oldest_pending_ms: 0,
@@ -1588,8 +1588,9 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     // Review 693 #4326: recover `cell3` from the pre-close `(cold_snap, wal_snap)` snapshot on a
     // brand-new cold daemon (token 2) to prove `cell3`'s own `zero-rep-fw` root and data were
     // durably recorded in the shared fast WAL at fsync return (before cold acknowledgement).
-    // Stop `daemon2` first so its background shared fast-WAL writer cannot access `fast_wal_dir`
-    // while we swap in `wal_snap` (board 16366).
+    // Explicitly stop and await `daemon2`'s shared Fast WAL driver BEFORE renaming `fast_wal_dir`
+    // so no background driver write can race the directory swap (board 16366, review 719 #4441).
+    daemon2.runtime.block_on(daemon2.inner.stop_fast_wal());
     drop(daemon2);
     let fast_wal_after = dir.path().join("fast-wal-after");
     std::fs::rename(&fast_wal_dir, &fast_wal_after).unwrap();

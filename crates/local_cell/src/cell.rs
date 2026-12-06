@@ -1435,15 +1435,21 @@ impl<D: Dir> Recovering<D> {
     /// extents there, with the log's segments' footers applied over it, their extents here; and
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
-        self.open_mode(options, opening, false)
+        self.open_mode(options, opening, false, false)
     }
 
     /// Opens the recovered cell directory strictly read-only for metadata inspection
-    /// (`upload::inspect_cancellable`, board 16190): replays any local WAL segments in memory over
-    /// the bucket state without rewriting `start`, moving segments into the cache, deleting local
-    /// files, or permitting writes.
-    pub fn open_read_only(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
-        self.open_mode(options, opening, true)
+    /// (`upload::inspect_cancellable`, board 16190, review 719 #4428/#4429): performs zero local
+    /// disk mutations (no framing of raw logs, no `start` rewrite, no cache moves, no file
+    /// removals, no new open segment creation). When `ignore_local_wal` is true (active Fast WAL
+    /// cells whose local WAL is cache-only), local WAL segments are ignored in memory.
+    pub fn open_read_only(
+        self,
+        options: Options,
+        opening: Opening,
+        ignore_local_wal: bool,
+    ) -> Result<LocalCell<D>, Error> {
+        self.open_mode(options, opening, true, ignore_local_wal)
     }
 
     fn open_mode(
@@ -1451,6 +1457,7 @@ impl<D: Dir> Recovering<D> {
         options: Options,
         opening: Opening,
         read_only: bool,
+        ignore_local_wal: bool,
     ) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
         let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
@@ -1458,8 +1465,11 @@ impl<D: Dir> Recovering<D> {
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
         // cladefs: the segments its recovery closed again framed, first, under its keys, as nothing
-        // before them is (TASK-411.9).
-        recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
+        // before them is (TASK-411.9). Read-only inspection leaves raw/log pairs untouched on disk
+        // (review 719 #4428).
+        if !read_only {
+            recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
+        }
         // cladefs: what the bucket acknowledged goes into the host's cache by a rename, which can't
         // cross filesystems: a cell elsewhere than any of the cache's JBOD disks is refused, not
         // left to read every segment back from the bucket (TASK-359).
@@ -1471,10 +1481,22 @@ impl<D: Dir> Recovering<D> {
                 cache.dirs_display()
             );
         }
+        let unframed: BTreeSet<u64> = if read_only && !ignore_local_wal {
+            recovered.closing.keys().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
         // Stamped as the directory holds them: those the rebase stamps anew upload so.
-        let stamped: BTreeMap<u64, Footer> =
-            recovered.segments.iter().map(|(footer, number)| (*number, footer.clone())).collect();
-        let mut wal = Wal::of(recovered.start, recovered.segments);
+        let stamped: BTreeMap<u64, Footer> = if ignore_local_wal {
+            BTreeMap::new()
+        } else {
+            recovered.segments.iter().map(|(footer, number)| (*number, footer.clone())).collect()
+        };
+        let mut wal = if ignore_local_wal {
+            Wal::new(None)
+        } else {
+            Wal::of(recovered.start, recovered.segments)
+        };
         let mut start_file = recovered.start_file;
         let (Rebased { landed }, chain) = match &found {
             Some(found) => {
@@ -1581,7 +1603,11 @@ impl<D: Dir> Recovering<D> {
         }
         let opened = (epoch, recovered.next, chain);
         let files = (options.open_files, keys.clone());
-        let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
+        let mut segments = if read_only {
+            Segments::open_read_only(&*dir, (cell.id, tracked, &unframed), opened, files)?
+        } else {
+            Segments::open(&*dir, (cell.id, tracked), opened, files, false)?
+        };
         // cladefs: the sealed extents in each, read in the bucket once it is acknowledged there
         // (TASK-165.8).
         for (extent, entry) in extents.own() {
@@ -2067,6 +2093,17 @@ impl<D: Dir> LocalCell<D> {
     /// bucket holds its cell ([`Recovering::open`]). Fails while another process has it open, or
     /// this one; and with [`Unmade`] if its maker never made it whole (TASK-196).
     pub fn recover(dir: D) -> Result<Recovering<D>, Error> {
+        Self::recover_mode(dir, false)
+    }
+
+    /// Like [`LocalCell::recover`], inspecting the directory strictly read-only without removing
+    /// interrupted framing files, unlinking raw/log/segment files, or syncing directories (board
+    /// 16190, review 719 #4428).
+    pub fn recover_read_only(dir: D) -> Result<Recovering<D>, Error> {
+        Self::recover_mode(dir, true)
+    }
+
+    fn recover_mode(dir: D, read_only: bool) -> Result<Recovering<D>, Error> {
         match dir.open(UNMADE, false) {
             // cladefs: unmade on the disk, but whole here, its durability deferred (board 7420).
             Ok(_) if dir.made_deferred() => {}
@@ -2074,7 +2111,7 @@ impl<D: Dir> LocalCell<D> {
             Err(err) if not_found(&err) => {}
             Err(err) => return Err(err.into()),
         }
-        Self::recover_unmade(dir)
+        Self::recover_unmade_mode(dir, read_only)
     }
 
     /// Recovers the cell in `dir` as [`LocalCell::recover`] does, unmade or not: its maker's
@@ -2110,6 +2147,10 @@ impl<D: Dir> LocalCell<D> {
 
     /// opening.
     pub fn recover_unmade(dir: D) -> Result<Recovering<D>, Error> {
+        Self::recover_unmade_mode(dir, false)
+    }
+
+    fn recover_unmade_mode(dir: D, read_only: bool) -> Result<Recovering<D>, Error> {
         dir.take().context("taking the cell directory")?;
         let dir = Arc::new(dir);
         // Dropped, as an opening that fails drops them, they let the directory go.
@@ -2122,10 +2163,18 @@ impl<D: Dir> LocalCell<D> {
                 .context("reading the description")?;
             CellFile::parse(&text)?
         };
+        ensure!(
+            !read_only || !file.ephemeral,
+            "ephemeral cells are opened via open_ephemeral, not read-only inspect"
+        );
         // cladefs: an ephemeral cell's checkpoint cut short finished first (TASK-698.2, board 6905).
         let ephemeral =
             if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
-        let wal = crate::wal::recover(&*dir, file.cell, ephemeral)?;
+        let wal = if read_only {
+            crate::wal::recover_read_only(&*dir, file.cell, ephemeral)?
+        } else {
+            crate::wal::recover(&*dir, file.cell, ephemeral)?
+        };
         Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
     }
 
@@ -2442,8 +2491,13 @@ impl<D: Dir> LocalCell<D> {
         };
         // cladefs: its durability deferred, and no flush to make it durable, made durable as it
         // closes, whether or not its flush failed, as a fork's making would have: whole on the
-        // disk for its next opening (board 7420).
-        let settled = crate::upload::blocking(|| self.dir.settle());
+        // disk for its next opening (board 7420). Read-only version/inspect openings never write
+        // or settle local disk state (review 719 #4428).
+        let settled = if self.lock().version {
+            Ok(())
+        } else {
+            crate::upload::blocking(|| self.dir.settle())
+        };
         let mut flushed = match (flushed, settled) {
             (Ok(()), settled) => {
                 settled.context("making the cell durable as it closes, its durability deferred")

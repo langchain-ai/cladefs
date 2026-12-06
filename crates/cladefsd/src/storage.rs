@@ -259,7 +259,13 @@ pub(super) async fn open_fast_wal(
         }
     };
     if installed {
-        crate::run::Runtime::of(daemon).spawn(shared_driver.run());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        *daemon.fast_wal_driver.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(done_rx);
+        crate::run::Runtime::of(daemon).spawn(async move {
+            shared_driver.run().await;
+            let _ = done_tx.send(());
+        });
     } else {
         drop(shared_driver);
     }

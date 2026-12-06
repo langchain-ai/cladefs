@@ -924,6 +924,26 @@ pub(crate) fn recover<D: Dir>(
     cell: CellId,
     ephemeral: Option<Option<u64>>,
 ) -> Result<Recovered, Error> {
+    recover_mode(dir, cell, ephemeral, false)
+}
+
+/// Like [`recover`], inspecting the local WAL strictly read-only without removing interrupted
+/// framing files, unlinking raw/log/segment files, or syncing directories (board 16190, review
+/// 719 #4428).
+pub(crate) fn recover_read_only<D: Dir>(
+    dir: &D,
+    cell: CellId,
+    ephemeral: Option<Option<u64>>,
+) -> Result<Recovered, Error> {
+    recover_mode(dir, cell, ephemeral, true)
+}
+
+fn recover_mode<D: Dir>(
+    dir: &D,
+    cell: CellId,
+    ephemeral: Option<Option<u64>>,
+    read_only: bool,
+) -> Result<Recovered, Error> {
     bucket_cell::buggify::probe("wal_recover");
     let (start_file, start) = StartFile::read(dir)?;
     let listed = |kind| -> Result<BTreeSet<u64>, Error> {
@@ -931,10 +951,12 @@ pub(crate) fn recover<D: Dir>(
     };
     // cladefs: framed files a crash stopped being made durable, named their own: their segments are
     // closed again from their raw files and logs, which stay until they are (TASK-310).
-    for name in dir.list(&cell_dir(SEGMENTS, cell.id))? {
-        if name.starts_with(FRAMING) {
-            bucket_cell::buggify::probe("wal_recover_unframed");
-            remove(dir, &format!("{}/{name}", cell_dir(SEGMENTS, cell.id)))?;
+    if !read_only {
+        for name in dir.list(&cell_dir(SEGMENTS, cell.id))? {
+            if name.starts_with(FRAMING) {
+                bucket_cell::buggify::probe("wal_recover_unframed");
+                remove(dir, &format!("{}/{name}", cell_dir(SEGMENTS, cell.id)))?;
+            }
         }
     }
     let (framed, raw, logs) = (listed(SEGMENTS)?, listed(OPEN_SEGMENTS)?, listed(LOGS)?);
@@ -959,7 +981,7 @@ pub(crate) fn recover<D: Dir>(
     // What a segment holds is in its framed file, durably, or nothing durable is: its raw data and
     // log go.
     let settled = |number| -> Result<(), Error> {
-        if left(number) {
+        if !read_only && left(number) {
             let segment = SegmentId { cell: cell.id, number };
             dir.sync_dir(&cell_dir(SEGMENTS, cell.id))?;
             dir.barrier()?;
@@ -979,6 +1001,9 @@ pub(crate) fn recover<D: Dir>(
     // log's, as its framing was before they went: a framed file a crash kept without them, which
     // the next recovery takes as framed whole, unchecked, is whole (TASK-318).
     let gone = |number| -> Result<(), Error> {
+        if read_only {
+            return Ok(());
+        }
         let segment = SegmentId { cell: cell.id, number };
         remove(dir, &segment_path(segment))?;
         if framed.contains(&number) && left(number) {
@@ -1086,6 +1111,9 @@ pub(crate) fn recover<D: Dir>(
         // the last kept, which a crash between its files' removals and theirs would leave gone,
         // and theirs kept (TASK-334's opening rounds).
         let cut = |from: usize| -> Result<(), Error> {
+            if read_only {
+                return Ok(());
+            }
             let synced = || -> Result<(), Error> {
                 for kind in [SEGMENTS, OPEN_SEGMENTS, LOGS] {
                     dir.sync_dir(&cell_dir(kind, cell.id))?;
@@ -1160,7 +1188,7 @@ pub(crate) fn recover<D: Dir>(
             gone(number)?;
             break;
         }
-        if framed.contains(&number) {
+        if !read_only && framed.contains(&number) {
             remove(dir, &segment_path(segment))?;
         }
         // cladefs: framed once the cell's keys are known, its raw file and log kept until then
@@ -1176,7 +1204,7 @@ pub(crate) fn recover<D: Dir>(
     // go again. For an ephemeral cell, segments live locally until all their extents are freed.
     let (gone, segments): (Vec<_>, Vec<_>) =
         segments.into_iter().partition(|(footer, _)| acknowledged(footer));
-    if ephemeral.is_none() {
+    if !read_only && ephemeral.is_none() {
         for (footer, number) in gone {
             remove(dir, &segment_path(SegmentId { cell: cell.id, number }))?;
             for (extent, _) in footer.own() {

@@ -867,10 +867,23 @@ pub async fn open_ephemeral<D: Dir>(
     open_ephemeral_cancellable(recovering, cell_options, bucket, runtime, (cache, held), None).await
 }
 
+/// Read-only durability metadata observed on a closed bucket-backed cell without starting a live
+/// uploader or taking the bucket head (board 16190, review 719 #4430).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedDurability {
+    /// Last commit epoch acknowledged in the cold bucket (0 if none).
+    pub uploaded: u64,
+    /// Pending local WAL bytes not yet acknowledged in the cold bucket.
+    pub pending_bytes: u64,
+    /// Configured Fast WAL durability from the bucket head, if any.
+    pub fast_wal: Option<bucket_cell::layout::FastWal>,
+}
+
 /// Opens `recovering` read-only for local metadata inspection (`StatCell`, `logical_capacity`,
-/// FUSE `getattr`/`cell.json`) without probing conditional writes, taking the bucket head, or
-/// fencing an active Fast WAL (board 16190). Returns the opened [`LocalCell`], its [`RingHold`],
-/// and a snapshot [`UploadStatus`] (none for a kept version copy).
+/// FUSE `getattr`/`cell.json`) without probing conditional writes, mutating the cell directory,
+/// taking the bucket head, or fencing an active Fast WAL (board 16190, review 719 #4428–#4431).
+/// Returns the opened [`LocalCell`], its [`RingHold`], and cold/Fast-WAL durability metadata
+/// (none for a kept version copy).
 pub async fn inspect_cancellable<D: Dir>(
     recovering: Recovering<D>,
     cell_options: crate::Options,
@@ -878,7 +891,7 @@ pub async fn inspect_cancellable<D: Dir>(
     options: Options,
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<(Arc<LocalCell<D>>, RingHold, Option<UploadStatus>), Failure> {
+) -> Result<(Arc<LocalCell<D>>, RingHold, Option<InspectedDurability>), Failure> {
     let mut cancel = Cancel::new(cancel);
     let cell = recovering.cell();
     let (cache, parts) = (options.cache.clone(), options.held.clone());
@@ -910,14 +923,15 @@ pub async fn inspect_cancellable<D: Dir>(
         let ring = ring.for_version(cell);
         let holding = runtime.keys.ring.hold(ring.clone());
         let opening = Opening { state, layer, taken: None, cache, keys: ring, held: parts };
-        let open_cell = Arc::new(blocking(|| recovering.open_read_only(cell_options, opening))?);
+        let open_cell =
+            Arc::new(blocking(|| recovering.open_read_only(cell_options, opening, true))?);
         return Ok((open_cell, holding, None));
     }
     head::check_takeable(cell, &found, placement, recovering.kind(), false)?;
     let has_deks = !found.deks.is_empty();
     let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
     let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, has_deks)).await?;
-    let recovered = cancel
+    let mut recovered = cancel
         .run(bucket_cell::recovery::recover_under_from(
             &*bucket,
             cell,
@@ -926,7 +940,33 @@ pub async fn inspect_cancellable<D: Dir>(
             &ring,
         ))
         .await?;
+    let cold_uploaded = recovered.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
     let old_active = found.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+    if let Some(active) = old_active {
+        // Active Fast WAL cells treat local disk WAL as cache-only, and cold storage may lag
+        // acknowledged Fast WAL commits: read the active Fast WAL read-only (non-fencing) so
+        // metadata reflects committed Fast WAL state without taking or fencing (review 719 #4429).
+        let cfg = options.fast_wal_config.as_ref().ok_or_else(|| {
+            Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
+        })?;
+        let fast_bucket = if cfg.bucket_url == active.bucket {
+            Arc::clone(&cfg.bucket)
+        } else {
+            cfg.opener.is_allowed(&active.bucket).map_err(Failure::msg)?;
+            cancel
+                .run(async { cfg.opener.open(&active.bucket).await.map_err(Failure::msg) })
+                .await?
+        };
+        cancel
+            .run(crate::fast_wal::inspect_read_only(
+                &fast_bucket,
+                cell,
+                active,
+                &ring,
+                &mut recovered.state,
+            ))
+            .await?;
+    }
     let chain = Chain::new(cell, found.epoch, recovered.end(), 0);
     let head_state = recovered.head.clone().unwrap_or_default();
     let taken_cell = TakenCell::of(head_state, &recovered.state, chain);
@@ -934,10 +974,6 @@ pub async fn inspect_cancellable<D: Dir>(
         return Err(bucket_cell::Error::Diverged.into());
     }
     cancel.check()?;
-    let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
-    let mut recovering = recovering;
-    recovering.with_bucket_storage(storage);
-    let recovered_end = recovered.end();
     let ring = if has_deks { ring } else { ring.for_version(cell) };
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = Opening {
@@ -948,26 +984,16 @@ pub async fn inspect_cancellable<D: Dir>(
         keys: ring,
         held: parts,
     };
-    let open_cell = Arc::new(blocking(|| recovering.open_read_only(cell_options, opening))?);
-    let pending_bytes = blocking(|| open_cell.wal_bytes())?;
-    let upload_status = UploadStatus {
-        taking: (found.epoch > 0 || found.fast_wal.is_some()).then(|| Taking {
-            token: found.token,
-            epoch: found.epoch,
-            taken: SystemTime::UNIX_EPOCH,
-            fast_wal: found.fast_wal.as_ref().map(|fw| fw.fsync),
-        }),
-        uploaded: recovered_end,
+    let ignore_local_wal = old_active.is_some();
+    let open_cell =
+        Arc::new(blocking(|| recovering.open_read_only(cell_options, opening, ignore_local_wal))?);
+    let pending_bytes = if ignore_local_wal { 0 } else { blocking(|| open_cell.wal_bytes())? };
+    let durability = InspectedDurability {
+        uploaded: cold_uploaded,
         pending_bytes,
-        oldest_pending: None,
-        stalls: 0,
-        fast_wal: old_active.map(|active| FastWalStatus {
-            bucket: active.bucket.clone(),
-            degraded: false,
-            durable: recovered_end,
-        }),
+        fast_wal: found.fast_wal.clone(),
     };
-    Ok((open_cell, holding, Some(upload_status)))
+    Ok((open_cell, holding, Some(durability)))
 }
 
 /// Like [`open_ephemeral`], stopping pre-open KMS/bucket waits with [`Failure::Cancelled`] if

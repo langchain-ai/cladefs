@@ -651,26 +651,72 @@ fn fsync_level(fsync: bucket_cell::layout::Fsync) -> FsyncLevel {
 /// What StatCell says of a cell that is and holds `state`.
 fn stat_response(state: cells::CellState) -> StatCellResponse {
     let uploading = state.upload.is_some();
-    let upload = state.upload.unwrap_or(local_cell::upload::UploadStatus {
-        taking: None,
-        uploaded: 0,
-        pending_bytes: 0,
-        oldest_pending: None,
-        stalls: 0,
-        fast_wal: None,
-    });
     let millis = |time: std::time::SystemTime| {
         time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
     };
     let waited = |since: std::time::SystemTime| {
         since.elapsed().map_or(0, |waited| waited.as_millis() as u64)
     };
-    let fast_wal_fsync = upload.taking.and_then(|taking| taking.fast_wal);
-    let fsync = fast_wal_fsync.map_or(FsyncLevel::Ordered, fsync_level);
-    let fast_wal_active = fast_wal_fsync.is_some() || upload.fast_wal.is_some();
-    let (fast_wal_bucket, fast_wal_degraded) = match upload.fast_wal {
-        Some(fw) => (fw.bucket, fw.degraded),
-        None => (String::new(), false),
+    let (
+        taken_token,
+        taken_epoch,
+        taken_unix_ms,
+        uploaded,
+        pending_upload_bytes,
+        oldest_pending_ms,
+        fsync,
+        fast_wal_active,
+        fast_wal_bucket,
+        fast_wal_degraded,
+    ) = match state.upload {
+        Some(upload) => {
+            let fast_wal_fsync = upload.taking.and_then(|taking| taking.fast_wal);
+            let fsync = fast_wal_fsync.map_or(FsyncLevel::Ordered, fsync_level);
+            let fast_wal_active = fast_wal_fsync.is_some() || upload.fast_wal.is_some();
+            let (fast_wal_bucket, fast_wal_degraded) = match upload.fast_wal {
+                Some(fw) => (fw.bucket, fw.degraded),
+                None => (String::new(), false),
+            };
+            (
+                upload.taking.map_or(0, |taking| taking.token),
+                upload.taking.map_or(0, |taking| taking.epoch),
+                upload.taking.map_or(0, |taking| millis(taking.taken)),
+                upload.uploaded,
+                upload.pending_bytes,
+                upload.oldest_pending.map_or(0, waited),
+                fsync,
+                fast_wal_active,
+                fast_wal_bucket,
+                fast_wal_degraded,
+            )
+        }
+        None => match state.durable {
+            Some(durable) => {
+                let fsync = durable
+                    .fast_wal
+                    .as_ref()
+                    .map_or(FsyncLevel::Ordered, |fw| fsync_level(fw.fsync));
+                let fast_wal_active = durable.fast_wal.is_some();
+                let fast_wal_bucket = durable
+                    .fast_wal
+                    .as_ref()
+                    .and_then(|fw| fw.active.as_ref())
+                    .map_or_else(String::new, |active| active.bucket.clone());
+                (
+                    0,
+                    0,
+                    0,
+                    durable.uploaded,
+                    durable.pending_bytes,
+                    0,
+                    fsync,
+                    fast_wal_active,
+                    fast_wal_bucket,
+                    false,
+                )
+            }
+            None => (0, 0, 0, 0, 0, 0, FsyncLevel::Ordered, false, String::new(), false),
+        },
     };
     StatCellResponse {
         tenant: state.cell.tenant,
@@ -686,12 +732,12 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         inherited_extents: state.holding.extents.inherited,
         committed: state.committed,
         uploading,
-        taken_token: upload.taking.map_or(0, |taking| taking.token),
-        taken_epoch: upload.taking.map_or(0, |taking| taking.epoch),
-        taken_unix_ms: upload.taking.map_or(0, |taking| millis(taking.taken)),
-        uploaded: upload.uploaded,
-        pending_upload_bytes: upload.pending_bytes,
-        oldest_pending_ms: upload.oldest_pending.map_or(0, waited),
+        taken_token,
+        taken_epoch,
+        taken_unix_ms,
+        uploaded,
+        pending_upload_bytes,
+        oldest_pending_ms,
         fsync: fsync as i32,
         fast_wal: fast_wal_active,
         fast_wal_bucket,

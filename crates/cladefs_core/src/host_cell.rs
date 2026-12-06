@@ -1126,7 +1126,8 @@ pub async fn open_on(
 }
 
 /// Opens the closed bucket-backed cell at `path` on `host` read-only for metadata inspection
-/// without taking its bucket head or fencing an active writer/Fast WAL (board 16190).
+/// without mutating the local directory, taking its bucket head, or fencing an active writer/Fast
+/// WAL (board 16190, review 719 #4428–#4431).
 pub async fn inspect_on(
     host: &crate::Host,
     path: &Path,
@@ -1136,13 +1137,13 @@ pub async fn inspect_on(
         Arc<LocalCell<HostDir>>,
         Arc<RoutedBucket>,
         bucket_cell::keys::RingHold,
-        Option<upload::UploadStatus>,
+        Option<upload::InspectedDurability>,
     ),
     Failure,
 > {
     closed_on(host, path).await?;
     let recovering = upload::blocking(|| -> Result<_, Failure> {
-        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+        Ok(LocalCell::recover_read_only(host_dir_on(host, path)?)?)
     })?;
     let url = recovering.bucket().map(str::to_owned);
     let url = url
@@ -1150,7 +1151,7 @@ pub async fn inspect_on(
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    let (local, ring_hold, upload_status) = upload::inspect_cancellable(
+    let (local, ring_hold, durability) = upload::inspect_cancellable(
         recovering,
         options(),
         bucket.clone(),
@@ -1159,7 +1160,7 @@ pub async fn inspect_on(
         crate::caller::cancelled(),
     )
     .await?;
-    Ok((local, bucket, ring_hold, upload_status))
+    Ok((local, bucket, ring_hold, durability))
 }
 
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so

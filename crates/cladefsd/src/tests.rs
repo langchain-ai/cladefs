@@ -12686,14 +12686,65 @@ fn metadata_lookup_does_not_fence_remote_writer() {
         assert_eq!(head_before.token, 5);
 
         // 3. Give Host 1's closed local copy a newer token (10 > 5) so a taking `Here::open` would
-        //    have passed `head::check_takeable` and fenced Host 2, then run both metadata lookups.
+        //    have passed `head::check_takeable` and fenced Host 2, snapshot the local directory
+        //    tree before inspection, then run both metadata lookups.
+        let snapshot_dir = |root: &std::path::Path| -> std::collections::BTreeMap<String, Vec<u8>> {
+            let mut out = std::collections::BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                        out.insert(rel, std::fs::read(&p).unwrap());
+                    }
+                }
+            }
+            out
+        };
         local_cell::upload::blocking(|| cladefs_core::OpenCell::place_on(&daemon.host, &path1, 10))
             .unwrap();
+        let files_before = local_cell::upload::blocking(|| snapshot_dir(&path1));
         let cap = crate::cells::logical_capacity(daemon, path1.clone()).await.unwrap();
         assert_eq!(cap, image_size, "logical_capacity must report the 8 MiB BlockDevice image");
         let st = crate::cells::stat(daemon, path1.clone()).await.unwrap();
         assert_eq!(st.cell, cell_id);
         assert!(!st.open, "closed local copy inspected read-only must report open=false");
+        assert!(
+            st.upload.is_none(),
+            "review 719 #4430: closed-cell stat must not report a live uploader"
+        );
+        assert_eq!(
+            st.durable.as_ref().map(|d| d.uploaded),
+            Some(st.committed),
+            "review 719 #4430: closed-cell uploaded epoch must match recovered commit epoch"
+        );
+        let files_after = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        assert_eq!(
+            files_before, files_after,
+            "review 719 #4428: read-only metadata inspection must not mutate the cell directory"
+        );
+
+        // Also verify refusal (stale placement token 1 < head token 5) leaves the directory
+        // untouched and never fences Host 2.
+        local_cell::upload::blocking(|| cladefs_core::OpenCell::place_on(&daemon.host, &path1, 1))
+            .unwrap();
+        let files_before_stale = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        assert_eq!(
+            crate::cells::stat(daemon, path1.clone()).await.unwrap_err(),
+            Errno::ESTALE,
+            "stale placement token must be refused with ESTALE"
+        );
+        let files_after_stale = local_cell::upload::blocking(|| snapshot_dir(&path1));
+        assert_eq!(
+            files_before_stale, files_after_stale,
+            "review 719 #4428: refused inspection must leave cell directory untouched"
+        );
+        local_cell::upload::blocking(|| cladefs_core::OpenCell::place_on(&daemon.host, &path1, 10))
+            .unwrap();
 
         // 4. Bucket head ownership must be untouched (0 head takes) and Host 2's live writer must
         //    commit and upload cleanly without ESTALE.

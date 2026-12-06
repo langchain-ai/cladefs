@@ -1977,18 +1977,20 @@ impl Cas {
             let replaced_disagrees =
                 !replaced_reject_all && replaced.differs_from_exact(pack_key.as_ref(), table);
             if was_retired_pack || replaced_disagrees {
-                !self.apply_replacement_locked(
-                    pack_key,
-                    table,
-                    true,
-                    &mut index,
-                    &mut retired,
-                    &mut retired_packs,
-                    &mut replaced,
-                    &mut pending,
-                    &mut quarantined,
-                    &mut discovered,
-                )
+                !self
+                    .apply_replacement_locked(
+                        pack_key,
+                        table,
+                        true,
+                        &mut index,
+                        &mut retired,
+                        &mut retired_packs,
+                        &mut replaced,
+                        &mut pending,
+                        &mut quarantined,
+                        &mut discovered,
+                    )
+                    .0
             } else if replaced_reject_all {
                 pending.remove(pack_key.as_ref());
                 Self::clear_replaced_retirements_locked(
@@ -2061,7 +2063,6 @@ impl Cas {
     }
 
     /// Whether `pack_key` was retired as a missing (`404 NotFound`) bucket pack (review 563 #3623).
-    #[cfg(test)]
     pub(crate) fn is_pack_retired(&self, pack_key: &str) -> bool {
         self.retired_packs.lock().unwrap().peek(&Arc::<str>::from(pack_key)).is_some()
     }
@@ -2164,6 +2165,18 @@ impl Cas {
         replacement: &format::Table,
         seen_gen: u64,
     ) -> bool {
+        self.replace_pack_entries_inner(pack_key, replacement, seen_gen, true).is_some()
+    }
+
+    /// Like [`Self::replace_pack_entries_if_current`], returning the exact new quarantine
+    /// generation installed by this replacement so live-suffix callers can preserve provenance
+    /// (review 719 #4435).
+    pub(crate) fn replace_pack_entries_if_current_gen(
+        &self,
+        pack_key: &Arc<str>,
+        replacement: &format::Table,
+        seen_gen: u64,
+    ) -> Option<u64> {
         self.replace_pack_entries_inner(pack_key, replacement, seen_gen, true)
     }
 
@@ -2173,9 +2186,9 @@ impl Cas {
         replacement: &format::Table,
         seen_gen: u64,
         live_pack_verified: bool,
-    ) -> bool {
+    ) -> Option<u64> {
         let mut discovered: Vec<(Digest, Remote)> = Vec::new();
-        let installed_exact = {
+        let (installed_exact, installed_gen) = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
             let mut retired_packs = self.retired_packs.lock().unwrap();
@@ -2189,17 +2202,17 @@ impl Cas {
                         .get(pack_key.as_ref())
                         .is_some_and(|&q_gen| q_gen > seen_gen)
                 {
-                    return false;
+                    return None;
                 }
             } else {
                 // An unverified manifest must never clear an active conflict quarantine or undo a
                 // whole-pack retirement recorded by a 404 (review 652 #4080).
                 if quarantined.keys.contains_key(pack_key.as_ref()) {
-                    return false;
+                    return None;
                 }
                 if retired_packs.peek(pack_key).is_some() {
                     pending.remove(pack_key.as_ref());
-                    return false;
+                    return None;
                 }
             }
             self.apply_replacement_locked(
@@ -2228,7 +2241,7 @@ impl Cas {
                 self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
             }
         }
-        true
+        Some(installed_gen)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2244,14 +2257,14 @@ impl Cas {
         pending: &mut HashSet<Arc<str>>,
         quarantined: &mut ConflictQuarantine,
         discovered: &mut Vec<(Digest, Remote)>,
-    ) -> bool {
+    ) -> (bool, u64) {
         let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
         if live_pack_verified {
             retired_packs.remove(pack_key);
             quarantined.keys.remove(pack_key.as_ref());
         }
         pending.remove(pack_key.as_ref());
-        quarantined.bump_pack(pack_key);
+        let installed_gen = quarantined.bump_pack(pack_key);
         let stale_shas = index.shas_for_pack(pack_key);
         for sha in stale_shas {
             index.edit(&sha, |entry| {
@@ -2332,7 +2345,7 @@ impl Cas {
             // (board 16272, review 669 #4204).
             Self::clear_replaced_retirements_locked(pack_key, &replacement.entries, index, retired);
         }
-        installed_exact
+        (installed_exact, installed_gen)
     }
 
     /// Clears `RetireReason::Replaced` markers in `retired` and `index` for coordinates verified

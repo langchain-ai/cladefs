@@ -7345,11 +7345,21 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_size_unlisted_pack_replacement_invalidates_day_digest() {
     let cluster = Cluster::new();
+    // Use `index_entries: 1024` so `Known::packs` caps at `KNOWN_MIN_ENTRIES` (1024) and 1,100
+    // fillers genuinely evict `key` from `known.packs` (review 719 #4439) while keeping
+    // `blob_old` indexed in `DigestIndex` (evicted separately only when `key` is reconciled).
     let node = cluster.node(
         "same-size",
-        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 1_024,
+            ..settings()
+        },
         false,
     );
+    node.cas.indexed().await;
     let today = format::date(cluster.raw.now());
     let key: Arc<str> =
         Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016397.pack"));
@@ -7402,6 +7412,10 @@ async fn same_size_unlisted_pack_replacement_invalidates_day_digest() {
         .unwrap();
     node.cas.refresher.refresh_manifests().await.unwrap();
     assert!(
+        node.cas.refresher.known_packs_evictions() > 0,
+        "review 719 #4439: test must genuinely evict key from known.packs before same-size overwrite"
+    );
+    assert!(
         node.cas.find_missing(&[digest(&blob_old)], false).await.unwrap().is_empty(),
         "blob_old must still be indexed before same-size overwrite"
     );
@@ -7444,6 +7458,29 @@ async fn same_size_unlisted_pack_replacement_invalidates_day_digest() {
         Ok(&blob_third[..]),
         "board 16397: in-place same-size replacement must index blob_third"
     );
+
+    // 3. Review 719 #4433: corrupt `key` so `refresh_packs()` retires it, then repair `key` in
+    //    place with a valid pack (`blob_repaired`): next `refresh_packs()` must clear whole-pack
+    //    retirement and index `blob_repaired`.
+    cluster.raw.put(&key, b"corrupt-4433".to_vec().into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(node.cas.is_pack_retired(&key), "corrupt pack must be whole-pack retired");
+    let blob_repaired = noise(0x16397_04, 1024);
+    let rec_repaired = format::Record::of(format::sha256(&blob_repaired), &blob_repaired, 0);
+    let table_repaired = Table { entries: vec![(rec_repaired.sha, rec_repaired.stored_at(0))] };
+    let mut pack_repaired = rec_repaired.encode();
+    pack_repaired.extend_from_slice(&table_repaired.encode(pack_repaired.len() as u64));
+    cluster.raw.put(&key, pack_repaired.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        !node.cas.is_pack_retired(&key),
+        "review 719 #4433: repaired pack replacement must clear whole-pack retirement"
+    );
+    assert_eq!(
+        node.get(&blob_repaired).await.as_deref(),
+        Ok(&blob_repaired[..]),
+        "review 719 #4433: repaired pack must become readable after discovery"
+    );
 }
 
 /// Board 16410 (review 714 #4420): a resumed `lookup_evicted` manifest scan (whose per-pack
@@ -7465,6 +7502,10 @@ async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack()
         },
         false,
     );
+    // Synchronize bootstrap on the EMPTY bucket BEFORE writing fixtures so bootstrap cannot
+    // pre-ingest both manifests and mask the resumed-scan check via an existing allowlist
+    // (review 719 #4440).
+    node.cas.indexed().await;
     let today = format::date(cluster.raw.now());
     let pack_key: Arc<str> =
         Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016410.pack"));
@@ -7510,7 +7551,7 @@ async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack()
             &m2,
             format::encode_manifest(&[format::Listed {
                 key: Arc::clone(&pack_key),
-                table: stale_table_ab,
+                table: stale_table_ab.clone(),
             }])
             .into(),
             PutMode::Overwrite,
@@ -7518,11 +7559,16 @@ async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack()
         .await
         .unwrap();
 
-    // Evict `DigestIndex` (cap 1) by writing an unrelated local blob `blob_c`.
-    node.cas.indexed().await;
+    // Buffer an unrelated local blob `blob_c` (index_entries = 1) and confirm neither `A` nor `B`
+    // is indexed or pre-retired before Call 1 (#4440).
     node.put(&[&blob_c]).await;
     assert!(node.cas.index.lock().unwrap().peek(&rec_a.sha).is_none());
     assert!(node.cas.index.lock().unwrap().peek(&rec_b.sha).is_none());
+    let stale_b_remote = Remote { key: Arc::clone(&pack_key), stored: stale_table_ab.entries[1].1 };
+    assert!(
+        !node.cas.is_retired(&rec_b.sha, &stale_b_remote),
+        "review 719 #4440: blob_b must NOT be pre-retired before the resumed scan runs"
+    );
 
     let wanted = HashSet::from([digest(&blob_b)]);
     let empty_exclude = HashSet::new();
@@ -7540,9 +7586,13 @@ async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack()
         remote::lookup_evicted_with_budget(&node.cas, &wanted, &empty_exclude, step_budget).await;
     assert!(found1.is_empty());
     assert!(err1.is_some(), "call 1 must exhaust max_manifests=1 and save cursor");
+    assert!(
+        !node.cas.is_retired(&rec_b.sha, &stale_b_remote),
+        "call 1 must not have reconciled pack_key yet"
+    );
 
     // Call 2 resumes at stale Manifest 2 (`{A, B}`) with an empty `manifest_fps` map: live-pack
-    // verification MUST reject `blob_b` and reconcile `pack_key`.
+    // verification MUST read `pack_key`, reject `blob_b`, and reconcile `pack_key` to live `{A}`.
     let (found2, err2) =
         remote::lookup_evicted_with_budget(&node.cas, &wanted, &empty_exclude, step_budget).await;
     assert!(
@@ -7552,6 +7602,10 @@ async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack()
     assert!(
         err2.is_none(),
         "call 2 should finish cleanly once stale manifest is rejected: {err2:?}"
+    );
+    assert!(
+        node.cas.is_retired(&rec_b.sha, &stale_b_remote),
+        "review 719 #4440: call 2 must have read live pack_key and reconciled its allowlist against blob_b"
     );
 
     // Confirm `put_action` refuses to admit an action depending on missing `blob_b` (which the

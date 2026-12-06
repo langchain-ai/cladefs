@@ -1762,6 +1762,177 @@ fn reclaimable(max_epoch: u64, acked: u64) -> bool {
 /// Fences every WAL segment of `old_active.epoch` in `old_active.bucket`, recovers all commits
 /// past `writer.state().last_commit`, fetches & verifies any `LargeRef` own-extents from the cold
 /// regional bucket, streams recovered cold segment(s) in bounded memory, and atomically switches
+/// Reads an active Fast WAL strictly read-only (zero writes, zero fencing) and applies every
+/// committed record newer than `state.last_commit` onto `state` in memory (board 16190, review
+/// 719 #4429). Returns the highest commit epoch observed across cold + Fast WAL, or
+/// [`bucket_cell::Error::Stale`] if an active segment keeps changing concurrently across retries.
+pub async fn inspect_read_only<F: Bucket>(
+    fast_bucket: &Arc<F>,
+    cell: CellId,
+    old_active: &ActiveWal,
+    keys: &Arc<Ring>,
+    state: &mut bucket_cell::State,
+) -> Result<u64, Failure> {
+    const MAX_STABLE_READS: usize = 4;
+    let old_epoch = old_active.epoch;
+    let mut last_seen_epoch = state.last_commit.map_or(0, epoch_of);
+    let mut seg = old_active.shared.map_or(0, |s| s.start_seg);
+    let mut unstable_retries = 0usize;
+
+    loop {
+        let key = match old_active.shared {
+            Some(shared) => layout::shared_wal(shared.host_incarnation, shared.stream_epoch, seg),
+            None => layout::wal(cell, old_epoch, seg),
+        };
+        let head_meta = bucket::head(&**fast_bucket, &key).await?;
+        let obj_opt = match head_meta {
+            None => None,
+            Some(meta) => {
+                if meta.size > MAX_RECOVERY_WAL_OBJECT_BYTES {
+                    return Err(bucket_cell::Error::Corrupt(format!(
+                        "fast WAL segment {key} size {} exceeds recovery limit \
+                         {MAX_RECOVERY_WAL_OBJECT_BYTES}",
+                        meta.size
+                    ))
+                    .into());
+                }
+                let range = bucket::ByteRange::Bounded(0..meta.size);
+                let bytes = match bucket::get_range(&**fast_bucket, &key, range).await {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) | Err(bucket::Unread::Past(_)) => {
+                        unstable_retries += 1;
+                        if unstable_retries >= MAX_STABLE_READS {
+                            return Err(bucket_cell::Error::Stale.into());
+                        }
+                        continue;
+                    }
+                    Err(bucket::Unread::Refused(refused)) => return Err(refused.into()),
+                };
+                match bucket::head(&**fast_bucket, &key).await? {
+                    Some(after)
+                        if after.version == meta.version
+                            && after.size == meta.size
+                            && bytes.len() as u64 == meta.size =>
+                    {
+                        Some(bucket::Object { meta: after, bytes })
+                    }
+                    _ => {
+                        unstable_retries += 1;
+                        if unstable_retries >= MAX_STABLE_READS {
+                            return Err(bucket_cell::Error::Stale.into());
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        unstable_retries = 0;
+
+        let (seg_commits, done) = if let Some(shared) = old_active.shared {
+            use crate::fast_wal_shared::{SHARED_TOMBSTONE_LEN, SharedTombstone, wire as swire};
+            match obj_opt {
+                None => (Vec::new(), true),
+                Some(obj) if obj.bytes.len() == SHARED_TOMBSTONE_LEN => {
+                    match swire::decode_shared_tombstone(&obj.bytes, shared.host_incarnation, seg)?
+                    {
+                        SharedTombstone::EmptyFence { .. } => (Vec::new(), true),
+                        SharedTombstone::Rolled { .. } => {
+                            seg = seg.checked_add(1).ok_or_else(|| {
+                                bucket_cell::Error::Corrupt(
+                                    "shared fast WAL segment counter overflow".into(),
+                                )
+                            })?;
+                            continue;
+                        }
+                    }
+                }
+                Some(obj) => {
+                    let decoded = swire::decode_shared_segment(
+                        &obj.bytes,
+                        shared.host_incarnation,
+                        shared.stream_epoch,
+                        seg,
+                        cell,
+                        old_epoch,
+                        keys,
+                    )?;
+                    (decoded.commits, !decoded.ended_by_roll)
+                }
+            }
+        } else {
+            match obj_opt {
+                None => (Vec::new(), true),
+                Some(obj) if obj.bytes.len() == TOMBSTONE_LEN => {
+                    match wire::decode_tombstone(&obj.bytes, cell, old_epoch, seg, keys)? {
+                        Tombstone::EmptyFence { .. } => (Vec::new(), true),
+                        Tombstone::Rolled { max_commit_epoch } => {
+                            if max_commit_epoch > last_seen_epoch {
+                                return Err(bucket_cell::Error::Corrupt(format!(
+                                    "fast WAL rolled tombstone on {key} covers commit epoch \
+                                     {max_commit_epoch}, past recovered epoch {last_seen_epoch}"
+                                ))
+                                .into());
+                            }
+                            seg = seg.checked_add(1).ok_or_else(|| {
+                                bucket_cell::Error::Corrupt(
+                                    "fast WAL segment counter overflow".into(),
+                                )
+                            })?;
+                            continue;
+                        }
+                        Tombstone::Swept { .. } => return Err(bucket_cell::Error::Stale.into()),
+                    }
+                }
+                Some(obj) => {
+                    let (_, _, records) =
+                        wire::decode_segment(&obj.bytes, cell, old_epoch, seg, keys)?;
+                    let mut seg_commits = Vec::new();
+                    let mut ended_by_roll = false;
+                    let mut ended_by_fence = false;
+                    for (_, rec) in records {
+                        match rec {
+                            WalRecord::Batch(commits) => seg_commits.extend(commits),
+                            WalRecord::Rolled => ended_by_roll = true,
+                            WalRecord::Fence { .. } => ended_by_fence = true,
+                        }
+                    }
+                    (seg_commits, ended_by_fence || !ended_by_roll)
+                }
+            }
+        };
+
+        for commit in seg_commits {
+            if commit.epoch <= last_seen_epoch {
+                continue;
+            }
+            last_seen_epoch = commit.epoch;
+            let contents = extent_frame::segment::Contents {
+                commits: vec![commit.tag],
+                extents: commit
+                    .inline_extents
+                    .iter()
+                    .map(|(id, bytes)| (*id, 0, bytes.len() as u64))
+                    .collect(),
+                own: commit.large_refs.iter().map(|lr| (lr.sequence, lr.logical_len)).collect(),
+                frees: commit.frees,
+                root: commit.root,
+                next_sequence: commit.next_sequence,
+                capacity: commit.capacity,
+                continued: None,
+                versions: commit.versions,
+            };
+            state.apply_contents(seg, old_epoch, &contents);
+        }
+
+        if done {
+            return Ok(last_seen_epoch);
+        }
+        seg = seg.checked_add(1).ok_or_else(|| {
+            bucket_cell::Error::Corrupt("fast WAL segment counter overflow".into())
+        })?;
+    }
+}
+
 /// `head.fast_wal` to `target_fast_wal` in the same head CAS (`activateAfterFlush`,
 /// `fenceFollowsRoll`).
 pub async fn fence_and_recover<C: Bucket, F: Bucket>(

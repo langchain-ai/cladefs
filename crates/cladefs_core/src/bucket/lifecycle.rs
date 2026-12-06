@@ -755,11 +755,11 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             .await;
         let del_checkpoints = del_events
             .iter()
-            .filter(|ev| ev.kind == "get" && ev.key.contains("/checkpoints/"))
+            .filter(|ev| matches!(ev.kind, "get" | "get-range") && ev.key.contains("/checkpoints/"))
             .count();
         assert_eq!(
             del_checkpoints, 0,
-            "TASK-451: deleting a closed fork must download no checkpoints"
+            "TASK-451: deleting a closed fork must download no checkpoints (get or get-range)"
         );
         assert!(
             del_asked.cost().1 <= 2,
@@ -779,9 +779,12 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         assert_eq!(
             del_unw_events
                 .iter()
-                .filter(|ev| ev.kind == "get" && ev.key.contains("/checkpoints/"))
+                .filter(|ev| {
+                    matches!(ev.kind, "get" | "get-range") && ev.key.contains("/checkpoints/")
+                })
                 .count(),
-            0
+            0,
+            "TASK-451: deleting an unwritten fork must download no checkpoints (get or get-range)"
         );
         assert!(
             del_unw_asked.cost().1 <= 2,
@@ -789,15 +792,20 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             del_unw_asked.cost()
         );
         drop(taken);
-        del_asked.down
+        (del_asked.down, del_unw_asked.down)
     };
 
-    let down_small = measure(64).await;
-    let down_large = measure(512).await;
+    let (written_small, unwritten_small) = measure(64).await;
+    let (written_large, unwritten_large) = measure(512).await;
     assert_eq!(
-        down_small, down_large,
-        "TASK-451: delete download bytes must not grow with base extent count \
-         (64={down_small}, 512={down_large})"
+        written_small, written_large,
+        "TASK-451: written-fork delete download bytes must not grow with base extent count \
+         (64={written_small}, 512={written_large})"
+    );
+    assert_eq!(
+        unwritten_small, unwritten_large,
+        "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
+         (64={unwritten_small}, 512={unwritten_large})"
     );
 }
 

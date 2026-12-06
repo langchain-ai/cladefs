@@ -422,6 +422,8 @@ pub(crate) struct Refresher {
     known_manifests_len: AtomicU64,
     #[cfg(test)]
     known_packs_len: AtomicU64,
+    #[cfg(test)]
+    known_packs_evictions: AtomicU64,
 }
 
 impl Refresher {
@@ -439,6 +441,8 @@ impl Refresher {
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
             known_packs_len: AtomicU64::new(0),
+            #[cfg(test)]
+            known_packs_evictions: AtomicU64::new(0),
         }
     }
 
@@ -451,13 +455,19 @@ impl Refresher {
     }
 
     #[cfg(test)]
-    fn record_known(&self, manifests: usize, packs: usize) {
+    pub(crate) fn known_packs_evictions(&self) -> u64 {
+        self.known_packs_evictions.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn record_known(&self, manifests: usize, packs: usize, pack_evictions: u64) {
         self.known_manifests_len.store(manifests as u64, Ordering::Release);
         self.known_packs_len.store(packs as u64, Ordering::Release);
+        self.known_packs_evictions.store(pack_evictions, Ordering::Release);
     }
 
     #[cfg(not(test))]
-    fn record_known(&self, _manifests: usize, _packs: usize) {}
+    fn record_known(&self, _manifests: usize, _packs: usize, _pack_evictions: u64) {}
 
     /// Records `digest` in the bucket presence filter so evicted negative lookups never skip it.
     pub(crate) fn note_bucket_digest(&self, digest: Digest) {
@@ -1100,10 +1110,24 @@ fn meta_version_hash(meta: &bucket_cell::bucket::Meta) -> Option<u64> {
     ]))
 }
 
+/// Tracks how `Known::packs` learned a pack's table fingerprint (review 719 #4432):
+/// - `Manifest`: learned from a manifest (never certified against a listing's ETag without reading
+///   the live pack suffix).
+/// - `Listed`: verified directly from the bucket pack suffix together with the object metadata
+///   hash observed when reading it (`None` on backends lacking ETag/version, which forces
+///   revalidation rather than skipping).
 #[derive(Clone, Copy, Debug)]
-struct KnownPack {
-    table_fp: Option<[u8; 32]>,
-    meta_hash: Option<u64>,
+enum KnownPack {
+    Manifest(Option<[u8; 32]>),
+    Listed { table_fp: Option<[u8; 32]>, meta_hash: Option<u64> },
+}
+
+impl KnownPack {
+    fn table_fp(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Manifest(fp) | Self::Listed { table_fp: fp, .. } => fp,
+        }
+    }
 }
 
 /// What `cas` read of the bucket's index: bounded caches of recently-polled manifests and packs,
@@ -1172,7 +1196,7 @@ impl Known {
         if let Some(min_pack_day) = min_pack_day {
             self.prune_packs_before(&packs_root, &min_pack_day);
         }
-        cas.refresher.record_known(self.manifests.len(), self.packs.len());
+        cas.refresher.record_known(self.manifests.len(), self.packs.len(), self.packs.evictions());
     }
 }
 
@@ -1290,9 +1314,8 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                     cas.mark_up_manifested(&pack_key, &table);
                                     let known_conflict = cas.is_conflict_quarantined(&pack_key)
                                         || matches!(
-                                            known.packs.peek(&pack_key),
-                                            Some(KnownPack { table_fp: Some(prev), .. })
-                                                if *prev != fp
+                                            known.packs.peek(&pack_key).and_then(|kp| kp.table_fp()),
+                                            Some(prev) if prev != fp
                                         );
                                     // Always validate against the live `DigestIndex` fingerprint
                                     // atomically with table installation (review 705 #4376).
@@ -1319,10 +1342,7 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                                 ) {
                                                     known.packs.insert(
                                                         pack_key,
-                                                        KnownPack {
-                                                            table_fp: Some(actual_fp),
-                                                            meta_hash: None,
-                                                        },
+                                                        KnownPack::Manifest(Some(actual_fp)),
                                                     );
                                                 } else {
                                                     first_err.get_or_insert_with(|| {
@@ -1338,10 +1358,7 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                                 if cas.retire_pack_if_current(&pack_key, q_gen) {
                                                     known.packs.insert(
                                                         pack_key,
-                                                        KnownPack {
-                                                            table_fp: None,
-                                                            meta_hash: None,
-                                                        },
+                                                        KnownPack::Manifest(None),
                                                     );
                                                 } else {
                                                     first_err.get_or_insert_with(|| {
@@ -1358,13 +1375,12 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                                 manifest_ok = false;
                                             }
                                         }
-                                    } else {
-                                        let meta_hash =
-                                            known.packs.peek(&pack_key).and_then(|kp| kp.meta_hash);
-                                        known.packs.insert(
-                                            pack_key,
-                                            KnownPack { table_fp: Some(fp), meta_hash },
-                                        );
+                                    } else if !matches!(
+                                        known.packs.peek(&pack_key),
+                                        Some(KnownPack::Listed { table_fp: Some(prev), .. })
+                                            if *prev == fp
+                                    ) {
+                                        known.packs.insert(pack_key, KnownPack::Manifest(Some(fp)));
                                     }
                                 }
                                 if manifest_ok {
@@ -1430,9 +1446,7 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
             Ok(StableTable::Present { table: actual, .. }) => {
                 let actual_fp = table_fingerprint(&actual);
                 if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
-                    known
-                        .packs
-                        .insert(key, KnownPack { table_fp: Some(actual_fp), meta_hash: None });
+                    known.packs.insert(key, KnownPack::Manifest(Some(actual_fp)));
                     learned = learned.saturating_add(1);
                 } else {
                     first_err.get_or_insert_with(|| {
@@ -1442,7 +1456,7 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
             }
             Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
                 if cas.retire_pack_if_current(&key, q_gen) {
-                    known.packs.insert(key, KnownPack { table_fp: None, meta_hash: None });
+                    known.packs.insert(key, KnownPack::Manifest(None));
                 } else {
                     first_err.get_or_insert_with(|| {
                         format!("retire of quarantined {key} superseded by newer quarantine")
@@ -1485,7 +1499,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             .list_delimited(prefix, page)
             .await
             .map_err(|err| format!("listing {prefix}: {err}"))?;
-        let mut unlisted: Vec<(Arc<str>, u64, Option<u64>)> = Vec::new();
+        let mut unlisted: Vec<(Arc<str>, u64, Option<u64>, bool)> = Vec::new();
         for meta in listing.objects {
             if format::is_pack_key(&meta.key, &packs_root) {
                 digest.push(&meta);
@@ -1498,42 +1512,41 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                     skipped_pending = true;
                 } else {
                     match known.packs.peek(&key).copied() {
-                        None => unlisted.push((key, meta.size, meta_hash)),
-                        Some(KnownPack { meta_hash: Some(prev), .. })
-                            if meta_hash != Some(prev) =>
+                        None => unlisted.push((key, meta.size, meta_hash, false)),
+                        // Re-read any listed pack whose object version changed in place, or when
+                        // the backend cannot supply an ETag/version (board 16397, review 719
+                        // #4432). Never stamp an unverified listing ETag onto a `Manifest` entry.
+                        Some(KnownPack::Listed { table_fp, meta_hash: prev })
+                            if prev.is_none() || meta_hash != prev =>
                         {
-                            // Object metadata (ETag/version/size/mtime) changed in place while
-                            // cached in `known.packs`: re-read and reconcile (board 16397).
-                            unlisted.push((key, meta.size, meta_hash));
+                            let repaired_retired =
+                                table_fp.is_none() && prev.is_some() && meta_hash != prev;
+                            unlisted.push((key, meta.size, meta_hash, repaired_retired));
                         }
-                        Some(KnownPack { table_fp, meta_hash: None }) => {
-                            if meta_hash.is_some() {
-                                known.packs.insert(key, KnownPack { table_fp, meta_hash });
-                            }
-                        }
-                        Some(KnownPack { meta_hash: Some(_), .. }) => {}
+                        Some(KnownPack::Listed { .. } | KnownPack::Manifest(_)) => {}
                     }
                 }
             }
         }
         if !unlisted.is_empty() {
             let mut reads = futures::stream::iter(unlisted)
-                .map(|(key, size, meta_hash)| async move {
+                .map(|(key, size, meta_hash, repaired_retired)| async move {
                     let table = read_table(cas, &key, size).await;
-                    (key, meta_hash, table)
+                    (key, meta_hash, repaired_retired, table)
                 })
                 .buffer_unordered(READS_AT_ONCE);
-            while let Some((key, meta_hash, table)) = reads.next().await {
+            while let Some((key, meta_hash, repaired_retired, table)) = reads.next().await {
                 match table {
                     Ok(table) => {
                         let fp = table_fingerprint(&table);
-                        if matches!(learn(cas, &key, table, fp), super::LearnOutcome::Conflict) {
-                            // A pack whose fingerprint was evicted from `known.packs` (or whose
-                            // object version changed in place) was replaced while stale
-                            // coordinates remain indexed (or a concurrent upload pinned a
-                            // different fingerprint): quarantine and reconcile against the live
-                            // bucket pack instead of leaving stale digests indexed (board 16219,
-                            // review 705 #4376, board 16397).
+                        // Reconcile via generation-checked live read when a previously-retired
+                        // pack was replaced in place with a new object version (review 719 #4433)
+                        // or when `learn` detects a fingerprint conflict against indexed entries /
+                        // waiting actions (board 16219, review 705 #4376, board 16397). Never
+                        // un-retire an unchanged retired pack whose object version did not change.
+                        let needs_reconcile = (repaired_retired && cas.is_pack_retired(&key))
+                            || matches!(learn(cas, &key, table, fp), super::LearnOutcome::Conflict);
+                        if needs_reconcile {
                             let q_gen = cas.quarantine_pack(&key);
                             match read_table_stable(cas, &key).await {
                                 Ok(StableTable::Present { table: actual, .. }) => {
@@ -1541,7 +1554,10 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                     if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
                                         known.packs.insert(
                                             key,
-                                            KnownPack { table_fp: Some(actual_fp), meta_hash },
+                                            KnownPack::Listed {
+                                                table_fp: Some(actual_fp),
+                                                meta_hash,
+                                            },
                                         );
                                         learned += 1;
                                     } else {
@@ -1554,9 +1570,10 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 }
                                 Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
                                     if cas.retire_pack_if_current(&key, q_gen) {
-                                        known
-                                            .packs
-                                            .insert(key, KnownPack { table_fp: None, meta_hash });
+                                        known.packs.insert(
+                                            key,
+                                            KnownPack::Listed { table_fp: None, meta_hash },
+                                        );
                                     } else {
                                         first_err.get_or_insert_with(|| {
                                             format!(
@@ -1569,8 +1586,16 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                     first_err.get_or_insert(err);
                                 }
                             }
+                        } else if cas.is_pack_retired(&key) {
+                            // Record the retired object's metadata hash so a subsequent in-place
+                            // replacement with a new ETag/version triggers reconciliation (#4433).
+                            known
+                                .packs
+                                .insert(key, KnownPack::Listed { table_fp: None, meta_hash });
                         } else {
-                            known.packs.insert(key, KnownPack { table_fp: Some(fp), meta_hash });
+                            known
+                                .packs
+                                .insert(key, KnownPack::Listed { table_fp: Some(fp), meta_hash });
                             learned += 1;
                         }
                     }
@@ -1588,7 +1613,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
                                     known.packs.insert(
                                         key,
-                                        KnownPack { table_fp: Some(actual_fp), meta_hash },
+                                        KnownPack::Listed { table_fp: Some(actual_fp), meta_hash },
                                     );
                                     learned += 1;
                                 } else {
@@ -1599,9 +1624,10 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                             }
                             Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
                                 if cas.retire_pack_if_current(&key, q_gen) {
-                                    known
-                                        .packs
-                                        .insert(key, KnownPack { table_fp: None, meta_hash });
+                                    known.packs.insert(
+                                        key,
+                                        KnownPack::Listed { table_fp: None, meta_hash },
+                                    );
                                 } else {
                                     first_err.get_or_insert_with(|| {
                                         format!("retire of {key} superseded by newer quarantine")
@@ -1907,7 +1933,11 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
         advance_covered_day(&mut known.manifests_covered_day, started_day);
         known.prune_covered(cas);
     } else {
-        cas.refresher.record_known(known.manifests.len(), known.packs.len());
+        cas.refresher.record_known(
+            known.manifests.len(),
+            known.packs.len(),
+            known.packs.evictions(),
+        );
     }
     (learned, first_err)
 }
@@ -2551,7 +2581,18 @@ async fn lookup_evicted_inner(
                             .buffered(MANIFEST_READS_AT_ONCE);
                         let mut batch_io_err = false;
                         let mut batch_timed_out = false;
+                        let mut last_completed_key: Option<String> = None;
+                        let mut verified_packs = 0usize;
+                        let max_verify_packs = if budget.max_packs > 0 {
+                            budget.max_packs
+                        } else {
+                            budget.max_manifests.max(1)
+                        };
                         while let Some((key, res)) = reads.next().await {
+                            if batch_io_err || batch_timed_out {
+                                break;
+                            }
+                            let mut manifest_completed = true;
                             match res {
                                 Ok(Some(bytes)) => {
                                     match format::decode_manifest(&bytes, &cas.settings.packs()) {
@@ -2632,18 +2673,33 @@ async fn lookup_evicted_inner(
                                                     continue;
                                                 }
                                                 // Verify any manifest candidate against the live
-                                                // bucket pack before trusting it in `found`, so a
-                                                // resumed scan whose per-pack `manifest_fps` map
-                                                // started empty (or a lone stale manifest) can
-                                                // never publish a missing action output (board
-                                                // 16410, review 714 #4420).
-                                                let verify_left = remaining_until(scan_deadline);
+                                                // bucket pack before trusting it in `found`, under
+                                                // Phase 1's time and pack budgets, so a resumed
+                                                // scan whose `manifest_fps` map started empty (or
+                                                // a lone stale manifest) can never publish a
+                                                // missing action output (board 16410, review 714
+                                                // #4420, review 719 #4434–#4436).
+                                                if verified_packs >= max_verify_packs
+                                                    || (budget.max_packs > 0
+                                                        && packs_read >= budget.max_packs)
+                                                {
+                                                    batch_timed_out = true;
+                                                    phase1_exhausted = true;
+                                                    manifest_completed = false;
+                                                    break;
+                                                }
+                                                let verify_left = remaining_until(phase1_deadline);
                                                 if verify_left.is_zero() {
                                                     batch_timed_out = true;
                                                     phase1_exhausted = true;
+                                                    manifest_completed = false;
                                                     break;
                                                 }
-                                                match tokio::time::timeout(
+                                                verified_packs += 1;
+                                                if budget.max_packs > 0 {
+                                                    packs_read += 1;
+                                                }
+                                                let needs_reconcile = match tokio::time::timeout(
                                                     verify_left,
                                                     read_table_stable(cas, &pack_key),
                                                 )
@@ -2652,65 +2708,96 @@ async fn lookup_evicted_inner(
                                                     Ok(Ok(StableTable::Present {
                                                         table: live_table,
                                                         ..
-                                                    })) => {
-                                                        let live_fp =
-                                                            table_fingerprint(&live_table);
-                                                        if live_fp == fp {
-                                                            if seen_packs.len()
-                                                                < budget.max_seen_packs
-                                                                && !cas.is_replaced_reject_all(
-                                                                    &pack_key,
-                                                                )
+                                                    })) if table_fingerprint(&live_table) == fp => {
+                                                        if seen_packs.len() < budget.max_seen_packs
+                                                            && !cas
+                                                                .is_replaced_reject_all(&pack_key)
+                                                        {
+                                                            seen_packs
+                                                                .insert(Arc::clone(&pack_key));
+                                                        }
+                                                        for (sha, stored) in live_table.entries {
+                                                            let digest = Digest {
+                                                                sha,
+                                                                size: stored.raw_len,
+                                                            };
+                                                            if wanted.contains(&digest)
+                                                                && !found.contains_key(&digest)
                                                             {
-                                                                seen_packs
-                                                                    .insert(Arc::clone(&pack_key));
-                                                            }
-                                                            for (sha, stored) in live_table.entries
-                                                            {
-                                                                let digest = Digest {
-                                                                    sha,
-                                                                    size: stored.raw_len,
+                                                                let remote = Remote {
+                                                                    key: Arc::clone(&pack_key),
+                                                                    stored,
                                                                 };
-                                                                if wanted.contains(&digest)
-                                                                    && !found.contains_key(&digest)
-                                                                {
-                                                                    let remote = Remote {
-                                                                        key: Arc::clone(&pack_key),
-                                                                        stored,
-                                                                    };
-                                                                    if acceptable(&sha, &remote) {
-                                                                        found.insert(
-                                                                            digest,
-                                                                            (remote, None),
-                                                                        );
-                                                                    }
+                                                                if acceptable(&sha, &remote) {
+                                                                    found.insert(
+                                                                        digest,
+                                                                        (remote, None),
+                                                                    );
                                                                 }
                                                             }
-                                                        } else {
-                                                            if manifest_fps.len()
-                                                                < budget.max_seen_packs
-                                                                || manifest_fps
-                                                                    .contains_key(&pack_key)
+                                                        }
+                                                        false
+                                                    }
+                                                    Ok(Ok(
+                                                        StableTable::Present { .. }
+                                                        | StableTable::NotFound
+                                                        | StableTable::Corrupt(_),
+                                                    )) => true,
+                                                    Ok(Err(err)) => {
+                                                        batch_io_err = true;
+                                                        p1_io_err = true;
+                                                        manifest_completed = false;
+                                                        first_err.get_or_insert(err);
+                                                        break;
+                                                    }
+                                                    Err(_) => {
+                                                        batch_timed_out = true;
+                                                        phase1_exhausted = true;
+                                                        manifest_completed = false;
+                                                        break;
+                                                    }
+                                                };
+                                                if needs_reconcile {
+                                                    if manifest_fps.len() < budget.max_seen_packs
+                                                        || manifest_fps.contains_key(&pack_key)
+                                                    {
+                                                        manifest_fps
+                                                            .insert(Arc::clone(&pack_key), None);
+                                                    }
+                                                    seen_packs.remove(&pack_key);
+                                                    found.retain(|_, (remote, _)| {
+                                                        remote.key.as_ref() != pack_key.as_ref()
+                                                    });
+                                                    // Quarantine BEFORE re-reading so an older
+                                                    // read can never overwrite a newer
+                                                    // reconciliation, and preserve the installed
+                                                    // generation as live-suffix provenance (review
+                                                    // 719 #4434, #4435).
+                                                    let q_gen = cas.quarantine_pack(&pack_key);
+                                                    let reconcile_left =
+                                                        remaining_until(phase1_deadline);
+                                                    if reconcile_left.is_zero() {
+                                                        batch_timed_out = true;
+                                                        phase1_exhausted = true;
+                                                        manifest_completed = false;
+                                                        break;
+                                                    }
+                                                    match tokio::time::timeout(
+                                                        reconcile_left,
+                                                        read_table_stable(cas, &pack_key),
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(Ok(StableTable::Present {
+                                                            table: actual,
+                                                            ..
+                                                        })) => {
+                                                            if let Some(installed_gen) = cas
+                                                                .replace_pack_entries_if_current_gen(
+                                                                    &pack_key, &actual, q_gen,
+                                                                )
                                                             {
-                                                                manifest_fps.insert(
-                                                                    Arc::clone(&pack_key),
-                                                                    None,
-                                                                );
-                                                            }
-                                                            seen_packs.remove(&pack_key);
-                                                            found.retain(|_, (remote, _)| {
-                                                                remote.key.as_ref()
-                                                                    != pack_key.as_ref()
-                                                            });
-                                                            let q_gen =
-                                                                cas.quarantine_pack(&pack_key);
-                                                            if cas.replace_pack_entries_if_current(
-                                                                &pack_key,
-                                                                &live_table,
-                                                                q_gen,
-                                                            ) {
-                                                                for (sha, stored) in
-                                                                    live_table.entries
+                                                                for (sha, stored) in actual.entries
                                                                 {
                                                                     let digest = Digest {
                                                                         sha,
@@ -2738,46 +2825,39 @@ async fn lookup_evicted_inner(
                                                                         {
                                                                             found.insert(
                                                                                 digest,
-                                                                                (remote, None),
+                                                                                (
+                                                                                    remote,
+                                                                                    Some(
+                                                                                        installed_gen,
+                                                                                    ),
+                                                                                ),
                                                                             );
                                                                         }
                                                                     }
                                                                 }
                                                             }
                                                         }
-                                                    }
-                                                    Ok(Ok(
-                                                        StableTable::NotFound
-                                                        | StableTable::Corrupt(_),
-                                                    )) => {
-                                                        if manifest_fps.len()
-                                                            < budget.max_seen_packs
-                                                            || manifest_fps.contains_key(&pack_key)
-                                                        {
-                                                            manifest_fps.insert(
-                                                                Arc::clone(&pack_key),
-                                                                None,
+                                                        Ok(Ok(
+                                                            StableTable::NotFound
+                                                            | StableTable::Corrupt(_),
+                                                        )) => {
+                                                            let _ = cas.retire_pack_if_current(
+                                                                &pack_key, q_gen,
                                                             );
                                                         }
-                                                        seen_packs.remove(&pack_key);
-                                                        found.retain(|_, (remote, _)| {
-                                                            remote.key.as_ref() != pack_key.as_ref()
-                                                        });
-                                                        let q_gen = cas.quarantine_pack(&pack_key);
-                                                        let _ = cas.retire_pack_if_current(
-                                                            &pack_key, q_gen,
-                                                        );
-                                                    }
-                                                    Ok(Err(err)) => {
-                                                        batch_io_err = true;
-                                                        p1_io_err = true;
-                                                        first_err.get_or_insert(err);
-                                                        break;
-                                                    }
-                                                    Err(_) => {
-                                                        batch_timed_out = true;
-                                                        phase1_exhausted = true;
-                                                        break;
+                                                        Ok(Err(err)) => {
+                                                            batch_io_err = true;
+                                                            p1_io_err = true;
+                                                            manifest_completed = false;
+                                                            first_err.get_or_insert(err);
+                                                            break;
+                                                        }
+                                                        Err(_) => {
+                                                            batch_timed_out = true;
+                                                            phase1_exhausted = true;
+                                                            manifest_completed = false;
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2796,19 +2876,21 @@ async fn lookup_evicted_inner(
                                 Err(Unread::TimedOut(_)) => {
                                     batch_timed_out = true;
                                     phase1_exhausted = true;
+                                    manifest_completed = false;
                                 }
                                 Err(Unread::Unavailable(err)) => {
                                     batch_io_err = true;
                                     p1_io_err = true;
+                                    manifest_completed = false;
                                     first_err.get_or_insert(err);
                                 }
                             }
+                            if manifest_completed && !batch_io_err && !batch_timed_out {
+                                last_completed_key = Some(key);
+                            }
                         }
-                        if batch_io_err || batch_timed_out {
-                            break 'manifest_days;
-                        }
-                        if !reversed_single_batch && let Some(last_key) = batch.last() {
-                            after_key = Some(last_key.clone());
+                        if !reversed_single_batch && let Some(done_key) = last_completed_key {
+                            after_key = Some(done_key);
                             covered_key = covered_key.max(after_key.clone());
                             p1_end = p1_end.max(PhaseProgress::At {
                                 day: day_prefix.clone(),
@@ -2817,6 +2899,9 @@ async fn lookup_evicted_inner(
                                 page_token: page_token.clone(),
                                 after_key: after_key.clone(),
                             });
+                        }
+                        if batch_io_err || batch_timed_out {
+                            break 'manifest_days;
                         }
                     }
                     if found.len() == wanted.len() || truncated {

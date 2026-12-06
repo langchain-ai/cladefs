@@ -3510,6 +3510,9 @@ pub(super) struct CellState {
     pub committed: u64,
     /// What its uploader has done and has left to do, if its commits upload now.
     pub upload: Option<local_cell::upload::UploadStatus>,
+    /// Cold/Fast-WAL durability metadata observed during read-only closed-cell inspection when no
+    /// live uploader is running on this host (board 16190, review 719 #4430).
+    pub durable: Option<local_cell::upload::InspectedDurability>,
     /// Whether this cell is a host-local ephemeral cell (doc-25).
     pub ephemeral: bool,
     /// The fencing token of this host's placement of it, open or not ([`placement_token`]): none
@@ -3555,6 +3558,7 @@ fn state_of(
         open,
         committed: open_cell.committed()?,
         upload: open_cell.upload_status()?,
+        durable: open_cell.inspected_durability().cloned(),
         ephemeral,
         placement: (!ephemeral).then(|| placement_token_on(daemon, path)).transpose()?,
         disk: Charged::of(open_cell),

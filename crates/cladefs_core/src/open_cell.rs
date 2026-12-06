@@ -243,8 +243,9 @@ pub struct OpenCell {
     uploader: Option<local_cell::upload::Uploader<HostDir>>,
     /// Opened read-only for metadata inspection without taking the bucket head (board 16190).
     read_only: bool,
-    /// Snapshot upload status populated by [`Opening::read_only`] when no uploader is running.
-    inspected_upload: Option<local_cell::upload::UploadStatus>,
+    /// Read-only cold/Fast-WAL durability metadata populated by [`Opening::read_only`] when no
+    /// live uploader is running (board 16190, review 719 #4430).
+    inspected_durability: Option<local_cell::upload::InspectedDurability>,
     /// cladefs: of an ephemeral cell's open cell, its keys held among the host's while it is open,
     /// as an uploader holds a bucket cell's (doc-25, TASK-698.7).
     keys: Option<bucket_cell::keys::RingHold>,
@@ -1580,7 +1581,13 @@ impl OpenCell {
             }
             return uploader.status().map(Some).map_err(upload_errno);
         }
-        Ok(self.inspected_upload.clone())
+        Ok(None)
+    }
+
+    /// Cold/Fast-WAL durability metadata observed during read-only inspection when no live
+    /// uploader is running on this host (board 16190, review 719 #4430).
+    pub fn inspected_durability(&self) -> Option<&local_cell::upload::InspectedDurability> {
+        self.inspected_durability.as_ref()
     }
 
     /// cladefs: waits until every commit ordered so far is uploaded, as before
