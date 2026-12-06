@@ -709,7 +709,13 @@ fn fast_wals() -> Profile {
 
 // 746552858810797012: a crash tore a framed file its cache had renamed its segment's unsynced,
 // its raw file and log gone: refused as another build's frame (board 16487).
-test_holds!(fast_wal_commits_survive_takes_crashes_and_lost_hosts, fast_wals, [746552858810797012]);
+// 2969898842696733575: a pass over one cell leaving it to a later pass, a take landing between its
+// reads of the record, taken for a violation (boards 16513, 16567).
+test_holds!(
+    fast_wal_commits_survive_takes_crashes_and_lost_hosts,
+    fast_wals,
+    [746552858810797012, 2969898842696733575]
+);
 
 /// cladefs: [`fast_wals`] with writers taken over while their appends are in flight, and their
 /// hosts lost: what doc-29's fencing is for. Half the takeovers hold the creates of segments the
