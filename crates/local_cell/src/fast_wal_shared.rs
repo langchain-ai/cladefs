@@ -2546,6 +2546,7 @@ impl SharedFastWalDriver {
         let mut transient_failures = 0u32;
         let mut in_progress = 0u32;
         loop {
+            fail::fail_point!("fast_wal::shared_append");
             match self.fast_bucket.append(&key, start_offset, payload.clone()).await {
                 Ok(new_len) => {
                     let rtt = started.elapsed();

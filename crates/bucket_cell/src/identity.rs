@@ -342,6 +342,16 @@ async fn recorded(
     }
 }
 
+/// Returns `version + 1` if it remains a decodable registry version (`< u64::MAX`, as
+/// [`parse_registry`] rejects `u64::MAX`; review 694 #4330).
+#[cfg(feature = "full")]
+fn next_registry_version(version: u64) -> Result<u64, Error> {
+    version
+        .checked_add(1)
+        .filter(|&next| next < u64::MAX)
+        .ok_or_else(|| Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS)))
+}
+
 /// Makes `bucket`'s registry follow its root identity `identity`: one made with `details` if it
 /// has none, or a registry whose root entry records another ID (including after a mixed-version
 /// `add-bucket` appended a member before `follow` ran; board 16303, review 675 #4250) updated to
@@ -377,9 +387,7 @@ async fn follow(
                 );
                 let mut changed = registry.clone();
                 changed.format = write_format;
-                changed.version = changed.version.checked_add(1).ok_or_else(|| {
-                    Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
-                })?;
+                changed.version = next_registry_version(changed.version)?;
                 for entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
                     entry.id = identity.id;
                 }
@@ -512,9 +520,7 @@ pub async fn add_with<E: From<Error>>(
         let entry = Entry { number, id: root.random_u64(), details };
         let mut changed = registry.clone();
         changed.format = layout::format_for_storage(root_gates.storage);
-        changed.version = changed.version.checked_add(1).ok_or_else(|| {
-            Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
-        })?;
+        changed.version = next_registry_version(changed.version)?;
         for root_entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
             root_entry.id = ours.id;
             root_entry.details = std::mem::take(&mut root_entry.details).filled(root_details);
@@ -590,9 +596,7 @@ pub async fn record_master_key(
         }
         let mut changed = registry.clone();
         changed.format = write_format;
-        changed.version = changed.version.checked_add(1).ok_or_else(|| {
-            Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
-        })?;
+        changed.version = next_registry_version(changed.version)?;
         for entry in changed.buckets.iter_mut().filter(|entry| entry.number == number) {
             entry.details.master_key_id = Some(master_key_id.to_owned());
         }
@@ -1062,6 +1066,26 @@ mod tests {
                     "spread silently skipped replica after registry version wrapped to 0"
                 );
             }
+
+            // Review 694 #4330: a readable registry at `u64::MAX - 1` must also refuse to advance
+            // to `u64::MAX`, which `parse_registry` rejects as corrupt.
+            let near_max = memory();
+            format(&near_max, &Details::default()).await.unwrap();
+            let (mut reg2, ver2) = registry_versioned(&near_max).await.unwrap().unwrap();
+            reg2.version = u64::MAX - 1;
+            bucket::update(&near_max, layout::BUCKETS, layout::encode(&reg2), &ver2).await.unwrap();
+            let err = add(&near_max, &Details::default(), &memory(), at("memory:///max", "east"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "advancing u64::MAX - 1 to undecodable u64::MAX must fail Corrupt, got {err:?}"
+            );
+            assert_eq!(
+                registry(&near_max).await.unwrap().unwrap().version,
+                u64::MAX - 1,
+                "registry must remain readable at u64::MAX - 1"
+            );
         });
     }
 

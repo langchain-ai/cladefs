@@ -1416,24 +1416,73 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     let zero_rep = CellId { tenant: made3.tenant, id: made3.cell };
     let cell3 = bucket_cell::layout::CellId { tenant: made3.tenant, id: made3.cell };
     let vm3 = daemon2.open(zero_rep);
-    // Hold back cold uploads while `vm3.commit_ordered` runs so `FSYNC_LEVEL_FAST_WAL` cannot
-    // race ahead via cold acknowledgement (board 16281, review 693 #4326).
-    struct PauseColdUpload;
-    impl Drop for PauseColdUpload {
+    // Hold back cold uploads AND gate the shared fast WAL append while `vm3.commit_ordered` runs
+    // so `FSYNC_LEVEL_FAST_WAL` cannot finish via cold acknowledgement and we prove the commit
+    // reply stays pending until the shared fast WAL append completes (board 16281, review 693
+    // #4326, review 694 #4329).
+    let append_gate =
+        std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct FastWalTestGuards {
+        append_gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl Drop for FastWalTestGuards {
         fn drop(&mut self) {
+            let (lock, cvar) = &*self.append_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+            fail::remove("fast_wal::shared_append");
             fail::remove("upload::turn");
         }
     }
     fail::cfg("upload::turn", "pause").unwrap();
-    let cold_pause = PauseColdUpload;
+    let (append_hit_tx, append_hit_rx) = std::sync::mpsc::channel();
+    let append_hit_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let gate = std::sync::Arc::clone(&append_gate);
+        let hit_once = std::sync::Arc::clone(&append_hit_once);
+        fail::cfg_callback("fast_wal::shared_append", move || {
+            if !hit_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let _ = append_hit_tx.send(());
+                let (lock, cvar) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }
+        })
+        .unwrap();
+    }
+    let test_guards = FastWalTestGuards { append_gate: std::sync::Arc::clone(&append_gate) };
 
     let extent = cladefs::ExtentId { cell: vm3.cell(), sequence: 1 };
     let data = pattern(2);
     vm3.write(extent, 0, &[cladefs::VolatileSlice::from(&data[..])]).unwrap();
-    vm3.commit_ordered(Some(b"zero-rep-fw")).unwrap();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    let commit_thread = std::thread::spawn(move || {
+        let res = vm3.commit_ordered(Some(b"zero-rep-fw"));
+        let _ = commit_tx.send(());
+        (vm3, res)
+    });
+    append_hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit_ordered must trigger a shared fast WAL append");
+    assert!(
+        commit_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "FSYNC_LEVEL_FAST_WAL commit_ordered must stay pending until shared fast WAL append lands"
+    );
+    {
+        let (lock, cvar) = &*append_gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    commit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("commit_ordered must complete promptly once shared fast WAL append is released");
+    let (vm3, commit_res) = commit_thread.join().unwrap();
+    commit_res.unwrap();
 
-    // Snapshot BOTH the cold bucket (still missing `zero-rep-fw` because cold upload is paused)
-    // and the shared fast WAL bucket BEFORE releasing cold uploads or closing `vm3`.
+    // Snapshot the shared fast WAL bucket FIRST and the cold bucket SECOND (still missing
+    // `zero-rep-fw` because cold upload is paused) BEFORE releasing cold uploads or closing `vm3`.
     fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
         std::fs::create_dir_all(dst).unwrap();
         for entry in std::fs::read_dir(src).unwrap() {
@@ -1447,10 +1496,10 @@ fn cells_are_made_fast_wal_through_the_control_api() {
             }
         }
     }
-    let cold_snap = dir.path().join("cold-snap");
     let wal_snap = dir.path().join("wal-snap");
-    copy_tree(&cold_dir, &cold_snap);
+    let cold_snap = dir.path().join("cold-snap");
     copy_tree(&fast_wal_dir, &wal_snap);
+    copy_tree(&cold_dir, &cold_snap);
 
     // Prove cold storage had NOT acknowledged `zero-rep-fw` when `commit_ordered` returned.
     let cold_snap_url = format!("file://{}", cold_snap.display());
@@ -1502,7 +1551,7 @@ fn cells_are_made_fast_wal_through_the_control_api() {
         "shared fast WAL snapshot {snap_segments:?} must hold a CFWAL002 header + committed record"
     );
 
-    drop(cold_pause);
+    drop(test_guards);
     let stat3 = daemon2.stat(zero_rep).unwrap();
     assert!(stat3.fast_wal);
     assert_eq!(stat3.fsync(), FsyncLevel::FastWal);
