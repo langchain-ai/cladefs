@@ -53,6 +53,7 @@ mod tests;
 
 pub use crate::fast_wal::{FastWalConfig, FastWalOpener, FastWalStatus};
 
+use crate::takings::Unborn;
 use crate::{Dir, DirHold, File, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::Budget;
@@ -714,6 +715,38 @@ pub enum First {
     /// epoch 1, and creates (doc-33, "Cells made off the bucket path"): at the Ordered level in the
     /// background, before anything of the cell is uploaded; at the Fast WAL level before it opens.
     Root { owner: u64 },
+    /// In no bucket yet: the child of a fork of a version this host holds open, which the opening
+    /// opens on the version's state as the host holds it, its head as planned, being made and
+    /// claimed at epoch 1, and whose fork's protocol it runs in the background, before anything of
+    /// the cell is uploaded (doc-33, the spec's `"localFork"`; [`Uploader::local_fork`]).
+    Fork(Box<LocalFork>),
+}
+
+/// cladefs: a fork of the version an uploader's cell is at, to a child made on this host, as its
+/// child's opening makes it ([`First::Fork`], board 16305): what the version's uploader holds of
+/// the version, which the child opens on with no request, and gives the child's head.
+pub struct LocalFork {
+    child: Child,
+    version: u64,
+    origin: Origin,
+    /// The cell's state at the version, decoded, which the child inherits.
+    state: Arc<bucket_cell::State>,
+    /// The ring the version's checkpoint is sealed under, its cell's keys.
+    sealing: Arc<Ring>,
+    /// Whether the version's checkpoint is known to be in the bucket (board 15702).
+    checkpointed: bool,
+    /// What the child's head is given: its KEK, its DEK, the keys it inherits.
+    inheriting: keys::Inheriting,
+    /// What the version's uploader does once the fork is made: its checkpoint known made, the
+    /// child's mirror wanted.
+    made: Box<dyn FnOnce() + Send>,
+}
+
+impl LocalFork {
+    /// The child it makes.
+    pub fn child(&self) -> Child {
+        self.child
+    }
 }
 
 /// Like [`open_with_head_cancellable`], the cell's head found as `first` says (board 16305).
@@ -1113,6 +1146,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// cladefs: whether its cell, made here, opened before its head was created, which its writer
     /// waits for (board 16305): until it holds the head, or failed to.
     unborn: std::sync::atomic::AtomicBool,
+    /// cladefs: of a local fork's child opened before its head was made, its version and keys, as
+    /// its writer will say once it holds the head ([`Uploader::forked_from`], board 16305).
+    unborn_fork: std::sync::OnceLock<Forked>,
     /// cladefs: the version the cell is at, if it is one (TASK-476).
     at_version: std::sync::OnceLock<AtVersion>,
     progress: Mutex<Progress>,
@@ -1468,7 +1504,15 @@ impl<D: Dir> Uploader<D> {
         &self,
         epoch: u64,
     ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
-        self.awaiting(self.waiting_uploaded(epoch))
+        let uploaded = self.awaiting(self.waiting_uploaded(epoch));
+        let shared = self.shared.clone();
+        async move {
+            // cladefs: a cell made here is in the bucket once its head is made (board 16305): a
+            // sync of it before, with nothing to upload, waits for that too, so that a cell told
+            // synced another host takes.
+            shared.born_writer().await?;
+            uploaded.await
+        }
     }
 
     /// What waiting for the commits up to `epoch` uploaded waits for, if they aren't, their
@@ -1633,6 +1677,36 @@ impl<D: Dir> Uploader<D> {
         inheriting.made();
         mirror_wanted(&self.shared.spawn, &self.bucket, child.cell, at.origin);
         Ok(())
+    }
+
+    /// cladefs: a fork of the version the cell is at to `child`, made on this host, its child's
+    /// opening's to make ([`First::Fork`], board 16305, doc-33 "Cells made off the bucket path"):
+    /// what the child opens on, the version's state as this host holds it, with no request, and
+    /// what its head is given ([`Uploader::inheriting`]). Refused, as a fork is, before anything is
+    /// made.
+    pub async fn local_fork(&self, child: Child) -> Result<LocalFork, Failure> {
+        failing!("upload::forked");
+        let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
+        let inheriting = self.inheriting(child).await?;
+        let sealing = at.sealing.lock().unwrap().clone();
+        let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
+        let (shared, bucket, origin) = (self.shared.clone(), self.bucket.clone(), at.origin);
+        let made = Box::new(move || {
+            if let Some(at) = shared.at_version.get() {
+                at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            mirror_wanted(&shared.spawn, &bucket, child.cell, origin);
+        });
+        Ok(LocalFork {
+            child,
+            version: at.version,
+            origin,
+            state: at.state.clone(),
+            sealing,
+            checkpointed,
+            inheriting,
+            made,
+        })
     }
 
     /// cladefs: forks an uploaded version `version` of this writable cell directly in the bucket
@@ -1907,7 +1981,10 @@ impl<D: Dir> Uploader<D> {
     /// cladefs: of the cell of a fork of a version, once its writer took the cell, the version
     /// and its keys ([`Forked`], TASK-702.2); none of another cell's, or at a version.
     pub fn forked_from(&self) -> Option<Forked> {
-        let writer = self.shared.writer()?;
+        let Some(writer) = self.shared.writer() else {
+            // cladefs: a local fork's child opened before its head was made (board 16305).
+            return self.shared.unborn_fork.get().cloned();
+        };
         let origin = writer.taken().head.origin()?;
         Some(Forked { origin, ring: writer.keys().clone() })
     }
@@ -2038,6 +2115,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             writer: Default::default(),
             token: Default::default(),
             unborn: Default::default(),
+            unborn_fork: Default::default(),
             at_version: Default::default(),
             progress: Mutex::new(Progress::default()),
             changed: Arc::new(Event::new()),
@@ -2385,9 +2463,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // nothing of the cell reaches the bucket before its head (`recordBeforeUpload`, board 16305).
         let writer = match started_as {
             Started::Writer(writer) => writer,
-            Started::Making(making) => match making.await {
-                Ok(writer) => Some(writer),
-                Err(err) => return self.unborn_failed(err),
+            // Boxed, as each opening's large futures are (board 16216): inline, the uploader's
+            // future overflowed the stacks of what spawns it.
+            Started::Making(unborn) => match Box::pin(self.born_or_left(&bucket, unborn)).await {
+                Some(Ok(writer)) => Some(writer),
+                Some(Err(err)) => return self.unborn_failed(err),
+                // Left to the next opening here.
+                None => return,
             },
         };
         // A version's cell has nothing to upload.
@@ -2909,7 +2991,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let root = self.start_root(recovering, options, bucket, (holder, owner));
                 return Box::pin(root).await;
             }
+            First::Fork(fork) => {
+                let fork = self.start_fork(recovering, options, bucket, (holder, *fork));
+                return Box::pin(fork).await;
+            }
         };
+        // cladefs: a cell made here, its head's making not done as its last opening here closed:
+        // adopted, opened at once on what that opening left (board 16305).
+        if recovering.version().is_none()
+            && !matches!(self.options.fast_wal, Some(Some(_)))
+            && let Some(host) = &self.host
+            && let Some(unborn) = host.takings.adopt(cell)
+        {
+            let adopted = self.start_adopted(recovering, options, bucket, (host, unborn));
+            return Box::pin(adopted).await;
+        }
         let read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
         // A cell with no head is none: its maker makes it before its cell first opens.
         let Some(found) = read.head()? else {
@@ -3064,7 +3160,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// it as local as an Ordered cell's, but is a format of its own, not made yet.
     async fn start_root(
         self: &Arc<Self>,
-        mut recovering: Recovering<D>,
+        recovering: Recovering<D>,
         options: crate::Options,
         bucket: &Arc<B>,
         (holder, owner): (u64, u64),
@@ -3094,42 +3190,294 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let opened = self.opened(writer, recovering, options, (bucket, placement));
             return Box::pin(opened).await.map(Some).map(Started::Writer);
         }
+        let (state, _) = bucket_cell::writer::newborn(cell, head.epoch);
+        let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
+        let making = {
+            let (bucket, head, token) = (bucket.clone(), head.clone(), token.clone());
+            async move {
+                // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as
+                // a slow bucket makes it, so that its commits, its close and the collector's passes
+                // race it.
+                if bucket_cell::buggify!(0.2) {
+                    bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+                }
+                let head = Head { token: token.load(std::sync::atomic::Ordering::Acquire), ..head };
+                Ok(lifecycle::create_taken(&*bucket, cell, head).await?)
+            }
+        };
+        let planned = ((cell, head, keys), (state, None), token);
+        let (unborn, begin) = self.plan_unborn(planned, making.boxed());
+        self.open_unborn(recovering, options, storage, &unborn, placement)?;
+        begin();
+        Ok(Started::Making(unborn))
+    }
+
+    /// cladefs: opens the child of a local fork, `fork`, its first writer `holder` (board 16305,
+    /// doc-33 "Cells made off the bucket path", the spec's `"localFork"`): on the version's state as
+    /// this host holds it, inherited ([`bucket_cell::recovery::forked`]), its head planned being
+    /// made ([`Made::Forking`](bucket_cell::record::Made::Forking)) and claimed by `holder` at epoch
+    /// 1, at the cell's placement, its keys given here ([`keys::Inheriting::taken`]): no request.
+    /// The fork's protocol runs in the background ([`lifecycle::fork_claimed`]: the head created,
+    /// the reference, the version read again, the fork made), uploading waiting for it, so that
+    /// nothing of the child reaches the bucket before its head is made (`recordBeforeUpload`). A
+    /// fork that fails (its version dropped meanwhile) gives its child up in the bucket, and fails
+    /// its uploading: the child's commits are refused (`EIO`), none promised past the daemon.
+    async fn start_fork(
+        self: &Arc<Self>,
+        recovering: Recovering<D>,
+        options: crate::Options,
+        bucket: &Arc<B>,
+        (holder, fork): (u64, LocalFork),
+    ) -> Result<Started<B>, Failure> {
+        let cell = recovering.cell();
+        let LocalFork { child, version, origin, state, sealing, checkpointed, inheriting, made } =
+            fork;
+        if child.cell != cell {
+            return Err(Failure::msg(format!(
+                "cell {cell} opened as a fork's child {}",
+                child.cell
+            )));
+        }
+        if matches!(self.options.fast_wal, Some(Some(_))) {
+            return Err(Failure::msg("a fork's child is made on its host at the Ordered level"));
+        }
+        let placement = recovering.token().unwrap_or(self.options.token);
+        let storage = bucket.storage_for(cell).await?;
+        let planned = Head {
+            epoch: 1,
+            holder,
+            token: placement,
+            kind: recovering.kind(),
+            ..Head::of(bucket_cell::record::Made::Forking { origin, version }, child.owner)
+        };
+        let (head, cell_keys) = inheriting.taken(planned)?;
+        let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
+        let base = bucket_cell::recovery::forked(state.clone(), cell);
+        let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
+        let making = {
+            let (bucket, head, token) = (bucket.clone(), head.clone(), token.clone());
+            async move {
+                // cladefs: BUGGIFY (board 16305): the fork's protocol long after its child opened,
+                // so that the child's commits, its close, the version's drop and the collector's
+                // passes race it.
+                if bucket_cell::buggify!(0.2) {
+                    bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+                }
+                let token = token.load(std::sync::atomic::Ordering::Acquire);
+                let head = Head { token, ..head };
+                let parents = keys::Parents::Held(&sealing);
+                let hint = match checkpointed {
+                    true => lifecycle::CheckpointHint::Confirmed,
+                    false => lifecycle::CheckpointHint::State(&state),
+                };
+                let forking = (cell, version, origin);
+                match lifecycle::fork_claimed(&*bucket, forking, head, parents, hint).await {
+                    Ok(held) => {
+                        made();
+                        Ok(held)
+                    }
+                    Err(err) => {
+                        log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}");
+                        let giving_up =
+                            lifecycle::delete_fork(&*bucket, cell, child.owner, (holder, token));
+                        if let Err(why) = giving_up.await {
+                            log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
+                        }
+                        Err(Failure::msg(format!(
+                            "cell {cell}: its fork of version {version:x} failed: {err}"
+                        )))
+                    }
+                }
+            }
+        };
+        let planned = ((cell, head, keys), (base.state, base.layer), token);
+        let (unborn, begin) = self.plan_unborn(planned, making.boxed());
+        self.open_unborn(recovering, options, storage, &unborn, placement)?;
+        begin();
+        Ok(Started::Making(unborn))
+    }
+
+    /// cladefs: opens `unborn`, a cell made here whose head's making was not done as its last
+    /// opening here closed, adopting it (board 16305): at once, on what that opening opened on, its
+    /// commits since in its local log; placed later since, its head to carry this opening's token
+    /// before anything of it is uploaded ([`Shared::born`]). Of an earlier placement than the
+    /// cell's: refused, stale, the cell left as it was.
+    async fn start_adopted(
+        self: &Arc<Self>,
+        recovering: Recovering<D>,
+        options: crate::Options,
+        bucket: &Arc<B>,
+        (host, unborn): (&Arc<crate::Host>, Arc<Unborn>),
+    ) -> Result<Started<B>, Failure> {
+        let cell = recovering.cell();
+        let placement = recovering.token().unwrap_or(self.options.token);
+        if placement < unborn.token.load(std::sync::atomic::Ordering::Acquire) {
+            host.takings.leave(unborn, false);
+            return Err(bucket_cell::Error::Stale.into());
+        }
+        let storage = match bucket.storage_for(cell).await {
+            Ok(storage) => storage,
+            Err(err) => {
+                host.takings.leave(unborn, false);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = self.open_unborn(recovering, options, storage, &unborn, placement) {
+            host.takings.leave(unborn, false);
+            return Err(err);
+        }
+        unborn.token.fetch_max(placement, std::sync::atomic::Ordering::AcqRel);
+        Ok(Started::Making(unborn))
+    }
+
+    /// cladefs: an unborn cell of `cell`, its head `head` as planned, its keys `keys`, opening on
+    /// `state` and `layer`, its head carrying `token`, made by `making` once what this returns
+    /// begins it: in a task of its own, which outlives any opening of the cell, so that the next
+    /// opening here adopts it ([`crate::takings::Takings::adopt`]); counted until done, which a
+    /// daemon draining waits for ([`crate::Host::makings_settled`]).
+    #[allow(clippy::type_complexity)]
+    fn plan_unborn(
+        &self,
+        ((cell, head, keys), (state, layer), token): (
+            (CellId, Head, Arc<Ring>),
+            (bucket_cell::State, Option<Arc<bucket_cell::State>>),
+            Arc<std::sync::atomic::AtomicU64>,
+        ),
+        making: BoxFuture<'static, Result<head::Held, Failure>>,
+    ) -> (Arc<Unborn>, impl FnOnce() + use<D, B>) {
+        let (made, done) = futures::channel::oneshot::channel();
+        let dropped = || Err(Failure::msg("its head's making was dropped"));
+        let shared = done.map(move |done| done.unwrap_or_else(|_| dropped())).boxed().shared();
+        let unborn =
+            Arc::new(Unborn::new((cell, head, keys), (state, layer), token, shared.clone()));
+        let (host, spawn) = (self.host.clone(), self.spawn.clone());
+        let begin = move || {
+            let counted = host.as_ref().map(crate::takings::Takings::making);
+            // Its spans, and its waits for the bucket, the opening's: the call's that made the cell,
+            // while it is in flight (board 16307).
+            let making = bucket_cell::trace::Parent::current().around(making);
+            spawn(
+                async move {
+                    let _counted = counted;
+                    // Its openings gone, nothing waits for it: dropped, it says so.
+                    let _ = made.send(making.await);
+                    // Done, for whichever opening waits for it, or none
+                    // ([`crate::takings::Takings::settle`]).
+                    let _ = shared.await;
+                    if let Some(host) = &host {
+                        host.takings.settle(cell);
+                    }
+                }
+                .boxed(),
+            );
+        };
+        (unborn, begin)
+    }
+
+    /// cladefs: opens the cell `recovering` recovered as `unborn`, made here, says it is, at the
+    /// placement `placement`, its bucket's storage `storage`: on its state, with its keys, its head
+    /// as planned, its commits since in its local log (board 16305). No request.
+    fn open_unborn(
+        self: &Arc<Self>,
+        mut recovering: Recovering<D>,
+        options: crate::Options,
+        storage: u32,
+        unborn: &Unborn,
+        placement: u64,
+    ) -> Result<(), Failure> {
+        let cell = unborn.cell;
         recovering.with_bucket_storage(storage);
-        let (state, chain) = bucket_cell::writer::newborn(cell, head.epoch);
-        let taken = Some(TakenCell::of(head.clone(), &state, chain));
+        let head = Head { token: placement.max(unborn.head.token), ..unborn.head.clone() };
+        let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
+        let taken = TakenCell::of(head, &unborn.state, chain);
+        if recovering.has_wal() && !recovering.follows(&taken) {
+            return Err(bucket_cell::Error::Diverged.into());
+        }
         let (cache, held) = (self.options.cache.clone(), self.options.held.clone());
-        let opening = Opening { state, layer: None, taken, cache, keys: keys.clone(), held };
+        let (state, layer, keys) =
+            (unborn.state.clone(), unborn.layer.clone(), unborn.keys.clone());
+        let opening = Opening { state, layer, taken: Some(taken), cache, keys: keys.clone(), held };
         let open_cell = blocking(|| recovering.open(options, opening))?;
         assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
         self.cell().wake_on_segment_written(self.segment_ready.clone());
         self.hold_ring(&keys);
         self.token.set(placement).expect("an uploader's writers take one placement's token");
+        if let Some(origin) = unborn.head.origin() {
+            let _ = self.unborn_fork.set(Forked { origin, ring: keys });
+        }
         self.unborn.store(true, std::sync::atomic::Ordering::Release);
         {
             // As its writer will say once it holds the head ([`Shared::took`]).
             let mut progress = self.progress();
             progress.next_sequence = chain.next_sequence();
             let taken = SystemTime::now();
-            progress.taking = Some(Taking { token: placement, epoch: 1, taken, fast_wal: None });
+            let epoch = unborn.head.epoch;
+            progress.taking = Some(Taking { token: placement, epoch, taken, fast_wal: None });
         }
         self.changed.notify(usize::MAX);
-        let (shared, bucket) = (self.clone(), bucket.clone());
-        let making = async move {
-            // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as a
-            // slow bucket makes it, so that its commits, its close and the collector's passes
-            // race it.
-            if bucket_cell::buggify!(0.2) {
-                bucket_cell::buggify::hold(Duration::from_secs(2)).await;
-            }
-            let held = lifecycle::create_taken(&*bucket, cell, head).await?;
-            shared.keys.kms.refill(cell);
-            let writer = Writer::holding(bucket, cell, held, None, keys).await?;
-            let writer = Arc::new(writer.uploading_within(shared.uploads.clone()));
-            let head = writer.head().await;
-            shared.took(&writer, placement, &head);
-            Ok(writer)
+        Ok(())
+    }
+
+    /// cladefs: the writer of `unborn`, whose head its making made, `held`, once it is (board
+    /// 16305): the head raised to this opening's token first, if placed later since its making
+    /// began ([`lifecycle::raise_token`]), so that it carries it before anything of the cell is
+    /// uploaded; the cell then taken, as by its writer, from its state as opened, no recovery read.
+    async fn born(
+        self: &Arc<Self>,
+        bucket: &Arc<B>,
+        unborn: &Unborn,
+        mut held: head::Held,
+    ) -> Result<Arc<Writer<B>>, Failure> {
+        let cell = unborn.cell;
+        let placement = *self.token.get().expect("an unborn cell opened at its placement");
+        if held.head.token < placement {
+            held = lifecycle::raise_token(&**bucket, cell, held, placement).await?;
+        }
+        self.keys.kms.refill(cell);
+        let before = Recovered {
+            state: unborn.state.clone(),
+            head: None,
+            touched: BTreeSet::new(),
+            layer: unborn.layer.clone(),
+            freed: None,
         };
-        Ok(Started::Making(making.boxed()))
+        let keys = unborn.keys.clone();
+        let writer = Writer::holding(bucket.clone(), cell, held, Some(before), keys).await?;
+        let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
+        let head = writer.head().await;
+        self.took(&writer, placement, &head);
+        Ok(writer)
+    }
+
+    /// cladefs: the writer of `unborn`, an opening's cell made here, once its head's making is done
+    /// ([`Shared::born`]); its failure, if it failed; or none, if the opening closes first, the
+    /// cell left to the next opening here ([`crate::takings::Takings::leave`]) with whatever
+    /// commits it holds not uploaded: its close waits for no bucket (board 16305).
+    async fn born_or_left(
+        self: &Arc<Self>,
+        bucket: &Arc<B>,
+        unborn: Arc<Unborn>,
+    ) -> Option<Result<Arc<Writer<B>>, Failure>> {
+        loop {
+            let woken = self.wake.notified();
+            if let Some(made) = unborn.making.peek().cloned() {
+                return Some(match made {
+                    Ok(held) => Box::pin(self.born(bucket, &unborn, held)).await,
+                    Err(err) => Err(err),
+                });
+            }
+            if self.progress().stop
+                && let Some(host) = &self.host
+            {
+                // A log that can't be read: its commits taken as not uploaded.
+                let unuploaded = self.cell().wal_bytes().map_or(true, |bytes| bytes > 0);
+                self.unborn.store(false, std::sync::atomic::Ordering::Release);
+                self.changed.notify(usize::MAX);
+                host.takings.leave(unborn, unuploaded);
+                return None;
+            }
+            futures::future::select(unborn.making.clone(), std::pin::pin!(woken)).await;
+        }
     }
 
     /// cladefs: the fast WAL a cell's writer of epoch `epoch` activates at `fsync`, on the host's
@@ -3173,7 +3521,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
         // cladefs: Fast WAL takeover fencing, recovery, and activation (doc-29).
         let taken_head = writer.head().await;
-        let old_active = taken_head.fast_wal.as_ref().and_then(|fw| fw.active.clone());
+        // cladefs: a fast WAL active at the writer's own epoch is its own, not one to fence: a cell
+        // made here, its head created with its WAL active (`start_root`, board 16305). Fenced at
+        // the epoch it was written in, it left the next taker a fence tombstone of its own epoch,
+        // which that taker refused as corrupt (the madsim world's fast WAL boot).
+        let old_active = (taken_head.fast_wal.as_ref())
+            .and_then(|fw| fw.active.clone())
+            .filter(|active| active.epoch != writer.epoch());
         let want_fast_wal = match self.options.fast_wal {
             Some(Some(fsync)) => Some(fsync),
             Some(None) => None,
@@ -3772,44 +4126,9 @@ async fn first_read<B: bucket_cell::Bucket>(
 enum Started<B: bucket_cell::Bucket> {
     /// With its writer, which holds its head; none for a version's.
     Writer(Option<Arc<Writer<B>>>),
-    /// Before its head was created, a cell made here: what creates it, in the background, and
-    /// gives the writer holding it, which uploading waits for.
-    Making(BoxFuture<'static, Result<Arc<Writer<B>>, Failure>>),
-}
-
-/// cladefs: the takings of cells this host's openings left as they closed cleanly, uploading
-/// nothing (board 16305): each cell's head as its writer last wrote it, and the placement token it
-/// was taken with, which the cell's next opening here goes on from, with no take, if the head is
-/// still that ([`head::Read::left_by`]). A take is a write of the head, which GCS spaces a second
-/// after its last: a cell made, then served, waited it out.
-#[derive(Default)]
-pub(crate) struct Takings {
-    kept: Mutex<std::collections::HashMap<CellId, (u64, head::Held)>>,
-}
-
-impl Takings {
-    /// The most it keeps: one for each cell an opening here closed lately, of a host's thousands.
-    const MOST: usize = 4096;
-
-    /// Keeps `held`, the head of `cell` as its writer, taken with `token`, left it.
-    fn keep(&self, cell: CellId, token: u64, held: head::Held) {
-        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if kept.len() >= Self::MOST
-            && !kept.contains_key(&cell)
-            && let Some(&evicted) = kept.keys().next()
-        {
-            kept.remove(&evicted);
-        }
-        kept.insert(cell, (token, held));
-    }
-
-    /// The taking of `cell` kept, if one is, taken with `token`, and `read` found the head as it
-    /// left it: once, whatever it finds, its next opening's to keep again.
-    fn take(&self, cell: CellId, token: u64, read: &head::Read) -> Option<head::Held> {
-        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (kept_token, held) = kept.remove(&cell)?;
-        (kept_token == token && read.left_by(&held)).then_some(held)
-    }
+    /// Before its head was made, a cell made here: what makes it, in the background, which
+    /// uploading waits for.
+    Making(Arc<Unborn>),
 }
 
 /// What a gather did ([`Shared::gather`]).

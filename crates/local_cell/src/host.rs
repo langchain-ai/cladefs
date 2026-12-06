@@ -40,9 +40,9 @@ pub struct Host {
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
     pub(crate) flush_turns: tokio::sync::Semaphore,
-    /// cladefs: the takings its cells' openings left, which their next openings here go on from
-    /// (board 16305).
-    pub(crate) takings: crate::upload::Takings,
+    /// cladefs: what its cells' openings left, their takings and their cells unborn, which their
+    /// next openings here go on from (board 16305).
+    pub(crate) takings: crate::takings::Takings,
 }
 
 impl Host {
@@ -68,7 +68,7 @@ impl Host {
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
-            takings: crate::upload::Takings::default(),
+            takings: crate::takings::Takings::default(),
         })
     }
 
@@ -78,6 +78,33 @@ impl Host {
         // Outside the simulation: single default host context for standalone CLIs and tests.
         static PROCESS: OnceLock<Arc<Host>> = OnceLock::new();
         PROCESS.get_or_init(|| Self::with_bucket(Arc::clone(bucket_cell::Host::process())))
+    }
+
+    /// cladefs: has `told` called with each cell made here whose head was made after its last
+    /// opening here closed, leaving commits not uploaded: the daemon's, which opens the cell to
+    /// upload them (board 16305, `takings`).
+    pub fn on_unuploaded(&self, told: Arc<dyn Fn(bucket_cell::layout::CellId) + Send + Sync>) {
+        self.takings.on_unuploaded(told);
+    }
+
+    /// cladefs: `cell`, made here, its head's making not done as its last opening here closed,
+    /// given up on, as its deletion does (board 16305): no opening adopts it after. Returns what its
+    /// making made once done, the token its head carries, none if it made nothing; none at all if
+    /// no opening left it so.
+    pub fn give_up_unborn(
+        &self,
+        cell: bucket_cell::layout::CellId,
+    ) -> Option<futures::future::BoxFuture<'static, Option<u64>>> {
+        use futures::FutureExt as _;
+        let making = self.takings.give_up(cell)?;
+        Some(making.map(|made| made.ok().map(|held| held.head.token)).boxed())
+    }
+
+    /// cladefs: returns once no cell made here has its head's making under way, as a daemon
+    /// draining waits for (board 16305): a cell told made at the Ordered level is lost only with
+    /// its host.
+    pub async fn makings_settled(&self) {
+        self.takings.settled().await;
     }
 
     /// The underlying `bucket_cell::Host`.

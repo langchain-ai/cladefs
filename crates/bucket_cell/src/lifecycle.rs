@@ -1135,10 +1135,82 @@ mod full_ops {
         child: CellId,
         version: u64,
         origin: Origin,
-        (owner, mut inheriting): (u64, Option<&mut crate::keys::Inheriting>),
+        (owner, inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
+        let made = match rules().forks_pending {
+            true => Made::Forking { origin, version },
+            false => Made::Clone(origin),
+        };
+        let head = Head::of(made, owner);
+        let forking = (child, version, origin, head);
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint).await.map(drop)
+    }
+
+    /// cladefs: a local fork's protocol (board 16305, doc-33 "Cells made off the bucket path", the
+    /// spec's `"localFork"`), run in the background of the child's writer, which opened at once on
+    /// the version's state as its host holds it: as [`fork_version_keyed_with`], the child's head
+    /// `head` created being made ([`Made::Forking`]) and already claimed by that writer (its epoch,
+    /// holder, token and kind, and the keys [`crate::keys::Inheriting`] gave), then its reference
+    /// to its origin, then the version read again after the reference, then the fork made, a clone,
+    /// the claim kept through the make. Returns the head as that last write left it, held, which
+    /// the child's writer goes on from with no taking; nothing of the child is uploaded before
+    /// (the spec's `recordBeforeUpload`).
+    pub async fn fork_claimed(
+        bucket: &impl Bucket,
+        (child, version, origin): (CellId, u64, Origin),
+        head: Head,
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+    ) -> Result<head::Held, Error> {
+        if head.forking() != Some(version) || head.epoch == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: a local fork's head is created being made, claimed"
+            )));
+        }
+        let forking = (child, version, origin, head);
+        let left = fork_version_from(bucket, forking, None, keys, checkpoint).await?;
+        left.into_held()?.ok_or(Error::NoCell)
+    }
+
+    /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left
+    /// it, raised to `token`, its claim kept (board 16305, doc-33: PlaceCell sets the token the
+    /// cell's head is created or next claimed with): for a cell made here, placed again before its
+    /// head's making was done, so that the head carries the later placement's token before anything
+    /// of the cell is uploaded, and no taker of a lower token claims it. One conditional write,
+    /// none if the head carries the token already; [`Error::Fenced`] if another's taking came
+    /// since, [`Error::Deleted`] once deleted. Returns the head as held after.
+    pub async fn raise_token(
+        bucket: &impl Bucket,
+        cell: CellId,
+        held: head::Held,
+        token: u64,
+    ) -> Result<head::Held, Error> {
+        let (epoch, holder) = (held.head.epoch, held.head.holder);
+        let start = Start::Found(held.read());
+        let (_, left) = change_leaving(bucket, cell, start, |found| match found {
+            Some(found) if found.deleted() => Err(Error::Deleted),
+            Some(found) if found.epoch == epoch && found.holder == holder => match found.token {
+                claimed if claimed >= token => Ok(Step::Stop(())),
+                _ => Ok(Step::Write(Head { token, ..found }, ())),
+            },
+            _ => Err(Error::Fenced),
+        })
+        .await?;
+        left.into_held()?.ok_or(Error::NoCell)
+    }
+
+    /// [`fork_version_keyed_with`] of `head`, the child's head as created, given its keys by
+    /// `inheriting` if any: returns the child's head as the fork left it.
+    async fn fork_version_from(
+        bucket: &impl Bucket,
+        (child, version, origin, mut head): (CellId, u64, Origin, Head),
+        mut inheriting: Option<&mut crate::keys::Inheriting>,
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+    ) -> Result<Read, Error> {
+        let owner = head.owner;
         failpoint!("version::record");
         // cladefs: BUGGIFY (board 14567, doc-24): the record made long after its caller looked the
         // version up, as a slow network or a paused process makes it, so that the version is
@@ -1175,11 +1247,6 @@ mod full_ops {
         check_fork_root_storage(bucket, child, version, origin, keys, checkpoint).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
-        let made = match rules().forks_pending {
-            true => Made::Forking { origin, version },
-            false => Made::Clone(origin),
-        };
-        let mut head = Head::of(made, owner);
         if let Some(inheriting) = &inheriting {
             let given = inheriting.spend()?;
             head.keks.extend(given.kek);
@@ -1226,6 +1293,7 @@ mod full_ops {
         if let Some(inheriting) = inheriting.as_deref_mut() {
             inheriting.left(&left_keks);
         }
+        let mut left = left;
         if making {
             failpoint!("version::recorded");
             if refers && !refers_first {
@@ -1233,13 +1301,14 @@ mod full_ops {
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
-            finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint).await?;
+            left = finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint)
+                .await?;
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
             refer(bucket, origin, child, owner).await?;
         }
-        Ok(())
+        Ok(left)
     }
 
     /// Refuses forks whose inherited `root` requires a higher `storage` ratchet version than
@@ -1321,7 +1390,7 @@ mod full_ops {
         start: Start<Read>,
         referred: Option<Referred>,
         checkpoint: CheckpointHint<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
         let crosses = layout::crosses(cell, child.tenant);
@@ -1385,7 +1454,7 @@ mod full_ops {
         failpoint!("version::checked");
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
-        let (made, _) = change_leaving(bucket, child, start, |found| match found {
+        let (made, left) = change_leaving(bucket, child, start, |found| match found {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
@@ -1397,7 +1466,7 @@ mod full_ops {
         if made {
             failpoint!("version::made");
         }
-        Ok(())
+        Ok(left)
     }
     /// Transfers ownership of an existing unpromoted ephemeral-promotion head (`!deleted() &&
     /// end == 0 && promoting.is_some()`) to `new_incarnation` during live migration hand-over
@@ -1427,10 +1496,10 @@ mod full_ops {
 #[cfg(feature = "full")]
 pub use full_ops::{
     CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral,
-    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
-    has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at, transfer_promotion,
-    unrefer_ephemeral, unrefer_ephemeral_tracked,
+    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
+    fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    has_ephemeral_reference, promote_ephemeral, raise_token, refer_ephemeral, referenced_at,
+    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

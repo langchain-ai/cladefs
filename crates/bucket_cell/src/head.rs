@@ -163,6 +163,16 @@ impl Read {
     pub fn left_by(&self, held: &Held) -> bool {
         self.version.as_ref() == Some(&held.version)
     }
+
+    /// cladefs: the head as a write of it left it, held, which its writer's next swap is
+    /// conditional on: none if there is no head (board 16305, a local fork's making, whose last
+    /// write of its child's head is the child writer's taking).
+    pub fn into_held(self) -> Result<Option<Held>, Error> {
+        Ok(match (self.head?, self.version) {
+            (Some(head), Some(version)) => Some(Held { head, version }),
+            _ => None,
+        })
+    }
 }
 
 /// Reads `cell`'s head, one GET, for a taking of it after ([`take`]), as with other reads a taking

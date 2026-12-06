@@ -371,6 +371,10 @@ _Avoid_: owner, leader, primary
 To become a cell's writer by swapping its head to the next epoch; that swap is the writer's **taking**. From layout 39 (doc-33), the swap is the **claim**; the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the record (the open), acknowledging nothing before.
 _Avoid_: lease, acquire
 
+**Unborn cell**:
+A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305).
+_Avoid_: pending cell, draft; created (say made: its head is created by its making)
+
 **Epoch**:
 The number of a taking: a writer's of a cell, a placement's, a pass's of its collector lease.
 _Avoid_: epoch for a commit's number, generation

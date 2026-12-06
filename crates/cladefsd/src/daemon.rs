@@ -302,6 +302,14 @@ impl Daemon {
             kept_opens: AtomicU64::new(0),
         });
         server::register_daemon(&daemon);
+        // cladefs: a cell made here whose head was made after its last opening here closed,
+        // leaving commits not uploaded, synced in the background (board 16305).
+        let synced = Arc::downgrade(&daemon);
+        daemon.host.local().on_unuploaded(Arc::new(move |cell| {
+            if let Some(daemon) = synced.upgrade() {
+                crate::cells::sync_unuploaded(&daemon, cell);
+            }
+        }));
         // What it waits for its bucket's backend serving no call counted, from before it opens its
         // bucket (board 16307).
         crate::grpc::charge_uncharged();

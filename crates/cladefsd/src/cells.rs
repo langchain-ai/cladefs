@@ -2298,7 +2298,9 @@ pub(super) async fn kept_version(
     kept_version_detailed(daemon, (cell, version), capacity, tenant).await.map_err(|err| err.errno)
 }
 
-/// cladefs: forks the version `version` of `cell` on `daemon` to a new cell at `to`.
+/// cladefs: forks the version `version` of `cell` on `daemon` to a new cell at `to`, through the
+/// bucket, as ForkCell did before forks were made on their hosts ([`fork_local`], board 16305).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn fork_of_version(
     daemon: &Arc<Daemon>,
     cell: CellId,
@@ -2314,6 +2316,101 @@ pub(super) async fn fork_of_version(
             cladefs_core::Error::new(err),
         )
     })
+}
+
+/// cladefs: forks the version `version` of `cell` on `daemon` to a new cell of `child_tenant`'s,
+/// its ID its bucket's allocator's ([`new_managed_cell`]), in its canonical directory on `disk`,
+/// placed at `token` if given, of `capacity` bytes if not 0, as `tenant`, if given, asks of a
+/// version of another tenant's (board 16305, doc-33 "Cells made off the bucket path"): made on the
+/// host, opened at once on the version's state as the host holds it ([`OpenCell::fork_local`]), its
+/// capacity set there, a local commit, and closed. Its fork's protocol runs in the background, and
+/// its next opening here adopts it with no wait: the call writes nothing to any bucket, nor waits
+/// for one but to read the version's head if this host holds the version open not yet. A
+/// capacity smaller than the version's, or misaligned for a disk's growth, is refused before
+/// anything is made, as [`fork_kept`] refuses it.
+pub(super) async fn fork_local(
+    daemon: &Arc<Daemon>,
+    (cell, version, tenant): (CellId, u64, Option<u64>),
+    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
+    (token, capacity): (Option<u64>, u64),
+) -> Result<(CellId, PathBuf), CellError> {
+    // The version first: refused, nothing is minted (a version of a bucket no root records,
+    // `NotFound`, board 15163).
+    let (from, kept, _) = kept_version_detailed(daemon, (cell, version), capacity, tenant).await?;
+    let failed = Arc::downgrade(&kept);
+    let minted = match new_managed_cell(daemon, disk, child_tenant).await {
+        Ok(minted) => minted,
+        Err(errno) => {
+            release_held(kept).await;
+            return Err(errno.into());
+        }
+    };
+    let (path, child) = minted;
+    let held = match hold_to_fork(daemon, &path).await {
+        Ok(held) => held,
+        Err(errno) => {
+            release_held(kept).await;
+            return Err(errno.into());
+        }
+    };
+    let forked = async {
+        let source_capacity = kept.open_cell.info()?.capacity;
+        if capacity > 0 {
+            let source_logical = match kept.open_cell.kind() {
+                Some(Kind::Disk) => match read_disk_image_size(&kept.open_cell).await? {
+                    0 => source_capacity,
+                    size => size,
+                },
+                _ => source_capacity,
+            };
+            if capacity < source_logical {
+                return Err(Errno::EINVAL.into());
+            }
+            let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
+            let grows_disk = capacity > source_logical
+                && capacity != source_capacity
+                && kept.open_cell.kind() == Some(Kind::Disk);
+            if grows_disk && !capacity.is_multiple_of(align) {
+                return Err(Errno::EINVAL.into());
+            }
+        }
+        // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
+        fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
+        let opened = attached_detailed(daemon, &path, async |keeping| {
+            let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+            kept.open_cell.fork_local(&path, (child, token), opening).await
+        })
+        .await?;
+        Ok::<_, CellError>((Arc::new(opened), source_capacity))
+    }
+    .await;
+    release_held(kept).await;
+    let (forked, source_capacity) = match forked {
+        Ok(forked) => forked,
+        Err(err) => {
+            if cell_at_fault(err.errno) {
+                let_go_failed(daemon, &cell_dir_key(&from), failed).await;
+            }
+            return Err(err);
+        }
+    };
+    // Sized as asked: a local commit, uploaded once its head is made (ForkCell's capacity, board
+    // 16305: fork, resize and place one call).
+    let sized = match capacity {
+        0 => Ok(()),
+        capacity => ensure_capacity(&forked, capacity, source_capacity).await,
+    };
+    // Closed at once: its head's making is left to its next opening here (`local_cell` takings).
+    release(forked).await;
+    drop(held);
+    if let Err(errno) = sized {
+        log::warn!("cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}");
+        if let Err(err) = delete_result(daemon, path).await.outcome {
+            log::warn!("cladefsd: deleting the fork {child}, which could not be sized: {err}");
+        }
+        return Err(errno.into());
+    }
+    Ok((child, path))
 }
 
 /// Best-effort control hook: opens (or reuses) the kept version store for `(cell, version)` on
@@ -3000,6 +3097,29 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
     }
 }
 
+/// cladefs: uploads, in the background, the commits of `cell`, made on `daemon`'s host, which its
+/// last opening here left as it closed before its head was made, made since with no opening of it
+/// (board 16305, `local_cell`'s takings): as [`sync`] does, the drain waiting for it.
+pub(super) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
+    let Some(pool) = daemon.disk_pool().cloned() else {
+        log::warn!("cladefsd: cell {cell}'s commits left not uploaded: no disks to find it on");
+        return;
+    };
+    let syncing = Arc::clone(daemon);
+    let cleanup = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _cleanup = cleanup;
+        let synced = match managed_cell_dir(&pool, cell).await {
+            Ok(path) => sync(&syncing, path).await,
+            Err(errno) => Err(errno),
+        };
+        // Its commits stay in its local log, which its next opening uploads.
+        if let Err(errno) = synced {
+            log::warn!("cladefsd: uploading cell {cell}'s commits, its head made: {errno}");
+        }
+    }));
+}
+
 /// Result of deleting or dropping a cell on the daemon, preserving whether the local cell
 /// directory was already unlinked even when a subsequent parent-directory sync failed (hotbed
 /// review 405 #2474, review 406 #2483).
@@ -3109,6 +3229,35 @@ pub(super) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, 
     .await
 }
 
+/// cladefs: of the cell at `path` on `daemon`, deleted in `bucket`, if given and the cell is one made
+/// here whose head's making was not done as its last opening here closed (board 16305, doc-33:
+/// DeleteCell of a cell with no head yet is local): given up on, no opening adopting it after, and
+/// its head, once its making made it, ended in the background, the drain waiting for it, so that
+/// the deletion waits for no bucket write. Returns whether it was one, its directory then the
+/// caller's to delete here alone.
+async fn unborn_ended_behind(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    bucket: Option<&Arc<bucket_cell::object_bucket::RoutedBucket>>,
+) -> Option<()> {
+    let bucket = Arc::clone(bucket?);
+    let described = path.to_owned();
+    // Not described (a deletion resumed, a cell never made): not one.
+    let cell = blocking(move || local_cell::host_cell(&described).map_err(|_| Errno::ENOENT));
+    let cell = cell.await.ok()?;
+    let making = daemon.host.local().give_up_unborn(cell)?;
+    let cleanup = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _cleanup = cleanup;
+        let Some(token) = making.await else { return };
+        let holder = bucket.random_u64();
+        if let Err(err) = bucket_cell::lifecycle::delete(&*bucket, cell, holder, token).await {
+            log::warn!("cladefsd: ending the head of cell {cell}, deleted as it was made: {err}");
+        }
+    }));
+    Some(())
+}
+
 /// Deletes the cell at `path` on `daemon`, and its branch in `bucket`, if given.
 async fn delete_alone(
     daemon: &Arc<Daemon>,
@@ -3189,7 +3338,10 @@ async fn delete_alone(
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
-    let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
+    let deleted = match unborn_ended_behind(daemon, &path, bucket.as_ref()).await {
+        Some(()) => OpenCell::delete_on_outcome(&daemon.host, &path, None).await,
+        None => OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await,
+    };
     // Clear path-local upload interval ONLY when local directory removal succeeded (including
     // `LocalRemovedMissingMetadata` or when parent-directory sync failed after `rmdir`), NEVER
     // when a bucket-side error (such as `NoBucket` -> `ENOENT`) failed before removing the local

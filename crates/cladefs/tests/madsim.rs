@@ -695,6 +695,144 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
     passes.abort();
 }
 
+/// Board 16305 (doc-33 "Cells made off the bucket path"; the spec's `"localFork"`,
+/// `recordBeforeUpload` and `forksCheck`): a fork of a version made on its host opens at once on
+/// the version's state as the host holds it, its fork's protocol in the background (its head
+/// created being made and claimed, its reference, the version read again, the fork made), which
+/// its uploads wait for; and its closes, and its next openings, wait for nothing of it. The version
+/// dropped at a random moment or not, the host killed at any, the collector passing meanwhile:
+/// the bucket holds none of the child's objects but its head while its fork is not made; a child
+/// whose fork was made another host takes, reading what it inherits as the version had it.
+#[madsim::test]
+async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
+    use cladefs::cladefsd::control::proto::{
+        CellKind, DropVersionsRequest, MakeVersionRequest, SyncCellRequest,
+    };
+    use madsim::rand::Rng as _;
+    let (bucket, _) = world();
+    let (nodes, _roots) = hosts(2, &bucket);
+    let handle = madsim::runtime::Handle::current();
+    let collector = collector(&bucket);
+    let passes = {
+        let bucket = bucket.clone();
+        collector.spawn(async move {
+            for holder in 1..=u64::MAX {
+                let after = madsim::rand::thread_rng().gen_range(50..500);
+                madsim::time::sleep(Duration::from_millis(after)).await;
+                collect_pass(&bucket, None, holder).await;
+            }
+        })
+    };
+    let manager = manager();
+    for round in 0..4u64 {
+        let host = handle.get_node(nodes[0].id()).unwrap();
+        let (made, making) = futures::channel::oneshot::channel();
+        let writing = host.spawn(async move {
+            let mut daemon = connect(1).await;
+            let base = CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk.into(),
+                ..CreateCellRequest::default()
+            };
+            let Ok(base) = daemon.create_cell(base).await else { return };
+            let base = base.into_inner().cell;
+            let writer = guest().await;
+            if writer.open_cell(cladefs::CellId { tenant: 0, id: base }).await.is_err() {
+                return;
+            }
+            let extent = cladefs::ExtentId { cell: base, sequence: 1 };
+            if writer.write(extent, 0, &block_of(round, 0)).await.is_err()
+                || writer.commit(cladefs::Commit::Uploaded).await.is_err()
+            {
+                return;
+            }
+            let versioning = MakeVersionRequest { tenant: 0, cell: base, keep_last: 0 };
+            let Ok(version) = daemon.make_version(versioning).await else { return };
+            let version = version.into_inner().version;
+            if daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.is_err() {
+                return;
+            }
+            let forking = ForkCellRequest { tenant: 0, cell: base, version, ..Default::default() };
+            let Ok(child) = daemon.fork_cell(forking).await else { return };
+            let child = child.into_inner().cell;
+            let _ = made.send((base, child));
+            // The version dropped as the fork's protocol runs, before its check or after, or not.
+            if madsim::rand::thread_rng().gen_bool(0.5) {
+                let after = madsim::rand::thread_rng().gen_range(0..1500);
+                madsim::time::sleep(Duration::from_millis(after)).await;
+                let dropping =
+                    DropVersionsRequest { tenant: 0, cell: base, versions: vec![version] };
+                let _ = daemon.drop_versions(dropping).await;
+            }
+            let forked = guest().await;
+            if forked.open_cell(cladefs::CellId { tenant: 0, id: child }).await.is_err() {
+                return;
+            }
+            for sequence in 1..=3 {
+                let extent = cladefs::ExtentId { cell: child, sequence };
+                if forked.write(extent, 0, &block_of(round, sequence)).await.is_err() {
+                    return;
+                }
+                let level = match sequence % 2 {
+                    0 => cladefs::Commit::Uploaded,
+                    _ => cladefs::Commit::Ordered,
+                };
+                if forked.commit(level).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let Ok((base, child)) = making.await else {
+            restart_host(nodes[0].id()).await;
+            continue;
+        };
+        // Killed before its fork is made (BUGGIFY sites hold its protocol), as it uploads, or after.
+        let after = madsim::rand::thread_rng().gen_range(0..3000);
+        madsim::time::sleep(Duration::from_millis(after)).await;
+        restart_host(nodes[0].id()).await;
+        drop(writing);
+        let id = bucket_cell::layout::CellId { tenant: 0, id: child };
+        let objects = bucket_cell::bucket::list(&*bucket, &id.prefix()).await.unwrap();
+        let head_key = bucket_cell::layout::head(id);
+        // The cell's own objects: not the collector's lease of it, which a pass giving up on a
+        // fork never made takes.
+        let gc = format!("{}gc/", id.prefix());
+        let others: Vec<_> = (objects.iter())
+            .filter(|meta| meta.key != head_key && !meta.key.starts_with(&gc))
+            .collect();
+        let made = match bucket_cell::head::get(&*bucket, id).await.unwrap() {
+            None => false,
+            Some(head) if head.deleted() => continue,
+            Some(head) => head.forking().is_none(),
+        };
+        if !made {
+            assert!(
+                others.is_empty(),
+                "round {round}: cell {child}'s objects {others:?} are in the bucket, its fork not made"
+            );
+            continue;
+        }
+        // Made: another host takes it, and reads what it inherited as the version had it.
+        let taken = manager.spawn(try_take(2, child, round + 2)).await.unwrap();
+        if let Err(lost) = taken {
+            panic!("round {round}: cell {child}, its fork made: {lost}");
+        }
+        let other = handle.get_node(nodes[1].id()).unwrap();
+        let read = other.spawn(async move {
+            let reader = guest().await;
+            reader.open_cell(cladefs::CellId { tenant: 0, id: child }).await?;
+            let inherited = cladefs::ExtentId { cell: base, sequence: 1 };
+            reader.read(inherited, 0, 4096).await
+        });
+        match read.await.unwrap() {
+            Ok(read) => assert_eq!(read, block_of(round, 0), "round {round}: cell {child}"),
+            Err(errno) => panic!("round {round}: reading cell {child}'s inherited block: {errno}"),
+        }
+    }
+    passes.abort();
+}
+
 /// cladefs: board 16307: the control RPCs of a VM's boot, each within its budget
 /// (`common/budgets.rs`, 100 ms) in simulated time, at Ordered, on a bucket spacing its writes of
 /// one key a second apart as GCS does: what `tests/latency_budget.rs` times of a daemon of the test's
