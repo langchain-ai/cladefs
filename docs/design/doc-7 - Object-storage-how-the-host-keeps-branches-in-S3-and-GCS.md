@@ -111,7 +111,9 @@ Settled with the user on 2026-10-16:
    in memory, and its upload restamps the bytes (`extent_frame::restamp`).
 2. **The client is the `object_store` crate** (Apache-2.0/MIT), for S3 and GCS, and Azure Blob
    Storage (*added 2026-10-19, TASK-46:* `az://container/prefix`, its conditional writes If-None-Match
-   and If-Match on ETags, credentials from `AZURE_*`).
+   and If-Match on ETags, credentials from `AZURE_*`). *Revised 2026-12-06 (doc-34, board 16527):* GCS is reached
+   over gRPC by a client of cladefs's own (`bucket_cell::gcs`), every request, zonal buckets
+   too; `object_store` finds its credentials alone.
 3. **When the lag reaches its bound, commits stall.** `COMMIT` stops completing; `WRITE`s and reads
    go on. A host that cannot reach object storage stops its guests' commits rather than lose more
    than the bound, as a hard NFS mount hangs.

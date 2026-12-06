@@ -896,13 +896,16 @@ dependencies = [
  "base32_id",
  "bincode",
  "bytes",
+ "chrono",
  "cladefs_config",
+ "crc-fast",
  "extent_frame",
  "extent_keys",
  "fail",
  "formats",
  "fprint",
  "futures",
+ "gcs_proto",
  "getrandom 0.2.17",
  "host_fs",
  "httpdate",
@@ -911,11 +914,13 @@ dependencies = [
  "libc",
  "log",
  "madsim-tokio",
+ "madsim-tonic",
  "mimalloc",
  "node_local",
  "object_store",
  "opentelemetry",
  "prost 0.14.4",
+ "prost-types 0.14.4",
  "rand 0.10.3",
  "reqwest",
  "rustc-hash 2.1.3",
@@ -2071,6 +2076,18 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gcs_proto"
+version = "0.1.0"
+dependencies = [
+ "madsim-tonic",
+ "madsim-tonic-build",
+ "prost 0.14.4",
+ "prost-types 0.14.4",
+ "protox",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -5026,6 +5043,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",

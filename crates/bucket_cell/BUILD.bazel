@@ -4,7 +4,7 @@
 
 load("@crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
-load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test", "with_madsim_tokio")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -25,12 +25,19 @@ cargo_build_script(
     edition = "2024",
 )
 
+# madsim's tokio, and its tonic (`gs://` buckets over gRPC, doc-34), as `tokio` and `tonic`.
+_ALIASES = select({
+    "//tools/bazel:linux_or_madsim": with_madsim_tokio({"@crates//:tonic": "tonic"}),
+    "//conditions:default": MADSIM_TOKIO_ALIAS,
+})
+
 _BASE_DEPS = [
     ":bucket_cell_build_script",
     "//crates/base32_id",
     "//crates/cladefs_config",
     "//crates/formats",
     "//crates/fprint",
+    "//crates/gcs_proto",
     "//crates/host_fs",
     "//crates/storage_device",
 ]
@@ -53,7 +60,7 @@ cladefs_rust_library(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
     ),
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate_features = ["full"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _PROD_DEPS + all_crate_deps(normal = True),
@@ -96,7 +103,7 @@ cladefs_rust_library(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
     ),
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate_features = ["wasm-client"],
     crate_name = "bucket_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -128,7 +135,7 @@ cladefs_rust_library(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
     ),
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate_features = ["full"],
     crate_name = "bucket_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -141,7 +148,7 @@ cladefs_rust_library(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
     ),
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate_features = [
         "full",
         "testing",
@@ -157,7 +164,7 @@ cladefs_rust_library(
 cladefs_rust_binary(
     name = "cladefs-gc",
     srcs = ["src/bin/cladefs-gc.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate_features = ["full"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [":bucket_cell"] + _PROD_DEPS + all_crate_deps(normal = True),
@@ -166,7 +173,7 @@ cladefs_rust_binary(
 cladefs_rust_binary(
     name = "cladefs-gc-fill",
     srcs = ["src/bin/cladefs-gc-fill.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate_features = ["full"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [":bucket_cell"] + _PROD_DEPS + all_crate_deps(normal = True),
@@ -174,7 +181,7 @@ cladefs_rust_binary(
 
 cladefs_rust_test(
     name = "bucket_cell_test",
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate = ":bucket_cell_testing",
     crate_features = [
         "full",
@@ -196,7 +203,7 @@ cladefs_rust_test(
 cladefs_rust_test(
     name = "gc_test",
     srcs = ["tests/gc.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     data = [":cladefs-gc"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     rustc_env = {
@@ -210,7 +217,7 @@ cladefs_rust_test(
 cladefs_rust_test(
     name = "part_read_budget_test",
     srcs = ["tests/part_read_budget.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = [
         ":bucket_cell_testing",
@@ -220,7 +227,7 @@ cladefs_rust_test(
 cladefs_rust_test(
     name = "madsim_test",
     srcs = ["tests/madsim.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     tags = ["madsim"],
     target_compatible_with = select({

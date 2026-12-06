@@ -32,6 +32,13 @@ extent_keys = { path = "../extent_keys", default-features = false }
 node_local = { workspace = true, optional = true }
 fail = "0.5.1"
 futures.workspace = true
+# cladefs: `gs://` buckets over gRPC (doc-34): Cloud Storage's stubs, madsim's tonic (tonic outside
+# the simulation), the CRC32C its writes carry, and the times its objects say.
+gcs_proto = { workspace = true, optional = true }
+tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc", "tls-native-roots"], optional = true }
+crc-fast = { workspace = true, optional = true }
+chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
+prost-types = { version = "0.14.4", optional = true }
 # cladefs: HTTP date parsing and formatting for the bucket's clock and test S3 server (board 10238).
 httpdate = { version = "1.0.3", optional = true }
 hyper = { version = "1.12.0", default-features = false, optional = true }
@@ -106,6 +113,11 @@ full = [
     "dep:serde_json",
     "dep:tokio",
     "dep:url",
+    "dep:gcs_proto",
+    "dep:tonic",
+    "dep:crc-fast",
+    "dep:chrono",
+    "dep:prost-types",
 ]
 keyless-gc = ["extent_frame/pure-zstd"]
 # cladefs: pure-Rust browser/Worker client with full AES-256-GCM/XTS/KW encryption, zstd

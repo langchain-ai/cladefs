@@ -165,6 +165,13 @@ impl Served {
     /// backend's time than the best before it does. A date it can't read says nothing.
     pub fn heard(&self, date: &[u8], at: Instant) {
         let Some(ms) = http_date(date) else { return };
+        self.heard_ms(ms, at);
+    }
+
+    /// cladefs: an answer arrived at `at` saying the backend's time was `ms` at least, in
+    /// milliseconds since the Unix epoch: an object's time of writing in the answer to its write,
+    /// as Cloud Storage's gRPC answers say it (doc-34). Kept as [`Served::heard`] keeps a date.
+    pub fn heard_ms(&self, ms: u64, at: Instant) {
         let heard = Dated { at, ms };
         let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
         // Both as of the later's arrival, after which each goes on alike: what says more then

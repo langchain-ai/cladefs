@@ -116,6 +116,10 @@ pub(crate) enum Appends {
     Local(crate::local::Local),
     /// In-memory store in this process, serialized by `lock`.
     InProcess(Arc<tokio::sync::Mutex<()>>),
+    /// cladefs: a zonal bucket of Cloud Storage (Rapid Storage), over gRPC: appendable objects'
+    /// `BidiWriteObject` at the object's length (doc-34, [`crate::gcs::Gcs::append`]); degraded
+    /// as the environment says, if it says ([`crate::faults::admit`]).
+    Gcs { gcs: Arc<crate::gcs::Gcs>, faults: Option<Arc<crate::faults::Faults>> },
     /// Backend cannot perform offset-checked appends (with an explicit reason).
     Refused(&'static str),
 }
@@ -975,6 +979,7 @@ fn is_bucket_option(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.parse::<object_store::aws::AmazonS3ConfigKey>().is_ok()
         || lower.parse::<object_store::gcp::GoogleConfigKey>().is_ok()
+        || lower == crate::gcs::ZONAL_OPTION
         || lower.parse::<object_store::azure::AzureConfigKey>().is_ok()
 }
 
@@ -1407,6 +1412,9 @@ pub(crate) fn reach<V: AsRef<str>>(
                     let objects = Arc::new(crate::faults::Faulty::new(objects, faults.clone()));
                     Appends::HttpS3 { objects, s3, client, region, s3_express, skip_signature }
                 }
+                Appends::Gcs { gcs, faults: _ } => {
+                    Appends::Gcs { gcs, faults: Some(faults.clone()) }
+                }
                 appends => appends,
             };
             (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages, appends)
@@ -1679,8 +1687,8 @@ fn cloud<V: AsRef<str>>(
                 let service_account_path =
                     probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccount);
                 // Read any service-account JSON file ONCE and pass the exact immutable snapshot to
-                // the primary client, the no-retry client, and `origin_endpoint` resolution so a
-                // concurrent credential rotation cannot split them (review 595 #3763).
+                // the credentials and `origin_endpoint` resolution so a concurrent credential
+                // rotation cannot split them (review 595 #3763).
                 let loaded_sa_json = match (&service_account_key, &service_account_path) {
                     (None, Some(path)) => {
                         // Host credential file read outside the simulation, matching
@@ -1725,12 +1733,10 @@ fn cloud<V: AsRef<str>>(
                         }
                         Ok(builder)
                     };
-                let gcs = make_gcs_builder()?.build()?;
-                let gcs_display = gcs.to_string();
-                let resolved_bucket = gcs_display
-                    .strip_prefix("GoogleCloudStorage(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .unwrap_or_default();
+                // The bucket's name: the URL's host, as `object_store`'s client resolved it,
+                // whatever `google_bucket` says, which its build's `parse_url` overrode (review
+                // 784 #4674).
+                let resolved_bucket = bucket()?;
                 // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
                 // precedence verbatim (preserving trailing slashes; board 16098, review 605 #3828):
                 // `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON `gcs_base_url` >
@@ -1739,19 +1745,53 @@ fn cloud<V: AsRef<str>>(
                     service_account_key.as_deref().or(loaded_sa_json.as_deref());
                 let base_url = gcs_origin_base_url(gcs_base_url, effective_sa_json)?;
                 let origin_endpoint = format!("{base_url}/{resolved_bucket}");
-                let (backend, pages) = paged(gcs);
-                let no_retry: Arc<dyn ObjectStore> =
-                    Arc::new(make_gcs_builder()?.with_retry(no_retry_cfg()).build()?);
-                let appends = Appends::Refused(
-                    "GCS Rapid Storage requires gRPC BidiWriteObject appendable writes, which are not \
-                 yet implemented",
-                );
+                // cladefs: its calls over gRPC (doc-34), to where the JSON API was: the base URL
+                // names the endpoint, as a bucket's `.origin` does (board 16098).
+                let skip_signature = probe
+                    .get_config_value(&object_store::gcp::GoogleConfigKey::SkipSignature)
+                    .is_some_and(|skip| {
+                        matches!(
+                            skip.to_ascii_lowercase().as_str(),
+                            "1" | "true" | "on" | "yes" | "y"
+                        )
+                    });
+                // Its credentials as `object_store`'s client of it finds them, built for them
+                // alone (its own requests, to OAuth and the metadata server, through
+                // `crate::client::Connector`): none unsigned, which builds no client.
+                let credentials = match skip_signature {
+                    true => None,
+                    false => Some(make_gcs_builder()?.build()?.credentials().clone()),
+                };
+                let layout = crate::gcs::layout_option(&options)?;
+                let allow_http = probe
+                    .get_config_value(&object_store::gcp::GoogleConfigKey::Client(
+                        object_store::ClientConfigKey::AllowHttp,
+                    ))
+                    .is_some_and(|allow| {
+                        matches!(
+                            allow.to_ascii_lowercase().as_str(),
+                            "1" | "true" | "on" | "yes" | "y"
+                        )
+                    });
+                let gcs = Arc::new(crate::gcs::Gcs::new(crate::gcs::Config {
+                    name: resolved_bucket.clone(),
+                    endpoint: base_url.trim_end_matches('/').to_owned(),
+                    credentials,
+                    layout,
+                    allow_http,
+                    client: *client,
+                    clock: served.clone(),
+                })?);
+                let backend: Arc<dyn ObjectStore> = gcs.clone();
+                let pages: Pages = Some(gcs.clone() as Arc<dyn PaginatedListStore>);
+                // It retries nothing itself: its no-retry store is itself.
+                let no_retry = backend.clone();
                 (
                     backend,
                     Some(no_retry),
                     pages,
                     Clock::Served(served),
-                    appends,
+                    Appends::Gcs { gcs, faults: None },
                     origin_endpoint,
                     legacy_origin_endpoint,
                 )
@@ -1859,7 +1899,6 @@ fn gcs_origin_base_url(
     explicit: Option<String>,
     service_account_json: Option<&str>,
 ) -> object_store::Result<String> {
-    const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
     if let Some(base) = explicit {
         return Ok(base);
     }
@@ -1874,7 +1913,7 @@ fn gcs_origin_base_url(
             return Ok(base.to_owned());
         }
     }
-    Ok(DEFAULT_GCS_BASE_URL.to_owned())
+    Ok(crate::gcs::ENDPOINT.to_owned())
 }
 
 /// Extracts URL-driven `(endpoint_override, use_fabric)` implied by `MicrosoftAzureBuilder::parse_url`
@@ -1967,6 +2006,17 @@ fn refusal_of(source: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
             return match status {
                 401 | 403 => Some(Refusal::Denied),
                 400..=499 if !passes => Some(Refusal::Request),
+                _ => None,
+            };
+        }
+        // cladefs: a gRPC call's status (doc-34): its argument refused, as HTTP's 400 is
+        // (review 784 #4682), or its credentials.
+        if let Some(status) = error.downcast_ref::<tonic::Status>() {
+            return match status.code() {
+                tonic::Code::InvalidArgument => Some(Refusal::Request),
+                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                    Some(Refusal::Denied)
+                }
                 _ => None,
             };
         }
@@ -2366,9 +2416,19 @@ impl ObjectBucket {
             if crate::buggify!(0.1) {
                 zombie_hold().await;
             }
+            // cladefs: a create is a write of its key as far as its backend's spacing of them goes
+            // (TASK-690), which Cloud Storage says nothing otherwise of for an appendable object
+            // (doc-34): spaced as a put's, its next write spaced after it.
+            let creates = offset == 0;
+            if creates {
+                self.rewrites.wait(&path).await;
+            }
             let timed = self.counts.request(Request::Append, Some(&path));
             let len = bytes.len() as u64;
             let result = self.appended(&path, offset, bytes).await;
+            if creates {
+                self.rewrites.wrote(&path);
+            }
             let result = timed.answered(result, |_| len as usize)?;
             self.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
             Ok(result)
@@ -2590,6 +2650,12 @@ impl ObjectBucket {
                     store: "cladefs",
                     source: format!("Server returned non-2xx status code: {status}: {text}").into(),
                 })
+            }
+            Appends::Gcs { gcs, faults } => {
+                if let Some(faults) = faults {
+                    crate::faults::admit(faults, true).await?;
+                }
+                gcs.append(path, offset, bytes).await
             }
             Appends::Refused(reason) => Err(object_store::Error::NotSupported {
                 source: format!("offset-checked append of {path}: {reason}").into(),
@@ -5217,182 +5283,143 @@ pub(crate) mod tests {
         assert!(served.now() <= host && served.now() + 2_000 >= host, "{}", served.now());
     }
 
-    /// Board 16191: `object_store`'s GCS client percent-encodes bucket names with
-    /// `NON_ALPHANUMERIC` (`-` -> `%2D`, `_` -> `%5F`, `.` -> `%2E`). Real `gs://` buckets
-    /// opened through `reach` and wired through `client::Connector` must still recognise their
-    /// own responses, date their backend clock, and pass `probe`.
+    /// Board 16191, over gRPC (doc-34): a `gs://` bucket of any name Cloud Storage allows, hyphens,
+    /// underscores and dots in it, is routed by it and named by it in its calls, and its clock
+    /// heard: it passes the probe, its clock dated after.
     #[cfg(not(madsim))]
     #[test]
     fn gcs_buckets_with_punctuation_pass_probe() {
-        use http_body_util::{BodyExt as _, Full};
-        use std::collections::BTreeMap;
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let objects: Arc<Mutex<BTreeMap<String, (u64, Vec<u8>, std::time::SystemTime)>>> =
-                Arc::new(Mutex::new(BTreeMap::new()));
-            let next_gen = Arc::new(AtomicU64::new(1));
-            let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-            let objects_srv = Arc::clone(&objects);
-            let gen_srv = Arc::clone(&next_gen);
-            let paths_srv = Arc::clone(&seen_paths);
-            let server = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
-                    let objects = Arc::clone(&objects_srv);
-                    let next_gen = Arc::clone(&gen_srv);
-                    let seen_paths = Arc::clone(&paths_srv);
-                    let service = hyper::service::service_fn(
-                        move |req: hyper::Request<hyper::body::Incoming>| {
-                            let objects = Arc::clone(&objects);
-                            let next_gen = Arc::clone(&next_gen);
-                            let seen_paths = Arc::clone(&seen_paths);
-                            async move {
-                                let method = req.method().clone();
-                                let path = req.uri().path().to_owned();
-                                let if_gen = req
-                                    .headers()
-                                    .get("x-goog-if-generation-match")
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_owned);
-                                let body_bytes = req
-                                    .into_body()
-                                    .collect()
-                                    .await
-                                    .map(|c| c.to_bytes().to_vec())
-                                    .unwrap_or_default();
-                                seen_paths.lock().unwrap().push(path.clone());
-                                let now = std::time::SystemTime::now();
-                                let date = httpdate::fmt_http_date(now);
-                                let resp = match method {
-                                    hyper::Method::PUT => {
-                                        let mut map = objects.lock().unwrap();
-                                        let cur_gen = map.get(&path).map(|(g, _, _)| *g);
-                                        let conflict = match if_gen.as_deref() {
-                                            Some("0") => cur_gen.is_some(),
-                                            Some(expected) => cur_gen
-                                                .is_none_or(|g| g.to_string() != expected),
-                                            None => false,
-                                        };
-                                        if conflict {
-                                            hyper::Response::builder()
-                                                .status(hyper::StatusCode::PRECONDITION_FAILED)
-                                                .header(hyper::header::DATE, date)
-                                                .body(Full::new(bytes::Bytes::new()))
-                                                .unwrap()
-                                        } else {
-                                            let generation =
-                                                next_gen.fetch_add(1, Ordering::Relaxed);
-                                            map.insert(path, (generation, body_bytes, now));
-                                            hyper::Response::builder()
-                                                .status(hyper::StatusCode::OK)
-                                                .header(hyper::header::DATE, date)
-                                                .header(
-                                                    hyper::header::ETAG,
-                                                    format!("\"{generation}\""),
-                                                )
-                                                .header(
-                                                    "x-goog-generation",
-                                                    generation.to_string(),
-                                                )
-                                                .body(Full::new(bytes::Bytes::new()))
-                                                .unwrap()
-                                        }
-                                    }
-                                    hyper::Method::HEAD => {
-                                        let map = objects.lock().unwrap();
-                                        if let Some((generation, bytes, modified)) = map.get(&path)
-                                        {
-                                            hyper::Response::builder()
-                                                .status(hyper::StatusCode::OK)
-                                                .header(hyper::header::DATE, date)
-                                                .header(
-                                                    hyper::header::LAST_MODIFIED,
-                                                    httpdate::fmt_http_date(*modified),
-                                                )
-                                                .header(
-                                                    hyper::header::ETAG,
-                                                    format!("\"{generation}\""),
-                                                )
-                                                .header(
-                                                    "x-goog-generation",
-                                                    generation.to_string(),
-                                                )
-                                                .header(
-                                                    hyper::header::CONTENT_LENGTH,
-                                                    bytes.len().to_string(),
-                                                )
-                                                .body(Full::new(bytes::Bytes::new()))
-                                                .unwrap()
-                                        } else {
-                                            hyper::Response::builder()
-                                                .status(hyper::StatusCode::NOT_FOUND)
-                                                .header(hyper::header::DATE, date)
-                                                .body(Full::new(bytes::Bytes::new()))
-                                                .unwrap()
-                                        }
-                                    }
-                                    hyper::Method::DELETE => {
-                                        objects.lock().unwrap().remove(&path);
-                                        hyper::Response::builder()
-                                            .status(hyper::StatusCode::NO_CONTENT)
-                                            .header(hyper::header::DATE, date)
-                                            .body(Full::new(bytes::Bytes::new()))
-                                            .unwrap()
-                                    }
-                                    _ => hyper::Response::builder()
-                                        .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
-                                        .header(hyper::header::DATE, date)
-                                        .body(Full::new(bytes::Bytes::new()))
-                                        .unwrap(),
-                                };
-                                Ok::<_, std::convert::Infallible>(resp)
-                            }
-                        },
-                    );
-                    tokio::spawn(async move {
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-            });
-
-            let sa_key = format!(
-                r#"{{"private_key":"k","private_key_id":"id","client_email":"e@example.com","disable_oauth":true,"gcs_base_url":"http://{addr}"}}"#
-            );
-            for (bucket_name, expected_prefix) in [
-                ("my-bucket", "/my%2Dbucket/"),
-                ("my_bucket", "/my%5Fbucket/"),
-                ("my.bucket", "/my%2Ebucket/"),
-                ("team-data_01.prod", "/team%2Ddata%5F01%2Eprod/"),
-            ] {
-                seen_paths.lock().unwrap().clear();
-                let options = [
-                    ("google_service_account_key".to_owned(), sa_key.clone()),
-                    ("allow_http".to_owned(), "true".to_owned()),
-                ];
-                let url = format!("gs://{bucket_name}/prefix");
-                let bucket =
-                    ObjectBucket::reached(reach(&url, options, &Client::DEFAULT).unwrap());
-                assert_eq!(bucket.now(), 0, "{bucket_name}");
-                assert_eq!(probe(&bucket, 1).await, Ok(()), "{bucket_name}");
-                assert!(bucket.now() > 0, "{bucket_name} clock should be dated after probe");
-                let paths = seen_paths.lock().unwrap();
-                assert!(!paths.is_empty(), "{bucket_name}");
-                for path in paths.iter() {
-                    assert!(
-                        path.starts_with(expected_prefix),
-                        "expected percent-encoded bucket prefix {expected_prefix}, got {path}"
-                    );
-                }
+        use crate::gcs_server::{GcsServer, Layout};
+        runtime().block_on(async {
+            let names = ["my-bucket", "my_bucket", "my.bucket", "team-data_01.prod"];
+            let buckets: Vec<(&str, Layout)> =
+                names.iter().map(|name| (*name, Layout::Regional)).collect();
+            let server = GcsServer::start(&buckets);
+            for name in names {
+                let bucket = server.bucket(name, "prefix");
+                assert_eq!(bucket.now(), 0, "{name}");
+                assert_eq!(probe(&*bucket, 1).await, Ok(()), "{name}");
+                assert!(bucket.now() > 0, "{name}: its clock dated after its probe");
             }
+            assert!(server.requests().get("GetBucket").copied().unwrap_or(0) >= names.len() as u64);
+        });
+    }
 
-            server.abort();
+    /// cladefs: GCS over gRPC (doc-34), through cladefs's client, does what every bucket must,
+    /// regional and zonal, and cells live there: the simulated GCS is as Cloud Storage is to them.
+    #[cfg(not(madsim))]
+    #[test]
+    fn gcs_buckets_conform() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        runtime().block_on(async {
+            for layout in [Layout::Regional, Layout::Zonal] {
+                let server = GcsServer::start(&[(BUCKET, layout)]);
+                crate::bucket::conformance(&*server.bucket(BUCKET, "conformance"), "conformance")
+                    .await;
+                cell_lifecycle(server.bucket(BUCKET, "cells"), 1).await;
+                let zonal = matches!(layout, Layout::Zonal);
+                let served = server.requests();
+                let read = |call| served.get(call).copied().unwrap_or(0);
+                // A zonal bucket's reads are `BidiReadObject`s, a regional one's `ReadObject`s.
+                assert_eq!(
+                    (read("ReadObject") > 0, read("BidiReadObject") > 0),
+                    (!zonal, zonal),
+                    "{layout:?}"
+                );
+            }
+        });
+    }
+
+    /// cladefs: review 784/792's refusals over gRPC (doc-34): an update of generation 0 creates
+    /// nothing; a version read is that version's or none, generation 0 none; a level listed by
+    /// delimiter names a prefix holding `#` as itself; an endpoint with a path, or of plain text
+    /// without `allow_http`, is refused.
+    #[cfg(not(madsim))]
+    #[test]
+    fn gcs_refuses_what_names_no_object() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        use object_store::{
+            GetOptions, ObjectStore as _, ObjectStoreExt as _, PutPayload, UpdateVersion,
+        };
+        runtime().block_on(async {
+            let server = GcsServer::start(&[(BUCKET, Layout::Regional)]);
+            let reached = reach(&format!("gs://{BUCKET}/x"), server.options(), &Client::DEFAULT);
+            let store = reached.unwrap().objects;
+            let path = Path::from("x/key");
+            let zero = UpdateVersion { e_tag: Some("0".to_owned()), version: None };
+            let mode = object_store::PutMode::Update(zero);
+            let updated = store.put_opts(&path, PutPayload::from_static(b"a"), mode.into()).await;
+            assert!(
+                matches!(updated, Err(object_store::Error::Precondition { .. })),
+                "{updated:?}"
+            );
+            assert!(matches!(store.head(&path).await, Err(object_store::Error::NotFound { .. })));
+            let first = store.put(&path, PutPayload::from_static(b"one")).await.unwrap();
+            // Rewritten at once: the store alone, without its bucket's spacing of writes.
+            server.space_writes(std::time::Duration::ZERO);
+            store.put(&path, PutPayload::from_static(b"two")).await.unwrap();
+            for version in [first.version.clone(), Some("0".to_owned())] {
+                let options = GetOptions { version, ..GetOptions::default() };
+                let read = store.get_opts(&path, options).await.map(|_| ());
+                assert!(read.is_err(), "a version no longer live, or none, read: {read:?}");
+            }
+            let odd = Path::from("x/a#b/c");
+            store.put(&odd, PutPayload::from_static(b"odd")).await.unwrap();
+            let level = store.list_with_delimiter(Some(&Path::from("x"))).await.unwrap();
+            let prefixes: Vec<String> =
+                level.common_prefixes.iter().map(|prefix| prefix.to_string()).collect();
+            assert_eq!(prefixes, [Path::from("x/a#b").to_string()]);
+            let under = store.list(Some(&level.common_prefixes[0])).map_ok(|meta| meta.location);
+            let under: Vec<Path> = futures::TryStreamExt::try_collect(under).await.unwrap();
+            assert_eq!(under, [odd]);
+
+            let refused = |options: Vec<(String, String)>| {
+                reach("gs://somewhere/x", options, &Client::DEFAULT).err().unwrap_or_default()
+            };
+            let pathed = vec![("google_base_url".to_owned(), "https://gcs.example/a".to_owned())];
+            assert!(refused(pathed).contains("no path"));
+            let plain = vec![("google_base_url".to_owned(), "http://127.0.0.1:1".to_owned())];
+            assert!(refused(plain).contains("allow_http"));
+        });
+    }
+
+    /// cladefs: a zonal bucket of GCS takes offset-checked appends (doc-29, doc-34), as a fast WAL
+    /// bucket must (its probe passes): a writer's, a taker's at the object's length, and none of
+    /// the writer's after it, at the length it knew; a taker finds that length exact by a head,
+    /// though the object isn't finalized and a listing says less. A regional bucket refuses
+    /// appends, as its probe says.
+    #[cfg(not(madsim))]
+    #[test]
+    fn gcs_zonal_buckets_append_at_offsets() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        let bytes = |b: &'static [u8]| bytes::Bytes::from_static(b);
+        runtime().block_on(async {
+            let zonal = GcsServer::start(&[(BUCKET, Layout::Zonal)]);
+            zonal.bucket(BUCKET, "fast").probed_append(1).await.unwrap();
+            let (writer, taker) = (zonal.bucket(BUCKET, "fast"), zonal.bucket(BUCKET, "fast"));
+            assert_eq!(writer.append("wal/0", 0, bytes(b"head")).await, Ok(4));
+            assert_eq!(writer.append("wal/0", 4, bytes(b"one")).await, Ok(7));
+            assert_eq!(writer.append("wal/0", 4, bytes(b"one")).await, Err(Error::Precondition));
+            assert_eq!(taker.head("wal/0").await.map(|meta| meta.size), Ok(7));
+            let listed = taker.list("wal/").await.unwrap();
+            assert_eq!(listed.iter().map(|meta| meta.size).collect::<Vec<_>>(), [4]);
+            assert_eq!(taker.append("wal/0", 7, bytes(b"FENCE")).await, Ok(12));
+            assert_eq!(writer.append("wal/0", 7, bytes(b"two")).await, Err(Error::Precondition));
+            assert_eq!(writer.get("wal/0").await.map(|object| object.bytes), Ok(b"headoneFENCE".to_vec()));
+            assert_eq!(taker.get_range("wal/0", ByteRange::Suffix(5)).await, Ok(b"FENCE".to_vec()));
+            // An append of more than a message's worth, in messages of 2 MiB, whole.
+            let big = bytes::Bytes::from(vec![7u8; crate::gcs::MAX_WRITE_CHUNK * 2 + 3]);
+            let end = 12 + big.len() as u64;
+            assert_eq!(writer.append("wal/1", 0, bytes(b"head")).await, Ok(4));
+            assert_eq!(writer.append("wal/1", 4, big.clone()).await, Ok(end - 8));
+            let read = writer.get_range("wal/1", ByteRange::Bounded(4..end - 8)).await.unwrap();
+            assert!(read == big, "the append read back whole");
+
+            let regional = GcsServer::start(&[(BUCKET, Layout::Regional)]);
+            let refused = regional.bucket(BUCKET, "fast").probed_append(2).await.unwrap_err();
+            let unsupported = "fast WAL probe (create at offset 0) at probe/append-0000000000002: the \
+                               store does not do what the request asks";
+            assert_eq!(refused, unsupported);
         });
     }
 

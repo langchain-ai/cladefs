@@ -32,8 +32,9 @@ swap, throttled to ~1 swap/s per object on GCS).
 
 **Fast WAL** solves this by placing the unuploaded commit tail in a managed **appendable zonal
 object store** — **Amazon S3 Express One Zone** (`PutObject` with `x-amz-write-offset-bytes`,
-implemented today) or **Google Cloud Storage Rapid Storage** (gRPC `BidiWriteObject` with
-`finish_write`, planned and rejected at boot until implemented) — instead of peer compute hosts'
+implemented) or **Google Cloud Storage Rapid Storage** (gRPC `BidiWriteObject` on appendable
+objects, its client implemented 2026-12-06, doc-34; refused at boot until board 16546, as an
+append or a create there may land in part) — instead of peer compute hosts'
 local SSDs. Every compute host stays stateless cache-only on the commit critical path: losing any
 compute host or wiping its SSD at any moment loses zero acknowledged commits.
 
@@ -191,10 +192,11 @@ bucket: old_bucket })`:
        created `cur`), re-read `cur` and continue. On success, fencing is done.
      - If present and ends with `Rolled`: advance `cur = cur + 1` and loop.
      - If present and ends with `Fence` (or GCS `finalized`): fencing is done.
-     - Otherwise (open): on GCS Rapid, call `BidiWriteObject` takeover + `finish_write = true` (if
-       zombie snuck `Rolled` in first, advance `cur + 1`); on S3 Express, append `Fence` at
-       `x-amz-write-offset-bytes = len` (on `InvalidWriteOffset`, re-read and retry). Once `Fence`
-       lands on a non-`Rolled` object, by `rollBeforeNext` the zombie can never open `cur + 1`.
+     - Otherwise (open): append `Fence` at the object's length (S3 Express's
+       `x-amz-write-offset-bytes = len`; GCS Rapid's `BidiWriteObject` on the object's generation
+       at `write_offset = len`, which takes the object over from the zombie's stream, doc-34; on a
+       wrong offset, re-read and retry). Once `Fence` lands on a non-`Rolled` object, by
+       `rollBeforeNext` the zombie can never open `cur + 1`.
 3. **Recover and copy large extents:**
    - Read `<C>wal/<old_ep>/0..=fenced_seg` up to `Fence`, verify all MACs under the cell's DEK, and
      drop commits already covered by `head.up`.

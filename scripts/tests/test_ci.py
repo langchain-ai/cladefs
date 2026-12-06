@@ -78,9 +78,9 @@ class Ci(unittest.TestCase):
         protox, not protoc, and no bindgen, which loads libclang, in cladefs's workspace or the guest
         tests'. One that comes needs them back. The VMM's has it, its part's own libclang's why.
         cladefs: protox's descriptors generated from, its tonic-build told to run no protoc: in
-        every crate that compiles a .proto, cladefs's APIs' (cladefs_proto, since the crate split)
-        and machined's (board 13467)."""
-        for crate in ["cladefs_proto", "machined"]:
+        every crate that compiles a .proto, cladefs's APIs' (cladefs_proto, since the crate split),
+        machined's (board 13467) and Cloud Storage's (gcs_proto, board 16529)."""
+        for crate in ["cladefs_proto", "machined", "gcs_proto"]:
             build = (ROOT / "crates" / crate / "build.rs").read_text()
             self.assertIn("protox::Compiler", build, crate)
             self.assertIn(".skip_protoc_run()", build, crate)

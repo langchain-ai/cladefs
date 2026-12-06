@@ -861,13 +861,16 @@ dependencies = [
  "bincode",
  "bucket_cell",
  "bytes",
+ "chrono",
  "cladefs_config",
+ "crc-fast",
  "extent_frame",
  "extent_keys",
  "fail",
  "formats",
  "fprint",
  "futures",
+ "gcs_proto",
  "getrandom 0.2.17",
  "host_fs",
  "http-body-util",
@@ -879,11 +882,13 @@ dependencies = [
  "log",
  "madsim",
  "madsim-tokio",
+ "madsim-tonic",
  "mimalloc",
  "node_local",
  "object_store",
  "opentelemetry",
  "prost 0.14.4",
+ "prost-types 0.14.4",
  "rand 0.10.3",
  "reqwest",
  "rustc-hash",
@@ -2045,6 +2050,18 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "gcs_proto"
+version = "0.1.0"
+dependencies = [
+ "madsim-tonic",
+ "madsim-tonic-build",
+ "prost 0.14.4",
+ "prost-types 0.14.4",
+ "protox",
+ "tonic-prost",
 ]
 
 [[package]]
@@ -5189,6 +5206,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs",
  "socket2",
  "sync_wrapper",
  "tokio",

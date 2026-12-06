@@ -94,6 +94,10 @@ pub mod faults;
 pub mod fetch;
 pub mod gates;
 pub mod gc_metrics;
+#[cfg(feature = "full")]
+pub(crate) mod gcs;
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
+pub mod gcs_server;
 #[cfg(all(test, feature = "full"))]
 mod golden;
 pub mod head;

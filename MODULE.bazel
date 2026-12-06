@@ -142,6 +142,7 @@ _MEMBER_MANIFESTS = [
     "//crates/fprint:Cargo.toml",
     "//crates/fprint-macros:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",
+    "//crates/gcs_proto:Cargo.toml",
     "//crates/host_fs:Cargo.toml",
     "//crates/libcladefs:Cargo.toml",
     "//crates/local_cell:Cargo.toml",

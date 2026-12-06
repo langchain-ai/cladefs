@@ -240,9 +240,10 @@ greater token. `taken_token` says the same, but only while the cell uploads.
 ### Fast WAL cells (appendable zonal object storage)
 
 When compute hosts have access to an appendable zonal object store (Amazon S3
-Express One Zone today; GCS Rapid Storage via gRPC `BidiWriteObject` is planned
-and currently rejected at boot), configure `[fast_wal].bucket` to its URL
-(`s3://...`, doc-29) in `cladefs.toml`. The daemon probes offset-checked append
+Express One Zone today; a zonal bucket of GCS Rapid Storage appends over gRPC,
+doc-34, but the daemon refuses it as a fast WAL bucket until board 16546, as a GCS
+append may land in part), configure `[fast_wal].bucket` to its URL (`s3://...`,
+doc-29) in `cladefs.toml`. The daemon probes offset-checked append
 semantics at boot and refuses to start if the bucket does not honor them.
 Optional `[fast_wal].large_extent_bytes` overrides the 256 KiB large-write
 direct-to-cold-bucket threshold. For cross-AZ takeover recovery, set
@@ -253,6 +254,20 @@ allowlist. Fast WAL cells
 zero local disk `fsync`s and keep compute nodes 100% stateless cache-only; losing
 any node at any time loses zero acknowledged commits, and takeover from another
 host fences and recovers the active WAL automatically.
+
+### GCS buckets (gRPC)
+
+A `gs://` bucket is reached over Cloud Storage's gRPC API (doc-34), for every request: cold
+buckets regional or zonal, and zonal (Rapid Storage) fast WAL buckets. Credentials are
+`object_store`'s for GCS (`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`, the
+metadata server; scope `devstorage.read_write`). The daemon asks Cloud Storage once whether a bucket
+is zonal (`storage.buckets.get`); a credential of objects alone says it instead with
+`GOOGLE_ZONAL=true` or `false` (per bucket, `CLADEFSD_BUCKET_N_GOOGLE_ZONAL`). On a zonal cold
+bucket, each object is written to `.cladefs-staging/` at the bucket's root and moved to its key
+(`storage.objects.move`): give the bucket a lifecycle rule deleting objects of that prefix a day
+old, which a host that died between the two leaves behind. `GOOGLE_BASE_URL`
+names where the API is (default `https://storage.googleapis.com`; `http://HOST:PORT` for a server
+of plain text).
 
 ### Buckets and their numbers
 

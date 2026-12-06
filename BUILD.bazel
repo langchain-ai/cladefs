@@ -67,6 +67,7 @@ filegroup(
         "//crates/fprint-macros:crate_files",
         "//crates/fault_injection:crate_files",
         "//crates/gc_wasm:crate_files",
+        "//crates/gcs_proto:crate_files",
         "//crates/host_fs:crate_files",
         "//crates/libcladefs:crate_files",
         "//crates/local_cell:crate_files",

@@ -117,6 +117,7 @@ fault_injection = { path = "crates/fault_injection" }
 host_fs = { path = "crates/host_fs" }
 cladefs_config = { path = "crates/cladefs_config" }
 cladefs_proto = { path = "crates/cladefs_proto" }
+gcs_proto = { path = "crates/gcs_proto" }
 cladefs_core = { path = "crates/cladefs_core" }
 cladefs_wire = { path = "crates/cladefs_wire" }
 cladefs_fs = { path = "crates/cladefs_fs" }

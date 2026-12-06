@@ -322,6 +322,7 @@ rust_library(
     crate_features = [
         "default",
         "tls-aws-lc",
+        "tls-native-roots",
     ],
     crate_name = "madsim_tonic",
     crate_root = "@crates//:madsim-tonic-lib-rs",
@@ -343,6 +344,7 @@ rust_library(
     crate_features = [
         "default",
         "tls-aws-lc",
+        "tls-native-roots",
     ],
     crate_name = "madsim_tonic",
     crate_root = "@crates//:madsim-tonic-lib-rs",

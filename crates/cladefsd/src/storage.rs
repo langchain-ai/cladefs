@@ -204,6 +204,21 @@ pub fn fast_wal_from_config(
         Some(bytes) => bytes.bytes(),
     };
     let mut allowed: Vec<String> = bucket.iter().cloned().collect();
+    // cladefs: a GCS Rapid bucket appends over gRPC (doc-34), but an append or a create there may
+    // land in part, which a takeover can't yet recover past: acknowledged commits could be lost
+    // until board 16546 makes the fast WAL bound and tolerate them (review 784 #4673).
+    // By the URL's scheme as `url::Url` reads it, as the bucket is opened by: in any case
+    // (review 792 #4730).
+    let gcs = bucket
+        .iter()
+        .chain(&cfg.allowed_buckets)
+        .find(|url| url::Url::parse(url.trim()).is_ok_and(|url| url.scheme() == "gs"));
+    if let Some(url) = gcs {
+        return Err(format!(
+            "fast_wal: {url}: a GCS fast WAL bucket waits on board 16546 (appends that land in \
+             part); use an S3 Express One Zone bucket"
+        ));
+    }
     if !cfg.allowed_buckets.is_empty() {
         if bucket.is_none() {
             return Err(
