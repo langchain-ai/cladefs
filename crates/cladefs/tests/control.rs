@@ -1483,16 +1483,34 @@ fn cells_are_made_fast_wal_through_the_control_api() {
 
     // Snapshot the shared fast WAL bucket FIRST and the cold bucket SECOND (still missing
     // `zero-rep-fw` because cold upload is paused) BEFORE releasing cold uploads or closing `vm3`.
+    // Skip local lock files (`.cladefs-lock.*`) and transient object-store staging files that may
+    // be unlinked/renamed concurrently while copying (board 16366).
     fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
         std::fs::create_dir_all(dst).unwrap();
         for entry in std::fs::read_dir(src).unwrap() {
             let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|s| s.starts_with(bucket_cell::local::LOCK) || s.contains('#'))
+            {
+                continue;
+            }
             let from = entry.path();
-            let to = dst.join(entry.file_name());
-            if from.is_dir() {
+            let to = dst.join(&name);
+            let meta = match std::fs::symlink_metadata(&from) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("stat {from:?}: {err}"),
+            };
+            if meta.is_dir() {
                 copy_tree(&from, &to);
             } else {
-                std::fs::copy(&from, &to).unwrap();
+                match std::fs::copy(&from, &to) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => panic!("copy {from:?} -> {to:?}: {err}"),
+                }
             }
         }
     }
@@ -1570,6 +1588,9 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     // Review 693 #4326: recover `cell3` from the pre-close `(cold_snap, wal_snap)` snapshot on a
     // brand-new cold daemon (token 2) to prove `cell3`'s own `zero-rep-fw` root and data were
     // durably recorded in the shared fast WAL at fsync return (before cold acknowledgement).
+    // Stop `daemon2` first so its background shared fast-WAL writer cannot access `fast_wal_dir`
+    // while we swap in `wal_snap` (board 16366).
+    drop(daemon2);
     let fast_wal_after = dir.path().join("fast-wal-after");
     std::fs::rename(&fast_wal_dir, &fast_wal_after).unwrap();
     std::fs::rename(&wal_snap, &fast_wal_dir).unwrap();
