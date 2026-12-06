@@ -68,23 +68,20 @@ pub struct Details {
 }
 
 impl Details {
-    /// These, each missing one taken from `others`. Preserves an existing KMS choice atomically
-    /// (`kms` and `master_key_id` are mutually exclusive; review 427 #2654).
+    /// These, each missing one of a bucket's whereabouts taken from `others`, their KMS choice
+    /// kept as it is, a pin or none: an addition fills in the root's entry, and never pins, nor
+    /// changes the pin of, a root hosts may have booted under (review 427 #2654, review 682
+    /// #4299: a root formatting's registry, unpinned, landing after `add-bucket` resolved a pin).
     #[cfg(feature = "full")]
-    fn or(self, others: &Self) -> Self {
+    fn filled(self, others: &Self) -> Self {
         let or = |mine: Option<String>, theirs: &Option<String>| mine.or_else(|| theirs.clone());
-        let (kms, master_key_id) = if self.kms.is_some() || self.master_key_id.is_some() {
-            (self.kms, self.master_key_id)
-        } else {
-            (others.kms.clone(), others.master_key_id.clone())
-        };
         Self {
             provider: or(self.provider, &others.provider),
             region: or(self.region, &others.region),
             url: or(self.url, &others.url),
             endpoint: or(self.endpoint, &others.endpoint),
-            kms,
-            master_key_id,
+            kms: self.kms,
+            master_key_id: self.master_key_id,
         }
     }
 }
@@ -513,7 +510,7 @@ pub async fn add_with<E: From<Error>>(
             Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
         })?;
         for root_entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
-            root_entry.details = std::mem::take(&mut root_entry.details).or(root_details);
+            root_entry.details = std::mem::take(&mut root_entry.details).filled(root_details);
         }
         changed.buckets.push(entry.clone());
         let bytes = layout::encode(&changed);

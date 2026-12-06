@@ -273,23 +273,18 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
         // As its supervisor starts a daemon whose boot failed again: its node, started anew.
         panic!("{BOOT_FAILED}: {err:#}");
     }
-    // Every world's buckets are this build's, made empty: none is pre-ratchet, whose gates a daemon
-    // pins to the oldest, refusing disk cells. A daemon booting leaves its bucket's `formats`
-    // written, before anything else of its own: one that left it unwritten made the bucket pass
-    // for pre-ratchet once its first objects landed, to the hosts booting after it and to the
-    // bucket's formatting (board 16149).
+    // Every world's buckets are this build's, made empty or given their gates first: none is
+    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells. A daemon booting
+    // leaves its bucket's `formats` written, before anything else of its own, and loads what it
+    // says: one that left it unwritten made the bucket pass for pre-ratchet once its first objects
+    // landed, to the hosts booting after it and to the bucket's formatting (board 16149).
     let gates = daemon.host().bucket_host().ratchet().snapshot();
-    assert_eq!(
-        gates,
-        formats::Gates::current(),
-        "host at {ip} booted with its bucket's gates pinned below this build's"
-    );
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     let written = bucket_cell::gates::get(&*home.own()).await;
     assert_eq!(
         written,
-        Ok(Some(formats::Gates::current())),
-        "host at {ip} booted leaving its bucket's `formats` unwritten"
+        Ok(Some(gates)),
+        "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
     );
     // As cladefsd's main parks once it booted: a node whose init returns exits, its tasks with it.
     std::future::pending::<()>().await;

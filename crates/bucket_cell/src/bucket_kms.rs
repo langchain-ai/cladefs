@@ -458,25 +458,41 @@ async fn shred_buckets_inner(
     wait: Duration,
 ) -> Shredded {
     let mut shredded = Shredded::default();
-    let own = match identity::get(&*home.own()).await {
-        Ok(id) => id.map(|id| id.number),
-        Err(why) => {
-            shredded.failed.push((NAMED, format!("the host's bucket's identity: {why}")));
-            None
-        }
-    };
+    let found = identity::get(&*home.own()).await;
     let mut registries = Vec::new();
-    match identity::registry_once(&*home.own()).await {
-        Ok(reg) => registries.push(reg),
+    let home_registry = identity::registry_once(&*home.own()).await;
+    match &home_registry {
+        Ok(reg) => registries.push(reg.clone()),
         Err(err) => shredded.failed.push((identity::ROOT, format!("the registry: {err}"))),
     }
-    // A root whose formatting was cut short before its identity (`identity::format` writes the
-    // registry first, board 16149): the root its registry records, under the KMS it pins, as a
-    // booting host takes it (review 675 #4252).
-    let own = own.or_else(|| {
-        let home_registry = registries.first().and_then(Option::as_ref)?;
-        identity::formatting(home_registry).map(|entry| entry.number)
-    });
+    // The home bucket's number, as a booting host establishes it: its identity; with none, the
+    // root a formatting's registry records (`identity::format` writes the registry first, board
+    // 16149, review 675 #4252), or the identity read again once its registry records more buckets
+    // (review 682 #4300). Neither telling, its KMS is unknown and nothing is destroyed in it.
+    let own = match (found, &home_registry) {
+        (Ok(Some(found)), _) => Ok(Some(found.number)),
+        (Err(why), _) => Err(format!("the host's bucket's identity: {why}")),
+        (Ok(None), Err(_)) => Err("the host's bucket's identity: none, its registry unread".into()),
+        (Ok(None), Ok(None)) => Ok(None),
+        (Ok(None), Ok(Some(registry))) => match identity::formatting(registry) {
+            Some(entry) => Ok(Some(entry.number)),
+            None => match identity::get(&*home.own()).await {
+                Ok(Some(found)) => Ok(Some(found.number)),
+                Ok(None) => Err(format!(
+                    "the host's bucket's identity: none, its registry recording {} buckets",
+                    registry.buckets.len()
+                )),
+                Err(why) => Err(format!("the host's bucket's identity: {why}")),
+            },
+        },
+    };
+    let (own, home_known) = match own {
+        Ok(own) => (own, true),
+        Err(why) => {
+            shredded.failed.push((NAMED, why));
+            (None, false)
+        }
+    };
     if own.is_some_and(|n| n != identity::ROOT) {
         match home.numbered(identity::ROOT).await {
             Ok(root) => match identity::registry_once(&*root).await {
@@ -511,6 +527,8 @@ async fn shred_buckets_inner(
         },
     };
     match own_selected {
+        // Its backend unknown: nothing destroyed in it, its failure said above.
+        _ if !home_known => {}
         Err(why) => shredded.failed.push((own_num, why)),
         Ok(Some(url)) => shredded.named.push((own_num, url)),
         // Its `formats` first, as this build writes it before any other object of a bucket

@@ -242,7 +242,22 @@ pub fn format_bucket_on(
         require_pin && !settled,
     )?;
     let details = located(url, details)?;
-    on_buckets(bucket_cell::identity::format(&*bucket, &details))
+    let identity = on_buckets(bucket_cell::identity::format(&*bucket, &details))?;
+    // An extent daemon's formatting, with no pin, may have landed its registry after the check
+    // above, which `format` then finished, keeping it (review 682 #4299): said, never reported as
+    // the pinned root asked for.
+    if require_pin && !settled && identity.number == bucket_cell::identity::ROOT {
+        let recorded = on_buckets(bucket_cell::identity::registry(&*bucket))?;
+        let entry = recorded.as_ref().and_then(|r| r.bucket(bucket_cell::identity::ROOT));
+        if entry.is_none_or(|e| e.details.kms.is_none() && e.details.master_key_id.is_none()) {
+            let refused = anyhow::anyhow!(
+                "format-bucket: {url} was formatted by an extent daemon's first cell, with no KMS \
+                 pin, while this formatting ran: its root records none"
+            );
+            return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+        }
+    }
+    Ok(identity)
 }
 
 /// cladefs: adds the bucket at `url`, with `details`, to the buckets of the root bucket at
