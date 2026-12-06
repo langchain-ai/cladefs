@@ -31,11 +31,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[cfg(madsim)]
-type ClockInstant = tokio::time::Instant;
-#[cfg(not(madsim))]
-type ClockInstant = Instant;
 use storage_device::ExtentId;
 
 /// cladefs: the bytes of a sector of an open segment, whose raw file an encrypted cell encrypts a
@@ -341,9 +336,9 @@ pub(crate) struct Segments<F> {
     /// [`Segments::pending_checkpoint_growth`] is O(1) (board 14993, review 484 #3060).
     full_checkpoint_growth: u64,
     /// When it opened.
-    opened: ClockInstant,
+    opened: Instant,
     /// When data was last written to the open segment (hotbed question 534).
-    last_written: Option<ClockInstant>,
+    last_written: Option<Instant>,
     /// Whether the next commit closes it, whatever it holds.
     close_wanted: bool,
     /// cladefs: the versions the next commit cuts at its end, which close the open segment
@@ -482,7 +477,7 @@ impl<F: File> Segments<F> {
             committed_len: 0,
             full: Vec::new(),
             full_checkpoint_growth: 0,
-            opened: ClockInstant::now(),
+            opened: Instant::now(),
             last_written: None,
             close_wanted: false,
             cutting: Vec::new(),
@@ -539,7 +534,7 @@ impl<F: File> Segments<F> {
         let open = self.open;
         Unsectored::check(self.tracked[&open].len, len)?;
         if len > 0 {
-            self.last_written = Some(ClockInstant::now());
+            self.last_written = Some(Instant::now());
         }
         Ok(self.change(open, |segment| {
             let Phase::Open { raw: file, .. } = &segment.phase else {
@@ -612,7 +607,7 @@ impl<F: File> Segments<F> {
         Unsectored::check(self.tracked[&self.open].len, len)?;
         self.written = true;
         if len > 0 {
-            self.last_written = Some(ClockInstant::now());
+            self.last_written = Some(Instant::now());
         }
         Ok(self.change(self.open, |segment| {
             let Phase::Open { raw: file, .. } = &segment.phase else {
@@ -1082,7 +1077,7 @@ impl<F: File> Segments<F> {
         self.unsynced_entries.insert(next);
         self.open = next;
         self.committed_len = 0;
-        self.opened = ClockInstant::now();
+        self.opened = Instant::now();
         self.last_written = None;
         self.close_wanted = false;
         unframed
@@ -1256,7 +1251,7 @@ impl<F: File> Segments<F> {
         self.unsynced_entries.insert(next);
         self.open = next;
         self.committed_len = 0;
-        self.opened = ClockInstant::now();
+        self.opened = Instant::now();
         self.last_written = None;
         // What is in it, the commit closing it syncs (`seal_off`); the next's entry with those of
         // segments closed.

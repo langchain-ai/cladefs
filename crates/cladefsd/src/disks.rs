@@ -485,7 +485,7 @@ impl DiskPool {
     /// allotment on `disk` immediately and renames atomically into `<CELL_PADDED>` on the same FS.
     pub(crate) fn staging_path(disk: &ManagedDisk, tenant: u64) -> Result<PathBuf, Errno> {
         let tenant_dir = Self::ensure_tenant_dir(disk, tenant)?;
-        let nonce: u64 = rand::random();
+        let nonce: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
         Ok(tenant_dir.join(format!(".staging-{nonce:016x}")))
     }
 

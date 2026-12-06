@@ -165,14 +165,15 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 /// could have found.
 pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     let cell = healed.cell;
-    // Stop any non-owner hosts (`nodes[1..]`) before the final sweeps when checking zero leftover
-    // garbage: earlier rounds that finished on fast WAL or timed out without killing their host
-    // can leave stale old-epoch cold uploaders sleeping on their upload interval, which would
-    // otherwise wake up after `sweep_until_quiet` lists the bucket and upload an unreferenced
-    // segment right before `uncollected` checks (board 16324).
+    // Fence and stop any non-owner hosts (`nodes[1..]`) before the final sweeps when checking zero
+    // leftover garbage: earlier rounds that finished on fast WAL or timed out without killing their
+    // host can leave stale old-epoch cold uploaders sleeping on their upload interval, and a
+    // delayed `restart_on_panic_matching` timer could otherwise reboot a non-owner mid-sweep,
+    // writing an unreferenced segment right before `uncollected` checks (board 16324, review 696
+    // #4333).
     if !(healed.profile.zombies || healed.profile.stale) {
         for node in healed.nodes.iter().skip(1) {
-            node_local::kill(node.id()).await;
+            crate::fence_host(node.id()).await;
         }
     }
     // Nothing of the cell's host's in flight: what its uploader had behind, in the bucket.

@@ -2347,10 +2347,10 @@ impl Connection {
         if !self.ended.load(Ordering::Acquire) {
             tokio::select! {
                 biased;
+                () = ending => {}
                 turn = self.asking_mappings.clone().acquire_owned() => {
                     return Ok(turn.expect("a connection's MAPPINGS turns are never closed"));
                 }
-                () = ending => {}
             }
         }
         let what = "the connection ended waiting for its turn at MAPPINGS";
@@ -2382,8 +2382,8 @@ impl Connection {
         if !self.ended.load(Ordering::Acquire) {
             tokio::select! {
                 biased;
-                () = self.tenant.in_flight().take(bytes) => return Ok(()),
                 () = ending => {}
+                () = self.tenant.in_flight().take(bytes) => return Ok(()),
             }
         }
         let what = "the connection ended waiting for its tenant's bytes in flight";

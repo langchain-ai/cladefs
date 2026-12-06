@@ -167,12 +167,43 @@ pub struct Incarnation {
     generation: u64,
 }
 
+/// Whether `id` is madsim's runner node 0 (`madsim-main`), which madsim 0.2.34 keeps in
+/// `main_info` instead of `nodes` so `Handle::is_exit` panics on it (review 696 #4331).
+#[cfg(madsim)]
+fn is_runner_node(id: madsim::task::NodeId) -> bool {
+    use std::fmt::Write as _;
+    struct Buf {
+        bytes: [u8; 2],
+        len: usize,
+    }
+    impl std::fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for &b in s.as_bytes() {
+                if self.len < self.bytes.len() {
+                    self.bytes[self.len] = b;
+                }
+                self.len += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut out = Buf { bytes: [0; 2], len: 0 };
+    // Writing into an infallible in-memory buffer never fails.
+    let _ = write!(out, "{id}");
+    out.len == 1 && out.bytes[0] == b'0'
+}
+
 impl Incarnation {
     /// The incarnation of the host this runs on.
     pub fn now() -> Self {
         #[cfg(madsim)]
         let node = match madsim::runtime::Handle::try_current() {
-            Ok(_) => Some((std::thread::current().id(), madsim::plugin::node())),
+            Ok(handle) => {
+                let id = madsim::plugin::node();
+                // Runner node 0 cannot be killed and is absent from madsim's `nodes` map.
+                (!is_runner_node(id) && handle.get_node(id).is_some())
+                    .then(|| (std::thread::current().id(), id))
+            }
             // Outside a madsim runtime there is no simulated node to track.
             Err(_) => None,
         };
@@ -188,12 +219,15 @@ impl Incarnation {
     pub fn is_gone(&self) -> bool {
         #[cfg(madsim)]
         if let Some(node) = self.node {
-            if let Ok(handle) = madsim::runtime::Handle::try_current()
-                && handle.is_exit(node.1)
-            {
+            if generation_of(node) != self.generation {
                 return true;
             }
-            if generation_of(node) != self.generation {
+            if node.0 == std::thread::current().id()
+                && let Ok(handle) = madsim::runtime::Handle::try_current()
+                && !is_runner_node(node.1)
+                && handle.get_node(node.1).is_some()
+                && handle.is_exit(node.1)
+            {
                 return true;
             }
         }
@@ -218,7 +252,8 @@ pub fn sim_random_u64() -> Option<u64> {
 pub fn dying() -> bool {
     #[cfg(madsim)]
     if let Ok(handle) = madsim::runtime::Handle::try_current() {
-        return handle.is_exit(madsim::plugin::node());
+        let id = madsim::plugin::node();
+        return !is_runner_node(id) && handle.get_node(id).is_some() && handle.is_exit(id);
     }
     false
 }

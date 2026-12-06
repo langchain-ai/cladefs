@@ -29,7 +29,7 @@ use futures::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use storage_device::ExtentId;
 
 /// Format version written in `CFWAL002` shared headers and tombstones.
@@ -2549,9 +2549,7 @@ impl SharedFastWalDriver {
         let mut key =
             layout::shared_wal(header.host_incarnation, header.stream_epoch, header.segment);
 
-        // Use tokio's clock so madsim's adaptive batcher observes simulated RTT deterministically
-        // instead of host wall-clock jitter (board 16322).
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let mut transient_failures = 0u32;
         let mut in_progress = 0u32;
         loop {
@@ -4295,7 +4293,7 @@ mod tests {
                         bar.wait().await;
                         let mut lats = Vec::with_capacity(COMMITS_PER_CELL as usize);
                         for seq in 1..=COMMITS_PER_CELL {
-                            let t0 = std::time::Instant::now();
+                            let t0 = Instant::now();
                             sink.push(vec![make_commit(cell, wal_epoch, seq, &payload)], seq);
                             wait_durable(&sink, &changed, seq).await;
                             lats.push(t0.elapsed());
@@ -4304,7 +4302,7 @@ mod tests {
                     }));
                 }
 
-                let t_all = std::time::Instant::now();
+                let t_all = Instant::now();
                 let mut all_lats = Vec::with_capacity(num_cells * COMMITS_PER_CELL as usize);
                 for h in handles {
                     all_lats.extend(h.await.unwrap());

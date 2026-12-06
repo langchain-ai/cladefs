@@ -17,8 +17,7 @@ use crate::object_bucket::{ObjectBucket, Registered, Stats};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How long a routed bucket goes by what it last listed of a cell's mirror markers here before
 /// listing them again ([`RoutedBucket::mirrored`]).

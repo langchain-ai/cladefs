@@ -165,5 +165,11 @@ fn incarnation_tracks_its_origin_node_across_kill_and_restart() {
         let on_restarted =
             handle.get_node(node.id()).unwrap().spawn(async move { inc.is_gone() }).await.unwrap();
         assert!(on_restarted, "pre-restart incarnation must stay gone on restarted node");
+
+        // Runner-owned incarnations (node 0, absent from madsim's `nodes` map) must never panic
+        // on `is_gone()` or `dying()` (review 696 #4331).
+        let runner_inc = node_local::Incarnation::now();
+        assert!(!runner_inc.is_gone(), "runner incarnation must not be gone");
+        assert!(!node_local::dying(), "runner must not report dying");
     });
 }

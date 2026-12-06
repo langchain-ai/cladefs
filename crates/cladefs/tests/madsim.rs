@@ -169,6 +169,11 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
     // As a host's process boots: its statics anew, its node started again by madsim itself too, as
     // after a boot failing (`BOOT_FAILED`), which `node_local::restart` doesn't start.
     node_local::starting();
+    // If the test fenced this host for final quiescence (`fence_host`, review 696 #4333), park
+    // immediately so a delayed `restart_on_panic_matching` timer cannot touch disk or bucket.
+    if is_fenced(madsim::plugin::node()) {
+        std::future::pending::<()>().await;
+    }
     // Its root on its own disk, in memory, which a kill crashes (host_fs, TASK-685.4): as a host's
     // root is, there before its daemon, durable. Made by its setup, which retries a call its disk
     // fails as the seed says (a stat's among them, board 14722) until it is made.
@@ -328,6 +333,40 @@ fn daemon_on(node: madsim::task::NodeId) -> Option<Arc<cladefs::cladefsd::Daemon
 fn forget_daemon(node: madsim::task::NodeId) {
     let key = (std::thread::current().id(), node);
     daemons().lock().unwrap().remove(&key);
+}
+
+/// Simulated host nodes fenced against delayed `restart_on_panic_matching` reboots during final
+/// quiescence and garbage checks (board 16324, review 696 #4333).
+fn fenced_hosts() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, madsim::task::NodeId)>> {
+    static FENCED: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(std::thread::ThreadId, madsim::task::NodeId)>>,
+    > = std::sync::OnceLock::new();
+    FENCED.get_or_init(Default::default)
+}
+
+fn is_fenced(node: madsim::task::NodeId) -> bool {
+    let key = (std::thread::current().id(), node);
+    fenced_hosts().lock().unwrap().contains(&key)
+}
+
+fn unfence_host(node: madsim::task::NodeId) {
+    let key = (std::thread::current().id(), node);
+    fenced_hosts().lock().unwrap().retain(|entry| *entry != key);
+}
+
+/// Fences `node` so any delayed supervised restart parks before touching disk or bucket, then
+/// kills it until `node_local::kill` observes it stayed down through its full drain (board 16324,
+/// review 696 #4333).
+async fn fence_host(node: madsim::task::NodeId) {
+    let key = (std::thread::current().id(), node);
+    {
+        let mut fenced = fenced_hosts().lock().unwrap();
+        if !fenced.contains(&key) {
+            fenced.push(key);
+        }
+    }
+    while !node_local::kill(node).await {}
+    forget_daemon(node);
 }
 
 /// cladefs: kills simulated host `node` and starts it again, as `node_local::restart` does, its
@@ -1717,7 +1756,11 @@ impl Drop for Ended {
     fn drop(&mut self) {
         let handle = madsim::runtime::Handle::current();
         for &node in &self.0 {
+            // Kill first so `OpenCell`/`Uploader`/`LocalCell` dropped by `forget_daemon` see the
+            // node as gone rather than alive, then clear host harness tables for subsequent runs.
             handle.kill(node);
+            forget_daemon(node);
+            unfence_host(node);
         }
     }
 }
