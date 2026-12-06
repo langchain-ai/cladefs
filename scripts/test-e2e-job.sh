@@ -19,9 +19,11 @@
 #
 # ARGs are test-e2e.sh's, and so is the environment, but for CLADEFS_E2E_RESULTS, which this sets:
 # the bucket is CLADEFSD_BUCKET's, or test-e2e.sh's own, a file bucket in memory, on tmpfs,
-# whose distance CLADEFS_BUCKET_LATENCY_MS stands for. Its status is test-e2e.sh's, 1 if copying
-# the results failed. A cell's syncs cost what its filesystem's do: the workspace's, ZFS on the
-# fleet's hosts, since the measurements left the ext4 scratch disk (board 6058).
+# whose distance CLADEFS_BUCKET_LATENCY_MS stands for, its writes of one key spaced as GCS's are
+# (CLADEFS_BUCKET_REWRITE_EVERY, 1s by default, 0 for none: board 16307). Its status is
+# test-e2e.sh's, 1 if copying the results failed. A cell's syncs cost what its filesystem's do: the
+# workspace's, ZFS on the fleet's hosts, since the measurements left the ext4 scratch disk (board
+# 6058).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 (( $# >= 1 )) || { sed -n '/^#   scripts/p' "$0" >&2; exit 2; }

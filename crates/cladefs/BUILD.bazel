@@ -256,8 +256,10 @@ cladefs_rust_binary(
 
 cladefs_rust_test(
     name = "madsim_test",
-    srcs = ["tests/madsim.rs"] + glob(["tests/madsim/**/*.rs"]),
+    srcs = ["tests/madsim.rs", "tests/common/budgets.rs"] + glob(["tests/madsim/**/*.rs"]),
     crate_root = "tests/madsim.rs",
+    # cladefs: board 16307: the control RPCs' budgets, as tests/common/budgets.rs judges them.
+    compile_data = ["tests/budget-known"],
     aliases = _CLADEFS_ALIASES,
     data = [":peer_tls_testdata"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
@@ -297,6 +299,8 @@ _INTEGRATION_TESTS = {
     "handover": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
     "import": {"linux": False, "common": True, "bins": ["cladefsctl"], "data": []},
     "isolation": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
+    # cladefs: board 16307: the control RPCs' latency budgets, judged against tests/budget-known.
+    "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"]},
     "memory": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True},
     "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
     "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
@@ -322,6 +326,7 @@ _BIN_TARGETS = {
         srcs = ["tests/" + test_name + ".rs"] + (_COMMON_TEST_SRCS if cfg["common"] else []),
         aliases = _CLADEFS_ALIASES,
         crate_root = "tests/" + test_name + ".rs",
+        compile_data = cfg.get("compile_data", []),
         data = cfg["data"] + [_BIN_TARGETS[b] for b in cfg["bins"]],
         isolated = cfg.get("isolated", False),
         proc_macro_deps = _INTEGRATION_TEST_PROC_MACRO_DEPS,

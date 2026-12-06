@@ -35,6 +35,12 @@
 # CLADEFS_E2E_ROOT names the tree whose code it builds and boots, and whose helpers it runs (default:
 # this script's), so that this script's modes serve a tree of before them, an A/B's base.
 #
+# cladefs: every bucket of the run, its daemon's and its cases' daemons', spaces its writes of one
+# key a second apart, as GCS takes them (CLADEFS_BUCKET_REWRITE_EVERY=1s unless set; board 16307):
+# what waits on that spacing, as a VM's boot's control RPCs did on GCS (board 16305), shows in every
+# run, its bucket a file bucket or not. CLADEFS_BUCKET_REWRITE_EVERY=0 turns it off, as for an A/B
+# against measurements taken before it.
+#
 # The guests' extent stores are served by cladefs's extent daemon, which this
 # starts, as CLADEFSD tells the tests; its control API is beside it, at
 # cladefsd.control, in a directory of their own under /tmp. Its memory is governed, as
@@ -590,6 +596,8 @@ fi
 # daemon of its own forks a version the run's daemon made reads it there (bench-fork's cold and
 # predicted forks).
 export CLADEFS_E2E_BUCKET="${CLADEFSD_BUCKET:-file://$bucket_data}"
+# Its writes of one key spaced as GCS's are, unless the caller says otherwise (board 16307).
+export CLADEFS_BUCKET_REWRITE_EVERY="${CLADEFS_BUCKET_REWRITE_EVERY:-1s}"
 cladefsd_toml="$sockets/cladefsd.toml"
 part_cache_enabled=true
 if [[ ${CLADEFSD_PART_CACHE+set} == set && -z ${CLADEFSD_PART_CACHE} ]]; then

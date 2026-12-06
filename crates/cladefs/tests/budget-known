@@ -1,0 +1,38 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# Control RPCs known over their latency budget, 100 ms (board 16307; tests/common/budgets.rs), as
+# tests/latency_budget.rs (WORLD daemon) and tests/madsim.rs (WORLD madsim) time them on a bucket
+# spacing its writes of one key as GCS does: a line each, `board N WORLD LEVEL RPC`, the open task
+# that brings the RPC within it first. Every RPC still runs and is timed; one listed is said as a
+# known failure, and fails its test once it meets its budget, so the line goes with its fix.
+# scripts/check-exclusions.py holds each line's task open, scripts/test-weakening.py flags a line
+# added.
+#
+# A boot's head writes each wait out the second since the last write of that head (board 16305):
+# measured 2026-12-05, ForkCell 1.0 s, ResizeCell 3.0 s, StatCell 1.0 s, CreateCell 1.0 s (2.0 s at
+# Fast WAL), ServeMemory 1.0 s (2.0 s at Fast WAL); PlaceCell and DeleteCell within.
+board 16305 daemon ordered ForkCell
+board 16305 daemon ordered ResizeCell
+board 16305 daemon ordered StatCell
+board 16305 daemon ordered CreateCell
+board 16305 daemon ordered ServeMemory
+board 16305 daemon fast-wal ForkCell
+board 16305 daemon fast-wal ResizeCell
+board 16305 daemon fast-wal StatCell
+board 16305 daemon fast-wal CreateCell
+board 16305 daemon fast-wal ServeMemory
+# The same in the madsim world, in simulated time (it serves no VM's memory: no ServeMemory); and
+# DeleteCell, within 100 ms (14-23 ms) but waiting out the spacing once, the fork's head written
+# within the second before (doc-33: no control RPC waits on it at all).
+board 16305 madsim ordered ForkCell
+board 16305 madsim ordered ResizeCell
+board 16305 madsim ordered StatCell
+board 16305 madsim ordered CreateCell
+board 16305 madsim ordered DeleteCell
+board 16305 madsim fast-wal ForkCell
+board 16305 madsim fast-wal ResizeCell
+board 16305 madsim fast-wal StatCell
+board 16305 madsim fast-wal CreateCell
+board 16305 madsim fast-wal DeleteCell

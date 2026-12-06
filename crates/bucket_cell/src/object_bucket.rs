@@ -126,10 +126,50 @@ pub(crate) enum Appends {
 /// Azure have no such limit (TASK-690).
 pub const GCS_REWRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// cladefs: the environment variable that has every bucket a URL reaches space its writes of one
+/// key as GCS's do, as far apart as it says (board 16307): a duration, `1s`, `500ms`, `0` for none
+/// (or unset). No test, benchmark or soak paid GCS's spacing before, as each ran on a file bucket,
+/// so none found the control RPCs waiting it out (board 16305, doc-33's "Why we did not find this
+/// first"). A GCS bucket spaces them at least [`GCS_REWRITE_EVERY`] apart whatever it says.
+pub const REWRITE_EVERY_VAR: &str = "CLADEFS_BUCKET_REWRITE_EVERY";
+
+/// cladefs: how far apart a bucket of `provider`'s ([`provider_of`]) takes writes of one key: GCS's
+/// [`GCS_REWRITE_EVERY`], or what [`REWRITE_EVERY_VAR`] says, whichever is longer.
+fn rewrite_every_of(provider: &str) -> Result<std::time::Duration, String> {
+    let given = match std::env::var(REWRITE_EVERY_VAR) {
+        Ok(every) => {
+            spacing(&every).map_err(|error| format!("{REWRITE_EVERY_VAR}={every}: {error}"))?
+        }
+        Err(std::env::VarError::NotPresent) => std::time::Duration::ZERO,
+        Err(error) => return Err(format!("{REWRITE_EVERY_VAR}: {error}")),
+    };
+    let backend = match provider {
+        "gcs" => GCS_REWRITE_EVERY,
+        _ => std::time::Duration::ZERO,
+    };
+    Ok(given.max(backend))
+}
+
+/// cladefs: the duration `text` says, as [`REWRITE_EVERY_VAR`] takes it: a count of `ms` or `s`,
+/// or `0` (or nothing) for none.
+fn spacing(text: &str) -> Result<std::time::Duration, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let (count, unit) = match text.strip_suffix("ms") {
+        Some(count) => (count, 1),
+        None => (text.strip_suffix('s').ok_or("not a count of ms or s, nor 0")?, 1000),
+    };
+    let count: u64 = count.parse().map_err(|_| format!("{count:?} is no count"))?;
+    let ms = count.checked_mul(unit).ok_or("too long")?;
+    Ok(std::time::Duration::from_millis(ms))
+}
+
 /// cladefs: how far apart a bucket's backend takes writes of one key, and when the bucket's last
 /// write of each was answered, for each write of it to wait out the rest of that time first
 /// (TASK-690): GCS's second ([`GCS_REWRITE_EVERY`]), none for other backends, which wait for
-/// nothing.
+/// nothing, unless [`REWRITE_EVERY_VAR`] has them space them as GCS does (board 16307).
 #[derive(Debug, Default)]
 struct Rewrites {
     every: std::time::Duration,
@@ -155,15 +195,18 @@ impl Rewrites {
     }
 
     /// Waits until the backend takes another write of `path`: [`Rewrites::every`] after its last
-    /// was answered.
+    /// was answered. What it waited is charged to the RPC in flight, if any
+    /// ([`crate::waits`], board 16307).
     async fn wait(&self, path: &Path) {
         if self.every.is_zero() {
             return;
         }
+        let began = tokio::time::Instant::now();
         let last = self.written().at.get(path).copied();
         if let Some(last) = last {
             tokio::time::sleep_until(last + self.every).await;
         }
+        crate::waits::rewritable(began.elapsed());
     }
 
     /// A write of `path` was answered, now.
@@ -1305,10 +1348,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
-    let mut rewrite_every = match provider_of(url.as_str())? {
-        "gcs" => GCS_REWRITE_EVERY,
-        _ => std::time::Duration::ZERO,
-    };
+    let mut rewrite_every = rewrite_every_of(provider_of(url.as_str())?)?;
     // cladefs: degraded as the environment says, its pages too (board 5740), and its appends over
     // HTTP; a file bucket's, under its lock, not.
     let (objects, no_retry, pages, appends): (
@@ -4378,6 +4418,45 @@ pub(crate) mod tests {
         unspaced.put("head", vec![3].into(), PutMode::Update(head)).await.unwrap();
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(unspaced.stats().failures(Request::Update), 1);
+    }
+
+    /// Board 16307: CLADEFS_BUCKET_REWRITE_EVERY has a file bucket space its writes of one key as
+    /// GCS's are spaced, through the same spacing: a second write of a key waits it out, a write of
+    /// another key doesn't.
+    #[test]
+    fn file_buckets_space_writes_as_the_environment_says() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+        // the environment yet.
+        unsafe { std::env::set_var(REWRITE_EVERY_VAR, "300ms") };
+        let bucket = ObjectBucket::from_url(&format!("file://{}", dir.path().display())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let spacing = std::time::Duration::from_millis(300);
+        runtime.block_on(async {
+            let first = bucket.put("head", vec![1].into(), PutMode::Create).await.unwrap();
+            let start = std::time::Instant::now();
+            bucket.put("other", vec![1].into(), PutMode::Create).await.unwrap();
+            assert!(start.elapsed() < spacing, "another key's write waited {:?}", start.elapsed());
+            bucket.put("head", vec![2].into(), PutMode::Update(first)).await.unwrap();
+            assert!(start.elapsed() >= spacing * 9 / 10, "a rewrite waited {:?}", start.elapsed());
+        });
+    }
+
+    /// Board 16307: what CLADEFS_BUCKET_REWRITE_EVERY takes: a count of ms or s, or 0 or nothing
+    /// for none; anything else refused, a count past what milliseconds hold among it.
+    #[test]
+    fn rewrite_spacings_are_counts_of_ms_or_s() {
+        use std::time::Duration;
+        for (text, ms) in [("", 0), ("0", 0), (" 1s ", 1000), ("250ms", 250), ("0ms", 0), ("0s", 0)]
+        {
+            assert_eq!(spacing(text), Ok(Duration::from_millis(ms)), "{text:?}");
+        }
+        let most = format!("{}s", u64::MAX / 1000);
+        assert_eq!(spacing(&most), Ok(Duration::from_millis(u64::MAX / 1000 * 1000)));
+        let over = format!("{}s", u64::MAX / 1000 + 1);
+        for text in ["1", "s", "ms", "-1s", "1.5s", "1m", "1 s", &over] {
+            assert!(spacing(text).is_err(), "{text:?} taken");
+        }
     }
 
     /// Board 5736: a bucket whose store refuses its requests, `401` or `403`, fails its probe at

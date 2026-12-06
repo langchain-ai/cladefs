@@ -35,7 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # The lists of open bugs' failures, a line each: the task, then the failure.
-KNOWN_LISTS = []
+KNOWN_LISTS = ["crates/cladefs/tests/budget-known"]
 NEXTEST = ".config/nextest.toml"
 # Where cladefs's Rust tests are: not vendor/, Firecracker's and the guest kernel's sources.
 RUST = ["crates", "guest/tests"]
