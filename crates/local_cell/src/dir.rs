@@ -53,6 +53,12 @@ pub trait File: Send + Sync + 'static {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// cladefs: truncates the file in place to `len` bytes, preserving bytes in `0..len`
+    /// (board 16208). A file that can't refuses (`Unsupported`).
+    fn truncate(&self, _len: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// cladefs: the bytes of the host's disk the file takes: its size, but for what [`File::punch`]
     /// gave back (doc-25, TASK-698.2), as its footprint counts it.
     fn allocated(&self) -> io::Result<u64> {
@@ -933,6 +939,14 @@ impl File for DiskFile {
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
         let _writes = self.tail.lock().unwrap();
         host_fs::punch_hole(&self.file, offset, len)
+    }
+
+    /// Held as no write is in flight, as [`DiskFile::size`] is: drops any cached tail block so a
+    /// subsequent unaligned write cannot merge stale bytes from past `len` (board 16208).
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        let mut tail = self.tail.lock().unwrap();
+        tail.clear();
+        self.file.set_len(len)
     }
 
     fn allocated(&self) -> io::Result<u64> {

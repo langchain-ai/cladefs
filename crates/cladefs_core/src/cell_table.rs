@@ -33,7 +33,9 @@ use event_listener::{Event, EventListener};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, feature = "testing"))]
+use std::time::Instant;
 
 #[cfg(feature = "shuttle")]
 use shuttle::sync::Mutex;
@@ -630,7 +632,7 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
     /// Attempts to hold the cell `key` names for the daemon without waiting; returns `None` if
     /// another holder currently claims it.
     pub fn try_hold(&self, key: &Path) -> Option<Hold<C, S, P>> {
-        match self.try_claim(key, &Claim::Daemon, Some(Instant::now())) {
+        match self.try_claim(key, &Claim::Daemon, false) {
             Ok(Ok(Claimed::Held { .. })) => Some(self.held(key)),
             Ok(Ok(Claimed::Writer(_))) => unreachable!("the daemon's claim got a writer"),
             Ok(Err(_)) | Err(_) => None,
@@ -656,7 +658,7 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
     /// does, the cell held for the daemon. `EBUSY` if a connection going holds it, or the
     /// daemon: one going would carry out no request of its guest's, which is gone (TASK-79.34).
     pub fn writer_or_hold(&self, key: &Path) -> Result<Holding<C, S, P>, Errno> {
-        match self.try_claim(key, &Claim::DaemonOrWriter, Some(Instant::now()))? {
+        match self.try_claim(key, &Claim::DaemonOrWriter, false)? {
             Ok(claimed) => Ok(self.holding(key, claimed)),
             Err(_) => Err(Errno::EBUSY),
         }
@@ -767,21 +769,19 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         }
     }
 
-    /// Claims the cell `key` names for `claim` now; or, if its holder lets it go soon, says what
-    /// tells it did, unless `deadline` passed: `EBUSY` then, and if a connection not going writes
-    /// it.
+    /// Claims the cell `key` names for `claim` now; or, if its holder lets it go soon and
+    /// `can_wait` is true, says what tells it did: `EBUSY` if `can_wait` is false or a connection
+    /// not going writes it.
     fn try_claim(
         &self,
         key: &Path,
         claim: &Claim<C>,
-        deadline: Option<Instant>,
+        can_wait: bool,
     ) -> Result<Result<Claimed<C, P>, EventListener>, Errno> {
         let mut inner = self.inner.lock().unwrap();
         let (tried, refused, wanted) = match inner.claim(key, claim) {
             Ok(claimed) => (Ok(Ok(claimed)), None, None),
-            Err(Refused::Wait(going, wanted))
-                if deadline.is_none_or(|deadline| Instant::now() < deadline) =>
-            {
+            Err(Refused::Wait(going, wanted)) if can_wait => {
                 let released = inner.waiting.entry(key.to_owned()).or_default().listen();
                 (Ok(Err(released)), going, wanted)
             }
@@ -809,7 +809,8 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         deadline: Option<Instant>,
     ) -> Result<Claimed<C, P>, Errno> {
         loop {
-            let released = match self.try_claim(key, claim, deadline)? {
+            let can_wait = deadline.is_none_or(|deadline| Instant::now() < deadline);
+            let released = match self.try_claim(key, claim, can_wait)? {
                 Ok(claimed) => return Ok(claimed),
                 Err(released) => released,
             };
@@ -821,24 +822,44 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
 
     /// Claims the cell `key` names, waiting at most `wait` (`EBUSY` then) or until its control
     /// call's caller gives up (`ECONNABORTED`, [`crate::caller::until_gone`], board 14867),
-    /// holding no thread meanwhile.
+    /// holding no thread meanwhile. Uses Tokio's clock (`tokio::time::Instant`) so simulated time
+    /// under madsim / paused-time tests never leaks real wall-clock jitter into deadlines
+    /// (board 16200).
     async fn claim_async(
         &self,
         key: &Path,
         claim: Claim<C>,
         wait: Duration,
     ) -> Result<Claimed<C, P>, Errno> {
-        let deadline = Instant::now().checked_add(wait);
+        #[cfg(not(feature = "shuttle"))]
+        let mut deadline: Option<Option<tokio::time::Instant>> = None;
         loop {
-            let released = match self.try_claim(key, &claim, deadline)? {
+            #[cfg(not(feature = "shuttle"))]
+            let can_wait = match deadline {
+                None => !wait.is_zero(),
+                Some(None) => true,
+                Some(Some(d)) => tokio::time::Instant::now() < d,
+            };
+            #[cfg(feature = "shuttle")]
+            let can_wait = !wait.is_zero();
+            let released = match self.try_claim(key, &claim, can_wait)? {
                 Ok(claimed) => return Ok(claimed),
                 Err(released) => released,
             };
-            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            let waited = match left {
-                None => crate::caller::until_gone(released).await.map(|()| Some(())),
-                Some(left) => crate::caller::until_gone(within(left, released)).await,
+            #[cfg(not(feature = "shuttle"))]
+            let waited = {
+                let d =
+                    *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(wait));
+                match d {
+                    None => crate::caller::until_gone(released).await.map(|()| Some(())),
+                    Some(d) => {
+                        let left = d.saturating_duration_since(tokio::time::Instant::now());
+                        crate::caller::until_gone(within(left, released)).await
+                    }
+                }
             };
+            #[cfg(feature = "shuttle")]
+            let waited = crate::caller::until_gone(within(wait, released)).await;
             match waited {
                 None => return Err(Errno::ECONNABORTED),
                 Some(None) => return Err(Errno::EBUSY),
@@ -970,16 +991,25 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
     }
 
     /// Waits for any closing cell under this daemon hold to finish closing (`Open::Nothing`)
-    /// without releasing the hold (review 541 #3502).
+    /// without releasing the hold (review 541 #3502, board 16200).
     pub async fn wait_closed_async(&self, wait: Duration) -> Result<(), Errno> {
-        let deadline = Instant::now().checked_add(wait);
+        #[cfg(not(feature = "shuttle"))]
+        let mut deadline: Option<Option<tokio::time::Instant>> = None;
         loop {
             let listener = {
                 let mut inner = self.table.inner.lock().unwrap();
                 match inner.entries.get(&self.key) {
                     Some(Entry::Daemon(open)) if open.is_closed() => return Ok(()),
                     Some(Entry::Daemon(_)) => {
-                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                        #[cfg(not(feature = "shuttle"))]
+                        let expired = match deadline {
+                            None => wait.is_zero(),
+                            Some(None) => false,
+                            Some(Some(d)) => tokio::time::Instant::now() >= d,
+                        };
+                        #[cfg(feature = "shuttle")]
+                        let expired = wait.is_zero();
+                        if expired {
                             return Err(Errno::EBUSY);
                         }
                         inner.waiting.entry(self.key.clone()).or_default().listen()
@@ -987,11 +1017,20 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
                     _ => return Err(Errno::EIO),
                 }
             };
-            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            let waited = match left {
-                None => crate::caller::until_gone(listener).await.map(|()| Some(())),
-                Some(left) => crate::caller::until_gone(within(left, listener)).await,
+            #[cfg(not(feature = "shuttle"))]
+            let waited = {
+                let d =
+                    *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(wait));
+                match d {
+                    None => crate::caller::until_gone(listener).await.map(|()| Some(())),
+                    Some(d) => {
+                        let left = d.saturating_duration_since(tokio::time::Instant::now());
+                        crate::caller::until_gone(within(left, listener)).await
+                    }
+                }
             };
+            #[cfg(feature = "shuttle")]
+            let waited = crate::caller::until_gone(within(wait, listener)).await;
             match waited {
                 None => return Err(Errno::ECONNABORTED),
                 Some(None) => return Err(Errno::EBUSY),
@@ -2114,6 +2153,39 @@ mod tests {
         let held = runtime.block_on(table.writer_or_hold_async(key, wait));
         assert_eq!(held.err(), Some(Errno::EBUSY));
         assert_eq!(table.hold(key, Some(wait)).err(), Some(Errno::EBUSY));
+    }
+
+    /// Board 16200: async holds and close waits must track deadlines with Tokio's clock so
+    /// simulated time advances them deterministically and spurious wakes never reset the remaining
+    /// budget against real wall-clock time.
+    #[cfg(not(madsim))]
+    #[test]
+    fn async_waits_follow_tokio_time_across_spurious_wakes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let table = Table::new();
+            let going = connection(true);
+            let key = Path::new("cell");
+            let held =
+                table.hold_to_write(key, Arc::downgrade(&going), Duration::ZERO).await.unwrap();
+            let wait = Duration::from_secs(10);
+            let waiter_table = table.clone();
+            let waiting = tokio::spawn(async move { waiter_table.hold_async(key, wait).await });
+            tokio::task::yield_now().await;
+            // Advance 6 simulated seconds and send a spurious wake; remaining budget must be 4s,
+            // NOT reset to 10s by a real-wall-clock Instant.
+            tokio::time::advance(Duration::from_secs(6)).await;
+            held.0.wake_waiters();
+            tokio::task::yield_now().await;
+            assert!(!waiting.is_finished(), "must still wait with 4s simulated budget left");
+            tokio::time::advance(Duration::from_secs(5)).await;
+            assert_eq!(waiting.await.unwrap().err(), Some(Errno::EBUSY));
+            drop(held);
+        });
     }
 
     /// TASK-79.34: a cell whose holder is going, its VM process gone, is the daemon's neither to

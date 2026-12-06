@@ -3254,20 +3254,16 @@ pub(super) mod target {
             opened => Some(opened.map_err(failed)?),
         };
         let size = file.as_ref().map_or(Ok(0), |file| file.size()).map_err(failed)?;
-        // Staged longer than it is now: made anew, as no file shrinks in place. Only a send's first
-        // piece finds it so, as no piece of a send writes past `len` but one failing as it cuts a
-        // direct write's last block back to `len` (`direct::write_at`), which fails the send, to
-        // be sent again whole: shrunk since it was staged, or that cut failed. The first piece is
-        // at the file's first data, not at 0 when it starts with a hole (a WAL's), and what lies
-        // before that piece a hole the send's holes say (board 16186, seed 156: a refusal here
-        // of every send after a failed cut left a migration retried forever).
-        let (file, size) = match size > len {
-            false => (file, size),
-            true => {
-                drop(file);
-                staging.remove(&path).map_err(failed)?;
-                (None, 0)
+        // Staged longer than `len` (e.g. a direct write's `set_len` failed on its last unaligned
+        // block, or a delayed EOF piece from a timed-out send extended the file past the retry's
+        // length): truncate in place rather than unlinking so any already-acknowledged prefix
+        // `0..offset` of the active retry stays intact (board 16186, board 16208).
+        let size = match (file.as_ref(), size > len) {
+            (Some(existing), true) => {
+                existing.truncate(len).map_err(failed)?;
+                len
             }
+            _ => size,
         };
         let grows = len.saturating_sub(size);
         if staging
@@ -5007,6 +5003,76 @@ pub(super) mod target {
                 .unwrap_err();
                 assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad_offset} {bad_len}");
             }
+        }
+
+        /// Board 16208: when a delayed unaligned EOF piece extends a staged file past `len` (e.g.
+        /// its `set_len` failed after writing the full direct block), a subsequent nonzero-offset
+        /// piece of the active retry must trim the file in place without erasing the already-
+        /// acknowledged prefix `0..offset`.
+        #[test]
+        fn delayed_oversized_piece_preserves_acknowledged_prefix() {
+            let dir = tempfile::tempdir().unwrap();
+            let staging = local_cell::HostDir::new(dir.path()).unwrap();
+            let total_len: u64 = 16_384 + 123;
+            let expected: Vec<u8> =
+                (0..total_len as usize).map(|i| (i.wrapping_mul(37) ^ (i >> 4)) as u8).collect();
+            let name = "logs/1".to_owned();
+
+            // 1. Retry writes piece 0 (0..8192) and receives an acknowledgement.
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: name.clone(),
+                    offset: 0,
+                    bytes: expected[..8192].to_vec(),
+                    len: total_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+
+            // 2. Simulate a delayed unaligned EOF piece from an earlier send that wrote its full
+            // 4 KiB direct block at 16384..20480 and failed `set_len`, leaving file size > total_len.
+            let raw_path = dir.path().join(&name);
+            let extended_len = 16_384 + 4096;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&raw_path)
+                .unwrap()
+                .set_len(extended_len)
+                .unwrap();
+            assert_eq!(std::fs::metadata(&raw_path).unwrap().len(), extended_len);
+
+            // 3. Retry sends piece 1 (8192..16384) and piece 2 (16384..total_len).
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: name.clone(),
+                    offset: 8192,
+                    bytes: expected[8192..16_384].to_vec(),
+                    len: total_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: name.clone(),
+                    offset: 16_384,
+                    bytes: expected[16_384..].to_vec(),
+                    len: total_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+
+            let actual = std::fs::read(&raw_path).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected, "acknowledged prefix 0..8192 must survive in-place trim");
         }
 
         /// Board 5376, board 11530: `prune_extra_files` removes staged files not listed in the

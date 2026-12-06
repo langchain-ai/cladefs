@@ -269,6 +269,13 @@ impl<F: File> File for MeteredFile<F> {
         Ok(())
     }
 
+    /// cladefs: truncated in place, updating both size and allocated footprint (board 16208).
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        self.file.truncate(len)?;
+        self.len.shrink(&self.footprint, len, self.file.allocated()?);
+        Ok(())
+    }
+
     fn allocated(&self) -> io::Result<u64> {
         self.file.allocated()
     }

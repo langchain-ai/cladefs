@@ -208,7 +208,12 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn packs(bucket: &Path) -> Vec<PathBuf> {
+    // Ignore in-flight `LocalFileSystem` staging files (`<id>.pack#<n>`) until atomically renamed
+    // to `.pack` (board 16347).
     files(&bucket.join("_cas/packs"))
+        .into_iter()
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("pack"))
+        .collect()
 }
 
 /// Blobs put on one host are read on the others before the bucket has any: through their
@@ -448,12 +453,29 @@ fn cross_dc_peerless_sharing_over_bucket() {
     // 3. Background `flush_ms` pack uploaded WITHOUT `Flush()` (no new `.idx` manifest):
     // reader discovers the unlisted pack on `GetBlob` miss via suffix scan.
     let manifests_before = files(&bucket.join("_cas/index")).len();
-    let packs_before = packs(&bucket).len();
+    let packs_before: std::collections::BTreeSet<PathBuf> = packs(&bucket).into_iter().collect();
     let bg_writer = Daemon::start_with(&dir.path().join("bg-writer"), &bucket, None, 100, no_poll);
     let batch3 = blobs(12);
     put(&bg_writer.cas(), &batch3);
+    let expected_shas: Vec<Vec<u8>> =
+        batch3.iter().filter(|b| !b.is_empty()).map(|b| digest(b).sha256).collect();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while packs(&bucket).len() <= packs_before {
+    loop {
+        // Under parallel CPU load `flush_ms = 100` can split `batch3` across more than one pack;
+        // wait until every non-empty blob's SHA-256 appears in the newly uploaded bucket packs
+        // before `reader` probes the bucket (board 16347).
+        let new_bytes: Vec<Vec<u8>> = packs(&bucket)
+            .into_iter()
+            .filter(|p| !packs_before.contains(p))
+            .filter_map(|p| std::fs::read(p).ok())
+            .collect();
+        let all_uploaded = !new_bytes.is_empty()
+            && expected_shas.iter().all(|sha| {
+                new_bytes.iter().any(|pack| pack.windows(sha.len()).any(|w| w == sha.as_slice()))
+            });
+        if all_uploaded {
+            break;
+        }
         assert!(Instant::now() < deadline, "background flush_ms never uploaded pack");
         std::thread::sleep(Duration::from_millis(25));
     }

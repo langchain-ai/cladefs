@@ -289,6 +289,13 @@ impl<F: File> File for CachedFile<F> {
         }
     }
 
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        match self {
+            Self::Raw(file) => file.truncate(len),
+            Self::Cached(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
     fn allocated(&self) -> io::Result<u64> {
         match self {
             Self::Raw(file) => file.allocated(),

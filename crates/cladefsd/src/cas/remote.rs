@@ -1221,10 +1221,17 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                     let fp = table_fingerprint(&table);
                                     cas.mark_up_manifested(&pack_key, &table);
                                     let conflict = cas.is_conflict_quarantined(&pack_key)
-                                        || known
-                                            .packs
-                                            .peek(&pack_key)
-                                            .is_some_and(|prev| prev.is_some_and(|p| p != fp));
+                                        || match known.packs.peek(&pack_key) {
+                                            Some(Some(prev)) => *prev != fp,
+                                            // If `known.packs` evicted `pack_key`'s fingerprint
+                                            // (or `pack_key` was learned outside manifests) while
+                                            // `cas.index` still holds coordinates for `pack_key`,
+                                            // check whether any indexed coordinate disagrees with
+                                            // `table` before accepting it (board 16219).
+                                            Some(None) | None => {
+                                                cas.pack_table_conflicts(&pack_key, &table)
+                                            }
+                                        };
                                     if conflict {
                                         // Two manifests disagree on `pack_key`'s table (e.g. a
                                         // retried older manifest GET arriving after a newer
@@ -1411,9 +1418,48 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                 match table {
                     Ok(table) => {
                         let fp = table_fingerprint(&table);
-                        learn(cas, &key, table);
-                        known.packs.insert(key, Some(fp));
-                        learned += 1;
+                        if cas.is_conflict_quarantined(&key)
+                            || cas.pack_table_conflicts(&key, &table)
+                        {
+                            // A pack whose fingerprint was evicted from `known.packs` was replaced
+                            // while stale coordinates remain indexed: quarantine and reconcile
+                            // against the live bucket pack instead of leaving stale digests
+                            // indexed (board 16219).
+                            let q_gen = cas.quarantine_pack(&key);
+                            match read_table_stable(cas, &key).await {
+                                Ok(StableTable::Present { table: actual, .. }) => {
+                                    let actual_fp = table_fingerprint(&actual);
+                                    if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                        known.packs.insert(key, Some(actual_fp));
+                                        learned += 1;
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "reconcile of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                    if cas.retire_pack_if_current(&key, q_gen) {
+                                        known.packs.insert(key, None);
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "retire of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    first_err.get_or_insert(err);
+                                }
+                            }
+                        } else {
+                            learn(cas, &key, table);
+                            known.packs.insert(key, Some(fp));
+                            learned += 1;
+                        }
                     }
                     Err(Unread::Corrupt(err)) => {
                         cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);

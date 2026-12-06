@@ -704,17 +704,6 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         }
     }
 
-    /// Changes what `key` holds by `change`, from what it held or its default, weighed again: the
-    /// most recently used.
-    fn update(&mut self, key: K, change: impl FnOnce(&mut V))
-    where
-        V: Default,
-    {
-        let mut value = self.remove(&key).unwrap_or_default();
-        change(&mut value);
-        self.insert(key, value);
-    }
-
     fn insert(&mut self, key: K, value: V) {
         self.insert_with_evicted(key, value, |_, _| {});
     }
@@ -744,6 +733,111 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
             let Some((_, value)) = self.map.pop_oldest() else { break };
             self.weight = self.weight.saturating_sub((self.weigh)(&value));
             self.evictions = self.evictions.saturating_add(1);
+        }
+    }
+}
+
+/// Bounded digest index paired with a reverse map from bucket pack key to the `Sha`s currently
+/// referencing that pack (via `remote` or `hinted`), kept in sync across updates, in-place edits,
+/// and LRU evictions so conflict detection after `known.packs` eviction (`board 16219`),
+/// quarantine stripping, and replacement invalidation run in O(|entries in pack|).
+struct DigestIndex {
+    map: Bounded<Sha, Entry>,
+    pack_shas: HashMap<Arc<str>, HashSet<Sha>>,
+}
+
+impl DigestIndex {
+    fn new(most: u64) -> Self {
+        Self { map: Bounded::new(most, |_| 1), pack_shas: HashMap::new() }
+    }
+
+    fn evictions(&self) -> u64 {
+        self.map.evictions()
+    }
+
+    fn get(&mut self, key: &Sha) -> Option<&Entry> {
+        self.map.get(key)
+    }
+
+    fn peek(&self, key: &Sha) -> Option<&Entry> {
+        self.map.peek(key)
+    }
+
+    fn pack_shas(&self, pack_key: &str) -> Option<&HashSet<Sha>> {
+        self.pack_shas.get(pack_key)
+    }
+
+    fn shas_for_pack(&self, pack_key: &str) -> Vec<Sha> {
+        self.pack_shas.get(pack_key).map(|shas| shas.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn link_key(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: Sha, key: &Arc<str>) {
+        pack_shas.entry(Arc::clone(key)).or_default().insert(sha);
+    }
+
+    fn unlink_key(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: &Sha, key: &str) {
+        if let Some(shas) = pack_shas.get_mut(key) {
+            shas.remove(sha);
+            if shas.is_empty() {
+                pack_shas.remove(key);
+            }
+        }
+    }
+
+    fn link_entry(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: Sha, entry: &Entry) {
+        if let Some(remote) = &entry.remote {
+            Self::link_key(pack_shas, sha, &remote.key);
+        }
+        if let Some(hinted) = &entry.hinted {
+            Self::link_key(pack_shas, sha, &hinted.key);
+        }
+    }
+
+    fn unlink_entry(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: &Sha, entry: &Entry) {
+        if let Some(remote) = &entry.remote {
+            Self::unlink_key(pack_shas, sha, &remote.key);
+        }
+        if let Some(hinted) = &entry.hinted {
+            Self::unlink_key(pack_shas, sha, &hinted.key);
+        }
+    }
+
+    fn update(&mut self, sha: Sha, change: impl FnOnce(&mut Entry)) {
+        let mut entry = match self.map.remove(&sha) {
+            Some(old) => {
+                Self::unlink_entry(&mut self.pack_shas, &sha, &old);
+                old
+            }
+            None => Entry::default(),
+        };
+        change(&mut entry);
+        Self::link_entry(&mut self.pack_shas, sha, &entry);
+        let pack_shas = &mut self.pack_shas;
+        self.map.insert_with_evicted(sha, entry, |ev_sha, ev_entry| {
+            Self::unlink_entry(pack_shas, ev_sha, &ev_entry);
+        });
+    }
+
+    fn edit(&mut self, sha: &Sha, change: impl FnOnce(&mut Entry)) {
+        let Some(entry) = self.map.peek_mut(sha) else { return };
+        let old_remote = entry.remote.as_ref().map(|r| Arc::clone(&r.key));
+        let old_hinted = entry.hinted.as_ref().map(|h| Arc::clone(&h.key));
+        change(entry);
+        let new_remote = entry.remote.as_ref().map(|r| Arc::clone(&r.key));
+        let new_hinted = entry.hinted.as_ref().map(|h| Arc::clone(&h.key));
+        if old_remote != new_remote || old_hinted != new_hinted {
+            if let Some(key) = old_remote {
+                Self::unlink_key(&mut self.pack_shas, sha, &key);
+            }
+            if let Some(key) = old_hinted {
+                Self::unlink_key(&mut self.pack_shas, sha, &key);
+            }
+            if let Some(key) = new_remote {
+                Self::link_key(&mut self.pack_shas, *sha, &key);
+            }
+            if let Some(key) = new_hinted {
+                Self::link_key(&mut self.pack_shas, *sha, &key);
+            }
         }
     }
 }
@@ -1041,7 +1135,7 @@ pub(crate) struct Cas {
     store: store::Store,
     writer: store::Writer,
     uploads: upload::Uploads,
-    index: Mutex<Bounded<Sha, Entry>>,
+    index: Mutex<DigestIndex>,
     /// Retired `(Sha, Remote)` coordinates preserved independently of `index` capacity so
     /// `index_entries` evictions never resurrect coordinates proved missing or corrupt (strict
     /// `index` -> `retired` -> `retired_packs` -> `uploads.progress` lock order; review 562
@@ -1327,7 +1421,7 @@ impl Cas {
             store,
             writer,
             uploads,
-            index: Mutex::new(Bounded::new(index_entries, |_| 1)),
+            index: Mutex::new(DigestIndex::new(index_entries)),
             retired: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             replaced_packs: Mutex::new(ReplacedPacks::new()),
@@ -1615,6 +1709,37 @@ impl Cas {
         self.conflict_quarantined_packs.lock().unwrap().keys.keys().cloned().collect()
     }
 
+    /// Whether `self.index` currently holds any `remote` or `hinted` coordinate referencing
+    /// `pack_key` that is absent from `table` or carries a different [`Stored`] location — catching
+    /// a first manifest/pack conflict even after `known.packs` has evicted `pack_key`'s fingerprint
+    /// (board 16219).
+    pub(crate) fn pack_table_conflicts(&self, pack_key: &str, table: &format::Table) -> bool {
+        let index = self.index.lock().unwrap();
+        let Some(shas) = index.pack_shas(pack_key) else {
+            return false;
+        };
+        if shas.is_empty() {
+            return false;
+        }
+        let expected: HashMap<Sha, Stored> = table.entries.iter().copied().collect();
+        for sha in shas {
+            let Some(entry) = index.peek(sha) else { continue };
+            if let Some(remote) = &entry.remote
+                && remote.key.as_ref() == pack_key
+                && expected.get(sha) != Some(&remote.stored)
+            {
+                return true;
+            }
+            if let Some(hinted) = &entry.hinted
+                && hinted.key.as_ref() == pack_key
+                && expected.get(sha) != Some(&hinted.stored)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Atomically clears `pack_key` from `pending_reconcile_packs` and confirms all verified
     /// `table.entries` into `index` and waiting uploads under strict `index -> retired ->
     /// retired_packs -> replaced_packs -> pending_reconcile_packs -> conflict_quarantined_packs ->
@@ -1802,19 +1927,12 @@ impl Cas {
             quarantined.keys.insert(Arc::clone(pack_key), q_gen);
             q_gen
         };
-        let affected: Vec<Sha> = index
-            .map
-            .iter_lru()
-            .filter_map(|(&sha, entry)| {
-                let has_remote = entry.remote.as_ref().is_some_and(|r| r.key == *pack_key);
-                let has_hint = entry.hinted.as_ref().is_some_and(|r| r.key == *pack_key);
-                (has_remote || has_hint).then_some(sha)
-            })
-            .collect();
+        let affected = index.shas_for_pack(pack_key);
         for sha in affected {
-            let Some(entry) = index.map.peek_mut(&sha) else { continue };
-            entry.remote.take_if(|r| r.key == *pack_key);
-            entry.hinted.take_if(|r| r.key == *pack_key);
+            index.edit(&sha, |entry| {
+                entry.remote.take_if(|r| r.key == *pack_key);
+                entry.hinted.take_if(|r| r.key == *pack_key);
+            });
         }
         self.uploads.retire_pack(pack_key);
         q_gen
@@ -1925,7 +2043,7 @@ impl Cas {
         pack_key: &Arc<str>,
         replacement: &format::Table,
         live_pack_verified: bool,
-        index: &mut Bounded<Sha, Entry>,
+        index: &mut DigestIndex,
         retired: &mut Bounded<(Sha, Remote), RetireReason>,
         retired_packs: &mut Bounded<Arc<str>, ()>,
         replaced: &mut ReplacedPacks,
@@ -1940,50 +2058,39 @@ impl Cas {
         }
         pending.remove(pack_key.as_ref());
         quarantined.bump_pack(pack_key);
-        let stale_shas: Vec<Sha> = index
-            .map
-            .iter_lru()
-            .filter_map(|(&sha, entry)| {
-                let stale_remote = entry
-                    .remote
-                    .as_ref()
-                    .is_some_and(|r| r.key == *pack_key && replaced.rejects(sha, r));
-                let stale_hint = entry
-                    .hinted
-                    .as_ref()
-                    .is_some_and(|r| r.key == *pack_key && replaced.rejects(sha, r));
-                (stale_remote || stale_hint).then_some(sha)
-            })
-            .collect();
+        let stale_shas = index.shas_for_pack(pack_key);
         for sha in stale_shas {
-            let Some(entry) = index.map.peek_mut(&sha) else { continue };
-            if let Some(old) =
-                entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
-            {
-                // Record membership invalidation as `RetireReason::Replaced` (never downgrading a
-                // `PayloadCorrupt` record) when `installed_exact` proved `(sha, old)` absent from
-                // `replacement`: stale manifests stay blocked even if `replaced_packs` evicts
-                // `pack_key`, while a later live verified pack restoring `(sha, old)` can
-                // supersede it (board 16175 / review 626 #3958, review 661 #4157).
-                if installed_exact {
-                    if !entry.is_retired_corrupt(&old)
-                        && retired.peek(&(sha, old.clone())) != Some(&RetireReason::PayloadCorrupt)
-                    {
-                        retired.insert((sha, old.clone()), RetireReason::Replaced);
-                    }
-                    entry.retire_coord(old, RetireReason::Replaced);
-                }
-            }
-            if let Some(old_hint) =
-                entry.hinted.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
-            {
-                if installed_exact
-                    && !entry.is_retired_corrupt(&old_hint)
-                    && retired.peek(&(sha, old_hint.clone())) != Some(&RetireReason::PayloadCorrupt)
+            index.edit(&sha, |entry| {
+                if let Some(old) =
+                    entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
                 {
-                    retired.insert((sha, old_hint), RetireReason::Replaced);
+                    // Record membership invalidation as `RetireReason::Replaced` (never downgrading a
+                    // `PayloadCorrupt` record) when `installed_exact` proved `(sha, old)` absent from
+                    // `replacement`: stale manifests stay blocked even if `replaced_packs` evicts
+                    // `pack_key`, while a later live verified pack restoring `(sha, old)` can
+                    // supersede it (board 16175 / review 626 #3958, review 661 #4157).
+                    if installed_exact {
+                        if !entry.is_retired_corrupt(&old)
+                            && retired.peek(&(sha, old.clone()))
+                                != Some(&RetireReason::PayloadCorrupt)
+                        {
+                            retired.insert((sha, old.clone()), RetireReason::Replaced);
+                        }
+                        entry.retire_coord(old, RetireReason::Replaced);
+                    }
                 }
-            }
+                if let Some(old_hint) =
+                    entry.hinted.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
+                {
+                    if installed_exact
+                        && !entry.is_retired_corrupt(&old_hint)
+                        && retired.peek(&(sha, old_hint.clone()))
+                            != Some(&RetireReason::PayloadCorrupt)
+                    {
+                        retired.insert((sha, old_hint), RetireReason::Replaced);
+                    }
+                }
+            });
         }
         self.uploads.retire_pack(pack_key);
         if installed_exact {
@@ -2039,7 +2146,7 @@ impl Cas {
     fn clear_replaced_retirements_locked(
         pack_key: &Arc<str>,
         entries: &[(Sha, format::Stored)],
-        index: &mut Bounded<Sha, Entry>,
+        index: &mut DigestIndex,
         retired: &mut Bounded<(Sha, Remote), RetireReason>,
     ) {
         for &(sha, stored) in entries {
@@ -2047,11 +2154,16 @@ impl Cas {
             if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::PayloadCorrupt) {
                 continue;
             }
-            if let Some(entry) = index.map.peek_mut(&sha) {
+            let mut skipped_corrupt = false;
+            index.edit(&sha, |entry| {
                 if entry.is_retired_corrupt(&remote) {
-                    continue;
+                    skipped_corrupt = true;
+                    return;
                 }
                 entry.clear_replaced_retirement(&remote);
+            });
+            if skipped_corrupt {
+                continue;
             }
             if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::Replaced) {
                 retired.remove(&(sha, remote));
@@ -2488,7 +2600,7 @@ impl Cas {
         {
             return false;
         }
-        if let Some(entry) = index.map.peek_mut(sha) {
+        index.edit(sha, |entry| {
             if entry.remote.as_ref() == Some(remote) {
                 entry.remote = None;
             }
@@ -2496,7 +2608,7 @@ impl Cas {
                 entry.hinted = None;
             }
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
-        }
+        });
         retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
         retired_packs.insert(Arc::clone(pack_key), ());
         replaced_packs.remove(pack_key);
@@ -2523,7 +2635,7 @@ impl Cas {
         {
             return false;
         }
-        if let Some(entry) = index.map.peek_mut(sha) {
+        index.edit(sha, |entry| {
             if entry.remote.as_ref() == Some(remote) {
                 entry.remote = None;
             }
@@ -2531,7 +2643,7 @@ impl Cas {
                 entry.hinted = None;
             }
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
-        }
+        });
         retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
         quarantined.bump_coord(*sha, remote);
         self.uploads.retire(sha, remote);
@@ -2544,7 +2656,7 @@ impl Cas {
     #[cfg(test)]
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut index = self.index.lock().unwrap();
-        if let Some(entry) = index.map.peek_mut(sha) {
+        index.edit(sha, |entry| {
             if entry.remote.as_ref() == Some(remote) {
                 entry.remote = None;
             }
@@ -2552,7 +2664,7 @@ impl Cas {
                 entry.hinted = None;
             }
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
-        }
+        });
         self.retired.lock().unwrap().insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
         quarantined.bump_coord(*sha, remote);
@@ -2566,9 +2678,9 @@ impl Cas {
     /// Forgets that `holder` holds the blob `sha`: it said it doesn't.
     fn forget_holder(&self, sha: &Sha, holder: &str) {
         let mut index = self.index.lock().unwrap();
-        if let Some(entry) = index.map.peek_mut(sha) {
+        index.edit(sha, |entry| {
             entry.holders.retain(|known| **known != *holder);
-        }
+        });
     }
 
     /// Forgets the blobs of `packs`, given back or dropped, as on this host's disk.
@@ -2576,10 +2688,11 @@ impl Cas {
         let mut index = self.index.lock().unwrap();
         for pack in packs {
             for (sha, _) in pack.entries() {
-                let Some(entry) = index.map.peek_mut(&sha) else { continue };
-                if entry.local.is_some_and(|local| local.pack == pack.id) {
-                    entry.local = None;
-                }
+                index.edit(&sha, |entry| {
+                    if entry.local.is_some_and(|local| local.pack == pack.id) {
+                        entry.local = None;
+                    }
+                });
             }
         }
     }
@@ -2594,10 +2707,11 @@ impl Cas {
     fn forget_placed(&self, sha: &Sha, pack: store::PackId, stored: Stored) {
         let mut index = self.index.lock().unwrap();
         self.store.forget_entry(pack, sha, stored);
-        let Some(entry) = index.map.peek_mut(sha) else { return };
-        if entry.local.is_some_and(|local| local.pack == pack && local.stored == stored) {
-            entry.local = None;
-        }
+        index.edit(sha, |entry| {
+            if entry.local.is_some_and(|local| local.pack == pack && local.stored == stored) {
+                entry.local = None;
+            }
+        });
     }
 
     /// Whether this CAS stores its packs on `disk`.
@@ -3938,7 +4052,7 @@ impl Cas {
         confirm: bool,
     ) -> Result<(Vec<Digest>, HashMap<Sha, Remote>), Status> {
         let mut recovered_remotes: HashMap<Sha, Remote> = HashMap::new();
-        let known = |index: &mut Bounded<Sha, Entry>,
+        let known = |index: &mut DigestIndex,
                      retired_packs: &Bounded<Arc<str>, ()>,
                      recovered: &mut HashMap<Sha, Remote>,
                      digest: &Digest| {
@@ -4367,7 +4481,7 @@ impl Cas {
     }
 
     fn outputs_known_in(
-        index: &Bounded<Sha, Entry>,
+        index: &DigestIndex,
         retired: &Bounded<(Sha, Remote), RetireReason>,
         retired_packs: &Bounded<Arc<str>, ()>,
         replaced_packs: &ReplacedPacks,

@@ -1396,6 +1396,24 @@ impl FileLen {
         }
     }
 
+    /// cladefs: truncated to `size` bytes, taking `allocated` bytes of its disk
+    /// ([`crate::File::truncate`], board 16208): updates both `size` and `len` so later growth is
+    /// charged from the shortened length and freed blocks are discharged.
+    pub(crate) fn shrink(&self, footprint: &Footprint, size: u64, allocated: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.size = host_disk::counted(size);
+        let len = host_disk::counted(allocated).min(state.size);
+        let was = std::mem::replace(&mut state.len, len);
+        if !state.counted() {
+            return;
+        }
+        match len.cmp(&was) {
+            std::cmp::Ordering::Less => footprint.discharge(was - len, state.unframed()),
+            std::cmp::Ordering::Greater => footprint.charge(len - was, state.unframed()),
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+
     /// It is counted no more, whatever writes it, its cell directory gone.
     fn forgotten(&self) {
         let mut state = self.state.lock().unwrap();

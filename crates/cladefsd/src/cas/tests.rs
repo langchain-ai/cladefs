@@ -6803,6 +6803,162 @@ async fn conflicting_manifest_recovers_after_known_packs_fingerprint_eviction() 
     assert_eq!(node2.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 }
 
+/// Board 16219: evicting a pack key's fingerprint from `known.packs` while `cas.index` still
+/// retains digests pointing to that pack key must NOT hide a first manifest or unlisted-pack
+/// conflict. Discovery must still quarantine and reconcile against the live bucket pack, strip
+/// stale digests from `cas.index`, and allow a repair `PutBlob` to store and upload the replaced
+/// blob instead of deduplicating against stale coordinates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_eviction() {
+    let cluster = Cluster::new();
+    let blob_a = noise(0x1621_9a, 2048);
+    let blob_b = noise(0x1621_9b, 2048);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let mut pack_a = rec_a.encode();
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+    let mut pack_b = rec_b.encode();
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+
+    let today = format::date(cluster.raw.now());
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016219.pack"));
+    let m_a = format!("_cas/index/{today}/0000000000000001-0000000000016219.idx");
+    let m_evict = format!("_cas/index/{today}/0000000000000002-0000000000016219.idx");
+    let m_b = format!("_cas/index/{today}/0000000000000003-0000000000016219.idx");
+
+    cluster.raw.put(&key, pack_a.clone().into(), PutMode::Overwrite).await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_a,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&key),
+                table: table_a.clone(),
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+
+    let node = cluster.node(
+        "node",
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 1_024,
+            ..settings()
+        },
+        false,
+    );
+    node.cas.indexed().await;
+    assert!(node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap().is_empty());
+
+    // Evict `key`'s fingerprint from `known.packs` (cap 1,024) using 1,100 other pack keys that
+    // reuse a single filler digest so `blob_a` remains indexed in `cas.index`.
+    let filler_rec = format::Record::of(format::sha256(b"filler-16219"), b"filler-16219", 0);
+    let filler_entry = (filler_rec.sha, filler_rec.stored_at(0));
+    let filler_listed: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/f{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    cluster
+        .raw
+        .put(&m_evict, format::encode_manifest(&filler_listed).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    assert_eq!(node.cas.refresher.known_counts().1, 1_024);
+    assert!(
+        node.cas
+            .index
+            .lock()
+            .unwrap()
+            .peek(&rec_a.sha)
+            .and_then(|e| e.remote.as_ref())
+            .is_some_and(|r| r.key == key),
+        "blob_a must still be indexed under key after known.packs evicts key's fingerprint"
+    );
+
+    // Replace `key` in the bucket with `pack_b` and publish conflicting manifest `m_b`.
+    cluster.raw.put(&key, pack_b.clone().into(), PutMode::Overwrite).await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_b,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&key),
+                table: table_b.clone(),
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    assert_eq!(node.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_a)], false).await.unwrap(),
+        vec![digest(&blob_a)],
+        "stale blob_a must be stripped even though known.packs evicted key's fingerprint first"
+    );
+
+    // Repair `PutBlob(blob_a)` must NOT deduplicate against stale coordinates; after `Flush()`,
+    // a clean reader must retrieve both `blob_a` and `blob_b` from the bucket.
+    let kept_before = node.cas.counts.kept_already.load(Ordering::Relaxed);
+    node.put(&[&blob_a]).await;
+    assert_eq!(
+        node.cas.counts.kept_already.load(Ordering::Relaxed),
+        kept_before,
+        "repair PutBlob(blob_a) must store and upload blob_a instead of deduplicating"
+    );
+    node.cas.flush().await.unwrap();
+    let fresh = cluster.node(
+        "fresh",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    fresh.cas.indexed().await;
+    assert_eq!(fresh.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+    assert_eq!(fresh.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+
+    // Also verify the unlisted-pack (`refresh_packs`) path when `pack_key` is replaced with a
+    // different-sized pack without a manifest after `known.packs` evicts its fingerprint.
+    let blob_c = noise(0x1621_9c, 4096);
+    let rec_c = format::Record::of(format::sha256(&blob_c), &blob_c, 0);
+    let table_c = Table { entries: vec![(rec_c.sha, rec_c.stored_at(0))] };
+    let mut pack_c = rec_c.encode();
+    pack_c.extend_from_slice(&table_c.encode(pack_c.len() as u64));
+    let m_evict2 = format!("_cas/index/{today}/0000000000000004-0000000000016219.idx");
+    let filler_listed2: Vec<format::Listed> = (1_100u64..2_200)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/f{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    cluster
+        .raw
+        .put(&m_evict2, format::encode_manifest(&filler_listed2).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    cluster.raw.put(&key, pack_c.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert_eq!(node.get(&blob_c).await.as_deref(), Ok(&blob_c[..]));
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_b)], false).await.unwrap(),
+        vec![digest(&blob_b)],
+        "stale blob_b must be stripped by refresh_packs after known.packs eviction"
+    );
+}
+
 /// Board 16235 (review 648 #4054) & board 16236 (review 648 #4055):
 /// 1. Resolving a conflict quarantine advances `conflict_quarantined_packs.next_gen`, so a delayed
 ///    bucket read from an earlier quarantine generation is still rejected by
