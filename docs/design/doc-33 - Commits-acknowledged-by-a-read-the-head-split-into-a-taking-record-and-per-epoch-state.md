@@ -59,6 +59,38 @@ What it needs:
 
 ## Layout
 
+### Keys: one path per epoch, `/` the only delimiter (the user, 2026-12-06)
+
+A cell of format 39 keeps every object of epoch E under one path, `<C>e/<E>/`, so that a bucket of
+format-39 cells alone runs on S3 Express One Zone directory buckets and GCS Rapid (zonal,
+hierarchical-namespace) buckets: they list only by prefixes ending in `/`, with `/` the only
+delimiter, S3 Express in no order and with no `StartAfter` (AWS ListObjectsV2, "Directory buckets").
+
+| Object | Format 38 (as today) | Format 39 |
+|---|---|---|
+| record / head | `<C>head` | `<C>head` |
+| state | — | `<C>e/<E>/state/<n>` |
+| segment | `<C>segments/<E>.<seg>` | `<C>e/<E>/seg/<seg>` |
+| checkpoint | `<C>checkpoints/<E>.<seg>` | `<C>e/<E>/ckpt/<seg>` |
+| extent stored alone | `<C>extents/<E>.<seg>.<id>` (`extent_key`) | `<C>e/<E>/ext/<seg>/<id>` |
+| fast WAL (fast bucket) | `<C>wal/<E>/<seg>` | `<C>e/<E>/wal/<seg>` |
+| zonal made record (fast bucket) | — | `<C>made` |
+
+Numbers stay `Padded` base32 as today; references, marks and the collector's lease keep their keys
+(under `<C>`, not per epoch). **Nothing depends on a LIST's order or on `StartAfter`**: a take lists
+`<C>e/<F>/` once (F's states and segments in one request) and sorts what it gets; the collector
+lists `<C>e/` with delimiter `/`, the epochs coming back as common prefixes, then each epoch it
+needs; readers list `<C>e/<E>/state/`. A tail too long for one page is paged by continuation token
+and sorted whole; an epoch's objects are bounded by its writer's life, and states keep the walk
+short.
+
+**A cell's format is its own** (the record's `format`, read first, as `Record::format` is): format-39
+cells and format-38 cells live side by side in one bucket. **New buckets** start at storage gate 6,
+so every cell in them is format 39, and a new bucket may be an S3 Express or Rapid bucket. **Existing
+buckets** keep their format-38 cells as they are, read and written as today (head CAS per commit,
+their keys unchanged), until a later, gradual migration; cells made in them once their gate is 6
+(every host upgraded) are format 39. A fork is a new cell: format 39, its parent of either format.
+
 ### The taking record: `<C>head`, format 39
 
 The head object keeps its key and loses its progress. It holds what a take, a deletion, a shred or
@@ -79,7 +111,7 @@ Gone from it: `end`, `checkpoint`, `versions`, `fast_wal`, and `replication` (do
 bf443870d9; a 38-or-older head naming it still decodes and is refused at take, as `head.rs` does
 now).
 
-### Per-epoch state: `<C>state/<epoch>.<n>`
+### Per-epoch state: `<C>e/<epoch>/state/<n>`
 
 Written by the writer of `epoch` alone, `n` from 0 up, each a create (written once, like segments),
 **never conditional on another object**. A state names, as of its writing:
@@ -119,39 +151,55 @@ lock: a GET may be in flight while segments upload.
 
 1. CAS the record: `epoch` E+1, `holder`, `token`. Refused as now (`Stale`, deleted, shredded). F,
    the epoch it goes on from, is the newest epoch with a state (or the record's `opened`, for a
-   cell opened by its first claim and no state yet). A claim of a **38 head** writes a 39 record
-   that keeps the 38 head's progress whole (`legacy`: its `end`, `runs`, `checkpoint`, `versions`,
-   `fast_wal`, the active WAL's coordinates among them), read as F's state until a state of a 39
-   epoch lands: a taker crashing before that leaves the next one everything the 38 head named.
-2. **Freeze where F ends**, once, before anything else reads F: its newest state (LIST `state/F.`,
+   cell opened by its first claim and no state yet). A format-38 cell is taken as today (its head's
+   CAS, no states): it is never converted by a take (Format; the `legacy` conversion of an earlier
+   draft is gone, 2026-12-06).
+2. **Freeze where F ends**, once, before anything else reads F: its newest state (LIST `<C>e/F/`,
    GET it), then its segments past that state's `end`, by GETs of the keys in order (they are
-   known: `<F>.<segment>`) until the first missing, or by a LIST when the tail is long. The
+   known: `<C>e/F/seg/<segment>`) until the first missing, or from the same LIST of `<C>e/F/`, which
+   names F's states and segments at once, sorted by the taker (no order nor `StartAfter` assumed). The
    contiguous prefix is the cell's, cut back to the last segment ending a commit (acksBetweenCommits:
    a commit begun is never acknowledged); a gap ends it (a segment after a gap was never
    acknowledged: its GET needed the gap's segment returned first). This one frozen end is what
    recovery reads to, what a fast WAL replay deduplicates against, and what step 4 records as
    `closed_end`: a cold PUT of F landing after the freeze is garbage, never read, even if the WAL
    replay flushes the same commit under E+1 (without the freeze, both would hold it).
-   **F of layout 38** (a cell's first take after the ratchet): F's end is the 38 head's `end`
-   exactly, with no walk (38 commits count only once a head names them), and its progress is the
-   38 head's, carried in the claim (step 1).
 3. Recover from the newest checkpoint as today (`recovery.rs`), then the footers after it.
-4. Create `state/E+1.0`: the carried versions, checkpoint and fast WAL, the runs, and F's frozen end
-   as `closed_end`.
-5. GET the record: still the claim (epoch, holder; not deleted or shredded), the take is open; else
-   it stops, having acknowledged nothing, its state left a lower epoch's than the record's. The
-   writer acknowledges nothing before this.
+   **The cell is open here** (the lazy open, the user's decision, 2026-12-06): the writer serves
+   its guest and commits, its segments uploading, with no state and no GET on the open's path.
+4. Create `<C>e/E+1/state/0` at once, in the background, beside the first segments' PUTs: the carried
+   versions, checkpoint and fast WAL, the runs, and F's frozen end as `closed_end`. Its `end` is
+   F's frozen end still: nothing is acknowledged before it counts (step 5).
+5. It counts by a GET of the record sent after it landed: the first acknowledgement's GET (its
+   segments' and the state's PUTs both returned before it, `stateBeforeAck`), or a GET of its own
+   when nothing commits. The record still the claim (epoch, holder; not deleted or shredded), the
+   take is whole; else the writer stops, having acknowledged nothing, its state left a lower
+   epoch's than the record's. **The writer acknowledges nothing before this**, and that includes
+   the WAL's commits recovery found in the cell (`wal::rebase`'s acknowledged prefix): they are told
+   uploaded with the first state's count, not at the open. TLC found the loss otherwise
+   (BucketLazyOpen, 2026-12-06): a lazy taker E+3 tells them uploaded at its open, before its state;
+   a state of E+2, whose writer was taken over before its GET, lands after E+3's freeze and is the
+   newest; a taker after E+3 goes on from it, past nothing of E+3's, and loses them.
 
-One CAS, one or two LISTs, a create and two GETs per take, against one CAS today. Takes are rare
+On the open's path: one CAS, then one or two LISTs and a GET of the newest state (fetchable before
+the claim: states are written once, so a LIST after the claim naming the same newest state confirms
+it), then recovery's reads. The state's create and its GET ride the first acknowledgement. Against
+the eager open (state, then GET, before serving) that is two round trips off every take. Until the
+first state counts, readers and the collector see the cell mid-take (`statesTrusted`), as during
+any take; the state is written at the open, not with the first commit, so that a cell opened only
+to be read is not left mid-take. Takes are rare
 (opening, crash, migration). **A first take with nothing to carry** (a fork or a cell just made:
 `opened` none, no state) is one CAS that sets `opened` and opens at once, with no walk and no
 state until the writer's first: a warm fork's open stays at today's two round trips
 (`cladefs_core/src/bucket/lifecycle.rs`). Making a fork reads its parent's version as a trusted
 reader (below): cold and warm forks go from 4 round trips to about 7.
 
-**The writer has a taken, not yet opened phase.** Steps 2-5 are the Writer's, not one call of
+**The writer has a taken, not yet counted phase.** Steps 2-5 are the Writer's, not one call of
 `head::take`: a fast WAL takeover (`fast_wal::fence_and_recover`) fences and flushes between 3 and
-4, and nothing is acknowledged until 5.
+4, and nothing is acknowledged until 5; the guest is served from 3. **A cell with an active fast
+WAL opens eagerly still** (its first state and GET before it serves, the code's `stateFirst` order
+that FastWal.tla checks): its takeover replays commits the old writer acknowledged into segments of
+E+1, and the lazy open is modelled in Bucket.tla alone, not yet against the WAL's fence and replay.
 
 **No open swap** (the user's decision, 2026-12-05). The epoch readers take as opened is the newest
 epoch with a state. A taker that crashes before its state lands opened nothing and acknowledged
@@ -191,7 +239,7 @@ What moves from the head:
 - **Take** (doc-29's steps around this doc's): CAS the record; freeze F's end (its newest state,
   `active` among it, then its cold tail); fence and read the old WAL; replay the WAL's commits past
   the frozen end, flushed as cold segments of E+1 (large extents copied under E+1 keys); create
-  `state/E+1.0` naming the flushed segments and the taker's own WAL as active; the GET. doc-29's
+  `<C>e/E+1/state/0` naming the flushed segments and the taker's own WAL as active; the GET. doc-29's
   `keepOldWalInHead` (the head keeps naming the old WAL until activation) and `activateAfterFlush`
   (acknowledge the flush and switch `active` in one swap) become the first state's landing: until it
   lands, the newest state is F's, which names the old WAL, and it lands only after the flush. A
@@ -354,7 +402,7 @@ Nothing of ours could have:
 |---|---|---|
 | Writer's own acknowledgement | CAS | GET |
 | Take | GET + CAS | GET + CAS + LIST + GET state + tail walk + state create + CAS |
-| Fork of a version (`fork_version`), `version_gone`, `materialize_shared_checkpoint` | GET head | trusted: GET record + LIST `state/E.` + GET newest state + GET record |
+| Fork of a version (`fork_version`), `version_gone`, `materialize_shared_checkpoint` | GET head | trusted: GET record + LIST `<C>e/E/state/` + GET newest state + GET record |
 | Collector pass | GET head (+ re-read) | GET record, LIST states, GET state, **GET record again** |
 | Stats, `cladefsctl` | GET head | GET record + newest state; `end` a lower bound |
 | Browser client and gateway (`cladefs_wasm`) | swaps the head; the gateway validates each transition (`validate_head_transition`) | GET acks. The gateway validates each state create against the state before it: epoch the record's, `n` the next, `end` not lower, `runs` a prefix kept, versions dropped only by name, `fast_wal` not dropped while active; each record CAS as today, the claim refused when F's newest state names an active Linux fast WAL (`gateway.rs`'s guard, now on the state); a taker's first state's `closed_end` checked by the gateway's own walk of F; `materialize_shared_checkpoint` a trusted reader |
@@ -369,6 +417,14 @@ mid-take. The read after is a live GET, never a cached one (the collector's `Rem
 cache). A late state of a writer taken over (a
 share never counted) is otherwise newer than what the taker carries: a fork reading it would
 authorise a cross-tenant child of a version that was never shared in the cell's history.
+
+**A state newer than the record read before it** is a take landing between the two reads (its
+claim, then its first state), never corruption: record epochs only grow and a state of epoch E is
+written only after a claim of E, so the reader reads the record again (bounded, then `Raced`); a
+take's freeze finding one is fenced (board 16361, found by madsim seed 30). Only a newer state
+beside a record unchanged across the read is corrupt. The spec reads record and states in one step
+(`OpenedFor`), so its rules never reach this window; the code's BUGGIFY hold between the two reads
+does.
 
 ## Collector
 
@@ -411,7 +467,7 @@ Today it keeps what the head reaches, and of the head's epoch anything at or pas
   monotone.
 
 The counterexample the earlier design's open swap was for: taker E+1 lists E to p1, writes
-`state/E+1.0` (from E at p1) and stalls; E+2 takes, lists E to p2 > p1, and is about to write its
+`<C>e/E+1/state/0` (from E at p1) and stalls; E+2 takes, lists E to p2 > p1, and is about to write its
 own state; E+1's state lands. A pass seeing record E+2 and a newest state of E+1 skips the cell:
 the record's epoch is past the newest state's, a take mid-way. It acts again once E+2's state
 lands, the newest, closing E at p2.
@@ -423,7 +479,7 @@ lands, the newest, closing E at p2.
 | Uploaded commit, S3 | PUT, CAS (2 RTTs, serialised) | PUT, GET (2 RTTs, GETs in parallel) |
 | Uploaded commit, GCS | PUT, then a CAS spaced up to ~1 s | PUT, GET |
 | Writes of a hot object | one per acknowledgement (grouped) | none |
-| Take | GET, CAS | GET, CAS, LIST `state/F.`, GET state, tail walk (1+ GETs, or a LIST), state create, CAS: about +5 serial requests; on GCS the claim and open write one key, so the open waits out its ~1 s spacing |
+| Take | GET, CAS | GET, CAS, LIST `<C>e/F/`, GET state, tail walk (1+ GETs, or a LIST), state create, CAS: about +5 serial requests; on GCS the claim and open write one key, so the open waits out its ~1 s spacing |
 | First take of a fork or a new cell | GET, CAS | the same: one CAS, no walk |
 | A version made | in the acknowledgement's CAS | the acknowledgement, then a state PUT and GET |
 | A reader of the cell's progress | 1 GET | 1 GET, 1 LIST, 1 GET; acting on it (trusted), a GET of the record more |
@@ -431,22 +487,24 @@ lands, the newest, closing E at p2.
 LIST costs like a PUT on S3 and GCS (class A), but only takes, forks and collector passes list, and
 they already list.
 
-## Format and ratchet
+## Format
 
-- **Bucket layout 39**, gated by `storage` 6: the record without progress, and
-  `state/<epoch>.<n>`. Corpus cases added: `head-*` of 39 and `state-*`. Every format up to 38 stays
+- **Cell format 39**, made only once the bucket's `storage` gate is 6 (a new bucket starts there):
+  the record without progress, and every object of an epoch under `<C>e/<E>/` (Layout, Keys).
+  Corpus cases added: `head-*` of 39, `state-*`, and the format-39 keys. Every format up to 38 stays
   readable (`From<V38>`: a 38 head reads as a record plus one state built from its `end`,
   `checkpoint`, `versions`, `fast_wal`, and its `runs` up to `end` split into closed runs and the
   current one. `opened`: none for a head never taken (epoch 0) and for a staged promotion not cut
   over (`end == 0` with `promoting`, or v35's `end == 0, token == u64::MAX`); for a deleted head
   (`FINAL`), the epoch of its last run, never `FINAL`; else its epoch).
-- **Before the ratchet**, writers keep writing 38 (or what the bucket's gate allows) and acknowledging by CAS (AGENTS.md: the `N`
-  encoder stays working), so mixed builds work and rollbacks stay safe.
-- **After the ratchet**, a take of a 38 cell writes a 39 record by its CAS (a take writes the
-  record anyway); its first state carries what the 38 head named. Nothing is rewritten in place.
-  A reader of a 38 head after that never meets one: the record's format says which it is.
-- `Bucket::rewritable` and `swaps` stay for 38 writers until a later change retires 38 writing (not
-  reading).
+- **Format-38 cells stay format 38** (the user, 2026-12-06), before and after the gate: read and
+  written as today, acknowledging by the head's CAS (AGENTS.md: the `N` encoder stays working), their
+  keys unchanged. A take of one does not convert it; converting existing cells is a later, gradual
+  migration of its own (its design to come). The `From<V38>` reading above serves readers that read
+  both formats through one view (the collector, forks of a 38 parent's version).
+- **Before the gate is 6**, every new cell is made format 38, so mixed builds work and rollbacks stay
+  safe; **after**, every new cell is format 39. The record's format says which a cell is.
+- `Bucket::rewritable` and `swaps` stay for format-38 cells.
 
 ## Fast WAL v3: an authenticated host-shared stream (board 16189)
 
@@ -524,6 +582,8 @@ set of the cases each guards):
 | `collectorToStateEnd` | NoCollectorToStateEnd, NothingNeededGone | ReachesPastStateEnd |
 | fast-wal `trustedCleanup` (no zonal sweep nor cold GC mid-take) | NoTrustedCleanup, LargeExtentsPresent | ReachesSupersededNewest |
 | `recordBeforeUpload` (cells made off the bucket path) | NoRecordBeforeUpload, NoAckedLost | ReachesLocalMade, ReachesPassOverUnmade, ReachesLocalForkFailed |
+| `stateBeforeAck` (lazy open: no acknowledgement before the first state counts) | NoStateBeforeAck, NoAckedLost | ReachesUploadBeforeState, ReachesAckOpened |
+| `walAcksAfterState` (lazy open: the WAL's commits in the cell told uploaded with the first state's count) | NoWalAcksAfterState, NoAckedLost | ReachesAckOpened |
 
 An acknowledgement's GET and its answer are one step but where a model names `"ackSplit"`, and a
 state lands and counts as it is written but where it names `"lateStates"`: the race models
@@ -543,6 +603,14 @@ with readers taking the opened epoch from the newest state instead: NoOpenCas an
 found no violation, late states included, and the user dropped it (2026-12-05); the probes went
 with it. The open is the first state's landing and a GET (`OpenGet`; ReachesOpenRefused reaches
 the GET finding a later claim).
+
+**The lazy open** (`"openLazy"`, the user's decision, 2026-12-06): a take with something to carry
+opens at `RecoverRead` (`Opened` reading nothing), its first state written by `LazyState` while it
+commits, counted by its first acknowledgement's GET (`AckGet`/`AckApplyWith`, `first`) or by
+`StateCount`; `WriteState` waits for it. BucketLazyOpen (BucketTakeovers' size), BucketLazyOpenLate
+(BucketLateStates') and BucketLazyOpenStrays (BucketStrays') check it. TLC's first run found
+`walAcksAfterState` missing: the WAL's commits told uploaded at the open, before the first state,
+lost to a taker going on from a late state of the epoch before (doc's Take, step 5).
 
 **Results (2026-12-05, hotbed, ubu1):** every specs/bucket model holds, every mutation finds
 its violation and every reachability model reaches its case, but NoOpenCas and NoOpenCasVersions
