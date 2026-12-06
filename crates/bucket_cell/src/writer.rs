@@ -2443,6 +2443,32 @@ mod tests {
             });
         }
 
+        /// Board 16447: a host's state recovered from a view walked past the newest state's end,
+        /// counting a segment landed and not acknowledged, recovered on to a head a take froze
+        /// before it, names what that head names alone, never the segment walked (which a taker's
+        /// first state would then name as its own epoch's).
+        #[test]
+        fn recoveries_on_from_views_walked_past_a_takes_end_keep_to_its_head() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                let a = uploaded(&writer, 1).await;
+                writer.acknowledge().await.unwrap();
+                let b = uploaded(&writer, 2).await;
+                let keys = Ring::keyless();
+                let view = states::view(&*bucket, CELL, &keys).await.unwrap().unwrap();
+                assert_eq!(view.end, b + 1, "the view walks what landed");
+                let before =
+                    recovery::recover_from(&*bucket, CELL, None, Some(view.clone()), &keys);
+                let before = before.await.unwrap();
+                assert_eq!(before.state.through, Some(b));
+                let frozen = layout::Head { end: a + 1, ..view };
+                let on = recovery::recover_on(&*bucket, None, before, Some(frozen), &keys).await;
+                assert_eq!(on.unwrap().state.through, Some(a), "what the take's head names");
+            });
+        }
+
         /// Review 721: the newest state is read by two listings, the epochs then an epoch's
         /// states; a state of a newer epoch landing between, and a pass deleting the older
         /// epoch's then, leaves the epochs listed holding none: the epochs are listed again, and
@@ -2623,6 +2649,48 @@ mod tests {
                 let newest = newest(&bucket).await;
                 fail::remove("states::epochs_listed");
                 assert!(newest.unwrap().is_some_and(|state| state.epoch >= 2));
+            });
+        }
+
+        /// Review 728: recovery on from a view keeps what it read only while the take's head keys
+        /// it alike; an epoch moved since to its own path (doc-33, Keys: the record's line
+        /// lowered) is read anew where it now is, never by the flat keys it left.
+        #[test]
+        fn recoveries_on_across_an_epochs_move_read_it_where_it_is() {
+            futures::executor::block_on(async {
+                let backend = Arc::new(InMemory::new());
+                let before = at(&backend, 5);
+                lifecycle::create(&*before, CELL, 0).await.unwrap();
+                let old = Writer::open(before.clone(), CELL, 10, 0).await.unwrap();
+                let a = ExtentId::new(CELL.id, old.chain().next_sequence());
+                let extents = vec![(a, b"old".to_vec())];
+                let first = add(&old, Commit { tag: 1, extents, ..Commit::default() }).unwrap();
+                old.upload(first).await.unwrap();
+                old.acknowledge().await.unwrap();
+                let after = at(&backend, 6);
+                drop(Writer::open(after.clone(), CELL, 11, 0).await.unwrap());
+                let was = recovery::recover(&*after, CELL, None).await.unwrap();
+                assert!(was.state.extents[&a].key.starts_with(&layout::flat::segments(CELL)));
+
+                for meta in bucket::list(&*after, &layout::flat::segments(CELL)).await.unwrap() {
+                    let layout::Kind::Segment { segment, epoch, .. } = layout::kind(&meta.key)
+                    else {
+                        continue;
+                    };
+                    let bytes = bucket::get(&*after, &meta.key).await.unwrap().unwrap().bytes;
+                    let moved = Keys::segment(Paths::NEW, CELL, segment, epoch);
+                    bucket::create(&*after, &moved, bytes).await.unwrap();
+                    bucket::delete(&*after, &meta.key).await.unwrap();
+                }
+                let head = head::get(&*after, CELL).await.unwrap().unwrap();
+                let moved = layout::Head { paths: Paths::NEW, ..head };
+                let keys = Ring::keyless();
+                let on = recovery::recover_on(&*after, None, was, Some(moved), &keys).await;
+                let state = on.unwrap().state;
+                let location = &state.extents[&a];
+                assert!(location.key.starts_with(&Paths::epoch(CELL, 1)), "{}", location.key);
+                let read = crate::testing::read(&after, a, location).await.unwrap();
+                assert_eq!(read, b"old");
             });
         }
 

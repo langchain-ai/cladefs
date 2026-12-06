@@ -1453,6 +1453,12 @@ pub async fn recover_on(
 ) -> Result<Recovered, Error> {
     let Recovered { state, head: was, touched, layer, freed } = before;
     let cell = state.cell;
+    // cladefs: what `before` named a prefix of what `head` names, or recovered anew: a view walked
+    // past its newest state's end (doc-33) may have counted segments a take since froze out,
+    // which `head` names not, or names another epoch's (board 16447).
+    if was.as_ref().is_some_and(|was| head.as_ref().is_none_or(|head| !names_prefix(was, head))) {
+        return recover_from(bucket, cell, origin, head, ring).await;
+    }
     let from = was.as_ref().map_or(0, |was| was.end);
     // A checkpoint since, covering what it would follow on from: the collector, going by it, may
     // have deleted those segments, and it recovers anew.
@@ -1466,6 +1472,23 @@ pub async fn recover_on(
         Err(Attempt::Restart) => recover_from(bucket, cell, origin, head, ring).await,
         Err(Attempt::Failed(error)) => Err(error),
     }
+}
+
+/// cladefs: whether the segments `was` names are named by `head` too, each of the same epoch's:
+/// its end not past `head`'s, each of its runs' first segments and its last of their epochs as
+/// `head` says (board 16447).
+///
+/// And keyed alike: an epoch moved since to its own path changes the keys of what `was` named
+/// (doc-33, Keys; review 728).
+fn names_prefix(was: &Head, head: &Head) -> bool {
+    let last = was.end.checked_sub(1);
+    (was.paths, was.origin_paths) == (head.paths, head.origin_paths)
+        && was.end <= head.end
+        && was
+            .runs
+            .iter()
+            .all(|&(from, epoch)| from >= was.end || head.epoch_of(from) == Some(epoch))
+        && last.is_none_or(|last| head.epoch_of(last) == was.epoch_of(last))
 }
 
 /// The state `head`, `cell`'s, forked from `origin`, names: its checkpoint, or its origin's
