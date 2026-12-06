@@ -7338,6 +7338,242 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
     );
 }
 
+/// Board 16397 (review 702 #4364): on an overflowing day (`known.packs.evictions() > 0`) whose
+/// `pack_day_digests` entry is populated, replacing a pack with a same-length pack under the same
+/// key with no manifest must invalidate the day digest (via object ETag/version/mtime), reconcile
+/// against the live pack, and strip stale coordinates so repair puts are not suppressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_size_unlisted_pack_replacement_invalidates_day_digest() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "same-size",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    let today = format::date(cluster.raw.now());
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016397.pack"));
+
+    let blob_old = noise(0x16397_01, 1024);
+    let blob_new = noise(0x16397_02, 1024);
+    let rec_old = format::Record::of(format::sha256(&blob_old), &blob_old, 0);
+    let rec_new = format::Record::of(format::sha256(&blob_new), &blob_new, 0);
+    let table_old = Table { entries: vec![(rec_old.sha, rec_old.stored_at(0))] };
+    let table_new = Table { entries: vec![(rec_new.sha, rec_new.stored_at(0))] };
+    let mut pack_old = rec_old.encode();
+    pack_old.extend_from_slice(&table_old.encode(pack_old.len() as u64));
+    let mut pack_new = rec_new.encode();
+    pack_new.extend_from_slice(&table_new.encode(pack_new.len() as u64));
+    let pack_old_len = pack_old.len();
+    assert_eq!(pack_old_len, pack_new.len(), "test requires exact same-length replacement pack");
+
+    cluster.raw.put(&key, pack_old.into(), PutMode::Overwrite).await.unwrap();
+    let m1 = format!("_cas/index/{today}/0000000000000001-0000000000016397.idx");
+    cluster
+        .raw
+        .put(
+            &m1,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&key), table: table_old }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+
+    // 1. Populate `pack_day_digests[today]` via `refresh_packs()`, then overflow `known.packs`
+    //    (> 1024 entries) via `m_evict` so `key` is evicted from `known.packs` while `blob_old`
+    //    remains indexed and `pack_day_digests[today]` holds the pre-replacement digest.
+    node.cas.refresher.refresh_packs().await.unwrap();
+    let filler_blob = noise(0x16397_99, 64);
+    let filler_rec = format::Record::of(format::sha256(&filler_blob), &filler_blob, 0);
+    let filler_entry = (filler_rec.sha, filler_rec.stored_at(0));
+    let fillers: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/f{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    let m_evict = format!("_cas/index/{today}/0000000000000002-0000000000016397.idx");
+    cluster
+        .raw
+        .put(&m_evict, format::encode_manifest(&fillers).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    assert!(
+        node.cas.find_missing(&[digest(&blob_old)], false).await.unwrap().is_empty(),
+        "blob_old must still be indexed before same-size overwrite"
+    );
+
+    // Replace `key` in place with a DIFFERENT pack of the EXACT SAME byte length and no manifest.
+    cluster.raw.put(&key, pack_new.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+
+    assert!(
+        node.cas.index.lock().unwrap().peek(&rec_old.sha).and_then(|e| e.remote.as_ref()).is_none(),
+        "board 16397: same-size unlisted replacement must strip stale blob_old from DigestIndex"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_old)], false).await.unwrap(),
+        vec![digest(&blob_old)],
+        "board 16397: same-size unlisted replacement must report blob_old missing for repair"
+    );
+    assert_eq!(
+        node.get(&blob_new).await.as_deref(),
+        Ok(&blob_new[..]),
+        "board 16397: same-size unlisted replacement must index blob_new"
+    );
+
+    // 2. Also verify a second same-size in-place replacement while `key` IS still cached in
+    //    `known.packs` (via `KnownPack::meta_hash`).
+    let blob_third = noise(0x16397_03, 1024);
+    let rec_third = format::Record::of(format::sha256(&blob_third), &blob_third, 0);
+    let table_third = Table { entries: vec![(rec_third.sha, rec_third.stored_at(0))] };
+    let mut pack_third = rec_third.encode();
+    pack_third.extend_from_slice(&table_third.encode(pack_third.len() as u64));
+    assert_eq!(pack_third.len(), pack_old_len);
+    cluster.raw.put(&key, pack_third.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        node.cas.index.lock().unwrap().peek(&rec_new.sha).and_then(|e| e.remote.as_ref()).is_none(),
+        "board 16397: in-place same-size replacement while cached in known.packs must strip blob_new"
+    );
+    assert_eq!(
+        node.get(&blob_third).await.as_deref(),
+        Ok(&blob_third[..]),
+        "board 16397: in-place same-size replacement must index blob_third"
+    );
+}
+
+/// Board 16410 (review 714 #4420): a resumed `lookup_evicted` manifest scan (whose per-pack
+/// `manifest_fps` map starts empty on retry) must verify candidate packs against the live bucket
+/// before trusting a stale manifest, so an uploader can never attach and publish an action whose
+/// output is missing from the live pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_manifest_scan_rejects_stale_manifest_and_reconciles_live_pack() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "resumed",
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 1,
+            action_patience: Duration::from_millis(200),
+            ..settings()
+        },
+        false,
+    );
+    let today = format::date(cluster.raw.now());
+    let pack_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016410.pack"));
+
+    let blob_a = noise(0x16410_01, 1024);
+    let blob_b = noise(0x16410_02, 1024);
+    let blob_c = noise(0x16410_03, 512);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    let stale_table_ab = Table {
+        entries: vec![
+            (rec_a.sha, rec_a.stored_at(0)),
+            (rec_b.sha, rec_b.stored_at(rec_a.encode().len() as u64)),
+        ],
+    };
+
+    // Live pack holds ONLY `blob_a`.
+    let mut pack_a = rec_a.encode();
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+    cluster.raw.put(&pack_key, pack_a.into(), PutMode::Overwrite).await.unwrap();
+
+    // Manifest 1 (read first on truncated scan) has live `{A}`; Manifest 2 (resumed on retry with
+    // empty `manifest_fps`) has stale `{A, B}`.
+    let m1 = format!("_cas/index/{today}/0000000000000001-0000000000016410.idx");
+    let m2 = format!("_cas/index/{today}/0000000000000002-0000000000016410.idx");
+    cluster
+        .raw
+        .put(
+            &m1,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&pack_key),
+                table: table_a,
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    cluster
+        .raw
+        .put(
+            &m2,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&pack_key),
+                table: stale_table_ab,
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+
+    // Evict `DigestIndex` (cap 1) by writing an unrelated local blob `blob_c`.
+    node.cas.indexed().await;
+    node.put(&[&blob_c]).await;
+    assert!(node.cas.index.lock().unwrap().peek(&rec_a.sha).is_none());
+    assert!(node.cas.index.lock().unwrap().peek(&rec_b.sha).is_none());
+
+    let wanted = HashSet::from([digest(&blob_b)]);
+    let empty_exclude = HashSet::new();
+    let step_budget = remote::EvictedBudget {
+        deadline: Duration::from_secs(5),
+        list_page: 128,
+        max_pages: 8,
+        max_manifests: 1,
+        max_packs: 16,
+        max_seen_packs: 64,
+    };
+
+    // Call 1 reads Manifest 1 (`{A}`), hits `max_manifests = 1`, saves cursor after Manifest 1.
+    let (found1, err1) =
+        remote::lookup_evicted_with_budget(&node.cas, &wanted, &empty_exclude, step_budget).await;
+    assert!(found1.is_empty());
+    assert!(err1.is_some(), "call 1 must exhaust max_manifests=1 and save cursor");
+
+    // Call 2 resumes at stale Manifest 2 (`{A, B}`) with an empty `manifest_fps` map: live-pack
+    // verification MUST reject `blob_b` and reconcile `pack_key`.
+    let (found2, err2) =
+        remote::lookup_evicted_with_budget(&node.cas, &wanted, &empty_exclude, step_budget).await;
+    assert!(
+        found2.is_empty(),
+        "board 16410: resumed scan must not return missing blob_b from stale manifest: {found2:?}"
+    );
+    assert!(
+        err2.is_none(),
+        "call 2 should finish cleanly once stale manifest is rejected: {err2:?}"
+    );
+
+    // Confirm `put_action` refuses to admit an action depending on missing `blob_b` (which the
+    // stale manifest advertised), and nothing is published to the bucket.
+    let action = format::sha256(b"action-16410");
+    let put_err = node
+        .cas
+        .put_action(action, b"res-16410".to_vec(), &[digest(&blob_b), digest(&blob_c)])
+        .await
+        .expect_err("board 16410: put_action must refuse missing blob_b from stale manifest");
+    assert_eq!(put_err.code(), tonic::Code::FailedPrecondition, "{put_err:?}");
+    let fresh = cluster.node(
+        "fresh-16410",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    assert!(
+        fresh.cas.get_action(action).await.unwrap().is_none(),
+        "board 16410: action must not be published with missing output blob_b"
+    );
+}
+
 /// Board 16235 (review 648 #4054) & board 16236 (review 648 #4055):
 /// 1. Resolving a conflict quarantine advances `conflict_quarantined_packs.next_gen`, so a delayed
 ///    bucket read from an earlier quarantine generation is still rejected by
