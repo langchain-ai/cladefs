@@ -368,9 +368,12 @@ struct Opened {
     /// Whether its last commit was told done at rest, Local or Uploaded, and nothing was written
     /// or freed since, nor failed: what a fresh daemon's recovery finds as the live cell has it.
     decided: bool,
-    /// Whether the cell itself is durable: a restore's fork is from its first flush on, a commit
-    /// at rest, or its close (board 7420, `local_cell::deferral`), and a fresh daemon drops one
-    /// that is not, its restore the VM manager's to make again.
+    /// Whether the cell itself is durable, which a fresh daemon drops if not: a restore's fork is
+    /// from its first flush on, a commit at rest, or its close (board 7420,
+    /// `local_cell::deferral`), its restore the VM manager's to make again; a cell made on its host
+    /// (a new one, a local fork) from its head's making on, which a commit at rest or a sync waits
+    /// for, a host lost before it losing the cell, as the Ordered level allows (doc-33 "Cells made
+    /// off the bucket path", board 16370).
     durable: bool,
 }
 
@@ -383,10 +386,25 @@ impl Opened {
         self.durable = true;
     }
 
-    /// A cell `guest` opened, made durably, holding `blocks` the workload knows of.
-    fn made(guest: Guest, cell: CellId, blocks: BTreeMap<ExtentId, Vec<u8>>) -> Self {
-        Self { guest, cell, blocks, ordered: BTreeMap::new(), decided: true, durable: true }
+    /// A cell `guest` opened, holding `blocks` the workload knows of, `durable` or not yet.
+    fn opened(
+        guest: Guest,
+        cell: CellId,
+        blocks: BTreeMap<ExtentId, Vec<u8>>,
+        durable: bool,
+    ) -> Self {
+        Self { guest, cell, blocks, ordered: BTreeMap::new(), decided: true, durable }
     }
+}
+
+/// A cell the workload made and closed, or forked, not deleted.
+#[derive(Clone, Copy, Debug)]
+struct Closed {
+    cell: CellId,
+    /// Whether it is durable ([`Opened::durable`]) as far as the workload knows: one made on its
+    /// host closed before a commit at rest may be lost with its host yet, as may a ForkCell's child
+    /// (a local fork, its protocol in the background).
+    durable: bool,
 }
 
 /// What the workload has made and holds.
@@ -394,7 +412,7 @@ impl Opened {
 struct Run {
     open: Vec<Opened>,
     /// The cells made and closed, or forked, not deleted.
-    closed: Vec<CellId>,
+    closed: Vec<Closed>,
     /// The versions made, of which cell, with the blocks they hold.
     versions: Vec<(CellId, u64, BTreeMap<ExtentId, Vec<u8>>)>,
     /// What the host's disk's calls fail at now.
@@ -533,7 +551,8 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             let id =
                 guest.open_new(tenant, CAPACITY).await.map_err(|errno| format!("{errno:?}"))?;
             let cell = CellId { tenant, id };
-            run.open.push(Opened::made(guest, cell, BTreeMap::new()));
+            // Made on the host, its head made in the background: durable once that is done.
+            run.open.push(Opened::opened(guest, cell, BTreeMap::new(), false));
             Ok(())
         }
         Step::Restore if run.open.len() < MOST_OPEN => {
@@ -552,7 +571,7 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             let id = restored.map_err(|errno| format!("restoring {from}v{version}: {errno:?}"))?;
             let child = CellId { tenant: from.tenant, id };
             // Its durability deferred until its first flush (board 7420).
-            run.open.push(Opened { durable: false, ..Opened::made(guest, child, blocks) });
+            run.open.push(Opened::opened(guest, child, blocks, false));
             Ok(())
         }
         Step::Fork => {
@@ -566,7 +585,10 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             };
             let forked = daemon.fork_cell(forking).await;
             let child = forked.map_err(|status| format!("forking {from}v{version}: {status}"))?;
-            run.closed.push(CellId { tenant: from.tenant, id: child.into_inner().cell });
+            // A local fork: its protocol in the background, the child lost with its host until it
+            // is done.
+            let cell = CellId { tenant: from.tenant, id: child.into_inner().cell };
+            run.closed.push(Closed { cell, durable: false });
             Ok(())
         }
         Step::Close => {
@@ -574,7 +596,7 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
                 return Ok(());
             }
             let opened = run.open.swap_remove(rng.gen_range(0..run.open.len()));
-            run.closed.push(opened.cell);
+            run.closed.push(Closed { cell: opened.cell, durable: opened.durable });
             opened.guest.close();
             Ok(())
         }
@@ -582,16 +604,17 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             if run.closed.is_empty() {
                 return Ok(());
             }
-            let cell = run.closed.swap_remove(rng.gen_range(0..run.closed.len()));
+            let closed = run.closed.swap_remove(rng.gen_range(0..run.closed.len()));
+            let Closed { cell, durable } = closed;
             let guest = world.guest().await?;
             match guest.open_cell(cell).await {
                 Ok(_) => {
                     // What it holds the workload knows not, written before it closed: none read.
-                    run.open.push(Opened::made(guest, cell, BTreeMap::new()));
+                    run.open.push(Opened::opened(guest, cell, BTreeMap::new(), durable));
                     Ok(())
                 }
                 Err(errno) => {
-                    run.closed.push(cell);
+                    run.closed.push(closed);
                     Err(format!("reopening {cell}: {errno:?}"))
                 }
             }
@@ -613,13 +636,14 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             if run.closed.is_empty() {
                 return Ok(());
             }
-            let cell = run.closed.swap_remove(rng.gen_range(0..run.closed.len()));
+            let closed = run.closed.swap_remove(rng.gen_range(0..run.closed.len()));
+            let cell = closed.cell;
             let mut daemon = connect(HOST).await;
             match daemon.delete_cell(DeleteCellRequest { tenant: cell.tenant, cell: cell.id }).await
             {
                 Ok(_) => Ok(()),
                 Err(status) => {
-                    run.closed.push(cell);
+                    run.closed.push(closed);
                     Err(format!("deleting {cell}: {status}"))
                 }
             }
@@ -636,11 +660,15 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             Ok(())
         }
         Step::Sync => {
-            let Some(opened) = pick(&run.open) else { return Ok(()) };
+            let Some(opened) = pick_mut(&mut run.open) else { return Ok(()) };
             let cell = opened.cell;
             let mut daemon = connect(HOST).await;
             match daemon.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await {
-                Ok(_) => Ok(()),
+                // A cell told synced is in the bucket, its head made.
+                Ok(_) => {
+                    opened.durable = true;
+                    Ok(())
+                }
                 Err(status) => Err(format!("syncing {cell}: {status}")),
             }
         }
@@ -722,11 +750,12 @@ async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
     };
     madsim::time::sleep(Duration::from_micros(rng.gen_range(0..30_000))).await;
     crate::restart_host(world.host).await;
-    // What it was doing told done or not: a child told made is the workload's to delete.
+    // What it was doing told done or not: a child told made is the workload's to delete, lost
+    // with the host if its making was not done.
     if let Some(task) = under_way
         && let Ok(Ok(Some(child))) = madsim::time::timeout(CALLED_WITHIN, task).await
     {
-        run.closed.push(child);
+        run.closed.push(Closed { cell: child, durable: false });
     }
     for opened in std::mem::take(&mut run.open) {
         let cell = opened.cell;
@@ -736,13 +765,14 @@ async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
             Ok(_) => {
                 run.open.push(Opened { guest, decided: false, ordered: BTreeMap::new(), ..opened })
             }
-            // A restore's fork not durable yet, gone with the crash (board 7420).
+            // A restore's fork, or a cell made here, not durable yet, gone with the crash (board
+            // 7420, doc-33).
             Err(errno) if !opened.durable => {
                 log::info!("reopen: cell {cell}, not durable yet, after the crash: {errno:?}");
             }
             Err(errno) => {
                 log::info!("reopen: cell {cell} after the crash: {errno:?}");
-                run.closed.push(cell);
+                run.closed.push(Closed { cell, durable: true });
             }
         }
     }

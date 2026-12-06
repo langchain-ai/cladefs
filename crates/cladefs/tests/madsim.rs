@@ -296,6 +296,21 @@ fn daemon_on(node: madsim::task::NodeId) -> Option<Arc<cladefs::cladefsd::Daemon
     daemons().lock().unwrap().get(&key).cloned()
 }
 
+/// The daemon simulated node `node` runs now, as a weak reference: none if it runs none. Another
+/// there later ([`started_again_since`]) is a host started again since (board 16380).
+fn daemon_now(node: madsim::task::NodeId) -> std::sync::Weak<cladefs::cladefsd::Daemon> {
+    daemon_on(node).map_or_else(std::sync::Weak::new, |daemon| Arc::downgrade(&daemon))
+}
+
+/// Whether simulated node `node`'s daemon is another than `then` ([`daemon_now`]), or none: a host
+/// started again since, or down.
+fn started_again_since(
+    node: madsim::task::NodeId,
+    then: &std::sync::Weak<cladefs::cladefsd::Daemon>,
+) -> bool {
+    !matches!((then.upgrade(), daemon_on(node)), (Some(then), Some(now)) if Arc::ptr_eq(&then, &now))
+}
+
 /// cladefs: forgets the daemon simulated node `node` booted, the node killed.
 fn forget_daemon(node: madsim::task::NodeId) {
     let key = (std::thread::current().id(), node);
@@ -1808,15 +1823,15 @@ struct Inherited {
 /// Bases' round `round` (doc-18, doc-20): on host `source`'s node `node`, a base made, a block
 /// committed uploaded, a version made of it, uploaded; that version forked on host `target`; then
 /// the base deleted, its version with it but for what the fork inherits, as a VM image is deleted
-/// under the VMs restored from it. The fork, if it was told made: the base's deletion may fail,
-/// which leaves the base as it was.
+/// under the VMs restored from it. The fork, if it was told made and synced: the base's deletion
+/// may fail, which leaves the base as it was.
 async fn base_round(
     round: u64,
     node: madsim::runtime::NodeHandle,
     manager: &madsim::runtime::NodeHandle,
     source: u8,
-    target: u8,
-) -> Option<Inherited> {
+    (target, target_node): (u8, madsim::task::NodeId),
+) -> Result<Option<Inherited>, String> {
     use cladefs::cladefsd::control::proto::DeleteCellRequest;
     let block = block_of(1000 + round, 1);
     let written = block.clone();
@@ -1837,8 +1852,9 @@ async fn base_round(
     });
     let Some((cell, version)) = made else {
         log::info!("round {round}: a base not made");
-        return None;
+        return Ok(None);
     };
+    let before = daemon_now(target_node);
     let forked = manager.spawn(async move {
         let syncing = || async move {
             connect(source).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await
@@ -1851,27 +1867,51 @@ async fn base_round(
         .await?
         .into_inner()
         .cell;
+        // Its fork made, synced, before the base is deleted: a fork's protocol runs after ForkCell
+        // answers, and one whose version goes first gives its child up (doc-33, board 16380),
+        // which the forks family's bases race; here, the fork whose reference stands keeps what
+        // it inherits.
+        let synced = || async move {
+            connect(target).await.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await
+        };
+        if let Err(errno) = calling(target, synced).await {
+            return Ok(Err((child, errno)));
+        }
         let deleting = || async move {
             connect(source).await.delete_cell(DeleteCellRequest { tenant: 0, cell }).await
         };
         if let Err(errno) = calling(source, deleting).await {
             log::info!("round {round}: base {cell} not deleted: {errno:?}");
         }
-        Ok::<_, cladefs::Errno>(child)
+        Ok::<_, cladefs::Errno>(Ok(child))
     });
     let child = match forked.await {
-        Ok(Ok(child)) => child,
+        Ok(Ok(Ok(child))) => child,
+        // Lost with its host, started again since it was told made (`ENOENT`): as a fork never
+        // made. Its base not deleted yet, nothing gives it up: any other refusal, or a loss with
+        // its host living, is a finding (hotbed review 710 #4411, review 712 #4414).
+        Ok(Ok(Err((child, cladefs::Errno::ENOENT))))
+            if started_again_since(target_node, &before) =>
+        {
+            log::info!("round {round}: base {cell}'s fork {child}, told made, lost with its host");
+            return Ok(None);
+        }
+        Ok(Ok(Err((child, errno)))) => {
+            return Err(format!(
+                "round {round}: base {cell}'s fork {child}, told made, synced not: {errno:?}"
+            ));
+        }
         Ok(Err(errno)) => {
             log::info!("round {round}: base {cell}'s version not forked: {errno:?}");
-            return None;
+            return Ok(None);
         }
         // Its node killed by a workload family's step (`workloads`) as it forked.
         Err(killed) => {
             log::info!("round {round}: base {cell}'s fork's node died: {killed}");
-            return None;
+            return Ok(None);
         }
     };
-    Some(Inherited { host: usize::from(target) - 1, cell: child, base: cell, block })
+    Ok(Some(Inherited { host: usize::from(target) - 1, cell: child, base: cell, block }))
 }
 
 /// The collector's node, which passes over the hosts' bucket, `bucket`, as `cladefs-gc` does, under
@@ -2143,7 +2183,14 @@ async fn attrition(profile: Profile) -> Result<(), String> {
         if bases {
             let (source, target) = (host, (host + 1) % 3);
             inherited.extend(
-                base_round(round, node(source), &manager, source as u8 + 1, target as u8 + 1).await,
+                base_round(
+                    round,
+                    node(source),
+                    &manager,
+                    source as u8 + 1,
+                    (target as u8 + 1, nodes[target].id()),
+                )
+                .await?,
             );
         }
         // The workload families' steps of this round, beside its writer (`workloads`), once a
