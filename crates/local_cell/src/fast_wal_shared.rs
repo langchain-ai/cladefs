@@ -122,6 +122,7 @@ pub(crate) struct SegmentInspection {
 
 /// Whether `payload` lies at `start_offset` of `bytes`: an offset past `usize` is past `bytes`.
 fn lies_at(bytes: &[u8], start_offset: u64, payload: &[u8]) -> bool {
+    // An offset past `usize` is past `bytes`: the payload doesn't lie there.
     usize::try_from(start_offset)
         .ok()
         .and_then(|start| start.checked_add(payload.len()).map(|end| (start, end)))

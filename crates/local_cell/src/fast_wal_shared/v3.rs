@@ -522,6 +522,7 @@ fn walk(
             let signed = cursor.take(ROLLED_SIGNED).ok_or_else(|| corrupt("short roll"))?;
             let mac = cursor.array::<MAC_LEN>().ok_or_else(|| corrupt("roll's MAC"))?;
             key.verify((magic, "rolled marker"), &header, rec_offset, signed, &mac)?;
+            // A roll too short to name its next segment names none: refused just below.
             let next =
                 signed.get(4..).and_then(|next| next.try_into().ok()).map(u64::from_le_bytes);
             if next != header.segment.checked_add(1) {
@@ -547,6 +548,7 @@ fn walk(
         if magic != SHARED_BATCH_MAGIC {
             return Err(corrupt(&format!("bad record magic at {rec_offset}")));
         }
+        // A batch too short to hold its count holds none: refused on the next line.
         let count =
             record.get(4..8).and_then(|count| count.try_into().ok()).map(u32::from_le_bytes);
         let count = count.ok_or_else(|| corrupt("truncated entry count"))? as usize;
