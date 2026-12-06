@@ -1006,6 +1006,7 @@ mod tests {
     #[cfg(feature = "full")]
     #[test]
     fn collector_and_sweep_populate_standard_and_custom_metrics() {
+        use crate::bucket::Bucket as _;
         use crate::collector::Collector;
         use crate::object_bucket::ObjectBucket;
         use crate::sweep::{Limits, Mode, Sweep};
@@ -1046,8 +1047,11 @@ mod tests {
             assert_eq!(report.cells.live, 2);
             assert_eq!(report.cells.removed, 1);
             assert_eq!(report.cells.skipped, 0);
-            assert_eq!(report.formats.head_versions.get(&layout::FORMAT.current), Some(&3));
-            assert_eq!(report.formats.heads_older_than(layout::FORMAT.current), 0);
+            // cladefs: of the layout the bucket's ratchet writes, the current but in a run at an
+            // older storage version (`CLADEFS_TEST_STORAGE`).
+            let written = layout::format_for_storage(bucket.ratchet().storage());
+            assert_eq!(report.formats.head_versions.get(&written), Some(&3));
+            assert_eq!(report.formats.heads_older_than(written), 0);
             assert_eq!(report.tenants.len(), 2);
             assert!(report.stored.bytes > 0);
             assert!(report.reclaimed.bytes > 0);
@@ -1062,7 +1066,7 @@ mod tests {
             let report2 = shared2.take();
             assert_eq!(report2.cells.total, 2);
             assert_eq!(report2.cells.skipped, 2);
-            assert_eq!(report2.formats.lease_versions.get(&layout::FORMAT.current), Some(&2));
+            assert_eq!(report2.formats.lease_versions.get(&written), Some(&2));
             assert_eq!(report2.tenants.len(), 2);
             assert!(report2.stored.bytes > 0);
         });

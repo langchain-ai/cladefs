@@ -122,29 +122,14 @@ impl Opening {
                 return Err(Errno::EBUSY.into());
             }
             if ephemeral {
-                let open_cell = self.open(path).await?;
-                let res = (|| -> Result<InspectedCell, Error> {
-                    Ok(InspectedCell {
-                        cell: open_cell.cell(),
-                        kind: open_cell.kind(),
-                        info: open_cell.info()?,
-                        holding: open_cell.holding()?,
-                        root: open_cell.root()?,
-                        public: open_cell.is_public(),
-                        committed: open_cell.committed()?,
-                        durable: None,
-                        ephemeral: true,
-                        disk_bytes: open_cell.disk_bytes(),
-                        disk_charged: open_cell.disk_charged(),
-                        granted: open_cell.granted()?.unwrap_or(0),
-                    })
-                })();
-                open_cell.close().await;
-                let cell = res?;
-                span.set_cell(cell.cell);
-                return Ok(cell);
+                return self.inspect_opened(path, &span).await;
             }
-            let meta = host_cell::inspect_on(&self.host, path, self.keeping.clone()).await?;
+            let keeping = self.keeping.clone();
+            let Some(meta) = host_cell::inspect_on(&self.host, path, keeping).await? else {
+                // Made here, its head's making not done: nothing of it in its bucket to inspect;
+                // its opening here adopts it with no request (board 16305, review 736 #4483).
+                return self.inspect_opened(path, &span).await;
+            };
             if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
                 return Err(Errno::EACCES.into());
             }
@@ -181,6 +166,41 @@ impl Opening {
             Ok(cell)
         };
         span.run_async(inspected).await
+    }
+
+    /// The closed cell at `path` inspected by opening it, as [`Opening::inspect`] does a cell no
+    /// bucket keeps, an ephemeral one, or one its bucket has no head of yet, made here: what it
+    /// is, read of the open cell, which closes after.
+    async fn inspect_opened(self, path: &Path, span: &trace::Span) -> Result<InspectedCell, Error> {
+        let open_cell = self.open(path).await?;
+        let res = (|| -> Result<InspectedCell, Error> {
+            Ok(InspectedCell {
+                cell: open_cell.cell(),
+                kind: open_cell.kind(),
+                info: open_cell.info()?,
+                holding: open_cell.holding()?,
+                root: open_cell.root()?,
+                public: open_cell.is_public(),
+                committed: open_cell.committed()?,
+                // An unborn cell's commits in its log, uploaded once its head is made: what its
+                // uploader has left (review 737 #4486). No Fast WAL cell is left unborn.
+                durable: open_cell.upload_status()?.map(|upload| {
+                    local_cell::upload::InspectedDurability {
+                        uploaded: upload.uploaded,
+                        pending_bytes: upload.pending_bytes,
+                        fast_wal: None,
+                    }
+                }),
+                ephemeral: open_cell.is_ephemeral(),
+                disk_bytes: open_cell.disk_bytes(),
+                disk_charged: open_cell.disk_charged(),
+                granted: open_cell.granted()?.unwrap_or(0),
+            })
+        })();
+        open_cell.close().await;
+        let cell = res?;
+        span.set_cell(cell.cell);
+        Ok(cell)
     }
 
     /// Opens the cell directory at `path`, as of its last commit, as this [`Opening`] configures:
@@ -230,7 +250,9 @@ impl Opening {
             span.set_cell(cell.cell());
             Ok(cell)
         };
-        span.run_async(opened).await
+        // Boxed (board 16379): an opening is a large future, which every caller's wrapper would
+        // hold inline, copied frame by frame onto the stack of what polls it.
+        Box::pin(span.run_async(opened)).await
     }
 
     /// Creates a new disk cell directory at `path`, of `capacity` bytes and the cell `of` says,
@@ -255,14 +277,15 @@ impl Opening {
         kind: Kind,
     ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
-        OpenCell::creating(path, async |span| {
+        let creating = OpenCell::creating(path, async |span| {
             let keeping = self.keeping.clone();
             let opened =
                 host_cell::create_on(&self.host, path, capacity, of, kind, keeping).await?;
             span.set_cell(opened.local.description().cell);
             OpenCell::new(path, opened, self).await
-        })
-        .await
+        });
+        // Boxed, as an opening is (board 16379).
+        Box::pin(creating).await
     }
 
     /// Creates a new standalone (parentless) host-local ephemeral cell directory at `path`, of
@@ -276,7 +299,7 @@ impl Opening {
         kind: Kind,
     ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
-        OpenCell::creating(path, async |span| {
+        let creating = OpenCell::creating(path, async |span| {
             let (local, bucket, keys) = host_cell::create_ephemeral_on(
                 &self.host,
                 path,
@@ -290,8 +313,9 @@ impl Opening {
             let mut opened = OpenCell::assemble(path, (local, bucket, None), None, self).await?;
             opened.keys = Some(keys);
             Ok(opened)
-        })
-        .await
+        });
+        // Boxed, as an opening is (board 16379).
+        Box::pin(creating).await
     }
 
     /// Takes `cell` into the cell directory at `path`, of `capacity` bytes until a commit of the
@@ -498,6 +522,9 @@ impl OpenCell {
             .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
         let made = local_cell::upload::blocking(|| -> Result<_, Error> {
+            // An opening failing once its uploader started, a fork's making perhaps begun (hotbed
+            // review 701 #4352).
+            fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
             opening.host.cache().relieve_pressure();
             let public = cell_dir::public_cells(path)?;
             let forked_from = Arc::new(cell_dir::ancestry(path)?);
@@ -516,7 +543,9 @@ impl OpenCell {
             Err(err) => {
                 drop((local, bucket));
                 if let Some(uploader) = uploader {
-                    uploader.close().await;
+                    // Boxed (board 16379): a close is a large future, held inline in every
+                    // opening's otherwise.
+                    Box::pin(uploader.close()).await;
                 }
                 return Err(err);
             }
@@ -548,7 +577,7 @@ impl OpenCell {
         if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
             drop((hydration, evidence, local, bucket));
             if let Some(uploader) = uploader {
-                uploader.close().await;
+                Box::pin(uploader.close()).await;
             }
             return Err(Errno::EACCES.into());
         }
@@ -626,6 +655,30 @@ impl OpenCell {
         let cell = opened.local.description().cell;
         opened.close().await;
         Ok(cell)
+    }
+
+    /// cladefs: makes a new cell directory at `path` on `host` as [`OpenCell::create_placed_on`]
+    /// does, and returns its cell and its close, the cell marked closing already, so that its next
+    /// opening waits for it: a cell made here closes once its head is created and what it holds is
+    /// uploaded (board 16305), which its maker need not wait for.
+    pub async fn create_placed_closing_on(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Kind,
+        keeping: local_cell::upload::Options,
+    ) -> Result<(CellId, futures::future::BoxFuture<'static, ()>), Error> {
+        let opened = Self::made_placed_with_mode_on(
+            host,
+            path.as_ref(),
+            (capacity, of, token),
+            Some(kind),
+            keeping,
+            true,
+        )
+        .await?;
+        let cell = opened.local.description().cell;
+        Ok((cell, opened.closing()))
     }
 
     /// Like [`OpenCell::create_placed_on`], keeping `UNMADE` (carrying `owned-holder:<hex>`) on

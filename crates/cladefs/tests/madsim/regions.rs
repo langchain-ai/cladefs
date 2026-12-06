@@ -428,6 +428,11 @@ impl Regions {
         &self.regions[usize::from(number) - 1]
     }
 
+    /// Each region's bucket as the checks see it, by its number less one.
+    fn seen_each(&self) -> Vec<Arc<ObjectBucket>> {
+        self.regions.iter().map(|region| region.seen.clone()).collect()
+    }
+
     /// Host `host`'s node, as it is now: one started again is a node anew.
     fn node(&self, host: u8) -> NodeHandle {
         let id = self.nodes[usize::from(host) - 1].id();
@@ -621,13 +626,96 @@ where
 /// cell, or none if it was refused, as a fork of a version dropped is, or never made, as one whose
 /// version's cell's bucket is out of reach, or whose host was killed, is. Fails if it was refused
 /// otherwise: as by a KMS (`EACCES`), say, where every host trusts every region's and a bucket
-/// failing a request refuses nothing (board 14562).
-async fn fork_on(host: u8, parent: u64, version: u64) -> Result<Option<u64>, String> {
+/// failing a request refuses nothing (board 14562). The child synced once told made, as a VM
+/// manager does that wants it in the bucket: a fork is made on its host, its protocol, its head's
+/// making among it, after ForkCell answers (doc-33, board 16305), and one whose host dies first, or
+/// whose version goes first, is lost or given up, never made (board 16370).
+async fn fork_on(
+    (host, node): (u8, madsim::task::NodeId),
+    seen: Vec<Arc<ObjectBucket>>,
+    parent: u64,
+    version: u64,
+) -> Result<Option<u64>, String> {
+    let before = crate::daemon_now(node);
     let forking = || async move {
         let request = ForkCellRequest { version, cell: parent, ..ForkCellRequest::default() };
         reach(host).await?.fork_cell(request).await
     };
-    match asked(host, 120, forking).await {
+    let forked = asked(host, 120, forking).await;
+    if let Some(Ok(forked)) = &forked {
+        let child = forked.get_ref().cell;
+        // Its host gone (unreachable throughout), or the fork lost with it (`ENOENT`), or given
+        // up, its version gone first (`EROFS`): never made. Any other answer, a host answering
+        // `EIO` throughout among them, is a finding (hotbed review 710 #4411).
+        let mut last = None;
+        let mut synced = false;
+        for _ in 0..120 {
+            let syncing = async move {
+                reach(host).await?.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await
+            };
+            match syncing.await.map_err(|status| cladefs::cladefsd::control::errno(&status)) {
+                Ok(_) => {
+                    synced = true;
+                    break;
+                }
+                // Given up: the fork's own check found its version gone.
+                Err(Some(cladefs::Errno::EROFS)) => break,
+                // No head of it: lost with its host started again since, or given up before its
+                // head was created, its version gone; else a finding (hotbed review 712 #4414).
+                Err(Some(cladefs::Errno::ENOENT)) => {
+                    if crate::started_again_since(node, &before)
+                        || !named(&seen, parent, version).await?
+                    {
+                        break;
+                    }
+                    return Err(format!(
+                        "host {host}: the fork {child} of {parent}'s version {version}, told \
+                         made: no head of it, its host living, its version named"
+                    ));
+                }
+                Err(errno @ (None | Some(cladefs::Errno::ENOTCONN | cladefs::Errno::EIO))) => {
+                    last = errno;
+                    madsim::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(errno) => {
+                    return Err(format!(
+                        "host {host}: the fork {child} of {parent}'s version {version}, told \
+                         made: synced not, {errno:?}, nothing refusing it so"
+                    ));
+                }
+            }
+        }
+        if !synced {
+            // A host answering throughout (EIO: a fork whose making failed answers so while its
+            // child is open): given up if its head is ended, lost if none is and its host started
+            // again since; a finding otherwise.
+            if last == Some(cladefs::Errno::EIO) {
+                let id = CellId { tenant: 0, id: child };
+                let region = layout::routed_to(&id.prefix()).expect("a cell of a region's bucket");
+                let head = bucket_cell::head::get(&*seen[usize::from(region) - 1], id).await;
+                let head = head.map_err(|err| format!("the fork {child}'s head: {err}"))?;
+                // Ended: given up. Made and live: a finding. Being made still (its protocol never
+                // done: its giving up, or the collector, ends it) or none: as no head.
+                let excused = match &head {
+                    Some(head) if head.deleted() => true,
+                    Some(head) if head.forking().is_none() => false,
+                    _ => {
+                        crate::started_again_since(node, &before)
+                            || !named(&seen, parent, version).await?
+                    }
+                };
+                if !excused {
+                    return Err(format!(
+                        "host {host}: the fork {child} of {parent}'s version {version}, told \
+                         made: its syncs answered EIO throughout, its head {head:?}"
+                    ));
+                }
+            }
+            log::info!("host {host}: the fork {child}, told made, lost or given up: {last:?}");
+            return Ok(None);
+        }
+    }
+    match forked {
         Some(Ok(forked)) => Ok(Some(forked.into_inner().cell)),
         // Its version dropped, or its cell deleted.
         Some(Err(cladefs::Errno::ENOENT)) => Ok(None),
@@ -636,6 +724,16 @@ async fn fork_on(host: u8, parent: u64, version: u64) -> Result<Option<u64>, Str
         )),
         None => Ok(None),
     }
+}
+
+/// Whether `parent`'s head, as `seen` (each region's bucket, by its number less one) has it, names
+/// `version`, the cell live.
+async fn named(seen: &[Arc<ObjectBucket>], parent: u64, version: u64) -> Result<bool, String> {
+    let id = CellId { tenant: 0, id: parent };
+    let region = layout::routed_to(&id.prefix()).expect("a cell of a region's bucket");
+    let head = bucket_cell::head::get(&*seen[usize::from(region) - 1], id).await;
+    let head = head.map_err(|err| format!("{parent}'s head: {err}"))?;
+    Ok(head.is_some_and(|head| !head.deleted() && head.version(version).is_some()))
 }
 
 /// Deletes `cell` on host `host`, as the VM manager does: whether it was told deleted.
@@ -1130,7 +1228,10 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
         });
         // Both hosts of the other region fork the version at once: each begins its mirror.
         let forks: Vec<_> = [first, second]
-            .map(|host| (host, manager.spawn(fork_on(host, cell, version)), blocks.clone()))
+            .map(|host| {
+                let at = (host, world.nodes[usize::from(host) - 1].id());
+                (host, manager.spawn(fork_on(at, world.seen_each(), cell, version)), blocks.clone())
+            })
             .into();
         let mut stopped = None;
         if let Some((step, at, _)) = &stopping {
@@ -1207,7 +1308,12 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
         if draw(0.4) {
             madsim::time::sleep(within(3000)).await;
             let host = shuffled(vec![first, second]).into_iter().find(running).unwrap();
-            waiting.push((host, manager.spawn(fork_on(host, cell, version)), blocks.clone()));
+            let at = (host, world.nodes[usize::from(host) - 1].id());
+            waiting.push((
+                host,
+                manager.spawn(fork_on(at, world.seen_each(), cell, version)),
+                blocks.clone(),
+            ));
         }
         // As the seed says: a second version of it, sharing the first's objects, forked by a host
         // of the same region.
@@ -1218,7 +1324,8 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
             {
                 blocks.extend(added);
                 let host = [first, second].into_iter().find(running).unwrap();
-                let fork = manager.spawn(fork_on(host, cell, second_version));
+                let at = (host, world.nodes[usize::from(host) - 1].id());
+                let fork = manager.spawn(fork_on(at, world.seen_each(), cell, second_version));
                 waiting.push((host, fork, blocks.clone()));
             }
         }
@@ -1642,7 +1749,7 @@ async fn peers_serve_parts_within_their_cloud_region_alone() {
         .await
         .unwrap();
     let child = manager
-        .spawn(fork_on(3, cell, version))
+        .spawn(fork_on((3, world.nodes[2].id()), world.seen_each(), cell, version))
         .await
         .unwrap()
         .unwrap()

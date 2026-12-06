@@ -89,6 +89,9 @@ pub struct ObjectBucket {
     parts: std::sync::Mutex<std::collections::HashMap<Path, u32>>,
     /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
     ratchet: Arc<formats::Ratchet>,
+    /// cladefs: whether it lists as S3 Express One Zone's and GCS Rapid's directory buckets do
+    /// (doc-33, Keys; [`ObjectBucket::as_directory`]): tests' alone.
+    directory: bool,
     /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
     origin_endpoint: String,
     /// Pre-board-16098 legacy endpoint string used solely to recognize and upgrade existing
@@ -130,10 +133,50 @@ pub(crate) enum Appends {
 /// Azure have no such limit (TASK-690).
 pub const GCS_REWRITE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// cladefs: the environment variable that has every bucket a URL reaches space its writes of one
+/// key as GCS's do, as far apart as it says (board 16307): a duration, `1s`, `500ms`, `0` for none
+/// (or unset). No test, benchmark or soak paid GCS's spacing before, as each ran on a file bucket,
+/// so none found the control RPCs waiting it out (board 16305, doc-33's "Why we did not find this
+/// first"). A GCS bucket spaces them at least [`GCS_REWRITE_EVERY`] apart whatever it says.
+pub const REWRITE_EVERY_VAR: &str = "CLADEFS_BUCKET_REWRITE_EVERY";
+
+/// cladefs: how far apart a bucket of `provider`'s ([`provider_of`]) takes writes of one key: GCS's
+/// [`GCS_REWRITE_EVERY`], or what [`REWRITE_EVERY_VAR`] says, whichever is longer.
+fn rewrite_every_of(provider: &str) -> Result<std::time::Duration, String> {
+    let given = match std::env::var(REWRITE_EVERY_VAR) {
+        Ok(every) => {
+            spacing(&every).map_err(|error| format!("{REWRITE_EVERY_VAR}={every}: {error}"))?
+        }
+        Err(std::env::VarError::NotPresent) => std::time::Duration::ZERO,
+        Err(error) => return Err(format!("{REWRITE_EVERY_VAR}: {error}")),
+    };
+    let backend = match provider {
+        "gcs" => GCS_REWRITE_EVERY,
+        _ => std::time::Duration::ZERO,
+    };
+    Ok(given.max(backend))
+}
+
+/// cladefs: the duration `text` says, as [`REWRITE_EVERY_VAR`] takes it: a count of `ms` or `s`,
+/// or `0` (or nothing) for none.
+fn spacing(text: &str) -> Result<std::time::Duration, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let (count, unit) = match text.strip_suffix("ms") {
+        Some(count) => (count, 1),
+        None => (text.strip_suffix('s').ok_or("not a count of ms or s, nor 0")?, 1000),
+    };
+    let count: u64 = count.parse().map_err(|_| format!("{count:?} is no count"))?;
+    let ms = count.checked_mul(unit).ok_or("too long")?;
+    Ok(std::time::Duration::from_millis(ms))
+}
+
 /// cladefs: how far apart a bucket's backend takes writes of one key, and when the bucket's last
 /// write of each was answered, for each write of it to wait out the rest of that time first
 /// (TASK-690): GCS's second ([`GCS_REWRITE_EVERY`]), none for other backends, which wait for
-/// nothing.
+/// nothing, unless [`REWRITE_EVERY_VAR`] has them space them as GCS does (board 16307).
 #[derive(Debug, Default)]
 struct Rewrites {
     every: std::time::Duration,
@@ -159,15 +202,18 @@ impl Rewrites {
     }
 
     /// Waits until the backend takes another write of `path`: [`Rewrites::every`] after its last
-    /// was answered.
+    /// was answered. What it waited is charged to the RPC in flight, if any
+    /// ([`crate::waits`], board 16307).
     async fn wait(&self, path: &Path) {
         if self.every.is_zero() {
             return;
         }
+        let began = tokio::time::Instant::now();
         let last = self.written().at.get(path).copied();
         if let Some(last) = last {
             tokio::time::sleep_until(last + self.every).await;
         }
+        crate::waits::rewritable(began.elapsed());
     }
 
     /// A write of `path` was answered, now.
@@ -657,6 +703,31 @@ impl Drop for Timed<'_> {
         self.counts.request_ns[self.request as usize].fetch_add(ns, Ordering::Relaxed);
     }
 }
+
+/// cladefs: an order of keys of no key's (FNV-1a of their bytes): how a directory bucket lists
+/// ([`ObjectBucket::as_directory`]), the same each run.
+fn scrambled(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// cladefs: the ratchet a bucket made here holds until given its host's
+/// ([`ObjectBucket::with_ratchet`]): this build's current; in this crate's own tests, the storage
+/// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over the layouts before it too
+/// (layout 38's cells beside 39's, doc-33, board 16342).
+pub(crate) fn default_ratchet() -> formats::Ratchet {
+    #[cfg(test)]
+    if let Some(storage) = std::env::var_os("CLADEFS_TEST_STORAGE") {
+        let storage = storage.to_str().and_then(|storage| storage.parse().ok());
+        let storage = storage.expect("CLADEFS_TEST_STORAGE: a storage version");
+        let gates =
+            formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+        return formats::Ratchet::from_gates(gates).expect("a storage version this build reads");
+    }
+    formats::Ratchet::current()
+}
+
 impl ObjectBucket {
     /// The objects of `backend` under `prefix`, a path of segments separated by `/`, or empty.
     /// cladefs: it lists a level of keys whole, as files and memory do, cutting pages out of it;
@@ -698,7 +769,8 @@ impl ObjectBucket {
             appends_honoured: std::sync::atomic::AtomicBool::new(false),
             max_parts: None,
             parts: Default::default(),
-            ratchet: Arc::new(formats::Ratchet::current()),
+            ratchet: Arc::new(default_ratchet()),
+            directory: false,
             origin_endpoint: String::new(),
             legacy_origin_endpoint: String::new(),
         }
@@ -753,6 +825,33 @@ impl ObjectBucket {
     /// (board 6023).
     pub fn routed(self, resolve: Arc<dyn Resolve<ObjectBucket>>) -> RoutedBucket<ObjectBucket> {
         RoutedBucket::new(Arc::new(self), resolve)
+    }
+
+    /// cladefs: it, listing as a directory bucket does (S3 Express One Zone, GCS Rapid; doc-33,
+    /// Keys): a prefix it lists ends with `/` (or is the root), refused else; what it lists comes
+    /// in no order of their keys; a level by delimiter comes whole, and a page after a key (S3's
+    /// StartAfter) is refused. So that tests of layout 39's cells find any reliance on what these
+    /// buckets don't give: its files' and memory's own listings are sorted.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn as_directory(self) -> Self {
+        Self { directory: true, ..self }
+    }
+
+    /// cladefs: `prefix`, refused unless a directory bucket lists it ([`ObjectBucket::as_directory`]).
+    fn directory_prefix(&self, prefix: &str) -> Result<(), Error> {
+        match !self.directory || prefix.is_empty() || prefix.ends_with('/') {
+            true => Ok(()),
+            false => Err(Error::Refused(crate::bucket::Refusal::Request)),
+        }
+    }
+
+    /// cladefs: `listed`, as a directory bucket lists: in an order of no key's, though one of its
+    /// own for each set of keys, as a run of the tests repeats.
+    fn directory_order(&self, mut listed: Vec<Meta>) -> Vec<Meta> {
+        if self.directory {
+            listed.sort_by_key(|meta| scrambled(&meta.key));
+        }
+        listed
     }
 
     /// cladefs: it, its in-process appends refused past `parts` to an object, as S3 Express refuses
@@ -1387,10 +1486,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
-    let mut rewrite_every = match provider_of(url.as_str())? {
-        "gcs" => GCS_REWRITE_EVERY,
-        _ => std::time::Duration::ZERO,
-    };
+    let mut rewrite_every = rewrite_every_of(provider_of(url.as_str())?)?;
     // cladefs: degraded as the environment says, its pages too (board 5740), and its appends over
     // HTTP; a file bucket's, under its lock, not.
     let (objects, no_retry, pages, appends): (
@@ -2138,6 +2234,141 @@ impl ObjectBucket {
         get
     }
 
+    /// Whether every non-empty validator supplied in `expected` (`e_tag` and/or `version`) matches
+    /// `actual` (review 769 #4618): S3 `ListObjectsV2` supplies `e_tag` with `version: None`,
+    /// whereas `HEAD`/`GET` on a versioned bucket return both `e_tag` and `x-amz-version-id`.
+    fn version_matches_expected(actual: &Version, expected: &Version) -> bool {
+        if let Some(tag) = expected.e_tag.as_deref().filter(|s| !s.is_empty())
+            && actual.e_tag.as_deref() != Some(tag)
+        {
+            return false;
+        }
+        if let Some(ver) = expected.version.as_deref().filter(|s| !s.is_empty())
+            && actual.version.as_deref() != Some(ver)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Reads `range` of `key` and returns both the bytes and the [`Meta`] (exact size and
+    /// ETag/version of the live object version that supplied those bytes). Always targets the
+    /// current live object (never setting `GetOptions.version`, which would fetch a historical
+    /// generation rather than asserting the live key's version; review 769 #4619). When
+    /// `if_match` carries an ETag or version, binds the GET with `If-Match` when an ETag is
+    /// present (falling back to a plain GET if the backend returns `NotSupported`, matching
+    /// [`Self::object_get_if_changed`]) and verifies all non-empty validators supplied in
+    /// `if_match` — plus exact suffix range bounds on suffix reads and their `HEAD`+bounded
+    /// fallback (review 769 #4618/#4621) — against the live response `Meta`, returning
+    /// [`Error::Precondition`] on any concurrent replacement or ABA mismatch (board 16455, review
+    /// 765, review 769).
+    pub async fn get_range_meta(
+        &self,
+        key: &str,
+        range: ByteRange,
+        if_match: Option<&Version>,
+    ) -> Result<(Vec<u8>, Meta), Error> {
+        let (backend, path) = (self.backend.clone(), self.path(key));
+        let suffix_len = match range {
+            ByteRange::Bounded(_) => None,
+            ByteRange::Suffix(n) => Some(n),
+        };
+        let range = match range {
+            ByteRange::Bounded(range) => GetRange::Bounded(range),
+            ByteRange::Suffix(n) => GetRange::Suffix(n),
+        };
+        let non_empty_version = |v: &Version| {
+            v.e_tag.as_deref().is_some_and(|s| !s.is_empty())
+                || v.version.as_deref().is_some_and(|s| !s.is_empty())
+        };
+        let expected = if_match.filter(|v| non_empty_version(v));
+        let make_opts = |range: GetRange, ver: Option<&Version>| GetOptions {
+            range: Some(range),
+            if_match: ver
+                .and_then(|v| v.e_tag.as_deref().filter(|s| !s.is_empty()).map(str::to_owned)),
+            ..GetOptions::default()
+        };
+        let timed = self.counts.request(Request::GetRange, Some(&path));
+        let got = async {
+            let mut suffix_fallback: Option<(u64, u64, Version)> = None;
+            let result = match backend.get_opts(&path, make_opts(range.clone(), expected)).await {
+                Err(object_store::Error::NotSupported { .. }) => {
+                    let eff_range = if let GetRange::Suffix(len) = range {
+                        let _head = self.counts.request(Request::Head, Some(&path));
+                        let head = GetOptions { head: true, ..GetOptions::default() };
+                        let head_meta = self.meta(backend.get_opts(&path, head).await?.meta);
+                        if let Some(exp) = expected
+                            && !Self::version_matches_expected(&head_meta.version, exp)
+                        {
+                            return Err(object_store::Error::Precondition {
+                                path: path.to_string(),
+                                source: "version changed before bounded suffix fallback".into(),
+                            });
+                        }
+                        let start = head_meta.size.saturating_sub(len);
+                        let end = head_meta.size;
+                        suffix_fallback = Some((start, end, head_meta.version));
+                        GetRange::Bounded(start..end)
+                    } else {
+                        range
+                    };
+                    let fallback_expected = suffix_fallback
+                        .as_ref()
+                        .map(|(_, _, ver)| ver)
+                        .filter(|v| non_empty_version(v))
+                        .or(expected);
+                    match backend
+                        .get_opts(&path, make_opts(eff_range.clone(), fallback_expected))
+                        .await
+                    {
+                        Err(object_store::Error::NotSupported { .. }) => {
+                            backend
+                                .get_opts(
+                                    &path,
+                                    GetOptions { range: Some(eff_range), ..GetOptions::default() },
+                                )
+                                .await?
+                        }
+                        res => res?,
+                    }
+                }
+                result => result?,
+            };
+            let meta = self.meta(result.meta.clone());
+            if let Some(exp) = expected
+                && !Self::version_matches_expected(&meta.version, exp)
+            {
+                return Err(object_store::Error::Precondition {
+                    path: path.to_string(),
+                    source: "GET response version did not match expected version".into(),
+                });
+            }
+            if let Some((start, end, ref head_ver)) = suffix_fallback {
+                if result.range != (start..end)
+                    || meta.size != end
+                    || !Self::version_matches_expected(&meta.version, head_ver)
+                {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "object changed between HEAD and bounded suffix fallback".into(),
+                    });
+                }
+            } else if let Some(len) = suffix_len {
+                let want = meta.size.saturating_sub(len)..meta.size;
+                if result.range != want {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "suffix GET response range did not match live object tail".into(),
+                    });
+                }
+            }
+            let bytes = result.bytes().await?;
+            self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            Ok((Vec::from(bytes), meta))
+        };
+        timed.answered(got.await, |(bytes, _)| bytes.len())
+    }
+
     fn object_head(&self, key: &str) -> impl Future<Output = Result<Meta, Error>> + Send {
         let (backend, path) = (self.backend.clone(), self.path(key));
         let head = async move {
@@ -2653,7 +2884,7 @@ impl ObjectBucket {
             }
             Appends::Gcs { gcs, faults } => {
                 if let Some(faults) = faults {
-                    crate::faults::admit(faults, true).await?;
+                    crate::faults::admit(faults, crate::faults::Op::Write, len).await?;
                 }
                 gcs.append(path, offset, bytes).await
             }
@@ -2712,7 +2943,10 @@ impl Bucket for ObjectBucket {
     }
 
     fn list(&self, prefix: &str) -> impl Future<Output = Result<Vec<Meta>, Error>> + Send {
-        self.object_list(prefix)
+        async move {
+            self.directory_prefix(prefix)?;
+            Ok(self.directory_order(self.object_list(prefix).await?))
+        }
     }
 
     fn list_delimited(
@@ -2720,7 +2954,31 @@ impl Bucket for ObjectBucket {
         prefix: &str,
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + Send {
-        self.object_list_delimited(prefix, page)
+        async move {
+            if !self.directory {
+                return self.object_list_delimited(prefix, page).await;
+            }
+            self.directory_prefix(prefix)?;
+            if page.after.is_some() {
+                return Err(Error::Refused(crate::bucket::Refusal::Request));
+            }
+            let mut whole = Listing::default();
+            let mut after: Option<String> = None;
+            loop {
+                let page = Page { after: after.as_deref(), max: crate::bucket::LIST_PAGE };
+                let Listing { prefixes, objects, next } =
+                    self.object_list_delimited(prefix, page).await?;
+                whole.prefixes.extend(prefixes);
+                whole.objects.extend(objects);
+                match next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            whole.prefixes.sort_by_key(|prefix| scrambled(prefix));
+            whole.objects = self.directory_order(whole.objects);
+            Ok(whole)
+        }
     }
 
     fn list_any<'a>(
@@ -3065,6 +3323,8 @@ pub mod test_hooks {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
 
     /// TASK-633.8: a version of a cell of another bucket forked into this one, mirrored here: its
@@ -3194,7 +3454,7 @@ pub(crate) mod tests {
 
     /// cladefs: what [`put_head`] writes: the head's key and bytes.
     fn head_over(cell: layout::CellId, head: &layout::Head) -> (String, Vec<u8>) {
-        (layout::head(cell), layout::encode(head))
+        (layout::head(cell), layout::encode_head(head))
     }
 
     impl Two {
@@ -3751,6 +4011,8 @@ pub(crate) mod tests {
             let origin = Origin { parent, at, epoch };
             let child = test_cell(1 << 48 | 2);
             block_on(fork_version(&*bucket, child, VERSION, origin, 7)).unwrap();
+            // The keys its parent's epochs have, its bucket's gate's (doc-33, Keys).
+            let parent_paths = block_on(crate::head::paths(&*bucket, parent)).unwrap();
 
             if !step.is_empty() {
                 fail::cfg(step, "panic").unwrap();
@@ -3782,7 +4044,7 @@ pub(crate) mod tests {
                 let state = recovery::recover(&*fresh, child, Some(origin)).await.unwrap().state;
                 let location = &state.extents[&extent];
                 assert_eq!(read(&fresh, extent, location).await.unwrap(), b"versioned", "{step}");
-                let checkpoint = layout::checkpoint(parent, at, epoch);
+                let checkpoint = parent_paths.checkpoint(parent, at, epoch);
                 let there = two.other.object_get(&checkpoint).await.is_ok();
                 let here = two.home.object_get(&checkpoint).await.is_ok();
                 assert_eq!((there, here), (true, marked), "{step}: where the version is");
@@ -3820,8 +4082,10 @@ pub(crate) mod tests {
             let two = Two::new(dir.path()).await;
             let (home, other) = (&two.home, &two.other);
             let parent = test_cell(2 << 48 | 1);
-            let (copied, only_there) =
-                (layout::segment(parent, 1, 2), layout::segment(parent, 2, 2));
+            let (copied, only_there) = (
+                crate::testing::paths().segment(parent, 1, 2),
+                crate::testing::paths().segment(parent, 2, 2),
+            );
             async fn put(bucket: &ObjectBucket, key: &str, bytes: &[u8]) {
                 bucket.object_put(key, bytes.to_vec().into(), PutMode::Overwrite).await.unwrap();
             }
@@ -3869,9 +4133,9 @@ pub(crate) mod tests {
             put_head(other, parent, named).await;
             // And a version a mirror copied and never marked, its per-run hold left.
             let copied = [
-                layout::checkpoint(parent, 3, 1),
-                layout::checkpoint(parent, 5, 1),
-                layout::segment(parent, 1, 2),
+                crate::testing::paths().checkpoint(parent, 3, 1),
+                crate::testing::paths().checkpoint(parent, 5, 1),
+                crate::testing::paths().segment(parent, 1, 2),
             ];
             let unmarked = layout::hold(parent, 5, 1, 0x11);
             put(other, &unmarked, layout::encode(&layout::Reference::of(0))).await;
@@ -4261,7 +4525,7 @@ pub(crate) mod tests {
             put_head(other, parent, ended).await;
             let copy = || async {
                 for (key, bytes) in [
-                    (layout::checkpoint(parent, 3, 1), b"copied".to_vec()),
+                    (crate::testing::paths().checkpoint(parent, 3, 1), b"copied".to_vec()),
                     (layout::mirror(parent, 3), layout::encode(&Mirror::NOW)),
                 ] {
                     home.object_put(&key, bytes.into(), PutMode::Overwrite).await.unwrap();
@@ -4280,6 +4544,34 @@ pub(crate) mod tests {
             copy().await;
             let collected = Collector::new().collect_with_own(&*routed, Some(&*own), 9).await;
             assert_eq!((collected.unwrap().deleted, left().await), (2, 0), "collected");
+        });
+    }
+
+    /// doc-33, Keys: a bucket listing as a directory bucket does (S3 Express One Zone, GCS Rapid)
+    /// refuses a prefix not ending in `/` and a page after a key (StartAfter), lists in an order
+    /// of no key's, and a level by delimiter whole: what layout 39's tests run over.
+    #[test]
+    fn directory_buckets_list_by_paths_alone() {
+        futures::executor::block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "").as_directory();
+            let keys: Vec<String> = (0..40).map(|n| format!("c/e/{n:02}/x")).collect();
+            for key in &keys {
+                bucket.put(key, b"x".to_vec().into(), PutMode::Create).await.unwrap();
+            }
+            let refused = Err(Error::Refused(crate::bucket::Refusal::Request));
+            assert_eq!(bucket.list("c/e/0").await.map(drop), refused);
+            let listed: Vec<String> =
+                bucket.list("c/e/").await.unwrap().into_iter().map(|meta| meta.key).collect();
+            let mut sorted = listed.clone();
+            sorted.sort();
+            assert_eq!(sorted, keys, "all of them");
+            assert_ne!(listed, keys, "in no order of their keys");
+            let page = Page { after: None, max: 1 };
+            let level = bucket.list_delimited("c/e/", page).await.unwrap();
+            assert_eq!((level.prefixes.len(), level.next), (40, None), "the level whole");
+            let after = Page { after: Some("c/e/05/"), max: 10 };
+            assert_eq!(bucket.list_delimited("c/e/", after).await.map(drop), refused);
+            assert_eq!(bucket.list_delimited("c/e", Page::FIRST).await.map(drop), refused);
         });
     }
 
@@ -4528,6 +4820,45 @@ pub(crate) mod tests {
         assert_eq!(unspaced.stats().failures(Request::Update), 1);
     }
 
+    /// Board 16307: CLADEFS_BUCKET_REWRITE_EVERY has a file bucket space its writes of one key as
+    /// GCS's are spaced, through the same spacing: a second write of a key waits it out, a write of
+    /// another key doesn't.
+    #[test]
+    fn file_buckets_space_writes_as_the_environment_says() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+        // the environment yet.
+        unsafe { std::env::set_var(REWRITE_EVERY_VAR, "300ms") };
+        let bucket = ObjectBucket::from_url(&format!("file://{}", dir.path().display())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let spacing = std::time::Duration::from_millis(300);
+        runtime.block_on(async {
+            let first = bucket.put("head", vec![1].into(), PutMode::Create).await.unwrap();
+            let start = std::time::Instant::now();
+            bucket.put("other", vec![1].into(), PutMode::Create).await.unwrap();
+            assert!(start.elapsed() < spacing, "another key's write waited {:?}", start.elapsed());
+            bucket.put("head", vec![2].into(), PutMode::Update(first)).await.unwrap();
+            assert!(start.elapsed() >= spacing * 9 / 10, "a rewrite waited {:?}", start.elapsed());
+        });
+    }
+
+    /// Board 16307: what CLADEFS_BUCKET_REWRITE_EVERY takes: a count of ms or s, or 0 or nothing
+    /// for none; anything else refused, a count past what milliseconds hold among it.
+    #[test]
+    fn rewrite_spacings_are_counts_of_ms_or_s() {
+        use std::time::Duration;
+        for (text, ms) in [("", 0), ("0", 0), (" 1s ", 1000), ("250ms", 250), ("0ms", 0), ("0s", 0)]
+        {
+            assert_eq!(spacing(text), Ok(Duration::from_millis(ms)), "{text:?}");
+        }
+        let most = format!("{}s", u64::MAX / 1000);
+        assert_eq!(spacing(&most), Ok(Duration::from_millis(u64::MAX / 1000 * 1000)));
+        let over = format!("{}s", u64::MAX / 1000 + 1);
+        for text in ["1", "s", "ms", "-1s", "1.5s", "1m", "1 s", &over] {
+            assert!(spacing(text).is_err(), "{text:?} taken");
+        }
+    }
+
     /// Board 5736: a bucket whose store refuses its requests, `401` or `403`, fails its probe at
     /// once, as its opening then does, rather than retrying for ever, as every request does (board
     /// 5861, `refusals_are_told_from_failures`); one whose credentials expired, and stay so after a
@@ -4589,7 +4920,8 @@ pub(crate) mod tests {
         let start = tokio::time::Instant::now();
         let creates: Vec<_> = (0..48)
             .map(|segment| {
-                let (bucket, key) = (bucket.clone(), layout::segment(test_cell(1), segment, 1));
+                let (bucket, key) =
+                    (bucket.clone(), crate::testing::paths().segment(test_cell(1), segment, 1));
                 tokio::spawn(async move {
                     let created =
                         crate::bucket::create(&*bucket, &key, vec![1, 2, 3]).await.unwrap();
@@ -4635,7 +4967,7 @@ pub(crate) mod tests {
         let faulty = Arc::new(Faulty::new(objects, faults.clone()));
         let bucket = Arc::new(ObjectBucket::new(faulty, ""));
         faults.set(Fault { failing: Failing::NoSpace, ..Fault::default() });
-        let key = layout::segment(test_cell(1), 0, 1);
+        let key = crate::testing::paths().segment(test_cell(1), 0, 1);
         let creating = tokio::spawn({
             let (bucket, key) = (bucket.clone(), key.clone());
             async move { crate::bucket::create(&*bucket, &key, vec![1, 2, 3]).await }
@@ -4736,25 +5068,35 @@ pub(crate) mod tests {
     fn counts_requests_and_bytes() {
         let bucket = memory();
         futures::executor::block_on(async {
-            let segment = layout::segment(test_cell(1), 0, 1);
+            let segment = crate::testing::paths().segment(test_cell(1), 0, 1);
             let version = bucket.put(&segment, vec![1; 100].into(), PutMode::Create).await.unwrap();
             assert!(bucket.put(&segment, vec![2; 7].into(), PutMode::Create).await.is_err());
             bucket.put(&segment, vec![3; 50].into(), PutMode::Update(version)).await.unwrap();
             bucket
-                .put(&layout::checkpoint(test_cell(1), 0, 1), vec![4; 30].into(), PutMode::Create)
+                .put(
+                    &crate::testing::paths().checkpoint(test_cell(1), 0, 1),
+                    vec![4; 30].into(),
+                    PutMode::Create,
+                )
                 .await
                 .unwrap();
             bucket
                 .put(&layout::head(test_cell(1)), vec![5; 9].into(), PutMode::Overwrite)
                 .await
                 .unwrap();
-            let extent =
-                layout::extent(layout::TEST_CELL, 1, 0, storage_device::ExtentId::new(1, 5));
+            let extent = crate::testing::paths().extent(
+                layout::TEST_CELL,
+                1,
+                0,
+                storage_device::ExtentId::new(1, 5),
+            );
             bucket.put(&extent, vec![6; 11].into(), PutMode::Create).await.unwrap();
             assert_eq!(bucket.get(&segment).await.unwrap().bytes.len(), 50);
             let range = ByteRange::Bounded(10..30);
             assert_eq!(bucket.get_range(&segment, range).await.unwrap().len(), 20);
-            assert!(bucket.get(&layout::segment(test_cell(1), 9, 1)).await.is_err());
+            assert!(
+                bucket.get(&crate::testing::paths().segment(test_cell(1), 9, 1)).await.is_err()
+            );
             bucket.head(&segment).await.unwrap();
             bucket.list("segments/").await.unwrap();
             bucket.list_delimited("segments/", crate::bucket::Page::FIRST).await.unwrap();
@@ -4919,8 +5261,11 @@ pub(crate) mod tests {
                 states.push(recovery::recover(&*bucket, test_cell(1), None).await.unwrap().state);
                 read.push(gets() - before);
             }
-            // cladefs: the head's, one object (doc-27 step 4).
-            assert_eq!(read, [2, 1], "the head's and the checkpoint's GETs, by recovery");
+            // cladefs: the head's, one object (doc-27 step 4); of layout 39, the record's and its
+            // newest state's (doc-33), a GET more (board 16382: the bucket's gate says which).
+            let head =
+                if bucket.ratchet().storage() >= layout::STORAGE_EPOCH_STATES { 2 } else { 1 };
+            assert_eq!(read, [head + 1, head], "the head's and the checkpoint's GETs, by recovery");
             assert_eq!(states[0], states[1]);
             assert_eq!(states[0].extents.keys().copied().collect::<Vec<_>>(), [extent]);
         });
@@ -4932,7 +5277,7 @@ pub(crate) mod tests {
             .add_segment(
                 SegmentBuilder::from(commit)
                     .close(&mut writer.chain())
-                    .frame(writer.keys().encrypting()),
+                    .frame_as(writer.keys().encrypting(), writer.framing()),
             )
             .unwrap()
     }
@@ -4983,7 +5328,9 @@ pub(crate) mod tests {
             writer.upload(segment).await.unwrap();
             writer.acknowledge().await.unwrap();
             let forking = SegmentBuilder::default().close(&mut writer.chain());
-            let fork = writer.add_segment(forking.frame(writer.keys().encrypting())).unwrap();
+            let fork = writer
+                .add_segment(forking.frame_as(writer.keys().encrypting(), writer.framing()))
+                .unwrap();
             writer.upload(fork).await.unwrap();
             writer.acknowledge().await.unwrap();
             let origin = Origin { parent, at: fork, epoch: writer.epoch() };
@@ -5063,7 +5410,9 @@ pub(crate) mod tests {
         first.upload(segment).await.unwrap();
         assert_eq!(first.acknowledge().await, Ok(Some(segment)));
         let forking = SegmentBuilder::default().close(&mut first.chain());
-        let fork = first.add_segment(forking.frame(first.keys().encrypting())).unwrap();
+        let fork = first
+            .add_segment(forking.frame_as(first.keys().encrypting(), first.framing()))
+            .unwrap();
         first.upload(fork).await.unwrap();
         first.acknowledge().await.unwrap();
         let origin = Origin { parent: test_cell(root), at: fork, epoch: first.epoch() };
@@ -5073,7 +5422,7 @@ pub(crate) mod tests {
         first.acknowledge().await.unwrap();
         assert_eq!(first.checkpoint().await, Ok(Some(segment)));
         // Looked up a block at a time, by ranged reads, by a host's fetcher.
-        let checkpoint = crate::layout::checkpoint(test_cell(root), segment, 1);
+        let checkpoint = crate::testing::paths().checkpoint(test_cell(root), segment, 1);
         let tail = crate::object::tail(&*bucket, &checkpoint).await.unwrap().unwrap();
         let table = crate::checkpoint::Table::decode(tail.footer()).unwrap();
         assert_eq!(table.state().last_commit, Some(2));
@@ -6226,7 +6575,8 @@ pub(crate) mod tests {
 
             let home_host = ObjectBucket::from_url(&home_url).unwrap();
             crate::gates::load_for_host(&home_host, home_host.ratchet()).await.unwrap();
-            assert_eq!(home_host.ratchet().storage(), formats::gates::CURRENT_STORAGE);
+            // This build's, as the tests' knob says it (`CLADEFS_TEST_STORAGE`, board 16382).
+            assert_eq!(home_host.ratchet().storage(), default_ratchet().storage());
             let resolve = Arc::new(Registered::new(Vec::<(String, String)>::new()));
             let routed = Arc::new(home_host.routed(resolve));
 
@@ -6756,6 +7106,210 @@ pub(crate) mod tests {
                 assert_eq!(listed[0].key, "a#b");
                 assert_eq!(b.get("a#b").await.unwrap().bytes, label.as_bytes());
             }
+        });
+    }
+
+    /// Review 769 #4618, #4619, #4621: `ObjectBucket::get_range_meta` must:
+    /// 1. Match listing validators (`e_tag: Some, version: None`) against versioned GET responses
+    ///    (`e_tag: Some, version: Some`) without spurious `Precondition` errors (#4618);
+    /// 2. Never pass `GetOptions.version` (always reading the current live key rather than a
+    ///    historical generation), while rejecting live version changes via response `Meta` (#4619);
+    /// 3. In the Azure-style `NotSupported` suffix fallback (`HEAD` + bounded GET), bind the
+    ///    bounded GET to the `HEAD` metadata and reject interior bytes if the object size grew
+    ///    between `HEAD` and the bounded GET (#4621).
+    #[test]
+    fn get_range_meta_live_version_and_suffix_fallback() {
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use std::fmt;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockStore {
+            inner: Arc<InMemory>,
+            live_etag: Mutex<String>,
+            live_version: Mutex<Option<String>>,
+            saw_options_version: AtomicBool,
+            reject_suffix: AtomicBool,
+            ignore_if_match: AtomicBool,
+            restore_on_head: Mutex<Option<Vec<u8>>>,
+        }
+
+        impl fmt::Debug for MockStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("MockStore")
+            }
+        }
+
+        impl fmt::Display for MockStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("MockStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for MockStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                mut options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if options.version.is_some() {
+                    self.saw_options_version.store(true, Ordering::SeqCst);
+                }
+                if self.reject_suffix.load(Ordering::SeqCst)
+                    && matches!(options.range, Some(GetRange::Suffix(_)))
+                {
+                    return Err(object_store::Error::NotSupported {
+                        source: "suffix range not supported".into(),
+                    });
+                }
+                let etag = self.live_etag.lock().unwrap().clone();
+                if let Some(want) = options.if_match.take() {
+                    if self.ignore_if_match.load(Ordering::SeqCst) {
+                        return Err(object_store::Error::NotSupported {
+                            source: "if_match not supported".into(),
+                        });
+                    }
+                    if want != etag {
+                        return Err(object_store::Error::Precondition {
+                            path: location.to_string(),
+                            source: "etag mismatch".into(),
+                        });
+                    }
+                }
+                let is_head = options.head;
+                let mut res = self.inner.get_opts(location, options).await?;
+                res.meta.e_tag = Some(etag);
+                res.meta.version = self.live_version.lock().unwrap().clone();
+                let restored =
+                    if is_head { self.restore_on_head.lock().unwrap().take() } else { None };
+                if let Some(restored) = restored {
+                    // Simulate size growing from T back to S after HEAD observed T (#4621).
+                    self.inner
+                        .put_opts(location, PutPayload::from(restored), PutOptions::default())
+                        .await?;
+                }
+                Ok(res)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let inner = Arc::new(InMemory::new());
+            let mock = Arc::new(MockStore {
+                inner: Arc::clone(&inner),
+                live_etag: Mutex::new("\"etag-1\"".to_owned()),
+                live_version: Mutex::new(Some("ver-1".to_owned())),
+                saw_options_version: AtomicBool::new(false),
+                reject_suffix: AtomicBool::new(false),
+                ignore_if_match: AtomicBool::new(false),
+                restore_on_head: Mutex::new(None),
+            });
+            let bucket = ObjectBucket::new(mock.clone(), "");
+            bucket.put("pack", b"0123456789abcdef".as_slice().into(), PutMode::Create).await.unwrap();
+
+            // 1. Review 769 #4618: LIST supplies e_tag with version: None; GET returns both.
+            let list_ver = Version { e_tag: Some("\"etag-1\"".to_owned()), version: None };
+            let (bytes, meta) =
+                bucket.get_range_meta("pack", ByteRange::Suffix(6), Some(&list_ver)).await.unwrap();
+            assert_eq!(bytes, b"abcdef");
+            assert_eq!(meta.version.version.as_deref(), Some("ver-1"));
+
+            // 2. Review 769 #4619: supplying expected.version MUST NOT set GetOptions.version,
+            //    and a live version change (even with the same ETag) MUST fail with Precondition.
+            let head_ver = Version {
+                e_tag: Some("\"etag-1\"".to_owned()),
+                version: Some("ver-1".to_owned()),
+            };
+            let (bytes, _) =
+                bucket.get_range_meta("pack", ByteRange::Suffix(4), Some(&head_ver)).await.unwrap();
+            assert_eq!(bytes, b"cdef");
+            assert!(
+                !mock.saw_options_version.load(Ordering::SeqCst),
+                "review 769 #4619: get_range_meta must never send GetOptions.version"
+            );
+            *mock.live_version.lock().unwrap() = Some("ver-2".to_owned());
+            let err = bucket
+                .get_range_meta("pack", ByteRange::Suffix(4), Some(&head_ver))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Precondition),
+                "review 769 #4619: live version change with same ETag must fail with Precondition, got {err:?}"
+            );
+
+            // 3. Review 769 #4621: Azure suffix fallback (NotSupported -> HEAD -> Bounded) must
+            //    succeed when unchanged and reject interior bytes when size grows between HEAD
+            //    and bounded GET even if the backend cannot enforce If-Match.
+            mock.reject_suffix.store(true, Ordering::SeqCst);
+            let (bytes, meta) =
+                bucket.get_range_meta("pack", ByteRange::Suffix(6), None).await.unwrap();
+            assert_eq!(bytes, b"abcdef");
+            assert_eq!(meta.size, 16);
+
+            // Shrink object to T=10 so HEAD sees 10, then restore S=16 before the bounded GET.
+            mock.ignore_if_match.store(true, Ordering::SeqCst);
+            bucket
+                .put("pack", b"0123456789".as_slice().into(), PutMode::Overwrite)
+                .await
+                .unwrap();
+            *mock.restore_on_head.lock().unwrap() = Some(b"0123456789abcdef".to_vec());
+            let err = bucket.get_range_meta("pack", ByteRange::Suffix(6), None).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Precondition),
+                "review 769 #4621: interior bytes from shrunk-then-restored suffix fallback must fail with Precondition, got {err:?}"
+            );
         });
     }
 }

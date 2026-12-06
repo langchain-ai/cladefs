@@ -769,6 +769,8 @@ impl Resolve<ObjectBucket> for Registered {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::testing::{Direct, SimBucket};
     use futures::executor::block_on;
     use std::collections::VecDeque;
@@ -790,6 +792,13 @@ mod tests {
         fn new(failing: &str) -> Self {
             let (fails, requests) = Default::default();
             Self { objects: Direct(SimBucket::new()), failing: failing.to_owned(), fails, requests }
+        }
+
+        /// One whose hosts are gated at `storage`, whatever `CLADEFS_TEST_STORAGE` says: of tests
+        /// of a home and a member bucket gated apart (board 16382, review 706).
+        fn gated(storage: u32) -> Self {
+            let objects = SimBucket::new().with_ratchet(crate::testing::ratchet_at(storage));
+            Self { objects: Direct(objects), ..Self::new("") }
         }
 
         /// What a read of `key` fails with, if it does: counted either way.
@@ -877,7 +886,7 @@ mod tests {
     /// nothing, the cross-region request and its egress never paid for this bucket's failure.
     #[test]
     fn mirrored_reads_go_to_their_cells_bucket_only_for_what_is_not_here() {
-        let key = layout::segment(PARENT, 1, 1);
+        let key = crate::testing::paths().segment(PARENT, 1, 1);
         let (home, member) = (Arc::new(Scripted::new(&key)), Arc::new(Scripted::new(&key)));
         block_on(async {
             let details = crate::identity::Details::default();
@@ -1554,8 +1563,8 @@ mod tests {
     /// member's `storage_for(parent)` gate rather than `home.ratchet()`.
     #[test]
     fn cross_bucket_refer_retire_and_evidence_respect_member_storage_gate() {
-        let home = Arc::new(Scripted::new(""));
-        let member = Arc::new(Scripted::new(""));
+        let home = Arc::new(Scripted::gated(formats::gates::CURRENT_STORAGE));
+        let member = Arc::new(Scripted::gated(1));
         let child_in_1 = layout::CellId { tenant: 1, id: (1u64 << 48) | 7 };
         block_on(async {
             crate::identity::format(&home.objects, &Default::default()).await.unwrap();
@@ -1646,8 +1655,8 @@ mod tests {
     /// and checkpoints into the storage-1 member bucket.
     #[test]
     fn routed_writer_respects_member_storage_gate() {
-        let home = Arc::new(Scripted::new(""));
-        let member = Arc::new(Scripted::new(""));
+        let home = Arc::new(Scripted::gated(formats::gates::CURRENT_STORAGE));
+        let member = Arc::new(Scripted::gated(1));
         block_on(async {
             crate::identity::format(&home.objects, &Default::default()).await.unwrap();
             let v1_gates =
@@ -1692,12 +1701,12 @@ mod tests {
             };
             let objects = crate::batch::SegmentBuilder::from(commit)
                 .close(&mut chain)
-                .frame_as(encrypting, layout::FORMAT_STORAGE_V1);
+                .frame_as(encrypting, layout::Framing::flat(layout::FORMAT_STORAGE_V1));
             let seg = writer.add_segment(objects).unwrap();
             writer.upload(seg).await.unwrap();
             writer.acknowledge().await.unwrap();
             let ckpt_seg = writer.checkpoint().await.unwrap().expect("checkpoint written");
-            let ckpt_key = layout::checkpoint(PARENT, ckpt_seg, writer.epoch());
+            let ckpt_key = writer.paths().checkpoint(PARENT, ckpt_seg, writer.epoch());
             let ckpt_obj =
                 member.objects.get(&ckpt_key).await.expect("checkpoint written in bucket 2");
             let ckpt_footer =

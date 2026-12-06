@@ -5,9 +5,10 @@
 
 # Production-shaped soaks of the guest Fxfs on the test host (TASK-44.18): DAX pgbench
 # (fxfs-guest-pgbench-dax) over a matrix of guest memory, vCPUs and DAX window sizes, its bucket
-# CLADEFS_BUCKET_LATENCY_MS away (25 by default), CLADEFS_SOAK_REPEATS repeats a cell (3), as the
-# sandbox team's small VMs meet what the suites' 4 GiB, 2-vCPU, 2 GiB-window guest doesn't
-# (TASK-99 was a 2 GiB VM's). Each cell a run of scripts/test-host.sh, one after another; each
+# CLADEFS_BUCKET_LATENCY_MS away (25 by default), its writes of one key spaced as GCS's are
+# (CLADEFS_BUCKET_REWRITE_EVERY, 1s by default, 0 for none: board 16307), CLADEFS_SOAK_REPEATS
+# repeats a cell (3), as the sandbox team's small VMs meet what the suites' 4 GiB, 2-vCPU, 2
+# GiB-window guest doesn't (TASK-99 was a 2 GiB VM's). Each cell a run of scripts/test-host.sh, one after another; each
 # cell's results, each repeat's guest log among them (repeat-K.log), go to
 # RESULTS/<memory>m-<vcpus>c-<window>w, and a table of every repeat's tps, or of where it failed,
 # to standard output.

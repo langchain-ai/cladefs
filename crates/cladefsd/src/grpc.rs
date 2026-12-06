@@ -19,6 +19,10 @@
 //!   manager's trace goes on into the daemon; what serving it does, its own spans, are the call's
 //!   children. A call made is a span too, its context sent to the peer it calls, as the peer
 //!   then takes it. Nothing while spans are off (`super::otel`), at the cost of a load.
+//! - **Charged** (board 16307): what serving a call waits for its bucket's backend to take another
+//!   write of a key ([`bucket_cell::waits`]), on whatever task it is done, counted as its method's
+//!   (`cladefsd_bucket_rewritable_wait_seconds`, `super::metrics`); what waits with no call served,
+//!   as [`UNCHARGED`]'s.
 
 use crate::metrics::Timed;
 use bucket_cell::trace::Span;
@@ -45,11 +49,13 @@ const BUCKETS: [f64; 10] = [1e-3, 2.5e-3, 10e-3, 25e-3, 100e-3, 250e-3, 1.0, 2.5
 pub(super) const UNKNOWN: &str = "unknown";
 
 /// The calls of a service's methods: served, and, of the service the daemon calls, made, each
-/// method's, in its order, then those of methods it has not ([`UNKNOWN`]).
+/// method's, in its order, then those of methods it has not ([`UNKNOWN`]); and the waits of those
+/// served for their bucket's backend ([`bucket_cell::waits`], board 16307).
 pub(super) struct Calls {
     service: Service,
     served: Box<[Timed]>,
     made: Option<Box<[Timed]>>,
+    rewritable: Box<[Timed]>,
 }
 
 /// The services the daemon calls, whose calls made it counts: its peers'.
@@ -59,11 +65,27 @@ const MADE: [&str; 1] = [PEER.name];
 // The process's counts, every simulated host's together, as a process's metrics are.
 static CALLS: LazyLock<[Calls; SERVICES.len()]> = LazyLock::new(|| SERVICES.map(Calls::new));
 
+/// What serving no call waited for the bucket's backend ([`bucket_cell::waits`], board 16307): a
+/// writer's background work, a daemon's start, a VM process's requests.
+// The process's, as `CALLS` is: every simulated host's together.
+static UNCHARGED: LazyLock<Timed> = LazyLock::new(|| Timed::new(&BUCKETS));
+
+/// Has what serving no call waits for the bucket's backend counted as [`UNCHARGED`]'s: as a daemon
+/// is made, before it opens its bucket.
+pub(super) fn charge_uncharged() {
+    bucket_cell::waits::charge_uncharged_to(&*UNCHARGED);
+}
+
+/// What serving no call waited for the bucket's backend, as [`UNCHARGED`] counts it.
+pub(super) fn uncharged() -> &'static Timed {
+    &UNCHARGED
+}
+
 impl Calls {
     fn new(service: Service) -> Self {
         let each = || (0..=service.methods.len()).map(|_| Timed::new(&BUCKETS)).collect();
         let made = MADE.contains(&service.name).then(each);
-        Self { service, served: each(), made }
+        Self { service, served: each(), made, rewritable: each() }
     }
 
     /// The calls of the service named `name`, one of the daemon's .protos'.
@@ -118,7 +140,12 @@ impl Calls {
                     .map_or(UNKNOWN, |path| path.rsplit('/').next().unwrap_or(path)),
             );
         }
-        Call { counted: Some((timed, Instant::now())), span }
+        let charge = match side {
+            Side::Served => bucket_cell::waits::Charge::to(&self.rewritable[method]),
+            // Made of a peer: what serving it waits is the peer's.
+            Side::Made => bucket_cell::waits::Charge::current(),
+        };
+        Call { counted: Some((timed, Instant::now())), span, charge }
     }
 
     /// The service's name.
@@ -138,6 +165,13 @@ impl Calls {
             .zip(made)
             .map(|((name, served), made)| (name, served, made))
     }
+
+    /// What each method's calls served waited for their bucket's backend, by its name, [`UNKNOWN`]
+    /// last.
+    pub(super) fn rewritable(&self) -> impl Iterator<Item = (&'static str, &Timed)> {
+        let names = self.service.methods.iter().map(|path| path.rsplit('/').next().unwrap_or(path));
+        names.chain([UNKNOWN]).zip(self.rewritable.iter())
+    }
 }
 
 /// Every service's calls, in [`SERVICES`]' order.
@@ -155,15 +189,19 @@ enum Side {
 }
 
 /// A call under way: counted as it ends ([`Call::end`]), or, dropped before it ends, as failed, its
-/// caller gone or its answer's stream cut; and its span, ended with it.
+/// caller gone or its answer's stream cut; its span, ended with it; and what serving it waits for
+/// the bucket's backend is charged to.
 struct Call {
     counted: Option<(&'static Timed, Instant)>,
     span: Span,
+    charge: bucket_cell::waits::Charge,
 }
 
 impl Call {
     /// It ended, as the gRPC status `code` says, OK if 0; with none, its answer's stream cut.
     fn end(&mut self, code: Option<i32>) {
+        // Answered: what serving it began that goes on charges it no more (board 16307).
+        self.charge.end();
         let Some((timed, began)) = self.counted.take() else { return };
         let failed = code != Some(0);
         timed.record(began.elapsed(), failed);
@@ -358,11 +396,13 @@ where
         let call = self.calls.begin(request.uri().path(), Side::Served, parent.as_ref());
         // Its span current as the service takes the call, and as each poll of its answer runs:
         // the parent of what serving it does, on whatever task it is done (`control::Drained`).
+        // Its waits charged to its method as the service takes the call, and as each poll of its
+        // answer runs: on whatever task serving it is done (`control::Drained`, board 16307).
         let answered = {
             let _entered = call.span.enter();
-            self.service.call(request)
+            call.charge.run(|| self.service.call(request))
         };
-        let answered = call.span.parent().around(answered);
+        let answered = call.charge.around(call.span.parent().around(answered));
         Box::pin(async move {
             let mut call = call;
             match answered.await {
@@ -407,9 +447,9 @@ where
         let mut call = self.calls.begin(path.path(), Side::Served, parent.as_ref());
         let answered = {
             let _entered = call.span.enter();
-            self.service.call((path, request))
+            call.charge.run(|| self.service.call((path, request)))
         };
-        let answered = call.span.parent().around(answered);
+        let answered = call.charge.around(call.span.parent().around(answered));
         Box::pin(async move {
             let answered = answered.await;
             call.end(Some(match &answered {

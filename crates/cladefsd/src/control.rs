@@ -404,6 +404,8 @@ where
             let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
             return Box::pin(std::future::ready(Refusal::refused(refused)));
         };
+        // Its span and what its waits are charged to (`grpc::Served`), those current as it is
+        // called, current as each poll of it runs, on whatever task (board 8569, board 16307).
         let answered = bucket_cell::trace::Parent::current().around(self.inner.call(request));
         if matches!(self.work, DrainWork::PeersCancellable) {
             return Box::pin(async move {
@@ -1448,6 +1450,20 @@ impl Cladefsd for Control {
             let _ = commit_staged(&self.daemon, disk, made, staging).await?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
+        if !ephemeral {
+            // cladefs: a new cell, its ID its bucket's allocator's, made in its canonical
+            // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
+            // the bucket path"): the call waits for no bucket at the Ordered level.
+            let disk = pool.pick_disk().map_err(status)?;
+            let (path, minted) =
+                cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
+            let asked = (token, kind, fast_wal, upload_interval);
+            let made =
+                cells::create_minted(&self.daemon, path.clone(), capacity, minted, asked).await;
+            let made = made.map_err(cell_status)?;
+            pool.register_cell(made, path);
+            return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
+        }
         let (disk, staging) = stage_for(&self.daemon, tenant).await?;
         let made = match cells::create(
             &self.daemon,
@@ -1558,8 +1574,13 @@ impl Cladefsd for Control {
             target_tenant,
             persistent,
             warm,
+            token,
+            capacity,
+            fast_wal,
+            fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
+        let fast_wal = durability_mode(fast_wal, fsync)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
         if ephemeral && persistent == Some(true) {
             return Err(status(Errno::EINVAL));
@@ -1571,6 +1592,28 @@ impl Cladefsd for Control {
         room_for_a_cell(&self.daemon)?;
         if version == 0 && is_ephemeral {
             return Err(status(Errno::EINVAL));
+        }
+        // cladefs: no placement but its host's holds an ephemeral cell (board 16305).
+        if is_ephemeral && token.is_some() {
+            return Err(saying(
+                Errno::ENOTSUP,
+                "an ephemeral cell takes no placement token: its host's alone holds it".to_owned(),
+            ));
+        }
+        // cladefs: sized in the same call: a persistent fork of a version's alone (board 16305).
+        let capacity = capacity.unwrap_or(0);
+        if capacity != 0 && (is_ephemeral || version == 0) {
+            return Err(saying(
+                Errno::EINVAL,
+                "a capacity is given a persistent fork of a version alone".to_owned(),
+            ));
+        }
+        // cladefs: at a level of its own: a persistent fork of a version's alone (board 16393).
+        if fast_wal.is_some() && (is_ephemeral || version == 0) {
+            return Err(saying(
+                Errno::EINVAL,
+                "a level is given a persistent fork of a version alone".to_owned(),
+            ));
         }
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
         let dest_tenant = explicit_tenant.unwrap_or(of.tenant);
@@ -1601,17 +1644,31 @@ impl Cladefsd for Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
+        if version != 0 {
+            // cladefs: made on the host, in its canonical directory, opened on the version's state
+            // as the host holds it, sized and placed as asked, its fork's protocol in the background
+            // (board 16305, doc-33 "Cells made off the bucket path"): the call writes nothing to the
+            // bucket.
+            let disk = pool.pick_disk().map_err(status)?;
+            let of_version = (of, version, explicit_tenant);
+            let into = (&disk, dest_tenant);
+            let asked = (token, capacity, fast_wal);
+            let forking = cells::fork_local(&self.daemon, of_version, into, asked);
+            // Boxed (board 16216): it holds a cell's opening.
+            let forked = Box::pin(forking).await;
+            let (forked, path) = match forked {
+                Ok(forked) => forked,
+                Err(err) => return Err(self.status_for_cell(of, err).await),
+            };
+            pool.register_cell(forked, path);
+            if warm == Some(true) {
+                let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+            }
+            return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
+        }
         let (disk, staging) = stage_for(&self.daemon, dest_tenant).await?;
-        let forked = match version {
-            0 => {
-                let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-                cells::fork(&self.daemon, from_path, staging.clone(), explicit_tenant).await
-            }
-            _ => {
-                cells::fork_of_version(&self.daemon, of, version, staging.clone(), explicit_tenant)
-                    .await
-            }
-        };
+        let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
+        let forked = cells::fork(&self.daemon, from_path, staging.clone(), explicit_tenant).await;
         let forked = match forked {
             Ok(forked) => forked,
             Err(err) => {
@@ -1619,9 +1676,15 @@ impl Cladefsd for Control {
                 return Err(self.status_for_cell(of, err).await);
             }
         };
-        let _ = commit_staged(&self.daemon, disk, forked, staging).await?;
-        if warm == Some(true) && version != 0 {
-            let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+        let path = commit_staged(&self.daemon, disk, forked, staging).await?;
+        // cladefs: placed as asked, in the same call: the fork and its PlaceCell one (board 16305),
+        // its first opening taking it at that token. Placed not, the child is retired: a call
+        // answered with no ID leaves no cell (hotbed review 701 #4354).
+        if let Some(token) = token
+            && let Err(err) = cells::place(&self.daemon, path.clone(), token).await
+        {
+            cells::retire_failed_fork(&self.daemon, forked, path, &err).await;
+            return Err(cell_status(err));
         }
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
     }
@@ -2991,6 +3054,10 @@ mod tests {
             target_tenant: None,
             persistent: Some(true),
             warm: None,
+            token: None,
+            capacity: None,
+            fast_wal: None,
+            fsync: 0,
         };
         let forked = tokio::time::timeout(
             std::time::Duration::from_secs(5),

@@ -472,7 +472,10 @@ impl World {
                 Kind::Segment { cell, .. }
                 | Kind::Checkpoint { cell, .. }
                 | Kind::Extent { cell, .. }
-                | Kind::Wal { cell, .. } => !kept(cell),
+                | Kind::Wal { cell, .. }
+                | Kind::Made { cell }
+                // cladefs: a writer's per-epoch states (doc-33) go with their cell.
+                | Kind::State { cell, .. } => !kept(cell),
                 // cladefs: no reference stays: the cell that took the fork's child's ID holds
                 // none, the fork's writers having taken back the one they wrote (TASK-395.10).
                 Kind::Reference { .. } => true,

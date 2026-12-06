@@ -12,6 +12,8 @@ use bucket_cell::bucket_kms::BucketKms;
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::{Budget, Fetcher, Limits, Memory, PartMemory, Priority};
 use bucket_cell::keys::CachingKms;
+#[allow(unused_imports)]
+use bucket_cell::layout::Keys as _;
 use bucket_cell::layout::{CellId, Location};
 use bucket_cell::object_bucket::{ObjectBucket, Request};
 use extent_frame::PART;
@@ -139,7 +141,7 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 Commit { tag: 1, extents: vec![(raw_ext, raw_data.clone())], ..Commit::default() };
             let framed1 = SegmentBuilder::from(raw_commit)
                 .close(&mut writer.chain())
-                .frame_as(writer.keys().encrypting(), bucket_cell::layout::FORMAT.current);
+                .frame_as(writer.keys().encrypting(), writer.framing());
             let raw_bytes = framed1.segment.read().unwrap();
             let raw_parts = extent_frame::Parts::of(&raw_bytes, &extent_frame::NoKeys).unwrap();
             let mut raw_stored_total = 0u64;
@@ -151,12 +153,15 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 );
                 raw_stored_total += raw_parts.stored[p].len;
             }
-            let raw_own =
-                framed1.footer.own().find(|(e, _)| *e == raw_ext).map(|(_, loc)| loc.clone());
+            let raw_own = framed1
+                .footer
+                .own(writer.paths())
+                .find(|(e, _)| *e == raw_ext)
+                .map(|(_, loc)| loc.clone());
             let seg1 = writer.add_segment(framed1).unwrap();
             writer.upload(seg1).await.unwrap();
             let raw_loc = raw_own.unwrap_or_else(|| Location {
-                key: bucket_cell::layout::segment(cell, seg1, writer.epoch()).into(),
+                key: writer.paths().segment(cell, seg1, writer.epoch()).into(),
                 offset: 0,
                 len: raw_data.len() as u64,
             });
@@ -169,7 +174,7 @@ fn part_read_allocations_and_crc_stay_within_budget() {
             };
             let framed2 = SegmentBuilder::from(zstd_commit)
                 .close(&mut writer.chain())
-                .frame_as(writer.keys().encrypting(), bucket_cell::layout::FORMAT.current);
+                .frame_as(writer.keys().encrypting(), writer.framing());
             let zstd_bytes = framed2.segment.read().unwrap();
             let zstd_parts = extent_frame::Parts::of(&zstd_bytes, &extent_frame::NoKeys).unwrap();
             let mut zstd_stored_total = 0u64;
@@ -187,12 +192,15 @@ fn part_read_allocations_and_crc_stay_within_budget() {
                 );
                 zstd_stored_total += stored.len;
             }
-            let zstd_own =
-                framed2.footer.own().find(|(e, _)| *e == zstd_ext).map(|(_, loc)| loc.clone());
+            let zstd_own = framed2
+                .footer
+                .own(writer.paths())
+                .find(|(e, _)| *e == zstd_ext)
+                .map(|(_, loc)| loc.clone());
             let seg2 = writer.add_segment(framed2).unwrap();
             writer.upload(seg2).await.unwrap();
             let zstd_loc = zstd_own.unwrap_or_else(|| Location {
-                key: bucket_cell::layout::segment(cell, seg2, writer.epoch()).into(),
+                key: writer.paths().segment(cell, seg2, writer.epoch()).into(),
                 offset: 0,
                 len: zstd_data.len() as u64,
             });

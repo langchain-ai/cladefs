@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 /// The newest checkpoint of `cell` that `bucket` lists, by its sequence number.
 pub async fn newest(bucket: &RoutedBucket, cell: crate::CellId) -> Option<u64> {
-    let prefix = bucket_cell::layout::checkpoints(cell);
-    let listed = bucket_cell::Bucket::list(bucket, &prefix).await;
+    // Both layouts' checkpoints (doc-33, Keys): the cell's prefix listed, its kinds told apart.
+    let listed = bucket_cell::Bucket::list(bucket, &cell.prefix()).await;
     (listed.unwrap().iter())
         .filter_map(|meta| match bucket_cell::layout::kind(&meta.key) {
             bucket_cell::layout::Kind::Checkpoint { segment, .. } => Some(segment),

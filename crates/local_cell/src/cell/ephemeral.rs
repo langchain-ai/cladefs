@@ -514,14 +514,19 @@ fn ephemeral_next_sequence(
     Ok(next_sequence)
 }
 
-/// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs).
+/// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs):
+/// of epoch 0, at format 38's flat keys, as no bucket keys it ([`PATHS`]).
 pub(crate) fn key(cell: CellId, number: u64) -> String {
-    bucket_cell::layout::segment(cell, number, 0)
+    bucket_cell::layout::flat::segment(cell, number, 0)
 }
+
+/// cladefs: the keys an ephemeral cell's segments have, local alone, never a bucket's until a
+/// promotion frames them anew under its writer's (doc-33, Keys).
+pub(crate) const PATHS: bucket_cell::layout::Paths = bucket_cell::layout::Paths::FLAT;
 
 /// Parses the segment number out of an ephemeral segment [`key`] for `cell`.
 fn number_of(cell: CellId, segment_key: &str) -> Option<u64> {
-    let rest = segment_key.strip_prefix(&bucket_cell::layout::segments(cell))?;
+    let rest = segment_key.strip_prefix(&bucket_cell::layout::flat::segments(cell))?;
     let (_, number) = rest.split_once('.')?;
     base32_id::parse_padded(number)
 }
@@ -741,7 +746,7 @@ impl<D: Dir> Recovering<D> {
             replay.extents.seal(*extent, Seal::Run(location.clone()));
         }
         for (footer, number) in &recovered.segments {
-            replay.apply_contents(*number, 0, &footer.contents);
+            replay.apply_contents(*number, 0, &footer.contents, PATHS);
         }
         ensure!(replay.begun.is_none(), "cell {cell}'s log ends inside a commit");
         let epoch = replay.last_commit.map_or(0, epoch_of);
@@ -946,6 +951,7 @@ impl<D: Dir> Recovering<D> {
             ephemeral: Some(Ephemeral::of(cell, &checkpoint, unpunched, pending_unlinks)),
             checkpoint_bytes,
             bucket_storage,
+            paths: PATHS,
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -969,7 +975,7 @@ impl<D: Dir> Recovering<D> {
 
         let mut replay = Ephemeral::of(cell, &checkpoint, BTreeSet::new(), BTreeSet::new());
         for (footer, number) in &recovered.segments {
-            replay.based.apply_contents(*number, 0, &footer.contents);
+            replay.based.apply_contents(*number, 0, &footer.contents, PATHS);
         }
         ensure!(replay.based.begun.is_none(), "cell {cell}'s log ends inside a commit");
 
@@ -1473,7 +1479,7 @@ impl<D: Dir> LocalCell<D> {
         // runs, each where it was, to give back.
         let before = ephemeral.based.extents.own.clone();
         for (number, footer) in &covered {
-            ephemeral.based.apply_contents(*number, 0, &footer.contents);
+            ephemeral.based.apply_contents(*number, 0, &footer.contents, PATHS);
         }
         ensure!(ephemeral.based.begun.is_none(), "a checkpoint of cell {cell} inside a commit");
         let last = covered.last().map(|(number, _)| *number).expect("covers some");

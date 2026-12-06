@@ -17,6 +17,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The gates both sides run at: storage 5 (bucket layout 38), the newest whose cells the browser
+/// client writes; from 6 on it refuses them by name (board 16378) until board 16391.
+pub fn interop_gates() -> gates::Gates {
+    let storage = bucket_cell::layout::STORAGE_SHARED_FAST_WAL;
+    gates::Gates { storage, ..gates::Gates::current() }
+}
+
+/// A bucket over `root`, read by a host gated at [`interop_gates`].
+pub fn interop_bucket(root: PathBuf) -> DirBucket {
+    DirBucket::open(root, gates::Ratchet::from_gates(interop_gates()).expect("gates this reads"))
+}
+
 pub struct DirBucket {
     root: PathBuf,
     ratchet: gates::Ratchet,

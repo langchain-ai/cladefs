@@ -902,6 +902,9 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
 #[test]
 fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     use crate::control::proto::{CellKind, CreateCellRequest, SyncCellRequest};
+    let rule = Rule::stalled_disk().threads(the_daemons());
+    let injector = Injector::install([&rule], fault_injection::seed());
+    injector.exempt();
     let _bucket = Bucket::host();
     let dir = tempfile::tempdir().unwrap();
     let disk_root = dir.path().join("disk0");
@@ -941,11 +944,20 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     let cell_id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
     let cell_dir = daemon.cell_path(cell_id).expect("created cell must be registered in DiskPool");
     let objects = crate::cells::daemon_bucket().unwrap();
-    let epoch_before = daemon
-        .block_on(bucket_cell::head::get(&*objects, cell_id))
-        .unwrap()
-        .expect("head exists")
-        .epoch;
+    // CreateCell answers once the cell is made here: its head is created behind, and its opening
+    // closes behind, in `cleanup_work` (doc-33, board 16305). Both done before the path is held,
+    // so that the head is there to compare and the only work of the cell's after is the sync's.
+    let made = Instant::now() + HEALED_WITHIN;
+    let epoch_before = loop {
+        let head = daemon.block_on(bucket_cell::head::get(&*objects, cell_id)).unwrap();
+        if let Some(head) = head
+            && daemon.cleanup_work.count() == 0
+        {
+            break head.epoch;
+        }
+        assert!(Instant::now() < made, "CreateCell's head made and its opening closed behind");
+        std::thread::sleep(Duration::from_millis(10));
+    };
 
     // Hold the cell's path in `daemon.table` (simulating e.g. a concurrent `PlaceCell`).
     let path_hold = daemon
@@ -983,10 +995,19 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
         "detached closed-cell SyncCell must keep running in cleanup_work while path is held"
     );
 
-    // Release the path hold: the detached sync must acquire it, open/sync/close the cell
-    // (advancing the head epoch in the bucket), and drop `cleanup_work` to 0.
+    // Release the path hold, the daemon's disk holding its writes and syncs unanswered for a while:
+    // the detached sync must acquire the hold and open the cell, which writes to the cell's disk,
+    // nothing else of the daemon's writing there meanwhile. (Its head's epoch tells nothing: under
+    // doc-33 an opening goes on from the taking CreateCell's opening left on this host, writing no
+    // head, `local_cell`'s takings, board 16305.) Once the disk answers, it syncs and closes the
+    // cell, and `cleanup_work` drops to 0.
+    let window = injector.fault(rule.under(dir.path()));
     drop(path_hold);
-    let finished = Instant::now() + Duration::from_secs(5);
+    until("the detached SyncCell's opening writing to the cell's disk", &window, &injector, || {
+        window.failed().total() > 0
+    });
+    drop(window.end());
+    let finished = Instant::now() + HEALED_WITHIN;
     while daemon.cleanup_work.count() > 0 && Instant::now() < finished {
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -996,9 +1017,10 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
         .unwrap()
         .expect("head exists")
         .epoch;
-    assert!(
-        epoch_after > epoch_before,
-        "detached closed-cell SyncCell must have opened and synced the cell ({epoch_before} -> {epoch_after})"
+    assert_eq!(
+        epoch_after, epoch_before,
+        "an opening of a cell on the host that last opened it goes on from its taking, taking it \
+         anew never (doc-33)"
     );
 
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));

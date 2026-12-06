@@ -275,7 +275,7 @@ fn run() {
                                     data[offset as usize..(offset + len) as usize].to_vec(),
                                 )
                             });
-                        let on_their_own = closed.footer.own().map(|(extent, location)| {
+                        let on_their_own = closed.footer.own(PATHS).map(|(extent, location)| {
                             let data = extent_frame::data(
                                 &own[&*location.key],
                                 &bucket_cell::testing::ring([CELL]).of(CELL.id),
@@ -368,7 +368,7 @@ impl Bucket {
     fn reopen(&self, dir: MemDir) -> LocalCell<MemDir> {
         let (mut state, mut chain) = (bucket_cell::State::new(CELL), WRITER);
         for (footer, len) in self.1.lock().unwrap().iter() {
-            state.apply(footer, *len);
+            state.apply(footer, *len, PATHS);
             chain = chain.admit(footer).expect("the footers acknowledged follow each other");
         }
         let head =
@@ -404,9 +404,13 @@ impl Bucket {
     }
 }
 
+/// cladefs: the keys the fixture's cell has, its head a default's, of format 38 (doc-33, Keys).
+const PATHS: bucket_cell::layout::Paths = bucket_cell::layout::Paths::FLAT;
+
 /// cladefs: the key in the bucket of the object `closed`, a segment closed, is: its writer's.
 fn bucket_key<F>(closed: &local_cell::Closed<F>) -> String {
-    bucket_cell::layout::segment(closed.footer.cell, closed.footer.segment, closed.footer.epoch)
+    let footer = &closed.footer;
+    bucket_cell::layout::Keys::segment(PATHS, footer.cell, footer.segment, footer.epoch)
 }
 
 /// One run of writes racing commits, as a VM's requests may: a writer writes extents, in segments

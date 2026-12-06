@@ -97,6 +97,13 @@ async fn formatted(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
         Found::PreRatchet => return Ok(None),
         Found::Empty => {
             let initial = Gates::current();
+            // cladefs: in this crate's own tests, the storage version `CLADEFS_TEST_STORAGE`
+            // names, as its hosts' ratchets have it ([`crate::object_bucket::default_ratchet`]):
+            // a bucket the tests format gated as the hosts reading it are, not apart from them
+            // (board 16382).
+            #[cfg(all(test, feature = "full"))]
+            let initial =
+                Gates { storage: crate::object_bucket::default_ratchet().storage(), ..initial };
             match bucket::create(bucket, layout::FORMATS, initial.encode()).await? {
                 Created::Created(_) => initial,
                 Created::Exists(object) => Gates::decode(&object.bytes)?,
@@ -366,7 +373,9 @@ mod tests {
             let root = memory();
             let _ = identity::format(&root, &identity::Details::default()).await.unwrap();
             let initial = get(&root).await.unwrap().expect("formats written at format time");
-            assert_eq!(initial, Gates::current());
+            // This build's, as the tests' knob says it (`CLADEFS_TEST_STORAGE`, board 16382).
+            let storage = crate::object_bucket::default_ratchet().storage();
+            assert_eq!(initial, Gates { storage, ..Gates::current() });
 
             // Adding a member bucket copies root's gates.
             let member = memory();

@@ -858,8 +858,14 @@ impl World {
             }
             Event::Collected { id, result } => {
                 self.collectors.remove(&id);
-                if let Err(error) = result {
-                    self.violation(format!("collector: {error}"));
+                match result {
+                    // cladefs: a pass over one cell that read its record changed across its states
+                    // gives the cell up to a later pass, having deleted nothing (doc-33, Collector:
+                    // "gives up on the cell if it changed", rule `collector_reread`), as a sweep
+                    // passes on from it. The sim's passes hold their cells for no time, so a pass
+                    // never leaves one for another's lease ([`bucket_cell::Left::Held`], `Swept`).
+                    Ok(_) | Err(Error::Left(bucket_cell::Left::Reread)) => {}
+                    Err(error) => self.violation(format!("collector: {error}")),
                 }
             }
             Event::Restored { child, result } => {
@@ -957,8 +963,12 @@ impl World {
                 self.cells.insert(child, found);
                 self.spawn_mirror(restore.host, child, Some(restore.origin));
             }
-            // The version went, or the fork was given up on: its host deletes it.
-            Err(Error::Deleted) => self.fail_restore(child, restore),
+            // The version went, or the fork was given up on: its host deletes it. cladefs: or its
+            // cell's take stayed mid-way through the fork's trusted reads of it, waited out a few
+            // times, then given up on (doc-33, Trusting a state: "waits out a take mid-way", bounded,
+            // then `Raced`; `states::trusted_waiting`), as a taker that crashed before its first
+            // state leaves it until the next take: the fork, abandoned, made nothing.
+            Err(Error::Deleted | Error::Raced) => self.fail_restore(child, restore),
             Err(error) => {
                 self.violation(format!("forking version {}: {error}", Short(restore.version)))
             }
@@ -2181,6 +2191,9 @@ impl World {
                 })
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
+            // cladefs: which passes left their cells mid-take, the bucket can't tell either
+            // (doc-33).
+            taking: reported.taking,
         };
         match report {
             Some(Ok(report)) if report == expected(&report) => {}
@@ -2234,7 +2247,7 @@ impl World {
                     footer.epoch,
                     footer.contents.commits,
                     short(&mut footer.contents.extents.iter().map(|e| e.0)),
-                    short(&mut footer.own().map(|e| e.0)),
+                    short(&mut footer.own_extents()),
                     short(&mut footer.contents.frees.iter().copied()),
                 );
             }
@@ -2393,11 +2406,12 @@ impl World {
         let mut footers = self.footers.borrow_mut();
         let mut applied = Vec::new();
         let from = recovered.checkpoint().map_or(0, |(segment, _)| segment + 1);
+        let paths = recovered.head.as_ref().map_or(layout::Paths::FLAT, |head| head.paths);
         for (segment, epoch) in recovered.head.iter().flat_map(|head| head.segments(from)) {
             let commits = match footers.entry((cell.id, segment, epoch)) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(unknown) => {
-                    let key = layout::segment(cell, segment, epoch);
+                    let key = layout::Keys::segment(paths, cell, segment, epoch);
                     let got = block_on(bucket_cell::bucket::get(direct, &key));
                     let Some(object) = got.map_err(|err| err.to_string())? else {
                         return Err(format!(

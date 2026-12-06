@@ -1,0 +1,15 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# Control RPCs known over their latency budget, 100 ms (board 16307; tests/common/budgets.rs), as
+# tests/latency_budget.rs (WORLD daemon) and tests/madsim.rs (WORLD madsim) time them on a bucket
+# spacing its writes of one key as GCS does: a line each, `board N WORLD LEVEL RPC`, the open task
+# that brings the RPC within it first. Every RPC still runs and is timed; one listed is said as a
+# known failure, and fails its test once it meets its budget, so the line goes with its fix.
+# scripts/check-exclusions.py holds each line's task open, scripts/test-weakening.py flags a line
+# added.
+#
+# Every RPC of a boot is within its budget at both levels, in both worlds: board 16305's local
+# fork and unborn cells, and at the Fast WAL level ServeMemory going on from the taking its making
+# left, its WAL continued (board 16392).

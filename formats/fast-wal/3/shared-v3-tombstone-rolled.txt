@@ -1,0 +1,4 @@
+Rolled {
+    host_incarnation: 66,
+    segment: 0,
+}

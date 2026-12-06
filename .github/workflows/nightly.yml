@@ -151,10 +151,25 @@ jobs:
   # The full-stack simulation's soak (doc-24, TASK-685.8): 2,000 seeds of each madsim profile,
   # from a base the night's date makes, so that each night's are new; a failing seed's replay
   # command is in the log (MADSIM_TEST_SEED=SEED), kept, once fixed, in
-  # crates/cladefs/tests/madsim-seeds.
+  # crates/cladefs/tests/madsim-seeds. Two jobs of 1,000 seeds each: a seed's 64 tests take some
+  # 11 s, so 2,000 in one job outran its five hours (ci-0b9f7739). The night's base comes from one
+  # job, so that shards started either side of midnight UTC still soak the same 2,000 (review 771).
+  madsim-soak-base:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      base: ${{ steps.base.outputs.base }}
+    steps:
+      - id: base
+        run: echo "base=$(( $(date -u +%Y%m%d) * 10000 ))" >> "$GITHUB_OUTPUT"
   madsim-soak:
+    needs: madsim-soak-base
     runs-on: ubuntu-24.04
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the build's tools
@@ -174,11 +189,11 @@ jobs:
             target
           key: cargo-${{ runner.os }}-madsim-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-madsim-
-      - name: Soak 2,000 seeds
+      - name: Soak 1,000 seeds, this shard's of the night's 2,000
         run: |
-          base=$(( $(date -u +%Y%m%d) * 10000 ))
+          base=$(( ${{ needs.madsim-soak-base.outputs.base }} + ${{ matrix.shard }} * 1000 ))
           echo "seeds from $base"
-          MADSIM_TEST_SEED=$base CLADEFS_MADSIM_SEEDS=2000 CLADEFS_TEST_PARTS=madsim scripts/test.sh
+          MADSIM_TEST_SEED=$base CLADEFS_MADSIM_SEEDS=1000 CLADEFS_TEST_PARTS=madsim scripts/test.sh
 
   # The simulations' branch coverage (board 2842, TASK-685.10): which branches of the protocol's
   # code no seed of the full-stack simulation reaches, over 50 of the night's seeds, and none of

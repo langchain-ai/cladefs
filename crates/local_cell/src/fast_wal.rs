@@ -25,6 +25,10 @@
 //!   byte offset as the nonce, eliminating any AES-GCM nonce reuse with a concurrent old writer.
 //! - Segment rollover appends `WalRecord::Rolled` strictly below `MaxParts` (`rollBeforeLimit`)
 //!   before creating `seg + 1` (`rollBeforeNext`).
+//! - A writer stopped cleanly ends its open segment with `WalRecord::Rolled` (`rollOnClose`), so
+//!   that the next opening of the cell on its host, going on from the taking its close kept, every
+//!   commit acknowledged cold (`keepAfterAck`), appends at the segment after, fencing nothing, and a
+//!   later taker's walk passes all both wrote ([`WalLeft`], board 16392).
 //! - Takeover preserves `head.fast_wal.active` (`keepOldWalInHead`), validates the active bucket
 //!   URL against `CLADEFSD_FAST_WAL_ALLOWED_BUCKETS`, fences and recovers the old epoch's WAL
 //!   segments across rollovers (`fenceFollowsRoll`), flushes recovered commits to cold segments,
@@ -37,7 +41,9 @@ use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::bucket::{self, Appended, Bucket};
 use bucket_cell::fetch::Priority;
 use bucket_cell::keys::Ring;
-use bucket_cell::layout::{self, ActiveWal, CellId, FastWal, Kind, NewVersion, epoch_of};
+use bucket_cell::layout::{
+    self, ActiveWal, CellId, FastWal, Keys as _, Kind, NewVersion, epoch_of,
+};
 use bucket_cell::{Bytes, Writer, rules};
 use event_listener::Event;
 use extent_keys::{Aead, Salt};
@@ -59,7 +65,11 @@ use storage_device::ExtentId;
 /// 2 (`storage` v5): 40-byte host-shared multi-cell segment header (`CFWAL002`), per-cell DEK
 /// encrypted `CFWB` multi-cell batch records, `CFWS` rollover, `CFWX` taker fence, and 24-byte
 /// `CFTX`/`CFTT` tombstones.
-pub const FORMAT: formats::Format = formats::Format::new("fast wal", 1, 2);
+/// 3 (`storage` v6, doc-33 "Fast WAL v3", board 16189): the host-shared stream authenticated under
+/// its key ([`crate::fast_wal_shared::v3`]): a 56-byte `CFWAL003` header, a `CFWB` batch's MAC'd
+/// directory before its entries, `CFWS`/`CFWX` with MACs, and 48-byte `CFTX`/`CFTT` tombstones with
+/// their stream epoch and MAC. v1's per-cell segments are unchanged.
+pub const FORMAT: formats::Format = formats::Format::new("fast wal", 1, 3);
 
 /// Format version written in v1 per-cell `CFWAL001` headers and tombstones.
 const FORMAT_V1: u32 = 1;
@@ -165,6 +175,13 @@ pub trait FastWalOpener: Send + Sync + 'static {
         Ok(())
     }
 
+    /// cladefs: the buckets its allowlist names, where a cell made on another host at the Fast WAL
+    /// level may have its zonal made record (doc-33, board 16305): none by default, for an opener
+    /// allowing what it is asked of, which lists nothing.
+    fn allowed(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn open(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>>;
 
     /// Opens `url` read-only for metadata inspection without issuing write/append probes (board
@@ -191,9 +208,12 @@ pub struct FastWalConfig {
     /// Maximum bytes per WAL segment before rolling (defaults to [`DEFAULT_MAX_SEGMENT_BYTES`]).
     pub max_segment_bytes: u64,
     /// Optional host-shared multi-cell fast WAL hub (`storage` v5, `fast wal` v2). When set and
-    /// the cell's bucket ratchet is `storage >= 5`, commits multiplex through this hub instead of
+    /// the cell's bucket ratchet is at `storage` 5, commits multiplex through this hub instead of
     /// writing a per-cell fast WAL stream.
     pub shared: Option<Arc<crate::fast_wal_shared::SharedFastWalHub>>,
+    /// cladefs: the hub of `fast wal` v3's streams (`storage` v6, doc-33, board 16189), for the
+    /// cells of buckets ratcheted to 6 or later.
+    pub shared_v3: Option<Arc<crate::fast_wal_shared::SharedFastWalHub>>,
 }
 
 impl std::fmt::Debug for FastWalConfig {
@@ -203,6 +223,7 @@ impl std::fmt::Debug for FastWalConfig {
             .field("max_writer_appends", &self.max_writer_appends)
             .field("max_segment_bytes", &self.max_segment_bytes)
             .field("shared", &self.shared.is_some())
+            .field("shared_v3", &self.shared_v3.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -217,13 +238,42 @@ impl FastWalConfig {
             max_writer_appends: DEFAULT_MAX_WRITER_APPENDS,
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             shared: None,
+            shared_v3: None,
         }
     }
 
-    /// Attaches a host-shared multi-cell fast WAL hub (`storage` v5) to this configuration.
+    /// Attaches a host-shared multi-cell fast WAL hub to this configuration, as the hub of its
+    /// streams' version.
     pub fn with_shared(mut self, shared: Arc<crate::fast_wal_shared::SharedFastWalHub>) -> Self {
-        self.shared = Some(shared);
+        match shared.version() {
+            crate::fast_wal_shared::StreamVersion::V2 => self.shared = Some(shared),
+            crate::fast_wal_shared::StreamVersion::V3 => self.shared_v3 = Some(shared),
+        }
         self
+    }
+
+    /// cladefs: the hub a cell of a bucket whose `storage` ratchet is at `storage` names its stream
+    /// of: v3's from 6, v2's at 5, none below (doc-33, board 16189).
+    pub fn shared_for(
+        &self,
+        storage: u32,
+    ) -> Option<&Arc<crate::fast_wal_shared::SharedFastWalHub>> {
+        use crate::fast_wal_shared::StreamVersion;
+        match StreamVersion::for_storage(storage)? {
+            StreamVersion::V2 => self.shared.as_ref(),
+            StreamVersion::V3 => self.shared_v3.as_ref(),
+        }
+    }
+
+    /// cladefs: this host's hub of `host_incarnation`'s streams, if it has one.
+    pub fn shared_of(
+        &self,
+        host_incarnation: u64,
+    ) -> Option<&Arc<crate::fast_wal_shared::SharedFastWalHub>> {
+        [&self.shared, &self.shared_v3]
+            .into_iter()
+            .flatten()
+            .find(|hub| hub.host_incarnation() == host_incarnation)
     }
 }
 
@@ -1171,6 +1221,23 @@ impl OpenSegment {
     }
 }
 
+/// cladefs: where a clean close left its epoch's fast WAL, for its host's next opening of the cell,
+/// going on from the taking it kept at the same epoch, to go on with (board 16392, doc-33 "Cells
+/// made off the bucket path"; specs/fast-wal's `Close` and `Resume`).
+#[derive(Debug)]
+pub(crate) enum WalLeft {
+    /// Its per-cell WAL, its open segment ended with `Rolled` (`rollOnClose`), so that a taker's
+    /// walk passes all it wrote: the segment the next opening's writer begins, and its segments
+    /// rolled but not reclaimed yet, which that writer reclaims. A host with a shared stream for
+    /// the cell's bucket moves the cell to it by a state instead, as a take would.
+    Cell { next_segment: u64, rolled: VecDeque<(u64, u64)> },
+    /// The host's shared stream its head names, its registration gone: the next opening registers
+    /// on it again, or, the hub having moved on from it, degrades and moves to the hub's stream by
+    /// a state once what it holds is acknowledged cold
+    /// ([`crate::fast_wal_shared::SharedFastWalHub::register_cell`]).
+    Stream,
+}
+
 /// Background fast WAL writer task owning append sequencing, adaptive batching, large-extent
 /// pre-upload, proactive rollover, and rolled-segment tombstone reclamation.
 pub struct FastWalWriter<C: Bucket, F: Bucket> {
@@ -1230,26 +1297,57 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         }
     }
 
-    /// Runs the writer loop until stopped or fenced.
-    pub async fn run(mut self) {
-        loop {
+    /// cladefs: the writer going on with its epoch's WAL where a clean close of the cell's last
+    /// opening on this host left it, `next_segment` and its segments rolled not reclaimed,
+    /// `rolled` ([`WalLeft::Cell`], board 16392): never at a segment that opening wrote.
+    pub(crate) fn resumed(mut self, next_segment: u64, rolled: VecDeque<(u64, u64)>) -> Self {
+        self.next_segment = next_segment;
+        self.rolled = rolled;
+        self
+    }
+
+    /// Runs the writer loop until stopped or fenced. Stopped cleanly, it ends its open segment with
+    /// `Rolled` (`rollOnClose`, board 16392) and returns where it left its WAL, for the next
+    /// opening of the cell here to go on with; none if it was fenced, failed or halted, or its
+    /// `Rolled` landed not.
+    pub(crate) async fn run(mut self) -> Option<WalLeft> {
+        let stopped = loop {
             self.reclaim_rolled().await;
             let (batch, stopped) = self.take_batch().await;
             if batch.is_empty() {
                 if stopped {
-                    break;
+                    break true;
                 }
                 continue;
             }
             if let Err(err) = self.flush_batch(batch).await {
                 self.sink.fail(err);
-                break;
+                break false;
             }
             if self.halted {
-                break;
+                break false;
+            }
+        };
+        let ended = stopped && self.sink.failed().is_none() && self.end_segment().await;
+        self.reclaim_rolled().await;
+        let Self { next_segment, rolled, .. } = self;
+        ended.then_some(WalLeft::Cell { next_segment, rolled })
+    }
+
+    /// cladefs: ends its open segment, if it has one, with `Rolled`, its sink stopped
+    /// (`rollOnClose`, board 16392): a later taker walks past all it wrote to the segment the next
+    /// writer of its epoch here begins. Whether it ended: not if the `Rolled` landed not, its
+    /// bucket refusing it or out (the sink stopped, it gives up on a transient failure).
+    async fn end_segment(&mut self) -> bool {
+        let Some(open) = &self.open else { return true };
+        let covered = open.max_commit_epoch;
+        match self.roll_current_segment(covered).await {
+            Ok(rolled) => rolled && !self.halted,
+            Err(err) => {
+                log::warn!("cladefs: ending cell {}'s fast WAL segment: {err}", self.cell);
+                false
             }
         }
-        self.reclaim_rolled().await;
     }
 
     fn rolled_ready(&self) -> bool {
@@ -1372,7 +1470,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         let mut large_uploads = Vec::new();
         for commit in &mut commits {
             for large in &mut commit.large_extents {
-                let key = layout::extent(
+                let key = self.cold_writer.paths().extent(
                     self.cell,
                     self.epoch,
                     large.bucket_segment,
@@ -1496,7 +1594,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         last_epoch: u64,
     ) -> Result<bool, Failure> {
         let open = self.open.as_mut().expect("open segment");
-        let key = layout::wal(self.cell, self.epoch, open.segment);
+        let key = self.cold_writer.paths().wal(self.cell, self.epoch, open.segment);
         let mut transient_failures = 0u32;
         // Refusals in a row at the segment's end, unchanged and unfenced: a write in progress.
         let mut in_progress = 0u32;
@@ -1703,7 +1801,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             if !reclaimable(max_epoch, acked) {
                 break;
             }
-            let key = layout::wal(self.cell, self.epoch, seg);
+            let key = self.cold_writer.paths().wal(self.cell, self.epoch, seg);
             let tombstone = match wire::encode_tombstone(
                 self.cell,
                 self.epoch,
@@ -1789,7 +1887,7 @@ pub(crate) enum InspectWalOutcome {
 /// acknowledged resize.
 pub(crate) async fn inspect_read_only<F: Bucket>(
     fast_bucket: &Arc<F>,
-    cell: CellId,
+    (cell, paths): (CellId, layout::Paths),
     old_active: &ActiveWal,
     keys: &Arc<Ring>,
     state: &mut bucket_cell::State,
@@ -1802,11 +1900,16 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
     let mut pending_bytes = 0u64;
     let mut seg = old_active.shared.map_or(0, |s| s.start_seg);
     let mut unstable_retries = 0usize;
+    // A shared stream's records read by its format, v3's under the stream's key (board 16189).
+    let codec = match &old_active.shared {
+        Some(shared) => Some(crate::fast_wal_shared::StreamCodec::of(shared, cell, keys)?),
+        None => None,
+    };
 
     loop {
         let key = match old_active.shared {
             Some(shared) => layout::shared_wal(shared.host_incarnation, shared.stream_epoch, seg),
-            None => layout::wal(cell, old_epoch, seg),
+            None => paths.wal(cell, old_epoch, seg),
         };
         let head_meta = bucket::head(&**fast_bucket, &key).await?;
         let (obj_opt, _seg_slot) = match head_meta {
@@ -1854,13 +1957,17 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
         };
         unstable_retries = 0;
 
-        let (seg_commits, done) = if let Some(shared) = old_active.shared {
-            use crate::fast_wal_shared::{SHARED_TOMBSTONE_LEN, SharedTombstone, wire as swire};
+        let (seg_commits, done) = if let (Some(shared), Some(codec)) = (old_active.shared, &codec) {
+            use crate::fast_wal_shared::{SharedTombstone, SharedWalHeader};
+            let at = SharedWalHeader {
+                host_incarnation: shared.host_incarnation,
+                stream_epoch: shared.stream_epoch,
+                segment: seg,
+            };
             match obj_opt {
                 None => (Vec::new(), true),
-                Some(obj) if obj.bytes.len() == SHARED_TOMBSTONE_LEN => {
-                    match swire::decode_shared_tombstone(&obj.bytes, shared.host_incarnation, seg)?
-                    {
+                Some(obj) if obj.bytes.len() == codec.tombstone_len() => {
+                    match codec.decode_tombstone(&obj.bytes, &at)? {
                         SharedTombstone::EmptyFence { .. } => (Vec::new(), true),
                         SharedTombstone::Rolled { .. } => {
                             seg = seg.checked_add(1).ok_or_else(|| {
@@ -1873,15 +1980,7 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
                     }
                 }
                 Some(obj) => {
-                    let decoded = swire::decode_shared_segment(
-                        &obj.bytes,
-                        shared.host_incarnation,
-                        shared.stream_epoch,
-                        seg,
-                        cell,
-                        old_epoch,
-                        keys,
-                    )?;
+                    let decoded = codec.decode_segment(&obj.bytes, &at, (cell, old_epoch), keys)?;
                     (decoded.commits, !decoded.ended_by_roll)
                 }
             }
@@ -1954,7 +2053,7 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
                 continued: None,
                 versions: commit.versions,
             };
-            state.apply_contents(seg, old_epoch, &contents);
+            state.apply_contents(seg, old_epoch, &contents, paths);
         }
 
         if done {
@@ -1990,6 +2089,12 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     let mut last_seen_epoch = writer.state().last_commit.map_or(0, epoch_of);
     let mut recovered_count = 0usize;
     let mut seg = old_active.shared.map_or(0, |s| s.start_seg);
+    // cladefs: a stream's records read by its format, v3's under the stream's key, unwrapped under
+    // the cell's DEK (doc-33, board 16189).
+    let codec = match &old_active.shared {
+        Some(shared) => Some(crate::fast_wal_shared::StreamCodec::of(shared, cell, keys)?),
+        None => None,
+    };
     // The segment and length at which a fence was last refused, and how many times in a row: a
     // refusal there with nobody appending meanwhile is a write in progress (S3's 409), which ends,
     // or the segment at its appends' limit, which lasts; refused `FENCE_REFUSALS` times, backing off
@@ -2002,7 +2107,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     loop {
         let key = match old_active.shared {
             Some(shared) => layout::shared_wal(shared.host_incarnation, shared.stream_epoch, seg),
-            None => layout::wal(cell, old_epoch, seg),
+            None => writer.paths().wal(cell, old_epoch, seg),
         };
         // Check object existence and size BEFORE downloading so an oversized object cannot
         // exhaust daemon memory (Hotbed review 118), bound the download to the observed `meta.size`
@@ -2040,25 +2145,31 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 }
             }
         };
-        let (seg_commits, done) = if let Some(shared) = old_active.shared {
-            use crate::fast_wal_shared::{SHARED_TOMBSTONE_LEN, SharedTombstone, wire as swire};
+        let (seg_commits, done) = if let (Some(shared), Some(codec)) = (old_active.shared, &codec) {
+            use crate::fast_wal_shared::{SharedTombstone, SharedWalHeader};
+            let at = SharedWalHeader {
+                host_incarnation: shared.host_incarnation,
+                stream_epoch: shared.stream_epoch,
+                segment: seg,
+            };
             match obj_opt {
                 None if !rules().wal_fences => (Vec::new(), true),
                 None => {
-                    let tomb = swire::encode_shared_tombstone(SharedTombstone::EmptyFence {
-                        host_incarnation: shared.host_incarnation,
-                        by_epoch: new_epoch,
-                    });
-                    match bucket::append(&**fast_bucket, &key, 0, Bytes::from(tomb.to_vec()))
-                        .await?
-                    {
+                    let tomb = codec.encode_tombstone(
+                        SharedTombstone::EmptyFence {
+                            host_incarnation: shared.host_incarnation,
+                            by_epoch: new_epoch,
+                        },
+                        shared.stream_epoch,
+                        seg,
+                    );
+                    match bucket::append(&**fast_bucket, &key, 0, Bytes::from(tomb)).await? {
                         Appended::Appended(_) => (Vec::new(), true),
                         Appended::Precondition => continue,
                     }
                 }
-                Some(obj) if obj.bytes.len() == SHARED_TOMBSTONE_LEN => {
-                    match swire::decode_shared_tombstone(&obj.bytes, shared.host_incarnation, seg)?
-                    {
+                Some(obj) if obj.bytes.len() == codec.tombstone_len() => {
+                    match codec.decode_tombstone(&obj.bytes, &at)? {
                         SharedTombstone::EmptyFence { .. } => (Vec::new(), true),
                         SharedTombstone::Rolled { .. } => {
                             if !rules().wal_fence_follows_roll {
@@ -2075,26 +2186,17 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                     }
                 }
                 Some(obj) => {
-                    let decoded = swire::decode_shared_segment(
-                        &obj.bytes,
-                        shared.host_incarnation,
-                        shared.stream_epoch,
-                        seg,
-                        cell,
-                        old_epoch,
-                        keys,
-                    )?;
+                    let decoded = codec.decode_segment(&obj.bytes, &at, (cell, old_epoch), keys)?;
                     if decoded.ended_by_fence || !rules().wal_fences {
                         (decoded.commits, true)
                     } else if decoded.ended_by_roll {
                         (decoded.commits, !rules().wal_fence_follows_roll)
                     } else {
                         let rec_offset = obj.bytes.len() as u64;
-                        let fence_bytes = swire::encode_shared_fence(
+                        let fence_bytes = codec.encode_fence(
                             &decoded.header,
                             rec_offset,
-                            cell,
-                            new_epoch,
+                            (cell, new_epoch),
                             keys,
                         )?;
                         match bucket::append(
@@ -2301,8 +2403,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 .sum::<usize>()
                 .saturating_add(256);
             if !builder.is_empty() && builder_bytes + inline_bytes > RECOVERY_SEGMENT_BYTES {
-                let objects =
-                    builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
+                let objects = builder.close(&mut chain).frame_as(&encrypting, writer.framing());
                 let seg_num = writer.add_segment(objects)?;
                 writer.upload(seg_num).await?;
                 last_uploaded_seg = Some(seg_num);
@@ -2316,7 +2417,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
             let mut own_preframed = Vec::with_capacity(commit.large_refs.len());
             for lr in &commit.large_refs {
                 let extent = ExtentId::new(cell.id, lr.sequence);
-                let old_key = layout::extent(cell, old_epoch, lr.bucket_segment, extent);
+                let old_key = writer.paths().extent(cell, old_epoch, lr.bucket_segment, extent);
                 let meta = bucket::head(&**cold_bucket, &old_key).await?.ok_or_else(|| {
                     bucket_cell::Error::Lost(format!(
                         "fast WAL large extent {old_key} missing during recovery"
@@ -2360,7 +2461,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 // Stream directly to `new_epoch`'s cold own-extent key under `writer.budget()`,
                 // leaving 0 bytes buffered in `own_preframed` (`writer.upload` skips keys already
                 // recorded in `preuploaded_own`).
-                let new_key = layout::extent(cell, new_epoch, target_seg, extent);
+                let new_key = writer.paths().extent(cell, new_epoch, target_seg, extent);
                 writer.put_large_extent(&new_key, frame_bytes).await?;
                 own_preframed.push((lr.sequence, lr.logical_len, Vec::new()));
             }
@@ -2381,7 +2482,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
             if !versions.is_empty() {
                 let objects = builder
                     .close_with_versions(&mut chain, versions)
-                    .frame_as(&encrypting, writer.bucket_format());
+                    .frame_as(&encrypting, writer.framing());
                 let seg_num = writer.add_segment(objects)?;
                 writer.upload(seg_num).await?;
                 last_uploaded_seg = Some(seg_num);
@@ -2397,7 +2498,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     }
 
     if !builder.is_empty() {
-        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
+        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.framing());
         let seg_num = writer.add_segment(objects)?;
         writer.upload(seg_num).await?;
         last_uploaded_seg = Some(seg_num);
@@ -2420,16 +2521,28 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
 /// Sweeps superseded fast WAL segments of `cell` in `fast_bucket`, overwriting each segment of an
 /// epoch strictly older than `head.epoch` and not equal to `head.fast_wal.active.epoch` with an
 /// authenticated 36-byte `CFTS` swept tombstone (`tombstoneOnSweep`, `sweepChecksActive`,
-/// `sweepKeepsFence`, board 12299).
+/// `sweepKeepsFence`, board 12299). cladefs: none while a take of the cell is mid-way, as a
+/// trusted read of `cold`, the cell's cold bucket, finds it (rule `trusted_cleanup`, doc-33): a
+/// superseded taker's state may be the newest then, naming its own WAL.
 pub async fn sweep_superseded<F: Bucket>(
     fast_bucket: &Arc<F>,
+    cold: &impl bucket_cell::Bucket,
     cell: CellId,
     head_epoch: u64,
     active_wal_epoch: Option<u64>,
     keys: &Ring,
 ) -> Result<usize, Failure> {
-    let prefix = layout::wal_prefix(cell);
-    let listed = bucket::list(&**fast_bucket, &prefix).await?;
+    if rules().trusted_cleanup {
+        let head = bucket_cell::states::trusted(cold, cell).await?;
+        if head.as_ref().is_none_or(|head| !head.trusted()) {
+            return Ok(0);
+        }
+    }
+    // cladefs: at either format's keys (doc-33, Layout: Keys), in whatever order listed.
+    let mut listed = Vec::new();
+    for prefix in layout::wal_prefixes(cell) {
+        listed.extend(bucket::list(&**fast_bucket, &prefix).await?);
+    }
     let mut swept = 0usize;
     for meta in listed {
         let Kind::Wal { cell: of, epoch, segment } = layout::kind(&meta.key) else { continue };
@@ -2461,6 +2574,8 @@ pub async fn sweep_superseded<F: Bucket>(
 mod tests {
     use super::*;
     use bucket_cell::layout::Fsync;
+    #[allow(unused_imports)]
+    use bucket_cell::layout::Keys as _;
     use bucket_cell::lifecycle;
     use bucket_cell::object_bucket::ObjectBucket;
     use object_store::memory::InMemory;
@@ -2628,8 +2743,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // Note: max_writer_appends = 1 rolled seg 0 -> seg 1 before commit 2!
-            assert!(fast.head(&layout::wal(cell, w1.epoch(), 0)).await.is_ok());
-            assert!(fast.head(&layout::wal(cell, w1.epoch(), 1)).await.is_ok());
+            assert!(fast.head(&w1.paths().wal(cell, w1.epoch(), 0)).await.is_ok());
+            assert!(fast.head(&w1.paths().wal(cell, w1.epoch(), 1)).await.is_ok());
 
             // Simulate writer 1 crash without cold upload: cold bucket head still has end == 0.
             sink.stop();
@@ -2665,11 +2780,12 @@ mod tests {
             assert_eq!(read_back, large_data);
 
             // Sweep superseded epoch 1 -> overwrites with 36-byte authenticated `CFTS` tombstone.
-            let swept = sweep_superseded(&fast, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
-                .await
-                .unwrap();
+            let swept =
+                sweep_superseded(&fast, &*cold, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
+                    .await
+                    .unwrap();
             assert_eq!(swept, 2);
-            let tomb = fast.get(&layout::wal(cell, w1.epoch(), 1)).await.unwrap();
+            let tomb = fast.get(&w1.paths().wal(cell, w1.epoch(), 1)).await.unwrap();
             assert_eq!(tomb.bytes.len(), TOMBSTONE_LEN);
             assert_eq!(
                 wire::decode_tombstone(&tomb.bytes, cell, w1.epoch(), 1, w2.keys()).unwrap(),
@@ -2677,12 +2793,13 @@ mod tests {
             );
             // Delayed zombie append at offset 0 or offset >= HEADER_LEN is rejected forever!
             assert_eq!(
-                fast.append(&layout::wal(cell, w1.epoch(), 1), 0, Bytes::from_static(b"z")).await,
+                fast.append(&w1.paths().wal(cell, w1.epoch(), 1), 0, Bytes::from_static(b"z"))
+                    .await,
                 Err(bucket::Error::Precondition)
             );
             assert_eq!(
                 fast.append(
-                    &layout::wal(cell, w1.epoch(), 1),
+                    &w1.paths().wal(cell, w1.epoch(), 1),
                     HEADER_LEN as u64,
                     Bytes::from_static(b"z"),
                 )
@@ -2747,7 +2864,7 @@ mod tests {
                 };
                 // Writer 1's create of segment 0, which lands: its bytes, tried again later.
                 assert!(writer.append_record(&batch(1), 1).await.unwrap());
-                let key = layout::wal(cell, w1.epoch(), 0);
+                let key = w1.paths().wal(cell, w1.epoch(), 0);
                 let create = fast.get(&key).await.unwrap().bytes;
 
                 // Writer 2 takes the cell, fences and recovers segment 0, and sweeps it.
@@ -2757,7 +2874,7 @@ mod tests {
                 let recovered =
                     fence_and_recover(&w2, &cold, &fast, &active1, fast_wal(active2)).await;
                 assert_eq!(recovered.unwrap(), 1);
-                sweep_superseded(&fast, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
+                sweep_superseded(&fast, &*cold, cell, w2.epoch(), Some(w2.epoch()), w2.keys())
                     .await
                     .unwrap();
 
@@ -2923,11 +3040,580 @@ mod tests {
     struct MapOpener(std::collections::HashMap<String, Arc<AnyBucket>>);
 
     impl FastWalOpener for MapOpener {
+        fn allowed(&self) -> Vec<String> {
+            let mut urls: Vec<String> = self.0.keys().cloned().collect();
+            urls.sort();
+            urls
+        }
+
         fn open(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>> {
             let found =
                 self.0.get(url).cloned().ok_or_else(|| format!("unknown fast WAL bucket {url}"));
             async move { found }.boxed()
         }
+    }
+
+    /// Two zones' fast WAL buckets, each open to the other's hosts, and a cold bucket of layout 39
+    /// (`storage` 6): where a cell made at the Fast WAL level and its takers meet (doc-33).
+    struct Zones {
+        objects: Arc<InMemory>,
+        cold: Arc<bucket_cell::object_bucket::RoutedBucket>,
+        az1: Arc<AnyBucket>,
+        az2: Arc<AnyBucket>,
+        opener: Arc<dyn FastWalOpener>,
+        host: crate::upload::Runtime,
+    }
+
+    impl Zones {
+        fn new() -> Self {
+            let any = || {
+                Arc::new(AnyBucket::new(Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))))
+            };
+            let (az1, az2) = (any(), any());
+            let mut map = std::collections::HashMap::new();
+            map.insert("memory:///fast-az1".to_owned(), az1.clone());
+            map.insert("memory:///fast-az2".to_owned(), az2.clone());
+            let host = crate::upload::Runtime {
+                handle: tokio::runtime::Handle::current(),
+                uploads: bucket_cell::fetch::Budget::new(bucket_cell::fetch::Limits::UNBOUNDED),
+                keys: bucket_cell::keys::testing::host(),
+            };
+            let objects = Arc::new(InMemory::new());
+            let cold = Arc::new(ObjectBucket::new(objects.clone(), "cold").unrouted());
+            Self { objects, cold, az1, az2, opener: Arc::new(MapOpener(map)), host }
+        }
+
+        /// The cold bucket as a host of a build whose bucket's `storage` gate is `storage` sees it.
+        fn cold_at(&self, storage: u32) -> Arc<bucket_cell::object_bucket::RoutedBucket> {
+            let gates =
+                formats::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+            let ratchet = Arc::new(formats::Ratchet::from_gates(gates).unwrap());
+            Arc::new(
+                ObjectBucket::new(self.objects.clone(), "cold").with_ratchet(ratchet).unrouted(),
+            )
+        }
+
+        /// A host of zone `az`'s, its cell's placement `token`: at the Fast WAL level, its commits
+        /// appended to that zone's bucket; at the Ordered level for zone 0, a host with no fast WAL.
+        fn options(&self, az: u8, token: u64) -> crate::upload::Options {
+            if az == 0 {
+                let (interval, upload_closed) = (Duration::MAX, true);
+                return crate::upload::Options {
+                    interval,
+                    upload_closed,
+                    token,
+                    ..Default::default()
+                };
+            }
+            let bucket = if az == 1 { &self.az1 } else { &self.az2 };
+            crate::upload::Options {
+                interval: Duration::MAX,
+                upload_closed: false,
+                token,
+                fast_wal: Some(Some(Fsync::FastWal)),
+                fast_wal_config: Some(FastWalConfig::new(
+                    format!("memory:///fast-az{az}"),
+                    bucket.clone(),
+                    self.opener.clone(),
+                )),
+                ..crate::upload::Options::default()
+            }
+        }
+
+        /// Opens `cell` as a host of zone `az` does, `first` saying where its head is.
+        async fn open(
+            &self,
+            cell: CellId,
+            placing: (u8, u64, u64),
+            first: crate::upload::First,
+        ) -> Result<
+            (Arc<crate::LocalCell<crate::MemDir>>, crate::upload::Uploader<crate::MemDir>),
+            Failure,
+        > {
+            self.open_on(self.cold.clone(), cell, placing, first).await
+        }
+
+        /// Opens `cell` as [`Zones::open`] does, its bucket seen as `cold`.
+        async fn open_on(
+            &self,
+            cold: Arc<bucket_cell::object_bucket::RoutedBucket>,
+            cell: CellId,
+            (az, holder, token): (u8, u64, u64),
+            first: crate::upload::First,
+        ) -> Result<
+            (Arc<crate::LocalCell<crate::MemDir>>, crate::upload::Uploader<crate::MemDir>),
+            Failure,
+        > {
+            self.open_with(cold, cell, (holder, self.options(az, token)), first).await
+        }
+
+        /// Opens `cell` as a host whose uploads `options` configure does, `holder` its writer.
+        async fn open_with(
+            &self,
+            cold: Arc<bucket_cell::object_bucket::RoutedBucket>,
+            cell: CellId,
+            (holder, options): (u64, crate::upload::Options),
+            first: crate::upload::First,
+        ) -> Result<
+            (Arc<crate::LocalCell<crate::MemDir>>, crate::upload::Uploader<crate::MemDir>),
+            Failure,
+        > {
+            let desc = crate::Description { block_size: 4096, capacity: 1 << 30, cell };
+            let dir = crate::MemDir::new();
+            let kind = Some(bucket_cell::cell::Kind::Disk);
+            crate::LocalCell::make(&dir, desc, Some("memory:///cold"), kind).unwrap();
+            crate::upload::open_first_cancellable(
+                crate::LocalCell::recover_unmade(dir).unwrap(),
+                crate::Options::default(),
+                cold,
+                (holder, options),
+                &self.host,
+                first,
+                None,
+            )
+            .await
+        }
+
+        /// A cell made at the Fast WAL level in zone 1 by a maker, holder 10, then lost, as
+        /// `start_root` makes it: its record planned in its final form, claimed at epoch 1, naming
+        /// the level it is made at; its zonal made record created; its cold record created too, if
+        /// `recorded`, its first state not. The record's bytes.
+        async fn made_and_lost(&self, cell: CellId, recorded: bool) -> Vec<u8> {
+            use bucket_cell::layout::{ActiveWal, FastWal, Head};
+            let active = ActiveWal { epoch: 1, bucket: "memory:///fast-az1".into(), shared: None };
+            let planned = Head {
+                epoch: 1,
+                holder: 10,
+                token: 1,
+                kind: Some(bucket_cell::cell::Kind::Disk),
+                opened: Some(1),
+                fast_wal: Some(FastWal { fsync: Fsync::FastWal, active: Some(active) }),
+                level: Some(Fsync::FastWal),
+                ..Head::of(bucket_cell::record::Made::Root, 0x99)
+            };
+            let kms = &self.host.keys.kms;
+            let (planned, _) = bucket_cell::keys::root_taken(kms, cell, planned).await.unwrap();
+            let made = bucket_cell::head::born_record(&planned);
+            let created = bucket::create(&*self.az1, &layout::made(cell), made.clone()).await;
+            assert!(matches!(created, Ok(bucket::Created::Created(_))));
+            if recorded {
+                lifecycle::create_taken(&*self.cold, cell, planned).await.unwrap();
+            }
+            made
+        }
+
+        /// A collector of the cold bucket whose fast buckets are both zones', exclusively its
+        /// bucket's, completing a making whatever its zonal made record's age.
+        fn collector(&self) -> bucket_cell::collector::Collector {
+            bucket_cell::collector::Collector::new()
+                .fast_buckets(vec![
+                    ("memory:///fast-az1".to_owned(), self.az1.clone()),
+                    ("memory:///fast-az2".to_owned(), self.az2.clone()),
+                ])
+                .exclusive_fast_buckets(true)
+                .made_age(0)
+        }
+
+        /// Whether `cell`'s zonal made record is in zone 1's bucket, waiting for its deletion, which
+        /// goes in the background, if `gone`.
+        async fn made(&self, cell: CellId, gone: bool) -> bool {
+            for _ in 0..200 {
+                let there = bucket::get(&*self.az1, &layout::made(cell)).await.unwrap().is_some();
+                if !gone || !there {
+                    return there;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            true
+        }
+    }
+
+    /// doc-33, board 16305 (specs/fast-wal's `zonalMade`): a cell made at the Fast WAL level in
+    /// zone 1, its zonal made record created, its maker gone before its cold record names its WAL:
+    /// with no cold record yet, or with one but no state. A taker in zone 2 goes by the zonal
+    /// record: it creates the cold record at its own epoch, or claims the maker's, opening from the
+    /// maker's epoch, whose WAL the zonal record names, and fences it there; the zonal record then
+    /// goes. The maker's create, after, finds the key taken; its state, after the taker's claim,
+    /// fails: its writer is fenced either way. Each order played out step by step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_taker_goes_by_a_zonal_made_record_and_fences_its_maker() {
+        use bucket_cell::layout::{ActiveWal, FastWal, Head};
+        // Rounds: the maker's create late; the maker's create first, its state not; and, review
+        // 716, the maker's create late and a first taker lost after its claim, before its state.
+        for (round, (maker_first, taker_lost)) in
+            [(false, false), (true, false), (false, true)].into_iter().enumerate()
+        {
+            let zones = Zones::new();
+            let cell = layout::test_cell(70 + round as u64);
+            // The maker, as `start_root` makes the cell: its head planned in its final form,
+            // claimed at epoch 1, its WAL epoch 1's in zone 1, its zonal made record created.
+            let active = ActiveWal { epoch: 1, bucket: "memory:///fast-az1".into(), shared: None };
+            let planned = Head {
+                epoch: 1,
+                holder: 10,
+                token: 1,
+                kind: Some(bucket_cell::cell::Kind::Disk),
+                opened: Some(1),
+                fast_wal: Some(FastWal { fsync: Fsync::FastWal, active: Some(active) }),
+                ..Head::of(bucket_cell::record::Made::Root, 0x99)
+            };
+            let kms = &zones.host.keys.kms;
+            let (planned, maker_keys) =
+                bucket_cell::keys::root_taken(kms, cell, planned).await.unwrap();
+            let made = bucket_cell::head::born_record(&planned);
+            let created = bucket::create(&*zones.az1, &layout::made(cell), made.clone()).await;
+            assert!(matches!(created, Ok(bucket::Created::Created(_))));
+            let maker = match maker_first {
+                false => None,
+                true => {
+                    // Its cold record landed, holding the zonal record's bytes; its state not.
+                    let held = lifecycle::create_taken(&*zones.cold, cell, planned.clone()).await;
+                    let held = held.unwrap();
+                    let record = bucket::get(&*zones.cold, &layout::head(cell)).await.unwrap();
+                    assert_eq!(record.unwrap().bytes.to_vec(), made);
+                    Some(held)
+                }
+            };
+
+            if taker_lost {
+                // Its cold record created at its epoch, 2, going by the zonal record; its first
+                // state never written: the next taker finds a record of 2 naming no WAL.
+                let taking = bucket_cell::head::Taking {
+                    holder: 15,
+                    token: 2,
+                    kind: Some(bucket_cell::cell::Kind::Disk),
+                    fast_wal: Some(Some(Fsync::FastWal)),
+                    ..Default::default()
+                };
+                let layout::Joined::Head(made) = bucket_cell::layout::Head::joined(
+                    cell,
+                    layout::Record::decode(cell, &made).unwrap(),
+                    None,
+                )
+                .unwrap() else {
+                    panic!("a record alone is never behind itself")
+                };
+                let wal = ActiveWal { epoch: 1, bucket: "memory:///fast-az1".into(), shared: None };
+                let claimed = bucket_cell::head::claim_made(&*zones.cold, cell, made, &taking, wal);
+                assert!(claimed.await.unwrap().is_some());
+            }
+            let epoch = if taker_lost { 3 } else { 2 };
+            let (taken, up) = zones
+                .open(cell, (2, 20, 2), crate::upload::First::Read(None))
+                .await
+                .unwrap_or_else(|err| panic!("round {round}: {err}"));
+            taken.made().unwrap();
+            assert_eq!(up.fast_wal_fsync(), Some(Fsync::FastWal), "round {round}");
+            let head = bucket_cell::head::get(&*zones.cold, cell).await.unwrap().unwrap();
+            assert_eq!((head.epoch, head.holder, head.opened), (epoch, 20, Some(1)));
+            // Its state names its own WAL, in zone 2, having flushed and fenced the maker's.
+            let named = head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+            assert_eq!(
+                named.map(|a| (a.epoch, a.bucket.as_str())),
+                Some((epoch, "memory:///fast-az2"))
+            );
+            let fence =
+                bucket::get(&*zones.az1, &layout::Keys::wal(layout::Paths::NEW, cell, 1, 0))
+                    .await
+                    .unwrap();
+            let fence = fence.unwrap();
+            assert_eq!(fence.bytes.len(), TOMBSTONE_LEN, "the maker's WAL fenced at its start");
+            assert!(!zones.made(cell, true).await, "the zonal made record left behind");
+
+            match maker {
+                // Its create, late: the key taken.
+                None => assert!(matches!(
+                    lifecycle::create_taken(&*zones.cold, cell, planned).await,
+                    Err(bucket_cell::Error::IdTaken(_))
+                )),
+                // Its first state, late: refused, the record another's.
+                Some(held) => {
+                    let ring =
+                        bucket_cell::keys::ring(&*zones.cold, &maker_keys, cell, &held.head, true)
+                            .await
+                            .unwrap();
+                    let writer = Writer::holding(
+                        zones.cold.clone(),
+                        cell,
+                        held,
+                        None,
+                        ring,
+                        bucket_cell::writer::Open::Eager,
+                    )
+                    .await
+                    .unwrap();
+                    let stated = writer.write_first_state().await;
+                    assert!(stated.is_err(), "the maker's state counted after the take");
+                }
+            }
+            up.close().await;
+        }
+    }
+
+    /// Board 16390: a cell made on its host at the Ordered level is created claimed, its record
+    /// saying epoch 1 opened (doc-33: `opened` = 1): a commit of it uploaded and acknowledged, its
+    /// host lost before any state of its, a taker walks epoch 1's segments and recovers it, rather
+    /// than opening the cell anew at its own claim.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_made_here_and_lost_before_its_first_state_keeps_its_uploads() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(81);
+        let root = crate::upload::First::Root { owner: 0x99 };
+        let (made, up) = zones.open(cell, (0, 10, 1), root).await.unwrap();
+        made.made().unwrap();
+        let extent = ExtentId::new(cell.id, up.next_sequence());
+        made.write(extent, 0, &[0x3c; 4096]).await.unwrap();
+        made.commit_ordered(Some(b"uploaded-root")).await.unwrap();
+        made.flush().await.unwrap();
+        up.uploaded(made.last_commit().unwrap()).await.unwrap();
+        let head = bucket_cell::head::get(&*zones.cold, cell).await.unwrap().unwrap();
+        assert_eq!((head.epoch, head.state), (1, None), "acknowledged, no state");
+        up.cut_short()();
+        drop(made);
+        up.close().await;
+
+        let (taken, up2) =
+            zones.open(cell, (0, 20, 2), crate::upload::First::Read(None)).await.unwrap();
+        taken.made().unwrap();
+        assert_eq!(taken.root().unwrap(), b"uploaded-root");
+        up2.close().await;
+    }
+
+    /// Review 716: a taker whose read found no cold record, the maker's record and first state
+    /// landing and its zonal made record deleted before the taker looks for that, reads the record
+    /// again: the cell is taken, not refused as none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_taker_reading_no_record_before_its_maker_made_it_reads_again() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(83);
+        let stale = bucket_cell::head::read(&*zones.cold, cell).await.unwrap();
+        assert!(stale.head().unwrap().is_none());
+        let root = crate::upload::First::Root { owner: 0x99 };
+        let (made, up) = zones.open(cell, (1, 10, 1), root).await.unwrap();
+        made.made().unwrap();
+        up.born().await.unwrap();
+        assert!(!zones.made(cell, true).await, "the zonal made record left behind");
+        up.cut_short()();
+        drop(made);
+        up.close().await;
+        let first = crate::upload::First::Read(Some(stale));
+        let (taken, up2) = zones.open(cell, (2, 20, 2), first).await.unwrap();
+        taken.made().unwrap();
+        let head = bucket_cell::head::get(&*zones.cold, cell).await.unwrap().unwrap();
+        assert_eq!((head.epoch, head.holder), (2, 20));
+        up2.close().await;
+    }
+
+    /// Review 716: a cell of format 38 whose per-cell WAL holds a commit told durable, its host
+    /// lost; the bucket ratcheted to 6, a first taker of 39 claims it and writes its first state,
+    /// naming that WAL, then is lost before its replay. The next taker, going on from that state,
+    /// finds the WAL at format 38's keys, not 39's, and recovers the commit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_converted_cells_wal_outlives_a_take_lost_before_its_replay() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(84);
+        let cold5 = zones.cold_at(5);
+        lifecycle::create(&*cold5, cell, 1).await.unwrap();
+        let read = crate::upload::First::Read(None);
+        let (made, up) = zones.open_on(cold5.clone(), cell, (1, 10, 1), read).await.unwrap();
+        made.made().unwrap();
+        let extent = ExtentId::new(cell.id, up.next_sequence());
+        made.write(extent, 0, &[0x66; 4096]).await.unwrap();
+        made.commit_ordered(Some(b"converted-root")).await.unwrap();
+        made.flush().await.unwrap();
+        up.fast_wal(made.last_commit().unwrap()).await.unwrap();
+        assert_eq!(up.last_uploaded(), 0, "durable in the WAL alone");
+        assert!(
+            bucket::head(&*zones.az1, &layout::Keys::wal(layout::Paths::NEW, cell, 1, 0))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        up.cut_short()();
+        drop(made);
+        up.close().await;
+
+        let cold6 = zones.cold_at(6);
+        let lost = Writer::open(cold6.clone(), cell, 30, 2).await.unwrap();
+        assert!(lost.of_states(), "the first take of 39 converted the cell");
+        drop(lost);
+        let read = crate::upload::First::Read(None);
+        let (taken, up2) = zones.open_on(cold6, cell, (2, 20, 3), read).await.unwrap();
+        taken.made().unwrap();
+        assert_eq!(taken.root().unwrap(), b"converted-root");
+        up2.close().await;
+    }
+
+    /// doc-33, board 16305: a cell made at the Fast WAL level by its host's opening
+    /// (`upload::First::Root`) on layout 39: its zonal made record created before the opening
+    /// returns, its cold record and first state, naming epoch 1's WAL in its zone, behind; its
+    /// commits durable once appended there, the zonal record gone. Its host lost, a taker in the
+    /// other zone recovers every commit told durable from that WAL.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_made_at_the_fast_wal_level_outlives_its_host() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(80);
+        let root = crate::upload::First::Root { owner: 0x99 };
+        let (made, up) = zones.open(cell, (1, 10, 1), root).await.unwrap();
+        made.made().unwrap();
+        up.born().await.unwrap();
+        let head = bucket_cell::head::get(&*zones.cold, cell).await.unwrap().unwrap();
+        assert_eq!((head.epoch, head.opened, head.state), (1, Some(1), Some((1, 0))));
+        let named = head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+        assert_eq!(
+            named.map(|a| (a.epoch, a.bucket.as_str(), a.shared)),
+            Some((1, "memory:///fast-az1", None))
+        );
+        assert!(!zones.made(cell, true).await, "the zonal made record left behind");
+
+        let extent = ExtentId::new(cell.id, up.next_sequence());
+        made.write(extent, 0, &[0x5a; 4096]).await.unwrap();
+        made.commit_ordered(Some(b"made-root-1")).await.unwrap();
+        made.flush().await.unwrap();
+        up.fast_wal(made.last_commit().unwrap()).await.unwrap();
+        assert_eq!(up.last_uploaded(), 0, "durable in the WAL alone");
+        up.cut_short()();
+        drop(made);
+        up.close().await;
+
+        let (taken, up2) =
+            zones.open(cell, (2, 20, 2), crate::upload::First::Read(None)).await.unwrap();
+        taken.made().unwrap();
+        assert_eq!(taken.root().unwrap(), b"made-root-1");
+        up2.close().await;
+    }
+
+    /// Board 16425 (specs/fast-wal's `levelInRecord`): a cell made at the Fast WAL level, its maker
+    /// lost once its cold record landed, before its first state: the record names the level the
+    /// cell was made at, and no state names a WAL. A host with no Fast WAL configuration, and one
+    /// whose allowlist lacks the maker's zonal bucket, find no zonal made record: each refuses the
+    /// cell before any claim, rather than open it at the Ordered level. A host allowed the maker's
+    /// zonal bucket takes it at the Fast WAL level.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_cant_serve_a_cells_level_refuses_it() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(85);
+        zones.made_and_lost(cell, true).await;
+        let read = || crate::upload::First::Read(None);
+        let record = || async {
+            let record = bucket::get(&*zones.cold, &layout::head(cell)).await.unwrap();
+            record.unwrap().bytes
+        };
+        let before = record().await;
+
+        let unconfigured = zones.open(cell, (0, 20, 2), read()).await;
+        let refused = unconfigured.err().expect("a host without Fast WAL refuses the cell");
+        assert!(refused.to_string().contains("not configured"), "{refused}");
+        assert_eq!(record().await, before, "no claim");
+
+        let mut zone2 = std::collections::HashMap::new();
+        zone2.insert("memory:///fast-az2".to_owned(), zones.az2.clone());
+        let opener: Arc<dyn FastWalOpener> = Arc::new(MapOpener(zone2));
+        let url = "memory:///fast-az2".to_owned();
+        let options = crate::upload::Options {
+            fast_wal_config: Some(FastWalConfig::new(url, zones.az2.clone(), opener)),
+            ..zones.options(2, 2)
+        };
+        let disallowed = zones.open_with(zones.cold.clone(), cell, (21, options), read()).await;
+        let refused = disallowed.err().expect("a host not allowed zone 1 refuses the cell");
+        assert!(refused.to_string().contains("allows"), "{refused}");
+        assert_eq!(record().await, before, "no claim");
+
+        let (taken, up) = zones.open(cell, (2, 22, 2), read()).await.unwrap();
+        taken.made().unwrap();
+        assert_eq!(up.fast_wal_fsync(), Some(Fsync::FastWal));
+        up.close().await;
+    }
+
+    /// Board 16393 (specs/fast-wal's `madeCompleted`; the user's decision, 2026-12-06): a cell made
+    /// at the Fast WAL level, its maker lost before its cold record, or after it, before its first
+    /// state. The sweep of its zonal bucket leaves a made record younger than a making takes to its
+    /// maker; an older one's making it completes as its maker would: its cold record of the made
+    /// record's bytes, then the maker's first state naming epoch 1's WAL in zone 1, then the made
+    /// record goes. A taker after finds the cell made, at its level (doc-33's first rule, deleting
+    /// the made record of a maker gone, lost the cell).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_of_a_zonal_bucket_completes_a_lost_makers_making() {
+        for (round, recorded) in [false, true].into_iter().enumerate() {
+            let zones = Zones::new();
+            let cell = layout::test_cell(86 + round as u64);
+            let made = zones.made_and_lost(cell, recorded).await;
+            let (cold, az1) = (&*zones.cold, &*zones.az1);
+            let young = zones.collector().made_age(u64::MAX);
+            young.sweep_fast_bucket(cold, false, None, "memory:///fast-az1", az1).await.unwrap();
+            assert!(zones.made(cell, false).await, "round {round}: a young made record swept");
+            let head = bucket_cell::head::get(cold, cell).await.unwrap();
+            assert_eq!(head.map(|head| head.state), recorded.then_some(None), "round {round}");
+
+            let sweep = zones.collector();
+            sweep.sweep_fast_bucket(cold, false, None, "memory:///fast-az1", az1).await.unwrap();
+            let record = bucket::get(cold, &layout::head(cell)).await.unwrap().unwrap();
+            assert_eq!(record.bytes.to_vec(), made, "round {round}: its record the made record");
+            let head = bucket_cell::head::get(cold, cell).await.unwrap().unwrap();
+            let taking = (head.epoch, head.holder, head.state, head.level);
+            assert_eq!(taking, (1, 10, Some((1, 0)), Some(Fsync::FastWal)), "round {round}");
+            let named = head.fast_wal.as_ref().map(|fw| {
+                (fw.fsync, fw.active.as_ref().map(|active| (active.epoch, active.bucket.clone())))
+            });
+            let wal = Some((1, "memory:///fast-az1".to_owned()));
+            assert_eq!(named, Some((Fsync::FastWal, wal)), "round {round}");
+            assert!(!zones.made(cell, false).await, "round {round}: the made record left");
+
+            let read = crate::upload::First::Read(None);
+            let opened = zones.open(cell, (2, 20, 2), read).await;
+            let (taken, up) = opened.unwrap_or_else(|err| panic!("round {round}: {err}"));
+            taken.made().unwrap();
+            assert_eq!(up.fast_wal_fsync(), Some(Fsync::FastWal), "round {round}");
+            let head = bucket_cell::head::get(cold, cell).await.unwrap().unwrap();
+            assert_eq!((head.epoch, head.holder), (2, 20), "round {round}");
+            up.close().await;
+        }
+    }
+
+    /// Board 16492: a cell made at the Fast WAL level and deleted as it was made, its making
+    /// failed, no cold record created: its deletion ends it as made, its record as planned deleted,
+    /// naming its level, which a taker going by its zonal made record finds. A collector unable to
+    /// look in its zonal buckets keeps that record; one able deletes the made record before the
+    /// record, so that no taker after, nor the sweep, finds no record and makes the cell again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_deleted_as_it_was_made_stays_deleted() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(88);
+        let made = zones.made_and_lost(cell, false).await;
+        let record = layout::Record::decode(cell, &made).unwrap();
+        let layout::Joined::Head(planned) =
+            bucket_cell::layout::Head::joined(cell, record, None).unwrap()
+        else {
+            panic!("a record alone is never behind itself")
+        };
+        lifecycle::delete_as_made(&*zones.cold, cell, (30, 1), &planned).await.unwrap();
+        let head = bucket_cell::head::get(&*zones.cold, cell).await.unwrap().unwrap();
+        assert!(head.deleted());
+        assert_eq!(head.unstated_level(), Some(Fsync::FastWal), "its level named");
+        let read = || crate::upload::First::Read(None);
+        let taken = zones.open(cell, (2, 20, 2), read()).await;
+        let refused = taken.err().expect("a deleted cell taken");
+        assert!(matches!(refused, Failure::Bucket(bucket_cell::Error::Deleted)), "{refused}");
+
+        // Not exclusively the cold bucket's, its fast buckets aren't looked in: the record kept.
+        let mut blind = bucket_cell::collector::Collector::new();
+        for holder in 40..43 {
+            blind.collect(&*zones.cold, holder).await.unwrap();
+        }
+        assert!(bucket_cell::head::get(&*zones.cold, cell).await.unwrap().is_some());
+        assert!(zones.made(cell, false).await);
+
+        for holder in 50..53 {
+            zones.collector().collect(&*zones.cold, holder).await.unwrap();
+        }
+        assert!(!zones.made(cell, false).await, "the made record left");
+        let gone = bucket_cell::head::get(&*zones.cold, cell).await.unwrap();
+        assert!(
+            gone.as_ref().is_none_or(bucket_cell::layout::Head::deleted),
+            "made again: {gone:?}"
+        );
+        let taken = zones.open(cell, (2, 21, 3), read()).await;
+        assert!(taken.is_err(), "a deleted cell made again by a taker");
     }
 
     /// doc-29: full `upload::open` lifecycle with Fast WAL: inline + large (>= 256 KiB) writes,
@@ -3278,7 +3964,7 @@ mod tests {
             .unwrap();
             let mut obj = hdr_bytes.to_vec();
             obj.extend_from_slice(&r0);
-            fast.append(&layout::wal(cell, w1.epoch(), 0), 0, Bytes::from(obj)).await.unwrap();
+            fast.append(&w1.paths().wal(cell, w1.epoch(), 0), 0, Bytes::from(obj)).await.unwrap();
 
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let target = Some(FastWal {
@@ -3319,7 +4005,7 @@ mod tests {
                 tokio_clock(),
             );
             let seg = OpenSegment::new(cell, w1.epoch(), 0, w1.keys()).unwrap();
-            let key = layout::wal(cell, w1.epoch(), 0);
+            let key = w1.paths().wal(cell, w1.epoch(), 0);
 
             // Simulate batch A (seq=0) timing out locally while landing late on the fast bucket:
             // the writer advanced next_record_seq to 1 before sealing A, then dropped A after cold
@@ -3585,7 +4271,7 @@ mod tests {
             }]);
             let landed = writer.append_record(&record, 1).await;
             assert!(matches!(landed, Ok(true)), "{landed:?}");
-            let key = layout::wal(cell, w1.epoch(), 0);
+            let key = w1.paths().wal(cell, w1.epoch(), 0);
             let obj = inner.get(&key).await.unwrap();
             let (_, _, recs) =
                 wire::decode_segment(&obj.bytes, cell, w1.epoch(), 0, w1.keys()).unwrap();
@@ -3626,7 +4312,7 @@ mod tests {
             );
 
             // 1. Pre-upload rejects the damaged frame before creating it in the cold bucket.
-            let old_key = layout::extent(cell, w1.epoch(), 0, extent);
+            let old_key = w1.paths().extent(cell, w1.epoch(), 0, extent);
             let err = w1.put_large_extent(&old_key, damaged.clone()).await.unwrap_err();
             assert!(matches!(err, bucket_cell::Error::Corrupt(_)), "expected Corrupt, got {err:?}");
             assert!(bucket::get(&*cold, &old_key).await.unwrap().is_none());
@@ -3666,7 +4352,7 @@ mod tests {
             .unwrap();
             let mut seg_bytes = hdr_bytes.to_vec();
             seg_bytes.extend_from_slice(&rec);
-            fast.append(&layout::wal(cell, w1.epoch(), 0), 0, Bytes::from(seg_bytes))
+            fast.append(&w1.paths().wal(cell, w1.epoch(), 0), 0, Bytes::from(seg_bytes))
                 .await
                 .unwrap();
 
@@ -3717,7 +4403,7 @@ mod tests {
                     shared: None,
                 }),
             });
-            let wal_key = layout::wal(cell, w1.epoch(), 0);
+            let wal_key = w1.paths().wal(cell, w1.epoch(), 0);
 
             // 1. Forged 36-byte tombstone (bad MAC).
             let forged = vec![0xaa; TOMBSTONE_LEN];
@@ -3796,7 +4482,7 @@ mod tests {
                     shared: None,
                 }),
             });
-            let wal_key = layout::wal(cell, w1.epoch(), 0);
+            let wal_key = w1.paths().wal(cell, w1.epoch(), 0);
 
             // 1. Newer opener `w3` wrote `EmptyFence { by_epoch: w3.epoch() }` -> `w2` is Fenced.
             let newer_empty = wire::encode_tombstone(
@@ -4298,6 +4984,20 @@ mod tests {
         bucket_cell::testing::ring([GOLDEN_CELL])
     }
 
+    /// The shared stream segment the corpus's cases of v2 and v3 are of.
+    fn golden_shared_header() -> crate::fast_wal_shared::SharedWalHeader {
+        crate::fast_wal_shared::SharedWalHeader {
+            host_incarnation: 0x42,
+            stream_epoch: 1,
+            segment: GOLDEN_SEG,
+        }
+    }
+
+    /// The stream key K of the corpus's v3 cases: fixed, as every case's key is.
+    fn golden_stream_key() -> crate::fast_wal_shared::v3::StreamKey {
+        crate::fast_wal_shared::v3::StreamKey::of(extent_keys::Secret::from_bytes(&[0x3c; 32]))
+    }
+
     fn golden_header() -> WalHeader {
         WalHeader {
             key_generation: 1,
@@ -4375,9 +5075,8 @@ mod tests {
             .to_vec();
 
             // v2 host-shared multi-cell fast WAL cases.
-            use crate::fast_wal_shared::{SharedTombstone, SharedWalHeader, wire as swire};
-            let shdr =
-                SharedWalHeader { host_incarnation: 0x42, stream_epoch: 1, segment: GOLDEN_SEG };
+            use crate::fast_wal_shared::{SharedTombstone, wire as swire};
+            let shdr = golden_shared_header();
             let shdr_bytes = swire::encode_shared_header(&shdr).to_vec();
             let batch_commits = match golden_batch() {
                 WalRecord::Batch(c) => c,
@@ -4386,7 +5085,7 @@ mod tests {
             let sbatch = swire::encode_shared_batch(
                 &shdr,
                 0,
-                &[swire::SharedBatchInput {
+                &[crate::fast_wal_shared::SharedBatchInput {
                     cell: GOLDEN_CELL,
                     cell_epoch: GOLDEN_EPOCH,
                     keys: &ring,
@@ -4417,6 +5116,56 @@ mod tests {
             })
             .to_vec();
 
+            // v3 host-shared streams, every record authenticated under the stream's key (doc-33,
+            // board 16189).
+            use crate::fast_wal_shared::v3;
+            let skey = golden_stream_key();
+            let v3_header = v3::encode_header(&shdr, &skey).to_vec();
+            let v3_batch = v3::encode_batch(
+                &shdr,
+                0,
+                &[crate::fast_wal_shared::SharedBatchInput {
+                    cell: GOLDEN_CELL,
+                    cell_epoch: GOLDEN_EPOCH,
+                    keys: &ring,
+                    salt: GOLDEN_SALT,
+                    commits: &batch_commits,
+                }],
+                &skey,
+            )
+            .unwrap();
+            let v3_end = v3_batch.len() as u64;
+            let mut v3_rolled = v3_batch.clone();
+            v3_rolled.extend_from_slice(&v3::encode_rolled(&shdr, v3_end, &skey).unwrap());
+            let mut v3_fenced = v3_batch;
+            v3_fenced.extend_from_slice(&v3::encode_fence(
+                &shdr,
+                v3_end,
+                GOLDEN_CELL,
+                GOLDEN_EPOCH + 1,
+                &skey,
+            ));
+            let v3_empty_fence = v3::encode_tombstone(
+                SharedTombstone::EmptyFence {
+                    host_incarnation: shdr.host_incarnation,
+                    by_epoch: GOLDEN_EPOCH + 1,
+                },
+                shdr.stream_epoch,
+                GOLDEN_SEG,
+                &skey,
+            )
+            .to_vec();
+            let v3_rolled_tomb = v3::encode_tombstone(
+                SharedTombstone::Rolled {
+                    host_incarnation: shdr.host_incarnation,
+                    segment: GOLDEN_SEG,
+                },
+                shdr.stream_epoch,
+                GOLDEN_SEG,
+                &skey,
+            )
+            .to_vec();
+
             vec![
                 ("header", header_bytes.to_vec()),
                 ("segment-batch-rolled", seg_rolled),
@@ -4429,12 +5178,17 @@ mod tests {
                 ("shared-segment-batch-fence", sseg_fenced),
                 ("shared-tombstone-empty-fence", stomb_empty),
                 ("shared-tombstone-rolled", stomb_rolled),
+                ("shared-v3-header", v3_header),
+                ("shared-v3-segment-batch-rolled", v3_rolled),
+                ("shared-v3-segment-batch-fence", v3_fenced),
+                ("shared-v3-tombstone-empty-fence", v3_empty_fence),
+                ("shared-v3-tombstone-rolled", v3_rolled_tomb),
             ]
         }
 
         fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
             match version {
-                1 | 2 => Self::read_as(case, bytes),
+                1..=3 => Self::read_as(case, bytes),
                 _ => Err(format!("no decoder of version {version}")),
             }
         }
@@ -4445,7 +5199,7 @@ mod tests {
 
         fn fingerprint(version: u32) -> Option<String> {
             match version {
-                1 | 2 => Some(
+                1..=3 => Some(
                     [
                         format!("WalRecord = {}", WalRecord::fingerprint()),
                         format!("FastWalCommit = {}", FastWalCommit::fingerprint()),
@@ -4463,7 +5217,7 @@ mod tests {
         fn read_as(case: &str, bytes: &[u8]) -> Result<String, String> {
             let ring = golden_ring();
             let fmt = |res: Result<String, bucket_cell::Error>| res.map_err(|e| e.to_string());
-            use crate::fast_wal_shared::wire as swire;
+            use crate::fast_wal_shared::{v3, wire as swire};
             match case {
                 "header" => fmt(wire::decode_header(bytes, GOLDEN_CELL, GOLDEN_EPOCH, GOLDEN_SEG)
                     .map(|(h, _)| format!("{h:#?}"))),
@@ -4491,6 +5245,24 @@ mod tests {
                 }
                 "shared-tombstone-empty-fence" | "shared-tombstone-rolled" => {
                     fmt(swire::decode_shared_tombstone(bytes, 0x42, GOLDEN_SEG)
+                        .map(|t| format!("{t:#?}")))
+                }
+                "shared-v3-header" => {
+                    fmt(v3::decode_header(bytes, &golden_shared_header(), &golden_stream_key())
+                        .map(|h| format!("{h:#?}")))
+                }
+                "shared-v3-segment-batch-rolled" | "shared-v3-segment-batch-fence" => {
+                    fmt(v3::decode_segment(
+                        bytes,
+                        &golden_shared_header(),
+                        (GOLDEN_CELL, GOLDEN_EPOCH),
+                        &ring,
+                        &golden_stream_key(),
+                    )
+                    .map(|d| format!("{d:#?}")))
+                }
+                "shared-v3-tombstone-empty-fence" | "shared-v3-tombstone-rolled" => {
+                    fmt(v3::decode_tombstone(bytes, &golden_shared_header(), &golden_stream_key())
                         .map(|t| format!("{t:#?}")))
                 }
                 _ => Err(format!("no case {case}")),
@@ -4607,7 +5379,7 @@ mod tests {
                 "recovery must emit 3 segments covering rollover, version-cut, and final flush (#1327)"
             );
             for seg_num in 0..head.end {
-                let seg_key = layout::segment(cell, seg_num, w2.epoch());
+                let seg_key = w2.paths().segment(cell, seg_num, w2.epoch());
                 let seg_obj = bucket::get(&*cold, &seg_key).await.unwrap().unwrap();
                 let footer_raw =
                     extent_frame::footer(&seg_obj.bytes, &w2.keys().of(cell.id)).unwrap();
@@ -4725,7 +5497,7 @@ mod tests {
                 &[0x11u8; 4096],
                 w_blocker.keys().try_encrypting().unwrap(),
             );
-            let blocker_key = layout::extent(blocker_cell, w_blocker.epoch(), 0, blocker_ext);
+            let blocker_key = w_blocker.paths().extent(blocker_cell, w_blocker.epoch(), 0, blocker_ext);
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let release_rx = std::sync::Mutex::new(release_rx);
@@ -4771,7 +5543,7 @@ mod tests {
             .expect("fast WAL commit should become durable once upload budget frees up");
 
             assert_eq!(reads.load(Ordering::Acquire), 1, "deferred extent should be read once");
-            let own_key = layout::extent(cell, w1.epoch(), 0, extent);
+            let own_key = w1.paths().extent(cell, w1.epoch(), 0, extent);
             assert!(bucket::head(&*cold, &own_key).await.unwrap().is_some());
 
             sink.stop();
@@ -4809,7 +5581,7 @@ mod tests {
                 capacity: None,
                 next_sequence: seq0 + 1,
             });
-            let objects = builder.close(&mut chain).frame_as(&encrypting, w1.bucket_format());
+            let objects = builder.close(&mut chain).frame_as(&encrypting, w1.framing());
             let seg0 = w1.add_segment(objects).unwrap();
             assert_eq!(seg0, 0);
             w1.upload(seg0).await.unwrap();
@@ -4819,7 +5591,7 @@ mod tests {
             // removed from `preuploaded_own`, matching the window where `LocalCell` unlinks the
             // local own-extent file. A late deferred Fast WAL upload for segment 0 must skip
             // calling `body.read()` altogether instead of hitting `ENOENT` and poisoning `w1`.
-            let own_key0 = layout::extent(cell, w1.epoch(), seg0, ext0);
+            let own_key0 = w1.paths().extent(cell, w1.epoch(), seg0, ext0);
             let reads0 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let reads0_body = reads0.clone();
             let unlinked_body = bucket_cell::writer::Body::new(8192, move || {
@@ -4839,7 +5611,7 @@ mod tests {
             let seq1 = seq0 + 1;
             let ext1 = ExtentId::new(cell.id, seq1);
             let framed1 = layout::own_extent(ext1, &[0x77u8; 8192], encrypting);
-            let own_key1 = layout::extent(cell, w1.epoch(), seg0 + 1, ext1);
+            let own_key1 = w1.paths().extent(cell, w1.epoch(), seg0 + 1, ext1);
             let reads1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let reads1_body = reads1.clone();
             let framed1_body = framed1.clone();
@@ -4853,5 +5625,191 @@ mod tests {
             assert_eq!(reads1.load(Ordering::Acquire), 1);
             assert!(bucket::head(&*cold, &own_key1).await.unwrap().is_some());
         });
+    }
+
+    /// Rule `trusted_cleanup` (doc-33): no superseded fast WAL is swept while a take of the cell
+    /// is mid-way, the record's epoch past the newest state's. Without it, the sweep goes by a
+    /// taking that a later claim superseded, whose state may yet be the newest.
+    #[tokio::test]
+    async fn sweeps_wait_out_takes_mid_way() {
+        async fn swept(rules: bucket_cell::Rules) -> usize {
+            bucket_cell::set_rules(rules);
+            let (cold, fast) = (memory_bucket(), memory_bucket());
+            let cell = layout::test_cell(5);
+            lifecycle::create(&*cold, cell, 0).await.unwrap();
+            let _w1 = Writer::open(cold.clone(), cell, 10, 0).await.unwrap();
+            let w2 = Writer::open(cold.clone(), cell, 20, 0).await.unwrap();
+            let superseded = bucket_cell::testing::paths().wal(cell, 1, 0);
+            let body = Bytes::from(vec![7u8; 4 * TOMBSTONE_LEN]);
+            fast.put(&superseded, body, bucket::PutMode::Create).await.unwrap();
+            // A later claim, its taker yet to open: a take mid-way.
+            let read = bucket_cell::head::read(&*cold, cell).await.unwrap();
+            let taking = bucket_cell::head::Taking { holder: 30, ..Default::default() };
+            bucket_cell::head::take(&*cold, cell, read, &taking).await.unwrap();
+            let swept = sweep_superseded(&fast, &*cold, cell, 2, Some(2), w2.keys()).await;
+            bucket_cell::set_rules(bucket_cell::Rules::ALL);
+            swept.unwrap()
+        }
+        assert_eq!(swept(bucket_cell::Rules::ALL).await, 0);
+        let untrusting = bucket_cell::Rules { trusted_cleanup: false, ..bucket_cell::Rules::ALL };
+        assert_eq!(swept(untrusting).await, 1);
+    }
+
+    /// Board 16487: a fast WAL cell's directory is a cache (doc-29, Hotbed review 118), which its
+    /// flushes sync nothing of. Crashed at each step of a random workload, what the crash keeps of
+    /// the writes since their files' last syncs torn or garbage at times (`crash_corrupting`), it
+    /// opens again, to exactly what one of its commits began with: never refused, as one whose
+    /// framed file a crash tore under its segment's name, its raw file and log gone, was ("a
+    /// framed file of another build"), nor holding a segment's commits past one it lost. Its
+    /// framings run on the test's thread ([`crate::MemDir::serial`]), so each crash, a function of
+    /// its seed, lands between the steps of the cell's I/O the workload's step made.
+    /// Its first round to fail without each half of the fix: a framed file renamed unsynced and
+    /// torn, its raw file gone (`segments::make_durable`), and a segment kept going on with a
+    /// commit whose ending segment went (`wal::recover`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cache_directories_open_again_to_a_commit_through_torn_crashes() {
+        use crate::{Description, LocalCell, MemDir, Opening, Options};
+        use rand::{RngExt as _, SeedableRng as _};
+        use std::collections::BTreeMap;
+
+        /// What a cell holds: its extents' contents, and its root.
+        type Model = (BTreeMap<ExtentId, Vec<u8>>, Vec<u8>);
+        const ROUNDS: u64 = 40;
+        const STEPS: u64 = 120;
+        const BLOCK: usize = 4096;
+        // Small segments, and large extents, so that segments fill and frame between commits and
+        // commits name extents stored on their own (as the crash tests' rounds have them).
+        const OPTIONS: Options = Options {
+            max_extent: 48 << 10,
+            segment_size: 16 << 10,
+            segment_age: Duration::from_secs(3600),
+            large_extent: 24 << 10,
+            open_files: 3,
+            held_most: 8 << 10,
+        };
+        let cell_id = layout::test_cell(31);
+        let description =
+            Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: cell_id };
+        let contents = |cell: &LocalCell<MemDir>| -> anyhow::Result<Model> {
+            let mut extents = BTreeMap::new();
+            for (extent, len) in cell.extents()? {
+                let mut data = vec![0; len as usize];
+                cell.read(extent, 0, &mut data)?;
+                extents.insert(extent, data);
+            }
+            Ok((extents, cell.root()?))
+        };
+        let (mut framed, mut reopened) = (0u64, 0u64);
+        for round in 0..ROUNDS {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(round);
+            let blocks = |rng: &mut rand::rngs::StdRng, most: usize| -> Vec<u8> {
+                let byte: u8 = rng.random();
+                let len = rng.random_range(1..=most) * BLOCK;
+                (0..len).map(|i| byte ^ (i / BLOCK) as u8 ^ (i as u8)).collect()
+            };
+            // Its page cache writing back what is dirty past a few pages to a few hundred, as a
+            // host's flusher writes back what no sync asked for: the framed files on the disk,
+            // unsynced, as the crash finds them. Under the directory's own, whose 256 KiB this
+            // workload never dirties, they were on it only once a sync wrote them back.
+            let hard = [8 << 10, 64 << 10, 1 << 20][rng.random_range(0..3)];
+            let cache = crate::pages::PageCache::without_flusher(crate::pages::Options {
+                background: hard / 2,
+                hard,
+                most: 4 << 20,
+                ..crate::pages::Options::default()
+            });
+            let dir = MemDir::on(crate::mem::MemDisk::serial(), cache);
+            let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+            let changed = Arc::new(Event::new());
+            cell.fast_wal_to(FastWalSink::new(
+                "memory:///fast".into(),
+                0,
+                changed,
+                Arc::new(|| {}),
+                None,
+            ));
+            let mut model = Model::default();
+            let mut epochs = vec![model.clone()];
+            let mut open: Vec<ExtentId> = Vec::new();
+            let mut next = cell.info().unwrap().next_sequence;
+            for step in 0..STEPS {
+                let mut write_new = |model: &mut Model, data: Vec<u8>| {
+                    let extent = ExtentId::new(cell_id.id, next);
+                    next += 1;
+                    model.0.insert(extent, data.clone());
+                    (extent, data)
+                };
+                match rng.random_range(0..12) {
+                    // A new extent, held in the open segment or stored on its own.
+                    0..=3 => {
+                        let (extent, data) = write_new(&mut model, blocks(&mut rng, 8));
+                        cell.write(extent, 0, &data).await.unwrap();
+                        open.push(extent);
+                    }
+                    // More of an extent written since the last commit, past what it holds.
+                    4 if !open.is_empty() => {
+                        let extent = open[rng.random_range(0..open.len())];
+                        let held = model.0[&extent].len();
+                        let data = blocks(&mut rng, 2);
+                        if (held + data.len()) as u64 <= OPTIONS.max_extent {
+                            cell.write(extent, held as u64, &data).await.unwrap();
+                            model.0.get_mut(&extent).unwrap().extend_from_slice(&data);
+                        }
+                    }
+                    5 if !model.0.is_empty() => {
+                        let extents: Vec<_> = model.0.keys().copied().collect();
+                        let extent = extents[rng.random_range(0..extents.len())];
+                        cell.free(extent).unwrap();
+                        model.0.remove(&extent);
+                        open.retain(|open| *open != extent);
+                    }
+                    // A commit, staged for the fast WAL at once or by a flush, setting the root or
+                    // not; or a burst of extents filling segments, and its commit.
+                    6..=9 => {
+                        if rng.random_ratio(1, 3) {
+                            for _ in 0..6 {
+                                let (extent, data) = write_new(&mut model, blocks(&mut rng, 5));
+                                cell.write(extent, 0, &data).await.unwrap();
+                            }
+                        }
+                        let root = rng.random_bool(0.5).then(|| format!("root {round}.{step}"));
+                        if let Some(root) = &root {
+                            model.1 = root.clone().into_bytes();
+                        }
+                        epochs.push(model.clone());
+                        open.clear();
+                        let root = root.as_deref().map(str::as_bytes);
+                        match rng.random_bool(0.5) {
+                            true => cell.commit(root).await.unwrap(),
+                            false => cell.commit_ordered(root).await.unwrap(),
+                        }
+                    }
+                    10 => cell.flush().await.unwrap(),
+                    // The open segment closed between commits, as an uploader has it closed.
+                    _ => {
+                        cell.close_now().await.unwrap();
+                    }
+                }
+                let crashed = dir.crash_corrupting(round << 16 | step);
+                let keys = Opening::new(cell_id).keys;
+                let found = crate::wal::recover_read_only(&crashed, cell_id, None, &keys);
+                framed += found.is_ok_and(|found| !found.segments.is_empty()) as u64;
+                let opened = LocalCell::recover(crashed)
+                    .and_then(|recovering| recovering.open(OPTIONS, Opening::new(cell_id)));
+                let opened = opened.unwrap_or_else(|err| {
+                    panic!("round {round} step {step}: the crashed cache opens not: {err:#}")
+                });
+                let found = contents(&opened).unwrap_or_else(|err| {
+                    panic!("round {round} step {step}: the crashed cache reads not: {err:#}")
+                });
+                assert!(
+                    epochs.contains(&found),
+                    "round {round} step {step}: the crashed cache opened to no commit's contents"
+                );
+                reopened += 1;
+            }
+        }
+        // Most crashes found segments framed, which the workload's commits left in the cache.
+        assert!(framed > reopened / 2, "{framed} of {reopened} crashes found segments framed");
     }
 }

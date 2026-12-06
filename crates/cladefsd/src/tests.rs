@@ -2784,6 +2784,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
                 fast_wal: None,
                 fast_wal_allowed: None,
                 for_promotion: false,
+                without_states: false,
             },
         )
         .await
@@ -5394,6 +5395,21 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         daemon.disk_pool().unwrap().find_cell(their_cell).unwrap().expect("victim cell path");
     control(crate::cells::share_version(daemon, their_path, version.version, true)).unwrap();
     assert_eq!((restored(&same), restored(&other)), (Ok(()), Err(Some(Errno::EEXIST))));
+
+    // Hotbed review 701 #4343: the version's cell shredded by another host, whose word of it this
+    // daemon has not had yet, the version kept open here: a ForkCell of it into a cell of tenant
+    // 2's is refused before its child opens on this host's copy of the version (a local fork,
+    // board 16305), its protocol's check of the head too late for what the child read meanwhile.
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    control(bucket_cell::keys::shred(&*bucket, their_cell)).unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let forked = control(crate::cells::fork_local(
+        daemon,
+        (their_cell, version.version, Some(2)),
+        (&disk, 2),
+        (None, 0, None),
+    ));
+    assert_eq!(forked.map(drop).map_err(|err| err.errno), Err(Errno::EACCES));
     drop(theirs);
 }
 
@@ -5997,6 +6013,45 @@ fn versions_shared_right_after_their_writer_went_use_the_cell_still_closing() {
     );
 }
 
+/// The stack a cell's opening fits in, in a debug build: a quarter of the 2 MiB a runtime thread of
+/// cladefsd's has, on which a VM process's opening runs, its connection's layers above it.
+const OPENING_STACK: usize = 512 << 10;
+
+/// board 16379: a cell's opening, a new cell's making and an existing cell's, runs within
+/// [`OPENING_STACK`] of a thread's stack, so that its futures growing (each held inline is copied,
+/// wrapper by wrapper, onto the stack of what polls it) fails here before it overflows cladefsd's
+/// runtime threads, as it did once a new cell came to be made on its host (board 16305): about 30
+/// tests aborted. And the opening future the daemon's callers wait on is a box's, so that waiting
+/// on it at many places, as a VM process's opening does, costs its caller's stack nothing.
+#[test]
+fn cells_open_within_a_bounded_stack() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process().clone();
+    let path = dir.path().join("store");
+    let waited = crate::cells::open_cell_at(&daemon, &path, None, None);
+    assert!(std::mem::size_of_val(&waited) <= 1024, "{}", std::mem::size_of_val(&waited));
+    drop(waited);
+    let opening = std::thread::Builder::new().stack_size(OPENING_STACK).spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let new = crate::cells::New {
+                capacity: 1 << 24,
+                kind: Kind::Disk,
+                tenant: cladefs_core::host_cell::DEFAULT_TENANT,
+                cell: None,
+                ephemeral: false,
+            };
+            let made = crate::cells::open_cell_at(&daemon, &path, Some(new), None).await?;
+            made.close().await;
+            let opened = crate::cells::open_cell_at(&daemon, &path, None, None).await?;
+            opened.close().await;
+            Ok::<_, Errno>(())
+        })
+    });
+    assert_eq!(opening.unwrap().join().unwrap(), Ok(()));
+}
+
 /// TASK-44.10: a restore, a fork of a version, which commits nothing, failing once its child's
 /// record is made, its cleanup failing with it, leaves nothing at the restore's path, and in the
 /// bucket an orphan, the child's record live (doc-14): a restore there forks anew. Before, it left
@@ -6031,6 +6086,104 @@ fn restores_over_what_a_failed_cleanup_left_fork_anew() {
     assert_eq!((forked, restored.exists()), (Err(Some(Errno::EIO)), false));
     let ours = CellClient::connect_forked(&socket, &restored, version, 0).unwrap();
     assert_eq!(read(&ours, extent, 0, BLOCK), Ok(pattern(4, BLOCK)));
+}
+
+/// Hotbed review 701 #4352: a ForkCell of a version whose child, made on its host, fails as it
+/// opens after its making began leaves no child behind: no directory of it, and no head of it live
+/// in the bucket once its making is done, nothing to pin the version, as no ID was answered.
+/// Before, the child was left, its making going on, its head made, unreachable.
+#[test]
+fn local_forks_failing_as_their_children_open_leave_none() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let socket = serve_tenant_at(dir.path(), 1);
+    let made = CellClient::connect(&socket, "0/0", 1 << 24).unwrap();
+    made.commit(Some(b"root")).unwrap();
+    let version = made.make_version().unwrap();
+    let cell = cladefs_core::CellId { tenant: version.tenant, id: version.cell };
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let fork = || {
+        let forking = crate::cells::fork_local(
+            daemon,
+            (cell, version.version, None),
+            (&disk, version.tenant),
+            (None, 0, None),
+        );
+        control(forking).map(drop).map_err(|err| err.errno)
+    };
+    // The cells of tenant 1 whose heads are live in the bucket, once no making is under way and
+    // the daemon's background work is done.
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let live = || {
+        control(async {
+            daemon.host.local().makings_settled().await;
+            daemon.cleanup_work.done().await;
+            let mut live = std::collections::BTreeSet::new();
+            for meta in bucket_cell::bucket::list(&*bucket, "").await.unwrap() {
+                let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key)
+                else {
+                    continue;
+                };
+                let head = bucket_cell::head::get(&*bucket, cell).await.unwrap();
+                if cell.tenant == 1 && head.is_some_and(|head| !head.deleted()) {
+                    live.insert(cell);
+                }
+            }
+            live
+        })
+    };
+    // The version kept open by a first fork, so that the failure is the child's opening's.
+    assert_eq!(fork(), Ok(()));
+    let tenant_dir = crate::disks::DiskPool::cell_path(&disk, cell).parent().unwrap().to_owned();
+    let cells = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(&tenant_dir).unwrap().map(|entry| entry.unwrap().file_name()).collect()
+    };
+    let (before, heads) = (cells(), live());
+    let failing = fail::FailGuard::new("open_cell::assembling", "1*return").unwrap();
+    assert!(fork().is_err(), "the fork whose child failed to open answered made");
+    drop(failing);
+    assert_eq!(cells(), before, "the failed fork left its child's directory");
+    assert_eq!(live(), heads, "the failed fork left its child's head live");
+    drop(made);
+}
+
+/// Hotbed review 704 #4367: a version of the default tenant's, whose versions fork into any
+/// tenant's cells unshared, kept open here, its cell then shredded by another host whose word of
+/// it this daemon has not had: a ForkCell of it into a cell of another tenant's is refused before
+/// its child opens on this host's copy of the version.
+#[test]
+fn shredded_default_tenant_versions_fork_into_no_other_tenant() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let socket = serve_tenant_at(dir.path(), cladefs_core::host_cell::DEFAULT_TENANT);
+    let made = CellClient::connect(&socket, "0/0", 1 << 24).unwrap();
+    made.commit(Some(b"base")).unwrap();
+    let version = made.make_version().unwrap();
+    let cell = cladefs_core::CellId { tenant: version.tenant, id: version.cell };
+    assert_eq!(cell.tenant, cladefs_core::host_cell::DEFAULT_TENANT);
+    // Named in its cell's head, uploaded: another tenant forks only a version its head names.
+    let path = daemon.disk_pool().unwrap().find_cell(cell).unwrap().expect("the base's path");
+    control(crate::cells::sync(daemon, path)).unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let fork = || {
+        let forking = crate::cells::fork_local(
+            daemon,
+            (cell, version.version, Some(2)),
+            (&disk, 2),
+            (None, 0, None),
+        );
+        control(forking).map(drop).map_err(|err| err.errno)
+    };
+    // Kept open by a fork into tenant 2's cell, as the version is not shredded yet.
+    assert_eq!(fork(), Ok(()));
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    control(bucket_cell::keys::shred(&*bucket, cell)).unwrap();
+    assert_eq!(fork(), Err(Errno::EACCES));
+    drop(made);
 }
 
 /// How many requests of `kind` the daemon has served, as its metrics count them.
@@ -6248,7 +6401,8 @@ fn cells_whose_vm_went_open_again_while_their_uploads_wait() {
     client.commit(None).unwrap();
     wait_uploaded(&path).unwrap();
     // The next segment's upload, held: the bucket out of reach for what the cell has in flight.
-    let segments = format!("cells/{}", bucket_cell::layout::segments(cell_at(&path)));
+    // Its epochs' paths (doc-33, Keys): a cell made at the current gate's segments are under them.
+    let segments = format!("cells/{}", bucket_cell::layout::Paths::epochs(cell_at(&path)));
     gated.hold_next_write(&segments);
     write(&client, 2);
     client.commit_ordered(None).unwrap();
@@ -11661,6 +11815,251 @@ fn board_15620_make_public_and_stat_cancellation_and_held_instance() {
         );
         let final_state = crate::cells::stat(daemon, cell_path).await.unwrap();
         assert!(final_state.public, "completed blocking make_public must have persisted public");
+    });
+}
+
+/// Board 16427: `MakeVersion` (`with_cell_detailed`) and `DeleteCell` (`delete_result` /
+/// `hold_alone_within`) must wait past `CLOSING_WAIT` (10 s) while a going connection finishes its
+/// slow close upload instead of failing `EBUSY`, still abort promptly with `ECONNABORTED` when the
+/// caller disconnects (`until_gone`), and `DeleteCell` must still fail `EBUSY` immediately when a
+/// live non-going writer holds the cell.
+#[cfg(not(madsim))]
+#[test]
+fn board_16427_make_version_and_delete_wait_for_slow_close_and_abort_on_disconnect() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+
+    struct StubWriter {
+        going: bool,
+        cell: Option<Arc<cladefs_core::OpenCell>>,
+    }
+    impl cladefs_core::cell_table::Writer for StubWriter {
+        fn going(&self) -> bool {
+            self.going
+        }
+    }
+    impl crate::cells::CellWriter for StubWriter {
+        fn cell(&self) -> Option<&Arc<cladefs_core::OpenCell>> {
+            self.cell.as_ref()
+        }
+        fn resize(
+            &self,
+            _capacity: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>
+        {
+            Box::pin(async { Err(Errno::EBUSY) })
+        }
+        fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {
+            None
+        }
+    }
+
+    let cell_path = dir.path().join("slow-close");
+    control(async {
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &cell_path,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let key = crate::cells::cell_dir_key(&cell_path);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        // 1. Live non-going writer: `delete_result` fails EBUSY immediately without waiting.
+        let live_writer = Arc::new(StubWriter { going: false, cell: None });
+        let live_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&live_writer) as _;
+        let live_hold = crate::cells::hold_to_write(daemon, &key, live_weak).await.unwrap();
+        let del_busy = crate::cells::delete_result(daemon, cell_path.clone()).await;
+        assert_eq!(
+            del_busy.outcome.unwrap_err().errno,
+            Errno::EBUSY,
+            "DeleteCell must still fail EBUSY immediately for a live non-going writer"
+        );
+        drop(live_hold);
+        drop(live_writer);
+
+        // 2. Going writer holding the cell longer than `CLOSING_WAIT` (10 s): `make_version` must
+        //    keep waiting past `CLOSING_WAIT` and succeed once the close finishes, and a separate
+        //    disconnected caller must abort with `ECONNABORTED`.
+        let going_writer = Arc::new(StubWriter { going: true, cell: None });
+        let going_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&going_writer) as _;
+        let going_hold = crate::cells::hold_to_write(daemon, &key, going_weak).await.unwrap();
+
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel();
+        let cancel_path = cell_path.clone();
+        let cancel_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::make_version(daemon, cancel_path, None).await;
+            let _ = cancel_tx.send(res);
+        });
+        while !daemon.table.is_waited_for(&key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(cancel_call);
+        let aborted = tokio::time::timeout(std::time::Duration::from_secs(5), cancel_rx)
+            .await
+            .expect("make_version did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            aborted.errno,
+            Errno::ECONNABORTED,
+            "board 16427: make_version must abort with ECONNABORTED when caller disconnects"
+        );
+
+        let mut make_fut = Box::pin(crate::cells::make_version(daemon, cell_path.clone(), None));
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut make_fut => panic!("make_version should wait for going writer: {res:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    if daemon.table.is_waited_for(&key) {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::pause();
+        tokio::select! {
+            biased;
+            res = &mut make_fut => panic!("make_version should wait for going writer: {res:?}"),
+            () = tokio::time::sleep(crate::cells::CLOSING_WAIT + std::time::Duration::from_secs(5)) => {}
+        }
+        tokio::time::resume();
+        drop(going_hold);
+        drop(going_writer);
+        let version_id =
+            make_fut.await.expect("make_version should succeed after slow close finishes");
+        assert!(version_id > 0);
+
+        // 3. Going writer holding the cell longer than `CLOSING_WAIT` (10 s): `delete_result` must
+        //    abort with `ECONNABORTED` if caller disconnects, and otherwise wait past
+        //    `CLOSING_WAIT` and delete cleanly once the going close finishes.
+        let going_writer2 = Arc::new(StubWriter { going: true, cell: None });
+        let going_weak2: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&going_writer2) as _;
+        let going_hold2 = crate::cells::hold_to_write(daemon, &key, going_weak2).await.unwrap();
+
+        let (del_cancel_tx, del_cancel_rx) = futures::channel::oneshot::channel();
+        let del_cancel_path = cell_path.clone();
+        let del_cancel_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, del_cancel_path).await;
+            let _ = del_cancel_tx.send(res.outcome);
+        });
+        while !daemon.table.is_waited_for(&key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(del_cancel_call);
+        let del_aborted = tokio::time::timeout(std::time::Duration::from_secs(5), del_cancel_rx)
+            .await
+            .expect("delete_result did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            del_aborted.errno,
+            Errno::ECONNABORTED,
+            "board 16427: delete_result must abort with ECONNABORTED when caller disconnects"
+        );
+
+        let mut del_fut = Box::pin(crate::cells::delete_result(daemon, cell_path.clone()));
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut del_fut => panic!("delete_result should wait for going writer: {:?}", res.outcome),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    if daemon.table.is_waited_for(&key) {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::pause();
+        tokio::select! {
+            biased;
+            res = &mut del_fut => panic!("delete_result should wait for going writer: {:?}", res.outcome),
+            () = tokio::time::sleep(crate::cells::CLOSING_WAIT + std::time::Duration::from_secs(5)) => {}
+        }
+        tokio::time::resume();
+        drop(going_hold2);
+        drop(going_writer2);
+        let deleted = del_fut.await;
+        assert!(
+            deleted.outcome.is_ok(),
+            "delete_result should succeed after slow close finishes: {:?}",
+            deleted.outcome
+        );
+        assert!(!cell_path.exists(), "deleted cell directory must be removed");
+
+        // 4. Review 765 Finding #5: two concurrent ephemeral `delete_result` calls while a going
+        //    writer holds the cell — the first acquires `migration::target::taking_cancelable` and
+        //    parks on `hold_alone_within`, while the second queues on `taking_cancelable` and must
+        //    abort immediately with `ECONNABORTED` when its caller disconnects.
+        let eph_path = dir.path().join("slow-close-ephemeral");
+        cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &eph_path,
+            4 << 20,
+            0,
+            Kind::Disk,
+            &keeping,
+        )
+        .await
+        .unwrap();
+        let eph_key = crate::cells::cell_dir_key(&eph_path);
+        let eph_writer = Arc::new(StubWriter { going: true, cell: None });
+        let eph_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&eph_writer) as _;
+        let eph_hold = crate::cells::hold_to_write(daemon, &eph_key, eph_weak).await.unwrap();
+
+        let (first_tx, first_rx) = futures::channel::oneshot::channel();
+        let first_path = eph_path.clone();
+        let _first_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, first_path).await;
+            let _ = first_tx.send(res.outcome);
+        });
+        while !daemon.table.is_waited_for(&eph_key) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // First delete now holds `taking(child)` and is parked on `hold_alone_within`. Start a
+        // second delete that queues on `taking_cancelable(child)` and disconnect its caller.
+        let (second_tx, second_rx) = futures::channel::oneshot::channel();
+        let second_path = eph_path.clone();
+        let second_call = cladefs_core::caller::detached(async move {
+            let res = crate::cells::delete_result(daemon, second_path).await;
+            let _ = second_tx.send(res.outcome);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        drop(second_call);
+        let second_aborted = tokio::time::timeout(std::time::Duration::from_secs(5), second_rx)
+            .await
+            .expect("queued ephemeral delete did not abort after caller disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            second_aborted.errno,
+            Errno::ECONNABORTED,
+            "review 765: queued ephemeral delete waiting on taking() must abort with ECONNABORTED"
+        );
+        drop(eph_hold);
+        drop(eph_writer);
+        let first_outcome = tokio::time::timeout(std::time::Duration::from_secs(10), first_rx)
+            .await
+            .expect("first ephemeral delete did not finish after close released")
+            .unwrap();
+        assert!(
+            first_outcome.is_ok(),
+            "first ephemeral delete should succeed: {first_outcome:?}"
+        );
+        assert!(!eph_path.exists(), "deleted ephemeral cell directory must be removed");
     });
 }
 

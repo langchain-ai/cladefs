@@ -140,6 +140,24 @@ pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bo
     .await
 }
 
+/// cladefs: creates `cell`'s head `head` in its final form, already taken by its first writer
+/// (board 16305, doc-33 "Cells made off the bucket path"): one create of a new key, which no bucket
+/// spaces as it spaces a key's rewrites, and its own write landed though its answer was lost is
+/// its own ([`bucket::create`]). A head there already, another's, is [`Error::IdTaken`]. Returns
+/// the head as held, which its writer's next swap is conditional on.
+#[cfg(feature = "full")]
+pub async fn create_taken(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Head,
+) -> Result<head::Held, Error> {
+    head::birth(bucket, cell, head).await.map_err(|unwritten| match unwritten {
+        head::Unwritten::Changed => Error::IdTaken(cell),
+        head::Unwritten::Refused(refused) => refused.into(),
+        head::Unwritten::FormatGated(err) => err,
+    })
+}
+
 /// cladefs: creates `child` as a fork of `origin` (`parent`'s `version` at segment `at` / `epoch`)
 /// using pre-built `keks`, `deks`, `inherited` DEKs, and `kind` (for `wasm-client` browser/Worker
 /// callers that wrap keys via a remote KMS proxy; board 15939, review 514 #3254).
@@ -189,8 +207,10 @@ pub async fn create_fork_head(
         Ok(())
     };
 
+    // cladefs: read trusted (doc-33, Readers): of a parent of 39, a late state of a writer taken
+    // over, never counted, may name a version or a share its cell no longer has (review 706).
     if crosses {
-        let parent = head::get(bucket, origin.parent).await?;
+        let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
         check_parent(parent.as_ref())?;
     }
 
@@ -240,10 +260,15 @@ pub async fn create_fork_head(
     // Re-read parent head AFTER the reference is durable to linearize with concurrent
     // drop_versions / unshare / delete / shred (or abandon cleanly if reference creation itself
     // failed so `child` is never left stranded in `Made::Forking`; review 522 #3343).
+    // cladefs: and the keys its epochs have, which the child's record names (doc-33, Keys).
+    let mut origin_paths = None;
     let refused = match ref_err {
         Some(err) => Some(err),
-        None => match head::get(bucket, origin.parent).await {
-            Ok(parent) => check_parent(parent.as_ref()).err(),
+        None => match crate::states::trusted_waiting(bucket, origin.parent).await {
+            Ok(parent) => {
+                origin_paths = parent.as_ref().map(|parent| parent.paths);
+                check_parent(parent.as_ref()).err()
+            }
             Err(err) => Some(err),
         },
     };
@@ -272,6 +297,7 @@ pub async fn create_fork_head(
         Some(h) if h.deleted() => Err(Error::Deleted),
         Some(mut h) if h.forking().is_some() => {
             h.made = Made::Clone(origin);
+            h.origin_paths = origin_paths;
             Ok(Step::Write(h, ()))
         }
         Some(_) => Ok(Step::Stop(())),
@@ -700,17 +726,22 @@ mod full_ops {
         if check_decommissioned().await? {
             return Err(Error::Decommissioned(incarnation));
         }
+        // cladefs: and the keys its parent's epochs have, which the child's record names (doc-33,
+        // Keys).
+        let mut origin_paths = None;
         if let Some(origin) = origin
             && let Some(parent) = head::get(bucket, origin.parent).await?
-            && parent.shredded
         {
-            return Err(crate::keys::shredded(origin.parent));
+            if parent.shredded {
+                return Err(crate::keys::shredded(origin.parent));
+            }
+            origin_paths = Some(parent.paths);
         }
         let made = match origin {
             Some(origin) => Made::Clone(origin),
             None => Made::Root,
         };
-        let mut head = Head::of(made, keys.owner);
+        let mut head = Head { origin_paths, ..Head::of(made, keys.owner) };
         head.promoting = Some(incarnation);
         head.kind = Some(kind);
         head.keks.extend(keys.kek.clone());
@@ -1117,10 +1148,163 @@ mod full_ops {
         child: CellId,
         version: u64,
         origin: Origin,
-        (owner, mut inheriting): (u64, Option<&mut crate::keys::Inheriting>),
+        (owner, inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
+        let made = match rules().forks_pending {
+            true => Made::Forking { origin, version },
+            false => Made::Clone(origin),
+        };
+        let head = Head::of(made, owner);
+        let forking = (child, version, origin, head);
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create)
+            .await
+            .map(drop)
+    }
+
+    /// cladefs: a local fork's protocol (board 16305, doc-33 "Cells made off the bucket path", the
+    /// spec's `"localFork"`), run in the background of the child's writer, which opened at once on
+    /// the version's state as its host holds it: as [`fork_version_keyed_with`], the child's head
+    /// `head` created being made ([`Made::Forking`]) and already claimed by that writer (its epoch,
+    /// holder, token and kind, and the keys [`crate::keys::Inheriting`] gave), then its reference
+    /// to its origin, then the version read again after the reference, then the fork made, a clone,
+    /// the claim kept through the make. Returns the head as that last write left it, held, which
+    /// the child's writer goes on from with no taking; nothing of the child is uploaded before
+    /// (the spec's `recordBeforeUpload`).
+    ///
+    /// cladefs: a head found there of another claim ([`Error::Fenced`]), whose fork this one made
+    /// if it was being made still: of a child made at the Fast WAL level, a taker's going by its
+    /// zonal made record ([`claim_made`], board 16393); the maker can't tell it from a create of its
+    /// own whose answer was lost, and is fenced either way.
+    pub async fn fork_claimed(
+        bucket: &impl Bucket,
+        (child, version, origin): (CellId, u64, Origin),
+        head: Head,
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+    ) -> Result<head::Held, Error> {
+        if head.forking() != Some(version) || head.epoch == 0 {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: a local fork's head is created being made, claimed"
+            )));
+        }
+        let claim = (head.epoch, head.holder);
+        let forking = (child, version, origin, head);
+        let left =
+            fork_version_from(bucket, forking, None, keys, checkpoint, Start::Create).await?;
+        let held = left.into_held()?.ok_or(Error::NoCell)?;
+        match (held.head.epoch, held.head.holder) == claim {
+            true => Ok(held),
+            false => Err(Error::Fenced),
+        }
+    }
+
+    /// cladefs: claims `cell`, which has no cold record, as its zonal made record `made` says it was
+    /// made, its WAL `wal` (doc-33, "Cells made off the bucket path"; [`head::claim_made`]). Of a
+    /// fork's child being made (ForkCell at the Fast WAL level, board 16393; specs/fast-wal's
+    /// `takeMadeFork`), the fork is made first, as its maker would make it ([`fork_claimed`], the
+    /// keys of its parent's from `keys`), the record created being made and claimed by this taker:
+    /// no writer serves a child its fork's failure would give up. None if a record is there, the
+    /// maker's or another taker's, whose fork this claim made if it was being made still, which a
+    /// [`head::take`] then claims as any. A fork that can't be made (its version dropped) gives its
+    /// child up ([`give_up_fork`]), and fails.
+    #[cfg(feature = "full")]
+    pub async fn claim_made(
+        bucket: &impl Bucket,
+        cell: CellId,
+        made: Head,
+        taking: &head::Taking,
+        wal: layout::ActiveWal,
+        keys: Parents<'_>,
+    ) -> Result<Option<head::Held>, Error> {
+        let (Some(version), Some(origin)) = (made.forking(), made.origin()) else {
+            return head::claim_made(bucket, cell, made, taking, wal).await;
+        };
+        let owner = made.owner;
+        let (next, opening) = head::made_claim(bucket, cell, made, taking, wal).await?;
+        let claimed = (taking.holder, taking.token);
+        let hint = CheckpointHint::Ensure;
+        match fork_claimed(bucket, (cell, version, origin), next, keys, hint).await {
+            Ok(held) => Ok(Some(held.opening(opening))),
+            Err(Error::Fenced) => Ok(None),
+            Err(err) if fork_unmakeable(&err) => {
+                give_up_fork(bucket, cell, owner, version, claimed).await?;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// cladefs: makes the fork of `cell`, a fork's child being made whose record `found` read, of
+    /// another's claim (its maker's or a taker's, lost before its fork was made): as that claim's
+    /// would ([`fork_claimed`]), the claim kept, so that a take of the cell goes on from it as any
+    /// (specs/fast-wal's `takeMadeFork`, board 16393). A fork that can't be made (its version
+    /// dropped) gives the child up ([`give_up_fork`], as `holder`), and fails.
+    pub async fn resume_fork(
+        bucket: &impl Bucket,
+        cell: CellId,
+        found: Read,
+        keys: Parents<'_>,
+        holder: u64,
+    ) -> Result<(), Error> {
+        let head = found.head()?.ok_or(Error::NoCell)?;
+        let (Some(version), Some(origin)) = (head.forking(), head.origin()) else {
+            return Ok(());
+        };
+        let (owner, token) = (head.owner, head.token);
+        let forking = (cell, version, origin, head);
+        let hint = CheckpointHint::Ensure;
+        match fork_version_from(bucket, forking, None, keys, hint, Start::Found(found)).await {
+            Ok(_) => Ok(()),
+            Err(err) if fork_unmakeable(&err) => {
+                give_up_fork(bucket, cell, owner, version, (holder, token)).await?;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left
+    /// it, raised to `token`, its claim kept (board 16305, doc-33: PlaceCell sets the token the
+    /// cell's head is created or next claimed with): for a cell made here, placed again before its
+    /// head's making was done, so that the head carries the later placement's token before anything
+    /// of the cell is uploaded, and no taker of a lower token claims it. One conditional write,
+    /// none if the head carries the token already; [`Error::Fenced`] if another's taking came
+    /// since, [`Error::Deleted`] once deleted. Returns the head as held after.
+    pub async fn raise_token(
+        bucket: &impl Bucket,
+        cell: CellId,
+        held: head::Held,
+        token: u64,
+    ) -> Result<head::Held, Error> {
+        let (epoch, holder) = (held.head.epoch, held.head.holder);
+        let start = Start::Found(held.read());
+        let (_, left) = change_leaving(bucket, cell, start, |found| match found {
+            Some(found) if found.deleted() => Err(Error::Deleted),
+            Some(found) if found.epoch == epoch && found.holder == holder => match found.token {
+                claimed if claimed >= token => Ok(Step::Stop(())),
+                _ => Ok(Step::Write(Head { token, ..found }, ())),
+            },
+            _ => Err(Error::Fenced),
+        })
+        .await?;
+        left.into_held()?.ok_or(Error::NoCell)
+    }
+
+    /// [`fork_version_keyed_with`] of `head`, the child's head as created, given its keys by
+    /// `inheriting` if any: returns the child's head as the fork left it. The child's head created
+    /// from `start` ([`Start::Create`]), or gone on from as a read of it found it
+    /// ([`resume_fork`]).
+    async fn fork_version_from(
+        bucket: &impl Bucket,
+        (child, version, origin, mut head): (CellId, u64, Origin, Head),
+        mut inheriting: Option<&mut crate::keys::Inheriting>,
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+        start: Start<Read>,
+    ) -> Result<Read, Error> {
+        let owner = head.owner;
         failpoint!("version::record");
         // cladefs: BUGGIFY (board 14567, doc-24): the record made long after its caller looked the
         // version up, as a slow network or a paused process makes it, so that the version is
@@ -1137,7 +1321,9 @@ mod full_ops {
         // re-checks after the head and reference land.
         let crosses = layout::crosses(origin.parent, child.tenant);
         if crosses {
-            let parent = head::get(bucket, origin.parent).await?;
+            // cladefs: a trusted read (doc-33): a late share of a writer taken over, never
+            // counted, authorises no child of another tenant's.
+            let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
             if parent.as_ref().is_some_and(|head| head.shredded) {
                 return Err(crate::keys::shredded(origin.parent));
             }
@@ -1155,11 +1341,6 @@ mod full_ops {
         check_fork_root_storage(bucket, child, version, origin, keys, checkpoint).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
-        let made = match rules().forks_pending {
-            true => Made::Forking { origin, version },
-            false => Made::Clone(origin),
-        };
-        let mut head = Head::of(made, owner);
         if let Some(inheriting) = &inheriting {
             let given = inheriting.spend()?;
             head.keks.extend(given.kek);
@@ -1178,7 +1359,7 @@ mod full_ops {
         // The KEKs of the child's head as the fork leaves it: its own write's, or, resumed, an
         // earlier attempt's, made under another KEK of the pool's (board 14773).
         let mut left_keks = Vec::new();
-        let making = change_leaving(bucket, child, Start::Create, |found| match found {
+        let making = change_leaving(bucket, child, start, |found| match found {
             None => {
                 left_keks.clone_from(&head.keks);
                 Ok(Step::Write(head.clone(), true))
@@ -1206,6 +1387,7 @@ mod full_ops {
         if let Some(inheriting) = inheriting.as_deref_mut() {
             inheriting.left(&left_keks);
         }
+        let mut left = left;
         if making {
             failpoint!("version::recorded");
             if refers && !refers_first {
@@ -1213,13 +1395,14 @@ mod full_ops {
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
-            finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint).await?;
+            left = finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint)
+                .await?;
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
             refer(bucket, origin, child, owner).await?;
         }
-        Ok(())
+        Ok(left)
     }
 
     /// Refuses forks whose inherited `root` requires a higher `storage` ratchet version than
@@ -1253,7 +1436,7 @@ mod full_ops {
             return Ok(());
         }
         let classify_lost = async |lost: Error| -> Error {
-            match head::get(bucket, origin.parent).await {
+            match crate::states::trusted_waiting(bucket, origin.parent).await {
                 Ok(Some(head)) if head.shredded => crate::keys::shredded(origin.parent),
                 Ok(head) => {
                     let named = head
@@ -1301,13 +1484,15 @@ mod full_ops {
         start: Start<Read>,
         referred: Option<Referred>,
         checkpoint: CheckpointHint<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Read, Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
         let crosses = layout::crosses(cell, child.tenant);
         let mut parent_head = None;
         if rules().forks_check_versions || crosses {
-            let head = head::get(bucket, cell).await?;
+            // cladefs: a trusted read (doc-33): the version named by the cell's history, not by a
+            // late state of a writer taken over.
+            let head = crate::states::trusted_waiting(bucket, cell).await?;
             // cladefs: a shredded cell's versions can never be forked into new cells, even on a host
             // that was never told of the shred (TASK-545, board 2486, board 2704).
             if head.as_ref().is_some_and(|head| head.shredded) {
@@ -1353,7 +1538,7 @@ mod full_ops {
                 Err(lost @ Error::Lost(_)) => {
                     let given_up =
                         head::get(bucket, child).await?.is_none_or(|head| head.deleted());
-                    let parent = head::get(bucket, cell).await?;
+                    let parent = crate::states::trusted_waiting(bucket, cell).await?;
                     let named = parent.as_ref().and_then(|head| head.version(version)).is_some();
                     return Err(if given_up && !named { Error::Deleted } else { lost });
                 }
@@ -1361,13 +1546,19 @@ mod full_ops {
             }
         }
         failpoint!("version::checked");
+        // cladefs: the keys its parent's record gives its epochs, as read for the version, which
+        // the child's names, so that its recovery reads nothing of its parent's but the version's
+        // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
+        // recovery tries either layout's key.
+        let origin_paths = parent_head.as_ref().map(|head| head.paths);
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
-        let (made, _) = change_leaving(bucket, child, start, |found| match found {
+        let (made, left) = change_leaving(bucket, child, start, |found| match found {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
-                Ok(Step::Write(Head { made: Made::Clone(origin), ..found }, true))
+                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),
         })
@@ -1375,7 +1566,7 @@ mod full_ops {
         if made {
             failpoint!("version::made");
         }
-        Ok(())
+        Ok(left)
     }
     /// Transfers ownership of an existing unpromoted ephemeral-promotion head (`!deleted() &&
     /// end == 0 && promoting.is_some()`) to `new_incarnation` during live migration hand-over
@@ -1404,11 +1595,11 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral,
-    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
-    has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at, transfer_promotion,
-    unrefer_ephemeral, unrefer_ephemeral_tracked,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, claim_made, decommission,
+    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
+    fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    has_ephemeral_reference, promote_ephemeral, raise_token, refer_ephemeral, referenced_at,
+    resume_fork, transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1492,6 +1683,68 @@ fn ended(mut head: Head, holder: u64) -> Head {
     }
 }
 
+/// cladefs: completes the making of `cell`, made at a fast WAL level, as its maker would (doc-33,
+/// "Collector and readers"; the user's decision, 2026-12-06; specs/fast-wal's `madeCompleted`,
+/// board 16393): `made` the bytes of its zonal made record ([`layout::made`]), found in the zonal
+/// bucket at `url`, whose per-cell WAL of the maker's epoch is the cell's. Its cold record created
+/// of those bytes, create-if-absent; then, the record its maker's taking still, its fork made if it
+/// is a fork's child, its maker's first state, naming that WAL at the level it was made at,
+/// create-if-absent. Safe though its maker lives: its create finds the record, its own bytes or
+/// another's, and it goes on or is fenced as by a take, and a state there is the one it writes.
+/// Returns whether the made record may go: a state of the cell exists, or the cell is deleted
+/// (`madeKeptForState`). A fork's child whose fork no one made yet keeps it, for its taker to make
+/// the fork (`takeMadeFork`) or the collector to give it up; a take mid-way, for its taker's state.
+#[cfg(feature = "full")]
+pub async fn complete_made(
+    bucket: &impl Bucket,
+    cell: CellId,
+    made: &[u8],
+    url: &str,
+) -> Result<bool, Error> {
+    let record = layout::Record::decode(cell, made)?;
+    let layout::Joined::Head(maker) = Head::joined(cell, record, None)? else {
+        return Err(Error::Corrupt(format!("{cell}: its zonal made record past itself")));
+    };
+    if maker.deleted() || maker.opened != Some(maker.epoch) {
+        return Err(Error::Corrupt(format!(
+            "{cell}'s zonal made record: opened {:?} at epoch {}",
+            maker.opened, maker.epoch
+        )));
+    }
+    let storage = bucket.storage_for(cell).await?;
+    if storage < layout::STORAGE_EPOCH_STATES {
+        return Err(Error::FormatGated {
+            family: "storage",
+            needed: layout::STORAGE_EPOCH_STATES,
+            gated: storage,
+        });
+    }
+    let mut found = head::get(bucket, cell).await?;
+    if found.is_none() {
+        // Created, or found there: its maker's, a taker's, or a deleted one's.
+        bucket::create(bucket, &layout::head(cell), made.to_vec()).await?;
+        found = head::get(bucket, cell).await?;
+    }
+    // Created, then gone: a cell deleted and removed whole, which its collector does only once its
+    // zonal made records are gone, as this one is to go.
+    let Some(head) = found else { return Ok(true) };
+    if head.deleted() || head.state.is_some() || head.legacy.is_some() {
+        return Ok(true);
+    }
+    let maker_taking =
+        (head.epoch, head.holder, head.owner) == (maker.epoch, maker.holder, maker.owner);
+    if !maker_taking || head.forking().is_some() || head.shredded {
+        return Ok(false);
+    }
+    let active = layout::ActiveWal { epoch: maker.epoch, bucket: url.to_owned(), shared: None };
+    let fast_wal = Some(layout::FastWal { fsync: head.made_level(), active: Some(active) });
+    let state = layout::EpochState::of(&Head { fast_wal, ..head }, maker.epoch, 0);
+    // A state there already, the maker's, landed since the record was read: the one it writes.
+    let key = layout::state(cell, maker.epoch, 0);
+    bucket::create(bucket, &key, state.encode()).await?;
+    Ok(true)
+}
+
 /// Deletes `cell`, as `holder`, of the placement whose fencing token is `token`: one swap of its
 /// head to its final epoch, which no writer takes again, the one it has stopping at its next swap,
 /// and the collector reclaims what no other cell inherited from it. Deleting it again does
@@ -1507,7 +1760,24 @@ pub async fn delete(
     holder: u64,
     token: u64,
 ) -> Result<(), Error> {
-    delete_if(bucket, cell, (holder, token), holder, |_| true).await.map(drop)
+    let none = ended(Head::of(Made::Own, holder), holder);
+    delete_if(bucket, cell, (holder, token), none, |_| true).await.map(drop)
+}
+
+/// cladefs: deletes `cell`, made on its host as `made` plans its record, as [`delete`] does, but a
+/// cell with no record, its making not done or failed, gets `made`'s, ended (board 16492): of a
+/// cell made at a fast WAL level, it names that level, with no state, so that its collector keeps
+/// it while its zonal made record may be in a zonal bucket still, which a taker would make the cell
+/// again by, finding no record ([`layout::Head::unstated_level`]; specs/fast-wal's `ForgetMade`).
+#[cfg(feature = "full")]
+pub async fn delete_as_made(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (holder, token): (u64, u64),
+    made: &Head,
+) -> Result<(), Error> {
+    let none = ended(made.clone(), holder);
+    delete_if(bucket, cell, (holder, token), none, |_| true).await.map(drop)
 }
 
 /// cladefs: operator force-deletion of `cell` (used by `cladefs-gc --delete-cell`, board 15127,
@@ -1610,17 +1880,16 @@ pub async fn delete_existing(
 }
 
 /// Deletes `cell` as [`delete`] does, if `ours` says its head is one to delete, one with none
-/// getting a head of `owner`'s: returns whether it is deleted, now or before, whoever's; `false`
-/// for a head left as it is.
+/// getting `none`, ended: returns whether it is deleted, now or before, whoever's; `false` for a
+/// head left as it is.
 #[cfg(feature = "full")]
 async fn delete_if(
     bucket: &impl Bucket,
     cell: CellId,
     (holder, token): (u64, u64),
-    owner: u64,
+    none: Head,
     ours: impl Fn(&Head) -> bool,
 ) -> Result<bool, Error> {
-    let none = ended(Head::of(Made::Own, owner), holder);
     let deleted = change(bucket, cell, Start::Read, |found| match found {
         None => Ok(Step::Write(none.clone(), true)),
         Some(found) if found.deleted() => Ok(Step::Stop(true)),
@@ -1648,12 +1917,46 @@ pub async fn delete_fork(
     (holder, token): (u64, u64),
 ) -> Result<bool, Error> {
     let ours = |found: &Head| found.is_child_of(owner);
-    delete_if(bucket, child, (holder, token), owner, ours).await
+    let none = ended(Head::of(Made::Own, owner), holder);
+    delete_if(bucket, child, (holder, token), none, ours).await
+}
+
+/// cladefs: gives up `child`, the child of a fork of `version` whose fork failed (board 16393;
+/// specs/fast-wal's `giveUpUnmadeOnly`), as [`delete_fork`] deletes it, but only while its record
+/// is still being made of that version, or there is none: a fork made since, by another (a taker
+/// going by its zonal made record, which may serve it), is left as it is, though the check that
+/// failed read the record being made before. Returns whether the child is gone.
+#[cfg(feature = "full")]
+pub async fn give_up_fork(
+    bucket: &impl Bucket,
+    child: CellId,
+    owner: u64,
+    version: u64,
+    (holder, token): (u64, u64),
+) -> Result<bool, Error> {
+    let ours = |found: &Head| found.is_child_of(owner) && found.forking() == Some(version);
+    let none = ended(Head::of(Made::Own, owner), holder);
+    delete_if(bucket, child, (holder, token), none, ours).await
+}
+
+/// cladefs: whether a fork's protocol failing with `err` can never make it, its child to be given
+/// up ([`give_up_fork`]): its version dropped or its child deleted, not shared with the child's
+/// tenant, its root past the bucket's storage ratchet, the child's ID another cell's. Any other
+/// failure (the bucket's refusal, a KMS's, a fence) may pass, a later attempt making it: a child
+/// made at the Fast WAL level, told made, is left for its taker or the sweep (board 16393).
+#[cfg(feature = "full")]
+pub fn fork_unmakeable(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Deleted | Error::NotShared(_) | Error::FormatGated { .. } | Error::IdTaken(_)
+    )
 }
 
 #[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
     use crate::testing::{Direct, SimBucket};
     use futures::executor::block_on;
@@ -1717,7 +2020,11 @@ mod tests {
         let cut = NewVersion { id: 0xa, keep_last: None };
         let batch = SegmentBuilder::from(Commit { tag: 1, ..Commit::default() });
         let at = writer
-            .add_segment(batch.cut(cut, &mut writer.chain()).frame(writer.keys().encrypting()))
+            .add_segment(
+                batch
+                    .cut(cut, &mut writer.chain())
+                    .frame_as(writer.keys().encrypting(), writer.framing()),
+            )
             .unwrap();
         block_on(writer.upload(at)).unwrap();
         block_on(writer.acknowledge()).unwrap();
@@ -1728,7 +2035,7 @@ mod tests {
             block_on(fork_version(&*bucket, child, id, origin, child.id, Parents::Kms(&kms, None)))
         };
         let record = |cell| read(&*bucket, cell);
-        let checkpoint = layout::checkpoint(cell, at, writer.epoch());
+        let checkpoint = writer.paths().checkpoint(cell, at, writer.epoch());
         let checkpointed = || block_on(bucket::get(&*bucket, &checkpoint)).unwrap().is_some();
 
         assert_eq!(restore(celled(1, 3), 0xb), Err(Error::Deleted), "no such version");
@@ -1798,6 +2105,92 @@ mod tests {
         }
     }
 
+    /// cladefs: board 16393 (specs/fast-wal's `takeMadeFork`, `giveUpUnmadeOnly`): a fork's child
+    /// made at the Fast WAL level, its record being made named by its zonal made record, its maker
+    /// lost before or during its fork's protocol. A taker finding no cold record makes the fork
+    /// itself, its record at its own epoch, and the maker, late, finds it another's: fenced, its
+    /// give-up after a check gone stale leaving the made fork as it is. A taker finding the maker's
+    /// record being made makes the maker's fork, its claim kept, and another claim finds it there.
+    /// A fork whose version was dropped first can't be made: the claim gives the child up.
+    #[test]
+    fn takers_make_the_forks_of_children_made_zonally() {
+        use crate::testing::{VERSION, ratchet_at, versioned};
+        let kms = crate::keys::testing::host_kms();
+        let parents = || Parents::Kms(&kms, None);
+        let (owner, child) = (0x77, test_cell(2));
+        let wal = || layout::ActiveWal { epoch: 1, bucket: "memory:///fast".into(), shared: None };
+        // What the maker planned, claimed at epoch 1 by holder 10: what its zonal record holds.
+        let planned = |origin| Head {
+            epoch: 1,
+            holder: 10,
+            token: 1,
+            opened: Some(1),
+            fast_wal: Some(layout::FastWal { fsync: layout::Fsync::FastWal, active: Some(wal()) }),
+            ..Head::of(Made::Forking { origin, version: VERSION }, owner)
+        };
+        let taking = |holder| head::Taking { holder, token: 2, ..head::Taking::default() };
+        let referred = |bucket: &Direct, origin: Origin| {
+            let reference = layout::reference(origin.parent, origin.at, child);
+            block_on(crate::bucket::get(bucket, &reference)).unwrap().is_some()
+        };
+        for round in ["no record", "the maker's record being made", "version dropped"] {
+            let ratchet = ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = std::sync::Arc::new(Direct(SimBucket::new().with_ratchet(ratchet)));
+            let (writer, origin) = block_on(versioned(&bucket, test_cell(1), Vec::new()));
+            match round {
+                "no record" => {
+                    let taker = taking(20);
+                    let claim =
+                        claim_made(&*bucket, child, planned(origin), &taker, wal(), parents());
+                    let held = block_on(claim).unwrap().expect("no record there: the claim's");
+                    let made = (held.head.made, held.head.epoch, held.head.holder);
+                    assert_eq!(made, (Made::Clone(origin), 2, 20), "{round}: made, the taker's");
+                    let opening =
+                        held.opening.as_ref().and_then(|opening| opening.made_wal.clone());
+                    assert_eq!(opening, Some(wal()), "{round}: opened from the maker's WAL");
+                    assert!(referred(&bucket, origin), "{round}: its reference stands");
+                    // The maker, late: its fork found made, another's claim.
+                    let hint = CheckpointHint::Ensure;
+                    let forking = (child, VERSION, origin);
+                    let late = fork_claimed(&*bucket, forking, planned(origin), parents(), hint);
+                    assert!(matches!(block_on(late), Err(Error::Fenced)), "{round}");
+                    // A check of the version gone stale (dropped since the taker made the fork),
+                    // of the taker's placement, whose token fences nothing: its give-up leaves the
+                    // made fork.
+                    block_on(writer.drop_versions(&BTreeSet::from([VERSION]))).unwrap();
+                    let given_up = give_up_fork(&*bucket, child, owner, VERSION, (30, 2));
+                    assert_eq!(block_on(given_up), Ok(false), "{round}");
+                    let left = read(&*bucket, child).map(|head| (head.made, head.epoch));
+                    assert_eq!(left, Some((Made::Clone(origin), 2)), "{round}: left made");
+                }
+                "the maker's record being made" => {
+                    // Its record created, claimed, being made; its protocol lost after.
+                    block_on(head::birth(&*bucket, child, planned(origin))).unwrap();
+                    let found = block_on(head::read(&*bucket, child)).unwrap();
+                    block_on(resume_fork(&*bucket, child, found, parents(), 20)).unwrap();
+                    let made =
+                        read(&*bucket, child).map(|head| (head.made, head.epoch, head.holder));
+                    assert_eq!(made, Some((Made::Clone(origin), 1, 10)), "{round}: claim kept");
+                    assert!(referred(&bucket, origin), "{round}: its reference stands");
+                    // A claim going by the zonal record finds the record there: taken as any.
+                    let taker = taking(30);
+                    let claim =
+                        claim_made(&*bucket, child, planned(origin), &taker, wal(), parents());
+                    assert!(block_on(claim).unwrap().is_none(), "{round}");
+                }
+                _ => {
+                    block_on(writer.drop_versions(&BTreeSet::from([VERSION]))).unwrap();
+                    let taker = taking(20);
+                    let claim =
+                        claim_made(&*bucket, child, planned(origin), &taker, wal(), parents());
+                    assert!(matches!(block_on(claim), Err(Error::Deleted)), "{round}");
+                    let left = read(&*bucket, child).map(|head| head.deleted());
+                    assert_eq!(left, Some(true), "{round}: the child given up");
+                }
+            }
+        }
+    }
+
     /// A cell deleted is taken no more: one with a head, ended, keeping what it was made as; one
     /// with none, given a head deleted from the first, of the deletion's owner, its holder's, which
     /// no other's is. A deletion of a cell a later placement took, of a higher token, is refused.
@@ -1811,8 +2204,21 @@ mod tests {
         assert_eq!((ended.epoch, ended.made, ended.owner), (Head::FINAL, Made::Root, 0x33));
         assert!(matches!(take(&bucket, test_cell(3), 3), Err(Error::Deleted)));
         block_on(delete(&bucket, test_cell(4), 2, 0)).unwrap();
-        let deleted =
-            Head { epoch: Head::FINAL, holder: 2, token: u64::MAX, ..Head::of(Made::Own, 2) };
+        // Of the format its bucket's gate writes: a record of 39 once ratcheted, 38 before
+        // (board 16382).
+        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let paths = match format >= 39 {
+            true => layout::Paths::NEW,
+            false => layout::Paths::FLAT,
+        };
+        let deleted = Head {
+            format,
+            paths,
+            epoch: Head::FINAL,
+            holder: 2,
+            token: u64::MAX,
+            ..Head::of(Made::Own, 2)
+        };
         assert_eq!(read(&bucket, test_cell(4)), Some(deleted));
         let taking = head::Taking { holder: 5, token: 7, ..head::Taking::default() };
         block_on(create(&bucket, test_cell(5), 0x55)).unwrap();
@@ -1963,7 +2369,7 @@ mod tests {
             });
             let objects = batch
                 .cut(NewVersion { id: 0x10, keep_last: None }, &mut pwriter.chain())
-                .frame(pwriter.keys().encrypting());
+                .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let seg = pwriter.add_segment(objects).unwrap();
             pwriter.upload(seg).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -2032,7 +2438,7 @@ mod tests {
                 vec![(c_ext1, b"own-1".to_vec()), (c_precopied_freed, b"gone".to_vec())],
                 &mut chain,
             )
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let s0 = cwriter.add_segment(seg0).unwrap();
             cwriter.upload(s0).await.unwrap();
             // Head has not advanced yet while commit is continued.
@@ -2048,7 +2454,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain)
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let s1 = cwriter.add_segment(seg1).unwrap();
             cwriter.upload(s1).await.unwrap();
             let mut extra_spent = Spent::default();
@@ -2245,7 +2651,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let s = pwriter.add_segment(pseg).unwrap();
             pwriter.upload(s).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -2310,7 +2716,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain_a)
-            .frame(w_a.keys().encrypting());
+            .frame_as(w_a.keys().encrypting(), w_a.framing());
             let sa = w_a.add_segment(seg_a).unwrap();
             w_a.upload(sa).await.unwrap();
             w_a.acknowledge_with_checkpoint(&Spent::default(), u64::MAX).await.unwrap();
@@ -2342,10 +2748,10 @@ mod tests {
                 vec![(ExtentId::new(solo.id, 1), b"staged-solo".to_vec())],
                 &mut chain_solo,
             )
-            .frame(w_solo.keys().encrypting());
+            .frame_as(w_solo.keys().encrypting(), w_solo.framing());
             let seg_solo = w_solo.add_segment(staged).unwrap();
             w_solo.upload(seg_solo).await.unwrap();
-            let seg_key = layout::segment(solo, seg_solo, w_solo.epoch());
+            let seg_key = w_solo.paths().segment(solo, seg_solo, w_solo.epoch());
             assert!(bucket::head(&*bucket, &seg_key).await.unwrap().is_some());
             // Collector sweep before decommission keeps the staged segment and leaves cell unsettled.
             collector.collect_cell(&*bucket, solo, 201).await.unwrap();
@@ -2535,7 +2941,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let s = pwriter.add_segment(pseg).unwrap();
             pwriter.upload(s).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -2603,7 +3009,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut cchain)
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let cs = cwriter.add_segment(cseg).unwrap();
             cwriter.upload(cs).await.unwrap();
             cwriter.acknowledge_with_checkpoint(&Spent::default(), 5).await.unwrap();
@@ -2728,13 +3134,13 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut cchain)
-            .frame(cw.keys().encrypting());
+            .frame_as(cw.keys().encrypting(), cw.framing());
             let cs = cw.add_segment(cseg).unwrap();
             cw.upload(cs).await.unwrap();
             cw.acknowledge().await.unwrap();
-            let mut bad_head = head::get(&*bucket, corrupt_cell).await.unwrap().unwrap();
+            let mut bad_head = cw.head().await;
             bad_head.promoting = Some(0xDEAD);
-            let bad_bytes = layout::encode(&bad_head);
+            let bad_bytes = layout::encode_head(&bad_head);
             assert!(
                 matches!(Head::decode(corrupt_cell, &bad_bytes), Err(Error::Corrupt(_))),
                 "Head::decode must reject promoting=Some with end>0 (#1258)"
@@ -2746,7 +3152,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let seg_key = layout::segment(corrupt_cell, cs, cw.epoch());
+            let seg_key = cw.paths().segment(corrupt_cell, cs, cw.epoch());
             bucket
                 .put(&layout::head(corrupt_cell), bad_bytes.into(), bucket::PutMode::Overwrite)
                 .await
@@ -2784,7 +3190,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut ch1)
-            .frame_as(w1.keys().encrypting(), layout::FORMAT_STORAGE_V1);
+            .frame_as(w1.keys().encrypting(), layout::Framing::flat(layout::FORMAT_STORAGE_V1));
             let seg_bytes = obj1.segment.read().unwrap();
             let footer_raw = extent_frame::footer(&seg_bytes, &extent_frame::NoKeys).unwrap();
             let footer_ver: u32 = layout::decode(&footer_raw[..4]).unwrap();
@@ -2800,7 +3206,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let cp_key = layout::checkpoint(v1_cell, s1, w1.epoch());
+            let cp_key = w1.paths().checkpoint(v1_cell, s1, w1.epoch());
             let cp_obj = bucket::get(&*v1_bucket, &cp_key).await.unwrap().unwrap();
             let cp_decoded = extent_frame::table::decode(
                 &cp_obj.bytes,
@@ -2905,7 +3311,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pch54)
-            .frame(pw54.keys().encrypting());
+            .frame_as(pw54.keys().encrypting(), pw54.framing());
             let ps54 = pw54.add_segment(pseg54).unwrap();
             pw54.upload(ps54).await.unwrap();
             pw54.acknowledge().await.unwrap();
@@ -2955,7 +3361,7 @@ mod tests {
             );
             Collector::new().collect_cell(&*bucket, p54, 12).await.unwrap();
             assert!(
-                bucket::head(&*bucket, &layout::segment(p54, ps54, pw54.epoch()))
+                bucket::head(&*bucket, &pw54.paths().segment(p54, ps54, pw54.epoch()))
                     .await
                     .unwrap()
                     .is_none(),
@@ -3157,7 +3563,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pch75)
-            .frame(pw75.keys().encrypting());
+            .frame_as(pw75.keys().encrypting(), pw75.framing());
             let ps75 = pw75.add_segment(pseg75).unwrap();
             pw75.upload(ps75).await.unwrap();
             pw75.acknowledge().await.unwrap();
@@ -3201,6 +3607,7 @@ mod tests {
                     fast_wal: None,
                     fast_wal_allowed: None,
                     for_promotion: false,
+                    without_states: false,
                 },
             )
             .await
@@ -3270,7 +3677,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut ch78)
-            .frame(w78.keys().encrypting());
+            .frame_as(w78.keys().encrypting(), w78.framing());
             let obj78_b = SegmentBuilder::from(Commit {
                 tag: ch78.tag(2),
                 extents: vec![(ExtentId::new(c78.id, 2), b"b".to_vec())],
@@ -3279,11 +3686,11 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut ch78)
-            .frame(w78.keys().encrypting());
+            .frame_as(w78.keys().encrypting(), w78.framing());
             let s78_a = w78.add_segment(obj78_a).unwrap();
             let s78_b = w78.add_segment(obj78_b).unwrap();
             // Pre-populate segment 0 with corrupt bytes so uploading `s78_a` stops the writer.
-            let conflict_key = layout::segment(c78, s78_a, w78.epoch());
+            let conflict_key = w78.paths().segment(c78, s78_a, w78.epoch());
             bucket::create(&*bucket, &conflict_key, b"corrupt".to_vec()).await.unwrap();
             assert!(w78.upload(s78_a).await.is_err());
             assert!(
@@ -3371,7 +3778,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: ver, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let ps0 = pwriter.add_segment(pseg).unwrap();
             pwriter.upload(ps0).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -3443,7 +3850,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut cchain)
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let cs0 = cwriter.add_segment(cseg).unwrap();
             cwriter.upload(cs0).await.unwrap();
             assert_eq!(
@@ -3582,7 +3989,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let seg0 = pwriter.add_segment(s0).unwrap();
             pwriter.upload(seg0).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -3595,7 +4002,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 2, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let seg1 = pwriter.add_segment(s1).unwrap();
             pwriter.upload(seg1).await.unwrap();
             pwriter.acknowledge().await.unwrap();

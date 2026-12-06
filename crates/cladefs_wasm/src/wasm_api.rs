@@ -880,13 +880,15 @@ pub fn head_key_js(cell_id: &str) -> Result<String, JsValue> {
     Ok(bucket_cell::layout::head(cell))
 }
 
-/// Returns the authoritative R2 object key for `cell_id`'s version checkpoint at `(at, epoch)`.
+/// Returns the authoritative R2 object key for `cell_id`'s version checkpoint at `(at, epoch)`: of a
+/// cell of format 38, whose keys are flat, the only cells the browser client writes or forks
+/// (board 16378; doc-33, Keys; board 16391).
 #[wasm_bindgen(js_name = "checkpointKey")]
 pub fn checkpoint_key_js(cell_id: &str, at: f64, epoch: f64) -> Result<String, JsValue> {
     let cell = parse_cell(cell_id)?;
     let at_u64 = parse_js_u64("checkpoint at", at)?;
     let epoch_u64 = parse_js_u64("checkpoint epoch", epoch)?;
-    Ok(bucket_cell::layout::checkpoint(cell, at_u64, epoch_u64))
+    Ok(bucket_cell::layout::flat::checkpoint(cell, at_u64, epoch_u64))
 }
 
 /// Returns the authoritative R2 object key for the clone reference from `parent_cell` at `at` to

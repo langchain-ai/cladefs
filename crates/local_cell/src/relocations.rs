@@ -127,9 +127,14 @@ pub(crate) fn relocated(ended: &anyhow::Result<Relocated>) -> Relocated {
 
 /// The keys of `cell`'s own segments `state` reads.
 fn own_segments(cell: CellId, state: &bucket_cell::State) -> HashSet<String> {
-    let prefix = bucket_cell::layout::segments(cell);
     let keys = state.extents.values().map(|at| &at.key);
-    keys.filter(|key| key.starts_with(&prefix)).map(|key| key.to_string()).collect()
+    let own = |key: &&Arc<str>| {
+        matches!(
+            bucket_cell::layout::kind(key),
+            bucket_cell::layout::Kind::Segment { cell: of, .. } if of == cell
+        )
+    };
+    keys.filter(own).map(|key| key.to_string()).collect()
 }
 
 /// A round over `cell`, `writer`'s, in `bucket`: what it relocates of `allowance` bytes at most,

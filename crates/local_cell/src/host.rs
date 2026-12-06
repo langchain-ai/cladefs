@@ -40,6 +40,9 @@ pub struct Host {
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
     pub(crate) flush_turns: tokio::sync::Semaphore,
+    /// cladefs: what its cells' openings left, their takings and their cells unborn, which their
+    /// next openings here go on from (board 16305).
+    pub(crate) takings: crate::takings::Takings,
 }
 
 impl Host {
@@ -65,6 +68,7 @@ impl Host {
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
+            takings: crate::takings::Takings::default(),
         })
     }
 
@@ -74,6 +78,57 @@ impl Host {
         // Outside the simulation: single default host context for standalone CLIs and tests.
         static PROCESS: OnceLock<Arc<Host>> = OnceLock::new();
         PROCESS.get_or_init(|| Self::with_bucket(Arc::clone(bucket_cell::Host::process())))
+    }
+
+    /// cladefs: has `told` called with each cell made here whose head was made after its last
+    /// opening here closed, leaving commits not uploaded: the daemon's, which opens the cell to
+    /// upload them (board 16305, `takings`).
+    pub fn on_unuploaded(&self, told: Arc<dyn Fn(bucket_cell::layout::CellId) + Send + Sync>) {
+        self.takings.on_unuploaded(told);
+    }
+
+    /// cladefs: whether `cell`, of the bucket `bucket` names, made here, had its head's making not
+    /// done as its last opening here closed (board 16305): its bucket may hold nothing of it yet,
+    /// and its next opening here adopts it with no request.
+    pub fn holds_unborn(&self, cell: bucket_cell::layout::CellId, bucket: Option<&str>) -> bool {
+        self.takings.unborn(cell, bucket)
+    }
+
+    /// cladefs: `cell`, of the bucket `bucket` names, made here, its head's making not done as its
+    /// last opening here closed, given up on, as its deletion does (board 16305): no opening adopts
+    /// it after. Returns, once its making is done, what its deleter ends its head as
+    /// ([`bucket_cell::lifecycle::delete_as_made`]): the token of its placement, the one its head
+    /// carries if its making made it, else its own, as planned or raised since; and its head as
+    /// planned. None at all if no opening left it so.
+    pub fn give_up_unborn(
+        &self,
+        cell: bucket_cell::layout::CellId,
+        bucket: Option<&str>,
+    ) -> Option<futures::future::BoxFuture<'static, (u64, bucket_cell::layout::Head)>> {
+        use futures::FutureExt as _;
+        let unborn = self.takings.give_up(cell, bucket)?;
+        // A making that failed may yet have left the cell to be made by another (board 16492): a
+        // zonal made record of a cell made at a fast WAL level, which a taker, or the sweep of
+        // its zonal bucket, would make the cell again by; or a create that landed unanswered
+        // (board 16429). Its deletion ends it in the bucket whatever its making did: its record,
+        // as planned, deleted where none is, which they find.
+        let making = unborn.making.clone();
+        let ended = move |made: Result<bucket_cell::head::Held, crate::upload::Failure>| {
+            let token = match made {
+                Ok(held) => held.head.token,
+                // Failed, its head ended as planned all the same: no answer taken from the error.
+                Err(_) => unborn.token.load(std::sync::atomic::Ordering::Acquire),
+            };
+            (token, unborn.head.clone())
+        };
+        Some(making.map(ended).boxed())
+    }
+
+    /// cladefs: returns once no cell made here has its head's making under way, as a daemon
+    /// draining waits for (board 16305): a cell told made at the Ordered level is lost only with
+    /// its host.
+    pub async fn makings_settled(&self) {
+        self.takings.settled().await;
     }
 
     /// The underlying `bucket_cell::Host`.
@@ -572,11 +627,16 @@ pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
     unmade_host_on(Host::process(), path)
 }
 
-/// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681).
+/// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681): a cell made here whose
+/// head's making is not done, as its last opening here left it, takes `token` for its head
+/// (board 16305, `Takings::place`; hotbed review 701 #4346).
 pub fn place_host_on(host: &Arc<Host>, path: &Path, token: u64, force: bool) -> Result<(), Error> {
     let placed =
         HostDir::new_on(host, path).map_err(Error::new).and_then(|dir| place(&dir, token, force));
-    placed.with_context(|| format!("placing {}", path.display()))
+    placed.with_context(|| format!("placing {}", path.display()))?;
+    let file = cell_file(path)?;
+    host.takings.place(file.cell, file.bucket.as_deref(), token);
+    Ok(())
 }
 
 /// cladefs: writes the `PROMOTE_PREPARED_MARKER` durably in `path` on `host` so deleting an

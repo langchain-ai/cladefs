@@ -15,7 +15,7 @@ use bucket_cell::evidence::{self, Of, Prediction, UNIT, Unit};
 use bucket_cell::head::{self, Held};
 use bucket_cell::keys::Ring;
 use bucket_cell::layout::{
-    self, CellId, Chain, Contents, Footer, Head, KeyArg as _, NewVersion, Origin, PART,
+    self, CellId, Chain, Contents, Footer, Head, KeyArg as _, Keys as _, NewVersion, Origin, PART,
 };
 use bucket_cell::object::{self, Tail};
 use bucket_cell::recovery::State;
@@ -157,6 +157,9 @@ pub struct BucketExtentDevice<B: Bucket, C: PartCache> {
     ring: Arc<Ring>,
     read_only: bool,
     storage_version: u32,
+    /// cladefs: the keys of its cell's epochs (doc-33, Keys), its head's: format 38's flat, the
+    /// browser client writing no cell of 39 (board 16378).
+    paths: layout::Paths,
     budget: TransferBudget,
     fenced: AtomicBool,
     /// Latched after an ambiguous `head::swap` failure so retries cannot silently report success
@@ -174,7 +177,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         cell: CellId,
         state: State,
         ring: Arc<Ring>,
-        storage_version: u32,
+        (storage_version, paths): (u32, layout::Paths),
         evidence_origin: Option<(Origin, u64)>,
     ) -> Self {
         let evidence = evidence_origin.map(|(origin, tenant)| {
@@ -195,6 +198,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             ring,
             read_only: true,
             storage_version,
+            paths,
             budget: TransferBudget::new(BLOCK_SIZE as usize, TRANSFER_BUDGET_BYTES),
             fenced: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -246,6 +250,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             ring,
             read_only: false,
             storage_version,
+            paths: held.head.paths,
             budget: TransferBudget::new(BLOCK_SIZE as usize, TRANSFER_BUDGET_BYTES),
             fenced: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -739,7 +744,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                     max_seq = max_seq.max(extent.sequence.saturating_add(1));
                 }
                 if extent.cell == self.cell.id && bytes.len() >= OWN_EXTENT_THRESHOLD {
-                    let own_key = layout::extent(self.cell, epoch, seg_num, *extent);
+                    let own_key = self.paths.extent(self.cell, epoch, seg_num, *extent);
                     let framed = layout::own_extent_as(*extent, bytes, &encrypting, format);
                     own_meta.push((extent.sequence, bytes.len() as u64));
                     own_uploads.push((own_key, Bytes::from(framed)));
@@ -770,7 +775,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
             let footer_bytes = layout::encode_segment_footer_as(&footer, format);
             let seg_bytes =
                 Bytes::from(extent_frame::framed(&data, &footer_bytes, encrypting.as_key()));
-            let seg_key = layout::segment(self.cell, footer.segment, epoch);
+            let seg_key = self.paths.segment(self.cell, footer.segment, epoch);
             let data_len = data.len() as u64;
 
             PreparedSeal {
@@ -845,7 +850,7 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
                     }
                     let drain = prepared.batch_free_count.min(st.pending_frees.len());
                     st.pending_frees.drain(..drain);
-                    st.state.apply(&prepared.footer, prepared.data_len);
+                    st.state.apply(&prepared.footer, prepared.data_len, self.paths);
                     st.state.clone()
                 };
                 // Warm local cache with the newly uploaded segment's authenticated tail and sealed
@@ -910,12 +915,15 @@ impl<B: Bucket, C: PartCache> BucketExtentDevice<B, C> {
         let encrypting = self.ring.try_encrypting()?;
         let format = layout::format_for_storage(self.storage_version);
         let (ckpt_bytes, _) = checkpoint::encode_kept_as(&state, &encrypting, format);
-        let ckpt_key = layout::checkpoint(self.cell, footer.segment, footer.epoch);
+        let ckpt_key = self.paths.checkpoint(self.cell, footer.segment, footer.epoch);
         match bucket::create(&*self.bucket, &ckpt_key, ckpt_bytes).await? {
             Created::Created(_) => {}
             Created::Exists(existing) => {
-                let decoded =
-                    checkpoint::decode_under(&existing.bytes, &self.ring.of(self.cell.id))?;
+                let decoded = checkpoint::decode_under(
+                    &existing.bytes,
+                    &self.ring.of(self.cell.id),
+                    self.paths,
+                )?;
                 if decoded.through != Some(footer.segment) {
                     return Err(Error::Corrupt(format!(
                         "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",

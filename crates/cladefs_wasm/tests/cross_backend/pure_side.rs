@@ -9,11 +9,9 @@ mod dir_bucket;
 
 use bucket_cell::bucket::{Bucket as _, PutMode};
 use bucket_cell::cell::Kind;
-use bucket_cell::gates;
 use bucket_cell::layout::{self, CellId};
 use bytes::Bytes;
 use cladefs_wasm::{CladefsCell, GatewayBucketKms, MemoryPartCache};
-use dir_bucket::DirBucket;
 use extent_keys::kms::master::MasterKeys;
 use futures::executor::block_on;
 use std::path::PathBuf;
@@ -27,16 +25,16 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let step = args.next().expect("usage: pure_interop_bin <step1|step3> <bucket_dir>");
     let dir = PathBuf::from(args.next().expect("missing bucket_dir"));
-    let bucket = Arc::new(DirBucket::open(dir.clone(), gates::Ratchet::current()));
+    let bucket = Arc::new(dir_bucket::interop_bucket(dir.clone()));
     let master = MasterKeys::parse(MASTER_HEX, "pure").unwrap();
     let kms = GatewayBucketKms::new(bucket.clone(), master);
 
     match step.as_str() {
         "step1" => {
-            // Write real `formats` object at current ratchet.
+            // Write real `formats` object at the gates both sides run at.
             block_on(bucket.put(
                 layout::FORMATS,
-                Bytes::from(gates::Gates::current().encode()),
+                Bytes::from(dir_bucket::interop_gates().encode()),
                 PutMode::Overwrite,
             ))
             .unwrap();

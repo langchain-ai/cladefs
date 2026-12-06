@@ -221,13 +221,15 @@ impl Span {
     /// cladefs: awaits `operation`, of which it is the span, its context current as each poll of it
     /// runs ([`Span::around`]), saying whether it failed ([`Span::result`]): [`Span::run`]'s async
     /// form (TASK-685.3).
-    pub async fn run_async<T, E: std::fmt::Display>(
-        &self,
-        operation: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
-        let result = self.around(operation).await;
-        self.result(&result);
-        result
+    ///
+    /// A combinator, no async fn (board 16360): an async fn would keep `operation` both as its
+    /// argument and in what it awaits, twice its size, which every future up its chain then holds.
+    pub fn run_async<'a, T, E: std::fmt::Display>(
+        &'a self,
+        operation: impl Future<Output = Result<T, E>> + 'a,
+    ) -> impl Future<Output = Result<T, E>> + 'a {
+        use futures::FutureExt as _;
+        self.around(operation).inspect(move |result| self.result(result))
     }
 
     /// Makes it the context current on this thread until the guard returned drops: the parent of
@@ -239,41 +241,58 @@ impl Span {
     /// `future`, with it as the context current as each poll of it runs: the parent of the spans
     /// it starts, on whatever thread polls it. `future` itself while it is nothing.
     pub fn around<F: Future>(&self, future: F) -> Either<F, WithContext<F>> {
-        self.parent().around(future)
+        within(self.0.clone(), future)
     }
 
-    /// It, as the parent of what another task does for it, apart from it ([`Parent::around`]).
+    /// It, as the parent of what another task does for it, apart from it ([`Parent::around`]),
+    /// with what that task's waits for the bucket are charged to, as where it is asked
+    /// ([`Parent::current`]).
     pub fn parent(&self) -> Parent {
-        Parent(self.0.clone())
+        Parent { context: self.0.clone(), charge: crate::waits::Charge::current() }
+    }
+}
+
+/// `future`, with `context` as the context current as each poll of it runs, if any.
+fn within<F: Future>(context: Option<Context>, future: F) -> Either<F, WithContext<F>> {
+    match context {
+        Some(context) => Either::Right(future.with_context(context)),
+        None => Either::Left(future),
     }
 }
 
 /// A span, as the parent of what another task does for it ([`Span::parent`]), which ends it not.
-pub struct Parent(Option<Context>);
+/// cladefs: and what that task's waits for its bucket's backend are charged to, the control RPC it
+/// serves ([`crate::waits`], board 16307): what is done for a call on another task, or a blocking
+/// thread, is the call's, as its spans are.
+pub struct Parent {
+    context: Option<Context>,
+    charge: crate::waits::Charge,
+}
 
 impl Parent {
     /// cladefs: the context current on this thread, as the parent of what another task does for it:
     /// the span current here, and where its reads went ([`sourced`]), which a task spawned
-    /// elsewhere would lose; nothing while spans are off.
+    /// elsewhere would lose, nothing while spans are off; and what its waits are charged to.
     pub fn current() -> Self {
-        Self(enabled().then(Context::current))
+        Self { context: enabled().then(Context::current), charge: crate::waits::Charge::current() }
     }
 
     /// `future`, with the span as the context current as each poll of it runs, as
-    /// [`Span::around`] says.
-    pub fn around<F: Future>(self, future: F) -> Either<F, WithContext<F>> {
-        match self.0 {
-            Some(context) => Either::Right(future.with_context(context)),
-            None => Either::Left(future),
-        }
+    /// [`Span::around`] says, its waits charged as where it was asked.
+    pub fn around<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        self.charge.around(within(self.context, future))
     }
 
     /// cladefs: runs `work` with the span as the context current on this thread meanwhile: the
     /// parent of the spans it starts, on a thread another task hands it to, as a blocking one
-    /// (board 8569).
+    /// (board 8569); its waits charged as where it was asked, the futures it blocks on there
+    /// among them (board 16307).
     pub fn run<T>(self, work: impl FnOnce() -> T) -> T {
-        let _attached = self.0.map(Context::attach);
-        work()
+        let Self { context, charge } = self;
+        charge.run(|| {
+            let _attached = context.map(Context::attach);
+            work()
+        })
     }
 }
 

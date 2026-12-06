@@ -200,6 +200,11 @@ pub(crate) struct Pack {
     /// process or confirmed by a bucket manifest or `HEAD` check during startup recovery; review
     /// 595 #3766).
     verified_in_bucket: AtomicBool,
+    /// Whether this process has live-verified the pack object in the bucket (either uploaded in
+    /// this process or verified by reading the live bucket suffix table; distinct from
+    /// `verified_in_bucket`, which can be set solely by a manifest match during startup recovery;
+    /// board 16446, review 787 #4691).
+    remote_verified: AtomicBool,
     /// Whether a durable bucket index manifest lists this pack: only once manifested is its file
     /// renamed `.pack -> .up` and eligible for cache eviction so a crash before manifest
     /// publication re-publishes it on recovery (board 15987).
@@ -340,6 +345,18 @@ impl Pack {
     /// #3766).
     pub(crate) fn is_manifested(&self) -> bool {
         self.manifested.load(Ordering::Acquire)
+    }
+
+    /// Marks this pack's bucket object as live-verified in this process (uploaded here or
+    /// reconciled against the live bucket pack suffix; board 16446, review 787 #4691).
+    pub(crate) fn mark_remote_verified(&self) {
+        self.remote_verified.store(true, Ordering::Release);
+    }
+
+    /// Whether this process has live-verified the pack's remote object in the bucket (rather than
+    /// trusting a manifest match alone; board 16446, review 787 #4691).
+    pub(crate) fn is_remote_verified(&self) -> bool {
+        self.remote_verified.load(Ordering::Acquire)
     }
 
     /// Whether a recovered `.up` pack had a damaged local table on disk (review 605 #3830).
@@ -664,6 +681,7 @@ impl Store {
             named: Mutex::new(Named { state, removed: false }),
             in_bucket: AtomicBool::new(state == State::Uploaded),
             verified_in_bucket: AtomicBool::new(false),
+            remote_verified: AtomicBool::new(false),
             // Recovered `.up` packs stay non-evictable (`manifested = false`, pinned in
             // `pending_manifest`) until startup `bootstrap` confirms a durable bucket manifest
             // lists them or publishes one, so disk pressure + crash cannot erase a legacy
@@ -1021,6 +1039,7 @@ impl Store {
             named: Mutex::new(Named { state: State::Open, removed: false }),
             in_bucket: AtomicBool::new(false),
             verified_in_bucket: AtomicBool::new(false),
+            remote_verified: AtomicBool::new(false),
             manifested: AtomicBool::new(false),
             durable: AtomicBool::new(false),
             corrupt_local_table: AtomicBool::new(false),
@@ -1269,8 +1288,9 @@ impl Store {
         &self,
         wanted: &HashSet<Sha>,
         settings: &Settings,
-    ) -> HashMap<Sha, (PackId, Stored, bool, Option<Arc<str>>)> {
-        let mut found: HashMap<Sha, (PackId, Stored, bool, Option<Arc<str>>)> = HashMap::new();
+    ) -> HashMap<Sha, (PackId, Stored, bool, Option<(Arc<str>, bool)>)> {
+        let mut found: HashMap<Sha, (PackId, Stored, bool, Option<(Arc<str>, bool)>)> =
+            HashMap::new();
         if wanted.is_empty() {
             return found;
         }
@@ -1292,7 +1312,8 @@ impl Store {
                 break;
             }
             let own = pack.kind == Kind::Own;
-            let remote_key = pack.uploaded_key(settings);
+            let remote_key =
+                pack.uploaded_key(settings).map(|key| (key, pack.is_remote_verified()));
             let corrupt = pack.corrupt.lock().unwrap().clone();
             let entries = pack.entries.lock().unwrap();
             for &(sha, stored) in entries.iter() {

@@ -980,6 +980,23 @@ message ForkCellRequest {
   // disk-pressure and capacity guardrails; board 15656). Ignored when `version == 0` or no
   // PartCache is configured.
   optional bool warm = 12;
+  // Optional fencing token of the placement the new cell is placed at (board 16305): the fork and
+  // its PlaceCell in one call, its first opening taking it at that token. A persistent cell's
+  // alone (NOT_SUPPORTED for an ephemeral one, which no placement but its host's holds).
+  optional uint64 token = 13;
+  // Optional capacity of the new cell, in bytes (board 16305): the fork and its ResizeCell in one
+  // call, set before it is used, a commit at its level, uploaded once its head is made. Unset or 0
+  // keeps the version's; smaller than the version's, or misaligned to grow a disk cell,
+  // INVALID_ARGUMENT. A persistent cell's of a version alone (INVALID_ARGUMENT otherwise).
+  optional uint64 capacity = 14;
+  // Optional level of the new cell (board 16393, hotbed question 696), as CreateCell's `fast_wal` and `fsync`: unset
+  // makes it at the Ordered level, as before; true makes it at the Fast WAL level, its zonal made
+  // record created before the call returns and its fork's protocol in the background (doc-33),
+  // ENOTSUP if CLADEFSD_FAST_WAL_BUCKET is unset. A persistent cell's of a version alone
+  // (INVALID_ARGUMENT otherwise).
+  optional bool fast_wal = 15;
+  // What its guest's fsync waits for: FSYNC_LEVEL_FAST_WAL needs `fast_wal = true`.
+  FsyncLevel fsync = 16;
 }
 
 // Schedules best-effort background Stage 2 hydration of a version into this host's PartCache

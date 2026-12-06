@@ -122,6 +122,10 @@ pub enum CellOf {
     /// already ([`new_cell_at`]), as the FUSE mount's are, or one a test chose, no allocator's, for
     /// tests that write extents of a cell they name, or take it again.
     Named(CellId),
+    /// cladefs: a new cell, its ID its bucket's allocator gave it just now ([`new_cell`]), so that
+    /// no head of it is anywhere: made as [`CellOf::New`] makes one, with no read of its head
+    /// (board 16305), as a daemon makes a cell in its canonical directory, named before it is made.
+    Minted(CellId),
 }
 
 /// What the name of the directory beside a cell's that is its own file bucket ends with, where no
@@ -754,6 +758,15 @@ impl Opened {
         drop((local, bucket));
         uploader.close().await;
     }
+
+    /// cladefs: its close ([`Opened::close`]), the cell marked closing now, so that an opening of
+    /// it after waits for it: for a caller that lets it close behind, as a cell made here closes
+    /// once its head is created (board 16305).
+    pub fn closing(self) -> futures::future::BoxFuture<'static, ()> {
+        use futures::FutureExt as _;
+        self.local.closing();
+        self.close().boxed()
+    }
 }
 
 /// The bucket the cell directory at `path` names on `host`, if its description is there.
@@ -900,7 +913,7 @@ pub async fn create_unmade_with_kind_on(
     };
     let made = async {
         match of {
-            CellOf::New(_) => {
+            CellOf::New(_) | CellOf::Minted(_) => {
                 created_dir_inode = create_dir()?;
                 created_dir = true;
             }
@@ -942,13 +955,27 @@ pub async fn create_unmade_with_kind_on(
         if let Some(kind) = expected_kind {
             check_disk_gate(kind)?;
         }
+        // cladefs: a new cell's head is made by its first opening, in its final form, taken
+        // (`upload::First::Root`, board 16305): no request of the bucket's before the cell opens
+        // but its ID's, which the host's allocator block gives.
+        let mut root = None;
         let (cell, kind, initial_head, owned_bucket_child) = match of {
             CellOf::New(tenant) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
                 let cell = new_cell(&bucket, tenant).await?;
-                let created_head = make_keys_on(host, &bucket, cell).await?;
-                (cell, kind, None, created_head)
+                root = Some(upload::First::Root {
+                    owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+                });
+                (cell, kind, None, true)
+            }
+            CellOf::Minted(cell) => {
+                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
+                check_disk_gate(kind)?;
+                root = Some(upload::First::Root {
+                    owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+                });
+                (cell, kind, None, true)
             }
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
@@ -1037,18 +1064,30 @@ pub async fn create_unmade_with_kind_on(
         // Taking an existing cell (`initial_head.is_some()`) remains cancellable until the cell
         // opens; a newly created cell (`initial_head.is_none()`) has already allocated its bucket
         // head/keys and runs to completion (board 5599, board 14867).
-        let mut opened = if initial_head.is_some() {
-            opened_with_head_and_holder_on(host, recovering, keeping, initial_head, intended_holder)
-                .await?
-        } else {
-            crate::caller::finish_to_end(opened_with_head_and_holder_on(
-                host,
-                recovering,
-                keeping,
-                None,
-                intended_holder,
-            ))
-            .await?
+        let mut opened = match (initial_head, root) {
+            (Some(read), _) => {
+                let first = upload::First::Read(Some(read));
+                // Boxed, as each opening's large futures are (board 16216).
+                let opening = opened_with_head_and_holder_on(
+                    host,
+                    recovering,
+                    keeping,
+                    first,
+                    intended_holder,
+                );
+                Box::pin(opening).await?
+            }
+            (None, first) => {
+                let first = first.unwrap_or(upload::First::Read(None));
+                let opening = opened_with_head_and_holder_on(
+                    host,
+                    recovering,
+                    keeping,
+                    first,
+                    intended_holder,
+                );
+                crate::caller::finish_to_end(Box::pin(opening)).await?
+            }
         };
         opened.owned_bucket_child = owned_bucket_child;
         opened.created_dir_inode = created_dir_inode;
@@ -1056,10 +1095,11 @@ pub async fn create_unmade_with_kind_on(
     };
     // Leave nothing half made behind. Retire any newly minted root head matching our pre-persisted
     // `created_owned_head` before discarding the local directory via descriptor-bound cleanup
-    // (review 439 #2797, review 444 #2813/#2814).
-    let made = made.await;
+    // (review 439 #2797, review 444 #2813/#2814). Boxed (board 16379): a making's future is large,
+    // and every making of a cell, a create's or a take's, is wrapped in several more.
+    let made = Box::pin(made).await;
     if made.is_err() && created_dir {
-        retire_and_discard_created_on(
+        let retiring = retire_and_discard_created_on(
             host,
             path,
             created_bucket.as_deref(),
@@ -1067,8 +1107,8 @@ pub async fn create_unmade_with_kind_on(
             keeping_token,
             created_dir_inode,
             created_owned_head,
-        )
-        .await;
+        );
+        Box::pin(retiring).await;
     }
     made
 }
@@ -1132,17 +1172,23 @@ pub async fn open_on(
 /// Wraps both `closed_on` and `bucket_loaded_on` in [`crate::caller::until_gone`] so a cancelled
 /// caller immediately releases the directory claim instead of waiting on an uncached bucket gate
 /// load (`#4461`).
+///
+/// None for a cell made on `host` whose head's making is not done (board 16305): its bucket holds
+/// nothing of it yet, and its opening here adopts it with no request (review 736 #4483).
 pub async fn inspect_on(
     host: &crate::Host,
     path: &Path,
     keeping: upload::Options,
-) -> Result<local_cell::InspectedMetadata, Failure> {
+) -> Result<Option<local_cell::InspectedMetadata>, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = upload::blocking(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
     })?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
+    if host.local().holds_unborn(claimed.cell(), Some(&url)) {
+        return Ok(None);
+    }
     let bucket = crate::caller::until_gone(bucket_loaded_on(host, &url))
         .await
         .ok_or(Failure::Cancelled)?
@@ -1150,6 +1196,7 @@ pub async fn inspect_on(
     let runtime = crate::bucket::runtime_on(host)?;
     upload::inspect_cancellable(claimed, bucket, keeping, &runtime, crate::caller::cancelled())
         .await
+        .map(Some)
 }
 
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
@@ -1193,8 +1240,8 @@ pub async fn open_with_head_on(
                     )),
                 }
             })?;
-            opened_with_head_and_holder_on(host, recovering, keeping, initial_head, intended_holder)
-                .await
+            let first = upload::First::Read(initial_head);
+            opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder).await
         }
         Err(recover_err) => {
             // cladefs: for an active Fast WAL cell, local disk is cache-only (doc-29, Hotbed
@@ -1304,7 +1351,7 @@ async fn opened_on(
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    opened_with_head_and_holder_on(host, recovering, keeping, None, None).await
+    opened_with_head_and_holder_on(host, recovering, keeping, upload::First::Read(None), None).await
 }
 
 /// Like [`opened_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader.
@@ -1314,17 +1361,18 @@ async fn opened_with_head_on(
     keeping: upload::Options,
     initial_head: Option<bucket_cell::head::Read>,
 ) -> Result<Opened, Failure> {
-    opened_with_head_and_holder_on(host, recovering, keeping, initial_head, None).await
+    let first = upload::First::Read(initial_head);
+    opened_with_head_and_holder_on(host, recovering, keeping, first, None).await
 }
 
-/// Like [`opened_with_head_on`], using a caller-supplied non-zero `holder` when given (so newly
-/// created roots and forks persist their intended taking holder in `UNMADE` before `head::take`;
-/// review 444 #2812/#2813).
+/// Like [`opened_with_head_on`], its head found as `first` says (board 16305), using a
+/// caller-supplied non-zero `holder` when given (so newly created roots and forks persist their
+/// intended taking holder in `UNMADE` before `head::take`; review 444 #2812/#2813).
 async fn opened_with_head_and_holder_on(
     host: &crate::Host,
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
-    initial_head: Option<bucket_cell::head::Read>,
+    first: upload::First,
     intended_holder: Option<u64>,
 ) -> Result<Opened, Failure> {
     let url = recovering.bucket().map(str::to_owned);
@@ -1336,16 +1384,18 @@ async fn opened_with_head_and_holder_on(
     let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;
     let holding = (holder, keeping);
-    let opening = upload::open_with_head_cancellable(
+    let opening = upload::open_first_cancellable(
         recovering,
         options(),
         bucket.clone(),
         holding,
         &runtime,
-        initial_head,
+        first,
         crate::caller::cancelled(),
     );
-    let (local, uploader) = opening.await?;
+    // Boxed (board 16379): every opening of a cell, of every kind, waits on it, each wrapper of
+    // which held it inline, copied frame by frame onto the stack of what polls it.
+    let (local, uploader) = Box::pin(opening).await?;
     Ok(Opened {
         local,
         bucket,
@@ -1479,6 +1529,61 @@ pub async fn fork_on(
         uploader.forked(child, inheriting)
     })
     .await
+}
+
+/// cladefs: forks the version the cell `local` is at, whose uploader is `uploader`, to `child`, made
+/// on this host (board 16305, doc-33 "Cells made off the bucket path", the spec's `"localFork"`):
+/// its directory made at `path` as [`fork_on`] makes it, `prepare` giving it what it inherits, placed
+/// at `token` if given, and opened at once on the version's state as this host holds it, kept as
+/// `keeping` says ([`upload::First::Fork`]): its fork's protocol in the background, nothing of it
+/// uploaded before its head is made. Returns its opening. Refused before anything is made as
+/// `fork_on` refuses; its directory removed if its opening fails, nothing of it in the bucket then.
+pub async fn fork_local_on(
+    host: &crate::Host,
+    local: &LocalCell<HostDir>,
+    uploader: &Uploader<HostDir>,
+    (path, child, token): (&Path, Child, Option<u64>),
+    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    keeping: upload::Options,
+) -> Result<Opened, Error> {
+    may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
+    let fork = uploader.local_fork(child).await?;
+    let created_inode =
+        upload::blocking(|| local_cell::create_cell_dir_inode(path)).map_err(|err| {
+            match err.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
+                }
+                _ => Error::new(
+                    anyhow::Error::new(err).context(format!("creating {}", path.display())),
+                ),
+            }
+        })?;
+    let cell = child.cell;
+    let opened = async {
+        upload::blocking(|| -> anyhow::Result<()> {
+            make_child_on(host, local, path, cell, prepare)
+                .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
+            if let Some(token) = token {
+                local_cell::place_host_on(host.local(), path, token, false)?;
+            }
+            Ok(())
+        })
+        .map_err(Error::new)?;
+        let recovering = upload::blocking(|| -> Result<_, Failure> {
+            Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+        })?;
+        let keeping = upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
+        let first = upload::First::Fork(Box::new(fork));
+        let opening = opened_with_head_and_holder_on(host, recovering, keeping, first, None);
+        // Boxed (board 16216): an opening's future is large.
+        Ok::<_, Error>(Box::pin(opening).await?)
+    }
+    .await;
+    if opened.is_err() {
+        upload::blocking(|| discard_created_on(host, path, created_inode, None, None));
+    }
+    opened
 }
 
 /// Shared bucket-fork and local child directory creation used by both at-version forks
@@ -3069,6 +3174,8 @@ mod tests {
         let ext = storage_device::ExtentId::new(fxfs_cell.id, 1);
         fxfs.local.write(ext, 0, &[0x5a; 4096]).await.unwrap();
         fxfs.local.commit(None).await.unwrap();
+        // Its head created behind its opening (board 16305).
+        fxfs.uploader.born().await.unwrap();
         let head_v2 = seed.get(&layout::head(fxfs_cell)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(head_v2.bytes[..4].try_into().unwrap()),
@@ -3135,10 +3242,12 @@ mod tests {
             "storage=3 must write v20 store: {store_v3}"
         );
         assert!(store_v3.contains("\nkind disk\n"), "v20 store must record kind disk: {store_v3}");
+        // Its head created behind its opening (board 16305).
+        disk.uploader.born().await.unwrap();
         let head_v3 = seed.get(&layout::head(disk_cell)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(head_v3.bytes[..4].try_into().unwrap()),
-            layout::FORMAT_STORAGE_V3,
+            layout::format_for_storage(layout::STORAGE_DISK_KIND),
             "storage=3 must write v37 bucket Head"
         );
         assert_eq!(
@@ -3311,6 +3420,9 @@ mod tests {
         .unwrap();
         let live_id = opened.local.description().cell;
         upload::blocking(|| local_cell::made_host_on(host.local(), &p_live)).unwrap();
+        // A cell made here: its head created behind its opening (board 16305), which a close
+        // doesn't wait for; the live branch this deletes is the one its making leaves.
+        opened.uploader.born().await.unwrap();
         opened.close().await;
         assert!(bucket_cell::head::live(&*bucket, live_id).await.unwrap().is_some());
         let outcome =

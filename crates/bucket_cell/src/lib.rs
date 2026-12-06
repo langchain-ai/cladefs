@@ -83,6 +83,7 @@ pub mod clouds;
 pub mod collector;
 #[cfg(feature = "full")]
 pub mod direct;
+pub mod epochs;
 pub mod events;
 pub mod evidence;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
@@ -107,6 +108,7 @@ mod heap;
 pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
+pub mod states;
 #[cfg(target_arch = "wasm32")]
 use getrandom as _;
 #[cfg(feature = "full")]
@@ -451,6 +453,8 @@ pub mod sweep;
 #[cfg(feature = "full")]
 pub mod trace;
 #[cfg(feature = "full")]
+pub mod waits;
+#[cfg(feature = "full")]
 pub mod wal;
 #[cfg(feature = "full")]
 pub mod writer;
@@ -532,9 +536,12 @@ pub enum Error {
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]
     OtherKind(&'static str),
-    /// cladefs: a taking found the head's keys changed from those it made what it gives for
-    /// ([`head::Given`]): another's taking gave them first. Its keys are made anew.
-    #[error("another taking gave the cell its keys first")]
+    /// cladefs: another's taking raced this: it found the head's keys changed from those it made
+    /// what it gives for ([`head::Given`]), another's taking giving them first, and its keys are
+    /// made anew; a trusted read found its cell's take mid-way still ([`states::trusted_waiting`]);
+    /// or a read of the head found takes landing between its reads of the record and its states,
+    /// time after time ([`head::read`], board 16361).
+    #[error("another's taking of the cell raced this")]
     Raced,
     /// cladefs: a fork of a version to a cell of another tenant's than the version's cell's, which
     /// its head doesn't say is shared ([`layout::Version::shared`], TASK-395.7), nor is the default
@@ -617,6 +624,11 @@ pub enum Left {
     /// Another pass over the cell ended since the pass's sweep began.
     #[error("went over it since this sweep began")]
     Swept,
+    /// cladefs: the cell's record changed between the pass's reads of it, before and after its
+    /// states (doc-33, rule `collector_reread`): a take, a deletion or a shred landed meanwhile,
+    /// and what the pass read of its states may be a late state of a writer taken over.
+    #[error("reads it once its record holds still")]
+    Reread,
 }
 
 impl From<extent_frame::Corrupt> for Error {
@@ -823,6 +835,65 @@ pub struct Rules {
     /// names the old stream, losing commits on takeover (board 16171).
     /// TLA+: `specs/shared-fast-wal/mutations/NoDegradeOnFence.cfg`.
     pub wal_shared_degrade_on_fence: bool,
+    /// cladefs: the segments an acknowledgement names are fixed before its GET of the record is
+    /// sent ([`writer::Writer::acknowledge`], doc-33): without it, a segment landing between the
+    /// GET and its answer, after a take froze the cell, is told uploaded, and lost.
+    /// TLA+: `specs/bucket/mutations/NoPrefixBeforeGet.cfg`.
+    pub prefix_before_get: bool,
+    /// cladefs: a reader acting on a cell's states (a fork authorising a child, a pass deleting)
+    /// does so only with no take mid-way, the record's epoch the newest state's
+    /// ([`layout::Head::trusted`], [`states::trusted`], doc-33): without it, a late state of the
+    /// epoch taken over (a share never counted) is acted on, newer than what its taker carries.
+    /// TLA+: `specs/bucket/mutations/NoStatesTrusted.cfg`.
+    pub states_trusted: bool,
+    /// cladefs: a trusted read reads the record again after the states, and starts again if it
+    /// changed ([`states::trusted`], doc-33): without it, a take landing between the record and the
+    /// states, then a late state of the epoch taken over, is read as the cell's.
+    /// TLA+: `specs/bucket/mutations/NoCollectorReread.cfg`.
+    pub collector_reread: bool,
+    /// cladefs: a take's walk of the epoch it goes on from stops at its first segment missing
+    /// ([`states::freeze`], doc-33): a segment past a gap was never acknowledged, its GET needing
+    /// the gap's segment returned first. Without it, the take counts what lies past the gap.
+    /// TLA+: `specs/bucket/mutations/NoContiguousPrefix.cfg`.
+    pub contiguous_prefix: bool,
+    /// cladefs: a state names the versions dropped whose cutting segments its `end` does not cover
+    /// ([`layout::EpochState::dropped`], doc-33): without it, a taker counting those segments past
+    /// `end` brings a version dropped, and told so, back from their footers.
+    /// TLA+: `specs/bucket/mutations/NoDroppedNamed.cfg`.
+    pub dropped_named: bool,
+    /// cladefs: a trusted reader takes a live cell's progress to its newest state's end, never
+    /// through segments landed past it ([`states::trusted`], doc-33): one landed there, not
+    /// acknowledged, relocating an extent, would otherwise make a pass delete what the writer's
+    /// state still reads.
+    /// TLA+: `specs/bucket/mutations/NoCollectorToStateEnd.cfg`.
+    pub collector_to_state_end: bool,
+    /// cladefs: a cell made off the bucket path uploads nothing before its record is made
+    /// (doc-33, Cells made off the bucket path; board 16305): without it, a host lost before the
+    /// record leaves objects no record names, which a pass deletes from under a later maker.
+    /// Nothing makes a cell off the bucket path yet: board 16305's local makes read it.
+    /// TLA+: `specs/bucket/mutations/NoRecordBeforeUpload.cfg`.
+    pub record_before_upload: bool,
+    /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
+    /// past the newest state's (doc-33, `statesTrusted` for the zonal sweep and the cold GC): a
+    /// superseded taker's state, landed, may be the newest then, naming its own WAL and extents it
+    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`). The
+    /// collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents of
+    /// their own by this rule alone where that one is off (FastWal.tla's `GcCold`).
+    /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
+    pub trusted_cleanup: bool,
+    /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
+    /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
+    /// with the prefix ([`writer::Open::Lazy`], doc-33 Take step 5): without it, a lazy writer
+    /// acknowledges with no state of its epoch, and a taker after it goes on from the epoch before,
+    /// past the end this one froze and built on.
+    /// TLA+: `specs/bucket/mutations/NoStateBeforeAck.cfg`.
+    pub state_before_ack: bool,
+    /// cladefs: only a taker whose host's WAL holds nothing of the cell opens lazily; one holding
+    /// some (it wrote the cell before) opens eagerly, as its open acknowledges and trims that WAL's
+    /// prefix the cell holds (doc-33 Take step 5): without it, a late state of the epoch before is
+    /// the newest, and a taker going on from it lacks those commits, told uploaded.
+    /// TLA+: `specs/bucket/mutations/NoWalAcksAfterState.cfg`.
+    pub wal_acks_after_state: bool,
 }
 
 impl Rules {
@@ -863,6 +934,16 @@ impl Rules {
         wal_contiguous: true,
         wal_shared_reclaim_all_cells: true,
         wal_shared_degrade_on_fence: true,
+        prefix_before_get: true,
+        states_trusted: true,
+        collector_reread: true,
+        contiguous_prefix: true,
+        dropped_named: true,
+        collector_to_state_end: true,
+        record_before_upload: true,
+        trusted_cleanup: true,
+        state_before_ack: true,
+        wal_acks_after_state: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -907,6 +988,16 @@ impl Rules {
             "wal_contiguous" => rules.wal_contiguous = false,
             "wal_shared_reclaim_all_cells" => rules.wal_shared_reclaim_all_cells = false,
             "wal_shared_degrade_on_fence" => rules.wal_shared_degrade_on_fence = false,
+            "prefix_before_get" => rules.prefix_before_get = false,
+            "states_trusted" => rules.states_trusted = false,
+            "collector_reread" => rules.collector_reread = false,
+            "contiguous_prefix" => rules.contiguous_prefix = false,
+            "dropped_named" => rules.dropped_named = false,
+            "collector_to_state_end" => rules.collector_to_state_end = false,
+            "record_before_upload" => rules.record_before_upload = false,
+            "trusted_cleanup" => rules.trusted_cleanup = false,
+            "state_before_ack" => rules.state_before_ack = false,
+            "wal_acks_after_state" => rules.wal_acks_after_state = false,
             _ => return false,
         }
         true

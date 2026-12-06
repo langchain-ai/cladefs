@@ -684,7 +684,7 @@ mod real {
     const START_TIMEOUT: Duration = Duration::from_secs(60);
     const READY_TIMEOUT: Duration = Duration::from_secs(15);
     const GUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+    pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
     const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 
     /// Serializes client connection admission with non-forced `Stop*` idle checks (review 575
@@ -2437,9 +2437,20 @@ mod tests {
             "guest stream must not be opened before mTLS authentication"
         );
         drop(_stalled);
+        assert_eq!(stop(&daemon, key, false).await, Ok(()));
 
         // 2. Authenticated mTLS client transfers >384 KiB (exceeding 256 KiB rustls buffer limit;
         // `#3689`), then sends `close_notify` and waits for clean half-close shutdown (`#3688`).
+        // Re-start with production `real::HANDSHAKE_TIMEOUT` (10 s) so Step 1's short 350 ms
+        // stalled-handshake timeout never aborts the legitimate mTLS handshake under full-suite
+        // CPU load (board 16484).
+        daemon.exports.use_backend(Arc::new(InProcessEchoBackend {
+            opened: Arc::clone(&opened),
+            handshake_timeout: real::HANDSHAKE_TIMEOUT,
+            shutdown_err: None,
+        }));
+        let exported = serve(&daemon, key, false, None).await.unwrap();
+        assert!(exported.tls);
         let client_cfg = load_test_mtls_client_config(&tls_dir);
         let addr = exported.address.clone();
         let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();

@@ -23,7 +23,8 @@ Configuration is strictly separated into three tiers:
    (`CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE`, `CLADEFS_KMS_OPENBAO_TOKEN`,
    `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`,
    `CLADEFSD_BUCKET_<N>_*`), bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/chaos hooks
-   (`FAILPOINTS`, `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`).
+   (`FAILPOINTS`, `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`,
+   `CLADEFS_BUCKET_REWRITE_EVERY`: a bucket's writes of one key spaced as GCS's are, such as `1s`).
 
 ```sh
 cladefsd --config /etc/cladefs/cladefs.toml
@@ -251,9 +252,12 @@ direct-to-cold-bucket threshold. For cross-AZ takeover recovery, set
 refuses any bucket URL in a cell head outside `[fast_wal].bucket` and that
 allowlist. Fast WAL cells
 (`CreateCellRequest.fast_wal = true`, `FsyncLevel.FSYNC_LEVEL_FAST_WAL`) perform
-zero local disk `fsync`s and keep compute nodes 100% stateless cache-only; losing
-any node at any time loses zero acknowledged commits, and takeover from another
-host fences and recovers the active WAL automatically.
+zero local disk `fsync`s on the commit path and keep compute nodes 100% stateless
+cache-only; losing any node at any time loses zero acknowledged commits, and
+takeover from another host fences and recovers the active WAL automatically.
+The cell directory, a cache, has each framed segment synced, and its entry,
+in the background as the segment's framing ends, off every commit, so that a
+crash leaves a directory that opens again (board 16487).
 
 ### GCS buckets (gRPC)
 
@@ -490,6 +494,7 @@ is listed in `crates/cladefs/src/cladefsd/metrics.rs`'s module doc):
 | Family | What |
 |---|---|
 | `cladefsd_grpc_server_calls_total`, `cladefsd_grpc_server_errors_total`, `cladefsd_grpc_server_duration_seconds` (histogram) | gRPC calls served, by `service` (`cladefs.cladefsd.v1.Cladefsd`, the control API; `cladefs.peer.v1.Peer`) and `method`, each of the .protos' and `unknown`: their count, those failed (a status other than OK, or their stream cut), and how long each took to its answer's end, a stream's whole life. Refusals while the daemon drains count, `UNAVAILABLE`. |
+| `cladefsd_bucket_rewritable_wait_seconds` (histogram) | How long serving each gRPC call waited for the bucket's backend to take another write of a key (GCS takes about one a second per object; a file bucket as `CLADEFS_BUCKET_REWRITE_EVERY` says), by `service` and `method`, a wait each, zero for one taken at once, while the call is in flight, on whatever task its work runs (a cell's uploader opened for it among them); `service="none",method="none"`, waits of no call's (board 16307). A control RPC's time that is mostly this is waiting out GCS's spacing (board 16305). |
 | `cladefsd_grpc_client_calls_total`, `cladefsd_grpc_client_errors_total`, `cladefsd_grpc_client_duration_seconds` | The calls the daemon made of its peers (parts, migrations), alike. |
 | `cladefsd_migrations{state}` | Live migrations under way: from this host `preparing` and `moving`, to it `taking`. |
 | `cladefsd_migrations_total{outcome}` | Migrations from this host `prepared`, `aborted` (their prepare failed), `accepted`, `refused`, and `given_up` by their targets. |

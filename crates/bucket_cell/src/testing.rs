@@ -120,7 +120,7 @@ impl Default for SimBucket {
             inner: Arc::default(),
             home: 0,
             pinned: false,
-            ratchet: Arc::new(formats::Ratchet::current()),
+            ratchet: Arc::new(crate::object_bucket::default_ratchet()),
         }
     }
 }
@@ -873,6 +873,57 @@ impl Bucket for Direct {
     }
 }
 
+/// cladefs: the keys of the epochs of a cell made in a bucket at the tests' storage gate
+/// ([`crate::object_bucket::default_ratchet`]): every epoch's under its own path from 6 on, a cell
+/// made of 39; format 38's flat below (doc-33, Keys). Tests of a cell their writer or head names
+/// key it by that's paths instead ([`crate::Writer::paths`], [`layout::Head::paths`]).
+pub fn paths() -> layout::Paths {
+    match crate::object_bucket::default_ratchet().storage() >= layout::STORAGE_EPOCH_STATES {
+        true => layout::Paths::NEW,
+        false => layout::Paths::FLAT,
+    }
+}
+
+/// cladefs: the objects of every state of `cell`'s, of every epoch's path, sorted by their epochs
+/// and numbers (doc-33).
+pub async fn states(bucket: &impl Bucket, cell: CellId) -> Vec<crate::bucket::Meta> {
+    let mut listed = Vec::new();
+    for epoch in crate::epochs::of(bucket, cell).await.unwrap() {
+        listed.extend(crate::bucket::list(bucket, &layout::states_of(cell, epoch)).await.unwrap());
+    }
+    crate::epochs::sorted(listed, |kind| match kind {
+        layout::Kind::State { cell: of, epoch, n } if of == cell => Some((epoch, n)),
+        _ => None,
+    })
+}
+
+/// cladefs: the objects of `cell` of the kind `name` names ([`layout::Kind::name`]): `segment`,
+/// `checkpoint`, `extent`, `state`, `wal`; listed by the cell's prefix, both layouts' keys (doc-33,
+/// Keys), sorted by their epochs, then their numbers.
+pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crate::bucket::Meta> {
+    let listed = crate::bucket::list(bucket, &cell.prefix()).await.unwrap();
+    crate::epochs::sorted(listed, |kind| match kind {
+        Kind::Segment { cell: of, segment, epoch }
+        | Kind::Checkpoint { cell: of, segment, epoch }
+        | Kind::Extent { cell: of, epoch, segment, .. }
+        | Kind::Wal { cell: of, epoch, segment }
+        | Kind::State { cell: of, epoch, n: segment }
+            if of == cell && kind.name() == name =>
+        {
+            Some((epoch, segment))
+        }
+        _ => None,
+    })
+}
+
+/// cladefs: a ratchet at `storage`, for a bucket gated there (doc-28): one before the ratchet to
+/// layout 39 (storage 5), whose heads are swapped, for tests of what 38 does.
+pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
+    let gates =
+        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    Arc::new(formats::Ratchet::from_gates(gates).expect("a storage version this build reads"))
+}
+
 /// cladefs: the ID of the version [`versioned`] names.
 pub const VERSION: u64 = 0xa;
 
@@ -901,7 +952,9 @@ pub async fn versioned_by<B: Bucket + 'static>(
     use crate::batch::{Commit, SegmentBuilder};
     let cut = layout::NewVersion { id, keep_last: None };
     let batch = SegmentBuilder::from(Commit { tag: id, extents, ..Commit::default() });
-    let framed = batch.cut(cut, &mut writer.chain()).frame(writer.keys().encrypting());
+    // Framed at the format its bucket's gate writes, as a writer's own segments are (review 706).
+    let cutting = batch.cut(cut, &mut writer.chain());
+    let framed = cutting.frame_as(writer.keys().encrypting(), writer.framing());
     let at = writer.add_segment(framed).unwrap();
     writer.upload(at).await.unwrap();
     writer.acknowledge().await.unwrap();
@@ -986,11 +1039,16 @@ pub async fn collect_until_quiet(
     let mut collector = crate::collector::Collector::new();
     let (mut total, mut quiet) = (crate::collector::Report::default(), 0);
     for sweep in 0..SWEEPS {
-        let report = collector.collect(bucket, 1 << 40 | sweep).await?;
+        let (report, left) = collector.collect_with_left(bucket, 1 << 40 | sweep).await?;
         total += report;
-        quiet = if report.deleted == 0 { quiet + 1 } else { 0 };
+        // A sweep that left a cell (`Error::Left`, e.g. because a concurrent uploader/writer
+        // updated its head mid-pass) did not establish quiescence (board 16472).
+        quiet = if report.deleted == 0 && left == 0 { quiet + 1 } else { 0 };
         if quiet == 2 {
             return Ok(total);
+        }
+        if left > 0 {
+            tokio::task::yield_now().await;
         }
     }
     panic!("{SWEEPS} sweeps of the collector, which kept doing something: {total:?}");
@@ -1073,6 +1131,23 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
     let mut versions: BTreeSet<(CellId, u64)> = BTreeSet::new();
     let mut retirable = BTreeSet::new();
     for (&cell, record) in &records {
+        // cladefs: its per-epoch states (doc-33): those from the newest on, a live cell's, or a
+        // deleted one's while it is not dead, its references' origins reading it; every one of a
+        // shredded cell's, until it is deleted.
+        needed.extend(
+            keys.iter()
+                .filter(|key| match layout::kind(key) {
+                    Kind::State { cell: of, epoch, n } if of == cell => {
+                        let newest = record.state.is_none_or(|newest| (epoch, n) >= newest);
+                        match record.deleted() {
+                            true => !dead(cell) && newest,
+                            false => record.shredded || newest,
+                        }
+                    }
+                    _ => false,
+                })
+                .cloned(),
+        );
         // Every cell's head stays, a deleted one's final, which fences its writers (TASK-174,
         // TASK-407): but that of a cell that goes whole (TASK-455).
         let head = layout::head(cell);
@@ -1672,7 +1747,7 @@ mod tests {
     fn held_creates_wait_for_objects_at_their_keys_to_be_deleted() {
         let bucket = SimBucket::new();
         bucket.hold(test_cell(2), 1);
-        let key = layout::segment(test_cell(2), 4, 1);
+        let key = layout::Keys::segment(paths(), test_cell(2), 4, 1);
         let footer = layout::Chain::new(test_cell(2), 1, 4, 0).close(layout::Contents::default());
         let stale = layout::Segment { data: Vec::new(), footer }.encode(encrypting(test_cell(1)));
         let created = bucket.put(&key, stale.into(), PutMode::Create);

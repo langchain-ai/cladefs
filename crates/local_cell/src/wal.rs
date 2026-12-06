@@ -987,26 +987,29 @@ pub(crate) fn recover<D: Dir>(
     cell: CellId,
     ephemeral: Option<Option<u64>>,
 ) -> Result<Recovered, Error> {
-    recover_mode(dir, cell, ephemeral, false)
+    recover_mode(dir, cell, ephemeral, None)
 }
 
 /// Like [`recover`], inspecting the local WAL strictly read-only without removing interrupted
-/// framing files, unlinking raw/log/segment files, or syncing directories (board 16190, review
-/// 719 #4428).
+/// framing files, unlinking raw/log/segment files, or syncing directories, and authenticating
+/// every whole framed footer and raw/log record under `keys` BEFORE selecting or discarding
+/// acknowledged segments (board 16190, review 719 #4428, board 16456 / review 732 #4479).
 pub(crate) fn recover_read_only<D: Dir>(
     dir: &D,
     cell: CellId,
     ephemeral: Option<Option<u64>>,
+    keys: &bucket_cell::keys::Ring,
 ) -> Result<Recovered, Error> {
-    recover_mode(dir, cell, ephemeral, true)
+    recover_mode(dir, cell, ephemeral, Some(keys))
 }
 
 fn recover_mode<D: Dir>(
     dir: &D,
     cell: CellId,
     ephemeral: Option<Option<u64>>,
-    read_only: bool,
+    read_only_keys: Option<&bucket_cell::keys::Ring>,
 ) -> Result<Recovered, Error> {
+    let read_only = read_only_keys.is_some();
     bucket_cell::buggify::probe("wal_recover");
     let (start_file, start) = StartFile::read(dir)?;
     let listed = |kind| -> Result<BTreeSet<u64>, Error> {
@@ -1103,12 +1106,12 @@ fn recover_mode<D: Dir>(
         let segment = SegmentId { cell: cell.id, number };
         let again = broken && raw.contains(&number) && own.contains(&number);
         let footer = match framed.contains(&number) && !again {
-            true => whole_footer(dir, segment, left(number), read_only)?,
+            true => whole_footer(dir, segment, left(number), read_only_keys)?,
             false => None,
         };
         let records = match (&footer, raw.contains(&number)) {
             (None, true) => {
-                let Logged { records, refused, .. } = log_records(dir, segment, None)?;
+                let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
                 if refused {
                     refusing.insert(number);
                 }
@@ -1165,6 +1168,9 @@ fn recover_mode<D: Dir>(
     // stay until the commit is durable: the commit is not.
     let mut segments: Vec<(Footer, u64)> = Vec::new();
     let mut closing = BTreeMap::new();
+    // cladefs: the segments kept framed whole, whose raw files and logs go once what is kept is
+    // known (below), as one may yet be closed again from them (board 16487).
+    let mut framed_whole = Vec::new();
     for (at, (number, found_here)) in found.iter().enumerate() {
         let number = *number;
         let segment = SegmentId { cell: cell.id, number };
@@ -1195,10 +1201,10 @@ fn recover_mode<D: Dir>(
             // commit is the bucket's, whole, whatever is left of the segments after it.
             Found::Whole(footer) => match &footer.contents.continued {
                 Some(continued) if !acknowledged(footer) && !ended(at, continued.commit) => {
-                    (log_records(dir, segment, None)?.records, true)
+                    (log_records(dir, segment, read_only_keys)?.records, true)
                 }
                 _ => {
-                    settled(number)?;
+                    framed_whole.push(number);
                     segments.push((footer.clone(), number));
                     continue;
                 }
@@ -1263,6 +1269,46 @@ fn recover_mode<D: Dir>(
             break;
         }
     }
+    // cladefs: and what is kept ends inside no commit, which an opening refuses: the last kept
+    // going on with a commit whose ending segment went, after it went on with another no segment
+    // ends and its log held nothing to close it again from, is closed again without it, from its
+    // own log, or goes, and so on back (board 16487). A cache-only directory's (a fast WAL cell's,
+    // doc-29) logs hold no record: a segment framed whole ending one commit and going on with the
+    // next, the next's segment lost, went, and the one before it, going on with the first, was
+    // kept, its raw file and log gone already.
+    while let Some((footer, number)) = segments.last()
+        && footer.contents.continued.is_some()
+        && !acknowledged(footer)
+    {
+        let number = *number;
+        let segment = SegmentId { cell: cell.id, number };
+        // Its log's records hold only with its raw data, as those of a segment found (above): a
+        // crash may keep a cache-only directory's log, its raw file's removal kept too.
+        let mut records = match closing.remove(&number) {
+            Some(records) => records,
+            None if raw.contains(&number) => log_records(dir, segment, None)?.records,
+            None => Vec::new(),
+        };
+        if records.last().is_some_and(|record| record.continued.is_some()) {
+            records.pop();
+        }
+        segments.pop();
+        if !after_start(&records) {
+            gone(number)?;
+            continue;
+        }
+        if !read_only && framed.contains(&number) {
+            remove(dir, &segment_path(segment))?;
+        }
+        let previous = segments.last().map(|(footer, _)| footer);
+        segments.push((closed_again(cell, previous, &records)?, number));
+        closing.insert(number, records);
+    }
+    for number in framed_whole {
+        if !closing.contains_key(&number) && segments.iter().any(|&(_, kept)| kept == number) {
+            settled(number)?;
+        }
+    }
     // Those acknowledged by the start, whose files' removal a crash undid, are the bucket's: they
     // go again. For an ephemeral cell, segments live locally until all their extents are freed.
     let (gone, segments): (Vec<_>, Vec<_>) =
@@ -1270,7 +1316,7 @@ fn recover_mode<D: Dir>(
     if !read_only && ephemeral.is_none() {
         for (footer, number) in gone {
             remove(dir, &segment_path(SegmentId { cell: cell.id, number }))?;
-            for (extent, _) in footer.own() {
+            for extent in footer.own_extents() {
                 remove(dir, &extent_path(extent))?;
             }
         }
@@ -1300,21 +1346,48 @@ fn whole_footer<D: Dir>(
     dir: &D,
     segment: SegmentId,
     left: bool,
-    read_only: bool,
+    read_only_keys: Option<&bucket_cell::keys::Ring>,
 ) -> Result<Option<Footer>, Error> {
     let path = segment_path(segment);
     let file = dir.open(&path, true)?;
-    let footer = match read_frame(&file, &extent_frame::NoKeys)? {
-        // cladefs: a footer that passed its check but doesn't decode, another build's or a bug's,
-        // fails the recovery: taken for none, its segment's commits would be taken for lost.
-        Some((parts, footer)) => {
-            let footer = segment_footer(&footer).with_context(|| path.clone())?;
-            if let Some(footer) = &footer {
-                footer.validate_runs_within(parts.frame.data_len).with_context(|| path.clone())?;
+    let footer = match read_only_keys {
+        Some(ring) => {
+            // Read-only inspection authenticates every structurally valid framed segment under
+            // the cell's key ring BEFORE `recover_mode` classifies it as `acknowledged(footer)`
+            // or discards it (board 16456, review 732 #4479).
+            match read_frame(&file, &ring.of(segment.cell))? {
+                Some((parts, footer)) => {
+                    let footer = segment_footer(&footer).with_context(|| path.clone())?;
+                    if let Some(footer) = &footer {
+                        footer
+                            .validate_runs_within(parts.frame.data_len)
+                            .with_context(|| path.clone())?;
+                    }
+                    footer
+                }
+                None => {
+                    if read_frame(&file, &extent_frame::NoKeys)?.is_some() {
+                        anyhow::bail!("{path} failed authenticated frame verification");
+                    }
+                    None
+                }
             }
-            footer
         }
-        None => None,
+        None => match read_frame(&file, &extent_frame::NoKeys)? {
+            // cladefs: a footer that passed its check but doesn't decode, another build's or a
+            // bug's, fails the recovery: taken for none, its segment's commits would be taken for
+            // lost.
+            Some((parts, footer)) => {
+                let footer = segment_footer(&footer).with_context(|| path.clone())?;
+                if let Some(footer) = &footer {
+                    footer
+                        .validate_runs_within(parts.frame.data_len)
+                        .with_context(|| path.clone())?;
+                }
+                footer
+            }
+            None => None,
+        },
     };
     if !left {
         return Ok(footer);
@@ -1323,7 +1396,7 @@ fn whole_footer<D: Dir>(
     // not: what a recovery holding no key yet tells of an encrypted one, never taken for torn and
     // closed again from its raw file (TASK-411.3).
     let whole = footer.is_some() && extent_frame::check(&read_whole(&file)?).is_ok();
-    if whole && !read_only {
+    if whole && read_only_keys.is_none() {
         file.sync()?;
     }
     Ok(footer.filter(|_| whole))
@@ -2691,7 +2764,7 @@ mod tests {
         let seg_file = dir.create(&segment_path(seg), true).unwrap();
         seg_file.write_at(&framed, 0).unwrap();
         assert!(
-            whole_footer(&dir, seg, false, false).is_err(),
+            whole_footer(&dir, seg, false, None).is_err(),
             "whole_footer must refuse a segment footer whose run extends past data_len"
         );
 
@@ -3027,7 +3100,8 @@ mod tests {
 
         let mutations = Arc::new(AtomicUsize::new(0));
         let wrapped = NoMutDir { inner: dir, mutations: mutations.clone() };
-        let recovered = recover_read_only(&wrapped, CELL, None).unwrap();
+        let ring = bucket_cell::testing::ring([CELL]);
+        let recovered = recover_read_only(&wrapped, CELL, None, &ring).unwrap();
         assert_eq!(recovered.segments.len(), 1);
         assert_eq!(
             mutations.load(Ordering::SeqCst),
@@ -3036,9 +3110,10 @@ mod tests {
         );
     }
 
-    /// Review 724 #4454 & #4460: `verify_closing_read_only` must authenticate raw/log MACs under
-    /// the cell's keys before trusting footers AND report the reconstructed data length (including
-    /// `Runs::Held` bytes not yet written to the raw segment file).
+    /// Review 724 #4454 & #4460, board 16456 (review 732 #4479): `recover_read_only` +
+    /// `verify_read_only` must authenticate raw/log MACs AND whole framed footers under the cell's
+    /// keys BEFORE selecting or discarding acknowledged segments, and report reconstructed data
+    /// length (including `Runs::Held` bytes not yet written to the raw segment file).
     #[test]
     fn verify_closing_read_only_authenticates_mac_and_sizes_held_runs() {
         let dir = MemDir::new();
@@ -3058,7 +3133,7 @@ mod tests {
         seg_log.append(&[record]).unwrap();
 
         let ring = bucket_cell::testing::ring([CELL]);
-        let recovered = recover_read_only(&dir, CELL, None).unwrap();
+        let recovered = recover_read_only(&dir, CELL, None, &ring).unwrap();
         assert_eq!(recovered.segments.len(), 1);
         let sizes = recovered.verify_read_only(&dir, CELL, &ring).unwrap();
         assert_eq!(
@@ -3068,8 +3143,8 @@ mod tests {
         );
 
         // Write a syntactically valid, CRC-valid log record MACed under a forged DEK (same key id)
-        // after an authentic header: keyless recovery accepts the framing CRC, while
-        // `verify_read_only` MUST reject the unauthentic record MAC (#4454).
+        // after an authentic header: `recover_read_only` MUST reject the unauthentic record MAC
+        // before selecting segments (#4454, board 16456).
         let (dek, key_id) = bucket_cell::testing::encrypting(CELL);
         let mut wrong_bytes = *dek.expose();
         wrong_bytes[0] ^= 0xFF;
@@ -3085,24 +3160,19 @@ mod tests {
             .append(&[LogRecord { contents: contents2, runs: Runs::Held(Bytes(vec![0xCD; 4096])) }])
             .unwrap();
 
-        let recovered_tampered = recover_read_only(&dir, CELL, None).unwrap();
-        assert_eq!(
-            recovered_tampered.segments.len(),
-            1,
-            "keyless recovery pass does not check MAC"
-        );
         assert!(
-            recovered_tampered.verify_read_only(&dir, CELL, &ring).is_err(),
-            "review 724 #4454: verify_read_only must reject a tampered raw/log MAC"
+            recover_read_only(&dir, CELL, None, &ring).is_err(),
+            "review 724 #4454: recover_read_only must reject a tampered raw/log MAC"
         );
 
-        // Review 730 #4471: a whole framed segment whose footer passes CRC checks under NoKeys
-        // but fails its keyed footer MAC MUST also be rejected by `verify_read_only`.
+        // Review 730 #4471 & board 16456 (review 732 #4479): a whole framed segment whose footer
+        // passes CRC checks under NoKeys but fails its keyed footer MAC MUST be rejected by
+        // `recover_read_only` even when `StartFile` classifies it as already acknowledged!
         let framed_dir = MemDir::new();
         create_cell_dirs(&framed_dir, CELL.id).unwrap();
         left_open(&framed_dir, 0, 1, &[commit(1, 0, 0)]);
         let _ = recover_closing(&framed_dir).unwrap();
-        let rec_ok = recover_read_only(&framed_dir, CELL, None).unwrap();
+        let rec_ok = recover_read_only(&framed_dir, CELL, None, &ring).unwrap();
         assert!(rec_ok.closing.is_empty());
         assert_eq!(rec_ok.verify_read_only(&framed_dir, CELL, &ring).unwrap().get(&0), Some(&4096));
         let wrong_ring = bucket_cell::keys::Ring::writing_under(
@@ -3110,8 +3180,23 @@ mod tests {
             extent_frame::Secret::from_bytes(&wrong_bytes),
         );
         assert!(
-            rec_ok.verify_read_only(&framed_dir, CELL, &wrong_ring).is_err(),
-            "review 730 #4471: verify_read_only must reject a whole framed segment whose footer MAC fails under the cell key"
+            recover_read_only(&framed_dir, CELL, None, &wrong_ring).is_err(),
+            "review 730 #4471: recover_read_only must reject a whole framed segment whose footer MAC fails under the cell key"
+        );
+
+        // Now mark commit 1 as acknowledged via StartFile so `recover_mode` would partition
+        // segment 0 into `gone`: valid keys succeed with 0 pending segments, while forged keys
+        // MUST still fail before discarding the unauthenticated frame (board 16456).
+        let mut start_file = StartFile::read(&framed_dir).unwrap().0;
+        start_file.write(&framed_dir, Some(1)).unwrap();
+        let ack_ok = recover_read_only(&framed_dir, CELL, None, &ring).unwrap();
+        assert!(
+            ack_ok.segments.is_empty(),
+            "acknowledged segment should partition out under valid key"
+        );
+        assert!(
+            recover_read_only(&framed_dir, CELL, None, &wrong_ring).is_err(),
+            "board 16456: recover_read_only must authenticate acknowledged whole frames before discarding them"
         );
     }
 }

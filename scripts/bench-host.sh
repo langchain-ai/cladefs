@@ -27,6 +27,8 @@
 # from there in. CLADEFS_ZSTD_LEVEL is the zstd level extent stores compress their parts at (default 1; 0
 # stores them raw), to measure others. CLADEFS_BUCKET_LATENCY_MS adds that many milliseconds to each
 # of the bucket's requests (bucket_cell's object_store_at), as a farther bucket would.
+# CLADEFS_BUCKET_REWRITE_EVERY spaces the bucket's writes of one key as GCS's are, 1s unless set
+# (scripts/test-e2e.sh, board 16307); 0 turns it off, to compare with runs from before it.
 # CLADEFS_GUEST_CMDLINE adds to the guest kernel's arguments (such as cpuidle_haltpoll.force=1), to
 # measure them. CLADEFS_GUEST_KERNEL_BUILD (release or debug) builds the guest kernel from the
 # source on the test host. CLADEFS_TEST_HOST_LIMIT caps the run's time there (timeout's DURATION,

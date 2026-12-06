@@ -75,9 +75,10 @@ where
 /// Runs `work` without cancelling on [`gone`] / [`until_gone`] / [`cancelled`]: used once a
 /// control call has committed to a mutation (such as importing an image or finishing a newly
 /// allocated cell) that must run to completion even if its caller gives up (board 5599, board
-/// 14867).
-pub async fn finish_to_end<F: Future>(work: F) -> F::Output {
-    GONE.scope(None, work).await
+/// 14867). No async fn, as [`inherit`] (board 16360): one would keep `work` twice, as its argument
+/// and in the scope it awaits, which every future up its chain would then hold.
+pub fn finish_to_end<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    GONE.scope(None, work)
 }
 
 /// Captures the current task's caller-cancellation scope synchronously and applies it to `work` so

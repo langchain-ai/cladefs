@@ -935,6 +935,47 @@ impl OpenCell {
         self.fork_span(cell).run_async(forking).await
     }
 
+    /// cladefs: forks the open cell, at a version, to `cell`, as [`OpenCell::fork_into`] does, its
+    /// child made on this host and opened at once, as `opening` says, placed at `token` if given
+    /// (board 16305, doc-33 "Cells made off the bucket path"): on the version's state as this host
+    /// holds it, the fork's protocol in the background, nothing of the child uploaded before its
+    /// head is made ([`host_cell::fork_local_on`]). Returns the child, open. `EINVAL` of an open
+    /// cell at no version.
+    pub async fn fork_local(
+        &self,
+        path: impl AsRef<Path>,
+        (cell, token): (CellId, Option<u64>),
+        opening: crate::Opening,
+    ) -> Result<OpenCell, Error> {
+        let path = path.as_ref();
+        let forking = async {
+            let admitted = self.admit(Changing::Cell)?;
+            let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
+            if !uploader.is_at_version() {
+                return Err(Errno::EINVAL.into());
+            }
+            let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
+            let child = bucket_cell::layout::Child { cell, owner };
+            let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
+                Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
+            };
+            let keeping = opening.keeping.clone();
+            let forked = (path, child, token);
+            let opened = host_cell::fork_local_on(
+                &self.host,
+                admitted.local(),
+                uploader,
+                forked,
+                inherited,
+                keeping,
+            );
+            // Boxed (board 16216): an opening's future is large.
+            let opened = Box::pin(opened).await?;
+            Box::pin(OpenCell::new(path, opened, opening)).await
+        };
+        self.fork_span(cell).run_async(forking).await
+    }
+
     /// cladefs: the span of a fork of it to `cell`.
     fn fork_span(&self, cell: CellId) -> trace::Span {
         let span = trace::Span::start("store.fork");

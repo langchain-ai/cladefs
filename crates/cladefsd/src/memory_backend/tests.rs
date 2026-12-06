@@ -5220,10 +5220,8 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         ))
         .unwrap();
     let list_seg_keys = || -> std::collections::BTreeSet<String> {
-        let prefix = bucket_cell::layout::segments(parent_cell);
         runtime
-            .block_on(bucket_cell::bucket::list(&*bucket, &prefix))
-            .unwrap()
+            .block_on(bucket_cell::testing::objects(&*bucket, parent_cell, "segment"))
             .into_iter()
             .map(|m| m.key)
             .collect()

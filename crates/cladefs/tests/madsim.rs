@@ -15,6 +15,8 @@
 
 #![cfg(madsim)]
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "madsim/cold_base.rs"]
 mod cold_base;
 #[path = "madsim/regions.rs"]
@@ -22,7 +24,7 @@ mod regions;
 #[path = "madsim/reopen.rs"]
 mod reopen;
 
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket, RoutedBucket};
 use cladefs::cladefsd::control::proto::{
     CreateCellRequest, ForkCellRequest, StatCellRequest, SyncCellRequest,
 };
@@ -256,21 +258,25 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
         // As the host whose token it has: its zone's, its threshold.
         let (mut config, large_extent) = fast.config(u8::try_from(token).unwrap());
         if fast.shared {
-            let mut incarnation: u64 = madsim::rand::random();
-            if incarnation == 0 {
-                incarnation = 1;
+            // A hub of each stream format, as cladefsd's (board 16189): `fast wal` v2 for cells
+            // of buckets at `storage` 5, v3 for those at 6, each its own incarnation's streams.
+            use local_cell::fast_wal_shared::{SharedFastWalHub, StreamVersion};
+            for version in [StreamVersion::V2, StreamVersion::V3] {
+                let incarnation = madsim::rand::random::<u64>().max(1);
+                let clock: local_cell::upload::Clock =
+                    Arc::new(|d| Box::pin(madsim::time::sleep(d)));
+                let (shared_hub, shared_driver) = SharedFastWalHub::new(
+                    incarnation,
+                    version,
+                    config.bucket_url.clone(),
+                    config.bucket.clone(),
+                    config.max_writer_appends,
+                    config.max_segment_bytes,
+                    clock,
+                );
+                tokio::spawn(shared_driver.run());
+                config = config.with_shared(shared_hub);
             }
-            let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(madsim::time::sleep(d)));
-            let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
-                incarnation,
-                config.bucket_url.clone(),
-                config.bucket.clone(),
-                config.max_writer_appends,
-                config.max_segment_bytes,
-                clock,
-            );
-            tokio::spawn(shared_driver.run());
-            config = config.with_shared(shared_hub);
         }
         daemon.use_fast_wal(config, large_extent);
     }
@@ -331,6 +337,21 @@ fn current_daemon() -> Option<Arc<cladefs::cladefsd::Daemon>> {
 fn daemon_on(node: madsim::task::NodeId) -> Option<Arc<cladefs::cladefsd::Daemon>> {
     let key = (std::thread::current().id(), node);
     daemons().lock().unwrap().get(&key).cloned()
+}
+
+/// The daemon simulated node `node` runs now, as a weak reference: none if it runs none. Another
+/// there later ([`started_again_since`]) is a host started again since (board 16380).
+fn daemon_now(node: madsim::task::NodeId) -> std::sync::Weak<cladefs::cladefsd::Daemon> {
+    daemon_on(node).map_or_else(std::sync::Weak::new, |daemon| Arc::downgrade(&daemon))
+}
+
+/// Whether simulated node `node`'s daemon is another than `then` ([`daemon_now`]), or none: a host
+/// started again since, or down.
+fn started_again_since(
+    node: madsim::task::NodeId,
+    then: &std::sync::Weak<cladefs::cladefsd::Daemon>,
+) -> bool {
+    !matches!((then.upgrade(), daemon_on(node)), (Some(then), Some(now)) if Arc::ptr_eq(&then, &now))
 }
 
 /// cladefs: forgets the daemon simulated node `node` booted, the node killed.
@@ -442,20 +463,40 @@ fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
 /// faults: what a shadow's copy of the bucket is made of ([`reopen`], board 15001).
 fn world_of_objects()
 -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
+    world_spaced(Duration::ZERO)
+}
+
+/// cladefs: what [`world_of_objects`] makes, its bucket spacing its writes of one key `every`
+/// apart, as GCS takes them a second apart (board 16307): what a request path waits for them shows
+/// in simulated time, as no bucket of the world's showed it before (board 16305).
+fn world_spaced(
+    every: Duration,
+) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
     // Once a process: a determinism check runs the test twice in it.
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
     // What an earlier run in this process found (a determinism check's): its own.
     drop(bucket_cell::buggify::violations());
     let objects = Arc::new(object_store::memory::InMemory::new());
+    let (bucket, seeded) = seeded_bucket(objects.clone(), ODDS, every);
+    (bucket, seeded, objects)
+}
+
+/// cladefs: a bucket of `objects`, its requests ordered and failed as the seed and `odds` say, its
+/// writes of one key spaced `every` apart.
+fn seeded_bucket(
+    objects: Arc<object_store::memory::InMemory>,
+    odds: bucket_cell::faults::Odds,
+    every: Duration,
+) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
-    let seeded = bucket_cell::faults::Seeded::new(objects.clone(), madsim::rand::random(), ODDS);
+    let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
     let seeded = Arc::new(seeded);
     madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
-    let bucket = ObjectBucket::new(Arc::new(backend), "");
-    (Arc::new(bucket.unrouted()), seeded.gate(), objects)
+    let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
+    (Arc::new(bucket.unrouted()), seeded.gate())
 }
 
 /// cladefs: how many zones' fast WAL buckets the hosts append their fast WAL cells' commits to
@@ -526,6 +567,10 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
         self.zone(url).map(drop)
     }
 
+    fn allowed(&self) -> Vec<String> {
+        (0..FAST_ZONES).map(Self::url).collect()
+    }
+
     fn open(
         &self,
         url: &str,
@@ -540,19 +585,27 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
 /// ([`world`]), with host-shared multi-cell fast WAL hubs enabled on each host (`storage` v5,
 /// Hotbed review 624 `#3946`).
 fn fast_buckets() -> Arc<FastBuckets> {
-    fast_buckets_mode(true)
+    fast_buckets_mode(true, ODDS)
 }
 
+/// cladefs: the zones' fast WAL buckets as [`fast_buckets`] makes them, each cell with a fast WAL
+/// of its own (no host-shared hub).
 fn fast_buckets_per_cell() -> Arc<FastBuckets> {
-    fast_buckets_mode(false)
+    fast_buckets_mode(false, ODDS)
 }
 
-fn fast_buckets_mode(shared: bool) -> Arc<FastBuckets> {
+/// cladefs: the zones' fast WAL buckets, their requests ordered as the cold bucket's are, and
+/// failed as `odds` say.
+fn fast_buckets_failing(odds: bucket_cell::faults::Odds) -> Arc<FastBuckets> {
+    fast_buckets_mode(true, odds)
+}
+
+fn fast_buckets_mode(shared: bool, odds: bucket_cell::faults::Odds) -> Arc<FastBuckets> {
     let (mut zones, mut faults) = (Vec::new(), Vec::new());
     let urls = (0..FAST_ZONES).map(|zone| format!("memory:///fast-{zone}")).collect();
     for _ in 0..FAST_ZONES {
         let objects = Arc::new(object_store::memory::InMemory::new());
-        let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), ODDS);
+        let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
         let seeded = Arc::new(seeded);
         madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
         let backend = bucket_cell::faults::SeededBackend(seeded.clone());
@@ -738,6 +791,332 @@ async fn two_daemons_boot_as_hosts_and_one_takes_the_others_cell() {
         .unwrap();
 }
 
+/// Board 16305 (doc-33, "Cells made off the bucket path"; the spec's `recordBeforeUpload`): a cell
+/// made on its host, through its control API or by a VM's opening, opens before its head is
+/// created, in its final form, in the background, which its uploads wait for. Its host killed at
+/// any moment, before its head lands, as it uploads or after, the collector passing over the
+/// bucket meanwhile: the bucket holds nothing of the cell, or its head with whatever else, never
+/// its segments without it; and a cell whose head landed another host takes, its recovery finding
+/// nothing lost. A cell its host lost before its head is lost (Ordered allows it).
+#[madsim::test]
+async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
+    use madsim::rand::Rng as _;
+    let (bucket, _) = world();
+    let (nodes, _roots) = hosts(2, &bucket);
+    let handle = madsim::runtime::Handle::current();
+    let collector = collector(&bucket);
+    let passes = {
+        let bucket = bucket.clone();
+        collector.spawn(async move {
+            for holder in 1..=u64::MAX {
+                let after = madsim::rand::thread_rng().gen_range(50..500);
+                madsim::time::sleep(Duration::from_millis(after)).await;
+                collect_pass(&bucket, None, holder).await;
+            }
+        })
+    };
+    let manager = manager();
+    for round in 0..6u64 {
+        let host = handle.get_node(nodes[0].id()).unwrap();
+        // Made through the control API, or by a VM's opening, as the seed says.
+        let by_control = madsim::rand::thread_rng().gen_bool(0.5);
+        let (made, making) = futures::channel::oneshot::channel();
+        let writing = host.spawn(async move {
+            let guest = guest().await;
+            let cell = if by_control {
+                let mut daemon = connect(1).await;
+                let request = CreateCellRequest {
+                    capacity: 64 << 20,
+                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
+                    ..CreateCellRequest::default()
+                };
+                let Ok(made) = daemon.create_cell(request).await else { return };
+                let cell = made.into_inner().cell;
+                if guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_err() {
+                    return;
+                }
+                cell
+            } else {
+                let Ok(cell) = guest.open_new(0, 64 << 20).await else { return };
+                cell
+            };
+            let _ = made.send(cell);
+            for sequence in 1..=4 {
+                let extent = cladefs::ExtentId { cell, sequence };
+                if guest.write(extent, 0, &block_of(round, sequence)).await.is_err() {
+                    return;
+                }
+                let level = match sequence % 2 {
+                    0 => cladefs::Commit::Uploaded,
+                    _ => cladefs::Commit::Ordered,
+                };
+                if guest.commit(level).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let Ok(cell) = making.await else {
+            restart_host(nodes[0].id()).await;
+            continue;
+        };
+        // Killed before its head lands (a BUGGIFY site holds its making), as it uploads, or after.
+        let after = madsim::rand::thread_rng().gen_range(0..3000);
+        madsim::time::sleep(Duration::from_millis(after)).await;
+        restart_host(nodes[0].id()).await;
+        drop(writing);
+        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+        let objects = bucket_cell::bucket::list(&*bucket, &id.prefix()).await.unwrap();
+        let head = bucket_cell::layout::head(id);
+        let headless: Vec<_> = objects.iter().filter(|meta| meta.key != head).collect();
+        if !objects.iter().any(|meta| meta.key == head) {
+            assert!(
+                headless.is_empty(),
+                "round {round}: cell {cell}'s objects {headless:?} are in the bucket, its head not"
+            );
+            continue;
+        }
+        let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
+        if let Err(lost) = taken {
+            panic!("round {round}: cell {cell}, its head made: {lost}");
+        }
+    }
+    passes.abort();
+}
+
+/// Board 16305 (doc-33 "Cells made off the bucket path"; the spec's `"localFork"`,
+/// `recordBeforeUpload` and `forksCheck`): a fork of a version made on its host opens at once on
+/// the version's state as the host holds it, its fork's protocol in the background (its head
+/// created being made and claimed, its reference, the version read again, the fork made), which
+/// its uploads wait for; and its closes, and its next openings, wait for nothing of it. The version
+/// dropped at a random moment or not, the host killed at any, the collector passing meanwhile:
+/// the bucket holds none of the child's objects but its head while its fork is not made; a child
+/// whose fork was made another host takes, reading what it inherits as the version had it.
+#[madsim::test]
+async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
+    use cladefs::cladefsd::control::proto::{
+        CellKind, DropVersionsRequest, MakeVersionRequest, SyncCellRequest,
+    };
+    use madsim::rand::Rng as _;
+    let (bucket, _) = world();
+    let (nodes, _roots) = hosts(2, &bucket);
+    let handle = madsim::runtime::Handle::current();
+    let collector = collector(&bucket);
+    let passes = {
+        let bucket = bucket.clone();
+        collector.spawn(async move {
+            for holder in 1..=u64::MAX {
+                let after = madsim::rand::thread_rng().gen_range(50..500);
+                madsim::time::sleep(Duration::from_millis(after)).await;
+                collect_pass(&bucket, None, holder).await;
+            }
+        })
+    };
+    let manager = manager();
+    for round in 0..4u64 {
+        let host = handle.get_node(nodes[0].id()).unwrap();
+        let (made, making) = futures::channel::oneshot::channel();
+        let writing = host.spawn(async move {
+            let mut daemon = connect(1).await;
+            let base = CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk.into(),
+                ..CreateCellRequest::default()
+            };
+            let Ok(base) = daemon.create_cell(base).await else { return };
+            let base = base.into_inner().cell;
+            let writer = guest().await;
+            if writer.open_cell(cladefs::CellId { tenant: 0, id: base }).await.is_err() {
+                return;
+            }
+            let extent = cladefs::ExtentId { cell: base, sequence: 1 };
+            if writer.write(extent, 0, &block_of(round, 0)).await.is_err()
+                || writer.commit(cladefs::Commit::Uploaded).await.is_err()
+            {
+                return;
+            }
+            let versioning = MakeVersionRequest { tenant: 0, cell: base, keep_last: 0 };
+            let Ok(version) = daemon.make_version(versioning).await else { return };
+            let version = version.into_inner().version;
+            if daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.is_err() {
+                return;
+            }
+            let forking = ForkCellRequest { tenant: 0, cell: base, version, ..Default::default() };
+            let Ok(child) = daemon.fork_cell(forking).await else { return };
+            let child = child.into_inner().cell;
+            let _ = made.send((base, child));
+            // The version dropped as the fork's protocol runs, before its check or after, or not.
+            if madsim::rand::thread_rng().gen_bool(0.5) {
+                let after = madsim::rand::thread_rng().gen_range(0..1500);
+                madsim::time::sleep(Duration::from_millis(after)).await;
+                let dropping =
+                    DropVersionsRequest { tenant: 0, cell: base, versions: vec![version] };
+                let _ = daemon.drop_versions(dropping).await;
+            }
+            let forked = guest().await;
+            if forked.open_cell(cladefs::CellId { tenant: 0, id: child }).await.is_err() {
+                return;
+            }
+            for sequence in 1..=3 {
+                let extent = cladefs::ExtentId { cell: child, sequence };
+                if forked.write(extent, 0, &block_of(round, sequence)).await.is_err() {
+                    return;
+                }
+                let level = match sequence % 2 {
+                    0 => cladefs::Commit::Uploaded,
+                    _ => cladefs::Commit::Ordered,
+                };
+                if forked.commit(level).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let Ok((base, child)) = making.await else {
+            restart_host(nodes[0].id()).await;
+            continue;
+        };
+        // Killed before its fork is made (BUGGIFY sites hold its protocol), as it uploads, or after.
+        let after = madsim::rand::thread_rng().gen_range(0..3000);
+        madsim::time::sleep(Duration::from_millis(after)).await;
+        restart_host(nodes[0].id()).await;
+        drop(writing);
+        let id = bucket_cell::layout::CellId { tenant: 0, id: child };
+        let objects = bucket_cell::bucket::list(&*bucket, &id.prefix()).await.unwrap();
+        let head_key = bucket_cell::layout::head(id);
+        // The cell's own objects: not the collector's lease of it, which a pass giving up on a
+        // fork never made takes.
+        let gc = format!("{}gc/", id.prefix());
+        let others: Vec<_> = (objects.iter())
+            .filter(|meta| meta.key != head_key && !meta.key.starts_with(&gc))
+            .collect();
+        let made = match bucket_cell::head::get(&*bucket, id).await.unwrap() {
+            None => false,
+            Some(head) if head.deleted() => continue,
+            Some(head) => head.forking().is_none(),
+        };
+        if !made {
+            assert!(
+                others.is_empty(),
+                "round {round}: cell {child}'s objects {others:?} are in the bucket, its fork not made"
+            );
+            continue;
+        }
+        // Made: another host takes it, and reads what it inherited as the version had it.
+        let taken = manager.spawn(try_take(2, child, round + 2)).await.unwrap();
+        if let Err(lost) = taken {
+            panic!("round {round}: cell {child}, its fork made: {lost}");
+        }
+        let other = handle.get_node(nodes[1].id()).unwrap();
+        let read = other.spawn(async move {
+            let reader = guest().await;
+            reader.open_cell(cladefs::CellId { tenant: 0, id: child }).await?;
+            let inherited = cladefs::ExtentId { cell: base, sequence: 1 };
+            reader.read(inherited, 0, 4096).await
+        });
+        match read.await.unwrap() {
+            Ok(read) => assert_eq!(read, block_of(round, 0), "round {round}: cell {child}"),
+            Err(errno) => panic!("round {round}: reading cell {child}'s inherited block: {errno}"),
+        }
+    }
+    passes.abort();
+}
+
+/// cladefs: board 16307: the control RPCs of a VM's boot, each within its budget
+/// (`common/budgets.rs`, 100 ms) in simulated time, at Ordered, on a bucket spacing its writes of
+/// one key a second apart as GCS does: what `tests/latency_budget.rs` times of a daemon of the test's
+/// process, here in the simulation, where every wait shows in simulated time, whatever the host.
+#[madsim::test]
+async fn a_boots_control_rpcs_meet_their_budgets_under_gcs_spacing_at_ordered() {
+    boot_within_budgets(budgets::Level::Ordered).await;
+}
+
+/// cladefs: board 16307: as [`a_boots_control_rpcs_meet_their_budgets_under_gcs_spacing_at_ordered`],
+/// its cells' commits in a fast WAL (doc-29).
+#[madsim::test]
+async fn a_boots_control_rpcs_meet_their_budgets_under_gcs_spacing_at_fast_wal() {
+    boot_within_budgets(budgets::Level::FastWal).await;
+}
+
+/// cladefs: a boot's RPCs at `level`, on one host of a world whose buckets space their writes of a
+/// key as GCS does and fail nothing, BUGGIFY off: a budget times what a boot costs, not what a
+/// fault adds. A fork of a shared version, sized, placed and stated; a memory cell made at the
+/// boot's token; the fork deleted. The simulation serves no VM's memory: ServeMemory is
+/// `tests/latency_budget.rs`'s alone.
+async fn boot_within_budgets(level: budgets::Level) {
+    use bucket_cell::faults::Odds;
+    use cladefs::cladefsd::control::proto::{
+        CellKind, DeleteCellRequest, FsyncLevel, MakeVersionRequest, PlaceCellRequest,
+        ResizeCellRequest, ShareVersionRequest,
+    };
+    const TOKEN: u64 = 2;
+    const CAPACITY: u64 = 64 << 20;
+    // Once a process: a determinism check runs the test twice in it.
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::disable();
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let (bucket, _seeded) = seeded_bucket(objects, Odds::NONE, GCS_REWRITE_EVERY);
+    let fast = (level == budgets::Level::FastWal).then(|| fast_buckets_failing(Odds::NONE));
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::NONE, fast);
+    let host = nodes[0].clone();
+    // The host's daemon's metrics, as of now: what its calls waited for the bucket (board 16307).
+    let metrics = move || {
+        let host = host.clone();
+        async move {
+            let reading = async { current_daemon().expect("host 1's daemon").metrics() };
+            host.spawn(reading).await.unwrap()
+        }
+    };
+    let booting = async move {
+        let mut daemon = connect(1).await;
+        let (fast_wal, fsync) = match level {
+            budgets::Level::Ordered => (None, FsyncLevel::Ordered),
+            budgets::Level::FastWal => (Some(true), FsyncLevel::FastWal),
+        };
+        let making = |kind: CellKind, token| CreateCellRequest {
+            capacity: CAPACITY,
+            kind: kind.into(),
+            token,
+            fast_wal,
+            fsync: fsync.into(),
+            ..CreateCellRequest::default()
+        };
+        // The base, made long before the boots of its forks: versioned, uploaded, shared.
+        let base = daemon.create_cell(making(CellKind::Disk, None)).await.unwrap().into_inner();
+        let (tenant, cell) = (base.tenant, base.cell);
+        let versioning = MakeVersionRequest { tenant, cell, keep_last: 0 };
+        let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
+        daemon.sync_cell(SyncCellRequest { tenant, cell }).await.unwrap();
+        let sharing = ShareVersionRequest { tenant, cell, version, shared: true };
+        daemon.share_version(sharing).await.unwrap();
+        madsim::time::sleep(GCS_REWRITE_EVERY + GCS_REWRITE_EVERY / 10).await;
+
+        let before = metrics().await;
+        let mut timings = budgets::Timings::new(budgets::World::Madsim, level);
+        macro_rules! timed {
+            ($rpc:literal, $call:expr) => {{
+                let began = madsim::time::Instant::now();
+                let answered = $call.await.unwrap().into_inner();
+                timings.took($rpc, began.elapsed());
+                answered
+            }};
+        }
+        let forking = ForkCellRequest { tenant, cell, version, ..Default::default() };
+        let fork = timed!("ForkCell", daemon.fork_cell(forking));
+        let (tenant, cell) = (fork.tenant, fork.cell);
+        let resizing = ResizeCellRequest { tenant, cell, capacity: 2 * CAPACITY };
+        timed!("ResizeCell", daemon.resize_cell(resizing));
+        timed!("PlaceCell", daemon.place_cell(PlaceCellRequest { tenant, cell, token: TOKEN }));
+        let stat = timed!("StatCell", daemon.stat_cell(StatCellRequest { tenant, cell }));
+        assert_eq!((stat.capacity, stat.placement_token), (2 * CAPACITY, TOKEN));
+        timed!("CreateCell", daemon.create_cell(making(CellKind::Memory, Some(TOKEN))));
+        timed!("DeleteCell", daemon.delete_cell(DeleteCellRequest { tenant, cell }));
+        timings.spaced_between(&before, &metrics().await);
+        timings.judge(&["ServeMemory"]);
+    };
+    manager().spawn(booting).await.unwrap();
+}
+
 /// TASK-685.6: a simulated guest of host 1's writes a block and commits it, uploaded; once it is
 /// gone and host 2 has taken its cell, a guest of host 2's reads the block as written: through the
 /// daemons' own handling of a VM process's requests, its connection in memory.
@@ -834,7 +1213,25 @@ struct Told {
     /// The blocks told uploaded, not freed since.
     uploaded: std::sync::Mutex<Blocks>,
     /// The blocks whose frees were told uploaded: none reads as it was written any more.
+    /// cladefs: and those whose writes, never told, a later writer's history holds not
+    /// ([`Told::unsure`]).
     freed: std::sync::Mutex<Blocks>,
+    /// cladefs: the blocks a writer wrote or freed whose commits were never told done, as its
+    /// host died or its commit failed (board 16564): the cell holds each or not, as far as its
+    /// commit landed. Noted before the commit, as a writer killed mid-commit says nothing after.
+    /// The next writer's guest reads each as it opens the cell, and once that writer is told a
+    /// commit of its own, its history is the cell's: what it read is what the cell holds of them
+    /// for good, in [`Told::uploaded`] or [`Told::freed`] ([`seen_unsure`]). So a free a crash
+    /// lost that takes effect after all, or a write a crash lost that comes back, is found
+    /// (local_cell::sim's `crashes_anywhere`, doc-7's case 6).
+    unsure: std::sync::Mutex<std::collections::BTreeMap<u64, Unsure>>,
+    /// cladefs: the blocks of [`Told::unsure`] settled as not there: each reads as no extent
+    /// (`ENOENT`) to the end, no other answer (hotbed review 795).
+    absent: std::sync::Mutex<Blocks>,
+    /// cladefs: the rounds whose writers died as they wrote, their hosts killed under them: what
+    /// tells a free its writer died committing from one its writer, fenced, was refused
+    /// ([`Freeing::Committing`]).
+    died: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// Whether writers make versions, as the seed says, after a commit.
     versioning: bool,
     /// Whether writers free blocks told uploaded, as the seed says, after a commit.
@@ -886,6 +1283,95 @@ fn found(told: &Told) -> Result<(), String> {
     }
 }
 
+/// cladefs: what a writer did whose commit was never told done ([`Told::unsure`]).
+#[derive(Clone, Debug)]
+enum Unsure {
+    /// A block written, as it was written.
+    Written(Vec<u8>),
+    /// A block freed, as it was written before, how far its free went, and the round whose
+    /// writer freed it.
+    Freed(Vec<u8>, Freeing, u64),
+}
+
+/// cladefs: how far a free went whose commit was never told ([`Unsure::Freed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Freeing {
+    /// The free asked, not answered.
+    Asked,
+    /// The free done, its commit asked and not answered yet: its writer died as it committed if
+    /// its round's did ([`Told::died`]).
+    Committing,
+    /// The free or its commit refused, its writer alive: fenced, or the bucket out of reach.
+    Refused,
+}
+
+impl Unsure {
+    fn block(&self) -> &[u8] {
+        match self {
+            Self::Written(block) | Self::Freed(block, ..) => block,
+        }
+    }
+}
+
+/// cladefs: what the cell `cell`, which `guest` opened, holds of the blocks [`Told::unsure`] notes
+/// now, each by its sequence: whether it reads as written, none there (`ENOENT`) as not. One read
+/// as no write of it wrote is a violation; one whose read fails otherwise says nothing, and stays
+/// unsure. What the writer's history holds once it is told a commit ([`settle_unsure`]).
+async fn seen_unsure(
+    guest: &cladefs::cladefsd::guest::Guest,
+    cell: u64,
+    told: &Told,
+) -> Vec<(u64, Unsure, bool)> {
+    let unsure = told.unsure.lock().unwrap().clone();
+    let mut seen = Vec::new();
+    for (sequence, what) in unsure {
+        let extent = cladefs::ExtentId { cell, sequence };
+        match guest.read(extent, 0, 4096).await {
+            Ok(read) if read == what.block() => seen.push((sequence, what, true)),
+            // Read otherwise, which no write of its extent wrote: what no fault may cause, and no
+            // say of whether it is there; only none there tells it is not (hotbed reviews 793, 795).
+            Ok(_) => violated(
+                told,
+                format!("block {sequence} of cell {cell} read as no write of it wrote"),
+            ),
+            // Never landed, or freed: no such extent.
+            Err(cladefs::Errno::ENOENT) => seen.push((sequence, what, false)),
+            Err(errno) => log::info!("unsure block {sequence} of cell {cell} not read: {errno:?}"),
+        }
+    }
+    seen
+}
+
+// The frees done whose commits their writers died making that the next writer's history holds not,
+// the blocks still there ([`settle_unsure`], [`Freeing::Committing`]): what a crash lost of frees,
+// which the run then checks stay so
+// (`crashes_needs_a_free_a_crash_lost`). A count of the process's, which a search's process runs one
+// seed of.
+static FREES_A_CRASH_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// cladefs: the writer that read `seen` as it opened the cell was told a commit: what it read is
+/// what the cell's history holds of those blocks for good, each held in [`Told::uploaded`] or gone
+/// in [`Told::freed`], and no longer unsure.
+fn settle_unsure(told: &Told, seen: Vec<(u64, Unsure, bool)>) {
+    let mut unsure = told.unsure.lock().unwrap();
+    for (sequence, what, held) in seen {
+        unsure.remove(&sequence);
+        if let (true, Unsure::Freed(_, Freeing::Committing, round)) = (held, &what)
+            && told.died.lock().unwrap().contains(round)
+        {
+            FREES_A_CRASH_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let block = what.block().to_vec();
+        match held {
+            true => drop(told.uploaded.lock().unwrap().insert(sequence, block)),
+            false => {
+                told.absent.lock().unwrap().insert(sequence, block.clone());
+                drop(told.freed.lock().unwrap().insert(sequence, block));
+            }
+        }
+    }
+}
+
 /// The block a writer writes at `sequence` of round `round`.
 fn block_of(round: u64, sequence: u64) -> Vec<u8> {
     (0..4096u64).map(|at| ((round * 31 + sequence * 7 + at) % 251) as u8).collect()
@@ -926,6 +1412,9 @@ async fn write_round(
             return Some(cell);
         }
     };
+    // cladefs: what the cell holds of the blocks earlier writers' untold commits left unsure, which
+    // this writer's history holds for good once it is told a commit (board 16564).
+    let mut seen = Some(seen_unsure(&guest, cell, &told).await);
     // Versions made, which a commit told uploaded after them uploads.
     let mut made = Vec::new();
     // cladefs: the blocks of a burst committed ordered, not yet told durable.
@@ -949,6 +1438,7 @@ async fn write_round(
             && sequence + 1 < first + writes
             && madsim::rand::thread_rng().gen_bool(0.6);
         let level = if more { cladefs::Commit::Ordered } else { cladefs::Commit::Uploaded };
+        told.unsure.lock().unwrap().insert(sequence, Unsure::Written(block.clone()));
         if let Err(errno) = guest.commit(level).await {
             log::info!("round {round}: committing {sequence} of cell {cell} {level:?}: {errno:?}");
             break;
@@ -957,7 +1447,16 @@ async fn write_round(
         if more {
             continue;
         }
+        {
+            let mut unsure = told.unsure.lock().unwrap();
+            for (sequence, _) in &bursting {
+                unsure.remove(sequence);
+            }
+        }
         told.uploaded.lock().unwrap().extend(bursting.drain(..));
+        if let Some(seen) = seen.take() {
+            settle_unsure(&told, seen);
+        }
         told.versions.lock().unwrap().append(&mut made);
         if told.versioning && madsim::rand::thread_rng().gen_bool(0.3) {
             let before = told.uploaded.lock().unwrap().clone();
@@ -968,7 +1467,7 @@ async fn write_round(
         }
         if told.freeing
             && madsim::rand::thread_rng().gen_bool(0.3)
-            && !free_one(&guest, cell, &told).await
+            && !free_one(&guest, (cell, round), &told).await
         {
             break;
         }
@@ -982,10 +1481,14 @@ async fn write_round(
 }
 
 /// Frees one of the blocks `told` says were told uploaded, as the seed picks, in `cell`, and
-/// commits uploaded: noted freed once that commit is told uploaded, and no longer noted uploaded
-/// from the start, as its free may have taken though the commit was not told. Whether both were
+/// commits uploaded: noted freed once that commit is told uploaded, and unsure from the start, as
+/// its free may have taken though the commit was not told ([`Told::unsure`]). Whether both were
 /// told done.
-async fn free_one(guest: &cladefs::cladefsd::guest::Guest, cell: u64, told: &Told) -> bool {
+async fn free_one(
+    guest: &cladefs::cladefsd::guest::Guest,
+    (cell, round): (u64, u64),
+    told: &Told,
+) -> bool {
     use madsim::rand::Rng as _;
     let (sequence, block) = {
         let mut uploaded = told.uploaded.lock().unwrap();
@@ -996,10 +1499,23 @@ async fn free_one(guest: &cladefs::cladefsd::guest::Guest, cell: u64, told: &Tol
         };
         uploaded.remove_entry(&sequence).unwrap()
     };
+    // cladefs: unsure until its commit is told (board 16564, [`Told::unsure`]), noted at each step,
+    // as a writer killed in one says nothing after.
+    let step = |freeing: Freeing| {
+        told.unsure.lock().unwrap().insert(sequence, Unsure::Freed(block.clone(), freeing, round));
+    };
+    step(Freeing::Asked);
     let extent = cladefs::ExtentId { cell, sequence };
-    if guest.free(extent).await.is_err() || guest.commit(cladefs::Commit::Uploaded).await.is_err() {
+    if guest.free(extent).await.is_err() {
+        step(Freeing::Refused);
         return false;
     }
+    step(Freeing::Committing);
+    if guest.commit(cladefs::Commit::Uploaded).await.is_err() {
+        step(Freeing::Refused);
+        return false;
+    }
+    told.unsure.lock().unwrap().remove(&sequence);
     told.freed.lock().unwrap().insert(sequence, block);
     true
 }
@@ -1112,14 +1628,14 @@ async fn uploaded_commits_survive_attrition() {
 /// them a gRPC call of the production client to the simulated GCS, its hosts cut off it at times.
 #[madsim::test]
 async fn gcs_buckets_keep_what_was_told_over_the_network() {
-    survives(Profile::GCS).await;
+    survives(Profile::GCS_GRPC).await;
 }
 
 /// cladefs: doc-34, board 16533: as [`gcs_buckets_keep_what_was_told_over_the_network`], the cold
 /// bucket zonal too: its every object appendable, its reads and heads `BidiReadObject`s.
 #[madsim::test]
 async fn zonal_gcs_buckets_keep_what_was_told() {
-    survives(Profile::GCS_ZONAL).await;
+    survives(Profile::GCS_GRPC_ZONAL).await;
 }
 
 /// cladefs: doc-34, board 16533: the simulated GCS's buckets, regional and zonal, through the
@@ -1206,6 +1722,14 @@ async fn fast_wal_commits_survive_attrition_and_lost_disks() {
     survives(Profile::FAST_WAL).await;
 }
 
+/// cladefs: board 16307: the attrition profile, the bucket spacing its writes of one key a second
+/// apart, as GCS does: every block told uploaded reads back, its writers' and takers' head writes
+/// waiting their turns.
+#[madsim::test]
+async fn uploaded_commits_survive_gcs_write_spacing() {
+    survives(Profile::GCS).await;
+}
+
 /// TASK-685.7, doc-20: the attrition profile, its writers making versions as they go, as a VM's
 /// snapshots do: once the bucket heals, each version, forked, holds every block told uploaded
 /// before it was begun.
@@ -1222,6 +1746,18 @@ async fn versions_made_through_attrition_hold_what_came_before() {
 async fn frees_and_collection_through_attrition_keep_what_is_live() {
     let profile = Profile { frees: true, versions: true, collector: true, ..Profile::PLAIN };
     survives(profile).await;
+}
+
+/// cladefs: board 16564, local_cell::sim's `crashes_anywhere` (doc-7's cases 5 and 6): some seed of
+/// [`Profile::COLLECTED`] has a free whose commit a crash lost, which the next writer's history
+/// holds not, its block still there ([`Told::unsure`]), and keeps it so, and what is live, to the
+/// end ([`workloads::collector::reached`]).
+#[test]
+fn crashes_needs_a_free_a_crash_lost() {
+    let name = test_path(module_path!(), "crashes_needs_a_free_a_crash_lost");
+    workloads::collector::reached(&name, Profile::COLLECTED, || {
+        FREES_A_CRASH_LOST.load(std::sync::atomic::Ordering::Relaxed)
+    });
 }
 
 /// TASK-685.7, doc-18: the attrition profile, a base made each round on one host, a version of it
@@ -1477,7 +2013,7 @@ needs!(forking_needs_references_relisted, references_relisted, Profile::BASES);
 
 /// Board 14493: the search of the rule `CLADEFS_MADSIM_RULE` names (a field of
 /// `bucket_cell::Rules`) over `CLADEFS_MADSIM_SEEDS` seeds ([`SEARCHED`] unless said) of the profile
-/// `CLADEFS_MADSIM_PROFILE` names (`plain`, `collected`, `bases`, `fast_wal`, or a workload family's): what measures which of the
+/// `CLADEFS_MADSIM_PROFILE` names (`plain`, `collected`, `bases`, `fast_wal`, `gcs`, or a workload family's): what measures which of the
 /// protocol's rules this world finds, beside its fixed searches, as local_cell::sim's find them all.
 #[test]
 #[ignore = "measures the search of a rule named in its environment (board 14493)"]
@@ -1497,7 +2033,8 @@ fn search_named_rule() {
         "bases" => Profile::BASES,
         "fast_wal" => Profile::FAST_WAL,
         "gcs" => Profile::GCS,
-        "gcs_zonal" => Profile::GCS_ZONAL,
+        "gcs_grpc" => Profile::GCS_GRPC,
+        "gcs_grpc_zonal" => Profile::GCS_GRPC_ZONAL,
         "zombies" => workloads::zombies::ZOMBIES,
         "recreated" => workloads::zombies::RECREATED,
         "fast_zombies" => workloads::zombies::FAST_ZOMBIES,
@@ -1588,9 +2125,12 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// cladefs: whether the bucket spaces its writes of one key as GCS does, a second apart
+    /// ([`world_spaced`], board 16307), so that what waits for it shows in simulated time.
+    gcs: bool,
     /// cladefs: whether its buckets are Cloud Storage's, the cold bucket of this layout, the fast
     /// WAL's zonal, over the simulated network ([`gcs_world`], doc-34).
-    gcs: Option<bucket_cell::gcs_server::Layout>,
+    grpc_gcs: Option<bucket_cell::gcs_server::Layout>,
 }
 
 impl Profile {
@@ -1615,8 +2155,13 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
-        gcs: None,
+        gcs: false,
+        grpc_gcs: None,
     };
+
+    /// cladefs: the bucket spacing its writes of one key as GCS does (board 16307): every rule of
+    /// the protocol holds as its writes wait their turns, the takes' and the writers' alike.
+    const GCS: Self = Self { gcs: true, ..Self::PLAIN };
 
     /// cladefs: a fast WAL cell (doc-29, board 14495), its hosts killed losing their disks at times:
     /// every block told durable, by the fast WAL before it was uploaded, survives losing its host.
@@ -1624,12 +2169,12 @@ impl Profile {
 
     /// cladefs: the fast WAL profile, its buckets Cloud Storage's (doc-34): the cold bucket
     /// regional, the zones' fast WAL buckets zonal.
-    const GCS: Self =
-        Self { gcs: Some(bucket_cell::gcs_server::Layout::Regional), ..Self::FAST_WAL };
+    const GCS_GRPC: Self =
+        Self { grpc_gcs: Some(bucket_cell::gcs_server::Layout::Regional), ..Self::FAST_WAL };
 
-    /// cladefs: [`Profile::GCS`], its cold bucket zonal too.
-    const GCS_ZONAL: Self =
-        Self { gcs: Some(bucket_cell::gcs_server::Layout::Zonal), ..Self::FAST_WAL };
+    /// cladefs: [`Profile::GCS_GRPC`], its cold bucket zonal too.
+    const GCS_GRPC_ZONAL: Self =
+        Self { grpc_gcs: Some(bucket_cell::gcs_server::Layout::Zonal), ..Self::FAST_WAL };
 
     /// What the collector's rules need: frees leaving objects sparse, which writers relocate out
     /// of, versions it keeps, and passes meanwhile and at the end.
@@ -1673,9 +2218,10 @@ impl Profile {
             stale: rng.gen_bool(0.3),
             forks: rng.gen_bool(0.3),
             collector_dies: rng.gen_bool(0.3),
+            gcs: rng.gen_bool(0.3),
             // Not drawn until boards 16546 (appends and creates that land in part) and 16572
             // (its runs not their seeds' alone) are fixed: the GCS profiles' tests run it meanwhile.
-            gcs: None,
+            grpc_gcs: None,
         };
         eprintln!("swarm: {profile:?}");
         profile
@@ -1711,6 +2257,24 @@ async fn lost_in(
     }
     guest.close();
     Ok(lost)
+}
+
+/// cladefs: of `blocks`, those the cell `cell` answers other than as no extent (`ENOENT`), by
+/// their sequences; or why it didn't open ([`Told::absent`]).
+async fn there_in(cell: u64, blocks: Blocks) -> Result<Vec<u64>, String> {
+    let guest = guest().await;
+    if let Err(errno) = guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
+        return Err(format!("cell {cell} did not open to be read: {errno:?}"));
+    }
+    let mut there = Vec::new();
+    for &sequence in blocks.keys() {
+        let extent = cladefs::ExtentId { cell, sequence };
+        if !matches!(guest.read(extent, 0, 4096).await, Err(cladefs::Errno::ENOENT)) {
+            there.push(sequence);
+        }
+    }
+    guest.close();
+    Ok(there)
 }
 
 /// Forks version `version` of `cell` on host `host`, as the VM manager does, trying again while
@@ -1754,15 +2318,15 @@ struct Inherited {
 /// Bases' round `round` (doc-18, doc-20): on host `source`'s node `node`, a base made, a block
 /// committed uploaded, a version made of it, uploaded; that version forked on host `target`; then
 /// the base deleted, its version with it but for what the fork inherits, as a VM image is deleted
-/// under the VMs restored from it. The fork, if it was told made: the base's deletion may fail,
-/// which leaves the base as it was.
+/// under the VMs restored from it. The fork, if it was told made and synced: the base's deletion
+/// may fail, which leaves the base as it was.
 async fn base_round(
     round: u64,
     node: madsim::runtime::NodeHandle,
     manager: &madsim::runtime::NodeHandle,
     source: u8,
-    target: u8,
-) -> Option<Inherited> {
+    (target, target_node): (u8, madsim::task::NodeId),
+) -> Result<Option<Inherited>, String> {
     use cladefs::cladefsd::control::proto::DeleteCellRequest;
     let block = block_of(1000 + round, 1);
     let written = block.clone();
@@ -1783,8 +2347,9 @@ async fn base_round(
     });
     let Some((cell, version)) = made else {
         log::info!("round {round}: a base not made");
-        return None;
+        return Ok(None);
     };
+    let before = daemon_now(target_node);
     let forked = manager.spawn(async move {
         let syncing = || async move {
             connect(source).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await
@@ -1797,27 +2362,51 @@ async fn base_round(
         .await?
         .into_inner()
         .cell;
+        // Its fork made, synced, before the base is deleted: a fork's protocol runs after ForkCell
+        // answers, and one whose version goes first gives its child up (doc-33, board 16380),
+        // which the forks family's bases race; here, the fork whose reference stands keeps what
+        // it inherits.
+        let synced = || async move {
+            connect(target).await.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await
+        };
+        if let Err(errno) = calling(target, synced).await {
+            return Ok(Err((child, errno)));
+        }
         let deleting = || async move {
             connect(source).await.delete_cell(DeleteCellRequest { tenant: 0, cell }).await
         };
         if let Err(errno) = calling(source, deleting).await {
             log::info!("round {round}: base {cell} not deleted: {errno:?}");
         }
-        Ok::<_, cladefs::Errno>(child)
+        Ok::<_, cladefs::Errno>(Ok(child))
     });
     let child = match forked.await {
-        Ok(Ok(child)) => child,
+        Ok(Ok(Ok(child))) => child,
+        // Lost with its host, started again since it was told made (`ENOENT`): as a fork never
+        // made. Its base not deleted yet, nothing gives it up: any other refusal, or a loss with
+        // its host living, is a finding (hotbed review 710 #4411, review 712 #4414).
+        Ok(Ok(Err((child, cladefs::Errno::ENOENT))))
+            if started_again_since(target_node, &before) =>
+        {
+            log::info!("round {round}: base {cell}'s fork {child}, told made, lost with its host");
+            return Ok(None);
+        }
+        Ok(Ok(Err((child, errno)))) => {
+            return Err(format!(
+                "round {round}: base {cell}'s fork {child}, told made, synced not: {errno:?}"
+            ));
+        }
         Ok(Err(errno)) => {
             log::info!("round {round}: base {cell}'s version not forked: {errno:?}");
-            return None;
+            return Ok(None);
         }
         // Its node killed by a workload family's step (`workloads`) as it forked.
         Err(killed) => {
             log::info!("round {round}: base {cell}'s fork's node died: {killed}");
-            return None;
+            return Ok(None);
         }
     };
-    Some(Inherited { host: usize::from(target) - 1, cell: child, base: cell, block })
+    Ok(Some(Inherited { host: usize::from(target) - 1, cell: child, base: cell, block }))
 }
 
 /// The collector's node, which passes over the hosts' bucket, `bucket`, as `cladefs-gc` does, under
@@ -2004,7 +2593,7 @@ impl Drop for Ended {
 async fn attrition(profile: Profile) -> Result<(), String> {
     // cladefs: a world of GCS buckets has its harness call them over the network as its hosts
     // do: from a node of its own, with an address, the main node having none (doc-34).
-    if profile.gcs.is_some() {
+    if profile.grpc_gcs.is_some() {
         let harness = madsim::runtime::Handle::current()
             .create_node()
             .name("harness")
@@ -2021,13 +2610,14 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     const ROUNDS: u64 = 5;
     const WRITES: u64 = 6;
     let Profile { kept, net, loss, versions, disk, peers, drains, frees, bases, .. } = profile;
-    let (bucket, faults, gcs) = match profile.gcs {
+    let (bucket, faults, gcs) = match profile.grpc_gcs {
         Some(layout) => {
             let world = gcs_world(layout, !profile.fast_wal_per_cell);
             (world.bucket.clone(), world.faults.clone(), Some(world))
         }
         None => {
-            let (bucket, faults) = world();
+            let spacing = if profile.gcs { GCS_REWRITE_EVERY } else { Duration::ZERO };
+            let (bucket, faults, _) = world_spaced(spacing);
             (bucket, faults, None)
         }
     };
@@ -2135,7 +2725,14 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         if bases {
             let (source, target) = (host, (host + 1) % 3);
             inherited.extend(
-                base_round(round, node(source), &manager, source as u8 + 1, target as u8 + 1).await,
+                base_round(
+                    round,
+                    node(source),
+                    &manager,
+                    source as u8 + 1,
+                    (target as u8 + 1, nodes[target].id()),
+                )
+                .await?,
             );
         }
         // The workload families' steps of this round, beside its writer (`workloads`), once a
@@ -2166,6 +2763,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         let ended = |done: Result<Option<u64>, madsim::task::JoinError>| {
             done.unwrap_or_else(|killed| {
                 log::info!("round {round}: its writer's host died as it wrote: {killed}");
+                told.died.lock().unwrap().insert(round);
                 None
             })
         };
@@ -2194,6 +2792,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                         log::info!("host {}: drained: {:?}", host + 1, drained.await);
                     }
                     let down = node_local::kill(nodes[host].id()).await;
+                    told.died.lock().unwrap().insert(round);
                     // cladefs: its disk lost, as the seed says, as a host replaced is: if down
                     // still, not started again as it drained by a family's restart.
                     if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
@@ -2272,6 +2871,16 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         return Err(format!(
             "blocks told uploaded lost or other, or told freed read back: {lost:?} of \
              {sequences:?}, freed {freed_sequences:?}"
+        ));
+    }
+    // cladefs: the blocks of untold commits settled as not there: no extent, no other answer
+    // (board 16564, hotbed review 795).
+    let absent = told.absent.lock().unwrap().clone();
+    let there = again_on(|| node(0), || there_in(cell, absent.clone())).await?;
+    if !there.is_empty() {
+        return Err(format!(
+            "blocks of commits never told, which a later writer's history holds not, answered \
+             other than as none there: {there:?}"
         ));
     }
     // Each version, forked on host 1, holds what was told uploaded before it was begun.

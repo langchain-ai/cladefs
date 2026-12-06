@@ -3095,6 +3095,11 @@ struct Files {
     /// cladefs: its filesystem's disk (doc-22), replaced when an offline-at-boot shard initializes
     /// (board 15027).
     disk: Mutex<Arc<HostDisk>>,
+    /// Serializes parent directory creation (`create_dir_all` + `open`/`rename`) against
+    /// `prune_empty_parents` (`rmdir`) so concurrent fills and evictions under the same parent
+    /// directory never race into `NotFound` (board 16449). Leaf lock: never acquire `Shard::kept`,
+    /// `Files::disk`, or perform data/fsync I/O while held.
+    parent_dirs: Mutex<()>,
     #[cfg(test)]
     cut: Option<std::sync::Arc<tests::Cut>>,
     /// The bytes read of its files, an opening's included.
@@ -3114,6 +3119,7 @@ impl Files {
         Ok(Self {
             disk: Mutex::new(HostDisk::of_on(host, &dir)?),
             dir,
+            parent_dirs: Mutex::new(()),
             #[cfg(test)]
             cut: None,
             #[cfg(test)]
@@ -3132,6 +3138,7 @@ impl Files {
         Self {
             disk: Mutex::new(HostDisk::in_memory(crate::host_disk::Sample::default)),
             dir,
+            parent_dirs: Mutex::new(()),
             #[cfg(test)]
             cut: None,
             #[cfg(test)]
@@ -3162,6 +3169,11 @@ impl Files {
     /// climbing past `NotFound` (e.g. a partial `create_dir_all`), stops cleanly on non-empty
     /// directories, and returns `Err` only on a disk I/O error so callers can retry later.
     fn prune_empty_parents(&self, path: &Path) -> io::Result<()> {
+        let _dirs = self.parent_dirs.lock().unwrap();
+        self.prune_empty_parents_locked(path)
+    }
+
+    fn prune_empty_parents_locked(&self, path: &Path) -> io::Result<()> {
         let mut dir = path.parent();
         while let Some(parent) = dir {
             if parent == self.dir || !parent.starts_with(&self.dir) {
@@ -3256,25 +3268,20 @@ impl Files {
             return Ok(());
         }
         let path = self.path(key);
-        let mut retried = false;
-        let file = loop {
+        let file = {
+            let _dirs = self.parent_dirs.lock().unwrap();
             if let Some(parent) = path.parent()
                 && let Err(err) = host_fs::create_dir_all(parent)
             {
                 // Best-effort cleanup; `keep_tail`'s `settle` retries via `evict` if disk I/O fails.
-                let _ = self.prune_empty_parents(&path);
+                let _ = self.prune_empty_parents_locked(&path);
                 return Err(err);
             }
             match host_fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path) {
-                Ok(file) => break file,
-                // A concurrent `prune_empty_parents` may have removed `parent` between
-                // `create_dir_all` and `open`; retry once.
-                Err(err) if !retried && err.kind() == io::ErrorKind::NotFound => {
-                    retried = true;
-                }
+                Ok(file) => file,
                 Err(err) => {
                     // Best-effort cleanup; `keep_tail`'s `settle` retries via `evict` if disk I/O fails.
-                    let _ = self.prune_empty_parents(&path);
+                    let _ = self.prune_empty_parents_locked(&path);
                     return Err(err);
                 }
             }
@@ -3347,7 +3354,14 @@ impl Files {
         let parent = path.parent().unwrap_or(&self.dir);
         let mut dir = match pinned_parent {
             Some(file) => {
-                file.sync_all()?;
+                // On filesystems where `fsync` on a concurrently `rmdir`'d subdirectory fd returns
+                // `ENOENT`, ignore `NotFound` for subdirectories below `self.dir` and continue
+                // syncing every surviving ancestor up to `self.dir` inclusive (board 16449).
+                match file.sync_all() {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound && parent != self.dir => {}
+                    Err(err) => return Err(err),
+                }
                 if parent == self.dir {
                     return Ok(());
                 }
@@ -3390,28 +3404,14 @@ impl Files {
     /// Moves the file at `from` to be that of the object at `key`, replacing any there.
     fn rename(&self, from: &Path, key: &str) -> io::Result<()> {
         let path = self.path(key);
-        let mut retried = false;
-        loop {
-            if let Some(parent) = path.parent() {
-                host_fs::create_dir_all(parent)?;
-            }
-            if !self.done(Change::Rename) {
-                return Ok(());
-            }
-            match host_fs::rename(from, &path) {
-                Ok(()) => return Ok(()),
-                // A concurrent `prune_empty_parents` may have removed `path.parent()` between
-                // `create_dir_all` and `rename`; retry once if `from` still exists.
-                Err(err)
-                    if !retried
-                        && err.kind() == io::ErrorKind::NotFound
-                        && host_fs::exists(from).unwrap_or(false) =>
-                {
-                    retried = true;
-                }
-                Err(err) => return Err(err),
-            }
+        let _dirs = self.parent_dirs.lock().unwrap();
+        if let Some(parent) = path.parent() {
+            host_fs::create_dir_all(parent)?;
         }
+        if !self.done(Change::Rename) {
+            return Ok(());
+        }
+        host_fs::rename(from, &path)
     }
 
     /// The bytes at `place` in the file of the object at `key`, read bypassing the host's page
@@ -3487,6 +3487,8 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     mod audit_tests;
 
     use super::*;
@@ -4792,7 +4794,7 @@ mod tests {
         let (writer, origin) =
             block_on(crate::testing::versioned(&bucket, cell, vec![(extent, data.clone())]));
         let location = writer.state().extents.get(&extent).unwrap().clone();
-        let seg_key = crate::layout::segment(cell, origin.at, origin.epoch);
+        let seg_key = crate::testing::paths().segment(cell, origin.at, origin.epoch);
 
         // First read populates the single-shard part cache.
         let limits = Limits { requests: 16, bytes: 64 << 20 };

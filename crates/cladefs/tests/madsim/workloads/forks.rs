@@ -164,6 +164,8 @@ struct Made {
     version: u64,
     /// The blocks told uploaded before the version was begun.
     held: Blocks,
+    /// Whether it may not open, and why it may be excused ([`Settling::excused`]).
+    settling: Settling,
 }
 
 /// A fork of a version of a base this family made, the base deleted as it was forked: what it
@@ -175,8 +177,106 @@ struct Heir {
     child: u64,
     /// Its base's cell, whose extent it inherits.
     base: u64,
+    /// The version of the base it was forked from.
+    version: u64,
     /// The block that extent holds.
     block: Vec<u8>,
+    /// Whether it may not open, and why it may be excused ([`Settling::excused`]).
+    settling: Settling,
+}
+
+/// What a fork step knows of a fork told made, as a fork is made on its host and told made before
+/// its protocol (its head made, its reference, its version read again) runs in the background
+/// (doc-33 "Cells made off the bucket path", board 16305): lost with its host if the host dies
+/// before that is done, as the Ordered level allows; given up if its version goes first. A SyncCell
+/// of it that succeeds waits for its protocol, after which it is as any cell told made, and opens
+/// (board 16380).
+struct Settling {
+    /// Whether a SyncCell of it, asked of its host once it was told made, succeeded.
+    synced: bool,
+    /// The daemon of its host that made it: none known if its host started again as it was
+    /// forked (its call tried again across the boot); another there since is a host started again.
+    daemon: Option<std::sync::Weak<cladefs::cladefsd::Daemon>>,
+}
+
+impl Settling {
+    /// What a fork step knows of `child`, forked on the host of `node`, whose daemon was `before`
+    /// as the fork was asked for: synced, on host `host` (1-based), if it can be.
+    async fn of(
+        (host, node): (u8, madsim::task::NodeId),
+        before: std::sync::Weak<cladefs::cladefsd::Daemon>,
+        child: u64,
+    ) -> Self {
+        let after = crate::daemon_now(node);
+        let daemon = before.ptr_eq(&after).then_some(after);
+        Self { synced: synced(host, child).await, daemon }
+    }
+
+    /// Why the fork `child` on host `host` (0-based) of `version` of `cell`, told made, which did not
+    /// open, `errno`, may be excused, as its head and its host say: never if it was synced, nor if
+    /// its head is made and live (its protocol done: it opens, whatever its host went through); if
+    /// `cell`'s head names `version` no more (given up, its version gone first: its head ended, or
+    /// being made still, its giving up not landed, or none); if its host was started again since it
+    /// was forked (lost with its host before its protocol was done). Otherwise, why not.
+    async fn excused(
+        &self,
+        (healed, node): (&Healed<'_>, &madsim::runtime::NodeHandle),
+        (host, child): (usize, u64),
+        (cell, version): (u64, u64),
+        errno: Errno,
+    ) -> Result<String, String> {
+        let fork = format!("the fork {child} of version {version} of cell {cell}, told made");
+        if self.synced {
+            return Err(format!("{fork} and synced, did not open: {errno:?}"));
+        }
+        let node_id = healed.nodes[host].id();
+        let restarted =
+            self.daemon.as_ref().is_none_or(|then| crate::started_again_since(node_id, then));
+        let bucket = healed.bucket.clone();
+        let heads = node.spawn(async move {
+            let id = |id| bucket_cell::layout::CellId { tenant: 0, id };
+            let child = bucket_cell::head::get(&*bucket, id(child)).await?;
+            let parent = bucket_cell::head::get(&*bucket, id(cell)).await?;
+            Ok::<_, bucket_cell::Error>((child, parent))
+        });
+        let (child_head, parent) = heads
+            .await
+            .unwrap()
+            .map_err(|err| format!("{fork}: its heads, the bucket whole: {err}"))?;
+        let named =
+            parent.is_some_and(|parent| !parent.deleted() && parent.version(version).is_some());
+        match child_head {
+            // Made, live: it opens, whatever its host went through.
+            Some(head) if !head.deleted() && head.forking().is_none() => {
+                Err(format!("{fork}, its head live, did not open: {errno:?}"))
+            }
+            // Given up, its version gone: with its head ended, or before its head was created
+            // (the version found gone before the child's head was).
+            _ if !named => Ok(format!("{fork}, given up, its version gone: {errno:?}")),
+            _ if restarted => Ok(format!("{fork}, lost with its host, started again: {errno:?}")),
+            Some(_) => Err(format!(
+                "{fork}, did not open ({errno:?}), given up though its version is named"
+            )),
+            None => {
+                Err(format!("{fork}, did not open ({errno:?}), its host living: no head of it"))
+            }
+        }
+    }
+}
+
+/// Syncs `child` on host `host` (1-based), as a VM manager does that wants it in the bucket:
+/// whether it was told synced.
+async fn synced(host: u8, child: u64) -> bool {
+    let syncing = ask(host, move |mut daemon| async move {
+        daemon.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await.map(drop)
+    });
+    match syncing.await {
+        Ok(()) => true,
+        Err(errno) => {
+            log::info!("host {host}: syncing the fork {child}: {errno:?}");
+            false
+        }
+    }
 }
 
 /// cladefs: a chain of three generations ([`Plan::generations`], board 14567): a base, its child
@@ -479,11 +579,14 @@ impl Plan {
         version: u64,
         held: &Blocks,
     ) -> Result<u64, Option<Errno>> {
+        let daemon = crate::daemon_now(self.nodes[target]);
         let made = fork(target as u8 + 1, cell, version).await;
         match &made {
             &Ok(child) => {
                 let held = held.clone();
-                let fork = Made { host: target, child, cell, version, held };
+                let at = (target as u8 + 1, self.nodes[target]);
+                let settling = Settling::of(at, daemon, child).await;
+                let fork = Made { host: target, child, cell, version, held, settling };
                 self.forks.made.lock().unwrap().push(fork);
             }
             Err(errno) => log::info!(
@@ -557,7 +660,7 @@ impl Plan {
 
     /// A version dropped through the writer's host while it is forked on another: a fork told
     /// made of it holds what it held, whether the drop came before or after the fork read the
-    /// head.
+    /// head, or is given up, its protocol's check finding the version dropped ([`healed`]).
     async fn dropped(&self) {
         let Some((version, held)) = take(&self.told) else { return };
         self.forks.dropped.lock().unwrap().push((self.cell, version, held.clone()));
@@ -581,7 +684,8 @@ impl Plan {
     }
 
     /// A version an earlier step dropped, forked on another host. Refused, for the version is named
-    /// no more; one that is made, told made, holds what the version did, which the check reads.
+    /// no more, or given up once its protocol's check finds so ([`healed`]); one that is made, told
+    /// made, holds what the version did, which the check reads.
     async fn late(&self) {
         use madsim::rand::Rng as _;
         let dropped = {
@@ -721,16 +825,22 @@ impl Plan {
             .await
         };
         let (one, other) = (self.targets[0], self.targets[1]);
-        let (one_forked, other_forked, deleted) = futures::join!(
-            fork(one as u8 + 1, base, version),
-            fork(other as u8 + 1, base, version),
-            deleting
-        );
+        // Each told made synced at once, as its base is deleted: whether its protocol was done
+        // first decides whether it is given up ([`Settling`]).
+        let nodes = &self.nodes;
+        let forking = |host: usize| async move {
+            let daemon = crate::daemon_now(nodes[host]);
+            let child = fork(host as u8 + 1, base, version).await?;
+            let settling = Settling::of((host as u8 + 1, nodes[host]), daemon, child).await;
+            Ok::<_, Option<Errno>>((child, settling))
+        };
+        let (one_forked, other_forked, deleted) =
+            futures::join!(forking(one), forking(other), deleting);
         log::info!("round {}: base {base} deleted as it was forked: {deleted:?}", self.round);
         for (host, forked) in [(one, one_forked), (other, other_forked)] {
             match forked {
-                Ok(child) => {
-                    let heir = Heir { host, child, base, block: block.clone() };
+                Ok((child, settling)) => {
+                    let heir = Heir { host, child, base, version, block: block.clone(), settling };
                     self.forks.heirs.lock().unwrap().push(heir);
                 }
                 Err(errno) => log::info!(
@@ -1143,6 +1253,11 @@ async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
 /// forked; every fork of a base deleted reads the block it inherited. A host whose disk was lost holds
 /// no fork told made (a fork is the host's own until uploaded), so that profiles losing disks check
 /// the first, and the sweeps and versions, only.
+///
+/// A fork is made on its host and told made before its protocol runs (doc-33 "Cells made off the
+/// bucket path", board 16305): one that does not open is excused only as [`Settling::excused`] says,
+/// lost with its host started again before its protocol was done, or given up, its version gone
+/// first (board 16380); one synced, or that opens, reads what its version held, as before.
 pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     let forks = healed.told.forks.clone();
     for &(one, other) in forks.pairs.lock().unwrap().iter() {
@@ -1164,7 +1279,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         made.len(),
         heirs.len()
     );
-    for Made { host, child, cell, version, held } in &made {
+    // The heads of the forks that did not open are read from a node of its own.
+    let reading = super::collector::collector_node(healed.bucket, 201);
+    for Made { host, child, cell, version, held, settling } in &made {
         let sequences: Vec<u64> = held.keys().copied().collect();
         match read_on_host(healed.nodes, *host, *child, *cell, held).await {
             Ok(lost) if lost.is_empty() => {}
@@ -1175,10 +1292,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                 ));
             }
             Err(errno) => {
-                return Err(format!(
-                    "the fork {child} of version {version} of cell {cell}, told made, did not \
-                     open: {errno:?}"
-                ));
+                let at = (healed, &reading);
+                let why = settling.excused(at, (*host, *child), (*cell, *version), errno).await?;
+                eprintln!("{why}");
             }
         }
     }
@@ -1191,7 +1307,7 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     for generation in &generations {
         generation_reads(healed.nodes, generation).await?;
     }
-    for Heir { host, child, base, block } in &heirs {
+    for Heir { host, child, base, version, block, settling } in &heirs {
         let held = Blocks::from([(1, block.clone())]);
         match read_on_host(healed.nodes, *host, *child, *base, &held).await {
             Ok(lost) if lost.is_empty() => {}
@@ -1202,10 +1318,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                 ));
             }
             Err(errno) => {
-                return Err(format!(
-                    "the fork {child} of base {base}, deleted as it was forked, did not open: \
-                     {errno:?}"
-                ));
+                let at = (healed, &reading);
+                let why = settling.excused(at, (*host, *child), (*base, *version), errno).await?;
+                eprintln!("{why}");
             }
         }
     }

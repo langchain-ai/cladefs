@@ -378,6 +378,12 @@ pub(crate) struct Uploads {
     /// Every manifest asked for up to this is written.
     manifests: watch::Sender<u64>,
     kicked: Notify,
+    /// Single-flight guard for detached manifest-pack verification spawned from `check_actions` so
+    /// slow manifest packs never stall the uploader loop (board 16446, review 790 #4717).
+    verifying_manifests: std::sync::atomic::AtomicBool,
+    /// Round-robin continuation cursor and error backoff for background `check_actions` manifest
+    /// verification (review 790 #4717, review 799 #4759/#4760).
+    manifest_verify: Mutex<(Option<Arc<str>>, Option<Instant>)>,
 }
 
 /// What the uploader task reads its packs from.
@@ -408,6 +414,8 @@ impl Uploads {
             published: watch::channel(0).0,
             manifests: watch::channel(0).0,
             kicked: Notify::new(),
+            verifying_manifests: std::sync::atomic::AtomicBool::new(false),
+            manifest_verify: Mutex::default(),
         };
         (uploads, Uploading(handed))
     }
@@ -1603,6 +1611,88 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
             .collect();
         if !unknown.is_empty() {
+            // Dispatch live verification of unverified manifest-only pack coordinates onto a
+            // bounded single-flight detached task — capped to ONE concurrency wave
+            // (`READS_AT_ONCE = 16`) so every selected key starts concurrently and the cursor never
+            // skips unstarted healthy keys (review 799 #4759), and rate-limiting failed batches on
+            // `ACTIONS_EVERY` without spinning `kicked` on fast bucket errors (review 799 #4760).
+            let mut unverified_keys = cas.unverified_manifest_pack_keys_for(&unknown);
+            let verify_ready = cas
+                .uploads
+                .manifest_verify
+                .lock()
+                .unwrap()
+                .1
+                .is_none_or(|retry_at| now >= retry_at);
+            if !unverified_keys.is_empty()
+                && verify_ready
+                && !cas.uploads.verifying_manifests.swap(true, Ordering::AcqRel)
+            {
+                const VERIFY_BATCH: usize = super::remote::READS_AT_ONCE;
+                unverified_keys.sort_unstable();
+                let has_more_waves = unverified_keys.len() > VERIFY_BATCH;
+                let batch: Vec<Arc<str>> = {
+                    let mut state = cas.uploads.manifest_verify.lock().unwrap();
+                    let start = match state.0.as_ref() {
+                        Some(after) => unverified_keys.partition_point(|k| k <= after),
+                        None => 0,
+                    };
+                    let mut selected = Vec::with_capacity(VERIFY_BATCH.min(unverified_keys.len()));
+                    let mut last_key: Option<Arc<str>> = None;
+                    let mut wrapped = false;
+                    for key in unverified_keys.iter().skip(start) {
+                        if selected.len() >= VERIFY_BATCH {
+                            break;
+                        }
+                        last_key = Some(Arc::clone(key));
+                        selected.push(Arc::clone(key));
+                    }
+                    if selected.len() < VERIFY_BATCH && start > 0 {
+                        wrapped = true;
+                        for key in unverified_keys.iter().take(start) {
+                            if selected.len() >= VERIFY_BATCH {
+                                break;
+                            }
+                            last_key = Some(Arc::clone(key));
+                            selected.push(Arc::clone(key));
+                        }
+                    }
+                    state.0 = if !wrapped && last_key.as_ref() == unverified_keys.last() {
+                        None
+                    } else {
+                        last_key
+                    };
+                    selected
+                };
+                let verifying = Arc::clone(cas);
+                cas.spawn(async move {
+                    struct VerifyGuard<'a>(&'a Cas);
+                    impl Drop for VerifyGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.uploads.verifying_manifests.store(false, Ordering::Release);
+                        }
+                    }
+                    let guard = VerifyGuard(&verifying);
+                    let (progressed, err) = super::remote::verify_manifest_packs_within(
+                        &verifying,
+                        batch,
+                        super::remote::REFRESH_WAIT,
+                    )
+                    .await;
+                    if let Some(err) = &err {
+                        log::warn!("cladefsd: CAS: verifying manifest-only waiting outputs: {err}");
+                    }
+                    if progressed > 0 || (err.is_none() && has_more_waves) {
+                        verifying.uploads.manifest_verify.lock().unwrap().1 = None;
+                        drop(guard);
+                        verifying.uploads.kicked.notify_one();
+                    } else if err.is_some() {
+                        let backoff = ACTIONS_EVERY.max(Duration::from_millis(500));
+                        verifying.uploads.manifest_verify.lock().unwrap().1 =
+                            Some(Instant::now() + backoff);
+                    }
+                });
+            }
             // What their owners say is noted in the index as hints (`Cas::locate`), then read.
             cas.locate(unknown.iter().map(|digest| digest.sha).collect()).await;
             cas.check_hints(&unknown).await;

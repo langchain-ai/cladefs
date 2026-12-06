@@ -1999,6 +1999,32 @@ pub async fn make(
     made
 }
 
+/// cladefs: `taken`, the head of `cell`, a new root, in its final form, already taken by its first
+/// writer (its epoch, holder, token, kind and fast WAL set by the caller), given its keys on the
+/// host alone (board 16305, doc-33 "Cells made off the bucket path"): its KEK from `kms`'s pool,
+/// the host's, with no KMS request while the pool holds one ([`new_cell_kek`]), and its first DEK,
+/// drawn here and wrapped under it. Writes nothing: [`lifecycle::create_taken`] creates it, once,
+/// a create of a new key, which no bucket spaces. Returns the head and its keys for that taking,
+/// whose KEK the KMS holds from now on, as a taking's that wrote it would.
+pub async fn root_taken(
+    kms: &Arc<CachingKms>,
+    cell: CellId,
+    taken: Head,
+) -> Result<(Head, CellKeys), Error> {
+    if !taken.keks.is_empty() || !taken.deks.is_empty() || !taken.inherited.is_empty() {
+        return Err(Error::Corrupt(format!(
+            "cell {cell}: a new root's head is given its keys here"
+        )));
+    }
+    let (secret, kek, tenancy, epoch) = take_cell_kek(kms, cell).await?;
+    let dek = wrap_dek((&secret, kek.generation), cell, FIRST, &Secret::random());
+    let head = Head { keks: vec![kek.clone()], deks: vec![dek], ..taken };
+    let keys = CellKeys::of(cell, &head, kms.clone());
+    keys.hold(secret.clone());
+    kms.made(cell, Some((head.epoch, head.holder)), &kek, secret, (tenancy, epoch));
+    Ok((head, keys))
+}
+
 /// Takes `cell` as `taking` says ([`head::take`]), from `read`, what a read of its head found,
 /// giving it what keys it lacks in the same write ([`head::Given`]): a KEK from `kms`'s pool if it
 /// has none, a new cell's, never taken; its first DEK, and those it inherits from ancestors of
@@ -2423,6 +2449,30 @@ impl Inheriting {
         let (secret, kek) = self.kek;
         self.kms.made(self.child, None, &kek, secret, self.issued);
     }
+
+    /// cladefs: `planned`, the head of the child, a local fork's, in the form its making creates it
+    /// in, already claimed by the child's first writer (its epoch, holder, token and kind set by
+    /// the caller), given the keys this gives on the host alone ([`Inheriting::spend`]: no request),
+    /// as [`root_taken`] gives a new root's (board 16305, doc-33 "Cells made off the bucket path").
+    /// Writes nothing. Returns the head and its keys for that taking, whose KEK the KMS holds from
+    /// now on, as a taking's that wrote it would.
+    pub fn taken(self, planned: Head) -> Result<(Head, CellKeys), Error> {
+        let child = self.child;
+        if !planned.keks.is_empty() || !planned.deks.is_empty() || !planned.inherited.is_empty() {
+            return Err(Error::Corrupt(format!(
+                "cell {child}: a local fork's head is given its keys here"
+            )));
+        }
+        let given = self.spend()?;
+        let mut head = planned;
+        head.keks.extend(given.kek);
+        (head.deks, head.inherited) = given.deks.unwrap_or_default();
+        let (secret, kek) = self.kek;
+        let keys = CellKeys::of(child, &head, self.kms.clone());
+        keys.hold(secret.clone());
+        self.kms.made(child, Some((head.epoch, head.holder)), &kek, secret, self.issued);
+        Ok((head, keys))
+    }
 }
 
 /// What a fork of `parent`, whose cell holds `source`, to `child` gives its child ([`Inheriting`]).
@@ -2601,6 +2651,8 @@ impl std::fmt::Display for Scope {
 mod tests {
     use super::*;
     use crate::cell;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::{Origin, TEST_CELL, test_cell};
     use crate::record::Made;
     use crate::testing::{Direct, SimBucket};
@@ -2659,7 +2711,7 @@ mod tests {
         assert!(!Ring::keyless().of(7).encrypted());
         assert_eq!(ring.encrypting().1, one);
         assert!(ring.encrypts() && !Ring::keyless().encrypts());
-        assert!(of_key(&ring, &layout::segment(test_cell(8), 3, 1)).encrypted());
+        assert!(of_key(&ring, &crate::testing::paths().segment(test_cell(8), 3, 1)).encrypted());
         assert!(of_key(&ring, &layout::head(TEST_CELL)).encrypted());
 
         let host = HostRing::new();
@@ -2687,9 +2739,14 @@ mod tests {
         let state = crate::State::new(test_cell(8));
         let forged = crate::checkpoint::encode(&state, (&Secret::random(), made_up));
         let ring = Ring::encrypting_for_tests(7, 1, Secret::random(), []);
-        let read = crate::checkpoint::decode_under(&forged, &ring.of(8));
+        let read = crate::checkpoint::decode_under(&forged, &ring.of(8), crate::testing::paths());
         assert!(matches!(read, Err(crate::Error::NoKey(key)) if key == made_up), "{read:?}");
-        let marked = crate::checkpoint::decode_under(&forged, &Ring::keyless().of(8)).unwrap();
+        let marked = crate::checkpoint::decode_under(
+            &forged,
+            &Ring::keyless().of(8),
+            crate::testing::paths(),
+        )
+        .unwrap();
         assert_eq!(marked.cell, test_cell(8));
     }
 
@@ -3329,7 +3386,9 @@ mod tests {
     fn takings_refuse_heads_naming_replication() {
         use crate::layout::{Configuration, Fsync, Member, Replication, Wish};
         let (_dir, _counted, kms) = kms();
-        let bucket = Direct(SimBucket::new());
+        // A head of 38 or older: no record of 39 names replication.
+        let storage = crate::layout::STORAGE_SHARED_FAST_WAL;
+        let bucket = Direct(SimBucket::new().with_ratchet(crate::testing::ratchet_at(storage)));
         block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
         let taking = head::Taking { holder: 5, ..head::Taking::default() };
         let (held, _) = block_on(taking_(&bucket, &kms, TEST_CELL, taking)).unwrap();

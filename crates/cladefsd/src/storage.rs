@@ -12,6 +12,7 @@ use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
 use cladefs_core::Errno;
 use futures::future::{BoxFuture, FutureExt as _};
 use local_cell::fast_wal::{DEFAULT_LARGE_EXTENT, FastWalConfig, FastWalOpener};
+use local_cell::fast_wal_shared::StreamVersion;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -161,6 +162,10 @@ impl FastWalOpener for UrlFastWalOpener {
         ))
     }
 
+    fn allowed(&self) -> Vec<String> {
+        self.allowed.clone()
+    }
+
     fn open(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>> {
         if let Err(msg) = self.is_allowed(url) {
             return async move { Err(msg) }.boxed();
@@ -263,21 +268,27 @@ pub(super) async fn open_fast_wal(
         .await
         .map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?;
     let bucket = Arc::new(AnyBucket::new(bucket));
-    let mut incarnation: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
-    if incarnation == 0 {
-        incarnation = 1;
+    let mut config =
+        FastWalConfig::new(url.clone(), bucket.clone(), Arc::new(UrlFastWalOpener { allowed }));
+    // cladefs: a hub of each stream format, `fast wal` v2 for the cells of buckets at `storage` 5,
+    // v3 for those at 6 (doc-33, board 16189), each its own incarnation's streams; their drivers
+    // run as one, done when both are.
+    let mut drivers = Vec::new();
+    for version in [StreamVersion::V2, StreamVersion::V3] {
+        let incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
+        let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
+        let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
+            incarnation,
+            version,
+            url.clone(),
+            bucket.clone(),
+            local_cell::fast_wal::DEFAULT_MAX_WRITER_APPENDS,
+            local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
+            clock,
+        );
+        drivers.push(shared_driver);
+        config = config.with_shared(shared_hub);
     }
-    let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
-    let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
-        incarnation,
-        url.clone(),
-        bucket.clone(),
-        local_cell::fast_wal::DEFAULT_MAX_WRITER_APPENDS,
-        local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
-        clock,
-    );
-    let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }))
-        .with_shared(shared_hub);
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
     // Install hub + completion watch receiver atomically under one lock BEFORE spawning so
     // concurrent `open_fast_wal` / `stop_fast_wal` callers never leak a driver or await the wrong
@@ -298,11 +309,12 @@ pub(super) async fn open_fast_wal(
     };
     if installed {
         crate::run::Runtime::of(daemon).spawn(async move {
-            shared_driver.run().await;
+            futures::future::join_all(drivers.into_iter().map(|driver| driver.run())).await;
+            // The daemon's stop awaits this; none waiting, nothing to tell.
             let _ = done_tx.send(true);
         });
     } else {
-        drop((shared_driver, done_tx));
+        drop((drivers, done_tx));
     }
     Ok(result)
 }

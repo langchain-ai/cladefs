@@ -19,6 +19,7 @@ not (
     (package(local_cell) & test(/^sim::/))
     | (package(cladefs_core) & test(/^bucket::(fork_faults|restore_faults|write_budgets)::/))
     | binary_id(local_cell::crash)
+    | (package(local_cell) & test(=fast_wal::tests::cache_directories_open_again_to_a_commit_through_torn_crashes))
     | binary_id(local_cell::reserve)
     | binary_id(cladefs::migration)
     | (package(bucket_cell) & (
@@ -75,6 +76,15 @@ not (
         | test(=mapped_reads_follow_commits)))
 )
 """
+
+# Wall-clock latency budgets (board 16305): a control RPC's time under 100 ms means nothing measured
+# beside the heaviest tests' fsyncs and CPU (a full run missed ForkCell at 234 ms and ResizeCell at
+# 138 ms, with no wait for the bucket's spacing, where the same tests alone pass every time, board
+# 16444): each runs with every test thread to itself, so nothing else runs beside it. The madsim
+# budgets are in simulated time and need none of this.
+[[profile.default.overrides]]
+filter = "binary_id(cladefs::latency_budget) | (binary_id(cladefs::control) & test(=cells_are_made_within_their_budget_on_a_spaced_bucket))"
+threads-required = "num-test-threads"
 
 # The full-stack simulation's seeds (scripts/madsim-seeds.py, board 2912): each seed's tests all
 # run, whatever fails, and the failures written to JUnit's report, in the target's

@@ -21,6 +21,122 @@ use common::pattern;
 use std::time::Duration;
 use tonic::Code;
 
+/// The most a control call making or changing a cell may take (board 16305): a VM's boot makes
+/// several in a row.
+const BUDGET: Duration = Duration::from_millis(100);
+
+/// What `call` returns, failing if it took longer than [`BUDGET`], saying `what` it was.
+fn within_budget<T>(what: &str, call: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let answer = call();
+    let took = started.elapsed();
+    eprintln!("{what} took {took:?}");
+    assert!(took < BUDGET, "{what} took {took:?}, over its budget of {BUDGET:?}");
+    answer
+}
+
+/// Board 16305: on a bucket that takes a key's writes a second apart, as GCS takes a head's, cells
+/// are made, placed, opened and looked at well within a VM boot's budget, none waiting out a
+/// head's last write: a cell is made on its host, its head created behind in its final form,
+/// taken, and its next opening here goes on from that taking. Before, making a cell wrote its head
+/// twice, and its opening a third time, each a second after the last.
+#[test]
+fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = dir.path().join("faults");
+    std::fs::write(&faults, "rewrite-every-ms=1000").unwrap();
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+        std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let mut daemon = Daemon::new(&dir.path().join("daemon"));
+    // The bucket's first use, its probe and its allocator's block, off the budget.
+    let warm = daemon.create(NEW, None).unwrap();
+    for _ in 0..3 {
+        let cell = within_budget("CreateCell", || daemon.create(NEW, Some(7)).unwrap());
+        within_budget("PlaceCell", || daemon.place(cell, 7).unwrap());
+        // Closed, stated read-only, or opened if its head's making is not done (review 736).
+        let stat = within_budget("StatCell", || daemon.stat(cell).unwrap());
+        assert_eq!(stat.placement_token, 7, "{stat:?}");
+        let vm = within_budget("a VM's opening", || daemon.open(cell));
+        write(&vm, &pattern(2), b"made");
+        // Its VM went on from its making's taking, epoch 1, taking nothing again.
+        let stat = daemon.stat(cell).unwrap();
+        assert_eq!((stat.taken_token, stat.taken_epoch), (7, 1), "{stat:?}");
+        drop(vm);
+        daemon.wait_closed(cell);
+    }
+    // The bucket does space a head's writes: a commit uploaded right after its cell was made
+    // waits out the second since its head was created.
+    let cell = daemon.create(NEW, None).unwrap();
+    let started = std::time::Instant::now();
+    let vm = daemon.open(cell);
+    write(&vm, &pattern(3), b"spaced");
+    drop(vm);
+    daemon.wait_closed(cell);
+    daemon.sync(cell).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "a head written twice within {:?}: the bucket spaces no writes",
+        started.elapsed()
+    );
+    // A fork of a version, sized and placed as asked in the same call: made on the host, opened on
+    // the version's state as the host holds it, its fork's protocol behind (doc-33's local fork).
+    // Sized again, placed again, stated, opened by its VM: none waits for the fork to be made,
+    // whose making's last write waits out the second since its head's create.
+    let version = daemon.version(cell).unwrap();
+    let forking = |token, capacity| ForkCellRequest {
+        version: version.version,
+        tenant: version.tenant,
+        cell: version.cell,
+        token,
+        capacity,
+        ..Default::default()
+    };
+    // The version kept open here, as a base's is by its boots: its first fork reads its head.
+    let base = daemon.runtime.block_on(daemon.client.fork_cell(forking(None, None))).unwrap();
+    let base = base.into_inner();
+    daemon.delete(CellId { tenant: base.tenant, id: base.cell }).unwrap();
+    let forked = within_budget("ForkCell", || {
+        let request = forking(Some(9), Some(2 * CAPACITY));
+        daemon.runtime.block_on(daemon.client.fork_cell(request)).unwrap().into_inner()
+    });
+    let forked = CellId { tenant: forked.tenant, id: forked.cell };
+    let stat = within_budget("StatCell", || daemon.stat(forked).unwrap());
+    assert_eq!((stat.placement_token, stat.capacity), (9, 2 * CAPACITY), "{stat:?}");
+    within_budget("ResizeCell", || daemon.resize(forked, 4 * CAPACITY).unwrap());
+    within_budget("PlaceCell", || daemon.place(forked, 10).unwrap());
+    let stat = within_budget("StatCell", || daemon.stat(forked).unwrap());
+    assert_eq!((stat.placement_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
+    let vm = within_budget("a VM's opening", || daemon.open(forked));
+    write(&vm, &pattern(4), b"forked");
+    // Its writer's taking carries its last placement's token.
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.taken_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
+    drop(vm);
+    // Its commits uploaded once its fork is made.
+    daemon.wait_closed(forked);
+    daemon.sync(forked).unwrap();
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.placement_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
+    assert!(stat.uploaded >= 1, "{stat:?}");
+    // A fork deleted before it is made: here at once, its head ended behind.
+    let doomed = within_budget("ForkCell", || {
+        daemon.runtime.block_on(daemon.client.fork_cell(forking(None, None))).unwrap().into_inner()
+    });
+    let doomed = CellId { tenant: doomed.tenant, id: doomed.cell };
+    within_budget("DeleteCell", || daemon.delete(doomed).unwrap());
+    let gone = daemon.stat(doomed).unwrap_err();
+    assert_eq!(gone.code(), Code::NotFound, "{gone:?}");
+    daemon.delete(forked).unwrap();
+    daemon.delete(warm).unwrap();
+}
+
 /// A cell made, written by a VM, grown, forked, made a public base, synced to object storage,
 /// dropped locally and taken back from object storage, placed, and deleted, through the API.
 #[test]

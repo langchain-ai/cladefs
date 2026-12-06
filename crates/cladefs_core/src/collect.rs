@@ -246,12 +246,12 @@ fn pass(collector: &mut Collector, bucket: &Arc<RoutedBucket>) -> Report {
     let collected = collector.collect_with_own(&**bucket, Some(&*own), rand::random());
     let failed = match local_cell::upload::block_on(collected) {
         Ok(Ok(report)) => {
-            let Report { deleted, retired, deleted_bytes, skipped, removed } = report;
-            // Dead cells removed whole (TASK-455).
+            let Report { deleted, retired, deleted_bytes, skipped, removed, taking } = report;
+            // Dead cells removed whole (TASK-455); cladefs: cells left mid-take (doc-33).
             log::info!(
                 "cladefs: an image's bucket collected: deleted {deleted} ({deleted_bytes} bytes), \
                  retired {retired} references, {skipped} cells unchanged, {removed} dead cells \
-                 removed"
+                 removed, {taking} cells left mid-take"
             );
             return report;
         }

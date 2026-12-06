@@ -96,16 +96,22 @@ impl Head {
 #[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
-    use crate::layout::{FORMAT, encode, test_cell};
+    use crate::layout::{FORMAT, test_cell};
 
     /// A head says its format first: one of another format, newer or older, is refused, naming
     /// it, whatever follows, which this format doesn't read (TASK-141.2, TASK-165.3).
     #[test]
     fn heads_of_other_formats_are_refused() {
-        let head = Head::of(Made::Own, 7);
-        let bytes = encode(&head);
-        assert_eq!(&bytes[..4], &FORMAT.current.to_le_bytes());
-        assert_eq!(Head::decode(test_cell(3), &bytes), Ok(head));
+        let head = Head { format: 38, ..Head::of(Made::Own, 7) };
+        let bytes = crate::layout::encode_head(&head);
+        assert_eq!(&bytes[..4], &38u32.to_le_bytes());
+        assert_eq!(Head::decode(test_cell(3), &bytes), Ok(head.clone()));
+        // A record of 39 alone is no head: refused by its format, read only with its states.
+        let record = crate::layout::Record::of(&head).encode();
+        assert_eq!(
+            Head::decode(test_cell(3), &record),
+            Err(Error::Format { cell: test_cell(3), format: 39 })
+        );
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(matches!(Head::decode(test_cell(3), &trailing), Err(Error::Corrupt(_))));
@@ -118,7 +124,7 @@ mod tests {
         // Versions before 31 are refused: 31 is where the bucket layout froze (doc-28, board
         // 10038), with every object saying its version and bucket numbers in keys in base 32.
         assert_eq!(FORMAT.oldest, 31);
-        assert_eq!(FORMAT.current, 38);
+        assert_eq!(FORMAT.current, 39);
         for format in [
             1u32, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
             27, 28, 29, 30,

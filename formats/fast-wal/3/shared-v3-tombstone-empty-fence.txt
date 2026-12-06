@@ -1,0 +1,4 @@
+EmptyFence {
+    host_incarnation: 66,
+    by_epoch: 3,
+}

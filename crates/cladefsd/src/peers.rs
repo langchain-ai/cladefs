@@ -272,6 +272,13 @@ impl Prepared {
             let (listening, accepting) = bound;
             if let Err(err) = serve(listening, server, Some(accepting)).await {
                 log::error!("cladefsd: serving peers: {err}");
+                // Under madsim every host is one process: its node dies, as the process exits
+                // outside the simulation, which starts it again as a host's supervisor does
+                // (board 14567); an exit would end the whole simulation, every host with it
+                // (board 16385).
+                #[cfg(madsim)]
+                panic!("{}: serving peers: {err}", crate::EXITS);
+                #[cfg(not(madsim))]
                 std::process::exit(1);
             }
         });

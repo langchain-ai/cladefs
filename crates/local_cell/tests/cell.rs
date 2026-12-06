@@ -7,6 +7,8 @@
 mod common;
 
 use base32_id::Padded;
+#[allow(unused_imports)]
+use bucket_cell::layout::Keys as _;
 use common::noise;
 use extent_frame::segment::{Chain, Contents, Location, NewVersion};
 use local_cell::{
@@ -307,7 +309,8 @@ async fn segments_freed_past_half_are_sparse() {
     cell.commit(None).await.unwrap();
     assert!(cell.close_now().await.unwrap());
     let closed = closed_one(&cell).await;
-    let key = bucket_cell::layout::segment(CELL, closed.footer.segment, closed.footer.epoch);
+    let key =
+        bucket_cell::layout::Paths::FLAT.segment(CELL, closed.footer.segment, closed.footer.epoch);
     cell.acknowledged(closed.number).await.unwrap();
     let sparse = |pinned: bool| cell.sparse(|at| pinned && at == key).unwrap();
     assert_eq!(sparse(false), []);
@@ -371,7 +374,8 @@ async fn relocations_commit_alone_and_leave_the_guests_extents_open() {
     cell.commit(None).await.unwrap();
     assert!(cell.close_now().await.unwrap());
     let first = closed_one(&cell).await;
-    let read_from = bucket_cell::layout::segment(CELL, first.footer.segment, first.footer.epoch);
+    let read_from =
+        bucket_cell::layout::Paths::FLAT.segment(CELL, first.footer.segment, first.footer.epoch);
     cell.acknowledged(first.number).await.unwrap();
     let located = |sequence| match cell.place(extent(sequence)).unwrap() {
         Some(Place::Bucket(at)) => at,
@@ -429,7 +433,8 @@ async fn relocations_commit_alone_and_leave_the_guests_extents_open() {
     for closed in [&second, &third] {
         cell.acknowledged(closed.number).await.unwrap();
     }
-    let key = bucket_cell::layout::segment(CELL, second.footer.segment, second.footer.epoch);
+    let key =
+        bucket_cell::layout::Paths::FLAT.segment(CELL, second.footer.segment, second.footer.epoch);
     assert_eq!(&*located(0).key, key);
     assert_eq!(located(1), at[1]);
     let live = |at: &str| {
@@ -445,7 +450,7 @@ async fn relocations_commit_alone_and_leave_the_guests_extents_open() {
 /// aborted the process (the verifying review of 6a7f60008).
 #[tokio::test(flavor = "multi_thread")]
 async fn extents_the_cell_opened_with_relocate() {
-    let key = bucket_cell::layout::segment(CELL, 3, 1);
+    let key = bucket_cell::layout::Paths::FLAT.segment(CELL, 3, 1);
     let location = Location { key: key.into(), offset: 0, len: BLOCK as u64 };
     let mut state = bucket_cell::State::new(CELL);
     state.extents.insert(extent(5), location.clone());
@@ -644,7 +649,7 @@ async fn closed_one(cell: &LocalCell<MemDir>) -> Closed<MemFile> {
 /// segments are acknowledged (TASK-165.9).
 #[tokio::test(flavor = "multi_thread")]
 async fn the_write_ahead_log_keeps_freed_data_until_acknowledged() {
-    use extent_frame::segment::{Location, extent_key};
+    use extent_frame::segment::Location;
     let dir = MemDir::new();
     let cell = create(dir.clone(), 1 << 20);
     cell.write(extent(1), 0, &pattern(1, 0, BLOCK)).await.unwrap();
@@ -665,11 +670,16 @@ async fn the_write_ahead_log_keeps_freed_data_until_acknowledged() {
     let blocks: Vec<_> = (1..=16).map(|sequence| (extent(sequence), BLOCK as u64)).collect();
     assert_eq!(written, blocks);
     let own = Location {
-        key: extent_key(CELL, WRITER.epoch(), writing.footer.segment, extent(17)).into(),
+        key: bucket_cell::layout::Paths::FLAT
+            .extent(CELL, WRITER.epoch(), writing.footer.segment, extent(17))
+            .into(),
         offset: 0,
         len: 32 << 10,
     };
-    assert_eq!(writing.footer.own().collect::<Vec<_>>(), [(extent(17), own)]);
+    assert_eq!(
+        writing.footer.own(bucket_cell::layout::Paths::FLAT).collect::<Vec<_>>(),
+        [(extent(17), own)]
+    );
     let (frees, root) = (&writing.footer.contents.frees, &writing.footer.contents.root);
     assert_eq!((frees.clone(), root.clone()), (vec![], Some(b"root".to_vec())));
     assert_eq!(cell.wal_bytes().unwrap(), 16 * BLOCK as u64 + (32 << 10));
@@ -1286,7 +1296,7 @@ async fn resizes_are_commits_of_their_own() {
 /// another cell's, it refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn segments_close_for_the_writer_of_their_chain() {
-    use extent_frame::segment::{Footer, Location, extent_key, tag};
+    use extent_frame::segment::{Footer, Location, tag};
     let dir = MemDir::new();
     let state = bucket_cell::State::new(CELL);
     let cell = created_on(dir.clone(), 1 << 20, state, Chain::new(CELL, 3, 5, 100));
@@ -1309,7 +1319,11 @@ async fn segments_close_for_the_writer_of_their_chain() {
     cell.flush().await.unwrap();
     let closed = cell.closed(usize::MAX).await.unwrap();
     let [first] = &closed[..] else { panic!("{} segments closed", closed.len()) };
-    let own = Location { key: extent_key(CELL, 3, 5, extent(2)).into(), offset: 0, len: 32 << 10 };
+    let own = Location {
+        key: bucket_cell::layout::Paths::FLAT.extent(CELL, 3, 5, extent(2)).into(),
+        offset: 0,
+        len: 32 << 10,
+    };
     assert_eq!(
         first.footer,
         Footer {
@@ -1330,7 +1344,10 @@ async fn segments_close_for_the_writer_of_their_chain() {
             },
         }
     );
-    assert_eq!(first.footer.own().collect::<Vec<_>>(), [(extent(2), own.clone())]);
+    assert_eq!(
+        first.footer.own(bucket_cell::layout::Paths::FLAT).collect::<Vec<_>>(),
+        [(extent(2), own.clone())]
+    );
     // Its file is the object, footer and all; its extent of its own's, the extent's object.
     let bytes = first.bytes().unwrap();
     let footer = Footer::decode(
@@ -2352,7 +2369,7 @@ async fn segments_upload_before_their_framed_files_are_durable() {
     let framed = Padded(segment.number).to_string();
     assert!(!names(&dir, "segments").contains(&framed), "its framed file named its own");
     let mut landed = bucket_cell::State::new(CELL);
-    landed.apply(&segment.footer, segment.data_len);
+    landed.apply(&segment.footer, segment.data_len, bucket_cell::layout::Paths::FLAT);
     let chain = WRITER.admit(&segment.footer).unwrap();
     // What a cell opened on what the bucket holds, crashed at `seed`, holds: both extents, here,
     // or in the bucket, once it landed there.

@@ -213,6 +213,17 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
             check_no_deleted_fast_wal(&healed.bucket, fast).await?;
         }
     }
+    // cladefs: the cell's head a taking record of layout 39, its progress per-epoch states (doc-33,
+    // board 16342): what the sweeps went over.
+    let bucket = healed.bucket.clone();
+    let reading =
+        async move { bucket_cell::head::get(&*bucket, CellId { tenant: 0, id: cell }).await };
+    let head = node.spawn(reading).await.unwrap();
+    let format = head.map_err(|error| format!("reading cell {cell}'s head: {error}"))?;
+    let format = format.map(|head| head.format);
+    if format != Some(bucket_cell::layout::FORMAT.current) {
+        return Err(format!("cell {cell}'s head is of layout {format:?}, not the current"));
+    }
     // Read again, on the cell's host, as it is now: what the sweeps just made were not the last
     // the attrition's own checks saw.
     let handle = madsim::runtime::Handle::current();
@@ -305,7 +316,9 @@ async fn sweep_until_quiet(
 
 /// Checks that no fast WAL bucket still holds `Kind::Wal` objects of any deleted or absent cell,
 /// nor any `Kind::SharedWal` objects whose `(host_incarnation, stream_epoch)` is no longer named
-/// by any live cell's cold head (board 14460, board 16165, review 483 #3049, review 624 #3940).
+/// by any live cell's cold head (board 14460, board 16165, review 483 #3049, review 624 #3940),
+/// but the fences the sweep keeps: a v2 stream's 24-byte `CFTX`, and a v3 stream's fenced tail
+/// ([`kept_v3_fence`], board 16490).
 async fn check_no_deleted_fast_wal(
     cold: &RoutedBucket,
     fast: &crate::FastBuckets,
@@ -329,6 +342,24 @@ async fn check_no_deleted_fast_wal(
         let listed = bucket_cell::bucket::list(&*bucket, "")
             .await
             .map_err(|err| format!("listing fast bucket {url}: {err}"))?;
+        // Of each host incarnation's shared streams, the newest listed, and of each stream, its
+        // highest segment.
+        let mut newest: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut tails: std::collections::BTreeMap<(u64, u64), u64> =
+            std::collections::BTreeMap::new();
+        for meta in &listed {
+            if let bucket_cell::layout::Kind::SharedWal {
+                host_incarnation,
+                stream_epoch,
+                segment,
+            } = bucket_cell::layout::kind(&meta.key)
+            {
+                let at = newest.entry(host_incarnation).or_default();
+                *at = (*at).max(stream_epoch);
+                let tail = tails.entry((host_incarnation, stream_epoch)).or_default();
+                *tail = (*tail).max(segment);
+            }
+        }
         for meta in listed {
             match bucket_cell::layout::kind(&meta.key) {
                 bucket_cell::layout::Kind::Wal { cell, .. } => {
@@ -343,8 +374,22 @@ async fn check_no_deleted_fast_wal(
                         ));
                     }
                 }
-                bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } => {
-                    if !live_shared.contains(&(host_incarnation, stream_epoch)) {
+                bucket_cell::layout::Kind::SharedWal {
+                    host_incarnation,
+                    stream_epoch,
+                    segment,
+                } => {
+                    let stream = (host_incarnation, stream_epoch);
+                    // A v3 stream's fenced tail, its host's newest stream's, the barrier the sweep
+                    // keeps (board 16490).
+                    if !live_shared.contains(&stream)
+                        && newest.get(&host_incarnation) == Some(&stream_epoch)
+                        && tails.get(&stream) == Some(&segment)
+                        && kept_v3_fence(&bucket, &meta).await?
+                    {
+                        continue;
+                    }
+                    if !live_shared.contains(&stream) {
                         // A 24-byte `CFTX` empty fence MUST be retained to block late offset-0
                         // writer appends (review 649 `#4056`); any data segment or `CFTT` rolled
                         // tombstone on a dead fenced stream must be reclaimed.
@@ -372,6 +417,27 @@ async fn check_no_deleted_fast_wal(
         }
     }
     Ok(())
+}
+
+/// cladefs: whether `meta`, of a v3 shared stream (`CFWAL003`, board 16490), is a fence the sweep
+/// keeps as its stream's barrier: a 48-byte v3 `CFTX`, or a segment ending in a 44-byte `CFWX`
+/// record. Its framing unchecked: the oracle's question is only what the sweep left.
+async fn kept_v3_fence(
+    bucket: &bucket_cell::any_bucket::AnyBucket,
+    meta: &bucket_cell::bucket::Meta,
+) -> Result<bool, String> {
+    let Some(obj) = bucket_cell::bucket::get(bucket, &meta.key)
+        .await
+        .map_err(|err| format!("reading {}: {err}", meta.key))?
+    else {
+        return Ok(false);
+    };
+    let bytes = &obj.bytes;
+    let cftx = bytes.len() == 48 && bytes.starts_with(b"CFTX") && bytes[4..8] == 3u32.to_le_bytes();
+    let fenced = bytes.starts_with(b"CFWAL003")
+        && bytes.len() >= 56 + 44
+        && &bytes[bytes.len() - 44..bytes.len() - 40] == b"CFWX";
+    Ok(cftx || fenced)
 }
 
 /// cladefs: board 14460, review 483 #3041/#3049: deleting a fast WAL cell written across zones by
@@ -485,10 +551,26 @@ async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
 /// Board 16165 / review 624 `#3940`: restarting a daemon with host-shared fast WAL cells gives it
 /// a new random `host_incarnation`; once the reopened cells activate on the new incarnation,
 /// production `Sweep` deletes every `hosts/<old_incarnation>/wal/...` object while keeping the
-/// live incarnation's stream intact.
+/// live incarnation's stream intact: of a bucket at `storage` 5, fast WAL v2.
 #[madsim::test]
 async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
+    restart_sweeps_old_incarnation_streams(5).await;
+}
+
+/// Board 16490: [`shared_fast_wal_restart_sweeps_old_incarnation_streams`] of a bucket at
+/// `storage` 6, fast WAL v3, whose records the collector cannot write: the old incarnation's
+/// superseded streams go whole, its newest loses the segments before its fenced tail, which stays
+/// as it was, and nothing is written into any of them.
+#[madsim::test]
+async fn shared_fast_wal_v3_restart_sweeps_old_incarnation_streams() {
+    restart_sweeps_old_incarnation_streams(6).await;
+}
+
+/// The restart and sweep of the tests above, of a bucket at `storage`.
+async fn restart_sweeps_old_incarnation_streams(storage: u32) {
     let (bucket, faults) = crate::world();
+    let gates = formats::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::gates::spread(gates, &*bucket).await.unwrap();
     let fast = crate::fast_buckets();
     let (nodes, _roots) = crate::hosts_keeping(2, &bucket, crate::Kept::NONE, Some(fast.clone()));
     let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
@@ -514,7 +596,7 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .as_ref()
         .and_then(|fw| fw.active.as_ref())
         .and_then(|a| a.shared)
-        .expect("cell must run on host-shared fast WAL (storage v5)")
+        .expect("cell must run on host-shared fast WAL (storage v5 or later)")
         .host_incarnation;
 
     // Kill and restart host 1 -> boots with a fresh random `host_incarnation`, reopens cell.
@@ -539,9 +621,41 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .host_incarnation;
     assert_ne!(old_inc, new_inc, "restarted daemon must mint a new host_incarnation");
 
-    // Run production Sweep with exclusive fast buckets: old incarnation's fenced stream MUST be
-    // compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0 appends
-    // still blocked, `#4056`), while the new incarnation's stream remains intact.
+    // The old incarnation's shared WAL objects, by key, and its streams' newest and tails.
+    let old_objects = || async {
+        let mut found = std::collections::BTreeMap::new();
+        for (_, fb) in fast.named_buckets() {
+            for meta in
+                bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
+                    .await
+                    .unwrap()
+            {
+                if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
+                    bucket_cell::layout::kind(&meta.key)
+                    && host_incarnation == old_inc
+                {
+                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
+                    found.insert(meta.key.clone(), obj.bytes.to_vec());
+                }
+            }
+        }
+        found
+    };
+    let before = old_objects().await;
+    let v3 = |bytes: &[u8]| {
+        bytes.starts_with(b"CFWAL003") || (bytes.len() == 48 && bytes[4..8] == 3u32.to_le_bytes())
+    };
+    assert!(!before.is_empty(), "old incarnation {old_inc} wrote no shared WAL");
+    assert!(
+        before.values().all(|bytes| v3(bytes) == (storage >= 6)),
+        "storage {storage}'s streams are of fast WAL {}",
+        if storage >= 6 { "v3" } else { "v2" }
+    );
+
+    // Run production Sweep with exclusive fast buckets: of v2, the old incarnation's fenced stream
+    // MUST be compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0
+    // appends still blocked, `#4056`); of v3, its superseded streams deleted and its newest down
+    // to its fenced tail, untouched (board 16490); the new incarnation's stream intact.
     let gc_node = collector_node(&bucket, HEALED_AT);
     let sweep_bucket = bucket.clone();
     let fast_buckets = fast.named_buckets();
@@ -552,39 +666,87 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .unwrap();
 
     check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
-    let mut old_data_left = 0usize;
-    let mut old_cftx_by_stream: std::collections::BTreeMap<u64, usize> =
-        std::collections::BTreeMap::new();
+    let after = old_objects().await;
     let mut new_present = 0usize;
     for (_, fb) in fast.named_buckets() {
         for meta in bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
             .await
             .unwrap()
         {
-            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } =
+            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
                 bucket_cell::layout::kind(&meta.key)
+                && host_incarnation == new_inc
             {
-                if host_incarnation == old_inc {
-                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
-                    if obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX" {
-                        *old_cftx_by_stream.entry(stream_epoch).or_default() += 1;
-                    } else {
-                        old_data_left += 1;
-                    }
-                } else if host_incarnation == new_inc {
-                    new_present += 1;
-                }
+                new_present += 1;
             }
         }
     }
-    assert_eq!(old_data_left, 0, "old incarnation {old_inc} shared WAL data must be reclaimed");
-    for (stream_epoch, count) in &old_cftx_by_stream {
+    assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
+    let mut by_stream: std::collections::BTreeMap<u64, Vec<&[u8]>> =
+        std::collections::BTreeMap::new();
+    for (key, bytes) in &after {
+        if let bucket_cell::layout::Kind::SharedWal { stream_epoch, .. } =
+            bucket_cell::layout::kind(key)
+        {
+            by_stream.entry(stream_epoch).or_default().push(bytes);
+        }
+    }
+    for (stream_epoch, left) in &by_stream {
         assert!(
-            *count <= 1,
-            "at most one 24-byte CFTX fence may remain per retired stream ({old_inc}, {stream_epoch}): {count}"
+            left.len() <= 1,
+            "at most one fence may remain per retired stream ({old_inc}, {stream_epoch}): {}",
+            left.len()
         );
     }
-    assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
+    if storage >= 6 {
+        // What stays is the newest stream's fenced tail, as it was: nothing written into v3.
+        let newest = before.keys().filter_map(|key| match bucket_cell::layout::kind(key) {
+            bucket_cell::layout::Kind::SharedWal { stream_epoch, .. } => Some(stream_epoch),
+            _ => None,
+        });
+        let newest = newest.max();
+        // The newest old stream's tail, a fence before the sweep (the reopening take's), stays:
+        // its host's barrier (TLA+: `sweepKeepsFence`, `sweepSupersededWhole`).
+        let fenced_tail = before
+            .iter()
+            .filter(|(key, _)| {
+                matches!(bucket_cell::layout::kind(key),
+                    bucket_cell::layout::Kind::SharedWal { stream_epoch, .. }
+                        if Some(stream_epoch) == newest)
+            })
+            .max_by_key(|(key, _)| match bucket_cell::layout::kind(key) {
+                bucket_cell::layout::Kind::SharedWal { segment, .. } => segment,
+                _ => 0,
+            })
+            .filter(|(_, bytes)| {
+                (bytes.len() == 48 && bytes.starts_with(b"CFTX"))
+                    || (bytes.len() >= 100 && &bytes[bytes.len() - 44..bytes.len() - 40] == b"CFWX")
+            });
+        if let Some((key, _)) = fenced_tail {
+            assert!(after.contains_key(key), "the newest old stream's fenced tail {key} must stay");
+        }
+        for (key, bytes) in &after {
+            assert_eq!(before.get(key), Some(bytes), "{key} must stay as it was");
+            assert!(
+                matches!(bucket_cell::layout::kind(key),
+                    bucket_cell::layout::Kind::SharedWal { stream_epoch, .. }
+                        if Some(stream_epoch) == newest),
+                "only the newest old stream's fence may stay: {key}"
+            );
+        }
+        assert!(
+            before.len() < 2 || after.len() < before.len(),
+            "the sweep reclaimed none of the old incarnation's {} objects",
+            before.len()
+        );
+    } else {
+        for (key, bytes) in &after {
+            assert!(
+                bytes.len() == 24 && &bytes[..4] == b"CFTX",
+                "old incarnation {old_inc} shared WAL data must be reclaimed: {key}"
+            );
+        }
+    }
 }
 
 /// cladefs: doc-24, board 14568: the attrition profile, its writers freeing blocks and making
@@ -644,28 +806,22 @@ leaks!(dying_collectors_needs_retirements_marked, retirements_marked, COLLECTOR_
 // creates held to find it).
 needs!(dying_collectors_needs_the_wal_epoch, protect_wal_epoch, COLLECTOR_DIES_FAST_WAL);
 
-/// What a seed's process of [`relocations_needs_a_round_that_relocates`] says on its standard
-/// output before the relocation rounds its writers committed, on a line.
-const RELOCATED: &str = "cladefs-madsim-collector relocated: ";
+/// What a seed's process of a reaching search ([`reached`]) says on its standard output before how
+/// many times it reached its case, on a line.
+const REACHED: &str = "cladefs-madsim-collector reached: ";
 
-/// cladefs: board 14568, from local_cell::sim's `relocations_keep_what_recoveries_need`: some seed
-/// of [`COLLECTOR_DIES`] relocates, its writers' rounds (doc-27) copying out of what frees left
-/// sparse while collectors die midway and committing the moves, durably
-/// (`local_cell::relocations_committed`), and keeps what is live, as
-/// [`collectors_killed_midway_keep_what_is_live`] checks; were no seed to relocate, that would
-/// check nothing of relocations and pass. A seed that loses what it was told fails it too, as does
-/// one that runs past its time, every rule on: a run that never ends. Each
-/// seed a process of its own, as the rules' searches' are ([`crate::searched`]), and run once, as
-/// they are (`_needs_`). Its writers commit in bursts, segments of several blocks, which frees
-/// leave sparse (`Told::bursts`); seed 802 is the first that relocates (2026-12-06).
-#[test]
-fn relocations_needs_a_round_that_relocates() {
-    let name = crate::test_path(module_path!(), "relocations_needs_a_round_that_relocates");
+/// cladefs: the search at `name`, its test's path (`crate::test_path`), that some seed of `profile`
+/// reaches its case, `count` times it did
+/// since its process began, and keeps what is live: were none to reach it, the profile's tests
+/// would check nothing of it and pass. A seed that loses what it was told fails it, as does one
+/// that runs past its time, every rule on: a run that never ends. Each seed a process of its own,
+/// as the rules' searches' are ([`crate::searched`]), and run once, as they are (`_needs_`).
+pub(crate) fn reached(name: &str, profile: Profile, count: fn() -> u64) {
     if let Ok(seed) = std::env::var(crate::SEARCH_SEED) {
         let seed = seed.parse().expect("a search's seed is a number");
         let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-        match runtime.block_on(crate::attrition(COLLECTOR_DIES)) {
-            Ok(()) => println!("{RELOCATED}{}", local_cell::relocations_committed()),
+        match runtime.block_on(crate::attrition(profile)) {
+            Ok(()) => println!("{REACHED}{}", count()),
             Err(lost) => println!("{}{lost}", crate::LOST),
         }
         return;
@@ -677,14 +833,44 @@ fn relocations_needs_a_round_that_relocates() {
         if let Some((_, lost)) = said.split_once(crate::LOST) {
             panic!("seed {seed}: {}", lost.lines().next().unwrap_or_default());
         }
-        let rounds: u64 = said
-            .split_once(RELOCATED)
+        let times: u64 = said
+            .split_once(REACHED)
             .and_then(|(_, line)| line.lines().next()?.trim().parse().ok())
-            .unwrap_or_else(|| panic!("seed {seed} said nothing of what it relocated: {said}"));
-        if rounds > 0 {
-            eprintln!("seed {seed} committed {rounds} relocation rounds");
+            .unwrap_or_else(|| panic!("seed {seed} said nothing of what it reached: {said}"));
+        if times > 0 {
+            eprintln!("seed {seed} reached it {times} times");
             return;
         }
     }
-    panic!("no seed of {SEARCHED} of {COLLECTOR_DIES:?} relocated anything");
+    panic!("no seed of {SEARCHED} of {profile:?} reached what {name} searches for");
+}
+
+/// cladefs: board 14568, from local_cell::sim's `relocations_keep_what_recoveries_need`: some seed
+/// of [`COLLECTOR_DIES`] relocates, its writers' rounds (doc-27) copying out of what frees left
+/// sparse while collectors die midway and committing the moves, durably
+/// (`local_cell::relocations_committed`), and keeps what is live, as
+/// [`collectors_killed_midway_keep_what_is_live`] checks ([`reached`]). Its writers commit in
+/// bursts, segments of several blocks, which frees leave sparse (`Told::bursts`); seed 371 is the
+/// first that relocates (2026-12-06).
+#[test]
+fn relocations_needs_a_round_that_relocates() {
+    reached(
+        &crate::test_path(module_path!(), "relocations_needs_a_round_that_relocates"),
+        COLLECTOR_DIES,
+        local_cell::relocations_committed,
+    );
+}
+
+/// cladefs: board 14567, from local_cell::sim's `passes_over_cells_being_made` (`fresh_cells`,
+/// TASK-395.4): some seed of [`COLLECTOR_DIES_FORKING`] has a pass of the collector's, holding its
+/// cell's lease, read the cell's head as a fork's child being made, live
+/// (`bucket_cell::collector::forking_passes`, hotbed review 775), and keeps what is live, as
+/// [`collectors_killed_midway_leave_no_forks_behind`] checks ([`reached`]).
+#[test]
+fn one_cell_passes_needs_one_over_a_cell_being_made() {
+    reached(
+        &crate::test_path(module_path!(), "one_cell_passes_needs_one_over_a_cell_being_made"),
+        COLLECTOR_DIES_FORKING,
+        bucket_cell::collector::forking_passes,
+    );
 }
