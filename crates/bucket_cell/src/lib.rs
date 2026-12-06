@@ -447,6 +447,8 @@ pub mod sweep;
 #[cfg(feature = "full")]
 pub mod trace;
 #[cfg(feature = "full")]
+pub mod waits;
+#[cfg(feature = "full")]
 pub mod wal;
 #[cfg(feature = "full")]
 pub mod writer;

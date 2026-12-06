@@ -302,6 +302,9 @@ impl Daemon {
             kept_opens: AtomicU64::new(0),
         });
         server::register_daemon(&daemon);
+        // What it waits for its bucket's backend serving no call counted, from before it opens its
+        // bucket (board 16307).
+        crate::grpc::charge_uncharged();
         daemon
     }
 

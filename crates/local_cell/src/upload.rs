@@ -746,7 +746,10 @@ pub async fn open_with_head_cancellable<D: Dir>(
         // imported made (TASK-165.6).
         drop(uploader);
     };
-    // A task, not a thread of its own (TASK-34).
+    // A task, not a thread of its own (TASK-34). cladefs: its waits for the bucket charged to the
+    // control RPC opening the cell, while that is in flight, as its take and the head writes it
+    // asks for are the RPC's (board 16307).
+    let task = bucket_cell::waits::Charge::current().around(task);
     runtime.handle.spawn(Guarded {
         future: Some(task.boxed()),
         shared: Arc::downgrade(&shared),

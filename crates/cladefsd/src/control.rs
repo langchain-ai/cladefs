@@ -404,6 +404,8 @@ where
             let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
             return Box::pin(std::future::ready(Refusal::refused(refused)));
         };
+        // Its span and what its waits are charged to (`grpc::Served`), those current as it is
+        // called, current as each poll of it runs, on whatever task (board 8569, board 16307).
         let answered = bucket_cell::trace::Parent::current().around(self.inner.call(request));
         if matches!(self.work, DrainWork::PeersCancellable) {
             return Box::pin(async move {
