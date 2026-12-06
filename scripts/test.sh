@@ -151,13 +151,10 @@ if part madsim; then
     # leaked as their node-local values are, stays in its process (their physical memory's mappings
     # and descriptors let go as each ends, board 2890). Every seed runs; failures of open bugs
     # (crates/cladefs/tests/madsim-known) are said as known, and any other fails the part
-    # (scripts/madsim-seeds.py, board 2912). On macOS as on Linux.
+    # (scripts/madsim-seeds.py, board 2912). Then each rule search, `*_needs_*`, once, over its
+    # own seeds, its failure held to the same list (board 16476). On macOS as on Linux.
     "${madsim[@]}" "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
         --count "${CLADEFS_MADSIM_SEEDS:-20}" "$@"
-    # A rule search, `*_needs_*`, runs its own seeds, once.
-    "${madsim[@]}" cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p node_local \
-        -p host_fs -p bucket_cell -p local_cell -p cladefs --test madsim -E 'test(/_needs_/)' \
-        --no-tests=pass "$@"
 fi
 # The concurrency tests under Shuttle, built with each crate's `shuttle` feature, which only they
 # can run (TASK-44).

@@ -7,16 +7,21 @@ simulated crates' tests/madsim.rs, each seed a process of its own (TASK-685.15),
 seeds first (crates/cladefs/tests/madsim-seeds, TASK-685.8), then COUNT fresh ones from FIRST.
 The first fresh seed runs twice, its runs compared (`MADSIM_TEST_CHECK_DETERMINISM`): a seed that
 does not replay is a failure as any other, as a simulation whose seed doesn't decide it finds
-nothing it can show again (board 7583).
+nothing it can show again (board 7583). Then the rule searches, `*_needs_*`, once: each runs its
+own seeds (board 14565).
 
 Every seed runs, whatever an earlier one found, all its tests (nextest's profile madsim, whose
 JUnit report gives each failure's output). A failure crates/cladefs/tests/madsim-known lists, an
 open bug's, by its test and the start of its panic's message, is said as known, with its board
-task, and passes the run: the simulation stays in CI while the bugs it found are worked on. Any
-other fails the run: another test's, another panic's, a hang, a crash. Each is said with the
-command that replays it.
+task, and passes the run: the simulation stays in CI while the bugs it found are worked on. A
+rule search's failure is held to the list as a seed's is (board 16476). Any other fails the
+run: another test's, another panic's, a hang, a crash. Each is said with the command that
+replays it.
 
-Usage: scripts/madsim-seeds.py --first FIRST --count COUNT [NEXTEST-ARG...]
+Usage: scripts/madsim-seeds.py --first FIRST --count COUNT [NEXTEST-OPTION...]
+
+NEXTEST-OPTIONs go to every run, each an option, its value after `=`; none that selects tests or
+stops a run early (`REFUSED`).
 
 Run as scripts/test.sh runs it, with RUSTFLAGS="--cfg madsim" and the madsim build's own
 CARGO_TARGET_DIR.
@@ -35,9 +40,18 @@ ROOT = Path(__file__).resolve().parent.parent
 REGRESSIONS = ROOT / "crates" / "cladefs" / "tests" / "madsim-seeds"
 KNOWN = ROOT / "crates" / "cladefs" / "tests" / "madsim-known"
 # The crates the simulation runs, each its tests/madsim.rs; a rule search, `*_needs_*`, runs its
-# own seeds, once, apart (scripts/test.sh).
-SIMULATED = ["-p", "node_local", "-p", "host_fs", "-p", "bucket_cell", "-p", "local_cell",
-             "-p", "cladefs", "--test", "madsim", "-E", "not test(/_needs_/)"]
+# own seeds, once, apart ([`SEARCHES`]).
+CRATES = ["-p", "node_local", "-p", "host_fs", "-p", "bucket_cell", "-p", "local_cell",
+          "-p", "cladefs", "--test", "madsim"]
+SIMULATED = [*CRATES, "-E", "not test(/_needs_/)"]
+SEARCHES = [*CRATES, "-E", "test(/_needs_/)"]
+# What the caller's nextest arguments may not do, as each phase selects its own tests and the run
+# passes on known failures alone (reviews 747, 749, 750): stop before every selected test has run
+# (fail-fast's flags), run none (`--no-run`), or select tests (a filterset, a partition, ignored
+# tests, a test name, what follows `--`). An option's value goes after `=`. For one test, run
+# nextest itself.
+REFUSED = ("--fail-fast", "--ff", "--max-fail", "--no-run", "-E", "--filterset", "--filter-expr",
+           "--partition", "--run-ignored", "--ignore-default-filter", "--")
 # The test binary madsim-known's tests are of.
 BINARY = "cladefs::madsim"
 PROFILE = "madsim"
@@ -99,22 +113,28 @@ def panic_of(output):
 
 @dataclass(frozen=True)
 class Failure:
-    """A test's failure at a seed: its panic's message, if it panicked, else what nextest says of
-    it (a hang ended, a crash); and the bug it is, if madsim-known lists it."""
+    """A test's failure at a seed, or a rule search's (seed None): its panic's message, if it
+    panicked, else what nextest says of it (a hang ended, a crash); and the bug it is, if
+    madsim-known lists it."""
 
-    seed: int
+    seed: int | None
     binary: str
     test: str
     message: str
     known: Known | None
     checked: bool = False
 
+    def where(self):
+        return "its rule search" if self.seed is None else f"seed {self.seed}"
+
     def replay(self):
+        if self.seed is None:
+            return "running the search alone replays it"
         check = " MADSIM_TEST_CHECK_DETERMINISM=1" if self.checked else ""
         return f"MADSIM_TEST_SEED={self.seed}{check} replays it"
 
     def __str__(self):
-        said = f"seed {self.seed}: {self.binary} {self.test}: {self.message.splitlines()[0]}"
+        said = f"{self.where()}: {self.binary} {self.test}: {self.message.splitlines()[0]}"
         if self.known:
             return f"{said}: known, board {self.known.board}"
         return f"{said}: {self.replay()}"
@@ -145,20 +165,39 @@ def failures(report, seed, listed, checked=False):
 
 def run(seed, args, checked=False):
     """The simulation's tests at `seed`, nextest given `args` too, each run twice and its runs
-    compared if `checked`: their failures' JUnit report, or None if all passed. Exits as nextest
-    did if it failed but for tests failing."""
+    compared if `checked`; or, `seed` None, the rule searches, each over its own seeds: their
+    failures' JUnit report, or None if all passed. Exits as nextest did if it failed but for tests
+    failing."""
     JUNIT.unlink(missing_ok=True)
     command = ["cargo", "nextest", "run", "--locked", "--manifest-path", str(ROOT / "Cargo.toml"),
-               "--profile", PROFILE, *SIMULATED, *args]
-    env = {**os.environ, "MADSIM_TEST_SEED": str(seed)}
+               "--profile", PROFILE, *(SEARCHES if seed is None else SIMULATED), *args]
+    env = dict(os.environ)
+    if seed is None:
+        # A rule search draws its own seeds, none inherited from the caller's environment.
+        env.pop("MADSIM_TEST_SEED", None)
+        env.pop("MADSIM_TEST_CHECK_DETERMINISM", None)
+    else:
+        env["MADSIM_TEST_SEED"] = str(seed)
     if checked:
         env["MADSIM_TEST_CHECK_DETERMINISM"] = "1"
     status = subprocess.run(command, env=env).returncode
     if status == 0:
         return None
+    where = "the rule searches" if seed is None else f"seed {seed}"
     if status != TESTS_FAILED or not JUNIT.exists():
-        sys.exit(f"madsim: seed {seed}: cargo nextest failed ({status}), not a test")
+        sys.exit(f"madsim: {where}: cargo nextest failed ({status}), not a test")
     return JUNIT.read_text()
+
+
+def refused(args):
+    """The first of `args` that [`REFUSED`] names, alone or with its value attached
+    (`--max-fail=2`, `-Etest(..)`), or any word not an option, a test name as like as not: an
+    option's value goes with it, after `=`."""
+    for arg in args:
+        if not arg.startswith("-") or arg.startswith("-E") or any(
+                arg == flag or arg.startswith(f"{flag}=") for flag in REFUSED):
+            return arg
+    return None
 
 
 def annotate(level, title, message):
@@ -172,13 +211,17 @@ def summary(seeds, found):
     """What the run found, a line each, and whether it passes: no failure but known ones."""
     new = [failure for failure in found if not failure.known]
     by_board = {}
+    searched = {}
     for failure in found:
         if failure.known:
-            by_board.setdefault(failure.known.board, set()).add(failure.seed)
+            at = searched if failure.seed is None else by_board
+            at.setdefault(failure.known.board, set()).add(failure.seed)
     lines = [f"madsim: {len(seeds)} seeds, {len(new)} new failures, "
              f"{len(found) - len(new)} known"]
     for board, at in sorted(by_board.items()):
         lines.append(f"madsim: known, board {board}: seeds {', '.join(map(str, sorted(at)))}")
+    for board in sorted(searched):
+        lines.append(f"madsim: known, board {board}: its rule searches")
     lines += [f"madsim: new: {failure}" for failure in new]
     return lines, not new
 
@@ -188,18 +231,23 @@ def main(argv):
     parser.add_argument("--first", type=int, required=True)
     parser.add_argument("--count", type=int, required=True)
     options, args = parser.parse_known_args(argv)
+    if (arg := refused(args)) is not None:
+        sys.exit(f"madsim: {arg}: each phase selects its own tests and every one must run; "
+                 "run nextest itself for fewer")
     listed = known(KNOWN.read_text())
     seeds = regression_seeds(REGRESSIONS.read_text())
     checked = len(seeds) if options.count > 0 else None
     seeds += range(options.first, options.first + options.count)
     found = []
-    for at, seed in enumerate(seeds):
+    # Each seed, then the rule searches once (seed None).
+    for at, seed in enumerate([*seeds, None]):
         report = run(seed, args, at == checked)
         if report is None:
             continue
         failed = failures(report, seed, listed, at == checked)
         if not failed:
-            sys.exit(f"madsim: seed {seed}: tests failed, but the JUnit report names none")
+            where = "the rule searches" if seed is None else f"seed {seed}"
+            sys.exit(f"madsim: {where}: tests failed, but the JUnit report names none")
         for failure in failed:
             print(f"madsim: {failure}", file=sys.stderr)
             if failure.known:

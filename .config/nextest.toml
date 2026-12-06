@@ -86,3 +86,10 @@ not (
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 5 }
 junit = { path = "junit.xml", store-success-output = false, store-failure-output = true }
+
+# A rule search, `*_needs_*`, runs up to 2,000 seeds of its own, each in a process it bounds at
+# 120 s (crates/cladefs/tests/madsim.rs): an hour in all, not the five minutes a seed's tests get
+# (review 747).
+[[profile.madsim.overrides]]
+filter = 'test(/_needs_/)'
+slow-timeout = { period = "60s", terminate-after = 60 }

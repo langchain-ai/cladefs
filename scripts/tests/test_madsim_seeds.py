@@ -56,7 +56,8 @@ class ParseTest(unittest.TestCase):
 
     def test_the_repositorys_list_parses_and_names_the_simulations_tests(self):
         """Empty once every bug it lists is fixed; each line it has, a test of tests/madsim.rs
-        or one of its submodules under tests/madsim/."""
+        or one of its submodules under tests/madsim/: a function, or a rule search `needs!`
+        makes."""
         madsim_dir = seeds.ROOT / "crates" / "cladefs" / "tests"
         sources = "\n".join(
             path.read_text()
@@ -64,7 +65,7 @@ class ParseTest(unittest.TestCase):
         )
         for listed in seeds.known(seeds.KNOWN.read_text()):
             name = listed.test.rsplit("::", 1)[-1]
-            self.assertIn(f"fn {name}(", sources)
+            self.assertTrue(f"fn {name}(" in sources or f"needs!({name}," in sources, name)
 
     def test_a_panics_message_is_what_it_says_up_to_its_note(self):
         self.assertEqual(seeds.panic_of(" WARN x\n" + panic("the cell noted on hosts [0, 2]")),
@@ -159,7 +160,7 @@ class RunTest(unittest.TestCase):
                  panic("round 3: handing over: Errno(ENOENT)", 71))
         status, said, calls = self.run_seeds({"71": [known], "2": [known]}, "--no-fail-fast")
         self.assertEqual(status, 0, said)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3"])
+        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "searches"])
         self.assertIn("--no-fail-fast", calls[0]["args"])
         self.assertEqual(calls[0]["args"][calls[0]["args"].index("--profile") + 1], "madsim")
         self.assertIn("madsim: 4 seeds, 0 new failures, 2 known\n"
@@ -173,7 +174,7 @@ class RunTest(unittest.TestCase):
                panic("blocks told uploaded, lost or other: [7] of [7]", 2))
         status, said, calls = self.run_seeds({"2": [new]})
         self.assertEqual(status, 1)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3"])
+        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "searches"])
         self.assertIn("madsim: new: seed 2: cladefs::madsim uploaded_commits_survive_attrition: "
                       "blocks told uploaded, lost or other: [7] of [7]: "
                       "MADSIM_TEST_SEED=2 replays it\n", said)
@@ -187,10 +188,63 @@ class RunTest(unittest.TestCase):
         status, said, calls = self.run_seeds({"1": [diverged]})
         self.assertEqual(status, 1)
         self.assertEqual([(call["seed"], call["checked"]) for call in calls],
-                         [("71", False), ("1", True), ("2", False), ("3", False)])
+                         [("71", False), ("1", True), ("2", False), ("3", False),
+                          ("searches", False)])
         self.assertIn("madsim: new: seed 1: cladefs::madsim uploaded_commits_survive_attrition: "
                       "non-determinism detected at 0x2a: MADSIM_TEST_SEED=1 "
                       "MADSIM_TEST_CHECK_DETERMINISM=1 replays it\n", said)
+
+    def test_the_rule_searches_run_once_after_the_seeds_their_known_failures_passing(self):
+        """Board 16476: the `_needs_` searches, apart from the seeds, held to madsim-known."""
+        (self.dir / "known").write_text(KNOWN + "16476 workloads::zombies::takes_needs_x "
+                                        "no seed of 2000 of .* lost what it was told\n")
+        lost = ("cladefs::madsim", "workloads::zombies::takes_needs_x",
+                panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))
+        status, said, calls = self.run_seeds({"searches": [lost]})
+        self.assertEqual(status, 0, said)
+        searched = calls[-1]
+        self.assertEqual(searched["seed"], "searches")
+        self.assertIn("test(/_needs_/)", searched["args"])
+        self.assertTrue(all("not test(/_needs_/)" in call["args"] for call in calls[:-1]))
+        self.assertIn("madsim: known, board 16476: its rule searches\n", said)
+
+    def test_a_rule_search_failing_unlisted_fails_the_run(self):
+        lost = ("cladefs::madsim", "workloads::zombies::takes_needs_y",
+                panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))
+        status, said, _ = self.run_seeds({"searches": [lost]})
+        self.assertEqual(status, 1)
+        self.assertIn("madsim: new: its rule search: cladefs::madsim "
+                      "workloads::zombies::takes_needs_y: no seed of 2000 of Profile { kept: .. } "
+                      "lost what it was told: running the search alone replays it\n", said)
+
+    def test_a_caller_seed_in_the_environment_reaches_no_search(self):
+        """Review 747: a search draws its own seeds, MADSIM_TEST_SEED exported or not."""
+        lost = ("cladefs::madsim", "workloads::zombies::takes_needs_y",
+                panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))
+        with mock.patch.dict(os.environ, {"MADSIM_TEST_SEED": "42"}):
+            status, _, calls = self.run_seeds({"searches": [lost]})
+        self.assertEqual(status, 1)
+        self.assertEqual(calls[-1]["seed"], "searches")
+
+    def test_a_seed_runs_determinism_opt_in_stays_and_no_search_gets_it(self):
+        """Review 749: MADSIM_TEST_CHECK_DETERMINISM exported checks every seed, as before."""
+        with mock.patch.dict(os.environ, {"MADSIM_TEST_CHECK_DETERMINISM": "1"}):
+            _, _, calls = self.run_seeds({})
+        self.assertTrue(all(call["checked"] for call in calls[:-1]), calls)
+        self.assertFalse(calls[-1]["checked"])
+
+    def test_what_selects_tests_or_stops_a_run_early_is_refused(self):
+        """Reviews 747, 749: a run whose failures are all known passes, so every test each phase
+        selects must run, and each phase selects its own."""
+        (self.dir / "runs.json").write_text("{}")
+        for given in (["--fail-fast"], ["--ff"], ["--max-fail=2"], ["-E", "test(x)"],
+                      ["-Etest(x)"], ["--filterset=test(x)"], ["--", "a_test"], ["a_test"],
+                      ["--test-threads", "1"], ["--no-run"], ["--partition=hash:1/2"],
+                      ["--run-ignored=only"]):
+            with self.assertRaises(SystemExit) as refused:
+                seeds.main(["--first", "1", "--count", "1", *given])
+            self.assertIn("each phase selects its own tests", str(refused.exception.code), given)
+        self.assertFalse((self.dir / "calls").exists())
 
     def test_a_run_failing_but_for_its_tests_ends_it(self):
         status, said, calls = self.run_seeds({"1": 101})
