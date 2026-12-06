@@ -2574,7 +2574,7 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
 /// Maximum historical `404 NotFound`-retired pack keys probed per `poll_recent_packs` pass
 /// (board 16551, review 781 #4657): keeps foreground refreshes strictly bounded well below
 /// `REFRESH_WAIT` (10 s) even when thousands of deleted historical packs remain in `retired_packs`.
-const RETIRED_PROBE_BUDGET: usize = 32;
+pub(super) const RETIRED_PROBE_BUDGET: usize = 32;
 
 /// Maximum priority slots per pass when round-robin keys exist, reserving at least 8 slots for
 /// cursor advancement so priority traffic cannot starve background recovery (board 16551, review

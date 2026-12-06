@@ -431,19 +431,33 @@ pub fn open_home_bucket_handle_on(
     Ok(Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone())))
 }
 
-/// cladefs: registers `bucket` as `host`'s home bucket at `url` and marks its format gates loaded
-/// atomically under `state.buckets` (board 16544), returning the canonical handle if another caller
-/// inserted one first.
+/// cladefs: installs an already-validated home bucket handle `bucket` and its `gates` into
+/// `host`'s bucket cache under the buckets lock, using the same initialize-once / monotonic
+/// advance discipline as [`bucket_loaded_in`] so a delayed warm-up can never lower an active host
+/// ratchet (board 16544, review 826 #4881). Returns the canonical cached bucket handle and the
+/// effective host [`formats::Gates`] snapshot.
 pub fn install_home_bucket_on(
     host: &crate::Host,
     url: &str,
     bucket: Arc<RoutedBucket>,
-) -> Arc<RoutedBucket> {
-    let mut guard = host.host_cells().buckets.lock().unwrap();
+    gates: formats::Gates,
+) -> Result<(Arc<RoutedBucket>, formats::Gates), bucket_cell::Error> {
+    let state = host.host_cells();
+    let mut guard = state.buckets.lock().unwrap();
+    if !guard.home_gates_initialized {
+        state.ratchet.load(gates)?;
+        guard.home_gates_initialized = true;
+    } else {
+        state.ratchet.advance(gates)?;
+    }
+    let effective = state.ratchet.snapshot();
     let installed = guard.buckets.entry(url.to_owned()).or_insert(bucket).clone();
-    guard.home_gates_initialized = true;
+    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*installed);
+    if !std::ptr::eq(bucket_ratchet, state.ratchet.as_ref()) {
+        bucket_ratchet.load(effective)?;
+    }
     guard.gates_loaded.insert(url.to_owned());
-    installed
+    Ok((installed, effective))
 }
 
 /// cladefs: whether `url` already has its format gates loaded on `host` (board 16544).

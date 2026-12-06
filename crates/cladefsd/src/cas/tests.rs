@@ -10412,9 +10412,10 @@ async fn independent_get_reprobes_restored_pack_after_partial_batch() {
     );
 }
 
-/// Board 16607 (review 807 #4796): `confirm_remote_if_current` must clear `pending_alternate_lookup`
-/// atomically under the same lock block as the index update so a concurrent `quarantine_pack`
-/// cannot have its newer marker erased and prevent duplicate-pack failover.
+/// Board 16607 (review 807 #4796, review 826 #4883): `confirm_remote_if_current` must clear
+/// `pending_alternate_lookup` atomically under the same lock block as the index update so a
+/// concurrent `read_bucket_batch` GET paused after confirmation cannot erase a newer
+/// `quarantine_pack` marker when it resumes and prevent duplicate-pack failover.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quarantine_marker_survives_concurrent_get_confirmation_and_recovers_duplicate() {
     let cluster = Cluster::new();
@@ -10429,42 +10430,62 @@ async fn quarantine_marker_survives_concurrent_get_confirmation_and_recovers_dup
     cluster.raw.put(&key_b, pack_b_bytes.into(), PutMode::Create).await.unwrap();
     cluster.raw.put(&key_a, pack_a_bytes.into(), PutMode::Create).await.unwrap();
 
-    let node = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    let node =
+        cluster.node("reader", Settings { memory_bytes: 0, disk_bytes: 0, ..settings() }, false);
     node.cas.indexed().await;
     // Point index at pack A (pack B holds the intact duplicate on an older day).
     let fp_a = remote::table_fingerprint(&table_a);
     node.cas.learn_table(&key_a, table_a.clone(), fp_a, true);
-    let remote_a = node.entry(&blob_a).and_then(|e| e.remote).unwrap();
 
-    // 1. Confirm pack A, then quarantine pack A: the quarantine marker must be present.
-    let gen_before = node.cas.quarantine_gen();
-    let confirmed =
-        node.cas.confirm_remote_if_current(digest(&blob_a).sha, remote_a.clone(), gen_before);
-    assert!(confirmed.confirmed);
+    // 1. Arm a deterministic pause right after `remote::read` (and `confirm_remote_if_current`)
+    //    returns inside `read_bucket_batch`, then issue a real `GetBlob(blob_a)`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    *node.cas.after_bucket_read_pause.lock().unwrap() = Some((entered_tx, proceed_rx));
+
+    let cas_reader = Arc::clone(&node.cas);
+    let blob_a_copy = blob_a.clone();
+    let reader_task =
+        tokio::spawn(async move { cas_reader.get(&[digest(&blob_a_copy)], "").await });
+
+    // Wait until the real GET has executed `confirm_remote_if_current` and paused right where the
+    // old post-lock clear in `read_bucket_batch` used to run.
+    entered_rx.await.expect("real GET must hit read_bucket_batch pause hook");
+
+    // 2. While the real GET is paused after confirmation, quarantine pack A (setting a newer
+    //    `pending_alternate_lookup` marker) and replace pack A with one omitting `blob_a`.
     let q_gen = node.cas.quarantine_pack(&key_a);
     assert!(
         node.cas.needs_alternate_lookup(&digest(&blob_a)),
         "quarantine_pack must set pending_alternate_lookup for stripped digest"
     );
-
-    // 2. A stale confirmation from before quarantine must be rejected and leave the marker intact.
-    let stale = node.cas.confirm_remote_if_current(digest(&blob_a).sha, remote_a, gen_before);
-    assert!(!stale.confirmed);
-    assert!(
-        node.cas.needs_alternate_lookup(&digest(&blob_a)),
-        "stale confirm_remote_if_current must not clear newer quarantine marker"
-    );
-
-    // 3. Replace pack A with an exact replacement omitting `blob_a` (zero index evictions, empty
-    //    RAM cache) and verify `GetBlob(blob_a)` still recovers from intact duplicate pack B.
     cluster.raw.delete(&key_a).await.unwrap();
     cluster.raw.put(&key_a, pack_a_replacement_bytes.into(), PutMode::Create).await.unwrap();
     assert!(node.cas.replace_pack_entries_if_current(&key_a, &table_a_replacement, q_gen));
+
+    // 3. Resume the paused real GET and verify it returns `blob_a` WITHOUT erasing the newer
+    //    quarantine marker set after its confirmation.
+    proceed_tx.send(()).unwrap();
+    let first = reader_task.await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].as_deref().ok(), Some(blob_a.as_slice()));
+    assert!(
+        node.cas.needs_alternate_lookup(&digest(&blob_a)),
+        "board 16607: resuming read_bucket_batch must not erase a newer quarantine marker"
+    );
+
+    // 4. With zero index evictions and zero local/RAM cache, a subsequent `GetBlob(blob_a)` must
+    //    use the surviving quarantine marker to scan and recover `blob_a` from duplicate pack B.
     assert!(!node.cas.index_has_evictions());
     assert_eq!(
         node.get(&blob_a).await.as_deref(),
         Ok(&blob_a[..]),
         "board 16607: GetBlob must recover blob_a from duplicate pack B after quarantine + replacement"
+    );
+    assert_eq!(
+        node.entry(&blob_a).and_then(|e| e.remote).map(|r| r.key),
+        Some(key_b),
+        "board 16607: recovered digest must point at intact duplicate pack B"
     );
 }
 

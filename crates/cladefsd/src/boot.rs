@@ -202,10 +202,11 @@ pub(super) async fn boot_embedded(
     crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
-    // serving the first control / VM RPC (board 16544).
+    // serving the first control / VM RPC, propagating permanent probe/allocator failures (board
+    // 16544, review 826 #4880).
     #[cfg(not(madsim))]
     if let Some(task) = warm_task.take() {
-        task.finish().await;
+        task.finish().await?;
     }
 
     if let Some(control) = &config.daemon.control_socket {
@@ -253,6 +254,11 @@ pub(super) async fn boot_embedded(
     Ok(())
 }
 
+/// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,
+/// `warm_objectid`) so transient bucket write outages (503/Unavailable) never hang daemon startup
+/// indefinitely (review 826 #4878/#4880).
+const STARTUP_WARM_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
 /// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) plus
 /// the validated bucket handle when ready for startup probe + object-ID warm-up (boards 15645,
@@ -268,46 +274,90 @@ async fn load_home_bucket_metadata(
     let home_bucket =
         cladefs_core::host_cell::open_home_bucket_handle_on(&daemon.host, &host_cfg.bucket)
             .map_err(|err| anyhow::anyhow!("opening home bucket for format gates: {err:#}"))?;
-    // Fetch `formats`, `identity`, and `buckets` concurrently in one wave instead of serially
-    // (board 16544), falling back to `format_for_host` when `formats` is absent (empty or
-    // pre-ratchet bucket).
-    let (formats_res, identity_res, registry_res) = futures::future::join3(
-        bucket_cell::gates::get(&*home_bucket.own()),
-        bucket_cell::identity::get(&*home_bucket.own()),
-        bucket_cell::identity::registry(&*home_bucket.own()),
+    // Fetch `formats`, `identity`, and `buckets` concurrently in one single-shot wave so
+    // unreachable endpoints fail fast and corrupt metadata short-circuits immediately instead of
+    // hanging in indefinite retry loops (board 16544, review 826 #4878).
+    let (formats_found, mut identity, mut registry) = futures::future::try_join3(
+        async {
+            bucket_cell::gates::get_once(&*home_bucket.own())
+                .await
+                .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))
+        },
+        async {
+            bucket_cell::identity::get_once(&*home_bucket.own())
+                .await
+                .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))
+        },
+        async {
+            bucket_cell::identity::registry_once(&*home_bucket.own())
+                .await
+                .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))
+        },
     )
-    .await;
-    let found = match formats_res
-        .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?
-    {
+    .await?;
+    let probe = formats::Ratchet::current();
+    let found = match formats_found {
         Some(gates) => {
-            daemon
-                .host
-                .bucket_host()
-                .ratchet()
+            probe
                 .load(gates)
                 .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
             Some(gates)
         }
-        None => bucket_cell::gates::format_for_host(
-            &*home_bucket.own(),
-            daemon.host.bucket_host().ratchet(),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?,
+        None => {
+            let formatted = tokio::time::timeout(
+                STARTUP_WARM_TIMEOUT,
+                bucket_cell::gates::format_for_host(&*home_bucket.own(), &probe),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "loading home bucket format gates: timed out after {}s",
+                    STARTUP_WARM_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
+            // A concurrent formatter may have written `formats`, `buckets`, and `identity` between
+            // our preliminary reads and `format_for_host` completing: reconcile any missing metadata
+            // before deciding there is no KMS pin (review 826 #4879).
+            if identity.is_none() || registry.is_none() {
+                let (id_after, reg_after) = futures::future::try_join(
+                    async {
+                        if identity.is_some() {
+                            Ok(None)
+                        } else {
+                            bucket_cell::identity::get_once(&*home_bucket.own()).await.map_err(
+                                |err| anyhow::anyhow!("reading home bucket identity: {err}"),
+                            )
+                        }
+                    },
+                    async {
+                        if registry.is_some() {
+                            Ok(None)
+                        } else {
+                            bucket_cell::identity::registry_once(&*home_bucket.own()).await.map_err(
+                                |err| anyhow::anyhow!("reading home bucket registry: {err}"),
+                            )
+                        }
+                    },
+                )
+                .await?;
+                if identity.is_none() {
+                    identity = id_after;
+                }
+                if registry.is_none() {
+                    registry = reg_after;
+                }
+            }
+            formatted
+        }
     };
-    let gates = daemon.host.bucket_host().ratchet().snapshot();
-    // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
-    // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
-    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
-    if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
-        bucket_ratchet.load(gates)?;
-    }
-    let home_bucket = cladefs_core::host_cell::install_home_bucket_on(
+    let (home_bucket, gates) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
         &host_cfg.bucket,
         home_bucket,
-    );
+        probe.snapshot(),
+    )
+    .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
     let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
     if found.is_some() {
         log::info!(
@@ -333,10 +383,16 @@ async fn load_home_bucket_metadata(
     // 16149), so neither a crash nor a host formatting beside this boot leaves a root's identity
     // without its registry; a registry with no identity is a formatting's, under way or cut short,
     // whose KMS pin this host holds to as it would the identity's entry.
-    let identity =
-        identity_res.map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
-    let registry =
-        registry_res.map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
+    //
+    // Because the preliminary `identity` and `buckets` GETs ran concurrently, a 404 on `buckets`
+    // followed by a completed concurrent format can yield `(Some(identity), None)`: re-read
+    // `buckets` once after seeing `identity` before rejecting the bucket as incomplete (review
+    // 826 #4879).
+    if identity.is_some() && registry.is_none() {
+        registry = bucket_cell::identity::registry_once(&*home_bucket.own())
+            .await
+            .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
+    }
     let identity = match (identity, &registry) {
         (Some(identity), _) => identity,
         (None, None) => return Ok((None, None)),
@@ -345,7 +401,7 @@ async fn load_home_bucket_metadata(
             // A registry of more buckets than the root, read after the identity was found missing:
             // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
             // again is verified against it below; still none is no bucket to boot on.
-            None => bucket_cell::identity::get(&*home_bucket.own())
+            None => bucket_cell::identity::get_once(&*home_bucket.own())
                 .await
                 .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?
                 .ok_or_else(|| {
@@ -401,16 +457,22 @@ async fn load_home_bucket_metadata(
 #[cfg(not(madsim))]
 struct BucketWarmTask {
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: Option<tokio::task::JoinHandle<()>>,
+    handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
 #[cfg(not(madsim))]
 impl BucketWarmTask {
-    async fn finish(mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
-        }
+    async fn finish(mut self) -> anyhow::Result<()> {
+        let result = match self.handle.take() {
+            Some(handle) => match handle.await {
+                Ok(res) => res,
+                Err(err) if err.is_cancelled() => Ok(()),
+                Err(err) => Err(anyhow::anyhow!("home bucket warm-up task panicked: {err}")),
+            },
+            None => Ok(()),
+        };
         let _ = self.cancel.take();
+        result
     }
 }
 
@@ -425,7 +487,9 @@ impl Drop for BucketWarmTask {
 
 /// Starts home bucket conditional-write probing and initial object-ID block allocation
 /// concurrently during daemon boot so it overlaps with local disk/cache setup and finishes before
-/// the daemon accepts its first RPC (boards 15702, 16544).
+/// the daemon accepts its first RPC (boards 15702, 16544). Bounded by [`STARTUP_WARM_TIMEOUT`] so
+/// transient write outages defer warm-up instead of hanging startup, while permanent probe or
+/// allocator failures propagate to abort boot (review 826 #4880).
 #[cfg(not(madsim))]
 fn start_bucket_warm(
     daemon: &Arc<Daemon>,
@@ -440,22 +504,49 @@ fn start_bucket_warm(
     let handle = daemon.spawn(async move {
         let _work = work;
         let warm = async {
-            let (probed, ids) = futures::future::join(
-                bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
-                bucket.warm_objectid(),
+            let timed = tokio::time::timeout(
+                STARTUP_WARM_TIMEOUT,
+                futures::future::join(
+                    bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
+                    bucket.warm_objectid(),
+                ),
             )
             .await;
-            if let Err(err) = probed {
-                log::debug!("cladefsd: startup bucket probe deferred: {err}");
-            }
-            if let Err(err) = ids {
-                log::debug!("cladefsd: startup objectid warm deferred: {err}");
+            match timed {
+                Err(_) => {
+                    log::warn!(
+                        "cladefsd: startup home bucket warm-up timed out after {}s; deferring to \
+                         first RPC",
+                        STARTUP_WARM_TIMEOUT.as_secs()
+                    );
+                    Ok(())
+                }
+                Ok((probed, ids)) => {
+                    if let Err(err) = probed {
+                        return Err(anyhow::anyhow!(
+                            "home bucket conditional-write probe failed: {err}"
+                        ));
+                    }
+                    if let Err(err) = ids {
+                        if bucket_cell::identity::unreached(&err) {
+                            log::warn!(
+                                "cladefsd: startup objectid warm-up deferred (bucket unreachable): \
+                                 {err}"
+                            );
+                        } else {
+                            return Err(anyhow::anyhow!(
+                                "home bucket object-ID warm-up failed: {err}"
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
             }
         };
         tokio::select! {
-            _ = warm => {}
-            _ = draining.wait_for(|&d| d) => {}
-            _ = cancel_rx => {}
+            res = warm => res,
+            _ = draining.wait_for(|&d| d) => Ok(()),
+            _ = cancel_rx => Ok(()),
         }
     });
     BucketWarmTask { cancel: Some(cancel_tx), handle: Some(handle) }
@@ -464,9 +555,9 @@ fn start_bucket_warm(
 /// Best-effort home-bucket warm-up for embedded/test daemons that serve the control API directly
 /// without calling `boot_embedded` (board 16544): uses single-shot reads of `formats`, `identity`,
 /// and `buckets` concurrently; if the home bucket is already formatted and reachable, installs
-/// its gates, seeds routing/allocator metadata, and awaits `probed()` + `warm_objectid()`
-/// concurrently before the daemon serves its first RPC. Leaves empty, pre-ratchet, or unreachable
-/// buckets untouched.
+/// its gates monotonically, seeds routing/allocator metadata, and awaits `probed()` +
+/// `warm_objectid()` concurrently within [`STARTUP_WARM_TIMEOUT`] before the daemon serves its
+/// first RPC. Leaves empty, pre-ratchet, or unreachable buckets untouched (review 826 #4880/#4881).
 #[cfg(not(madsim))]
 pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
     let Ok(host_cfg) = cladefs_core::bucket::Host::from_host(&daemon.host) else {
@@ -489,9 +580,15 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         bucket_cell::identity::registry_once(&*home_bucket.own()),
     )
     .await;
-    let (Ok(Some(gates)), Ok(Some(identity)), Ok(Some(registry))) =
-        (formats_res, identity_res, registry_res)
+    let (Ok(Some(gates)), Ok(Some(identity)), mut registry) =
+        (formats_res, identity_res, registry_res.ok().flatten())
     else {
+        return;
+    };
+    if registry.is_none() {
+        registry = bucket_cell::identity::registry_once(&*home_bucket.own()).await.ok().flatten();
+    }
+    let Some(registry) = registry else {
         return;
     };
     let Some(entry) = registry.bucket(identity.number) else {
@@ -500,32 +597,39 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
     if bucket_cell::identity::verified(entry, Some(identity)).is_err() {
         return;
     }
-    if daemon.host.bucket_host().ratchet().load(gates).is_err() {
-        return;
-    }
-    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
-    if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref())
-        && bucket_ratchet.load(gates).is_err()
-    {
-        return;
-    }
-    let home_bucket = cladefs_core::host_cell::install_home_bucket_on(
+    let Ok((home_bucket, effective_gates)) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
         &host_cfg.bucket,
         home_bucket,
-    );
+        gates,
+    ) else {
+        return;
+    };
     let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
-    home_bucket.seed_home_metadata(identity.number, gates.storage);
-    let (probed, ids) = futures::future::join(
-        home_bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
-        home_bucket.warm_objectid(),
+    home_bucket.seed_home_metadata(identity.number, effective_gates.storage);
+    match tokio::time::timeout(
+        STARTUP_WARM_TIMEOUT,
+        futures::future::join(
+            home_bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
+            home_bucket.warm_objectid(),
+        ),
     )
-    .await;
-    if let Err(err) = probed {
-        log::debug!("cladefsd: home bucket probe warm deferred: {err}");
-    }
-    if let Err(err) = ids {
-        log::debug!("cladefsd: home bucket objectid warm deferred: {err}");
+    .await
+    {
+        Ok((probed, ids)) => {
+            if let Err(err) = probed {
+                log::warn!("cladefsd: home bucket probe warm-up failed: {err}");
+            }
+            if let Err(err) = ids {
+                log::warn!("cladefsd: home bucket objectid warm-up failed: {err}");
+            }
+        }
+        Err(_) => {
+            log::warn!(
+                "cladefsd: home bucket warm-up timed out after {}s; deferring to first RPC",
+                STARTUP_WARM_TIMEOUT.as_secs()
+            );
+        }
     }
 }
 
@@ -828,6 +932,229 @@ mod tests {
             fresh_bucket.stats(),
             after_boot,
             "first RPC after boot must pay zero bucket setup requests"
+        );
+        daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
+
+    /// Review 826 #4881: `warm_home_bucket_if_formatted` must never lower an active host ratchet
+    /// that was already initialized/advanced to a higher storage version.
+    #[cfg(not(madsim))]
+    #[test]
+    fn warm_home_bucket_never_lowers_active_host_ratchet() {
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let formatter = ObjectBucket::new(store.clone(), "");
+        futures::executor::block_on(bucket_cell::identity::format(
+            &formatter,
+            &bucket_cell::identity::Details::default(),
+        ))
+        .unwrap();
+        // Overwrite `formats` with the oldest storage version to simulate a stale read racing
+        // against a host ratchet already advanced to `Gates::current()`.
+        let stale = formats::Gates {
+            storage: formats::gates::OLDEST_STORAGE,
+            removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
+        };
+        let current = formats::Gates::current();
+        if current.storage == stale.storage {
+            return;
+        }
+        futures::executor::block_on(object_store::ObjectStoreExt::put(
+            &*store,
+            &object_store::path::Path::from(bucket_cell::layout::FORMATS),
+            stale.encode().into(),
+        ))
+        .unwrap();
+
+        let url = "memory:///boot-16544-ratchet-monotonic";
+        let daemon = Daemon::new();
+        let mut config = cladefs_config::Config::default();
+        config.bucket.url = Some(url.to_owned());
+        config.daemon.token = Some(1);
+        daemon.host.configure(&config).unwrap();
+        let fresh_bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
+        // Simulate an already-initialized host ratchet at `current`.
+        let (installed, effective) = cladefs_core::host_cell::install_home_bucket_on(
+            &daemon.host,
+            url,
+            fresh_bucket.clone(),
+            current,
+        )
+        .unwrap();
+        assert_eq!(effective, current);
+        assert!(Arc::ptr_eq(&installed, &fresh_bucket));
+        assert!(!fresh_bucket.is_warm());
+
+        daemon.block_on(warm_home_bucket_if_formatted(&daemon));
+        assert_eq!(
+            daemon.host.bucket_host().ratchet().snapshot(),
+            current,
+            "warm-up must not lower an already-initialized host ratchet"
+        );
+        assert!(fresh_bucket.is_warm());
+        daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
+
+    /// Review 826 #4878: an unreachable home bucket must fail `load_home_bucket_metadata` fast
+    /// instead of hanging forever in `bucket::get` retries.
+    #[cfg(not(madsim))]
+    #[test]
+    fn load_home_bucket_metadata_fails_fast_when_unreachable() {
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        #[derive(Debug)]
+        struct AlwaysUnavailable;
+
+        impl std::fmt::Display for AlwaysUnavailable {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "AlwaysUnavailable")
+            }
+        }
+
+        impl object_store::ObjectStore for AlwaysUnavailable {
+            fn put_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _location: &'life1 object_store::path::Path,
+                _payload: object_store::PutPayload,
+                _opts: object_store::PutOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::PutResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(object_store::Error::Generic {
+                        store: "AlwaysUnavailable",
+                        source: "simulated 503 outage".into(),
+                    })
+                })
+            }
+
+            fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _location: &'life1 object_store::path::Path,
+                _opts: object_store::PutMultipartOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<Box<dyn object_store::MultipartUpload>>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(object_store::Error::Generic {
+                        store: "AlwaysUnavailable",
+                        source: "simulated 503 outage".into(),
+                    })
+                })
+            }
+
+            fn get_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _location: &'life1 object_store::path::Path,
+                _options: object_store::GetOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::GetResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(object_store::Error::Generic {
+                        store: "AlwaysUnavailable",
+                        source: "simulated 503 outage".into(),
+                    })
+                })
+            }
+
+            fn delete_stream(
+                &self,
+                _locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                futures::stream::empty().boxed()
+            }
+
+            fn list(
+                &self,
+                _prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                futures::stream::empty().boxed()
+            }
+
+            fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                _prefix: Option<&'life1 object_store::path::Path>,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::ListResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(object_store::Error::Generic {
+                        store: "AlwaysUnavailable",
+                        source: "simulated 503 outage".into(),
+                    })
+                })
+            }
+
+            fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                _from: &'life1 object_store::path::Path,
+                _to: &'life2 object_store::path::Path,
+                _options: object_store::CopyOptions,
+            ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async {
+                    Err(object_store::Error::Generic {
+                        store: "AlwaysUnavailable",
+                        source: "simulated 503 outage".into(),
+                    })
+                })
+            }
+        }
+
+        use futures::StreamExt;
+
+        let url = "memory:///boot-16544-unreachable";
+        let daemon = Daemon::new();
+        let mut config = cladefs_config::Config::default();
+        config.bucket.url = Some(url.to_owned());
+        config.daemon.token = Some(1);
+        daemon.host.configure(&config).unwrap();
+        let broken = Arc::new(ObjectBucket::new(Arc::new(AlwaysUnavailable), "").unrouted());
+        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, broken);
+
+        let started = std::time::Instant::now();
+        let res = daemon.block_on(load_home_bucket_metadata(&daemon));
+        assert!(res.is_err(), "unreachable home bucket must fail startup metadata load");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unreachable home bucket must fail fast, took {:?}",
+            started.elapsed()
         );
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
     }

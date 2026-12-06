@@ -214,7 +214,7 @@ pub async fn registry_once(bucket: &impl Bucket) -> Result<Option<Registry>, Err
 /// records, another at its URL, a URL or an option that opens none. Asked by the routed bucket and
 /// the bucket KMS alone, of the full build.
 #[cfg(feature = "full")]
-pub(crate) fn unreached(err: &Error) -> bool {
+pub fn unreached(err: &Error) -> bool {
     let read = |key: &str| matches!(err, Error::Read(why) if why.starts_with(key));
     read(layout::IDENTITY) || read(layout::BUCKETS) || read(layout::FORMATS)
 }

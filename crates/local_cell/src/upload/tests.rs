@@ -2709,61 +2709,299 @@ async fn clean_closes_cut_short_give_up_counting_a_first_state() {
     scenario.teardown();
 }
 
-/// Board 16540: `Uploader::fork_version` reuses the writer's in-memory `State` captured when the
-/// version's cutting segment was acknowledged (`CheckpointHint::State`), reading neither
-/// checkpoints nor segment footers from the bucket even if later commits advanced `writer.state()`
-/// past the version's segment.
+/// Board 16540 (review 826 #4876, #4884, #4885): `Uploader::fork_version` reuses the writer's
+/// in-memory `State` captured when the version's cutting segment was acknowledged
+/// (`CheckpointHint::State`), reading neither checkpoints nor segment footers from the bucket even
+/// when an earlier checkpoint exists and later commits advanced `writer.state()` past the version.
+/// Also verifies that explicit `drop_versions` and rolling `keep_last` retention prune cached
+/// writer snapshots so long-lived cells never leak historical states.
 #[tokio::test(flavor = "multi_thread")]
 async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_segments() {
-    use bucket_cell::object_bucket::Request;
+    #[derive(Debug)]
+    struct RecordingStore {
+        inner: object_store::memory::InMemory,
+        ops: std::sync::Mutex<Vec<(&'static str, String)>>,
+    }
 
-    let options =
-        Options { interval: Duration::from_secs(3600), relocate: false, ..Options::default() };
-    let cell = Doc27::open(options).await;
-    cell.segment(1..4, &[]).await;
+    impl std::fmt::Display for RecordingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RecordingStore")
+        }
+    }
+
+    impl object_store::ObjectStore for RecordingStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.ops.lock().unwrap().push(("PUT", location.to_string()));
+            self.inner.put_opts(location, payload, opts)
+        }
+
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.ops.lock().unwrap().push(("PUT_MP", location.to_string()));
+            self.inner.put_multipart_opts(location, opts)
+        }
+
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let kind = if options.head {
+                "HEAD"
+            } else if options.range.is_some() {
+                "GET_RANGE"
+            } else {
+                "GET"
+            };
+            self.ops.lock().unwrap().push((kind, location.to_string()));
+            self.inner.get_opts(location, options)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(("LIST", prefix.map_or_else(String::new, ToString::to_string)));
+            self.inner.list(prefix)
+        }
+
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(("LIST_DELIM", prefix.map_or_else(String::new, ToString::to_string)));
+            self.inner.list_with_delimiter(prefix)
+        }
+
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let store = Arc::new(RecordingStore {
+        inner: object_store::memory::InMemory::new(),
+        ops: std::sync::Mutex::new(Vec::new()),
+    });
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "").unrouted());
+    let dir = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///board-16540"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let options = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        relocate: false,
+        ..Options::default()
+    };
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
+            .await
+            .unwrap();
+    cell.made().unwrap();
+
+    // 1. Write segment 0 and checkpoint it so an earlier checkpoint exists in the bucket.
+    cell.write(ExtentId { cell: CELL.id, sequence: 1 }, 0, &[1u8; BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    uploader.shared.writer().unwrap().checkpoint().await.unwrap();
+
+    // 2. Write additional extents, commit them, and cut version 1.
+    for seq in 2..4 {
+        cell.write(ExtentId { cell: CELL.id, sequence: seq }, 0, &[seq as u8; BLOCK])
+            .await
+            .unwrap();
+    }
+    cell.commit(None).await.unwrap();
     let version = extent_frame::segment::NewVersion { id: 1, keep_last: None };
-    let commit = cell.cell.commit_version(version, false).await.unwrap();
-    cell.uploader.uploaded(commit).await.unwrap();
+    let c1 = cell.commit_version(version, false).await.unwrap();
+    uploader.uploaded(c1).await.unwrap();
 
-    // Advance the writer with another committed & uploaded segment AFTER version 1 so
-    // `writer.state().through` is strictly past version 1's cutting segment.
-    cell.segment(4..6, &[]).await;
+    let writer = uploader.shared.writer().unwrap();
+    let v1_at = writer
+        .head()
+        .await
+        .versions
+        .iter()
+        .find(|v| v.id == 1)
+        .expect("version 1 named in head")
+        .at;
+    assert!(
+        v1_at > 0,
+        "version 1 should be cut past segment 0 so segment-0 check cannot mask bugs"
+    );
 
-    let before = cell.bucket.stats();
+    // 3. Advance the writer with another committed & uploaded segment AFTER version 1 so
+    //    `writer.state().through` is strictly past `v1_at`.
+    for seq in 4..6 {
+        cell.write(ExtentId { cell: CELL.id, sequence: seq }, 0, &[seq as u8; BLOCK])
+            .await
+            .unwrap();
+    }
+    cell.commit(None).await.unwrap();
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+
+    assert!(
+        writer.version_state(1, v1_at).is_some(),
+        "writer must retain version 1's snapshot at its real cutting segment v1_at={v1_at} after advancing"
+    );
+
+    // 4. Clear recorded operations, run live `fork_version`, and verify every bucket request:
+    //    - 0 `GET_RANGE` (no segment footer reads)
+    //    - 0 `LIST`/`LIST_DELIM` on any `ckpt` prefix (no checkpoint discovery listings)
+    //    - 0 `GET` on any `ckpt` or `seg` key (no checkpoint or segment recovery reads)
+    //    The only remaining parent reads are the required doc-18 version-fencing read
+    //    (`states::trusted_waiting`: head + epoch state list/get) and the single exact-key `HEAD`
+    //    on `ckpt/<v1_at>` before creating the checkpoint from `CheckpointHint::State`.
+    store.ops.lock().unwrap().clear();
     let child_id = CellId { tenant: CELL.tenant, id: CELL.id + 1 };
     let child = bucket_cell::layout::Child { cell: child_id, owner: 0 };
-    let inheriting = cell.uploader.inheriting(child).await.unwrap();
-    cell.uploader.fork_version(1, child, inheriting).await.unwrap();
-    let after = cell.bucket.stats();
+    let inheriting = uploader.inheriting(child).await.unwrap();
+    uploader.fork_version(1, child, inheriting).await.unwrap();
+    let recorded = std::mem::take(&mut *store.ops.lock().unwrap());
 
-    assert_eq!(
-        after.requests(Request::GetRange),
-        before.requests(Request::GetRange),
-        "board 16540: live fork_version must not read segment footers via GetRange"
+    assert!(
+        !recorded.iter().any(|(op, _)| *op == "GET_RANGE"),
+        "board 16540: live fork_version must not read segment footers via GET_RANGE: {recorded:?}"
     );
+    assert!(
+        !recorded
+            .iter()
+            .any(|(op, key)| (*op == "LIST" || *op == "LIST_DELIM") && key.contains("ckpt")),
+        "board 16540: live fork_version must not list ckpt prefixes: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|(op, key)| *op == "GET" && (key.contains("ckpt") || key.contains("seg"))),
+        "board 16540: live fork_version must not GET checkpoints or segments: {recorded:?}"
+    );
+    let ckpt_heads =
+        recorded.iter().filter(|(op, key)| *op == "HEAD" && key.contains("ckpt")).count();
+    assert_eq!(
+        ckpt_heads, 1,
+        "board 16540: checkpoint_at_with should only exact-key HEAD the target checkpoint once: {recorded:?}"
+    );
+
     // Recover the child cell from its fork origin and confirm it sees exactly version 1's extents
     // (1..4), not 4..6.
-    let child_head = bucket_cell::head::get(&*cell.bucket, child_id).await.unwrap().unwrap();
-    let recovered = bucket_cell::recovery::recover_under(
-        &*cell.bucket,
-        child_id,
-        child_head.origin(),
-        &cell.cell.keys(),
-    )
-    .await
-    .unwrap();
+    let child_head = bucket_cell::head::get(&*bucket, child_id).await.unwrap().unwrap();
+    let recovered =
+        bucket_cell::recovery::recover_under(&*bucket, child_id, child_head.origin(), &cell.keys())
+            .await
+            .unwrap();
     assert!(recovered.state.extents.contains_key(&ExtentId { cell: CELL.id, sequence: 1 }));
     assert!(recovered.state.extents.contains_key(&ExtentId { cell: CELL.id, sequence: 3 }));
     assert!(!recovered.state.extents.contains_key(&ExtentId { cell: CELL.id, sequence: 4 }));
 
-    // Dropping version 1 must prune its cached snapshot from `Writer`.
-    cell.uploader.drop_versions(&BTreeSet::from([1])).await.unwrap();
-    let writer = cell.uploader.shared.writer().unwrap();
+    // 5. Dropping version 1 must prune its cached snapshot at its real `v1_at` (review 826 #4884).
+    uploader.drop_versions(&BTreeSet::from([1])).await.unwrap();
     assert!(
-        writer.version_state(1, 0).is_none(),
-        "dropped version snapshot must be removed from Writer"
+        writer.version_state(1, v1_at).is_none(),
+        "dropped version 1 snapshot at v1_at={v1_at} must be removed from Writer"
     );
 
-    cell.uploader.close().await;
-    cell.cell.close().await.unwrap();
+    // 6. Rolling retention (`keep_last = Some(1)`) must prune evicted snapshots without explicit
+    //    `drop_versions` calls so long-lived writers never leak snapshots (review 826 #4876).
+    let mut prev_id_and_at: Option<(u64, u64)> = None;
+    for id in 2u64..=12 {
+        cell.write(ExtentId { cell: CELL.id, sequence: 100 + id }, 0, &[id as u8; BLOCK])
+            .await
+            .unwrap();
+        cell.commit(None).await.unwrap();
+        let c = cell
+            .commit_version(extent_frame::segment::NewVersion { id, keep_last: Some(1) }, false)
+            .await
+            .unwrap();
+        uploader.uploaded(c).await.unwrap();
+        let at = writer
+            .head()
+            .await
+            .versions
+            .iter()
+            .find(|v| v.id == id)
+            .expect("latest rolling version named")
+            .at;
+        assert!(writer.version_state(id, at).is_some(), "latest rolling version {id} cached");
+        if let Some((old_id, old_at)) = prev_id_and_at {
+            assert!(
+                writer.version_state(old_id, old_at).is_none(),
+                "rolling keep_last=1 must prune evicted version {old_id} snapshot"
+            );
+        }
+        assert!(
+            writer.version_state_count() <= 1,
+            "keep_last=1 must retain at most 1 version snapshot, got {}",
+            writer.version_state_count()
+        );
+        prev_id_and_at = Some((id, at));
+    }
+
+    uploader.close().await;
+    cell.close().await.unwrap();
 }

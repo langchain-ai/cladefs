@@ -180,6 +180,82 @@ pub struct Writer<B: Bucket> {
     first: Option<First>,
 }
 
+/// Maximum recent version snapshots retained in memory per [`Writer`] so live forks pass
+/// `CheckpointHint::State` without unbounded retention (board 16540, review 826 #4876/#4877).
+const MAX_VERSION_STATES: usize = 8;
+
+/// Maximum disjoint `Spent` runs cloned eagerly under the writer mutex when caching a version
+/// snapshot; above this bound `retire` skips eager copying and `version_state` still serves
+/// immediate live forks while `state.through == Some(at)` (review 826 #4877).
+const MAX_VERSION_STATE_SPENT_RUNS: usize = 4096;
+
+/// Maximum root payload bytes cloned eagerly under the writer mutex when caching a version
+/// snapshot (review 826 #4877).
+const MAX_VERSION_STATE_ROOT_BYTES: usize = 64 * 1024;
+
+/// Structurally shared snapshot of [`State`] captured at a version's cutting segment: `extents`
+/// and `lengths` use `imbl::OrdMap` (O(1) clone), and `spent` / `root` share `Arc` buffers across
+/// unchanged version cuts so acknowledgments never duplicate them per version (review 826 #4877).
+#[derive(Clone)]
+struct VersionSnapshot {
+    cell: CellId,
+    extents: crate::recovery::Extents,
+    next_sequence: u64,
+    root: Option<Arc<[u8]>>,
+    last_commit: Option<u64>,
+    through: Option<u64>,
+    spent: Arc<extent_frame::spent::Spent>,
+    capacity: Option<u64>,
+    begun: Option<crate::recovery::Begun>,
+    lengths: crate::recovery::Lengths,
+}
+
+impl VersionSnapshot {
+    fn into_state(self) -> Arc<State> {
+        Arc::new(State {
+            cell: self.cell,
+            extents: self.extents,
+            next_sequence: self.next_sequence,
+            root: self.root.map(|bytes| bytes.to_vec()),
+            last_commit: self.last_commit,
+            through: self.through,
+            spent: (*self.spent).clone(),
+            capacity: self.capacity,
+            begun: self.begun,
+            lengths: self.lengths,
+        })
+    }
+}
+
+fn insert_version_snapshot(inner: &mut Inner, id: u64, snapshot: VersionSnapshot) {
+    if inner.version_states.insert(id, snapshot).is_some() {
+        inner.version_state_order.retain(|&existing| existing != id);
+    }
+    inner.version_state_order.push_back(id);
+    while inner.version_states.len() > MAX_VERSION_STATES {
+        let Some(oldest) = inner.version_state_order.pop_front() else {
+            break;
+        };
+        inner.version_states.remove(&oldest);
+    }
+}
+
+fn prune_version_states(inner: &mut Inner, head: &layout::Head) {
+    inner.version_states.retain(|id, _| {
+        !inner.dropped.contains(id)
+            && (head.version(*id).is_some() || inner.cuts.iter().any(|(_, cut)| cut.id == *id))
+    });
+    inner.version_state_order.retain(|id| inner.version_states.contains_key(id));
+}
+
+fn prune_version_states_through(inner: &mut Inner, through: u64, kept: &BTreeSet<u64>) {
+    inner.version_states.retain(|id, snap| {
+        !inner.dropped.contains(id)
+            && (snap.through.is_some_and(|at| at > through) || kept.contains(id))
+    });
+    inner.version_state_order.retain(|id| inner.version_states.contains_key(id));
+}
+
 struct Inner {
     /// As of the last segment acknowledged.
     state: State,
@@ -217,11 +293,16 @@ struct Inner {
     /// cladefs (layout 39): the segment cutting each version, as its writer took it: which of
     /// those dropped a state's `end` covers, so that it names them dropped no more.
     cut_at: BTreeMap<u64, u64>,
-    /// cladefs: O(1)-cloned `Arc<State>` snapshots captured when each version's cutting segment is
-    /// acknowledged, pruned on `drop_versions`, so live forks (`Uploader::fork_version`) pass
-    /// `CheckpointHint::State` without re-reading checkpoints or segments from the bucket even
-    /// when concurrent commits advance `state` past the version (board 16540).
-    version_states: BTreeMap<u64, Arc<State>>,
+    /// cladefs: bounded, structurally shared snapshots captured when each version's cutting
+    /// segment is acknowledged and pruned on explicit drops, rolling `keep_last` retention, and
+    /// FIFO cap so live forks (`Uploader::fork_version`) pass `CheckpointHint::State` without
+    /// re-reading checkpoints or segments or leaking memory (board 16540, review 826 #4876/#4877).
+    version_states: BTreeMap<u64, VersionSnapshot>,
+    version_state_order: std::collections::VecDeque<u64>,
+    /// Shared copy of `state.spent` reused across version cuts while no own extent is freed.
+    cached_spent: Option<Arc<extent_frame::spent::Spent>>,
+    /// Shared copy of `state.root` reused across version cuts while `root` is unchanged.
+    cached_root: Option<Option<Arc<[u8]>>>,
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment, the versions cut at the
@@ -401,6 +482,9 @@ impl<B: Bucket> Writer<B> {
                 since_state: 0,
                 cut_at: BTreeMap::new(),
                 version_states: BTreeMap::new(),
+                version_state_order: std::collections::VecDeque::new(),
+                cached_spent: None,
+                cached_root: None,
             }),
             keys,
             layer,
@@ -576,17 +660,35 @@ impl<B: Bucket> Writer<B> {
     /// Returns the authenticated [`State`] bound to `(self.cell, at)` for `version`, if this
     /// writer holds it in memory (either captured when `version`'s cutting segment was
     /// acknowledged, or because `self.state()` is still at `at`) (board 16540).
+    ///
+    /// Only O(1) structurally shared clones occur under the writer mutex; materializing owned
+    /// `Spent` / `root` buffers happens after releasing the lock (review 826 #4877).
     pub fn version_state(&self, version: u64, at: u64) -> Option<Arc<State>> {
-        let inner = self.inner();
-        if let Some(state) = inner
-            .version_states
-            .get(&version)
-            .filter(|state| state.cell == self.cell && state.through == Some(at))
-        {
-            return Some(Arc::clone(state));
-        }
-        (inner.state.cell == self.cell && inner.state.through == Some(at))
-            .then(|| Arc::new(inner.state.clone()))
+        let snapshot = {
+            let inner = self.inner();
+            if let Some(snap) = inner
+                .version_states
+                .get(&version)
+                .filter(|snap| snap.cell == self.cell && snap.through == Some(at))
+            {
+                Some(Ok(snap.clone()))
+            } else if inner.state.cell == self.cell && inner.state.through == Some(at) {
+                Some(Err(inner.state.clone()))
+            } else {
+                None
+            }
+        }?;
+        Some(match snapshot {
+            Ok(snap) => snap.into_state(),
+            Err(state) => Arc::new(state),
+        })
+    }
+
+    /// Number of version snapshots currently cached in this writer (for tests verifying rolling
+    /// retention pruning and bounded memory; review 826 #4876/#4877).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn version_state_count(&self) -> usize {
+        self.inner().version_states.len()
     }
 
     /// The tag of the cell's last commit, as of the last segment acknowledged.
@@ -1002,7 +1104,7 @@ impl<B: Bucket> Writer<B> {
         // Waited for before the head is held, which its other changes and readers wait for: its
         // store's turn for a write of the head (TASK-690).
         self.bucket.rewritable(&layout::head(self.cell)).await;
-        let through = {
+        let (through, kept_versions) = {
             let mut held = self.held.lock().await;
             let Some(Naming { through, cuts, fast_wal_switch }) = self.naming()? else {
                 return Ok(self.inner().state.through);
@@ -1036,9 +1138,14 @@ impl<B: Bucket> Writer<B> {
                     self.inner().fast_wal_switch = None;
                 }
             }
-            through
+            let kept: BTreeSet<u64> = held.head.versions.iter().map(|v| v.id).collect();
+            (through, kept)
         };
         self.retire(through)?;
+        {
+            let mut inner = self.inner();
+            prune_version_states_through(&mut inner, through, &kept_versions);
+        }
         failpoint!("writer::acknowledged");
         Ok(self.inner().state.through)
     }
@@ -1061,13 +1168,40 @@ impl<B: Bucket> Writer<B> {
             for (_, location) in footer.own(self.paths) {
                 inner.preuploaded_own.remove(&*location.key);
             }
+            if footer.contents.frees.iter().any(|extent| extent.cell == self.cell.id) {
+                inner.cached_spent = None;
+            }
+            if footer.contents.root.is_some() {
+                inner.cached_root = None;
+            }
             inner.state.apply(&footer, data_len, self.paths);
             inner.since_state = inner.since_state.saturating_add(1);
-            if !footer.contents.versions.is_empty() {
-                let snapshot = Arc::new(inner.state.clone());
+            if !footer.contents.versions.is_empty()
+                && inner.state.spent.len() <= MAX_VERSION_STATE_SPENT_RUNS
+                && inner.state.root.as_ref().map_or(0, Vec::len) <= MAX_VERSION_STATE_ROOT_BYTES
+            {
+                let spent = Arc::clone(
+                    inner.cached_spent.get_or_insert_with(|| Arc::new(inner.state.spent.clone())),
+                );
+                let root = inner
+                    .cached_root
+                    .get_or_insert_with(|| inner.state.root.as_deref().map(Arc::from))
+                    .clone();
+                let snapshot = VersionSnapshot {
+                    cell: inner.state.cell,
+                    extents: inner.state.extents.clone(),
+                    next_sequence: inner.state.next_sequence,
+                    root,
+                    last_commit: inner.state.last_commit,
+                    through: inner.state.through,
+                    spent,
+                    capacity: inner.state.capacity,
+                    begun: inner.state.begun.clone(),
+                    lengths: inner.state.lengths.clone(),
+                };
                 for cut in &footer.contents.versions {
                     if !inner.dropped.contains(&cut.id) {
-                        inner.version_states.insert(cut.id, Arc::clone(&snapshot));
+                        insert_version_snapshot(inner, cut.id, snapshot.clone());
                     }
                 }
             }
@@ -1258,6 +1392,7 @@ impl<B: Bucket> Writer<B> {
             inner.cut_at.remove(&id);
             inner.dropped.remove(&id);
         }
+        prune_version_states(&mut inner, &held.head);
         Ok(())
     }
 
@@ -1411,6 +1546,8 @@ impl<B: Bucket> Writer<B> {
                 }
             }
             inner.state = state;
+            inner.cached_spent = None;
+            inner.cached_root = None;
             inner.checkpoint = inner.checkpoint.max(Some(through));
         }
         failpoint!("writer::acknowledged");
@@ -1445,6 +1582,8 @@ impl<B: Bucket> Writer<B> {
                 }
             }
             inner.state = state;
+            inner.cached_spent = None;
+            inner.cached_root = None;
             inner.checkpoint = inner.checkpoint.max(Some(through));
         }
         self.write_state(true, |head| head).await?;
@@ -1539,6 +1678,7 @@ impl<B: Bucket> Writer<B> {
             for id in ids {
                 inner.version_states.remove(id);
             }
+            inner.version_state_order.retain(|id| !ids.contains(id));
         }
         self.change_versions(|head| head.without(ids)).await
     }
@@ -1575,6 +1715,7 @@ impl<B: Bucket> Writer<B> {
             Ok(swapped) => *held = swapped,
             Err(error) => return Err(self.stop(error)),
         }
+        prune_version_states(&mut self.inner(), &held.head);
         Ok(())
     }
 

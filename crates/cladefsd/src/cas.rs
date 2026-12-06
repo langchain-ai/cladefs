@@ -1384,6 +1384,12 @@ pub(crate) struct Cas {
     cache_compress: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     test_now_ms: AtomicU64,
+    /// Deterministic test pause right after `remote::read` returns inside `read_bucket_batch` so
+    /// tests can interleave a concurrent `quarantine_pack` before the reader finishes (review 826
+    /// #4883).
+    #[cfg(test)]
+    after_bucket_read_pause:
+        Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
     pub(crate) counts: Counts,
 }
 
@@ -1634,6 +1640,8 @@ impl Cas {
             cache_compress: Arc::new(tokio::sync::Semaphore::new(CACHE_COMPRESS_AT_ONCE)),
             #[cfg(test)]
             test_now_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            after_bucket_read_pause: Mutex::new(None),
             counts: Counts::default(),
         });
         let recovered_packs = recovered.len();
@@ -4225,7 +4233,8 @@ impl Cas {
                         .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
                         .map(|at| wanted[at]),
                 );
-                let loop_deadline = Instant::now() + remote::REFRESH_WAIT / 2;
+                let mut last_progress = Instant::now();
+                let mut max_passes: Option<usize> = None;
                 let mut passes = 0usize;
                 loop {
                     let mut unproved_keys: Vec<Arc<str>> = Vec::new();
@@ -4251,6 +4260,10 @@ impl Cas {
                         break;
                     }
                     let unproved_before = unproved_keys.len();
+                    if max_passes.is_none() {
+                        let needed = unproved_before.max(1).div_ceil(remote::RETIRED_PROBE_BUDGET);
+                        max_passes = Some(needed.saturating_add(2));
+                    }
                     if !unproved_keys.is_empty() {
                         self.refresher.prioritize_retired_probes(unproved_keys);
                     }
@@ -4300,10 +4313,14 @@ impl Cas {
                             }
                         }
                     }
+                    if unproved_after < unproved_before {
+                        last_progress = Instant::now();
+                    }
                     if unproved_after == 0
                         || real_io_err
                         || (unproved_after >= unproved_before && passes > 1)
-                        || Instant::now() >= loop_deadline
+                        || passes >= max_passes.unwrap_or(2)
+                        || Instant::now() >= last_progress + remote::REFRESH_WAIT / 2
                     {
                         break;
                     }
@@ -4530,6 +4547,14 @@ impl Cas {
                 let blob = remote::read(self, &digest, &remote)
                     .await
                     .map(|opt| opt.map(|outcome| outcome.bytes));
+                #[cfg(test)]
+                {
+                    let pause = self.after_bucket_read_pause.lock().unwrap().take();
+                    if let Some((entered, proceed)) = pause {
+                        let _ = entered.send(());
+                        let _ = proceed.await;
+                    }
+                }
                 if let Ok(Some(blob)) = &blob {
                     self.cache(&digest, blob);
                 }
@@ -4964,7 +4989,8 @@ impl Cas {
                 retired_baseline = self.refresher.retired_probe_pass();
                 prioritized_retired =
                     self.collect_retired_pack_keys_for_digests(missing.iter().copied());
-                let loop_deadline = Instant::now() + remote::REFRESH_WAIT / 2;
+                let mut last_progress = Instant::now();
+                let mut max_passes: Option<usize> = None;
                 let mut passes = 0usize;
                 loop {
                     let mut unproved_keys: Vec<Arc<str>> = Vec::new();
@@ -4987,6 +5013,10 @@ impl Cas {
                         break;
                     }
                     let unproved_before = unproved_keys.len();
+                    if max_passes.is_none() {
+                        let needed = unproved_before.max(1).div_ceil(remote::RETIRED_PROBE_BUDGET);
+                        max_passes = Some(needed.saturating_add(2));
+                    }
                     if !unproved_keys.is_empty() {
                         self.refresher.prioritize_retired_probes(unproved_keys);
                     }
@@ -5026,10 +5056,14 @@ impl Cas {
                             }
                         }
                     }
+                    if unproved_after < unproved_before {
+                        last_progress = Instant::now();
+                    }
                     if unproved_after == 0
                         || real_io_err
                         || (unproved_after >= unproved_before && passes > 1)
-                        || Instant::now() >= loop_deadline
+                        || passes >= max_passes.unwrap_or(2)
+                        || Instant::now() >= last_progress + remote::REFRESH_WAIT / 2
                     {
                         break;
                     }

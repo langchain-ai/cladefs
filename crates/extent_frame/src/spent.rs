@@ -61,6 +61,16 @@ impl Spent {
     pub fn runs(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.runs.iter().map(|(&start, &end)| (start, end))
     }
+
+    /// Number of disjoint spent runs held in this set.
+    pub fn len(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Whether no sequence numbers have been marked spent.
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
 }
 
 #[cfg(test)]
