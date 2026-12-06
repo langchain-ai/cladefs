@@ -77,6 +77,37 @@
 (*   epoch and replaying the maker's WAL, which fences the maker           *)
 (*   (NoZonalMade: the taker takes the cell for a new one, losing the      *)
 (*   maker's commits).                                                     *)
+(* - madeCompleted (board 16393): the sweep of a zonal made record no cold *)
+(*   record follows completes its making, as its maker would: the cold     *)
+(*   record, create-if-absent, then the maker's first state naming its     *)
+(*   WAL. It never deletes the made record of a cell with no cold record:  *)
+(*   a taker may yet come, and the maker may yet live, its age bound       *)
+(*   (`MakeTimeout`) only sparing a live maker the fence (SweepDeletesMade:*)
+(*   doc-33's first rule, deleting one whose maker is gone, loses a cell   *)
+(*   told made).                                                           *)
+(* - madeKeptForState: a zonal made record is deleted (its maker's, its    *)
+(*   taker's or the sweep's delete) only once a state of the cell exists:  *)
+(*   a taker going by a record with no state reads it for the WAL of the   *)
+(*   epoch opened (ForgetMadeOnRecord: deleted once the cold record exists,*)
+(*   the taker of a record with no state replays nothing of the maker's).  *)
+(* - forkToldAfterMade (board 16393): a fork's child made at the Fast WAL  *)
+(*   level (its zonal made record the child's record, being made) tells no *)
+(*   commit before its fork is made, the reference and the version read   *)
+(*   again behind it (ForkToldEarly: its version dropped, the fork fails   *)
+(*   and the child goes, a commit told).                                   *)
+(* - takeMadeFork: a taker of a fork's child being made, its record found  *)
+(*   cold or created going by the zonal made record, makes the fork first  *)
+(*   (TakeForking: it serves the child unmade, a commit told, and the fork *)
+(*   fails, its version dropped).                                          *)
+(* - giveUpUnmadeOnly: a fork's failed check gives its child up only while *)
+(*   its record is still being made (GiveUpMadeFork: a check of a record   *)
+(*   read being made, failing once another made the fork and its version  *)
+(*   was dropped, deletes a child served, a commit told).                  *)
+(* - madeReadBeforeClaim: a taker reads the zonal made record before its   *)
+(*   claim, and goes by what it read at its freeze (MadeReadAtFreeze: read *)
+(*   at the freeze, a superseded taker's state having let it go meanwhile, *)
+(*   the epoch it goes on from, chosen at its claim, has no state, and it  *)
+(*   fences no WAL).                                                       *)
 (* - frozenEnd: the replay deduplicates against F's end frozen before the  *)
 (*   fence, and the open closes F there; a cold segment of F landing after *)
 (*   is garbage (NoFrozenEnd: F closed at its end re-read at the open, the *)
@@ -132,10 +163,17 @@ AllRules == {
     "walContiguous",
     "frozenEnd",
     "zonalMade",
-    "trustedCleanup"
+    "trustedCleanup",
+    "madeCompleted",
+    "madeKeptForState",
+    "madeReadBeforeClaim",
+    "forkToldAfterMade",
+    "takeMadeFork",
+    "giveUpUnmadeOnly"
 }
 
-AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast", "stateFirst"}
+AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast", "stateFirst",
+          "sweepMade", "forkFast"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -188,12 +226,17 @@ NoSes == [
     pendReq    |-> NoReq,
     coldSent   |-> 0,
     coldLanded |-> 0,
-    headAcked  |-> 0
+    headAcked  |-> 0,
+    made       |-> 0,
+    recorded   |-> FALSE,
+    forkWait   |-> FALSE
 ]
 
 VARIABLES
-    rec,        \* the taking record in the cold regional bucket (doc-33): [epoch, opened]: opened
-                \* set by a cell's first claim alone (no open swap: the user's decision, 2026-12-05)
+    rec,        \* the taking record in the cold regional bucket (doc-33): [epoch, opened, forking,
+                \* deleted]: opened set by a cell's first claim alone (no open swap: the user's
+                \* decision, 2026-12-05); forking, of a fork's child being made; deleted, the cell
+                \* given up, its fork failed
     states,     \* the epochs' states landed: [ep, n, wal, closed], the n-th of epoch ep, naming its
                 \* active WAL and the history of the epochs closed before it, each [c, x]: a
                 \* commit, and the epoch whose cold key holds its large extent, if it has one
@@ -203,6 +246,13 @@ VARIABLES
     zmade,      \* the epoch of the cell's zonal made record (doc-33), 0 if none: the epoch whose
                 \* WAL it names, made on its host before any cold record
     makerFenced,\* whether a taker created the cold record before its maker (ReachesMakerFenced)
+    madeSeen,   \* what befell a cell made zonally (history): "made", told made; "swept", its cold
+                \* record created by the sweep (ReachesSweptMade); "forgotten", its zonal made record
+                \* deleted (ReachesMadeForgotten); "goneAtFreeze", a taker going by it at its
+                \* freeze, gone by then (ReachesGoneAtFreeze); "fork", the cell made is a fork's
+                \* child; "dropped", the version it forks dropped; "checkFailed", a check of the
+                \* version by a fork's protocol failed, its process yet to give the child up (all
+                \* for good)
     coldExt,    \* set of [ep, c] large extents present in the cold regional bucket
     walObj,     \* [ep \in Epochs |-> [seg \in Segs |-> Seq(Entry)]] in the fast zonal bucket
     inFlight,   \* set of in-flight append/roll requests to the fast zonal bucket
@@ -214,9 +264,9 @@ VARIABLES
     next,       \* commit ID counter
     crashes     \* compute host crashes so far
 
-vars == <<rec, states, cold, coldIF, lateCold, zmade, makerFenced, coldExt, walObj, inFlight, doneReqs, ses, told,
-          large, pred, next, crashes>>
-coldVars == <<cold, coldIF, lateCold, zmade, makerFenced>>
+vars == <<rec, states, cold, coldIF, lateCold, zmade, makerFenced, madeSeen, coldExt, walObj, inFlight,
+          doneReqs, ses, told, large, pred, next, crashes>>
+coldVars == <<cold, coldIF, lateCold, zmade, makerFenced, madeSeen>>
 
 RECURSIVE AllSegCommits(_, _)
 AllSegCommits(ep, s) ==
@@ -247,6 +297,10 @@ NextN(e) == Cardinality({x \in states : x.ep = e})
 View == StateOfEp(OpenedEp).closed \o ColdOf(OpenedEp)
 ActiveWal == StateOfEp(OpenedEp).wal
 
+\* The cell made zonally is a fork's child; the version it forks dropped.
+IsFork == "fork" \in madeSeen
+Dropped == "dropped" \in madeSeen
+
 \* The large extents the cell's history names, at the keys holding them.
 NamedExt == {[ep |-> v.x, c |-> v.c] : v \in {v \in Range(View) : v.c \in large}}
 
@@ -259,13 +313,14 @@ TypeOK ==
     /\ large \subseteq Ids
 
 Init ==
-    /\ rec = [epoch |-> 0, opened |-> 0]
+    /\ rec = [epoch |-> 0, opened |-> 0, forking |-> FALSE, deleted |-> FALSE]
     /\ states = {}
     /\ cold = [ep \in Epochs |-> <<>>]
     /\ coldIF = {}
     /\ lateCold = FALSE
     /\ zmade = 0
     /\ makerFenced = FALSE
+    /\ madeSeen = {}
     /\ coldExt = {}
     /\ walObj = [ep \in Epochs |-> [s \in Segs |-> <<>>]]
     /\ inFlight = {}
@@ -284,7 +339,12 @@ Init ==
 \* A compute host claims the cell's record, the next epoch, by a conditional swap. By
 \* keepOldWalInHead, the epoch opened stays F, whose state names the old WAL, until the taker's
 \* own state lands (Activate); without, the claim writes a state of the taker's at once, naming its
-\* own WAL. A cell no take opened opens in the claim (its record's `opened`).
+\* own WAL. A cell no take opened opens in the claim (its record's `opened`). The taker reads the
+\* zonal made record before its claim, as the code does (`Shared::start`): what it found there it
+\* goes by at its freeze, should the epoch it goes on from have no state then. Going by it, the
+\* record it creates holds the made record's `opened`, its maker's epoch (`head::claim_made`), and,
+\* of a fork's child, its being made: by takeMadeFork the taker makes the fork before its freeze
+\* (`FinishFork`), and takes no record being made.
 Take(h) ==
     LET zonal == R("zonalMade") /\ rec.epoch = 0 /\ zmade > 0
         e == IF zonal THEN zmade + 1 ELSE rec.epoch + 1
@@ -293,12 +353,16 @@ Take(h) ==
     IN
     /\ ses[h].st = "none"
     /\ e <= MaxTakes
-    /\ rec' = [rec EXCEPT !.epoch = e, !.opened = IF fresh THEN e ELSE @]
+    /\ ~rec.deleted
+    /\ R("takeMadeFork") => ~rec.forking
+    /\ rec' = [rec EXCEPT !.epoch = e, !.opened = IF fresh THEN e ELSE IF zonal THEN zmade ELSE @,
+                          !.forking = IF zonal THEN IsFork ELSE @]
     /\ states' = IF fresh \/ R("keepOldWalInHead") THEN states
                  ELSE states \cup {[ep |-> e, n |-> 0, wal |-> e, closed |-> StateOfEp(F).closed]}
     /\ ses' = [ses EXCEPT ![h] =
-        IF fresh THEN [NoSes EXCEPT !.st = "activating", !.ep = e]
-        ELSE [NoSes EXCEPT !.st = "freezing", !.ep = e, !.from = F]]
+        IF fresh THEN [NoSes EXCEPT !.st = "activating", !.ep = e, !.recorded = TRUE]
+        ELSE [NoSes EXCEPT !.st = "freezing", !.ep = e, !.from = F, !.made = zmade,
+                           !.recorded = TRUE]]
     /\ UNCHANGED <<coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next, crashes>>
 
 \* The take freezes where F ends, once (frozenEnd, review 625): the history closed, then F's cold
@@ -311,11 +375,15 @@ Freeze(h) ==
     LET s == ses[h]
         F == s.from
         S == {x \in states : x.ep = F}
-        \* A cell made zonally, its maker's epoch F with no state: the zonal record names F's WAL.
-        old == IF S # {} THEN StateOfEp(F).wal ELSE IF F = zmade THEN zmade ELSE 0
+        \* A cell made zonally, its maker's epoch F with no state: the zonal record names F's WAL,
+        \* as the taker read it before its claim.
+        made == IF R("madeReadBeforeClaim") THEN s.made ELSE zmade
+        old == IF S # {} THEN StateOfEp(F).wal ELSE IF F = made THEN made ELSE 0
         base == StateOfEp(F).closed \o ColdOf(F)
     IN
     /\ s.st = "freezing"
+    /\ ~rec.deleted
+    /\ R("takeMadeFork") => ~rec.forking
     /\ states' = IF "stateFirst" \notin Can \/ \E x \in states : x.ep = s.ep THEN states
                  ELSE states \cup {[ep |-> s.ep, n |-> 0, wal |-> old, closed |-> base]}
     /\ ses' = [ses EXCEPT ![h] =
@@ -326,8 +394,10 @@ Freeze(h) ==
         ELSE IF old = 0 THEN [s EXCEPT !.st = "recovering", !.base = base, !.oldWal = 0]
         ELSE [s EXCEPT !.st = "fencing", !.base = base, !.oldWal = old,
                        !.curSeg = HighestExisting(old)]]
-    /\ UNCHANGED <<rec, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred,
-                   next, crashes>>
+    /\ madeSeen' = IF S = {} /\ F = made /\ made > 0 /\ zmade = 0
+                   THEN madeSeen \cup {"goneAtFreeze"} ELSE madeSeen
+    /\ UNCHANGED <<rec, cold, coldIF, lateCold, zmade, makerFenced, coldExt, walObj, inFlight,
+                   doneReqs, told, large, pred, next, crashes>>
 
 \* Taker h fences the active fast-WAL object `curSeg` of `oldWal`.
 \* - If `curSeg` ends in `rolled`, walk forward to `curSeg + 1` (fenceFollowsRoll).
@@ -383,8 +453,8 @@ RecoverAndFlush(h) ==
                           ![h].log = rec2,
                           ![h].coldSent = Len(rec2),
                           ![h].coldLanded = Len(rec2)]
-    /\ UNCHANGED <<rec, states, coldIF, lateCold, zmade, makerFenced, walObj, inFlight, doneReqs,
-                   told, large, pred, next, crashes>>
+    /\ UNCHANGED <<rec, states, coldIF, lateCold, zmade, makerFenced, madeSeen, walObj, inFlight,
+                   doneReqs, told, large, pred, next, crashes>>
 
 \* Taker h writes its first state, naming its own WAL and the history closed: F's at the end it froze
 \* (frozenEnd; without, F's cold segments landed by now). Once it landed, a GET of the record finds
@@ -411,30 +481,147 @@ Activate(h) ==
                    crashes>>
 
 \* h makes the cell at the Fast WAL level (doc-33): its zonal made record appended (one zonal
-\* append), naming epoch 1's WAL, and it serves at once, no cold record yet.
+\* append), naming epoch 1's WAL, and it serves at once, no cold record yet. With "forkFast", the
+\* cell may be a fork's child (ForkCell, board 16393), its record being made.
 MakeFast(h) ==
     /\ "makeFast" \in Can
     /\ rec.epoch = 0 /\ zmade = 0 /\ \A h2 \in Hosts : ses[h2] = NoSes
     /\ zmade' = 1
+    /\ \E fork \in IF "forkFast" \in Can THEN BOOLEAN ELSE {FALSE} :
+         madeSeen' = madeSeen \cup {"made"} \cup IF fork THEN {"fork"} ELSE {}
     /\ ses' = [ses EXCEPT ![h] = [NoSes EXCEPT !.st = "serving", !.ep = 1]]
     /\ UNCHANGED <<rec, states, cold, coldIF, lateCold, makerFenced, coldExt, walObj, inFlight,
                    doneReqs, told, large, pred, next, crashes>>
 
 \* The maker's cold record, created in the background, create-if-absent: its record and first state
-\* (its WAL, nothing closed). Found there, a taker's, the maker is fenced and stops.
+\* (its WAL, nothing closed). Found there, a taker's or the sweep's, the maker is fenced and stops:
+\* it can't tell another's create from its own whose answer was lost. A fork's child's record is
+\* created being made, its state left for after the fork (`MakerForked`).
 ColdCreate(h) ==
     LET s == ses[h] IN
-    /\ s.st = "serving" /\ s.ep = zmade /\ zmade > 0
-    /\ ~\E x \in states : x.ep = s.ep
-    /\ IF rec.epoch = 0
+    /\ s.st = "serving" /\ ~s.recorded /\ ~s.forkWait
+    /\ IF rec.epoch = 0 /\ IsFork
+       THEN /\ rec' = [rec EXCEPT !.epoch = s.ep, !.opened = s.ep, !.forking = TRUE]
+            /\ ses' = [ses EXCEPT ![h].forkWait = TRUE]
+            /\ UNCHANGED <<makerFenced, states>>
+       ELSE IF rec.epoch = 0
        THEN /\ rec' = [rec EXCEPT !.epoch = s.ep, !.opened = s.ep]
             /\ states' = states \cup {[ep |-> s.ep, n |-> 0, wal |-> s.ep, closed |-> <<>>]}
-            /\ UNCHANGED <<ses, makerFenced>>
+            /\ ses' = [ses EXCEPT ![h].recorded = TRUE]
+            /\ UNCHANGED makerFenced
        ELSE /\ ses' = [ses EXCEPT ![h] = NoSes]
             /\ makerFenced' = TRUE
             /\ UNCHANGED <<rec, states>>
-    /\ UNCHANGED <<cold, coldIF, lateCold, zmade, coldExt, walObj, inFlight, doneReqs, told, large,
-                   pred, next, crashes>>
+    /\ UNCHANGED <<cold, coldIF, lateCold, zmade, madeSeen, coldExt, walObj, inFlight, doneReqs,
+                   told, large, pred, next, crashes>>
+
+\* The fork's maker, its child's record created being made, once the fork is made (or failed): its
+\* first state, as a root's maker writes it with its record, its claim still the record's; else it
+\* stops, fenced, or its child given up.
+MakerForked(h) ==
+    LET s == ses[h] IN
+    /\ s.st = "serving" /\ s.forkWait /\ ~s.recorded
+    /\ ~rec.forking \/ rec.epoch # s.ep \/ rec.deleted
+    /\ IF rec.epoch = s.ep /\ ~rec.deleted
+       THEN /\ states' = states \cup {[ep |-> s.ep, n |-> 0, wal |-> s.ep, closed |-> <<>>]}
+            /\ ses' = [ses EXCEPT ![h].recorded = TRUE]
+            /\ UNCHANGED makerFenced
+       ELSE /\ ses' = [ses EXCEPT ![h] = NoSes]
+            /\ makerFenced' = (makerFenced \/ ~rec.deleted)
+            /\ UNCHANGED states
+    /\ UNCHANGED <<rec, cold, coldIF, lateCold, zmade, madeSeen, coldExt, walObj, inFlight, doneReqs,
+                   told, large, pred, next, crashes>>
+
+\* A fork's protocol behind a child's record created being made (`lifecycle::fork_claimed`), run by
+\* whoever holds or finds it so (its maker, a taker, the sweep): the reference, then the version
+\* read again, then the fork made, a conditional swap keeping the record's claim. The version named
+\* still when read, the fork is made (a drop after it finds the reference standing).
+FinishFork ==
+    /\ "forkFast" \in Can
+    /\ rec.epoch > 0 /\ rec.forking /\ ~rec.deleted /\ ~Dropped
+    /\ rec' = [rec EXCEPT !.forking = FALSE]
+    /\ UNCHANGED <<states, coldVars, coldExt, walObj, inFlight, doneReqs, ses, told, large, pred,
+                   next, crashes>>
+
+\* The version read again by a fork's protocol, dropped: the check fails, its process to give the
+\* child up. Its process read the record being made at some time before, perhaps long before: the
+\* fork may be made since, by another.
+CheckFails ==
+    /\ "forkFast" \in Can
+    /\ IsFork /\ rec.epoch > 0 /\ Dropped /\ "checkFailed" \notin madeSeen
+    /\ madeSeen' = madeSeen \cup {"checkFailed"}
+    /\ UNCHANGED <<rec, states, cold, coldIF, lateCold, zmade, makerFenced, coldExt, walObj,
+                   inFlight, doneReqs, ses, told, large, pred, next, crashes>>
+
+\* A failed check's process gives the child up (`lifecycle::give_up_fork`, or the collector's
+\* `abandon`): by giveUpUnmadeOnly, a conditional swap of the record still being made; without,
+\* any record of the fork's owner (`lifecycle::delete_fork`).
+GiveUp ==
+    /\ "checkFailed" \in madeSeen
+    /\ rec.epoch > 0 /\ ~rec.deleted
+    /\ R("giveUpUnmadeOnly") => rec.forking
+    /\ rec' = [rec EXCEPT !.forking = FALSE, !.deleted = TRUE]
+    /\ UNCHANGED <<states, coldVars, coldExt, walObj, inFlight, doneReqs, ses, told, large, pred,
+                   next, crashes>>
+
+\* The version the fork's child forks is dropped, whenever.
+DropVersion ==
+    /\ "forkFast" \in Can /\ ~Dropped
+    /\ madeSeen' = madeSeen \cup {"dropped"}
+    /\ UNCHANGED <<rec, states, cold, coldIF, lateCold, zmade, makerFenced, coldExt, walObj,
+                   inFlight, doneReqs, ses, told, large, pred, next, crashes>>
+
+\* A session of a cell given up stops.
+CellGone(h) ==
+    /\ rec.deleted /\ ses[h] # NoSes
+    /\ ses' = [ses EXCEPT ![h] = NoSes]
+    /\ UNCHANGED <<rec, states, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred,
+                   next, crashes>>
+
+\* The sweep of zonal made records (board 16393), of one whose age passed `MakeTimeout` by the
+\* bucket's clock: its maker gone, or slow. By madeCompleted, with no cold record it completes the
+\* making, as the maker would: the cold record of the made record's bytes, create-if-absent (a live
+\* maker's create then finds it, and the maker is fenced). Nothing here needs the maker gone: the
+\* age bound spares a live one the fence, no more. Without, as doc-33 first had it ("keeps it while
+\* no cold record exists and its host incarnation lives"), it deletes the made record of a maker
+\* gone (the oracle: no session of the maker's epoch), however perfect the age bound.
+SweepMadeRecord ==
+    /\ "sweepMade" \in Can
+    /\ zmade > 0 /\ rec.epoch = 0
+    /\ IF R("madeCompleted")
+       THEN /\ rec' = [rec EXCEPT !.epoch = zmade, !.opened = zmade, !.forking = IsFork]
+            /\ madeSeen' = madeSeen \cup {"swept"}
+            /\ UNCHANGED zmade
+       ELSE /\ \A h \in Hosts : ses[h].ep # zmade
+            /\ zmade' = 0
+            /\ madeSeen' = madeSeen \cup {"forgotten"}
+            /\ UNCHANGED rec
+    /\ UNCHANGED <<states, cold, coldIF, lateCold, makerFenced, coldExt, walObj, inFlight, doneReqs,
+                   ses, told, large, pred, next, crashes>>
+
+\* The sweep's next step, the cold record there, no state of the maker's epoch: the maker's first
+\* state (its WAL, nothing closed), create-if-absent, as the maker would write it. Of a take mid-way
+\* since, a state of an epoch below the record's, late, as the maker's own may land. Of a fork's
+\* child, once its fork is made (`FinishFork`, which the sweep runs too).
+SweepMadeState ==
+    /\ "sweepMade" \in Can
+    /\ zmade > 0 /\ rec.epoch >= zmade /\ ~rec.forking /\ ~rec.deleted
+    /\ ~\E x \in states : x.ep = zmade
+    /\ states' = states \cup {[ep |-> zmade, n |-> 0, wal |-> zmade, closed |-> <<>>]}
+    /\ UNCHANGED <<rec, coldVars, coldExt, walObj, inFlight, doneReqs, ses, told, large, pred, next,
+                   crashes>>
+
+\* The zonal made record deleted: by its maker once its first state is counted, by a taker once
+\* open, by the sweep. By madeKeptForState, only once a state of the cell exists, which every take
+\* lists after its claim, or the cell given up; without, once the cold record exists (doc-33's
+\* "deleted once its cold record exists").
+ForgetMade ==
+    /\ zmade > 0
+    /\ IF R("madeKeptForState") THEN states # {} \/ rec.deleted ELSE rec.epoch > 0
+    /\ zmade' = 0
+    /\ madeSeen' = madeSeen \cup {"forgotten"}
+    /\ UNCHANGED <<rec, states, cold, coldIF, lateCold, makerFenced, coldExt, walObj, inFlight,
+                   doneReqs, ses, told, large, pred, next, crashes>>
 
 (***************************************************************************)
 (* Serving writer: commits, large extents, adaptive batching, rolling      *)
@@ -475,6 +662,7 @@ SendBatch(h) ==
         maxBatchOff == IF R("rollBeforeLimit") THEN MaxParts - 1 ELSE MaxParts
     IN
     /\ s.st = "serving"
+    /\ R("forkToldAfterMade") /\ IsFork => s.recorded
     /\ s.pendReq = NoReq
     /\ s.walSent < Len(s.log)
     /\ s.walOff < maxBatchOff
@@ -573,7 +761,7 @@ LearnFastWal(h) ==
 ColdSend(h) ==
     LET s == ses[h] IN
     /\ "upload" \in Can
-    /\ s.st = "serving"
+    /\ s.st = "serving" /\ s.recorded
     /\ rec.epoch = s.ep
     /\ s.coldSent < Len(s.log)
     /\ \E toCold \in (s.coldSent + 1)..Len(s.log) :
@@ -581,8 +769,8 @@ ColdSend(h) ==
              [ep |-> s.ep, c |-> id] \in coldExt
         /\ coldIF' = coldIF \cup {[ep |-> s.ep, ids |-> SubSeq(s.log, Len(s.base) + 1, toCold)]}
         /\ ses' = [ses EXCEPT ![h].coldSent = toCold]
-    /\ UNCHANGED <<rec, states, cold, lateCold, zmade, makerFenced, coldExt, walObj, inFlight,
-                   doneReqs, told, large, pred, next, crashes>>
+    /\ UNCHANGED <<rec, states, cold, lateCold, zmade, makerFenced, madeSeen, coldExt, walObj,
+                   inFlight, doneReqs, told, large, pred, next, crashes>>
 
 \* A cold PUT lands, whenever, though its writer has gone: its epoch's segments extended; its
 \* writer, if it still is, told.
@@ -597,15 +785,15 @@ ColdDeliver(m) ==
                           IF Len(ses[h].base) + Len(m.ids) > @ THEN Len(ses[h].base) + Len(m.ids)
                           ELSE @]
                  ELSE ses[h]]
-    /\ UNCHANGED <<rec, states, zmade, makerFenced, coldExt, walObj, inFlight, doneReqs, told, large,
-                   pred, next, crashes>>
+    /\ UNCHANGED <<rec, states, zmade, makerFenced, madeSeen, coldExt, walObj, inFlight, doneReqs,
+                   told, large, pred, next, crashes>>
 
 \* A GET of the record after h's cold segments landed (doc-33): the record names h's epoch
 \* still, so they are acknowledged; releases any waiter via Uploaded too.
 ColdAck(h) ==
     LET s == ses[h] IN
     /\ "upload" \in Can
-    /\ s.st = "serving"
+    /\ s.st = "serving" /\ s.recorded
     /\ rec.epoch = s.ep
     /\ s.coldLanded > s.headAcked
     /\ ses' = [ses EXCEPT ![h].headAcked = s.coldLanded]
@@ -685,11 +873,14 @@ Next ==
         \/ Take(h) \/ Freeze(h) \/ FenceStep(h) \/ RecoverAndFlush(h) \/ Activate(h)
         \/ Commit(h) \/ SendBatch(h) \/ SendRoll(h) \/ LearnFastWal(h)
         \/ ColdSend(h) \/ ColdAck(h) \/ CrashHost(h) \/ MakeFast(h) \/ ColdCreate(h)
+        \/ MakerForked(h) \/ CellGone(h)
         \/ \E id \in Ids : PutLargeExtent(h, id)
         \/ \E seg \in Segs : DeleteWal(h, seg)
     \/ \E req \in inFlight : DeliverFastWal(req) \/ RejectFastWal(req)
     \/ \E m \in coldIF : ColdDeliver(m)
     \/ \E ep \in Epochs, seg \in Segs : SweepWal(ep, seg)
+    \/ SweepMadeRecord \/ SweepMadeState \/ ForgetMade \/ FinishFork \/ DropVersion
+    \/ CheckFails \/ GiveUp
     \/ \E obj \in coldExt : GcCold(obj)
 
 Spec == Init /\ [][Next]_vars
@@ -735,6 +926,34 @@ FenceHasRoom ==
     \A ep \in Epochs, seg \in Segs :
         LET obj == walObj[ep][seg] IN
         Len(obj) = MaxParts => (IsRolled(obj) \/ IsFenced(obj))
+
+\* A cell told made (doc-33's Fast WAL making) is never lost: its cold record or its zonal made
+\* record is there.
+MadeSurvives == "made" \in madeSeen => rec.epoch > 0 \/ zmade > 0
+
+\* A commit told is of a cell never given up: no fork fails once a commit of its child is told.
+ToldNotUnmade == told # {} => ~rec.deleted
+
+\* Reachability (ReachesMadeForkFailed): a fork's child told made is given up, its version dropped
+\* before its fork was made.
+NoForkFailed == ~rec.deleted
+
+\* Reachability (ReachesForkTaken): a taker makes the fork of a child its maker left being made,
+\* and serves it, a commit told.
+NoForkTakenServed == ~(IsFork /\ told # {} /\ \E h \in Hosts : Serving(h) /\ ses[h].ep > 1)
+
+\* Reachability (ReachesSweptMade): the sweep completed a making, and a taker serves the cell, the
+\* maker's commits told.
+NoSweptServed == ~("swept" \in madeSeen /\ told # {} /\ \E h \in Hosts : Serving(h) /\ ses[h].ep > 1)
+
+\* Reachability (ReachesMadeForgotten): the zonal made record deleted, a taker serves the cell, the
+\* maker's commits told.
+NoForgottenServed ==
+    ~("forgotten" \in madeSeen /\ told # {} /\ \E h \in Hosts : Serving(h) /\ ses[h].ep > 1)
+
+\* Reachability (ReachesGoneAtFreeze): a taker goes by the zonal made record it read before its
+\* claim, deleted by its freeze (madeReadBeforeClaim).
+NoGoneAtFreeze == "goneAtFreeze" \notin madeSeen
 
 \* Reachability (ReachesLateCold): a cold PUT lands after a later take claimed its cell.
 NoLateCold == ~lateCold

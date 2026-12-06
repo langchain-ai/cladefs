@@ -1576,8 +1576,11 @@ impl Cladefsd for Control {
             warm,
             token,
             capacity,
+            fast_wal,
+            fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
+        let fast_wal = durability_mode(fast_wal, fsync)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
         if ephemeral && persistent == Some(true) {
             return Err(status(Errno::EINVAL));
@@ -1603,6 +1606,13 @@ impl Cladefsd for Control {
             return Err(saying(
                 Errno::EINVAL,
                 "a capacity is given a persistent fork of a version alone".to_owned(),
+            ));
+        }
+        // cladefs: at a level of its own: a persistent fork of a version's alone (board 16393).
+        if fast_wal.is_some() && (is_ephemeral || version == 0) {
+            return Err(saying(
+                Errno::EINVAL,
+                "a level is given a persistent fork of a version alone".to_owned(),
             ));
         }
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
@@ -1642,7 +1652,8 @@ impl Cladefsd for Control {
             let disk = pool.pick_disk().map_err(status)?;
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
-            let forking = cells::fork_local(&self.daemon, of_version, into, (token, capacity));
+            let asked = (token, capacity, fast_wal);
+            let forking = cells::fork_local(&self.daemon, of_version, into, asked);
             // Boxed (board 16216): it holds a cell's opening.
             let forked = Box::pin(forking).await;
             let (forked, path) = match forked {
@@ -3045,6 +3056,8 @@ mod tests {
             warm: None,
             token: None,
             capacity: None,
+            fast_wal: None,
+            fsync: 0,
         };
         let forked = tokio::time::timeout(
             std::time::Duration::from_secs(5),

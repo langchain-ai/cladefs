@@ -5407,7 +5407,7 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         daemon,
         (their_cell, version.version, Some(2)),
         (&disk, 2),
-        (None, 0),
+        (None, 0, None),
     ));
     assert_eq!(forked.map(drop).map_err(|err| err.errno), Err(Errno::EACCES));
     drop(theirs);
@@ -6109,7 +6109,7 @@ fn local_forks_failing_as_their_children_open_leave_none() {
             daemon,
             (cell, version.version, None),
             (&disk, version.tenant),
-            (None, 0),
+            (None, 0, None),
         );
         control(forking).map(drop).map_err(|err| err.errno)
     };
@@ -6174,7 +6174,7 @@ fn shredded_default_tenant_versions_fork_into_no_other_tenant() {
             daemon,
             (cell, version.version, Some(2)),
             (&disk, 2),
-            (None, 0),
+            (None, 0, None),
         );
         control(forking).map(drop).map_err(|err| err.errno)
     };

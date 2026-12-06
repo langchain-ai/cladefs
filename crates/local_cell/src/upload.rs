@@ -3218,7 +3218,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
         // cladefs: a cell made at the Fast WAL level, its cold record not created yet, or naming no
         // WAL yet: its zonal made record names its maker's (doc-33, board 16305). With no cold
-        // record, this taker creates it at its own epoch, as the zonal record says.
+        // record, this taker creates it at its own epoch, as the zonal record says; of a fork's
+        // child, making the fork first (board 16393).
         let mut made = None;
         // Boxed, as each opening's large futures are (board 16216).
         if recovering.version().is_none()
@@ -3228,7 +3229,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if read.head()?.is_none() {
                 let taking = self.taking(holder, placement, recovering.kind());
                 cancel.check()?;
-                let claimed = head::claim_made(&**bucket, cell, record, &taking, wal.clone());
+                let parents = keys::Parents::Kms(kms, None);
+                let claimed =
+                    lifecycle::claim_made(&**bucket, cell, record, &taking, wal.clone(), parents);
                 if let Some(held) = Box::pin(claimed).await? {
                     let opened = self.open_made(held, recovering, options, (bucket, placement));
                     let writer = Box::pin(opened).await?;
@@ -3242,6 +3245,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         } else if recovering.version().is_none() && read.head()?.is_none() {
             // cladefs: no zonal made record, and no cold record when read: its maker deletes the
             // one only once the other is there, so a cell made since is read again (review 716).
+            read = cancel.run(first_read(&**bucket, cell, None)).await?;
+        }
+        // cladefs: a fork's child made at the Fast WAL level, its record being made still, its
+        // maker or a taker lost before its fork was made: the fork made first, the claim found
+        // kept, then taken as any (board 16393, specs/fast-wal's `takeMadeFork`). No writer serves
+        // a child whose fork may yet fail.
+        if made.is_some() && read.head()?.as_ref().is_some_and(|found| found.forking().is_some()) {
+            let parents = keys::Parents::Kms(kms, None);
+            let resumed = lifecycle::resume_fork(&**bucket, cell, read, parents, holder);
+            Box::pin(cancel.run(resumed)).await?;
             read = cancel.run(first_read(&**bucket, cell, None)).await?;
         }
         // A cell with no head is none: its maker makes it before its cell first opens.
@@ -3580,6 +3593,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// nothing of the child reaches the bucket before its head is made (`recordBeforeUpload`). A
     /// fork that fails (its version dropped meanwhile) gives its child up in the bucket, and fails
     /// its uploading: the child's commits are refused (`EIO`), none promised past the daemon.
+    ///
+    /// At the Fast WAL level (board 16393, doc-33: "one zonal append; fork protocol in
+    /// background"), its bucket ratcheted to layout 39, the child's zonal made record is created
+    /// first, as [`Shared::start_root`] creates a root's: a child told made outlives its host, a
+    /// taker finding no cold record making the fork itself ([`lifecycle::claim_made`]). Its commits
+    /// go to the per-cell WAL of epoch 1 once its fork is made and its first state names that WAL
+    /// ([`Shared::born`]): none is told before, so that no commit is of a child its fork's failure
+    /// gives up (specs/fast-wal's `forkToldAfterMade`). A failure that may pass (the bucket's, a
+    /// fence) leaves the child to its taker or the sweep; one that can't, its version dropped,
+    /// gives it up while its record is being made still ([`lifecycle::give_up_fork`]).
     async fn start_fork(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -3596,11 +3619,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 child.cell
             )));
         }
-        if matches!(self.options.fast_wal, Some(Some(_))) {
-            return Err(Failure::msg("a fork's child is made on its host at the Ordered level"));
-        }
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
+        let fast = match self.options.fast_wal {
+            Some(Some(fsync)) if storage >= layout::STORAGE_EPOCH_STATES => Some(fsync),
+            Some(Some(_)) => {
+                return Err(Failure::msg(
+                    "a fork's child is made on its host at the Fast WAL level only on a bucket of \
+                     layout 39 or later, whose record has a zonal made record",
+                ));
+            }
+            Some(None) | None => None,
+        };
         // Claimed in its create, as a root made here is ([`Shared::start_root`]).
         let planned = Head {
             epoch: 1,
@@ -3610,8 +3640,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             opened: Some(1),
             ..Head::of(bucket_cell::record::Made::Forking { origin, version }, child.owner)
         };
-        let (head, cell_keys) = inheriting.taken(planned)?;
+        let (mut head, cell_keys) = inheriting.taken(planned)?;
+        head.fast_wal = fast.map(|fsync| self.made_fast_wal(fsync)).transpose()?;
+        let made_fast = head.fast_wal.is_some();
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
+        if made_fast {
+            Box::pin(self.make_zonal(cell, &head)).await?;
+        }
         let base = bucket_cell::recovery::forked(state.clone(), cell);
         let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
         let making = {
@@ -3638,20 +3673,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         made();
                         Ok(held)
                     }
+                    // cladefs: of a child made at the Fast WAL level, a failure that may pass (the
+                    // bucket's, a fence: a taker's record, going by the zonal made record) leaves
+                    // it, told made, to its taker or the sweep (board 16393).
+                    Err(err) if made_fast && !lifecycle::fork_unmakeable(&err) => {
+                        log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}");
+                        Err(err.into())
+                    }
                     Err(err) => {
                         log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}");
                         // Its child given up in the bucket in a task of its own, the drain waiting
                         // for it: the failure fails the child's uploading now, its commits refused
                         // from here on, however long the bucket takes to end what the fork made
-                        // (hotbed review 701 #4349).
+                        // (hotbed review 701 #4349). Only while its record is being made: a fork
+                        // made since by another, a taker's, is left (board 16393).
                         let counted = host.as_ref().map(crate::takings::Takings::making);
                         let giving_up = async move {
                             let _counted = counted;
                             let owner = child.owner;
-                            let deleted = lifecycle::delete_fork(
+                            let deleted = lifecycle::give_up_fork(
                                 &*bucket,
                                 cell,
                                 owner,
+                                version,
                                 (holder, planned_token),
                             );
                             if let Err(why) = deleted.await {
@@ -3679,7 +3723,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             token,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
+        let mut options = options;
+        if made_fast {
+            options.large_extent = options.large_extent.min(self.options.fast_wal_large_extent);
+        }
         self.open_unborn(recovering, options, storage, &unborn, placement)?;
+        if made_fast {
+            // Its commits staged for its WAL from the first, durable once its fork is made and its
+            // writer appends them ([`Shared::born`]).
+            self.fast_wal_sink(0);
+        }
         begin();
         Ok(Started::Making(unborn))
     }

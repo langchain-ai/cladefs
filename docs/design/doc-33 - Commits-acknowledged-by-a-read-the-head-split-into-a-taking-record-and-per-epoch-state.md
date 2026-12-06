@@ -356,7 +356,8 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
   (`Opening::made_wal`). A format-39 cell's per-cell WAL is at `<C>e/<E>/wal/<seg>` (Layout: Keys;
   `layout::epoch_wal`, `Writer::wal_keys`), a format-38 epoch's at `<C>wal/<E>/<seg>`; sweeps list
   both `/`-ended prefixes, relying on no order. The rest of Keys (states, segments, checkpoints and
-  extents under `<C>e/<E>/`) is layout 39's own work (board 16319). Not built: ForkCell's zonal make, the sweep of `<C>made` (board 16393),
+  extents under `<C>e/<E>/`) is layout 39's own work (board 16319). ForkCell's zonal make is built too (board 16393, below). Not built: the sweep of `<C>made`
+  (board 16393: the rule below as written loses a cell told made, awaiting the user's decision),
   and ServeMemory's going on from the making's taking at this level (board 16392).
 - **ForkCell of a version.** The child is made as above, its writer recovering the parent's state
   at the version from the host's copy of the parent's versions (no request). The fork's protocol
@@ -367,6 +368,22 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
   daemon, and its inherited reads never came from data the collector may delete once the
   reference stood. Capacity and token are ForkCell's arguments: fork, resize and place are one
   call and one record (16305 ask 2).
+  *At the Fast WAL level* (board 16393; ForkCell's `fast_wal` and `fsync`, as CreateCell's;
+  `upload::Shared::start_fork`): the child's zonal made record, the bytes of its record being made
+  (`Made::Forking`), is created before the call returns, which closes the child behind as CreateCell
+  does (one zonal append, ~3 ms; measured 49 ms where every request waits 40 ms). Its commits go to
+  epoch 1's WAL only once its fork is made and its first state names that WAL: no commit is told of
+  a child its fork's failure gives up (`forkToldAfterMade`). A taker finding no cold record makes
+  the fork itself, its record created at its own epoch being made, before its writer opens
+  (`lifecycle::claim_made`); one finding a record being made, its maker or a taker lost mid-way,
+  makes that claim's fork, the claim kept, then takes as any (`lifecycle::resume_fork`;
+  `takeMadeFork`). A maker whose record is found another's is fenced (`fork_claimed`). A fork that
+  can't be made (its version dropped) gives its child up only while its record is being made still
+  (`lifecycle::give_up_fork`; `giveUpUnmadeOnly`): a check gone stale, its record made since by a
+  taker, deleted a child served (TLC, GiveUpMadeFork). A failure that may pass leaves the child, told
+  made, to its taker. A child told made is thus lost only if its version is dropped before any of
+  its maker, a taker or a sweep makes its fork, a window as long as its maker is lost and no one
+  opens it (ReachesMadeForkFailed).
 - **PlaceCell** sets the token the cell's record is created or next claimed with: a write only if
   the cell has a record and is closed, else none. The fence holds as before: no writer of a lower
   token claims, and the record carries the token before anything of the cell is uploaded.
@@ -389,8 +406,18 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
 
 **Collector and readers.** A cell with no record has nothing in the bucket. The fork's reference
 lands before the child uploads anything, so a pass that lists references after the states keeps
-what the child inherits (as today). A cell's zonal `<C>made` is deleted once its cold record exists;
-a sweep keeps it while no cold record exists and its host incarnation lives.
+what the child inherits (as today). A cell's zonal `<C>made` is deleted once a state of the cell
+exists (its maker's first, or a taker's), or its cold record is deleted: a taker going by a record
+with no state reads it for the WAL of the epoch opened (`madeKeptForState`; TLC, ForgetMadeOnRecord:
+deleted once the cold record exists, a taker replays nothing of the maker's commits). A sweep keeps
+it while no cold record exists and its host incarnation lives. *Found unsafe* (board 16393,
+SweepDeletesMade): deleting the record of a maker gone, no cold record there, loses a cell told
+made, however well the sweep knows the maker gone; a taker may come at any time. Proposed, and
+modelled (`madeCompleted`, FastWalMakeSweep, ReachesSweptMade), with no format change: a sweep of
+one older than its maker's making timeout, by the bucket's clock, completes the making as its maker
+would (the cold record of its bytes, create-if-absent, then the maker's first state, then the zonal
+record deleted); safe whatever the maker's state, the age bound only sparing a live maker the fence.
+Awaiting the user's decision.
 
 **Modelled** (specs/bucket, specs/fast-wal): `MakeLocal` (a writer open at epoch 1 before its
 record, `"makeLocal"`), `CreateRecord` (its record in final form, create-if-absent, in the
@@ -399,7 +426,14 @@ cell; `"localFork"` (the child's writer open at the restore's start on the versi
 fork's record created claimed, its protocol after, failing after the writer started: models
 BucketLocalMake, BucketLocalFork, NoForksReferFirstLocal); FastWal.tla's `MakeFast` (the zonal made
 record, `zmade`) and `ColdCreate`, a taker going by the zonal record and fencing the maker
-(`zonalMade`: FastWalMake, NoZonalMade, ReachesMakerFenced).
+(`zonalMade`: FastWalMake, NoZonalMade, ReachesMakerFenced). Board 16393: a taker reads the zonal
+record before its claim and goes by what it read (`madeReadBeforeClaim`: MadeReadAtFreeze,
+ReachesGoneAtFreeze), the record it creates holding the made record's `opened` (as
+`head::claim_made` does; the spec had it none, which a third take turned into a cell taken for a
+new one); its deletion (`madeKeptForState`: ForgetMadeOnRecord, ReachesMadeForgotten); the sweep
+(`madeCompleted`: FastWalMakeSweep, SweepDeletesMade, ReachesSweptMade); and ForkCell at this level
+(`forkToldAfterMade`, `takeMadeFork`, `giveUpUnmadeOnly`: FastWalMakeFork, ForkToldEarly,
+TakeForking, GiveUpMadeFork, ReachesForkTaken, ReachesMadeForkFailed).
 
 ## Why we did not find this first
 
