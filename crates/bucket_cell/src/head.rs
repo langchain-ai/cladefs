@@ -388,7 +388,8 @@ pub(crate) async fn read_record(bucket: &impl Bucket, cell: CellId) -> Result<Re
             }
         }),
     };
-    Ok(Read { version: Some(object.meta.version), head: head.map(Some) })
+    // The record alone, no state read: never a trusted read ([`crate::states::read_trusted`]).
+    Ok(Read { version: Some(object.meta.version), head: head.map(Some), trusted: false })
 }
 
 /// cladefs: whether `now`, a head read now, is still `was` as a recovery from `was` needs it: the
