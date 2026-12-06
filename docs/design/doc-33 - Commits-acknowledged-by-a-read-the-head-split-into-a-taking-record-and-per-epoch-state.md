@@ -196,12 +196,16 @@ lock: a GET may be in flight while segments upload.
    segments' and the state's PUTs both returned before it, `stateBeforeAck`), or a GET of its own
    when nothing commits. The record still the claim (epoch, holder; not deleted or shredded), the
    take is whole; else the writer stops, having acknowledged nothing, its state left a lower
-   epoch's than the record's. **The writer acknowledges nothing before this**, and that includes
-   the WAL's commits recovery found in the cell (`wal::rebase`'s acknowledged prefix): they are told
-   uploaded with the first state's count, not at the open. TLC found the loss otherwise
-   (BucketLazyOpen, 2026-12-06): a lazy taker E+3 tells them uploaded at its open, before its state;
-   a state of E+2, whose writer was taken over before its GET, lands after E+3's freeze and is the
-   newest; a taker after E+3 goes on from it, past nothing of E+3's, and loses them.
+   epoch's than the record's. **The writer acknowledges nothing before this.** **Only a taker whose
+   host's WAL holds nothing of the cell opens lazily** (`walAcksAfterState`): a host that wrote the
+   cell before, its WAL holding a prefix the cell now holds (`wal::rebase`'s acknowledged prefix),
+   opens eagerly (state and GET, then serve), since the open acknowledges and trims that prefix.
+   TLC found the loss of acknowledging it at a lazy open (BucketLazyOpen, 2026-12-06): a lazy taker
+   E+3 tells them uploaded before its state; a state of E+2, whose writer was taken over before its
+   GET, lands after E+3's freeze and is the newest; a taker after E+3 goes on from it and loses
+   them. Review 708 found the loss of deferring their acknowledgement but trimming them: a crash,
+   the disk intact, leaves no copy. A taker on another host, the migration the lazy open is for,
+   holds no WAL of the cell.
 
 On the open's path: one CAS, then one or two LISTs and a GET of the newest state (fetchable before
 the claim: states are written once, so a LIST after the claim naming the same newest state confirms
@@ -608,7 +612,7 @@ set of the cases each guards):
 | fast-wal `trustedCleanup` (no zonal sweep nor cold GC mid-take) | NoTrustedCleanup, LargeExtentsPresent | ReachesSupersededNewest |
 | `recordBeforeUpload` (cells made off the bucket path) | NoRecordBeforeUpload, NoAckedLost | ReachesLocalMade, ReachesPassOverUnmade, ReachesLocalForkFailed |
 | `stateBeforeAck` (lazy open: no acknowledgement before the first state counts) | NoStateBeforeAck, NoAckedLost | ReachesUploadBeforeState, ReachesAckOpened |
-| `walAcksAfterState` (lazy open: the WAL's commits in the cell told uploaded with the first state's count) | NoWalAcksAfterState, NoAckedLost | ReachesAckOpened |
+| `walAcksAfterState` (lazy open only on a host whose WAL holds nothing of the cell) | NoWalAcksAfterState, NoAckedLost | ReachesEagerReturn, ReachesAckOpened, ReachesLazyLateState |
 
 An acknowledgement's GET and its answer are one step but where a model names `"ackSplit"`, and a
 state lands and counts as it is written but where it names `"lateStates"`: the race models
@@ -633,9 +637,9 @@ the GET finding a later claim).
 opens at `RecoverRead` (`Opened` reading nothing), its first state written by `LazyState` while it
 commits, counted by its first acknowledgement's GET (`AckGet`/`AckApplyWith`, `first`) or by
 `StateCount`; `WriteState` waits for it. BucketLazyOpen (BucketTakeovers' size), BucketLazyOpenLate
-(BucketLateStates') and BucketLazyOpenStrays (BucketStrays') check it. TLC's first run found
-`walAcksAfterState` missing: the WAL's commits told uploaded at the open, before the first state,
-lost to a taker going on from a late state of the epoch before (doc's Take, step 5).
+(BucketLateStates'), BucketLazyOpenStrays (BucketStrays') and BucketLazyOpenRace (a lazy taker
+superseded while its first state or GET is in flight, review 708) check it. TLC's first run found
+`walAcksAfterState` missing (doc's Take, step 5).
 
 **Results (2026-12-05, hotbed, ubu1):** every specs/bucket model holds, every mutation finds
 its violation and every reachability model reaches its case, but NoOpenCas and NoOpenCasVersions
