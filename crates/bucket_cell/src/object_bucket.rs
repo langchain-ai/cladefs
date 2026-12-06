@@ -873,9 +873,28 @@ impl ObjectBucket {
         self.objectids.next(self).await
     }
 
+    /// Seeds the already-validated `(bucket_number, storage_gate)` learned during daemon boot so
+    /// [`Self::warm_objectid`] and [`Self::new_objectid`] avoid redundant `formats`, `identity`,
+    /// and `buckets` reads (board 16544).
+    pub fn seed_objectid_metadata(&self, number: u16, storage: u32) {
+        self.objectids.seed_number_and_storage(number, storage);
+    }
+
+    /// Returns the bucket number cached in this bucket's object-ID allocator, if already learned
+    /// (board 16544).
+    pub fn cached_objectid_number(&self) -> Option<u16> {
+        self.objectids.cached_number()
+    }
+
     /// Pre-warms this bucket's object-ID allocator block without consuming an ID (board 15702).
     pub async fn warm_objectid(&self) -> Result<(), crate::Error> {
         self.objectids.warm(self).await
+    }
+
+    /// Whether conditional-write probing and object-ID block allocation have already completed on
+    /// this bucket handle (board 16544).
+    pub fn is_warm(&self) -> bool {
+        self.honoured.load(Ordering::Acquire) && self.objectids.has_room()
     }
 
     /// Checks that it honours the conditional writes cells rely on ([`probe`]), with an object
@@ -3110,17 +3129,22 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
         Ok(version) => version,
         Err(error) => return Probed::Answered(Err(format!("creating {key}: {error}"))),
     };
-    let again = bucket.put(&key, bytes::Bytes::from_static(b"again"), PutMode::Create).await;
+    // No backend makes this ETag; GCS's generation 0 is no object's.
+    let other =
+        Version { e_tag: Some("\"cladefs-probe\"".to_owned()), version: Some("0".to_owned()) };
+    // Run the two negative conditional-write checks concurrently (board 16544): on a compliant
+    // backend neither mutates the probe object, cutting a serial PUT RTT off startup probing.
+    let (again, stale) = futures::future::join(
+        bucket.put(&key, bytes::Bytes::from_static(b"again"), PutMode::Create),
+        bucket.put(&key, bytes::Bytes::from_static(b"stale"), PutMode::Update(other)),
+    )
+    .await;
     if let Some(failed) = failed(&again) {
         return failed;
     }
     if again != Err(Error::AlreadyExists) {
         return refused("a create where an object is", &again);
     }
-    // No backend makes this ETag; GCS's generation 0 is no object's.
-    let other =
-        Version { e_tag: Some("\"cladefs-probe\"".to_owned()), version: Some("0".to_owned()) };
-    let stale = bucket.put(&key, bytes::Bytes::from_static(b"stale"), PutMode::Update(other)).await;
     if let Some(failed) = failed(&stale) {
         return failed;
     }

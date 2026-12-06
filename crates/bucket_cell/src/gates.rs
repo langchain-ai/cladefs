@@ -287,7 +287,8 @@ pub async fn load_once_or_empty(
 
 /// `bucket`'s [`layout::FORMATS`], asked for once, decoded: `None` if it has none.
 #[cfg(feature = "full")]
-async fn get_once(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
+/// Single-shot read of [`layout::FORMATS`] without retrying `Unavailable` (board 16544).
+pub async fn get_once(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
     match bucket.get(layout::FORMATS).await {
         Ok(object) => Ok(Some(Gates::decode(&object.bytes)?)),
         Err(bucket::Error::NotFound) => Ok(None),

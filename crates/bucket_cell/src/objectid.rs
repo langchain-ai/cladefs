@@ -126,6 +126,24 @@ mod alloc {
             }
         }
 
+        /// Seeds the already-validated `(bucket_number, storage_gate)` learned during daemon boot
+        /// so `warm()` and `next()` do not re-read `formats`, `identity`, and `buckets` (board
+        /// 16544).
+        pub fn seed_number_and_storage(&self, number: u16, storage: u32) {
+            if !identity::given(number) {
+                return;
+            }
+            let mut guard = self.number.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some((number, storage));
+            }
+        }
+
+        /// Returns the bucket number cached in this allocator, if already learned (board 16544).
+        pub fn cached_number(&self) -> Option<u16> {
+            self.number.lock().unwrap().map(|(number, _)| number)
+        }
+
         /// Ensures this allocator holds an ID block with at least one unused ID without consuming
         /// one (board 15702).
         pub async fn warm(&self, bucket: &impl Bucket) -> Result<(), Error> {
@@ -167,7 +185,7 @@ mod alloc {
             }
         }
 
-        fn has_room(&self) -> bool {
+        pub(crate) fn has_room(&self) -> bool {
             self.block.lock().unwrap().is_some_and(|(_, next)| next < ID_BLOCK)
         }
 
@@ -180,9 +198,8 @@ mod alloc {
                 return Ok(pair);
             }
             let details = identity::Details::default();
-            let number = identity::format(bucket, &details).await?.number;
-            let gates = crate::gates::ensure_formatted(bucket).await?;
-            let pair = (number, gates.storage);
+            let (identity, gates) = identity::format_with_gates(bucket, &details).await?;
+            let pair = (identity.number, gates.storage);
             *self.number.lock().unwrap() = Some(pair);
             Ok(pair)
         }

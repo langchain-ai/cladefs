@@ -68,6 +68,10 @@ impl Daemon {
         let headroom = Some(cladefs::cladefsd::governor::DiskHeadroom::Bytes(64 << 20));
         let disk_cfg = cladefs::cladefsd::disk::DiskConfig { headroom, fixed: None };
         inner.start_disk_governor(disk_cfg).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Warm an already-formatted home bucket before advertising readiness so a fresh daemon's
+        // first RPC pays none of the one-time bucket setup (board 16544).
+        runtime.block_on(inner.warm_home_bucket());
         let (vms, control) = (dir.join("vms.sock"), dir.join("control.sock"));
         let listener = UnixListener::bind(&vms).unwrap();
         let serving = Arc::clone(&inner);
@@ -77,7 +81,6 @@ impl Daemon {
         std::fs::create_dir(&tenants).unwrap();
         let controlling = Arc::clone(&inner);
         std::thread::spawn(move || controlling.serve_control(listener, tenants));
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let client = runtime.block_on(connect(&control)).unwrap();
         Self { inner, vms, client, runtime }
     }

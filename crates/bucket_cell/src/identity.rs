@@ -258,6 +258,17 @@ async fn registry_versioned(
 /// identity, written first, landed first) is made to record the identity's.
 #[cfg(feature = "full")]
 pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity, Error> {
+    format_with_gates(bucket, details).await.map(|(identity, _)| identity)
+}
+
+/// Like [`format`], also returning the validated [`crate::gates::Gates`] read or created during
+/// formatting so callers such as `objectid::Allocator` avoid a redundant `formats` GET (board
+/// 16544).
+#[cfg(feature = "full")]
+pub(crate) async fn format_with_gates(
+    bucket: &impl Bucket,
+    details: &Details,
+) -> Result<(Identity, crate::gates::Gates), Error> {
     // Its gates made, or found to be ones this build reads: encode identity and registry at the
     // bucket's own gate version rather than the CLI handle's default (board 15048, review 241
     // finding 1244).
@@ -286,7 +297,7 @@ pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity,
     if identity.number == ROOT {
         follow(bucket, identity, details, write_format).await?;
     }
-    Ok(identity)
+    Ok((identity, gates))
 }
 
 /// The most [`format`]'s BUGGIFY site holds its identity back.

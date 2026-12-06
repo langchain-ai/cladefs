@@ -438,10 +438,6 @@ pub(crate) struct Refresher {
     /// before reporting `NOT_FOUND` (even if the priority queue overflowed; review 790 #4713).
     retired_probe_pass: AtomicU64,
     retired_probe_absent_gen: Mutex<super::Bounded<Arc<str>, u64>>,
-    /// Per-digest baseline pass carried across bounded retries of large multi-pack batches whose
-    /// retired historical packs exceeded a single RPC's probe budget (review 799 #4757). Leaf
-    /// lock.
-    retired_scan_baseline: Mutex<super::Bounded<Digest, (u64, Instant)>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -469,7 +465,6 @@ impl Refresher {
                 EVICTED_PROGRESS_LIMIT,
                 |_| 1,
             )),
-            retired_scan_baseline: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -572,24 +567,6 @@ impl Refresher {
             .unwrap()
             .peek(&Arc::<str>::from(key))
             .is_some_and(|&pass| pass > since_pass)
-    }
-
-    pub(crate) fn retired_baseline(&self, digest: &Digest, fallback: u64) -> u64 {
-        const TTL: Duration = Duration::from_secs(30);
-        self.retired_scan_baseline
-            .lock()
-            .unwrap()
-            .peek(digest)
-            .filter(|(_, at)| at.elapsed() < TTL)
-            .map_or(fallback, |&(pass, _)| pass)
-    }
-
-    pub(crate) fn save_retired_baseline(&self, digest: Digest, pass: u64) {
-        self.retired_scan_baseline.lock().unwrap().insert(digest, (pass, Instant::now()));
-    }
-
-    pub(crate) fn clear_retired_baseline(&self, digest: &Digest) {
-        self.retired_scan_baseline.lock().unwrap().remove(digest);
     }
 
     /// Whether `digest` still has unfinished resumable `lookup_evicted` progress so a subsequent

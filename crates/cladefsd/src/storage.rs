@@ -52,6 +52,21 @@ pub(crate) fn daemon_bucket_on(daemon: &Arc<Daemon>) -> Result<Arc<RoutedBucket>
         .clone())
 }
 
+/// cladefs: installs an already-opened and validated home bucket handle on `daemon` (board 16544)
+/// and starts its stats watcher once, returning the canonical handle.
+pub(crate) fn install_daemon_bucket_on(
+    daemon: &Arc<Daemon>,
+    bucket: Arc<RoutedBucket>,
+) -> Arc<RoutedBucket> {
+    daemon
+        .bucket
+        .get_or_init(|| {
+            crate::telemetry::watch_stats(Arc::downgrade(daemon), Arc::downgrade(&bucket));
+            bucket
+        })
+        .clone()
+}
+
 /// Whether the cells opened upload only when something waits for an upload
 /// ([`uploads_when_asked`]).
 #[cfg(test)]

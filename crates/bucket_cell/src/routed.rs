@@ -364,14 +364,54 @@ impl RoutedBucket<ObjectBucket> {
         all
     }
 
+    /// Seeds the home bucket's validated `(number, storage_gate)` learned during daemon boot so
+    /// routing (`own_number`) and object-ID allocation (`warm_objectid` / `new_objectid`) avoid
+    /// redundant `identity`, `formats`, and `buckets` GETs (board 16544).
+    pub fn seed_home_metadata(&self, number: u16, storage: u32) {
+        if crate::identity::given(number)
+            && let Some(route) = &self.route
+        {
+            let mut home = route.home.lock().unwrap();
+            if home.is_none() {
+                *home = Some(number);
+            }
+        }
+        self.home.seed_objectid_metadata(number, storage);
+    }
+
     /// Allocates a new cell ID from the home bucket's allocator.
     pub async fn new_objectid(&self) -> Result<u64, crate::Error> {
-        self.home.new_objectid().await
+        let id = self.home.new_objectid().await?;
+        if let Some(number) = self.home.cached_objectid_number()
+            && let Some(route) = &self.route
+        {
+            let mut home = route.home.lock().unwrap();
+            if home.is_none() {
+                *home = Some(number);
+            }
+        }
+        Ok(id)
     }
 
     /// Pre-warms the home bucket's object-ID allocator block without consuming an ID (board 15702).
     pub async fn warm_objectid(&self) -> Result<(), crate::Error> {
-        self.home.warm_objectid().await
+        self.home.warm_objectid().await?;
+        if let Some(number) = self.home.cached_objectid_number()
+            && let Some(route) = &self.route
+        {
+            let mut home = route.home.lock().unwrap();
+            if home.is_none() {
+                *home = Some(number);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this bucket handle's home identity, probe, and object-ID block are already warm
+    /// (board 16544).
+    pub fn is_warm(&self) -> bool {
+        self.home.is_warm()
+            && self.route.as_ref().is_none_or(|route| route.home.lock().unwrap().is_some())
     }
 
     /// Checks conditional write support on the home bucket.

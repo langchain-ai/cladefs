@@ -94,7 +94,14 @@ pub(super) async fn boot_embedded(
     // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
-    let home_entry = load_home_bucket_metadata(daemon).await?;
+    let (home_entry, warm_bucket) = load_home_bucket_metadata(daemon).await?;
+    // Start home bucket conditional-write probing and initial object-ID allocation concurrently
+    // with local disk / cache / peer startup, then await completion before serving control or VM
+    // RPCs so the first request pays none of this setup (board 16544).
+    #[cfg(not(madsim))]
+    let mut warm_task = warm_bucket.map(|bucket| start_bucket_warm(daemon, bucket));
+    #[cfg(madsim)]
+    let _ = warm_bucket;
     cladefs_core::bucket::initialize_kms_on(&daemon.host, home_entry.as_ref())
         .map_err(anyhow::Error::msg)?;
 
@@ -194,6 +201,13 @@ pub(super) async fn boot_embedded(
     // calls of peers name, and before the control API serves its calls.
     crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
 
+    // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
+    // serving the first control / VM RPC (board 16544).
+    #[cfg(not(madsim))]
+    if let Some(task) = warm_task.take() {
+        task.finish().await;
+    }
+
     if let Some(control) = &config.daemon.control_socket {
         let tenants = match &config.daemon.tenants_dir {
             Some(dir) => dir.clone(),
@@ -240,19 +254,48 @@ pub(super) async fn boot_embedded(
 }
 
 /// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
-/// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) so
-/// boot can enforce its pinned KMS (board 15645).
+/// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) plus
+/// the validated bucket handle when ready for startup probe + object-ID warm-up (boards 15645,
+/// 16544).
 async fn load_home_bucket_metadata(
     daemon: &Arc<Daemon>,
-) -> anyhow::Result<Option<bucket_cell::identity::Entry>> {
-    let home_bucket = crate::storage::daemon_bucket_on(daemon)
-        .map_err(|errno| anyhow::anyhow!("opening home bucket for format gates: {errno}"))?;
-    let found = bucket_cell::gates::format_for_host(
-        &*home_bucket.own(),
-        daemon.host.bucket_host().ratchet(),
+) -> anyhow::Result<(
+    Option<bucket_cell::identity::Entry>,
+    Option<Arc<bucket_cell::object_bucket::RoutedBucket>>,
+)> {
+    let host_cfg = cladefs_core::bucket::Host::from_host(&daemon.host)
+        .map_err(|err| anyhow::anyhow!("resolving home bucket config: {err}"))?;
+    let home_bucket =
+        cladefs_core::host_cell::open_home_bucket_handle_on(&daemon.host, &host_cfg.bucket)
+            .map_err(|err| anyhow::anyhow!("opening home bucket for format gates: {err:#}"))?;
+    // Fetch `formats`, `identity`, and `buckets` concurrently in one wave instead of serially
+    // (board 16544), falling back to `format_for_host` when `formats` is absent (empty or
+    // pre-ratchet bucket).
+    let (formats_res, identity_res, registry_res) = futures::future::join3(
+        bucket_cell::gates::get(&*home_bucket.own()),
+        bucket_cell::identity::get(&*home_bucket.own()),
+        bucket_cell::identity::registry(&*home_bucket.own()),
     )
-    .await
-    .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
+    .await;
+    let found = match formats_res
+        .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?
+    {
+        Some(gates) => {
+            daemon
+                .host
+                .bucket_host()
+                .ratchet()
+                .load(gates)
+                .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
+            Some(gates)
+        }
+        None => bucket_cell::gates::format_for_host(
+            &*home_bucket.own(),
+            daemon.host.bucket_host().ratchet(),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?,
+    };
     let gates = daemon.host.bucket_host().ratchet().snapshot();
     // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
     // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
@@ -260,9 +303,12 @@ async fn load_home_bucket_metadata(
     if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
         bucket_ratchet.load(gates)?;
     }
-    if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
-        cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
-    }
+    let home_bucket = cladefs_core::host_cell::install_home_bucket_on(
+        &daemon.host,
+        &host_cfg.bucket,
+        home_bucket,
+    );
+    let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
     if found.is_some() {
         log::info!(
             "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
@@ -287,17 +333,15 @@ async fn load_home_bucket_metadata(
     // 16149), so neither a crash nor a host formatting beside this boot leaves a root's identity
     // without its registry; a registry with no identity is a formatting's, under way or cut short,
     // whose KMS pin this host holds to as it would the identity's entry.
-    let identity = bucket_cell::identity::get(&*home_bucket.own())
-        .await
-        .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
-    let registry = bucket_cell::identity::registry(&*home_bucket.own())
-        .await
-        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
+    let identity =
+        identity_res.map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
+    let registry =
+        registry_res.map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
     let identity = match (identity, &registry) {
         (Some(identity), _) => identity,
-        (None, None) => return Ok(None),
+        (None, None) => return Ok((None, None)),
         (None, Some(found)) => match bucket_cell::identity::formatting(found) {
-            Some(entry) => return Ok(Some(entry.clone())),
+            Some(entry) => return Ok((Some(entry.clone()), None)),
             // A registry of more buckets than the root, read after the identity was found missing:
             // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
             // again is verified against it below; still none is no bucket to boot on.
@@ -341,31 +385,59 @@ async fn load_home_bucket_metadata(
             identity.number
         )
     })?;
+    // Seed the validated home bucket number and storage gate into the routing and object-ID
+    // caches so startup warm-up and the first RPC never re-read `formats`, `identity`, or
+    // `buckets` (board 16544).
+    home_bucket.seed_home_metadata(identity.number, gates.storage);
     // Only pre-warm once the home bucket already carries validated `formats`, `identity`, and
     // `buckets` registry metadata so boot never writes `probes/` or `objectids/` into an
     // unformatted empty or pre-ratchet bucket (board 15702).
-    if has_formats {
-        #[cfg(not(madsim))]
-        spawn_bucket_warm(daemon);
-    }
-    Ok(Some(entry.clone()))
+    let warm_bucket = has_formats.then_some(home_bucket);
+    Ok((Some(entry.clone()), warm_bucket))
 }
 
-/// Best-effort background warm-up of the home bucket's conditional-write probe and initial
-/// object-ID allocator block at daemon boot so the first `ForkCell` / `CreateCell` does not pay
-/// one-time bucket initialization RTTs on its critical path (board 15702). Both `probed()` and
-/// `warm_objectid()` coalesce in flight with foreground callers.
+/// Handle to the startup home-bucket warm-up task (`probed` + `warm_objectid`), cancelling it on
+/// drop if `boot_embedded` returns early with an error before serving (board 16544).
 #[cfg(not(madsim))]
-fn spawn_bucket_warm(daemon: &Arc<Daemon>) {
-    let Ok(bucket) = crate::storage::daemon_bucket_on(daemon) else {
-        return;
-    };
+struct BucketWarmTask {
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(not(madsim))]
+impl BucketWarmTask {
+    async fn finish(mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+        let _ = self.cancel.take();
+    }
+}
+
+#[cfg(not(madsim))]
+impl Drop for BucketWarmTask {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+/// Starts home bucket conditional-write probing and initial object-ID block allocation
+/// concurrently during daemon boot so it overlaps with local disk/cache setup and finishes before
+/// the daemon accepts its first RPC (boards 15702, 16544).
+#[cfg(not(madsim))]
+fn start_bucket_warm(
+    daemon: &Arc<Daemon>,
+    bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+) -> BucketWarmTask {
     let mut draining = daemon.draining.subscribe();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     if *draining.borrow() {
-        return;
+        return BucketWarmTask { cancel: None, handle: None };
     }
     let work = daemon.cleanup_work.track();
-    drop(daemon.spawn(async move {
+    let handle = daemon.spawn(async move {
         let _work = work;
         let warm = async {
             let (probed, ids) = futures::future::join(
@@ -374,17 +446,87 @@ fn spawn_bucket_warm(daemon: &Arc<Daemon>) {
             )
             .await;
             if let Err(err) = probed {
-                log::debug!("cladefsd: background bucket probe deferred: {err}");
+                log::debug!("cladefsd: startup bucket probe deferred: {err}");
             }
             if let Err(err) = ids {
-                log::debug!("cladefsd: background objectid warm deferred: {err}");
+                log::debug!("cladefsd: startup objectid warm deferred: {err}");
             }
         };
         tokio::select! {
             _ = warm => {}
             _ = draining.wait_for(|&d| d) => {}
+            _ = cancel_rx => {}
         }
-    }));
+    });
+    BucketWarmTask { cancel: Some(cancel_tx), handle: Some(handle) }
+}
+
+/// Best-effort home-bucket warm-up for embedded/test daemons that serve the control API directly
+/// without calling `boot_embedded` (board 16544): uses single-shot reads of `formats`, `identity`,
+/// and `buckets` concurrently; if the home bucket is already formatted and reachable, installs
+/// its gates, seeds routing/allocator metadata, and awaits `probed()` + `warm_objectid()`
+/// concurrently before the daemon serves its first RPC. Leaves empty, pre-ratchet, or unreachable
+/// buckets untouched.
+#[cfg(not(madsim))]
+pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
+    let Ok(host_cfg) = cladefs_core::bucket::Host::from_host(&daemon.host) else {
+        return;
+    };
+    let Ok(home_bucket) =
+        cladefs_core::host_cell::open_home_bucket_handle_on(&daemon.host, &host_cfg.bucket)
+    else {
+        return;
+    };
+    if home_bucket.is_warm()
+        && cladefs_core::host_cell::has_loaded_gates_on(&daemon.host, &host_cfg.bucket)
+    {
+        let _ = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
+        return;
+    }
+    let (formats_res, identity_res, registry_res) = futures::future::join3(
+        bucket_cell::gates::get_once(&*home_bucket.own()),
+        bucket_cell::identity::get_once(&*home_bucket.own()),
+        bucket_cell::identity::registry_once(&*home_bucket.own()),
+    )
+    .await;
+    let (Ok(Some(gates)), Ok(Some(identity)), Ok(Some(registry))) =
+        (formats_res, identity_res, registry_res)
+    else {
+        return;
+    };
+    let Some(entry) = registry.bucket(identity.number) else {
+        return;
+    };
+    if bucket_cell::identity::verified(entry, Some(identity)).is_err() {
+        return;
+    }
+    if daemon.host.bucket_host().ratchet().load(gates).is_err() {
+        return;
+    }
+    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
+    if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref())
+        && bucket_ratchet.load(gates).is_err()
+    {
+        return;
+    }
+    let home_bucket = cladefs_core::host_cell::install_home_bucket_on(
+        &daemon.host,
+        &host_cfg.bucket,
+        home_bucket,
+    );
+    let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
+    home_bucket.seed_home_metadata(identity.number, gates.storage);
+    let (probed, ids) = futures::future::join(
+        home_bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
+        home_bucket.warm_objectid(),
+    )
+    .await;
+    if let Err(err) = probed {
+        log::debug!("cladefsd: home bucket probe warm deferred: {err}");
+    }
+    if let Err(err) = ids {
+        log::debug!("cladefsd: home bucket objectid warm deferred: {err}");
+    }
 }
 
 /// cladefs: what serves at `address`: a TCP listener bound there; under madsim, the address itself,
@@ -615,6 +757,77 @@ mod tests {
         assert!(
             !control_sock.exists(),
             "control socket must not be bound before peer preparation succeeds"
+        );
+        daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
+
+    /// Board 16544: booting a fresh daemon against an already-formatted home bucket reads
+    /// `formats`, `identity`, and `buckets` once each (no redundant reads) and completes
+    /// conditional-write probing + initial object-ID allocation before `boot_embedded` returns so
+    /// the first RPC pays zero bucket setup requests.
+    #[cfg(not(madsim))]
+    #[test]
+    fn boot_warms_formatted_home_bucket_with_no_redundant_metadata_reads() {
+        use bucket_cell::object_bucket::{ObjectBucket, Request};
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_dir = dir.path().join("disk");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let key_path = dir.path().join("master.key");
+        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        // Pre-format the bucket as a real cluster bucket before booting the fresh daemon.
+        let formatter = ObjectBucket::new(store.clone(), "");
+        futures::executor::block_on(bucket_cell::identity::format(
+            &formatter,
+            &bucket_cell::identity::Details::default(),
+        ))
+        .unwrap();
+
+        let url = "memory:///boot-16544-warm";
+        let daemon = Daemon::new();
+        let fresh_bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
+        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, fresh_bucket.clone());
+
+        let mut config = cladefs_config::Config::default();
+        config.bucket.url = Some(url.to_owned());
+        config.daemon.token = Some(1);
+        config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+        config.disk.part_cache = false;
+        config.kms.master_key_file = Some(key_path);
+        config.disks.push(cladefs_config::DiskEntryConfig {
+            id: Some("disk-0".to_owned()),
+            path: disk_dir,
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_config::PlacementSpec::default(),
+        });
+
+        daemon.block_on(boot_embedded(&daemon, config)).expect("boot_embedded succeeds");
+        let after_boot = fresh_bucket.stats();
+        assert_eq!(
+            after_boot.requests(Request::Get),
+            3,
+            "boot must read formats, identity, and buckets once each (no duplicates)"
+        );
+        assert!(
+            fresh_bucket.is_warm(),
+            "home bucket must be probed and object-ID warmed before boot_embedded returns"
+        );
+
+        // Subsequent first-RPC setup calls (`probed`, `new_objectid`) must issue zero bucket requests.
+        daemon.block_on(async {
+            fresh_bucket.probed(42).await.unwrap();
+            let id = fresh_bucket.new_objectid().await.unwrap();
+            assert_ne!(id, 0);
+        });
+        assert_eq!(
+            fresh_bucket.stats(),
+            after_boot,
+            "first RPC after boot must pay zero bucket setup requests"
         );
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
     }

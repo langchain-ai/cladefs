@@ -29,19 +29,36 @@ pub async fn of(bucket: &impl Bucket, cell: CellId) -> Result<Vec<u64>, Refused>
 /// The objects of `cell`'s checkpoints, of both layouts its `paths` give its epochs: format 38's
 /// flat `checkpoints/` for epochs before [`Paths::from`], and each later epoch's `ckpt/`; sorted by
 /// their epochs, then their segments.
+///
+/// cladefs (board 16540): a checkpoint for an earlier epoch's segment may be written under a later
+/// epoch (`epoch >= head.epoch_of(segment)`), so fallback recovery lists every per-epoch `ckpt/`
+/// prefix; listing them concurrently avoids serial per-epoch RTTs (live forks bypass this path
+/// entirely via `CheckpointHint::State`).
 pub async fn checkpoints(
     bucket: &impl Bucket,
     cell: CellId,
     paths: Paths,
 ) -> Result<Vec<Meta>, Refused> {
+    use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+
     let mut listed = Vec::new();
     if paths.from > Paths::NEW.from {
         listed = bucket::list(bucket, &layout::flat::checkpoints(cell)).await?;
     }
     if paths != Paths::FLAT {
-        for epoch in of(bucket, cell).await?.into_iter().filter(|&epoch| paths.per_epoch(epoch)) {
-            let path = format!("{}{}", Paths::epoch(cell, epoch), layout::CHECKPOINTS);
-            listed.extend(bucket::list(bucket, &path).await?);
+        let prefixes: Vec<String> = of(bucket, cell)
+            .await?
+            .into_iter()
+            .filter(|&epoch| paths.per_epoch(epoch))
+            .map(|epoch| format!("{}{}", Paths::epoch(cell, epoch), layout::CHECKPOINTS))
+            .collect();
+        let pages: Vec<Vec<Meta>> = stream::iter(prefixes)
+            .map(|path| async move { bucket::list(bucket, &path).await })
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+        for page in pages {
+            listed.extend(page);
         }
     }
     Ok(sorted(listed, |kind| match kind {

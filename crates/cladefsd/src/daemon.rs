@@ -509,6 +509,14 @@ impl Daemon {
         crate::boot::boot_embedded(self, config).await
     }
 
+    /// cladefs: best-effort startup warm-up of an already-formatted home bucket (gates, identity,
+    /// conditional-write probe, and initial object-ID block) for embedded/test daemons that serve
+    /// the control API directly without calling [`Self::boot_embedded`] (board 16544).
+    #[cfg(not(madsim))]
+    pub async fn warm_home_bucket(self: &Arc<Self>) {
+        crate::boot::warm_home_bucket_if_formatted(self).await;
+    }
+
     /// cladefs: a connection of this process's own to the daemon, of its default tenant, served
     /// as a VM process's is: an end of an anonymous socket pair, which a
     /// [`crate::DaemonConnection`] opens a cell over (board 13471).

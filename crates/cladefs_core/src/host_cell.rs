@@ -412,6 +412,45 @@ fn bucket_opened_in(
     }
 }
 
+/// cladefs: returns `host`'s cached home bucket at `url`, or opens a fresh handle wired to
+/// `host`'s home [`formats::Ratchet`] WITHOUT running a synchronous `formats` probe or inserting
+/// it into `host`'s bucket map yet (board 16544): daemon boot uses this to fetch `formats`,
+/// `identity`, and `buckets` concurrently in one async wave before registering the validated
+/// handle via [`install_home_bucket_on`].
+pub fn open_home_bucket_handle_on(
+    host: &crate::Host,
+    url: &str,
+) -> anyhow::Result<Arc<RoutedBucket>> {
+    let state = host.host_cells();
+    if let Some(bucket) = state.buckets.lock().unwrap().buckets.get(url) {
+        return Ok(bucket.clone());
+    }
+    let resolve = state.registered();
+    let bucket =
+        resolve.open_url(url).map_err(anyhow::Error::msg)?.with_ratchet(state.ratchet.clone());
+    Ok(Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone())))
+}
+
+/// cladefs: registers `bucket` as `host`'s home bucket at `url` and marks its format gates loaded
+/// atomically under `state.buckets` (board 16544), returning the canonical handle if another caller
+/// inserted one first.
+pub fn install_home_bucket_on(
+    host: &crate::Host,
+    url: &str,
+    bucket: Arc<RoutedBucket>,
+) -> Arc<RoutedBucket> {
+    let mut guard = host.host_cells().buckets.lock().unwrap();
+    let installed = guard.buckets.entry(url.to_owned()).or_insert(bucket).clone();
+    guard.home_gates_initialized = true;
+    guard.gates_loaded.insert(url.to_owned());
+    installed
+}
+
+/// cladefs: whether `url` already has its format gates loaded on `host` (board 16544).
+pub fn has_loaded_gates_on(host: &crate::Host, url: &str) -> bool {
+    host.host_cells().buckets.lock().unwrap().gates_loaded.contains(url)
+}
+
 /// cladefs: marks `url` (the host's home bucket) as having its format gates loaded into
 /// `host.bucket_host().ratchet()` by daemon boot (`cladefsd::boot::load_format_gates`), so later
 /// opens on `url` (including during bucket outages in regional simulations) reuse the already

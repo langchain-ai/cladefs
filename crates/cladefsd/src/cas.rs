@@ -1282,6 +1282,21 @@ pub(crate) struct ConfirmOutcome {
     pub(crate) verified_direct: bool,
 }
 
+/// Tracks digests whose cached remote coordinate was retired, quarantined, or stripped by
+/// replacement and have not yet completed an error-free alternate-pack recovery, paired with a
+/// monotonic generation so concurrent quarantines cannot be erased by earlier scans (boards 16481,
+/// 16607).
+struct PendingAlternateLookup {
+    next_gen: u64,
+    digests: Bounded<Digest, u64>,
+}
+
+impl PendingAlternateLookup {
+    fn new(limit: u64) -> Self {
+        Self { next_gen: 0, digests: Bounded::new(limit, |_| 1) }
+    }
+}
+
 /// The daemon's CAS. See the module docs.
 pub(crate) struct Cas {
     /// Itself, for the work it spawns.
@@ -1311,9 +1326,10 @@ pub(crate) struct Cas {
     not_found_retire_gen: AtomicU64,
     /// Digests (`(Sha, size)`) whose cached remote coordinate was retired, quarantined, or
     /// stripped by replacement and have not yet completed an error-free alternate-pack
-    /// `lookup_evicted` scan (board 16481, review 787 #4689, review 790 #4715/#4716). Leaf lock:
-    /// acquire only outside `index`/retirement locks.
-    pending_alternate_lookup: Mutex<Bounded<Digest, ()>>,
+    /// `lookup_evicted` scan (board 16481, review 787 #4689, review 790 #4715/#4716, board 16607).
+    /// Strict leaf lock: acquired last under `index -> ... -> conflict_quarantined_packs ->
+    /// uploads.progress -> pending_alternate_lookup` or standalone, never held across `.await`.
+    pending_alternate_lookup: Mutex<PendingAlternateLookup>,
     /// Pack keys whose bucket object was replaced by a different valid pack: maps `pack_key` to
     /// either the replacement table's allowed `(sha, stored)` coordinates (`Exact`) or a compact
     /// `RejectAll` marker when the table exceeds the exact-entry budget so a single large legal
@@ -1593,7 +1609,7 @@ impl Cas {
             retired: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             not_found_retire_gen: AtomicU64::new(0),
-            pending_alternate_lookup: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
+            pending_alternate_lookup: Mutex::new(PendingAlternateLookup::new(RETIRED_LIMIT)),
             replaced_packs: Mutex::new(ReplacedPacks::new()),
             pending_reconcile_packs: Mutex::new(pending_reconcile_packs),
             conflict_quarantined_packs: Mutex::new(ConflictQuarantine::default()),
@@ -2072,8 +2088,8 @@ impl Cas {
                         &mut stripped,
                     )
                     .0;
-                drop((quarantined, pending, replaced, retired_packs, retired, index));
                 self.mark_pending_alternate_lookup(stripped);
+                drop((quarantined, pending, replaced, retired_packs, retired, index));
                 !exact
             } else if replaced_reject_all {
                 pending.remove(pack_key.as_ref());
@@ -2162,27 +2178,40 @@ impl Cas {
             .is_some_and(|info| !info.corrupt_object)
     }
 
+    fn pending_alternate_lookup_gen(&self) -> u64 {
+        self.pending_alternate_lookup.lock().unwrap().next_gen
+    }
+
     fn mark_pending_alternate_lookup(&self, digests: impl IntoIterator<Item = Digest>) {
         let mut iter = digests.into_iter().peekable();
         if iter.peek().is_none() {
             return;
         }
         let mut pending = self.pending_alternate_lookup.lock().unwrap();
+        pending.next_gen = pending.next_gen.saturating_add(1);
+        let mark_gen = pending.next_gen;
         for digest in iter {
-            pending.insert(digest, ());
+            pending.digests.insert(digest, mark_gen);
         }
     }
 
     fn clear_pending_alternate_lookup(&self, digest: &Digest) {
-        self.pending_alternate_lookup.lock().unwrap().remove(digest);
+        self.pending_alternate_lookup.lock().unwrap().digests.remove(digest);
+    }
+
+    fn clear_pending_alternate_lookup_if_before(&self, digest: &Digest, before_gen: u64) {
+        let mut pending = self.pending_alternate_lookup.lock().unwrap();
+        if pending.digests.peek(digest).is_some_and(|&mark_gen| mark_gen <= before_gen) {
+            pending.digests.remove(digest);
+        }
     }
 
     fn pending_alternate_lookup_overflowed(&self) -> bool {
-        self.pending_alternate_lookup.lock().unwrap().evictions() > 0
+        self.pending_alternate_lookup.lock().unwrap().digests.evictions() > 0
     }
 
     fn needs_alternate_lookup(&self, digest: &Digest) -> bool {
-        self.pending_alternate_lookup.lock().unwrap().peek(digest).is_some()
+        self.pending_alternate_lookup.lock().unwrap().digests.peek(digest).is_some()
             || self.refresher.has_evicted_progress_for(digest)
     }
 
@@ -2309,7 +2338,7 @@ impl Cas {
         info: RetiredPack,
     ) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
-        let affected = {
+        {
             let index = self.index.lock().unwrap();
             let mut retired_packs = self.retired_packs.lock().unwrap();
             let mut replaced_packs = self.replaced_packs.lock().unwrap();
@@ -2340,9 +2369,8 @@ impl Cas {
             if !info.corrupt_object {
                 self.not_found_retire_gen.fetch_add(1, Ordering::Release);
             }
-            affected
-        };
-        self.mark_pending_alternate_lookup(affected);
+            self.mark_pending_alternate_lookup(affected);
+        }
         self.refresher.uncertify_pack(pack_key);
         true
     }
@@ -2356,33 +2384,31 @@ impl Cas {
     /// permanently inserting them into `retired`), and strips queued/waiting action outputs
     /// referencing `pack_key` (board 16174, review 626 #3957, review 645 #4047/#4048).
     pub(crate) fn quarantine_pack(&self, pack_key: &Arc<str>) -> u64 {
-        let (q_gen, stripped) = {
-            let mut index = self.index.lock().unwrap();
-            let _retired_packs = self.retired_packs.lock().unwrap();
-            let _replaced_packs = self.replaced_packs.lock().unwrap();
-            let q_gen = {
-                let mut pending = self.pending_reconcile_packs.lock().unwrap();
-                let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-                let q_gen = quarantined.bump_pack(pack_key);
-                pending.insert(Arc::clone(pack_key));
-                quarantined.keys.insert(Arc::clone(pack_key), q_gen);
-                q_gen
-            };
-            let affected = index.shas_for_pack(pack_key);
-            let mut stripped: Vec<Digest> = Vec::new();
-            for sha in affected {
-                index.edit(&sha, |entry| {
-                    if let Some(old) = entry.take_remote_if(|r| r.key == *pack_key) {
-                        stripped.push(Digest { sha, size: old.stored.raw_len });
-                    }
-                    entry.hinted.take_if(|r| r.key == *pack_key);
-                });
-            }
-            self.uploads.retire_pack(pack_key);
-            (q_gen, stripped)
+        let mut index = self.index.lock().unwrap();
+        let _retired_packs = self.retired_packs.lock().unwrap();
+        let _replaced_packs = self.replaced_packs.lock().unwrap();
+        let q_gen = {
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let q_gen = quarantined.bump_pack(pack_key);
+            pending.insert(Arc::clone(pack_key));
+            quarantined.keys.insert(Arc::clone(pack_key), q_gen);
+            q_gen
         };
-        // Preserve duplicate-pack recovery eligibility when quarantine strips `entry.remote`
-        // before a subsequent replacement or retirement enumerates `pack_shas` (review 790 #4715).
+        let affected = index.shas_for_pack(pack_key);
+        let mut stripped: Vec<Digest> = Vec::new();
+        for sha in affected {
+            index.edit(&sha, |entry| {
+                if let Some(old) = entry.take_remote_if(|r| r.key == *pack_key) {
+                    stripped.push(Digest { sha, size: old.stored.raw_len });
+                }
+                entry.hinted.take_if(|r| r.key == *pack_key);
+            });
+        }
+        self.uploads.retire_pack(pack_key);
+        // Preserve duplicate-pack recovery eligibility atomically under `index` before
+        // releasing the lock so a concurrent GET confirmation cannot erase this marker
+        // (review 790 #4715, board 16607).
         self.mark_pending_alternate_lookup(stripped);
         q_gen
     }
@@ -2470,7 +2496,7 @@ impl Cas {
                     return None;
                 }
             }
-            self.apply_replacement_locked(
+            let res = self.apply_replacement_locked(
                 pack_key,
                 replacement,
                 live_pack_verified,
@@ -2482,9 +2508,10 @@ impl Cas {
                 &mut quarantined,
                 &mut discovered,
                 &mut stripped,
-            )
+            );
+            self.mark_pending_alternate_lookup(stripped);
+            res
         };
-        self.mark_pending_alternate_lookup(stripped);
         if installed_exact {
             for (digest, remote) in discovered {
                 self.refresher.note_bucket_digest(digest);
@@ -3054,6 +3081,10 @@ impl Cas {
                     quarantined.bump_coord(sha, &remote);
                 }
                 self.uploads.confirm_output(&sha, &remote);
+                // Clear `pending_alternate_lookup` atomically under the same `index`/quarantine
+                // lock block as the positive index update so a concurrent `quarantine_pack`
+                // cannot have its newer marker erased after lock release (board 16607).
+                self.clear_pending_alternate_lookup(&digest);
                 ConfirmOutcome { confirmed: true, verified_direct: true }
             }
         };
@@ -3076,7 +3107,7 @@ impl Cas {
         seen_gen: u64,
     ) -> bool {
         bucket_cell::buggify::probe("cas_retire_pack");
-        let affected = {
+        {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
             let mut retired_packs = self.retired_packs.lock().unwrap();
@@ -3124,9 +3155,8 @@ impl Cas {
             self.uploads.retire_pack(pack_key);
             self.uploads.retire(sha, remote);
             self.not_found_retire_gen.fetch_add(1, Ordering::Release);
-            affected
-        };
-        self.mark_pending_alternate_lookup(affected);
+            self.mark_pending_alternate_lookup(affected);
+        }
         self.refresher.uncertify_pack(pack_key);
         true
     }
@@ -3160,11 +3190,11 @@ impl Cas {
             retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
             quarantined.bump_coord(*sha, remote);
             self.uploads.retire(sha, remote);
+            self.mark_pending_alternate_lookup(std::iter::once(Digest {
+                sha: *sha,
+                size: remote.stored.raw_len,
+            }));
         }
-        self.mark_pending_alternate_lookup(std::iter::once(Digest {
-            sha: *sha,
-            size: remote.stored.raw_len,
-        }));
         true
     }
 
@@ -3195,11 +3225,11 @@ impl Cas {
             // `index` -> `retired` -> `conflict_quarantined_packs` -> `progress` lock order (review
             // 527 finding 3395, board 15996, board 16259).
             self.uploads.retire(sha, remote);
+            self.mark_pending_alternate_lookup(std::iter::once(Digest {
+                sha: *sha,
+                size: remote.stored.raw_len,
+            }));
         }
-        self.mark_pending_alternate_lookup(std::iter::once(Digest {
-            sha: *sha,
-            size: remote.stored.raw_len,
-        }));
     }
 
     /// Forgets that `holder` holds the blob `sha`: it said it doesn't.
@@ -3667,7 +3697,10 @@ impl Cas {
                     entry.and_then(|entry| entry.local).filter(|local| local.own).map(|l| l.pack);
                 let remote = {
                     let retired_packs = self.retired_packs.lock().unwrap();
-                    entry.is_some_and(|entry| entry.live_remote(&retired_packs).is_some())
+                    // Only live-verified bucket coordinates authorize durable deduplication:
+                    // unverified manifest-only entries must never cause `PutBlob` to discard
+                    // supplied bytes (board 16453).
+                    entry.is_some_and(|entry| entry.live_verified_remote(&retired_packs).is_some())
                 };
                 // Deduplicate on `local.own` ONLY while that own pack is still dirty/pinned and
                 // scheduled to upload on `Flush`: an already-uploaded evictable `.up` pack whose
@@ -4184,23 +4217,16 @@ impl Cas {
                 .await;
             }
             let mut prioritized_retired: HashMap<Sha, Vec<Arc<str>>> = HashMap::new();
-            let mut digest_baselines: HashMap<Digest, u64> = HashMap::new();
+            let mut retired_baseline = 0u64;
             if discovery_err.is_none() && needs_discovery(&found, &unavailable) {
-                let now_pass = self.refresher.retired_probe_pass();
+                retired_baseline = self.refresher.retired_probe_pass();
                 prioritized_retired = self.collect_retired_pack_keys_for_digests(
                     (0..wanted.len())
                         .filter(|at| found[*at].is_none() && !unavailable.contains_key(at))
                         .map(|at| wanted[at]),
                 );
-                for (at, &digest) in wanted.iter().enumerate() {
-                    if found[at].is_none() && !unavailable.contains_key(&at) {
-                        digest_baselines
-                            .entry(digest)
-                            .or_insert_with(|| self.refresher.retired_baseline(&digest, now_pass));
-                    }
-                }
                 let loop_deadline = Instant::now() + remote::REFRESH_WAIT / 2;
-                let mut ran_once = false;
+                let mut passes = 0usize;
                 loop {
                     let mut unproved_keys: Vec<Arc<str>> = Vec::new();
                     let mut seen_keys: HashSet<Arc<str>> = HashSet::new();
@@ -4208,13 +4234,12 @@ impl Cas {
                         if found[at].is_some() || unavailable.contains_key(&at) {
                             continue;
                         }
-                        let base = digest_baselines.get(&digest).copied().unwrap_or(now_pass);
                         if let Some(keys) = prioritized_retired.get(&digest.sha) {
                             for key in keys {
                                 if self.is_pack_not_found_retired(key)
                                     && !self
                                         .refresher
-                                        .was_retired_pack_proved_absent_since(key, base)
+                                        .was_retired_pack_proved_absent_since(key, retired_baseline)
                                     && seen_keys.insert(Arc::clone(key))
                                 {
                                     unproved_keys.push(Arc::clone(key));
@@ -4222,7 +4247,7 @@ impl Cas {
                             }
                         }
                     }
-                    if ran_once && unproved_keys.is_empty() {
+                    if passes > 0 && unproved_keys.is_empty() {
                         break;
                     }
                     let unproved_before = unproved_keys.len();
@@ -4232,7 +4257,7 @@ impl Cas {
                     if let Err(err) = self.refresher.refresh_packs().await {
                         discovery_err.get_or_insert(err);
                     }
-                    ran_once = true;
+                    passes += 1;
                     let reads = self.authoritative_reads(wanted, &found, &unavailable);
                     self.read_bucket_batch(
                         wanted,
@@ -4255,13 +4280,12 @@ impl Cas {
                         if found[at].is_some() || unavailable.contains_key(&at) {
                             continue;
                         }
-                        let base = digest_baselines.get(&digest).copied().unwrap_or(now_pass);
                         if let Some(keys) = prioritized_retired.get(&digest.sha) {
                             for key in keys {
                                 if self.is_pack_not_found_retired(key)
                                     && !self
                                         .refresher
-                                        .was_retired_pack_proved_absent_since(key, base)
+                                        .was_retired_pack_proved_absent_since(key, retired_baseline)
                                     && counted.insert(Arc::clone(key))
                                 {
                                     unproved_after += 1;
@@ -4278,7 +4302,7 @@ impl Cas {
                     }
                     if unproved_after == 0
                         || real_io_err
-                        || unproved_after >= unproved_before
+                        || (unproved_after >= unproved_before && passes > 1)
                         || Instant::now() >= loop_deadline
                     {
                         break;
@@ -4308,6 +4332,7 @@ impl Cas {
                     if discovery_err.is_some() || !needs_discovery(&found, &unavailable) {
                         break;
                     }
+                    let alt_gen = self.pending_alternate_lookup_gen();
                     let mut still_wanted: HashSet<Digest> = HashSet::new();
                     for at in 0..wanted.len() {
                         if found[at].is_some() || unavailable.contains_key(&at) {
@@ -4324,7 +4349,7 @@ impl Cas {
                             still_wanted.insert(digest);
                         } else {
                             bucket_cell::buggify::probe("cas_bloom_reject");
-                            self.clear_pending_alternate_lookup(&digest);
+                            self.clear_pending_alternate_lookup_if_before(&digest, alt_gen);
                         }
                     }
                     if still_wanted.is_empty() {
@@ -4337,7 +4362,7 @@ impl Cas {
                     } else {
                         for digest in &still_wanted {
                             if !recovered.contains_key(digest) {
-                                self.clear_pending_alternate_lookup(digest);
+                                self.clear_pending_alternate_lookup_if_before(digest, alt_gen);
                             }
                         }
                     }
@@ -4380,17 +4405,17 @@ impl Cas {
                     }
                 }
             }
-            let mut any_unproved_retired = false;
             for (at, blob) in found.iter().enumerate() {
                 if blob.is_none()
                     && discovery_err.is_none()
                     && !unavailable.contains_key(&at)
                     && let Some(keys) = prioritized_retired.get(&wanted[at].sha)
                 {
-                    let base = digest_baselines.get(&wanted[at]).copied().unwrap_or(0);
                     for key in keys {
                         if self.is_pack_not_found_retired(key)
-                            && !self.refresher.was_retired_pack_proved_absent_since(key, base)
+                            && !self
+                                .refresher
+                                .was_retired_pack_proved_absent_since(key, retired_baseline)
                         {
                             let err = self.refresher.retired_probe_error(key).unwrap_or_else(|| {
                                 format!(
@@ -4399,27 +4424,9 @@ impl Cas {
                                 )
                             });
                             unavailable.insert(at, err);
-                            any_unproved_retired = true;
                             break;
                         }
                     }
-                }
-            }
-            if any_unproved_retired {
-                for (&digest, &base) in &digest_baselines {
-                    let proved = prioritized_retired.get(&digest.sha).is_none_or(|keys| {
-                        keys.iter().all(|key| {
-                            !self.is_pack_not_found_retired(key)
-                                || self.refresher.was_retired_pack_proved_absent_since(key, base)
-                        })
-                    });
-                    if proved {
-                        self.refresher.save_retired_baseline(digest, base);
-                    }
-                }
-            } else {
-                for digest in digest_baselines.keys() {
-                    self.refresher.clear_retired_baseline(digest);
                 }
             }
         }
@@ -4520,16 +4527,9 @@ impl Cas {
         for (at, remote) in reads {
             let digest = wanted[at];
             reading.push(async move {
-                let blob = remote::read(self, &digest, &remote).await.map(|opt| {
-                    opt.map(|outcome| {
-                        // Only clear `pending_alternate_lookup` once a usable bucket coordinate is
-                        // actually confirmed (never on RAM/disk/peer cache hits; review 799 #4758).
-                        if outcome.confirmed {
-                            self.clear_pending_alternate_lookup(&digest);
-                        }
-                        outcome.bytes
-                    })
-                });
+                let blob = remote::read(self, &digest, &remote)
+                    .await
+                    .map(|opt| opt.map(|outcome| outcome.bytes));
                 if let Ok(Some(blob)) = &blob {
                     self.cache(&digest, blob);
                 }
@@ -4959,29 +4959,23 @@ impl Cas {
             // advance through bounded retired-pack probe passes so large batches (> 32 retired
             // historical packs) always make forward progress to completion (review 799 #4757).
             let mut prioritized_retired: HashMap<Sha, Vec<Arc<str>>> = HashMap::new();
-            let mut digest_baselines: HashMap<Digest, u64> = HashMap::new();
+            let mut retired_baseline = 0u64;
             if !missing.is_empty() && refresh_err.is_none() {
-                let now_pass = self.refresher.retired_probe_pass();
+                retired_baseline = self.refresher.retired_probe_pass();
                 prioritized_retired =
                     self.collect_retired_pack_keys_for_digests(missing.iter().copied());
-                for &digest in &missing {
-                    digest_baselines
-                        .entry(digest)
-                        .or_insert_with(|| self.refresher.retired_baseline(&digest, now_pass));
-                }
                 let loop_deadline = Instant::now() + remote::REFRESH_WAIT / 2;
-                let mut ran_once = false;
+                let mut passes = 0usize;
                 loop {
                     let mut unproved_keys: Vec<Arc<str>> = Vec::new();
                     let mut seen_keys: HashSet<Arc<str>> = HashSet::new();
                     for &digest in &missing {
-                        let base = digest_baselines.get(&digest).copied().unwrap_or(now_pass);
                         if let Some(keys) = prioritized_retired.get(&digest.sha) {
                             for key in keys {
                                 if self.is_pack_not_found_retired(key)
                                     && !self
                                         .refresher
-                                        .was_retired_pack_proved_absent_since(key, base)
+                                        .was_retired_pack_proved_absent_since(key, retired_baseline)
                                     && seen_keys.insert(Arc::clone(key))
                                 {
                                     unproved_keys.push(Arc::clone(key));
@@ -4989,7 +4983,7 @@ impl Cas {
                             }
                         }
                     }
-                    if ran_once && unproved_keys.is_empty() {
+                    if passes > 0 && unproved_keys.is_empty() {
                         break;
                     }
                     let unproved_before = unproved_keys.len();
@@ -4997,7 +4991,7 @@ impl Cas {
                         self.refresher.prioritize_retired_probes(unproved_keys);
                     }
                     refresh_err = self.refresher.refresh_packs().await.err();
-                    ran_once = true;
+                    passes += 1;
                     {
                         let mut index = self.index.lock().unwrap();
                         let retired_packs = self.retired_packs.lock().unwrap();
@@ -5012,13 +5006,12 @@ impl Cas {
                     let mut real_io_err = false;
                     let mut counted = HashSet::new();
                     for &digest in &missing {
-                        let base = digest_baselines.get(&digest).copied().unwrap_or(now_pass);
                         if let Some(keys) = prioritized_retired.get(&digest.sha) {
                             for key in keys {
                                 if self.is_pack_not_found_retired(key)
                                     && !self
                                         .refresher
-                                        .was_retired_pack_proved_absent_since(key, base)
+                                        .was_retired_pack_proved_absent_since(key, retired_baseline)
                                     && counted.insert(Arc::clone(key))
                                 {
                                     unproved_after += 1;
@@ -5035,7 +5028,7 @@ impl Cas {
                     }
                     if unproved_after == 0
                         || real_io_err
-                        || unproved_after >= unproved_before
+                        || (unproved_after >= unproved_before && passes > 1)
                         || Instant::now() >= loop_deadline
                     {
                         break;
@@ -5090,6 +5083,7 @@ impl Cas {
                 && refresh_err.is_none()
                 && (scan_all_evicted || missing.iter().any(|d| self.needs_alternate_lookup(d)))
             {
+                let alt_gen = self.pending_alternate_lookup_gen();
                 let mut still_wanted: HashSet<Digest> = HashSet::new();
                 for &digest in &missing {
                     if !(scan_all_evicted || self.needs_alternate_lookup(&digest)) {
@@ -5099,7 +5093,7 @@ impl Cas {
                         still_wanted.insert(digest);
                     } else {
                         bucket_cell::buggify::probe("cas_bloom_reject");
-                        self.clear_pending_alternate_lookup(&digest);
+                        self.clear_pending_alternate_lookup_if_before(&digest, alt_gen);
                     }
                 }
                 if !still_wanted.is_empty() {
@@ -5200,14 +5194,14 @@ impl Cas {
                     }
                     for (digest, remote) in &verified {
                         self.learn_remote(digest.sha, remote.clone());
-                        self.clear_pending_alternate_lookup(digest);
+                        self.clear_pending_alternate_lookup_if_before(digest, alt_gen);
                         recovered_remotes.insert(digest.sha, remote.clone());
                     }
                     missing.retain(|digest| !verified.contains_key(digest));
                     if last_err.is_none() && refresh_err.is_none() {
                         for digest in &still_wanted {
                             if !verified.contains_key(digest) {
-                                self.clear_pending_alternate_lookup(digest);
+                                self.clear_pending_alternate_lookup_if_before(digest, alt_gen);
                             }
                         }
                     } else if still_wanted.iter().any(|digest| !verified.contains_key(digest))
@@ -5217,14 +5211,14 @@ impl Cas {
                     }
                 }
             }
-            let mut any_unproved_retired = false;
             if !missing.is_empty() && refresh_err.is_none() {
                 for digest in &missing {
-                    let base = digest_baselines.get(digest).copied().unwrap_or(0);
                     if let Some(keys) = prioritized_retired.get(&digest.sha) {
                         for key in keys {
                             if self.is_pack_not_found_retired(key)
-                                && !self.refresher.was_retired_pack_proved_absent_since(key, base)
+                                && !self
+                                    .refresher
+                                    .was_retired_pack_proved_absent_since(key, retired_baseline)
                             {
                                 refresh_err = Some(
                                     self.refresher.retired_probe_error(key).unwrap_or_else(|| {
@@ -5234,7 +5228,6 @@ impl Cas {
                                         )
                                     }),
                                 );
-                                any_unproved_retired = true;
                                 break;
                             }
                         }
@@ -5242,23 +5235,6 @@ impl Cas {
                     if refresh_err.is_some() {
                         break;
                     }
-                }
-            }
-            if any_unproved_retired {
-                for (&digest, &base) in &digest_baselines {
-                    let proved = prioritized_retired.get(&digest.sha).is_none_or(|keys| {
-                        keys.iter().all(|key| {
-                            !self.is_pack_not_found_retired(key)
-                                || self.refresher.was_retired_pack_proved_absent_since(key, base)
-                        })
-                    });
-                    if proved {
-                        self.refresher.save_retired_baseline(digest, base);
-                    }
-                }
-            } else {
-                for digest in digest_baselines.keys() {
-                    self.refresher.clear_retired_baseline(digest);
                 }
             }
             if !missing.is_empty()

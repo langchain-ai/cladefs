@@ -2708,3 +2708,62 @@ async fn clean_closes_cut_short_give_up_counting_a_first_state() {
     let _ = cell.close().await;
     scenario.teardown();
 }
+
+/// Board 16540: `Uploader::fork_version` reuses the writer's in-memory `State` captured when the
+/// version's cutting segment was acknowledged (`CheckpointHint::State`), reading neither
+/// checkpoints nor segment footers from the bucket even if later commits advanced `writer.state()`
+/// past the version's segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_segments() {
+    use bucket_cell::object_bucket::Request;
+
+    let options =
+        Options { interval: Duration::from_secs(3600), relocate: false, ..Options::default() };
+    let cell = Doc27::open(options).await;
+    cell.segment(1..4, &[]).await;
+    let version = extent_frame::segment::NewVersion { id: 1, keep_last: None };
+    let commit = cell.cell.commit_version(version, false).await.unwrap();
+    cell.uploader.uploaded(commit).await.unwrap();
+
+    // Advance the writer with another committed & uploaded segment AFTER version 1 so
+    // `writer.state().through` is strictly past version 1's cutting segment.
+    cell.segment(4..6, &[]).await;
+
+    let before = cell.bucket.stats();
+    let child_id = CellId { tenant: CELL.tenant, id: CELL.id + 1 };
+    let child = bucket_cell::layout::Child { cell: child_id, owner: 0 };
+    let inheriting = cell.uploader.inheriting(child).await.unwrap();
+    cell.uploader.fork_version(1, child, inheriting).await.unwrap();
+    let after = cell.bucket.stats();
+
+    assert_eq!(
+        after.requests(Request::GetRange),
+        before.requests(Request::GetRange),
+        "board 16540: live fork_version must not read segment footers via GetRange"
+    );
+    // Recover the child cell from its fork origin and confirm it sees exactly version 1's extents
+    // (1..4), not 4..6.
+    let child_head = bucket_cell::head::get(&*cell.bucket, child_id).await.unwrap().unwrap();
+    let recovered = bucket_cell::recovery::recover_under(
+        &*cell.bucket,
+        child_id,
+        child_head.origin(),
+        &cell.cell.keys(),
+    )
+    .await
+    .unwrap();
+    assert!(recovered.state.extents.contains_key(&ExtentId { cell: CELL.id, sequence: 1 }));
+    assert!(recovered.state.extents.contains_key(&ExtentId { cell: CELL.id, sequence: 3 }));
+    assert!(!recovered.state.extents.contains_key(&ExtentId { cell: CELL.id, sequence: 4 }));
+
+    // Dropping version 1 must prune its cached snapshot from `Writer`.
+    cell.uploader.drop_versions(&BTreeSet::from([1])).await.unwrap();
+    let writer = cell.uploader.shared.writer().unwrap();
+    assert!(
+        writer.version_state(1, 0).is_none(),
+        "dropped version snapshot must be removed from Writer"
+    );
+
+    cell.uploader.close().await;
+    cell.cell.close().await.unwrap();
+}

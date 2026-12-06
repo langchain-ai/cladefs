@@ -1910,13 +1910,21 @@ impl<D: Dir> Uploader<D> {
         let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
         let sealing = self.cell().keys().clone();
         let keys = keys::Parents::Held(&sealing);
-        let forking = lifecycle::fork_version_keyed(
+        // Reuse the writer's in-memory `State` captured at `named.at` so live forks do not
+        // re-read checkpoints or segment footers from the bucket (board 16540).
+        let state = writer.version_state(version, named.at);
+        let hint = match &state {
+            Some(state) => lifecycle::CheckpointHint::State(state),
+            None => lifecycle::CheckpointHint::Ensure,
+        };
+        let forking = lifecycle::fork_version_keyed_with(
             &*self.bucket,
             child.cell,
             version,
             origin,
             (child.owner, Some(&mut inheriting)),
             keys,
+            hint,
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),

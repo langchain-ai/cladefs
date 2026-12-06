@@ -217,6 +217,11 @@ struct Inner {
     /// cladefs (layout 39): the segment cutting each version, as its writer took it: which of
     /// those dropped a state's `end` covers, so that it names them dropped no more.
     cut_at: BTreeMap<u64, u64>,
+    /// cladefs: O(1)-cloned `Arc<State>` snapshots captured when each version's cutting segment is
+    /// acknowledged, pruned on `drop_versions`, so live forks (`Uploader::fork_version`) pass
+    /// `CheckpointHint::State` without re-reading checkpoints or segments from the bucket even
+    /// when concurrent commits advance `state` past the version (board 16540).
+    version_states: BTreeMap<u64, Arc<State>>,
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment, the versions cut at the
@@ -395,6 +400,7 @@ impl<B: Bucket> Writer<B> {
                 cuts: Vec::new(),
                 since_state: 0,
                 cut_at: BTreeMap::new(),
+                version_states: BTreeMap::new(),
             }),
             keys,
             layer,
@@ -565,6 +571,22 @@ impl<B: Bucket> Writer<B> {
     /// The cell's state as of the last segment acknowledged.
     pub fn state(&self) -> State {
         self.inner().state.clone()
+    }
+
+    /// Returns the authenticated [`State`] bound to `(self.cell, at)` for `version`, if this
+    /// writer holds it in memory (either captured when `version`'s cutting segment was
+    /// acknowledged, or because `self.state()` is still at `at`) (board 16540).
+    pub fn version_state(&self, version: u64, at: u64) -> Option<Arc<State>> {
+        let inner = self.inner();
+        if let Some(state) = inner
+            .version_states
+            .get(&version)
+            .filter(|state| state.cell == self.cell && state.through == Some(at))
+        {
+            return Some(Arc::clone(state));
+        }
+        (inner.state.cell == self.cell && inner.state.through == Some(at))
+            .then(|| Arc::new(inner.state.clone()))
     }
 
     /// The tag of the cell's last commit, as of the last segment acknowledged.
@@ -1041,6 +1063,14 @@ impl<B: Bucket> Writer<B> {
             }
             inner.state.apply(&footer, data_len, self.paths);
             inner.since_state = inner.since_state.saturating_add(1);
+            if !footer.contents.versions.is_empty() {
+                let snapshot = Arc::new(inner.state.clone());
+                for cut in &footer.contents.versions {
+                    if !inner.dropped.contains(&cut.id) {
+                        inner.version_states.insert(cut.id, Arc::clone(&snapshot));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1503,7 +1533,13 @@ impl<B: Bucket> Writer<B> {
     /// all the same: a swap that took effect, its answer lost, and the head taken over before its
     /// retry found it its own, fails as one that didn't (TASK-499); the head says which.
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Error> {
-        self.inner().dropped.extend(ids);
+        {
+            let mut inner = self.inner();
+            inner.dropped.extend(ids);
+            for id in ids {
+                inner.version_states.remove(id);
+            }
+        }
         self.change_versions(|head| head.without(ids)).await
     }
 

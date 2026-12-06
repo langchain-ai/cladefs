@@ -5144,7 +5144,20 @@ fn vm_processes_that_stop_reading_hold_up_no_other() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || serve(listener));
+    // Run on an isolated daemon instance so parallel tests do not contend on `Daemon::process()`
+    // (board 16570).
+    let daemon = crate::Daemon::with_host(std::sync::Arc::clone(cladefs_core::Host::process()));
+    let serving = std::sync::Arc::clone(&daemon);
+    std::thread::spawn(move || serving.serve(listener));
+
+    // Measure an unstalled cell open on this host so the deadlock bound scales under heavy CI
+    // load rather than depending on a fixed 10 s wall-clock budget (board 16570).
+    let baseline_path = dir.path().join("baseline");
+    let baseline_start = std::time::Instant::now();
+    let baseline_client = CellClient::connect(&socket, &baseline_path, 1 << 24).unwrap();
+    let baseline = baseline_start.elapsed();
+    drop(baseline_client);
+
     let path = dir.path().join("store");
     let (sender, mut receiver, stream, cell) = raw_connection(&socket, &path, 1 << 24);
     // An extent, read back whole in one reply, many times what the socket holds, which it never
@@ -5170,7 +5183,7 @@ fn vm_processes_that_stop_reading_hold_up_no_other() {
         std::thread::yield_now();
     }
 
-    let wait = std::time::Duration::from_secs(10);
+    let wait = std::time::Duration::from_secs(30).max(baseline.saturating_mul(20));
     let opening = path.clone();
     let (busy_socket, other_socket) = (socket.clone(), socket.clone());
     let busy = within(wait, move || {
@@ -5182,6 +5195,11 @@ fn vm_processes_that_stop_reading_hold_up_no_other() {
         CellClient::connect(&other_socket, &other, 1 << 24).map(|client| client.cell())
     });
     assert!(matches!(opened, Ok(Ok(_))), "another cell's opening waited: {opened:?}");
+    // Confirm the stalled reader's reply remained unread in its socket throughout both opens.
+    assert!(
+        unread(&stream) > 0,
+        "stalled VM connection must still have unread reply bytes after both opens completed"
+    );
     drop((sender, receiver, stream));
 }
 

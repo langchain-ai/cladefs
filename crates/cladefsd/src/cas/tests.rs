@@ -10351,6 +10351,170 @@ async fn local_batch_lookup_preserves_unverified_recovered_up_provenance() {
     );
 }
 
+/// Board 16606 (review 807 #4795): an independent `GetBlob` after a pack is restored must not
+/// reuse a 404 proof recorded by an earlier partial batch that failed transiently on another pack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_get_reprobes_restored_pack_after_partial_batch() {
+    let cluster = Cluster::new();
+    let blob_a = noise(166061, 1024);
+    let blob_b = noise(166062, 1024);
+    let (pack_a_bytes, table_a) = encode_single_blob_pack(&blob_a);
+    let (pack_b_bytes, table_b) = encode_single_blob_pack(&blob_b);
+    let key_a: Arc<str> = Arc::from("_cas/packs/20260101/0000000000000000000000000016606a.pack");
+    let key_b: Arc<str> = Arc::from("_cas/packs/20260101/0000000000000000000000000016606b.pack");
+    cluster.raw.put(&key_a, pack_a_bytes.clone().into(), PutMode::Create).await.unwrap();
+    cluster.raw.put(&key_b, pack_b_bytes.clone().into(), PutMode::Create).await.unwrap();
+
+    // Also create 40 unrelated historical retired packs so the round-robin slice can omit `key_a`.
+    let mut filler_keys = Vec::new();
+    for i in 0..40u32 {
+        let filler = noise(1660600 + i as u64, 128);
+        let (bytes, _) = encode_single_blob_pack(&filler);
+        let key: Arc<str> =
+            Arc::from(format!("_cas/packs/20260101/00000000000000000000000000f{i:05x}.pack"));
+        cluster.raw.put(&key, bytes.into(), PutMode::Create).await.unwrap();
+        filler_keys.push(key);
+    }
+
+    let node = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    node.cas.indexed().await;
+    let fp_a = remote::table_fingerprint(&table_a);
+    let fp_b = remote::table_fingerprint(&table_b);
+    node.cas.learn_table(&key_a, table_a, fp_a, true);
+    node.cas.learn_table(&key_b, table_b, fp_b, true);
+
+    // Delete packs A, B, and all 40 fillers and retire them as 404.
+    cluster.raw.delete(&key_a).await.unwrap();
+    cluster.raw.delete(&key_b).await.unwrap();
+    for key in &filler_keys {
+        cluster.raw.delete(key).await.unwrap();
+        let q_gen = node.cas.quarantine_gen();
+        node.cas.retire_pack_if_current(key, q_gen);
+    }
+    assert!(node.get(&blob_a).await.is_err());
+    assert!(node.get(&blob_b).await.is_err());
+
+    // Fail HEAD on pack B transiently while pack A returns 404 in a partial batch.
+    cluster.objects.rule(Op::Head, &key_b, 1, Act::Fail);
+    let batch_err = node
+        .cas
+        .find_missing(&[digest(&blob_a), digest(&blob_b)], false)
+        .await
+        .expect_err("partial batch with transient HEAD error on B must return UNAVAILABLE");
+    assert_eq!(batch_err.code(), tonic::Code::Unavailable);
+
+    // Now restore pack A under the exact same key and issue an independent singleton `GetBlob(A)`.
+    cluster.raw.put(&key_a, pack_a_bytes.into(), PutMode::Create).await.unwrap();
+    assert_eq!(
+        node.get(&blob_a).await.as_deref(),
+        Ok(&blob_a[..]),
+        "board 16606: independent GetBlob must reprobe restored pack A instead of reusing earlier batch 404"
+    );
+}
+
+/// Board 16607 (review 807 #4796): `confirm_remote_if_current` must clear `pending_alternate_lookup`
+/// atomically under the same lock block as the index update so a concurrent `quarantine_pack`
+/// cannot have its newer marker erased and prevent duplicate-pack failover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quarantine_marker_survives_concurrent_get_confirmation_and_recovers_duplicate() {
+    let cluster = Cluster::new();
+    let blob_a = noise(166071, 1024);
+    let blob_other = noise(166072, 1024);
+    let (pack_a_bytes, table_a) = encode_single_blob_pack(&blob_a);
+    let (pack_b_bytes, _table_b) = encode_single_blob_pack(&blob_a);
+    let (pack_a_replacement_bytes, table_a_replacement) = encode_single_blob_pack(&blob_other);
+
+    let key_a: Arc<str> = Arc::from("_cas/packs/20260101/0000000000000000000000000016607a.pack");
+    let key_b: Arc<str> = Arc::from("_cas/packs/20260101/0000000000000000000000000016607b.pack");
+    cluster.raw.put(&key_b, pack_b_bytes.into(), PutMode::Create).await.unwrap();
+    cluster.raw.put(&key_a, pack_a_bytes.into(), PutMode::Create).await.unwrap();
+
+    let node = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    node.cas.indexed().await;
+    // Point index at pack A (pack B holds the intact duplicate on an older day).
+    let fp_a = remote::table_fingerprint(&table_a);
+    node.cas.learn_table(&key_a, table_a.clone(), fp_a, true);
+    let remote_a = node.entry(&blob_a).and_then(|e| e.remote).unwrap();
+
+    // 1. Confirm pack A, then quarantine pack A: the quarantine marker must be present.
+    let gen_before = node.cas.quarantine_gen();
+    let confirmed =
+        node.cas.confirm_remote_if_current(digest(&blob_a).sha, remote_a.clone(), gen_before);
+    assert!(confirmed.confirmed);
+    let q_gen = node.cas.quarantine_pack(&key_a);
+    assert!(
+        node.cas.needs_alternate_lookup(&digest(&blob_a)),
+        "quarantine_pack must set pending_alternate_lookup for stripped digest"
+    );
+
+    // 2. A stale confirmation from before quarantine must be rejected and leave the marker intact.
+    let stale = node.cas.confirm_remote_if_current(digest(&blob_a).sha, remote_a, gen_before);
+    assert!(!stale.confirmed);
+    assert!(
+        node.cas.needs_alternate_lookup(&digest(&blob_a)),
+        "stale confirm_remote_if_current must not clear newer quarantine marker"
+    );
+
+    // 3. Replace pack A with an exact replacement omitting `blob_a` (zero index evictions, empty
+    //    RAM cache) and verify `GetBlob(blob_a)` still recovers from intact duplicate pack B.
+    cluster.raw.delete(&key_a).await.unwrap();
+    cluster.raw.put(&key_a, pack_a_replacement_bytes.into(), PutMode::Create).await.unwrap();
+    assert!(node.cas.replace_pack_entries_if_current(&key_a, &table_a_replacement, q_gen));
+    assert!(!node.cas.index_has_evictions());
+    assert_eq!(
+        node.get(&blob_a).await.as_deref(),
+        Ok(&blob_a[..]),
+        "board 16607: GetBlob must recover blob_a from duplicate pack B after quarantine + replacement"
+    );
+}
+
+/// Board 16453 (review 732 #4476): `PutBlob` must not deduplicate and discard supplied bytes
+/// against an unverified manifest-only index entry whose pack does not hold the blob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_blob_does_not_deduplicate_against_unverified_manifest_entry() {
+    let cluster = Cluster::new();
+    let blob_a = noise(164531, 1024);
+    let blob_b = noise(164532, 1024);
+    let (pack_a_bytes, _) = encode_single_blob_pack(&blob_a);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let stale_table = format::Table {
+        entries: vec![(rec_a.sha, rec_a.stored_at(0)), (rec_b.sha, rec_b.stored_at(1024))],
+    };
+    let stale_fp = remote::table_fingerprint(&stale_table);
+    let pack_key: Arc<str> = Arc::from("_cas/packs/20260101/00000000000000000000000000016453.pack");
+    let node = cluster.node("writer", Settings { memory_bytes: 0, ..settings() }, false);
+    node.cas.indexed().await;
+    // Upload `pack_a` (only `blob_a`) AFTER bootstrap so `node.cas.index` has no prior
+    // fingerprint for `pack_key`, then ingest the unverified stale manifest claiming `blob_b`.
+    cluster.raw.put(&pack_key, pack_a_bytes.into(), PutMode::Create).await.unwrap();
+    node.cas.learn_table(&pack_key, stale_table, stale_fp, false);
+    let before = node.entry(&blob_b).expect("unverified manifest entry installed");
+    assert!(before.remote.is_some() && !before.remote_verified);
+
+    // Supply `blob_b` via `PutBlob`: must NOT deduplicate on the unverified manifest coordinate.
+    let kept_before = node.cas.counts.kept_already.load(Ordering::Relaxed);
+    node.put(&[&blob_b]).await;
+    assert_eq!(
+        node.cas.counts.kept_already.load(Ordering::Relaxed),
+        kept_before,
+        "board 16453: PutBlob must not deduplicate against unverified manifest-only entry"
+    );
+    assert!(
+        node.entry(&blob_b).is_some_and(|e| e.local.is_some()),
+        "board 16453: PutBlob must durably store blob_b locally"
+    );
+
+    // Flush and verify a fresh reader recovers `blob_b` from the bucket.
+    node.cas.flush().await.unwrap();
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    assert_eq!(
+        reader.get(&blob_b).await.as_deref(),
+        Ok(&blob_b[..]),
+        "board 16453: flushed blob_b must be readable by a fresh reader"
+    );
+}
+
 /// Review 765 Finding #3: a pack that disappears (`404`) during discovery (retired as `NOT_FOUND`
 /// and recorded as `KnownPack::Absent`) and is later recreated at the same key must be reconciled,
 /// unretired, and readable on the next poll.
