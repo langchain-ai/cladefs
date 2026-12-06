@@ -784,15 +784,10 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
-    let mut head = Head { swaps: 0, ..head };
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let mut head = as_made(Head { swaps: 0, ..head }, storage);
     let bytes = match as_record(&head, None, storage) {
-        true => {
-            // A cell made of 39: every epoch's objects under its own path (doc-33, Keys).
-            head.format = layout::FORMAT.current;
-            head.paths = layout::Paths::NEW;
-            born_record(&head)
-        }
+        true => born_record(&head),
         false => {
             let (format, bytes) =
                 head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
@@ -808,6 +803,18 @@ pub(crate) async fn birth(
             opening: None,
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
+    }
+}
+
+/// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
+/// (doc-33, Keys): a record of 39, every epoch's objects under its own path ([`layout::Paths::NEW`]);
+/// a head of 38 or older, as it is. Its maker's writer holds what its create writes, whether the
+/// create is this host's [`birth`] or a making's behind it (board 16305): keyed otherwise, its
+/// objects are where no reader of its record looks.
+pub fn as_made(head: Head, storage: u32) -> Head {
+    match as_record(&head, None, storage) {
+        true => Head { format: layout::FORMAT.current, paths: layout::Paths::NEW, ..head },
+        false => head,
     }
 }
 
