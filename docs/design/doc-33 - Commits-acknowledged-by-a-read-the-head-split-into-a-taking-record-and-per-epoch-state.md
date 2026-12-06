@@ -61,12 +61,13 @@ What it needs:
 
 ### Keys: one path per epoch, `/` the only delimiter (the user, 2026-12-06)
 
-A cell of format 39 keeps every object of epoch E under one path, `<C>e/<E>/`, so that a bucket of
-format-39 cells alone runs on S3 Express One Zone directory buckets and GCS Rapid (zonal,
+Every object of an epoch E at or past the record's **`paths_from`** is under one path, `<C>e/<E>/`;
+an epoch before it keeps the flat keys of format 38. So that a bucket whose cells all have
+`paths_from` at or below their oldest epoch holding data runs on S3 Express One Zone directory buckets and GCS Rapid (zonal,
 hierarchical-namespace) buckets: they list only by prefixes ending in `/`, with `/` the only
 delimiter, S3 Express in no order and with no `StartAfter` (AWS ListObjectsV2, "Directory buckets").
 
-| Object | Format 38 (as today) | Format 39 |
+| Object | Epoch before `paths_from` (format 38's keys) | Epoch at or past `paths_from` |
 |---|---|---|
 | record / head | `<C>head` | `<C>head` |
 | state | — | `<C>e/<E>/state/<n>` |
@@ -84,12 +85,33 @@ needs; readers list `<C>e/<E>/state/`. A tail too long for one page is paged by 
 and sorted whole; an epoch's objects are bounded by its writer's life, and states keep the walk
 short.
 
-**A cell's format is its own** (the record's `format`, read first, as `Record::format` is): format-39
-cells and format-38 cells live side by side in one bucket. **New buckets** start at storage gate 6,
-so every cell in them is format 39, and a new bucket may be an S3 Express or Rapid bucket. **Existing
-buckets** keep their format-38 cells as they are, read and written as today (head CAS per commit,
-their keys unchanged), until a later, gradual migration; cells made in them once their gate is 6
-(every host upgraded) are format 39. A fork is a new cell: format 39, its parent of either format.
+**Two settings, independent** (the user, 2026-12-06):
+
+1. **The algorithm**, the record's `format`: 38, a head swapped by a CAS per commit; 39, the record
+   and per-epoch states of this doc. A cell goes from 38 to 39 once, by its first take once the
+   bucket's storage gate is 6 (every host upgraded), and never back. **Nothing writes the old
+   algorithm after the gate**: the head-CAS commit path exists only for buckets below it.
+2. **The key layout, per epoch**, the record's `paths_from` (format 39): epochs `< paths_from` keep
+   format 38's flat keys, epochs `>= paths_from` are under `<C>e/<E>/`. A cell made at gate 6 has
+   `paths_from` 1; a converted cell has its conversion's epoch, so everything written after the
+   conversion is under the new paths and its older data keeps its keys, read where it is.
+
+So three states: **old** (a format-38 head, not converted), **converted with old data** (format 39,
+epochs below `paths_from` holding data), and **new** (format 39, nothing below `paths_from`; every
+cell made at gate 6). A key is a function of (cell, epoch, `paths_from`): one comparison.
+
+**Moving old epochs, offline and epoch by epoch:** copy epoch `paths_from - 1`'s objects to its
+`<C>e/<E>/` paths (server-side, within the bucket), then lower `paths_from` by one with a CAS of the
+record (rare, like a key rotation; the writer's epoch and holder unchanged), then delete the old
+copies once no reader can hold the old `paths_from` (the collector's next pass after a grace; a
+reader finding an old key gone reads the record again). Newest first, so that one number says
+which keys an epoch has. A cell with nothing below `paths_from` is new; a bucket of new cells alone
+may move to S3 Express or Rapid (a copy between buckets, not part of this). Its design and tool are
+board 16396's follow-up; compaction moves old data as it rewrites it anyway.
+
+**New buckets** start at storage gate 6: every cell made there is new, and a new bucket may be an
+S3 Express or Rapid bucket. A fork is a new cell (format 39, `paths_from` 1), its parent in any of
+the three states.
 
 ### The taking record: `<C>head`, format 39
 
@@ -151,9 +173,9 @@ lock: a GET may be in flight while segments upload.
 
 1. CAS the record: `epoch` E+1, `holder`, `token`. Refused as now (`Stale`, deleted, shredded). F,
    the epoch it goes on from, is the newest epoch with a state (or the record's `opened`, for a
-   cell opened by its first claim and no state yet). A format-38 cell is taken as today (its head's
-   CAS, no states): it is never converted by a take (Format; the `legacy` conversion of an earlier
-   draft is gone, 2026-12-06).
+   cell opened by its first claim and no state yet). A format-38 cell's first take at gate 6
+   converts it (Format): the claim writes the 39 record, `legacy` carrying the 38 head's progress
+   and `paths_from` E+1, and F's end is the 38 head's `end` with no walk.
 2. **Freeze where F ends**, once, before anything else reads F: its newest state (LIST `<C>e/F/`,
    GET it), then its segments past that state's `end`, by GETs of the keys in order (they are
    known: `<C>e/F/seg/<segment>`) until the first missing, or from the same LIST of `<C>e/F/`, which
@@ -489,22 +511,25 @@ they already list.
 
 ## Format
 
-- **Cell format 39**, made only once the bucket's `storage` gate is 6 (a new bucket starts there):
-  the record without progress, and every object of an epoch under `<C>e/<E>/` (Layout, Keys).
+- **Cell format 39**, only once the bucket's `storage` gate is 6 (a new bucket starts there): the
+  record without progress, with `paths_from` (Layout, Keys), the states, and the epochs at or past
+  `paths_from` under `<C>e/<E>/`.
   Corpus cases added: `head-*` of 39, `state-*`, and the format-39 keys. Every format up to 38 stays
   readable (`From<V38>`: a 38 head reads as a record plus one state built from its `end`,
   `checkpoint`, `versions`, `fast_wal`, and its `runs` up to `end` split into closed runs and the
   current one. `opened`: none for a head never taken (epoch 0) and for a staged promotion not cut
   over (`end == 0` with `promoting`, or v35's `end == 0, token == u64::MAX`); for a deleted head
   (`FINAL`), the epoch of its last run, never `FINAL`; else its epoch).
-- **Format-38 cells stay format 38** (the user, 2026-12-06), before and after the gate: read and
-  written as today, acknowledging by the head's CAS (AGENTS.md: the `N` encoder stays working), their
-  keys unchanged. A take of one does not convert it; converting existing cells is a later, gradual
-  migration of its own (its design to come). The `From<V38>` reading above serves readers that read
-  both formats through one view (the collector, forks of a 38 parent's version).
-- **Before the gate is 6**, every new cell is made format 38, so mixed builds work and rollbacks stay
-  safe; **after**, every new cell is format 39. The record's format says which a cell is.
-- `Bucket::rewritable` and `swaps` stay for format-38 cells.
+- **Before the gate is 6**, writers keep the old algorithm (head CAS per commit) and make new cells
+  format 38 (AGENTS.md: the `N` encoder stays working), so mixed builds work and rollbacks stay safe.
+- **After**, a take of a format-38 cell converts it (the user, 2026-12-06: the old algorithm is not
+  kept): its claim writes a format-39 record by the CAS a take does anyway, carrying the 38 head's
+  progress whole (`legacy`: its `end`, `runs`, `checkpoint`, `versions`, `fast_wal`), read as F's
+  state until a state of a 39 epoch lands, with `paths_from` its own epoch E+1; F's end is the 38
+  head's `end` exactly, with no walk (38 commits count only once a head names them). No data is
+  copied. Every new cell is format 39 with `paths_from` 1.
+- The head-CAS commit path, `Bucket::rewritable` and `swaps` go once no supported bucket is below
+  gate 6; reading format-38 heads (`From<V38>`) and flat keys stays.
 
 ## Fast WAL v3: an authenticated host-shared stream (board 16189)
 
