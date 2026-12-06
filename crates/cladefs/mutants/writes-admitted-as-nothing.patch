@@ -6,12 +6,12 @@
 # Killer: cladefsd::tests::hostile::a_tenant_filling_its_disk_leaves_others_committing
 --- a/crates/local_cell/src/cell.rs
 +++ b/crates/local_cell/src/cell.rs
-@@ -1987,7 +1987,7 @@
-             .is_some_and(|granted| state.space.unavailable(wasted) + grows <= granted.ceiling);
-         let pledge = match self.dir.footprint() {
-             Some(footprint) if granted => Some(footprint.admit_granted(len, grows)),
--            Some(footprint) => Some(footprint.admit(len, grows)?),
-+            Some(footprint) => Some(footprint.admit(0, 0)?),
+@@ -2694,7 +2694,7 @@
+                         from_grant = true;
+                         Some(pledge)
+                     }
+-                    None => Some(footprint.admit(len, grows)?),
++                    None => Some(footprint.admit(0, 0)?),
+                 }
+             }
              None => None,
-         };
-         if to_segment {

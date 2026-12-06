@@ -4,12 +4,12 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/mirror.rs
 +++ b/crates/bucket_cell/src/mirror.rs
-@@ -522,7 +522,7 @@ async fn copy(
-     let ours = |key: &String| layout::owner(key) == Some(parent);
-     let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
-     needed.insert(layout::checkpoint(parent, at, epoch));
--    needed.extend(state.extents.values().map(|location| location.key.clone()).filter(ours));
-+    drop(state);
-     let keys: Vec<String> = needed.into_iter().collect();
-     copy_objects(bucket, own, pin, &keys).await
- }
+@@ -637,7 +637,7 @@
+         let ours = |key: &String| layout::owner(key) == Some(parent);
+         let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
+         needed.insert(layout::checkpoint(parent, at, epoch));
+-        needed.extend(state.extents.values().map(|location| location.key.to_string()).filter(ours));
++        drop(state);
+         needed.into_iter().collect()
+     };
+     copy_objects(bucket, own, pin, &keys, copies).await

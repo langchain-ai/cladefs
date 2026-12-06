@@ -4,8 +4,8 @@
 # Killer: virtio_extent notices::loom::capacities_taken_are_read_with_their_asks_answered
 --- a/crates/virtio_extent/src/notices.rs
 +++ b/crates/virtio_extent/src/notices.rs
-@@ -117,7 +117,7 @@ impl Resizing {
-         if self.asked.load(Ordering::Acquire) != capacity {
+@@ -126,7 +126,7 @@
+         if capacity == 0 || self.asked.load(Ordering::Acquire) != capacity {
              return;
          }
 -        self.asked.store(0, Ordering::Release);
