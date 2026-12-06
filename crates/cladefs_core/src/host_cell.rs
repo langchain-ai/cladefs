@@ -2068,13 +2068,20 @@ fn make_child_on(
         .kind()
         .ok_or_else(|| anyhow::anyhow!("{} names no cell's kind", parent.dir().path().display()))?;
     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-    local_cell::create_host_owned_with_on(host.local(), path, description, &url, kind, |making| {
-        prepare(making)?;
-        durable_in_parent(making, path);
+    // cladefs: in a span of its own, its files and directories synced on the host's disk, which a
+    // fork's caller waits for: a disk that stalls a sync shows as what the fork waited for (board
+    // 16616).
+    let span = bucket_cell::trace::Span::start("store.make_child");
+    span.set_cell(cell);
+    span.run(|| {
+        local_cell::create_host_owned_with_on(host.local(), path, description, &url, kind, |m| {
+            prepare(m)?;
+            durable_in_parent(m, path);
+            Ok(())
+        })?;
+        local_cell::made_host_on(host.local(), path)?;
         Ok(())
-    })?;
-    local_cell::made_host_on(host.local(), path)?;
-    Ok(())
+    })
 }
 
 /// cladefs: has `making`, of the cell directory at `path`, make the directory's entry in its parent

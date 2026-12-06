@@ -1198,7 +1198,13 @@ impl<D: Dir> Framer<D> {
     ) -> Result<(), Error> {
         let entries = !entries.is_empty();
         let cache_only = self.cache_only.load(std::sync::atomic::Ordering::Acquire);
-        segments::make_durable(&*self.dir, self.cell, (written, entries, logged), since, cache_only)
+        // cladefs: in a span of its own, as the uploader's acknowledgement of these segments waits
+        // for it: a disk that stalls a sync shows as what an upload's wait waited for (board 16616).
+        let span = trace::Span::start("segment.durable");
+        span.run(|| {
+            let written = (written, entries, logged);
+            segments::make_durable(&*self.dir, self.cell, written, since, cache_only)
+        })
     }
 
     /// `written`, segments framed, were made durable together, and the entries of `entries`, or
@@ -5410,7 +5416,11 @@ impl<D: Dir> LocalCell<D> {
             // Fast WAL cells treat local disk as cache-only (doc-29, Hotbed review 118): skip
             // writing and syncing the local WAL start file altogether.
             if self.fast_wal().is_none() {
-                start.write(&*self.dir, after).context("recording an acknowledgement")?;
+                // cladefs: in a span of its own, as a commit's upload waits for it (board 16616).
+                let span = trace::Span::start("wal.start");
+                span.run(|| {
+                    start.write(&*self.dir, after).context("recording an acknowledgement")
+                })?;
             }
             let (leaving, raw) = {
                 let mut state = self.state()?;
