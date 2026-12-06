@@ -107,6 +107,7 @@ pub(crate) fn rewritable(took: Duration) {
     // Outside any RPC's scope, or past its answer: charged as no RPC's.
     let flying = CHARGED
         .try_with(|charged| charged.flying.load(Ordering::Relaxed).then_some(charged.waited));
+    // `try_with` fails only outside every RPC's scope: a wait no RPC's.
     let charged = flying.ok().flatten().or_else(|| UNCHARGED.get().copied());
     if let Some(waited) = charged {
         waited.rewritable(took);

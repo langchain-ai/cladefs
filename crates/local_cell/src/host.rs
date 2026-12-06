@@ -98,6 +98,8 @@ impl Host {
     ) -> Option<futures::future::BoxFuture<'static, Option<u64>>> {
         use futures::FutureExt as _;
         let making = self.takings.give_up(cell, bucket)?;
+        // A making that failed made no head that it saw: nothing to end. One whose create landed
+        // unanswered is left live (board 16429).
         Some(making.map(|made| made.ok().map(|held| held.head.token)).boxed())
     }
 

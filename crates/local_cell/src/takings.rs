@@ -229,6 +229,8 @@ impl Takings {
                 let token = held.head.token;
                 Self::kept(&mut left, key, token, held);
             }
+            // Failed: said to its opening, if any (`unborn_failed`), and nothing left to adopt; its
+            // plan made again never (board 16429).
             Err(_) => {
                 left.remove(&key);
             }

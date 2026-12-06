@@ -3394,6 +3394,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let key = (planned.cell, planned.bucket.clone());
         let (made, done) = futures::channel::oneshot::channel();
         let dropped = || Err(Failure::msg("its head's making was dropped"));
+        // Its sender dropped: its making dropped, which is its failure.
         let shared = done.map(move |done| done.unwrap_or_else(|_| dropped())).boxed().shared();
         let unborn = Arc::new(Unborn::new(planned, shared.clone()));
         let (host, spawn) = (self.host.clone(), self.spawn.clone());
@@ -3449,6 +3450,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.hold_ring(&keys);
         self.token.set(placement).expect("an uploader's writers take one placement's token");
         if let Some(origin) = unborn.head.origin() {
+            // Set once, as the cell above: an uploader opens its cell once.
             let _ = self.unborn_fork.set(Forked { origin, ring: keys });
         }
         self.unborn.store(true, std::sync::atomic::Ordering::Release);
