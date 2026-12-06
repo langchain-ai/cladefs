@@ -376,16 +376,41 @@ async fn cells_freeing_and_writing_at_random_hold_under_twice_their_live_bytes()
         next += CHURN as u64;
         cell.cell.commit(None).await.unwrap();
         cell.uploader.uploaded(cell.cell.last_commit().unwrap()).await.unwrap();
-        // The rounds relocated what the frees left sparse, and a checkpoint names where.
-        cell.until("relocated", |cell| cell.cell.sparse(|_| false).unwrap().is_empty()).await;
-        cell.uploader.uploaded(cell.cell.last_commit().unwrap()).await.unwrap();
+        // Wait until relocations are quiescent AND every relocated extent is acknowledged in the
+        // bucket and covered by `head.checkpoint` before collecting (board 16472, review 787
+        // #4692): `relocate_in` clears `sparse()` before `flush()` publishes `last_commit()`, so
+        // waiting on `sparse().is_empty()` alone can race ahead of the relocation segment's upload
+        // and checkpoint.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let head = bucket_cell::head::get(&*cell.bucket, CELL).await.unwrap().unwrap();
-            if head.checkpoint.is_some_and(|(at, _)| at + 1 == head.end) {
-                break;
+            let last = cell.cell.last_commit().unwrap();
+            cell.uploader.uploaded(last).await.unwrap();
+            let all_bucket = live.iter().all(|&seq| cell.in_bucket(seq).is_some());
+            let no_sparse = cell.cell.sparse(|_| false).unwrap().is_empty();
+            if all_bucket && no_sparse {
+                let head = bucket_cell::head::get(&*cell.bucket, CELL).await.unwrap().unwrap();
+                if head.checkpoint.is_some_and(|(at, _)| at + 1 == head.end) {
+                    let listed = bucket_cell::Bucket::list(&*cell.bucket, &prefix).await.unwrap();
+                    let has_unacked_seg = listed.iter().any(|meta| {
+                        matches!(
+                            bucket_cell::layout::kind(&meta.key),
+                            bucket_cell::layout::Kind::Segment { segment, .. }
+                                if segment >= head.end
+                        )
+                    });
+                    if !has_unacked_seg
+                        && cell.cell.last_commit().unwrap() == last
+                        && cell.cell.sparse(|_| false).unwrap().is_empty()
+                        && live.iter().all(|&seq| cell.in_bucket(seq).is_some())
+                    {
+                        break;
+                    }
+                }
             }
-            assert!(std::time::Instant::now() < deadline, "round {round}: no checkpoint");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "round {round}: relocations and checkpoint never reached quiescence"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         bucket_cell::testing::collect_until_quiet(&*cell.bucket).await.unwrap();

@@ -1603,20 +1603,33 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
             .collect();
         if !unknown.is_empty() {
-            // What their owners say is noted in the index as hints (`Cas::locate`), then read.
-            cas.locate(unknown.iter().map(|digest| digest.sha).collect()).await;
-            cas.check_hints(&unknown).await;
-            if cas.index_has_evictions() {
-                let still_unknown: HashSet<Digest> = waiting
-                    .iter()
-                    .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
-                    .collect();
-                if !still_unknown.is_empty() {
-                    let empty_exclude = HashSet::new();
-                    let (recovered, _) =
-                        super::remote::lookup_evicted(cas, &still_unknown, &empty_exclude).await;
-                    for (digest, remote) in recovered {
-                        cas.attach_waiting_output(digest.sha, remote);
+            // Live-verify any unverified manifest-only pack coordinates already indexed for
+            // waiting outputs before publishing or consulting peers/evicted scans (board 16446,
+            // review 787 #4690).
+            if let Err(err) = cas.verify_unverified_manifest_packs(&unknown).await {
+                log::warn!("cladefsd: CAS: verifying manifest-only waiting outputs: {err}");
+            }
+            let still_unknown: Vec<Digest> = waiting
+                .iter()
+                .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
+                .collect();
+            if !still_unknown.is_empty() {
+                // What their owners say is noted in the index as hints (`Cas::locate`), then read.
+                cas.locate(still_unknown.iter().map(|digest| digest.sha).collect()).await;
+                cas.check_hints(&still_unknown).await;
+                if cas.index_has_evictions() {
+                    let still_unknown: HashSet<Digest> = waiting
+                        .iter()
+                        .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
+                        .collect();
+                    if !still_unknown.is_empty() {
+                        let empty_exclude = HashSet::new();
+                        let (recovered, _) =
+                            super::remote::lookup_evicted(cas, &still_unknown, &empty_exclude)
+                                .await;
+                        for (digest, remote) in recovered {
+                            cas.attach_waiting_output(digest.sha, remote);
+                        }
                     }
                 }
             }

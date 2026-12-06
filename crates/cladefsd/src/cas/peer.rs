@@ -674,8 +674,12 @@ pub(crate) async fn serve_read(
                 if cas.place(sha, stored.raw_len, pack, stored, own) {
                     placements.insert(sha, super::Local { pack, stored, own });
                 }
-                if let Some(key) = remote_key {
-                    cas.learn_remote(sha, Remote { key: Arc::clone(key), stored });
+                if let Some((key, remote_verified)) = remote_key {
+                    cas.learn_remote_with(
+                        sha,
+                        Remote { key: Arc::clone(key), stored },
+                        *remote_verified,
+                    );
                 }
             }
         }
@@ -727,7 +731,7 @@ pub(crate) fn serve_locate(
         let known = match cas.located_here(&sha) {
             Some(mut known) => {
                 if known.remote.is_none()
-                    && let Some((_, stored, _, Some(key))) = local_hit
+                    && let Some((_, stored, _, Some((key, _)))) = local_hit
                 {
                     let remote = Remote { key: Arc::clone(key), stored: *stored };
                     if !cas.is_retired(&sha, &remote) {
@@ -740,7 +744,7 @@ pub(crate) fn serve_locate(
                 Some((_, stored, _, remote_key)) => {
                     let remote = remote_key
                         .as_ref()
-                        .map(|key| Remote { key: Arc::clone(key), stored: *stored })
+                        .map(|(key, _)| Remote { key: Arc::clone(key), stored: *stored })
                         .filter(|remote| !cas.is_retired(&sha, remote));
                     Located { size: stored.raw_len, data: None, remote, holders: Vec::new() }
                 }

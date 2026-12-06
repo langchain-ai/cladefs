@@ -427,6 +427,11 @@ pub(crate) struct Refresher {
     /// `FindMissingBlobs` misses so `reconcile_not_found_retired_packs` probes them first within
     /// its bounded per-refresh budget (board 16551, review 781 #4657). Leaf lock.
     prioritized_retired_probes: Mutex<std::collections::VecDeque<Arc<str>>>,
+    /// Last transient probe/verification/budget error per historical `404 NotFound`-retired pack
+    /// key so callers requesting digests from that pack receive `UNAVAILABLE` instead of false
+    /// `NOT_FOUND`, without failing unrelated coalesced `refresh_packs` callers (board 16551,
+    /// review 787 #4686). Leaf lock.
+    retired_probe_errors: Mutex<super::Bounded<Arc<str>, String>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -448,6 +453,7 @@ impl Refresher {
             bloom_complete: AtomicBool::new(false),
             certified_packs: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             prioritized_retired_probes: Mutex::default(),
+            retired_probe_errors: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -486,10 +492,48 @@ impl Refresher {
         }
     }
 
-    fn take_prioritized_retired_probes(&self, max: usize) -> Vec<Arc<str>> {
+    /// Takes up to `max` active keys from `prioritized_retired_probes`, discarding inactive keys
+    /// so stale entries never consume priority slots (board 16551, review 787 #4687).
+    fn take_prioritized_retired_probes(&self, max: usize, active: &HashSet<&str>) -> Vec<Arc<str>> {
         let mut queue = self.prioritized_retired_probes.lock().unwrap();
-        let n = queue.len().min(max);
-        queue.drain(..n).collect()
+        let mut taken = Vec::with_capacity(max.min(queue.len()));
+        while taken.len() < max {
+            let Some(key) = queue.pop_front() else {
+                break;
+            };
+            if active.contains(key.as_ref()) {
+                taken.push(key);
+            }
+        }
+        taken
+    }
+
+    fn remaining_prioritized_active(&self, active: &HashSet<&str>) -> Vec<Arc<str>> {
+        let mut queue = self.prioritized_retired_probes.lock().unwrap();
+        queue.retain(|key| active.contains(key.as_ref()));
+        queue.iter().cloned().collect()
+    }
+
+    pub(crate) fn record_retired_probe_error(&self, key: &Arc<str>, err: String) {
+        self.retired_probe_errors.lock().unwrap().insert(Arc::clone(key), err);
+    }
+
+    pub(crate) fn clear_retired_probe_error(&self, key: &str) {
+        self.retired_probe_errors.lock().unwrap().remove(&Arc::<str>::from(key));
+    }
+
+    pub(crate) fn retired_probe_error(&self, key: &str) -> Option<String> {
+        self.retired_probe_errors.lock().unwrap().peek(&Arc::<str>::from(key)).cloned()
+    }
+
+    /// Whether `digest` still has unfinished resumable `lookup_evicted` progress so a subsequent
+    /// retry resumes duplicate-pack recovery even without index evictions (board 16481, review
+    /// 787 #4689).
+    pub(crate) fn has_evicted_progress_for(&self, digest: &Digest) -> bool {
+        if !self.has_evicted_progress.load(Ordering::Acquire) {
+            return false;
+        }
+        self.evicted_progress.lock().unwrap().peek(digest).is_some()
     }
 
     pub(crate) fn is_pack_certified_at(
@@ -887,18 +931,41 @@ enum ReadTableError {
 /// a table fingerprint is never certified under another object version even across ABA rollbacks
 /// (board 16140, review 620 #3912, board 16455, review 765).
 async fn read_table_stable(cas: &Cas, key: &str) -> Result<StableTable, String> {
+    read_table_stable_until(cas, key, None).await
+}
+
+async fn read_table_stable_until(
+    cas: &Cas,
+    key: &str,
+    stop_at: Option<Instant>,
+) -> Result<StableTable, String> {
     const MAX_ATTEMPTS: usize = 3;
+    let remaining = |what: &str| -> Result<Duration, String> {
+        match stop_at {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    Err(format!("{what} {key}: exceeded verification deadline"))
+                } else {
+                    Ok(left.min(DEADLINE))
+                }
+            }
+            None => Ok(DEADLINE),
+        }
+    };
     for attempt in 0..MAX_ATTEMPTS {
-        let meta = match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
+        let wait = remaining("checking reconciled")?;
+        let meta = match tokio::time::timeout(wait, cas.bucket.head(key)).await {
             Ok(Ok(meta)) => meta,
             Ok(Err(Error::NotFound)) => return Ok(StableTable::NotFound),
             Ok(Err(err)) => return Err(format!("checking reconciled {key}: {err}")),
             Err(_) => {
-                return Err(format!("checking reconciled {key}: no answer within {DEADLINE:?}"));
+                return Err(format!("checking reconciled {key}: no answer within {wait:?}"));
             }
         };
         let meta_hash = meta_version_hash(&meta);
-        match read_table_meta_within(cas, key, meta.size, Some(&meta.version), DEADLINE).await {
+        let wait = remaining("reading reconciled")?;
+        match read_table_meta_within(cas, key, meta.size, Some(&meta.version), wait).await {
             Ok((table, read_meta)) => {
                 return Ok(StableTable::Present {
                     size: read_meta.size,
@@ -920,7 +987,8 @@ async fn read_table_stable(cas: &Cas, key: &str) -> Result<StableTable, String> 
                 // Re-check HEAD before concluding the object is genuinely corrupt: if another
                 // writer replaced `key` with a newer generation between `HEAD` and `get_range`,
                 // retry against the new metadata instead of blacklisting a valid replacement.
-                match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
+                let wait = remaining("re-checking reconciled")?;
+                match tokio::time::timeout(wait, cas.bucket.head(key)).await {
                     Ok(Ok(after))
                         if after.size != meta.size
                             || after.version != meta.version
@@ -941,16 +1009,18 @@ async fn read_table_stable(cas: &Cas, key: &str) -> Result<StableTable, String> 
                     }
                     Err(_) => {
                         return Err(format!(
-                            "re-checking reconciled {key}: no answer within {DEADLINE:?}"
+                            "re-checking reconciled {key}: no answer within {wait:?}"
                         ));
                     }
                 }
             }
             Err(ReadTableError::Unavailable(err)) => {
-                if matches!(
-                    tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await,
-                    Ok(Err(Error::NotFound))
-                ) {
+                if let Ok(wait) = remaining("re-checking reconciled")
+                    && matches!(
+                        tokio::time::timeout(wait, cas.bucket.head(key)).await,
+                        Ok(Err(Error::NotFound))
+                    )
+                {
                     return Ok(StableTable::NotFound);
                 }
                 return Err(err);
@@ -959,6 +1029,61 @@ async fn read_table_stable(cas: &Cas, key: &str) -> Result<StableTable, String> 
         }
     }
     Err(format!("reconciled {key} did not stabilize across {MAX_ATTEMPTS} attempts"))
+}
+
+/// Live-verifies manifest-only pack keys against their live bucket objects before trusting them
+/// for confirmed action admission or action publication (board 16446, review 787 #4690).
+pub(super) async fn verify_manifest_packs(cas: &Cas, keys: Vec<Arc<str>>) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut checks = futures::stream::iter(keys)
+        .map(|key| async move {
+            let q_gen = cas.quarantine_gen();
+            let res = read_table_stable(cas, &key).await;
+            (key, q_gen, res)
+        })
+        .buffer_unordered(READS_AT_ONCE);
+    let mut first_err: Option<String> = None;
+    while let Some((key, q_gen, res)) = checks.next().await {
+        match res {
+            Ok(StableTable::Present { table, meta_hash, .. }) => {
+                let fp = table_fingerprint(&table);
+                if cas.confirm_reconciled_pack_if_current(&key, &table, q_gen) {
+                    cas.refresher.certify_pack(&key, fp, meta_hash);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("verification of manifest pack {key} superseded by newer state")
+                    });
+                }
+            }
+            Ok(StableTable::NotFound) => {
+                if cas.retire_pack_if_current(&key, q_gen) {
+                    cas.refresher.uncertify_pack(&key);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of missing manifest pack {key} superseded by newer state")
+                    });
+                }
+            }
+            Ok(StableTable::Corrupt { meta_hash, .. }) => {
+                if cas.retire_corrupt_pack_if_current(&key, q_gen, meta_hash) {
+                    cas.refresher.uncertify_pack(&key);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of corrupt manifest pack {key} superseded by newer state")
+                    });
+                }
+            }
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Fetches and re-verifies a remote suffix table on demand when `upload::write_manifests` encodes
@@ -1347,6 +1472,7 @@ struct Known {
     bootstrap_done_through: Option<String>,
     seen_not_found_retire_gen: u64,
     retired_probe_after: Option<Arc<str>>,
+    retired_rr_first: bool,
 }
 
 impl Known {
@@ -1362,6 +1488,7 @@ impl Known {
             bootstrap_done_through: None,
             seen_not_found_retire_gen: 0,
             retired_probe_after: None,
+            retired_rr_first: false,
         }
     }
 
@@ -2195,6 +2322,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 "cladefsd: CAS: recovered legacy uploaded pack {key} lacks a bucket manifest; \
                  publishing one"
             );
+            pack.mark_remote_verified();
             let fp = table_fingerprint(&remote_table);
             (local_entries.len() as u64, (remote_size, fp, false))
         };
@@ -2394,25 +2522,48 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
 /// `REFRESH_WAIT` (10 s) even when thousands of deleted historical packs remain in `retired_packs`.
 const RETIRED_PROBE_BUDGET: usize = 32;
 
-/// Maximum wall-clock time spent probing historical `404 NotFound`-retired packs in one
-/// `poll_recent_packs` pass so foreground `GetBlob` / `lookup_evicted` calls for unrelated intact
-/// blobs are never starved (board 16551, review 781 #4657).
-const RETIRED_PROBE_DEADLINE: Duration = Duration::from_secs(2);
+/// Maximum priority slots per pass when round-robin keys exist, reserving at least 8 slots for
+/// cursor advancement so priority traffic cannot starve background recovery (board 16551, review
+/// 787 #4687).
+const RETIRED_PRIORITY_BUDGET: usize = 24;
+
+/// Maximum wall-clock time spent issuing initial `HEAD` probes for historical `404 NotFound`-
+/// retired packs in one `poll_recent_packs` pass (board 16551, review 787 #4685/#4687).
+const RETIRED_PROBE_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Maximum total wall-clock time spent across both initial `HEAD` probes AND subsequent suffix
+/// table verifications of restored historical packs in one `poll_recent_packs` pass, keeping the
+/// entire operation well inside `REFRESH_WAIT` (10 s) (board 16551, review 787 #4685).
+const RECONCILE_RETIRED_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Directly probes pack keys retired as missing (`404 NotFound`) whose day prefix was not
 /// covered by `skip_prefixes` (historical packs older than yesterday that regular
 /// `poll_recent_packs` listings do not visit), so restoring an older pack at the same key and ETag
 /// unretires and re-indexes it without re-listing historical day directories (review 776 #4634).
 ///
-/// Bounded to [`RETIRED_PROBE_BUDGET`] keys and [`RETIRED_PROBE_DEADLINE`] per pass with a
-/// round-robin continuation cursor (`known.retired_probe_after`), prioritizing keys queued by
-/// foreground `GetBlob`/`FindMissingBlobs` misses so neither restored packs nor unrelated evicted
-/// blob lookups starve (board 16551, review 781 #4657).
+/// Bounded to [`RETIRED_PROBE_BUDGET`] keys and [`RECONCILE_RETIRED_DEADLINE`] total wall-clock
+/// time per pass with fair priority/round-robin scheduling and attempt-tracked cursor advancement
+/// (`known.retired_probe_after`), recording per-key errors in `Refresher::retired_probe_errors` so
+/// requested digests surface `UNAVAILABLE` without stalling unrelated foreground `GetBlob` /
+/// `lookup_evicted` callers (board 16551, review 781 #4657, review 787 #4685–#4688).
 async fn reconcile_not_found_retired_packs(
     cas: &Cas,
     skip_prefixes: &[String],
     known: &mut Known,
 ) -> (usize, Option<String>) {
+    struct ProbeItem {
+        key: Arc<str>,
+        is_prio: bool,
+        is_rr: bool,
+        is_last_unwrapped: bool,
+    }
+    enum ProbeOutcome {
+        Present,
+        Absent,
+        Failed(String),
+        SkippedBudget,
+    }
+
     let mut all_keys: Vec<Arc<str>> = cas
         .not_found_retired_pack_keys()
         .into_iter()
@@ -2423,90 +2574,185 @@ async fn reconcile_not_found_retired_packs(
         .collect();
     if all_keys.is_empty() {
         known.retired_probe_after = None;
+        known.retired_rr_first = false;
         return (0, None);
     }
     all_keys.sort_unstable();
     let active_set: HashSet<&str> = all_keys.iter().map(|k| k.as_ref()).collect();
-    let mut batch: Vec<Arc<str>> = Vec::with_capacity(RETIRED_PROBE_BUDGET.min(all_keys.len()));
     let mut chosen: HashSet<Arc<str>> = HashSet::new();
-    for key in cas.refresher.take_prioritized_retired_probes(RETIRED_PROBE_BUDGET) {
-        if active_set.contains(key.as_ref()) && chosen.insert(Arc::clone(&key)) {
-            batch.push(key);
+    let mut prio_items: Vec<ProbeItem> = Vec::new();
+    for key in cas.refresher.take_prioritized_retired_probes(RETIRED_PRIORITY_BUDGET, &active_set) {
+        if chosen.insert(Arc::clone(&key)) {
+            prio_items.push(ProbeItem {
+                key,
+                is_prio: true,
+                is_rr: false,
+                is_last_unwrapped: false,
+            });
         }
     }
-    if batch.len() < RETIRED_PROBE_BUDGET {
+    let mut rr_items: Vec<ProbeItem> = Vec::new();
+    if prio_items.len() < RETIRED_PROBE_BUDGET {
         let start = match &known.retired_probe_after {
             Some(after) => all_keys.partition_point(|k| k <= after),
             None => 0,
         };
-        let mut last_rr: Option<Arc<str>> = None;
-        let mut wrapped = false;
-        for idx in start..all_keys.len() {
-            if batch.len() >= RETIRED_PROBE_BUDGET {
+        let last_idx = all_keys.len().saturating_sub(1);
+        for (idx, key) in all_keys.iter().enumerate().skip(start) {
+            if prio_items.len() + rr_items.len() >= RETIRED_PROBE_BUDGET {
                 break;
             }
-            let key = Arc::clone(&all_keys[idx]);
-            last_rr = Some(Arc::clone(&key));
-            if chosen.insert(Arc::clone(&key)) {
-                batch.push(key);
+            if chosen.insert(Arc::clone(key)) {
+                rr_items.push(ProbeItem {
+                    key: Arc::clone(key),
+                    is_prio: false,
+                    is_rr: true,
+                    is_last_unwrapped: idx == last_idx,
+                });
             }
         }
-        if batch.len() < RETIRED_PROBE_BUDGET && start > 0 {
-            wrapped = true;
+        if prio_items.len() + rr_items.len() < RETIRED_PROBE_BUDGET && start > 0 {
             for key in all_keys.iter().take(start) {
-                if batch.len() >= RETIRED_PROBE_BUDGET {
+                if prio_items.len() + rr_items.len() >= RETIRED_PROBE_BUDGET {
                     break;
                 }
-                let key = Arc::clone(key);
-                last_rr = Some(Arc::clone(&key));
-                if chosen.insert(Arc::clone(&key)) {
-                    batch.push(key);
+                if chosen.insert(Arc::clone(key)) {
+                    rr_items.push(ProbeItem {
+                        key: Arc::clone(key),
+                        is_prio: false,
+                        is_rr: true,
+                        is_last_unwrapped: false,
+                    });
                 }
             }
         }
-        known.retired_probe_after =
-            if !wrapped && last_rr.as_ref() == all_keys.last() { None } else { last_rr };
+    }
+    if prio_items.len() + rr_items.len() < RETIRED_PROBE_BUDGET {
+        let extra = RETIRED_PROBE_BUDGET - (prio_items.len() + rr_items.len());
+        for key in cas.refresher.take_prioritized_retired_probes(extra, &active_set) {
+            if chosen.insert(Arc::clone(&key)) {
+                prio_items.push(ProbeItem {
+                    key,
+                    is_prio: true,
+                    is_rr: false,
+                    is_last_unwrapped: false,
+                });
+            }
+        }
+    }
+    for deferred in cas.refresher.remaining_prioritized_active(&active_set) {
+        cas.refresher.record_retired_probe_error(
+            &deferred,
+            format!("checking retired pack {deferred}: deferred by foreground probe budget"),
+        );
+    }
+    let rr_scheduled = rr_items.len();
+    let mut batch: Vec<ProbeItem> = Vec::with_capacity(prio_items.len() + rr_items.len());
+    if known.retired_rr_first && !rr_items.is_empty() {
+        known.retired_rr_first = false;
+        batch.extend(rr_items);
+        batch.extend(prio_items);
+    } else {
+        batch.extend(prio_items);
+        batch.extend(rr_items);
     }
     if batch.is_empty() {
         return (0, None);
     }
-    // Lightweight concurrent `HEAD` probe bounded by `RETIRED_PROBE_DEADLINE`: packs that remain
-    // `404 NotFound` incur zero quarantine or generation churn, and probe timeouts/errors never
-    // poison unrelated foreground `GetBlob` / `lookup_evicted` callers (board 16551).
-    let probe_deadline = Instant::now() + RETIRED_PROBE_DEADLINE;
+    let started = Instant::now();
+    let total_deadline = started + RECONCILE_RETIRED_DEADLINE;
+    let probe_deadline = started + RETIRED_PROBE_DEADLINE;
+    // Ordered concurrent `HEAD` probes (`.buffered`) so round-robin cursor advancement stops
+    // strictly before the first budget-skipped key and never skips keys permanently (board 16551,
+    // review 787 #4687).
     let mut probes = futures::stream::iter(batch)
-        .map(|key| async move {
+        .map(|item| async move {
             let left = probe_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return (key, Ok(false));
+                return (item, ProbeOutcome::SkippedBudget);
             }
-            let res = match tokio::time::timeout(left.min(DEADLINE), cas.bucket.head(&key)).await {
-                Ok(Ok(_)) => Ok(true),
-                Ok(Err(Error::NotFound)) => Ok(false),
-                Ok(Err(err)) => Err(format!("checking retired pack {key}: {err}")),
-                Err(_) => Ok(false),
-            };
-            (key, res)
+            let outcome =
+                match tokio::time::timeout(left.min(DEADLINE), cas.bucket.head(&item.key)).await {
+                    Ok(Ok(_)) => ProbeOutcome::Present,
+                    Ok(Err(Error::NotFound)) => ProbeOutcome::Absent,
+                    Ok(Err(err)) => {
+                        ProbeOutcome::Failed(format!("checking retired pack {}: {err}", item.key))
+                    }
+                    Err(_) => ProbeOutcome::Failed(format!(
+                        "checking retired pack {}: timed out within {RETIRED_PROBE_DEADLINE:?}",
+                        item.key
+                    )),
+                };
+            (item, outcome)
         })
-        .buffer_unordered(READS_AT_ONCE);
-    let mut present = Vec::new();
-    while let Some((key, res)) = probes.next().await {
-        match res {
-            Ok(true) => present.push(key),
-            Ok(false) => {}
-            Err(err) => {
+        .buffered(READS_AT_ONCE);
+    let mut present: Vec<(Arc<str>, bool)> = Vec::new();
+    let mut requeue_prio: Vec<Arc<str>> = Vec::new();
+    let mut rr_skipped = false;
+    let mut rr_attempted = 0usize;
+    let mut last_attempted_rr: Option<(Arc<str>, bool)> = None;
+    while let Some((item, outcome)) = probes.next().await {
+        if item.is_rr {
+            match &outcome {
+                ProbeOutcome::SkippedBudget => {
+                    rr_skipped = true;
+                }
+                ProbeOutcome::Present | ProbeOutcome::Absent | ProbeOutcome::Failed(_) => {
+                    rr_attempted += 1;
+                    if !rr_skipped {
+                        last_attempted_rr = Some((Arc::clone(&item.key), item.is_last_unwrapped));
+                    }
+                }
+            }
+        }
+        match outcome {
+            ProbeOutcome::Present => present.push((item.key, item.is_prio)),
+            ProbeOutcome::Absent => cas.refresher.clear_retired_probe_error(&item.key),
+            ProbeOutcome::Failed(err) => {
                 log::warn!("cladefsd: CAS: {err}: will retry");
+                cas.refresher.record_retired_probe_error(&item.key, err);
+            }
+            ProbeOutcome::SkippedBudget => {
+                if item.is_prio {
+                    cas.refresher.record_retired_probe_error(
+                        &item.key,
+                        format!(
+                            "checking retired pack {}: skipped by foreground probe deadline",
+                            item.key
+                        ),
+                    );
+                    requeue_prio.push(item.key);
+                }
             }
         }
     }
+    if let Some((key, is_last_unwrapped)) = last_attempted_rr {
+        known.retired_probe_after = if is_last_unwrapped { None } else { Some(key) };
+    } else if rr_scheduled > 0 && rr_attempted == 0 {
+        known.retired_rr_first = true;
+    }
     let mut learned = 0usize;
-    let mut first_err: Option<String> = None;
-    for key in present {
-        let q_gen = cas.quarantine_pack(&key);
-        match read_table_stable(cas, &key).await {
+    for (key, is_prio) in present {
+        if Instant::now() >= total_deadline {
+            cas.refresher.record_retired_probe_error(
+                &key,
+                format!(
+                    "reconciling restored retired pack {key}: exceeded foreground verification \
+                     budget"
+                ),
+            );
+            requeue_prio.push(key);
+            continue;
+        }
+        // `key` is already masked in `retired_packs`, so capture `quarantine_gen()` directly
+        // without calling `quarantine_pack`: a verification timeout leaves `key` safely retired
+        // without stranding it in `conflict_quarantined_packs` (review 787 #4685).
+        let q_gen = cas.quarantine_gen();
+        match read_table_stable_until(cas, &key, Some(total_deadline)).await {
             Ok(StableTable::Present { table: actual, meta_hash: actual_meta_hash, .. }) => {
                 let actual_fp = table_fingerprint(&actual);
                 if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                    cas.refresher.clear_retired_probe_error(&key);
                     cas.refresher.certify_pack(&key, actual_fp, actual_meta_hash);
                     if let Some(day_prefix) = pack_day_prefix(&key) {
                         known.pack_day_digests.remove(day_prefix);
@@ -2520,28 +2766,33 @@ async fn reconcile_not_found_retired_packs(
                     );
                     learned = learned.saturating_add(1);
                 } else {
-                    first_err.get_or_insert_with(|| {
+                    cas.refresher.record_retired_probe_error(
+                        &key,
                         format!(
-                            "reconcile of restored retired pack {key} superseded by newer quarantine"
-                        )
-                    });
+                            "reconcile of restored retired pack {key} superseded by newer \
+                             quarantine"
+                        ),
+                    );
                 }
             }
             Ok(StableTable::NotFound) => {
                 if cas.retire_pack_if_current(&key, q_gen) {
+                    cas.refresher.clear_retired_probe_error(&key);
                     cas.refresher.uncertify_pack(&key);
                     if let Some(day_prefix) = pack_day_prefix(&key) {
                         known.pack_day_digests.remove(day_prefix);
                     }
                     known.packs.insert(key, KnownPack::Absent);
                 } else {
-                    first_err.get_or_insert_with(|| {
-                        format!("retire of missing pack {key} superseded by newer quarantine")
-                    });
+                    cas.refresher.record_retired_probe_error(
+                        &key,
+                        format!("retire of missing pack {key} superseded by newer quarantine"),
+                    );
                 }
             }
             Ok(StableTable::Corrupt { meta_hash: actual_meta_hash, .. }) => {
                 if cas.retire_corrupt_pack_if_current(&key, q_gen, actual_meta_hash) {
+                    cas.refresher.clear_retired_probe_error(&key);
                     cas.refresher.uncertify_pack(&key);
                     if let Some(day_prefix) = pack_day_prefix(&key) {
                         known.pack_day_digests.remove(day_prefix);
@@ -2551,20 +2802,27 @@ async fn reconcile_not_found_retired_packs(
                         KnownPack::Listed { table_fp: None, meta_hash: actual_meta_hash },
                     );
                 } else {
-                    first_err.get_or_insert_with(|| {
-                        format!("retire of corrupt pack {key} superseded by newer quarantine")
-                    });
+                    cas.refresher.record_retired_probe_error(
+                        &key,
+                        format!("retire of corrupt pack {key} superseded by newer quarantine"),
+                    );
                 }
             }
             Err(err) => {
                 log::warn!(
                     "cladefsd: CAS: reconciling restored retired pack {key}: {err}: will retry"
                 );
-                first_err.get_or_insert(err);
+                cas.refresher.record_retired_probe_error(&key, err);
+                if is_prio {
+                    requeue_prio.push(key);
+                }
             }
         }
     }
-    (learned, first_err)
+    if !requeue_prio.is_empty() {
+        cas.refresher.prioritize_retired_probes(requeue_prio);
+    }
+    (learned, None)
 }
 
 async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {

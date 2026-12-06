@@ -9959,24 +9959,32 @@ async fn payload_404_then_same_etag_restore_becomes_readable_on_next_poll() {
     );
 }
 
-/// Board 16551 (review 781 #4657): historical `404 NotFound`-retired pack HEAD probes in
-/// `poll_recent_packs` must be strictly bounded per refresh (<= 32 probes) so thousands of deleted
-/// historical packs never starve foreground `GetBlob`, while a foreground `GetBlob` for a restored
-/// historical pack prioritizes that pack key and recovers it on the very first call.
+/// Board 16551 (review 781 #4657, review 787 #4686/#4688): historical `404 NotFound`-retired pack
+/// HEAD probes in `poll_recent_packs` must be strictly bounded per refresh (<= 32 probes) so
+/// thousands of deleted historical packs never starve foreground `GetBlob`, transient probe errors
+/// on a requested pack must return `UNAVAILABLE` rather than `NOT_FOUND`, and a sibling digest in
+/// the same pack must prioritize and recover the restored pack on the very first call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn historical_404_probes_are_bounded_and_prioritize_requested_digest() {
     let cluster = Cluster::new();
-    let blob = noise(1655101, 2048);
-    let rec = format::Record::of(format::sha256(&blob), &blob, 0);
-    let mut pack = rec.encode();
-    let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+    let blob_a = noise(1655101, 2048);
+    let blob_b = noise(1655102, 2048);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack = rec_a.encode();
+    let off_b = pack.len() as u64;
+    pack.extend_from_slice(&rec_b.encode());
+    let table = Table {
+        entries: vec![(rec_a.sha, rec_a.stored_at(0)), (rec_b.sha, rec_b.stored_at(off_b))],
+    };
     pack.extend_from_slice(&table.encode(pack.len() as u64));
 
     let now_ms =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
             as u64;
     let three_days_ago = format::date(now_ms.saturating_sub(3 * 86_400_000));
-    // Place the target pack lexicographically AFTER 80 unrelated retired historical packs (`ff...`).
+    // Place the target pack lexicographically AFTER 100 unrelated retired historical packs (`ff...`),
+    // strictly beyond 3 full 32-key round-robin passes so only prioritization can reach it on call 1.
     let target_key: Arc<str> =
         Arc::from(format!("_cas/packs/{three_days_ago}/ffffffffffffffffffffffffffffffff.pack"));
     cluster.objects.pin_etag(&target_key, "\"same-etag-16551\"");
@@ -9985,39 +9993,59 @@ async fn historical_404_probes_are_bounded_and_prioritize_requested_digest() {
     let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
     reader.cas.indexed().await;
     assert_eq!(
-        reader.entry(&blob).and_then(|e| e.remote.map(|r| r.key)),
+        reader.entry(&blob_a).and_then(|e| e.remote.map(|r| r.key)),
+        Some(Arc::clone(&target_key))
+    );
+    assert_eq!(
+        reader.entry(&blob_b).and_then(|e| e.remote.map(|r| r.key)),
         Some(Arc::clone(&target_key))
     );
 
-    // Retire 80 unrelated deleted historical packs (`0000...0000` .. `0000...004f`).
-    for i in 0u64..80 {
+    // Retire 100 unrelated deleted historical packs (`0000...0000` .. `0000...0063`).
+    for i in 0u64..100 {
         let dead_key: Arc<str> = Arc::from(format!("_cas/packs/{three_days_ago}/{i:032x}.pack"));
         reader.cas.retire_pack(&dead_key);
     }
 
-    // 1. A single `refresh_packs()` must issue at most 32 HEAD probes (NOT all 80).
+    // 1. A single `refresh_packs()` must issue at most 32 HEAD probes (NOT all 100).
     let heads_before = cluster.objects.head_count.load(Ordering::Relaxed);
     reader.cas.refresher.refresh_packs().await.unwrap();
     let heads_after = cluster.objects.head_count.load(Ordering::Relaxed);
     let delta = heads_after - heads_before;
     assert!(
         delta <= 32,
-        "board 16551: single refresh_packs() issued {delta} HEAD probes across 80 retired historical packs (expected <= 32)"
+        "board 16551: single refresh_packs() issued {delta} HEAD probes across 100 retired historical packs (expected <= 32)"
     );
 
-    // 2. Delete `target_key`, observe payload 404 (`retire_pack_and_coord_if_current`), then
-    //    restore identical bytes at `target_key`. Even though `target_key` sorts AFTER all 80
-    //    deleted packs, a single `GetBlob` must prioritize `target_key` and recover it immediately.
+    // 2. Delete `target_key`, observe payload 404 via `blob_a` (so `blob_a` gets `entry.retired`
+    //    while sibling `blob_b` retains `entry.remote`), then restore identical bytes at
+    //    `target_key`.
     cluster.raw.delete(&target_key).await.unwrap();
-    assert_eq!(reader.get(&blob).await, Err(tonic::Code::NotFound));
+    assert_eq!(reader.get(&blob_a).await, Err(tonic::Code::NotFound));
+    assert!(reader.cas.is_pack_retired(&target_key));
+    cluster.raw.put(&target_key, pack.into(), PutMode::Create).await.unwrap();
+
+    // 3. Review 787 #4686: if the prioritized HEAD probe fails transiently (503), requesting
+    //    sibling `blob_b` must return `UNAVAILABLE` (never false `NOT_FOUND`).
+    cluster.objects.rule(Op::Head, &target_key, 1, Act::Fail);
+    assert_eq!(
+        reader.get(&blob_b).await,
+        Err(tonic::Code::Unavailable),
+        "review 787 #4686: transient HEAD failure on prioritized retired pack must return UNAVAILABLE"
+    );
     assert!(reader.cas.is_pack_retired(&target_key));
 
-    cluster.raw.put(&target_key, pack.into(), PutMode::Create).await.unwrap();
+    // 4. Review 787 #4688: once the transient fault clears, a single `GetBlob` for sibling `blob_b`
+    //    must prioritize `target_key` behind 100 dead packs and recover it immediately within <= 32
+    //    HEAD probes.
+    let heads_before = cluster.objects.head_count.load(Ordering::Relaxed);
     assert_eq!(
-        reader.get(&blob).await.as_deref(),
-        Ok(&blob[..]),
-        "board 16551: GetBlob must prioritize and recover restored historical pack behind 80 dead packs"
+        reader.get(&blob_b).await.as_deref(),
+        Ok(&blob_b[..]),
+        "board 16551 / review 787 #4688: sibling GetBlob must prioritize and recover restored historical pack behind 100 dead packs"
     );
+    let delta = cluster.objects.head_count.load(Ordering::Relaxed) - heads_before;
+    assert!(delta <= 33, "expected bounded HEAD probes plus verification HEAD, got {delta}");
     assert!(!reader.cas.is_pack_retired(&target_key));
 }
 
@@ -10072,8 +10100,71 @@ async fn corrupt_pack_coordinate_fails_over_to_intact_duplicate_pack() {
     );
 }
 
+/// Board 16481 / review 787 #4689: if the first `GetBlob` retires a corrupt coordinate and then
+/// encounters a transient error during alternate-pack `lookup_evicted` discovery, a subsequent
+/// retry (with zero index evictions and an empty per-call `failed_coords`) must still resume
+/// `lookup_evicted` and recover the blob from the intact duplicate pack instead of returning
+/// `NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_pack_coordinate_failover_resumes_after_transient_discovery_error() {
+    let cluster = Cluster::new();
+    let blob = noise(1648102, 4096);
+    let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+    let mut intact_pack = rec.encode();
+    let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+    intact_pack.extend_from_slice(&table.encode(intact_pack.len() as u64));
+
+    let mut corrupt_pack = intact_pack.clone();
+    corrupt_pack[100] ^= 0x55;
+
+    let now_ms =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64;
+    let today = format::date(now_ms);
+    let intact_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/0000000000000000000000000004689a.pack"));
+    let corrupt_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/fffffffffffffffffffffffffff4689b.pack"));
+    cluster.raw.put(&intact_key, intact_pack.into(), PutMode::Create).await.unwrap();
+    cluster.raw.put(&corrupt_key, corrupt_pack.into(), PutMode::Create).await.unwrap();
+
+    let fresh = cluster.node("fresh", Settings { memory_bytes: 0, ..settings() }, false);
+    fresh.cas.indexed().await;
+    fresh
+        .cas
+        .learn_remote(rec.sha, Remote { key: Arc::clone(&corrupt_key), stored: rec.stored_at(0) });
+    assert!(!fresh.cas.index_has_evictions());
+
+    // Fail the suffix GET on `intact_key` once so Request 1 retires `corrupt_key` and returns
+    // `UNAVAILABLE` during `lookup_evicted` without finding `intact_key`.
+    cluster.objects.rule(Op::Get, &intact_key, 1, Act::Fail);
+    assert_eq!(
+        fresh.get(&blob).await,
+        Err(tonic::Code::Unavailable),
+        "review 787 #4689: Request 1 must retire corrupt_key and return UNAVAILABLE on transient discovery error"
+    );
+    assert!(
+        fresh.entry(&blob).and_then(|e| e.remote).is_none(),
+        "corrupt_key must already be retired after Request 1"
+    );
+    assert!(!fresh.cas.index_has_evictions());
+
+    // Request 2 starts with no live coordinate and zero index evictions, yet must still resume
+    // `lookup_evicted` and recover `blob` from `intact_key`.
+    assert_eq!(
+        fresh.get(&blob).await.as_deref(),
+        Ok(&blob[..]),
+        "review 787 #4689: Request 2 must resume duplicate-pack recovery after prior transient failure"
+    );
+    assert_eq!(
+        fresh.entry(&blob).and_then(|e| e.remote.map(|r| r.key)),
+        Some(Arc::clone(&intact_key))
+    );
+}
+
 /// Board 16446: an unverified manifest learned via `learn_table(..., false)` must NOT bypass
-/// live pack verification in `lookup_evicted` via either `cas.index` or `evicted_progress`.
+/// live pack verification in `lookup_evicted`, `put_action`/`find_missing(confirm=true)`, or
+/// `outputs_known` (review 787 #4690).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unverified_manifest_learn_does_not_bypass_lookup_evicted_verification() {
     let cluster = Cluster::new();
@@ -10105,7 +10196,7 @@ async fn unverified_manifest_learn_does_not_bypass_lookup_evicted_verification()
     // Upload live `pack_a` (only `blob_a`) AFTER bootstrap so `node.cas.index` holds no prior
     // fingerprint for `pack_key`, then ingest unverified `stale_table` (claiming `blob_a`+`blob_b`).
     cluster.raw.put(&pack_key, pack_a.into(), PutMode::Create).await.unwrap();
-    let outcome = node.cas.learn_table(&pack_key, stale_table, stale_fp, false);
+    let outcome = node.cas.learn_table(&pack_key, stale_table.clone(), stale_fp, false);
     assert!(
         matches!(outcome, LearnOutcome::Applied),
         "test precondition: unverified manifest table must install into index"
@@ -10113,15 +10204,88 @@ async fn unverified_manifest_learn_does_not_bypass_lookup_evicted_verification()
     let entry_b = node.entry(&blob_b).expect("blob_b must be present in index from manifest");
     assert!(entry_b.remote.is_some() && !entry_b.remote_verified);
 
-    // `lookup_evicted` for `blob_b` must NOT trust the unverified manifest entry in `cas.index`
-    // or `evicted_progress`; it must verify against the live pack (which lacks `blob_b`) and
-    // return empty.
+    // 1. Review 787 #4690: `outputs_known` must NOT treat an unverified manifest-only entry as
+    //    placed for waiting action publication.
+    let unplaced_b = [format::Output { sha: rec_b.sha, size: blob_b.len() as u64, at: None }];
+    assert!(
+        node.cas.outputs_known(&unplaced_b)[0].at.is_none(),
+        "review 787 #4690: outputs_known must reject unverified manifest-only coordinates"
+    );
+
+    // 2. `lookup_evicted` for `blob_b` must NOT trust the unverified manifest entry in `cas.index`
+    //    or `evicted_progress`; it must verify against the live pack (which lacks `blob_b`) and
+    //    return empty.
     let wanted: HashSet<Digest> = [digest(&blob_b)].into_iter().collect();
     let (found, err) = remote::lookup_evicted(&node.cas, &wanted, &HashSet::new()).await;
     assert_eq!(err, None);
     assert!(
         !found.contains_key(&digest(&blob_b)),
         "board 16446: lookup_evicted must not return unverified manifest coordinate for missing blob_b: {found:?}"
+    );
+
+    // 3. Review 787 #4690: `put_action` (via `find_missing_with_remotes(confirm=true)`) must
+    //    reject stale manifest-only `blob_b` with `FAILED_PRECONDITION`, while live-verifying and
+    //    accepting genuinely present `blob_a` from the same manifest.
+    let action_bad = format::sha256(b"action-stale-manifest-16446");
+    let err = node
+        .cas
+        .put_action(action_bad, b"res-bad".to_vec(), &[digest(&blob_b)])
+        .await
+        .expect_err("review 787 #4690: put_action must refuse stale manifest-only output");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+    let action_ok = format::sha256(b"action-valid-manifest-16446");
+    node.cas
+        .put_action(action_ok, b"res-ok".to_vec(), &[digest(&blob_a)])
+        .await
+        .expect("review 787 #4690: put_action must live-verify and accept genuinely present manifest output");
+    assert!(
+        node.entry(&blob_a).is_some_and(|e| e.remote_verified),
+        "live verification must promote genuinely present manifest output to remote_verified"
+    );
+}
+
+/// Board 16446 / review 787 #4691: `Store::lookup_local_batch` for a recovered `.up` pack matched
+/// only by a manifest (`mark_up_manifested`, never live-verified against the bucket) must preserve
+/// `remote_verified == false` instead of promoting it to live-verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_batch_lookup_preserves_unverified_recovered_up_provenance() {
+    let cluster = Cluster::new();
+    let blob_a = noise(1644611, 1024);
+    let blob_b = noise(1644612, 1024);
+
+    // Upload a pack via `writer`, flush so its `.up` file and manifest exist, then DELETE the pack
+    // object from the bucket while leaving its `.up` file on local disk and its manifest in the
+    // bucket (simulating a missing historical pack whose `.up` and old manifest survive restart).
+    let writer = cluster.node("writer", Settings { memory_bytes: 0, ..settings() }, false);
+    writer.put(&[&blob_a, &blob_b]).await;
+    writer.cas.flush().await.unwrap();
+    let pack_key = writer.entry(&blob_a).and_then(|e| e.remote.map(|r| r.key)).unwrap();
+    drop(writer);
+
+    cluster.raw.delete(&pack_key).await.unwrap();
+
+    // Restart with `index_entries: 1` so `mark_up_manifested` matches the recovered `.up` pack
+    // purely against the surviving manifest (setting `remote_verified == false`) and evicts
+    // `blob_a` when `blob_b` is learned.
+    let restarted =
+        cluster.node("writer", Settings { memory_bytes: 0, index_entries: 1, ..settings() }, false);
+    restarted.cas.indexed().await;
+    assert!(restarted.cas.index_has_evictions());
+
+    // Read `blob_a` (served from local `.up` via `lookup_local_batch` fallback): it succeeds from
+    // local disk, yet MUST NOT promote the unverified bucket coordinate to `remote_verified == true`
+    // or mark it placed in `outputs_known`.
+    assert_eq!(restarted.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+    let entry_a = restarted.entry(&blob_a).expect("blob_a placed by lookup_local_batch");
+    assert!(
+        !entry_a.remote_verified,
+        "review 787 #4691: lookup_local_batch must not promote manifest-only recovered .up pack to remote_verified"
+    );
+    let out_a = [format::Output { sha: digest(&blob_a).sha, size: blob_a.len() as u64, at: None }];
+    assert!(
+        restarted.cas.outputs_known(&out_a)[0].at.is_none(),
+        "review 787 #4691: outputs_known must not treat manifest-only recovered .up pack as durable in bucket"
     );
 }
 
