@@ -45,11 +45,11 @@ function usageAndExit(reason) {
 
 function resolvePaths() {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-  const unkernelDir = process.env.UNKERNEL_DIR || path.join(repoRoot, "vendor", "unkernel");
+  const unkernelDir = process.env.UNKERNEL_DIR || path.join(repoRoot, "gpl", "unkernel");
   const unkernelNodeEntry = path.join(path.resolve(unkernelDir), "js", "node.ts");
   if (!fs.existsSync(unkernelNodeEntry)) {
     usageAndExit(
-      `unkernel entrypoint not found: ${unkernelNodeEntry} (run \`git submodule update --init vendor/unkernel\` or set UNKERNEL_DIR)`
+      `unkernel entrypoint not found: ${unkernelNodeEntry} (run \`git submodule update --init gpl/unkernel\` or set UNKERNEL_DIR)`
     );
   }
 

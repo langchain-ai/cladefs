@@ -814,17 +814,22 @@ fn a_drain_racing_a_finishing_start_stops_reads_before_releasing_the_slot() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    // Simulate the race where drain begins and its initial `stop_reads` pass runs BEFORE
-    // `backend.start` finishes attaching device 0 (`hold_starts` prevents `starting.cancel()`
-    // from attaching early; review 547 #3540); then release `hold_starts` so `start` completes
-    // after the initial `stop_reads` pass with `drain::draining` already true.
-    daemon.draining.send_replace(true);
+    // Simulate the race where drain's initial `stop_reads` pass runs BEFORE `backend.start`
+    // finishes attaching device 0 (`hold_starts` prevents `starting.cancel()` from attaching
+    // early; review 547 #3540), and then `drain::draining` becomes true before releasing
+    // `hold_starts`. Run and verify initial `stop_reads` before flipping `daemon.draining` so
+    // `mount_now`'s `select!` cannot race ahead and insert device 0 into `state.stopping` via
+    // `starting.cancel()` before the pre-release assertion runs (board 16348).
     stop_reads(&daemon);
     fake.with(|state| {
         assert!(
             state.attached.is_empty() && state.stopping.is_empty(),
             "device 0 was not attached yet when initial stop_reads ran"
         );
+    });
+    daemon.draining.send_replace(true);
+    fake.with(|state| {
+        assert!(state.attached.is_empty(), "hold_starts keeps device 0 unattached until released");
         state.hold_starts = false;
     });
 

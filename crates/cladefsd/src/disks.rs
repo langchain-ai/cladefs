@@ -485,7 +485,7 @@ impl DiskPool {
     /// allotment on `disk` immediately and renames atomically into `<CELL_PADDED>` on the same FS.
     pub(crate) fn staging_path(disk: &ManagedDisk, tenant: u64) -> Result<PathBuf, Errno> {
         let tenant_dir = Self::ensure_tenant_dir(disk, tenant)?;
-        let nonce: u64 = rand::random();
+        let nonce: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
         Ok(tenant_dir.join(format!(".staging-{nonce:016x}")))
     }
 
@@ -717,7 +717,10 @@ impl DiskPool {
     /// returning `(removed_count, pending_owned)` where `pending_owned` holds any `.staging-*`
     /// directories carrying `store` plus an owned (or unreadable) `unmade` marker so startup can
     /// reconcile bucket retirement before removing them (review 444 #2816).
-    pub(crate) fn reap_staging_with_pending(&self) -> (usize, Vec<PathBuf>) {
+    pub(crate) fn reap_staging_with_pending(
+        &self,
+        local: &local_cell::Host,
+    ) -> (usize, Vec<PathBuf>) {
         let mut removed = 0;
         let mut pending_owned = Vec::new();
         for disk in &self.disks {
@@ -742,7 +745,7 @@ impl DiskPool {
                             pending_owned.push(path);
                             continue;
                         }
-                        if let Err(err) = host_fs::remove_dir_all(&path) {
+                        if let Err(err) = local_cell::remove_dir_all_on(local, &path) {
                             log::warn!("cladefsd: reaping staging {}: {err}", path.display());
                         } else {
                             removed += 1;
@@ -900,7 +903,8 @@ mod tests {
             bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: 0x42 },
         )
         .unwrap();
-        let (reaped, pending) = pool.reap_staging_with_pending();
+        let local = local_cell::Host::new();
+        let (reaped, pending) = pool.reap_staging_with_pending(&local);
         assert_eq!(reaped, 1);
         assert_eq!(pending, vec![owned_leftover.clone()]);
         assert!(!leftover.exists());

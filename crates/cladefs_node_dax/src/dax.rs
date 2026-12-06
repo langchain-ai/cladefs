@@ -2731,29 +2731,9 @@ impl DaxAttachment {
             return Ok(());
         }
 
-        // Grow cell capacity (including CoW/B-tree headroom, board 15833) before resizing the
-        // BlockDevice.
-        match &*self.backend {
-            DiskBackend::Embedded { daemon, cell, .. } => {
-                let open_cell = cell.open_cell();
-                let info = open_cell
-                    .info()
-                    .map_err(|errno| anyhow::anyhow!("reading cell info for resize: {errno}"))?;
-                let target_cap = cladefs_core::memory::disk_cell_capacity(new_size);
-                if target_cap > info.capacity {
-                    daemon.block_on(open_cell.set_capacity(target_cap)).map_err(|errno| {
-                        anyhow::anyhow!("growing cell capacity to {target_cap}: {errno}")
-                    })?;
-                }
-            }
-            DiskBackend::External { client, .. } => {
-                let cap = client.capacity();
-                ensure!(
-                    new_size <= cap,
-                    "newSize ({new_size}) exceeds external cladefsd cell capacity ({cap})"
-                );
-            }
-        }
+        // Grow or verify cell capacity (including CoW/B-tree headroom, boards 15833, 15854) before
+        // resizing the BlockDevice.
+        self.backend.ensure_capacity_for(new_size)?;
 
         // Never flush pending uncommitted discards prematurely during resize (mirrors cladefsd
         // `handler.rs::resize_disk`).
@@ -4272,6 +4252,141 @@ mod tests {
         unsafe {
             external_memory_deleter(
                 raw_mem.cast(),
+                total_bytes as usize,
+                total_bytes as usize as *mut c_void,
+            );
+        }
+    }
+
+    /// Board 15854: creating a disk cell with `capacity == disk_size` must still provision the
+    /// required CoW reserve (`disk_cell_capacity(disk_size)`), and resizing an external DAX disk
+    /// must enforce `disk_cell_capacity(new_size) <= client.capacity()` rather than consuming the
+    /// CoW reserve up to raw `client.capacity()`.
+    #[test]
+    fn external_disk_create_and_resize_preserve_cow_reserve() {
+        use crate::daemon::{create_disk_cell_with_socket, fork_disk_cell_with_socket};
+
+        let daemon = test_daemon();
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock_path = sock_dir.path().join("cladefsd-15854.sock");
+        daemon.serve_vm_processes(&sock_path).unwrap();
+
+        // 1. Creating an external disk with `capacity == disk_size` automatically expands cell
+        //    capacity to at least `disk_cell_capacity(disk_size)`.
+        let disk_size = 512 * 1024u64;
+        let expected_cap = cladefs_core::memory::disk_cell_capacity(disk_size);
+        let created =
+            create_disk_cell_with_socket(Some(&sock_path), DEFAULT_TENANT, disk_size, disk_size)
+                .unwrap();
+        assert!(
+            created.client().unwrap().capacity() >= expected_cap,
+            "created external disk cell must include CoW reserve ({} >= {expected_cap})",
+            created.client().unwrap().capacity()
+        );
+        let v1 = created.make_version(None).unwrap();
+        created.close().unwrap();
+        drop(created);
+
+        // 2. Fork with an explicit external cell capacity large enough for `disk_size` (including
+        //    CoW reserve) but too small for `disk_cell_capacity(grown_size)`, even though
+        //    `grown_size <= cap`.
+        let grown_size = 2 * 1024 * 1024u64;
+        let tight_cap = cladefs_core::memory::disk_cell_capacity(disk_size);
+        assert!(
+            grown_size < tight_cap
+                && cladefs_core::memory::disk_cell_capacity(grown_size) > tight_cap,
+            "precondition: grown_size fits inside raw cap but its CoW-reserved capacity exceeds cap"
+        );
+        let fork = Arc::new(
+            fork_disk_cell_with_socket(Some(&sock_path), DEFAULT_TENANT, v1, tight_cap, false)
+                .unwrap(),
+        );
+        let host_ps = slabs::page_size();
+        let window_len = 4 * 1024 * 1024u64;
+        let ram_limit = (4 * host_ps).max(64 * 1024);
+        let phys_base = ram_limit;
+        let total_bytes = phys_base + window_len;
+        let raw_mem = reserve_external_memory64(ram_limit as usize, total_bytes as usize).unwrap();
+        // SAFETY: `raw_mem` is an exclusive `total_bytes`-byte `mmap` reservation.
+        let att = unsafe {
+            DaxAttachment::new(
+                Arc::clone(&fork),
+                raw_mem,
+                AttachConfig {
+                    ram_limit,
+                    phys_base,
+                    window_len,
+                    total_bytes,
+                    disk_size,
+                    read_only: false,
+                    is_shared: false,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+            )
+        }
+        .unwrap();
+
+        // Resizing to `grown_size` must fail because `disk_cell_capacity(grown_size) > tight_cap`.
+        let err = att.resize(grown_size).unwrap_err();
+        assert!(
+            err.to_string().contains("CoW reserve"),
+            "expected CoW reserve capacity refusal, got: {err:#}"
+        );
+        assert_eq!(fork.blocks().size().unwrap(), disk_size);
+        // Unattached helper (`ensure_capacity_for`) enforces the exact same rule.
+        assert!(fork.ensure_capacity_for(grown_size).is_err());
+
+        att.revoke_window();
+        drop(att);
+        fork.close().unwrap();
+        drop(fork);
+        // SAFETY: Releasing external mmap reservation after `att` dropped.
+        unsafe {
+            external_memory_deleter(
+                raw_mem.cast(),
+                total_bytes as usize,
+                total_bytes as usize as *mut c_void,
+            );
+        }
+
+        // 3. Fork with capacity covering `disk_cell_capacity(grown_size)` allows resize cleanly.
+        let roomy_cap = cladefs_core::memory::disk_cell_capacity(grown_size);
+        let roomy = Arc::new(
+            fork_disk_cell_with_socket(Some(&sock_path), DEFAULT_TENANT, v1, roomy_cap, false)
+                .unwrap(),
+        );
+        let raw_mem2 = reserve_external_memory64(ram_limit as usize, total_bytes as usize).unwrap();
+        // SAFETY: `raw_mem2` is an exclusive `total_bytes`-byte `mmap` reservation.
+        let att2 = unsafe {
+            DaxAttachment::new(
+                Arc::clone(&roomy),
+                raw_mem2,
+                AttachConfig {
+                    ram_limit,
+                    phys_base,
+                    window_len,
+                    total_bytes,
+                    disk_size,
+                    read_only: false,
+                    is_shared: false,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+            )
+        }
+        .unwrap();
+        att2.resize(grown_size).unwrap();
+        assert_eq!(roomy.blocks().size().unwrap(), grown_size);
+
+        att2.revoke_window();
+        drop(att2);
+        roomy.close().unwrap();
+        drop(roomy);
+        // SAFETY: Releasing external mmap reservation after `att2` dropped.
+        unsafe {
+            external_memory_deleter(
+                raw_mem2.cast(),
                 total_bytes as usize,
                 total_bytes as usize as *mut c_void,
             );

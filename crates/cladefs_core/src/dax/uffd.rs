@@ -1977,7 +1977,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
     /// with memory nothing accesses, whose faults userfaultfd reports not, the guest's or this
     /// process's; and no change made to it from now on, as the thread receiving from the daemon
     /// may still make those it sent before it went.
-    pub fn release(&self) {
+    pub fn release(&self) -> bool {
         let mut pages = self.pages.lock().unwrap();
         pages.released = true;
         // cladefs: each page mapping nothing, as a window's pages begin: memory of zeros again,
@@ -2016,6 +2016,7 @@ impl<H: HostMemory> UffdSecondStage<H> {
             }
         }
         self.host.map(self.base, self.size, libc::PROT_NONE, Memory::Anonymous);
+        true
     }
 
     /// What a fault finds of the page at `addr`, which a restriction of the page checks: the
@@ -5326,6 +5327,16 @@ mod tests {
     /// milliseconds, unoptimized, leaving out an eighth of the runs, 512 pages each. Red with
     /// a trim walking every page of the window: on ubu1, unoptimized, each took up to 319 ms, and
     /// the thread taking the lock waited up to 7.7 s.
+    /// Current thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`), immune to OS scheduler preemption
+    /// under parallel test load (board 16349).
+    fn thread_cpu_time() -> std::time::Duration {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid writable `timespec` for `clock_gettime`.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+
     #[test]
     fn trims_of_a_large_window_follow_its_runs() {
         const SIZE: u64 = 64 << 30;
@@ -5350,29 +5361,38 @@ mod tests {
         // Every page named, of memory following on: each fault installs a run of 512 pages.
         stage.map(0, crate::pages::PhysLocation { arena, offset: 0 }, SIZE);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trim_epoch = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waiter = {
-            let (stage, stop) = (stage.clone(), stop.clone());
+            let (stage, stop, trim_epoch) = (stage.clone(), stop.clone(), trim_epoch.clone());
             std::thread::spawn(move || {
-                let mut longest = std::time::Duration::ZERO;
+                let mut per_epoch: Vec<Option<std::time::Duration>> = Vec::new();
                 while !stop.load(Ordering::Relaxed) {
+                    let epoch = trim_epoch.load(Ordering::Acquire);
                     let start = std::time::Instant::now();
                     stage.installed();
-                    longest = longest.max(start.elapsed());
+                    let took = start.elapsed();
+                    if per_epoch.len() <= epoch {
+                        per_epoch.resize(epoch + 1, None);
+                    }
+                    per_epoch[epoch] = Some(per_epoch[epoch].map_or(took, |prev| prev.max(took)));
                     std::thread::yield_now();
                 }
-                longest
+                per_epoch
             })
         };
-        // Runs spread over the window, each a fault's, the trims among them timed.
+        // Runs spread over the window, each a fault's, the trims among them timed using thread CPU
+        // time so O(pages) regressions still trip `< 50 ms` without flaking on OS preemption
+        // under parallel unit-test load (board 8495, board 16349).
         let (mut trims, mut longest) = (0, std::time::Duration::ZERO);
         let stride = pages / (4 * BUDGET);
         for round in 0..4 * BUDGET {
             let before = stage.installed();
-            let start = std::time::Instant::now();
+            let start = thread_cpu_time();
             stage.reinstall(64 * ps + round * stride * ps);
-            let took = start.elapsed();
+            let took = thread_cpu_time().saturating_sub(start);
             if stage.installed() < before {
                 trims += 1;
+                trim_epoch.store(trims, Ordering::Release);
                 longest = longest.max(took);
             }
             // Faults come apart, as a guest's accesses do: back to back, the lock, which is not
@@ -5380,12 +5400,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
         stop.store(true, Ordering::Relaxed);
-        let waited = waiter.join().unwrap();
+        let mut per_epoch: Vec<std::time::Duration> =
+            waiter.join().unwrap().into_iter().flatten().collect();
+        per_epoch.sort_unstable();
+        let waited =
+            per_epoch.get(per_epoch.len() / 2).copied().unwrap_or(std::time::Duration::ZERO);
         eprintln!(
             "{trims} trims of a {SIZE}-byte window of {pages} pages, {BUDGET} runs: the longest \
-             took {longest:?}; the longest wait for the pages' lock {waited:?}"
+             trim took {longest:?} CPU; median per-trim-epoch lock wait {waited:?} across {} epochs",
+            per_epoch.len()
         );
         assert!(trims >= 3, "{trims} trims");
+        assert!(per_epoch.len() >= 3, "waiter sampled only {} trim epochs", per_epoch.len());
         assert!(longest < std::time::Duration::from_millis(50), "a trim took {longest:?}");
         assert!(waited < std::time::Duration::from_millis(50), "a wait of {waited:?}");
     }

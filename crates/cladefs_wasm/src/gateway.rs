@@ -218,6 +218,7 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::Decommissioned { .. }
         | layout::Kind::ObjectIds { .. }
         | layout::Kind::Wal { .. }
+        | layout::Kind::SharedWal { .. }
         | layout::Kind::Former { .. }
         | layout::Kind::Unknown => (false, false, false, false),
     };
@@ -719,6 +720,50 @@ pub fn validate_head_transition(
                     ));
                 }
             };
+            // Enforce `FIRST`-based sequential KEK and DEK generations and valid KEK references on
+            // head creation so a new head cannot start near `u32::MAX` or skip ahead to exhaust
+            // future rotation (board 16167, board 16260, review 652 #4078/#4082/#4083, review 678
+            // #4266). Inherited DEKs keep their ancestor generations and only validate KEK refs.
+            let mut next_kek_gen: u32 = 0;
+            let mut seen_kek_gens = BTreeSet::new();
+            for kek in &next.keks {
+                let expected = next_kek_gen
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corrupt("cell KEK generations exhausted".into()))?;
+                if kek.generation != expected {
+                    return Err(Error::Corrupt(
+                        "initial cell KEK generation must start at 1 and increment sequentially"
+                            .into(),
+                    ));
+                }
+                seen_kek_gens.insert(kek.generation);
+                next_kek_gen = kek.generation;
+            }
+            let mut next_dek_gen: u32 = 0;
+            for dek in &next.deks {
+                let expected = next_dek_gen
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corrupt("cell DEK generations exhausted".into()))?;
+                if dek.generation != expected {
+                    return Err(Error::Corrupt(
+                        "initial cell DEK generation must start at 1 and increment sequentially"
+                            .into(),
+                    ));
+                }
+                if !seen_kek_gens.contains(&dek.kek) {
+                    return Err(Error::Corrupt(
+                        "cell DEK references unknown KEK generation".into(),
+                    ));
+                }
+                next_dek_gen = dek.generation;
+            }
+            for inh in &next.inherited {
+                if !seen_kek_gens.contains(&inh.dek.kek) {
+                    return Err(Error::Corrupt(
+                        "inherited DEK references unknown KEK generation".into(),
+                    ));
+                }
+            }
             let added_keks = next.keks.iter().map(|k| hex_encode(&k.wrapped.0)).collect();
             Ok(HeadTransition {
                 cell: cell.to_string(),
@@ -847,15 +892,87 @@ pub fn validate_head_transition(
                 return Err(Error::Corrupt("head takeover must set a non-zero holder".into()));
             }
 
+            if next.owner != prev.owner {
+                return Err(Error::Corrupt("head owner cannot be mutated".into()));
+            }
+
             let prev_keks: BTreeSet<&[u8]> =
                 prev.keks.iter().map(|k| k.wrapped.0.as_slice()).collect();
             if !next.shredded {
+                // Require unique KEK generations and sequential increments for newly added KEKs
+                // so a prepended/appended duplicate generation can never shadow an existing
+                // mapping and a client cannot jump to `u32::MAX` to exhaust rotation (review 652
+                // #4078, board 16260 / #4082).
+                let mut seen_kek_gens = BTreeSet::new();
+                for nk in &next.keks {
+                    if !seen_kek_gens.insert(nk.generation) {
+                        return Err(Error::Corrupt("duplicate cell KEK generation in head".into()));
+                    }
+                }
                 for pk in &prev.keks {
-                    if !next.keks.iter().any(|nk| nk.wrapped.0 == pk.wrapped.0) {
+                    if !next.keks.iter().any(|nk| nk == pk) {
                         return Err(Error::Corrupt(
-                            "cannot drop existing cell KEKs from head".into(),
+                            "cannot drop or rewrite existing cell KEKs in head".into(),
                         ));
                     }
+                }
+                let mut max_kek_gen = prev.keks.iter().map(|k| k.generation).max().unwrap_or(0);
+                for nk in &next.keks {
+                    if prev.keks.iter().any(|pk| pk == nk) {
+                        continue;
+                    }
+                    let expected = max_kek_gen
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Corrupt("cell KEK generations exhausted".into()))?;
+                    if nk.generation != expected {
+                        return Err(Error::Corrupt(
+                            "added cell KEK generation must be the next sequential generation"
+                                .into(),
+                        ));
+                    }
+                    max_kek_gen = nk.generation;
+                }
+            }
+            if !next.shredded && !is_fork_abandon {
+                if !next.deks.starts_with(&prev.deks) {
+                    return Err(Error::Corrupt(
+                        "cannot drop or rewrite existing cell DEKs in head".into(),
+                    ));
+                }
+                // Compare against the maximum across ALL previously stored DEKs (not only `.last()`)
+                // and require sequential `max + 1` increments so unordered legacy heads cannot
+                // accept duplicates and a client cannot jump to `u32::MAX` to exhaust native
+                // rotation (review 652 #4083, board 16260 / #4082).
+                let mut max_dek_gen = prev.deks.iter().map(|d| d.generation).max().unwrap_or(0);
+                for dek in &next.deks[prev.deks.len()..] {
+                    let expected = max_dek_gen
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Corrupt("cell DEK generations exhausted".into()))?;
+                    if dek.generation != expected {
+                        return Err(Error::Corrupt(
+                            "added cell DEK generation must be the next sequential generation"
+                                .into(),
+                        ));
+                    }
+                    if !next.keks.iter().any(|k| k.generation == dek.kek) {
+                        return Err(Error::Corrupt(
+                            "added cell DEK references unknown KEK generation".into(),
+                        ));
+                    }
+                    max_dek_gen = dek.generation;
+                }
+                let initial_keying =
+                    prev.deks.is_empty() && prev.inherited.is_empty() && !next.deks.is_empty();
+                if next.inherited != prev.inherited
+                    && (!initial_keying
+                        || next
+                            .inherited
+                            .iter()
+                            .any(|inh| !next.keks.iter().any(|k| k.generation == inh.dek.kek)))
+                {
+                    return Err(Error::Corrupt(
+                        "cannot drop or rewrite existing inherited DEKs in head".into(),
+                    ));
                 }
             }
             let added_keks = next

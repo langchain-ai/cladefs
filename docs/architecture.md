@@ -151,15 +151,14 @@ cell in the bucket); the proto says how (TASK-154). A version is immutable: any
 number of hosts fork one at once, and none writes it (TASK-158). A base forked
 on several hosts is made a version first (`ForkCell`'s `version`).
 
-Beside the control API, on its socket, the daemon serves its Mount service
-(`crates/cladefs/proto/cladefs/mount/v1/mount.proto`), which shows cells on the
-host through FUSE (`CLADEFSD_MOUNT`). The FUSE server and its mount through
-`/dev/fuse` are `crates/cladefs_fuse`, a crate apart from the host's Fxfs
-(`crates/cladefs_fs`), which the daemon links only when built with its `mount`
-feature: on unless a build says otherwise (board 14536). A daemon built without
-it, as a process embedding one builds it (`crates/libcladefs`), or one not on
-Linux, mounts no cells: asked to, it refuses to start, and its Mount calls fail
-`UNIMPLEMENTED`, each saying why.
+With `[fuse].mountpoint`, the daemon shows every disk cell its disks keep as a file of one FUSE
+mount, `MOUNTPOINT/TENANT/CELL/volume.img` beside `cell.json` (`crates/cladefsd/src/fuse.rs`, board
+16153), through `/dev/fuse` (`fuser`), for a host with no kernel block devices to loop-mount. A
+file's opening opens its cell in the daemon's process as its writer (`crate::embedded`), held in
+the cell table as a VM process's connection holds it, so neither takes a cell the other has; its
+image is a `BlockDevice` opened as a VM's `F_DISK` opens it (`crate::disk_image`). Its last file
+let go of closes the cell; the drain commits and closes every one, then detaches the mount. A
+daemon not on Linux, asked to mount it, refuses to start.
 
 The daemon must be able to kill each VM process (it is the daemon's user's, or
 the daemon has `CAP_KILL`), and refuses a connection whose process it could

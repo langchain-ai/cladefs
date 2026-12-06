@@ -155,6 +155,9 @@ pub struct Config {
     /// workers.
     #[serde(default)]
     pub serve_nfs: ServeNfsConfig,
+    /// Every disk cell of the daemon's disks as a file of a FUSE mount (`volume.img`, board 16153).
+    #[serde(default)]
+    pub fuse: FuseConfig,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -667,30 +670,30 @@ impl CasConfig {
 
 /// Byte count deserialized from either an integer (`1073741824`) or a suffixed string
 /// (`"500GiB"`, `"1.5TiB"`, `"256MiB"`, `"64KiB"`, `"100GB"`).
-/// Shared `unkernel` Wasm/Linux runtime paths used by remote filesystem export workers
-/// (`[serve_9p]`, and future protocol sections such as NFSv4; board 16073).
+/// Shared `unkernel` Wasm/Linux runtime paths used by in-process remote filesystem exports
+/// (`[serve_9p]` and `[serve_nfs]`; boards 16073, 16074, 16258).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnkernelRuntimeConfig {
-    /// Path to the patched Node.js binary exporting `node_wasm_dax_*`.
+    /// Legacy/unused: previously pointed to a Node.js binary before in-process V8 (board 16258).
     #[serde(default)]
     pub node_bin: Option<PathBuf>,
-    /// Path to the `unkernel` checkout directory containing `js/node.ts`.
+    /// Legacy/unused: previously pointed to an `unkernel` JS checkout before in-process Rust host.
     #[serde(default)]
     pub unkernel_dir: Option<PathBuf>,
-    /// Path to the `arch/wasm` memory64 Linux `vmlinux` image.
+    /// Path to the `arch/wasm` memory64 Linux `vmlinux` / `unkernel.wasm` image.
     #[serde(default)]
     pub kernel: Option<PathBuf>,
-    /// Path to the `unkernel` guest `initrd` (`base.cpio`).
+    /// Optional path to the `unkernel` guest `initrd` (`base.cpio`).
     #[serde(default)]
     pub initrd: Option<PathBuf>,
-    /// Optional path to `serve-export-worker.mjs` (defaults beside `unkernel_dir` or in-tree).
+    /// Legacy/unused: previously pointed to `serve-export-worker.mjs` before in-process Rust host.
     #[serde(default)]
     pub worker_script: Option<PathBuf>,
-    /// Optional explicit path to the compiled `cladefs_node_dax.node` addon.
+    /// Legacy/unused: previously pointed to `cladefs_node_dax.node` before in-process V8.
     #[serde(default)]
     pub addon_path: Option<PathBuf>,
-    /// Guest RAM per export worker in MiB (default 512).
+    /// Guest RAM per export VM in MiB (default 512).
     #[serde(default)]
     pub memory_mib: Option<u32>,
 }
@@ -746,6 +749,78 @@ impl Serve9pConfig {
             return Err("serve_9p.memory_mib must be positive".to_owned());
         }
         Ok(())
+    }
+}
+
+/// `[fuse]` section: every `Kind::Disk` cell of the daemon's disks as a regular file,
+/// `<mountpoint>/<TENANT>/<CELL>/volume.img`, beside its `cell.json`, in one FUSE mount (Linux;
+/// `cladefsd::fuse`, board 16153).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FuseConfig {
+    /// The directory the daemon mounts its FUSE filesystem on, absolute: none if unset.
+    #[serde(default)]
+    pub mountpoint: Option<PathBuf>,
+    /// What `fsync(2)` and `fdatasync(2)` of a `volume.img` wait for: the commit `local` (the
+    /// default), or `uploaded`, in the bucket.
+    #[serde(default)]
+    pub fsync: FuseSync,
+    /// The uid owning every file and directory of the mount (default: the daemon's).
+    #[serde(default)]
+    pub uid: Option<u32>,
+    /// The gid owning every file and directory of the mount (default: the daemon's).
+    #[serde(default)]
+    pub gid: Option<u32>,
+    /// `volume.img`'s permission bits, in octal (`"0600"`; default `"0644"`): directories have
+    /// the same with execute where read is, `cell.json` its read bits alone.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Whether users other than the one that mounted it reach the mount (`allow_other`), each held
+    /// to `uid`, `gid` and `mode` by the kernel (`default_permissions`). Off by default: the
+    /// mounting user's alone, as a FUSE mount is. A daemon not root needs `user_allow_other` in
+    /// `/etc/fuse.conf` for it.
+    #[serde(default)]
+    pub allow_other: bool,
+}
+
+/// A commit's level a FUSE disk file's `fsync(2)` waits for (`[fuse].fsync`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuseSync {
+    /// Synced to the host's disk: what a VM's flush waits for.
+    #[default]
+    Local,
+    /// In the bucket: for a host whose disk doesn't outlive it, as a container's.
+    Uploaded,
+}
+
+impl FuseConfig {
+    /// `volume.img`'s permission bits when `mode` names none.
+    pub const DEFAULT_MODE: u32 = 0o644;
+
+    /// `volume.img`'s permission bits: `mode`'s, parsed as octal, or [`Self::DEFAULT_MODE`];
+    /// refused unless they are permission bits alone (`0` to `0777`).
+    pub fn mode(&self) -> Result<u32, String> {
+        let Some(mode) = &self.mode else { return Ok(Self::DEFAULT_MODE) };
+        let bad = || format!("fuse.mode must be octal permission bits, 0 to 0777, got {mode:?}");
+        let digits = mode.strip_prefix("0o").unwrap_or(mode);
+        if digits.is_empty() || digits.len() > 4 {
+            return Err(bad());
+        }
+        match u32::from_str_radix(digits, 8) {
+            Ok(bits) if bits <= 0o777 => Ok(bits),
+            _ => Err(bad()),
+        }
+    }
+
+    /// Validates `[fuse]`: its mountpoint, if any, absolute, and its mode permission bits.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mountpoint) = &self.mountpoint
+            && !mountpoint.is_absolute()
+        {
+            return Err(format!("fuse.mountpoint must be absolute, got {}", mountpoint.display()));
+        }
+        self.mode().map(drop)
     }
 }
 
@@ -1141,6 +1216,7 @@ impl Config {
         self.cas.validate()?;
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
+        self.fuse.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }
@@ -1603,5 +1679,24 @@ memory_mib = 512
         // Disabled section is not validated.
         let disabled = Config::from_toml_str("[serve_nfs]\nthreads = 0\n").unwrap();
         disabled.validate().unwrap();
+    }
+
+    /// `[fuse].mode` is octal permission bits alone: anything else, set-id and sticky bits among
+    /// them, is refused rather than taken for something it isn't.
+    #[test]
+    fn fuse_mode_is_octal_permission_bits() {
+        let mode = |text: &str| {
+            Config::from_toml_str(&format!("[fuse]\nmode = {text:?}\n"))
+                .and_then(|cfg| cfg.validate().map(|()| cfg))
+                .and_then(|cfg| cfg.fuse.mode())
+        };
+        assert_eq!(Config::from_toml_str("").unwrap().fuse.mode(), Ok(0o644));
+        assert_eq!(mode("0600"), Ok(0o600));
+        assert_eq!(mode("640"), Ok(0o640));
+        assert_eq!(mode("0o777"), Ok(0o777));
+        assert_eq!(mode("0"), Ok(0));
+        for bad in ["", "0o", "0800", "1777", "4755", "07777", "rw-r--r--", "-1", "00000"] {
+            assert!(mode(bad).is_err(), "{bad:?} refused");
+        }
     }
 }

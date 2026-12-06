@@ -776,7 +776,15 @@ impl<B: Bucket> Writer<B> {
         final_token: u64,
     ) -> Result<Option<u64>, Error> {
         let Some(Naming { through, .. }) = self.naming()? else {
-            return Ok(self.inner().state.through);
+            let held = self.held.lock().await;
+            if held.head.token == final_token && held.head.promoting.is_none() {
+                return Ok(self.inner().state.through);
+            }
+            return Err(self.stop(Error::Corrupt(format!(
+                "{}: promote cutover had no uploaded pending segment to acknowledge (head token \
+                 {}, promoting {:?})",
+                self.cell, held.head.token, held.head.promoting
+            ))));
         };
         // Reserve an upload budget grant BEFORE cloning state, encoding the checkpoint, and
         // issuing the bucket PUT, and keep it held through `head::swap` until `inner.state` takes
@@ -829,14 +837,27 @@ impl<B: Bucket> Writer<B> {
             (state, checkpoint_bytes)
         };
         let key = layout::checkpoint(self.cell, through, self.epoch);
-        bucket::create(&*self.bucket, &key, checkpoint_bytes).await?;
+        match bucket::create(&*self.bucket, &key, checkpoint_bytes).await {
+            Err(error) => return Err(self.stop(Error::from(error))),
+            Ok(Created::Created(_)) => {}
+            Ok(Created::Exists(_)) => {
+                return Err(self.stop(Error::Corrupt(format!("{key} holds another checkpoint"))));
+            }
+        }
         failpoint!("writer::acknowledge");
         self.bucket.rewritable(&layout::head(self.cell)).await;
         {
             let mut held = self.held.lock().await;
             let Some(Naming { through: now_through, cuts, fast_wal_switch }) = self.naming()?
             else {
-                return Ok(self.inner().state.through);
+                if held.head.token == final_token && held.head.promoting.is_none() {
+                    return Ok(self.inner().state.through);
+                }
+                return Err(self.stop(Error::Corrupt(format!(
+                    "{}: pending segments disappeared before promote cutover at {through} (head \
+                     token {}, promoting {:?})",
+                    self.cell, held.head.token, held.head.promoting
+                ))));
             };
             if now_through != through {
                 return Err(self.stop(Error::Corrupt(format!(
@@ -869,6 +890,12 @@ impl<B: Bucket> Writer<B> {
                 if fast_wal_switch.is_some() {
                     self.inner().fast_wal_switch = None;
                 }
+            } else if held.head.token != final_token || held.head.promoting.is_some() {
+                return Err(self.stop(Error::Corrupt(format!(
+                    "{}: promote cutover skipped: head end {} already past segment {through} \
+                     while token={} promoting={:?}",
+                    self.cell, held.head.end, held.head.token, held.head.promoting
+                ))));
             }
         }
         {
@@ -1940,6 +1967,137 @@ mod tests {
                 Writer::<InstantPause>::MAX_BODY_EIO_RETRIES + 1,
                 "EIO must retry exactly MAX_BODY_EIO_RETRIES times before failing"
             );
+        });
+    }
+
+    /// Board 16168: `Writer::acknowledge_with_checkpoint` must never return `Ok` without performing
+    /// the promotion cutover swap (unless the head already shows `final_token` with `promoting ==
+    /// None`), and its checkpoint create must handle `Created::Exists` by stopping the writer with
+    /// `Error::Corrupt`.
+    #[test]
+    fn acknowledge_with_checkpoint_refuses_skipped_cutover_and_existing_checkpoint() {
+        use crate::bucket::PutMode;
+        use crate::cell::Kind;
+        use crate::lifecycle::PromoteKeys;
+
+        async fn open_promoting(bucket: Arc<ObjectBucket>, cell: CellId) -> Writer<ObjectBucket> {
+            let kms = crate::keys::testing::host_kms();
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, cell).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                cell,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let pkeys =
+                PromoteKeys { owner: 1, kek: Some(kek), deks: vec![dek], inherited: Vec::new() };
+            lifecycle::promote_ephemeral(&*bucket, cell, Kind::Disk, None, 0x16168, &pkeys)
+                .await
+                .unwrap();
+            Writer::open_for_promotion(bucket, cell, 7).await.unwrap()
+        }
+
+        futures::executor::block_on(async {
+            // 1. No pending uploaded segment while `promoting` is still set: must error, not Ok!
+            let bucket = memory();
+            let cell = test_cell(16168);
+            let w_empty = open_promoting(bucket.clone(), cell).await;
+            let err = w_empty
+                .acknowledge_with_checkpoint(&extent_frame::spent::Spent::default(), 5)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "expected Corrupt when no pending segment exists for promote cutover, got {err:?}"
+            );
+            assert!(w_empty.stopped().is_some(), "writer must stop after failed cutover");
+
+            // 2. Pre-existing checkpoint object (`Created::Exists`) must fail with `Corrupt` and
+            //    stop the writer instead of blindly naming it in head.
+            let bucket2 = memory();
+            let cell2 = test_cell(16169);
+            let w_exists = open_promoting(bucket2.clone(), cell2).await;
+            let encrypting = w_exists.keys().encrypting();
+            let mut chain = w_exists.chain();
+            let footer = chain.close(Contents {
+                commits: vec![1],
+                extents: vec![],
+                own: vec![],
+                frees: vec![],
+                root: Some(b"root".to_vec()),
+                next_sequence: 2,
+                capacity: Some(1 << 20),
+                continued: None,
+                versions: vec![],
+            });
+            let seg_bytes =
+                Segment { data: Vec::new(), footer: footer.clone() }.encode(&encrypting);
+            let data_len = extent_frame::Frame::of(&seg_bytes).unwrap().data_len;
+            let seg = w_exists
+                .add_segment(Objects { footer, segment: seg_bytes.into(), own: vec![], data_len })
+                .unwrap();
+            w_exists.upload(seg).await.unwrap();
+            let ckpt_key = layout::checkpoint(cell2, seg, w_exists.epoch());
+            bucket2
+                .put(&ckpt_key, b"colliding-checkpoint".as_slice().into(), PutMode::Create)
+                .await
+                .unwrap();
+            let err = w_exists
+                .acknowledge_with_checkpoint(&extent_frame::spent::Spent::default(), 5)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "expected Corrupt on Created::Exists checkpoint, got {err:?}"
+            );
+            assert!(w_exists.stopped().is_some(), "writer must stop on colliding checkpoint");
+            let head2 = head::get(&*bucket2, cell2).await.unwrap().unwrap();
+            assert!(
+                head2.promoting.is_some(),
+                "head must remain promoting on checkpoint collision"
+            );
+
+            // 3. Plain `acknowledge()` already advanced `held.head.end > through` without
+            //    clearing `promoting` / setting `final_token`: `acknowledge_with_checkpoint` must
+            //    return `Err(Error::Corrupt(_))`, not `Ok`.
+            let bucket3 = memory();
+            let cell3 = test_cell(16170);
+            let w_raced = open_promoting(bucket3.clone(), cell3).await;
+            let encrypting3 = w_raced.keys().encrypting();
+            let mut chain3 = w_raced.chain();
+            let footer3 = chain3.close(Contents {
+                commits: vec![1],
+                extents: vec![],
+                own: vec![],
+                frees: vec![],
+                root: Some(b"root3".to_vec()),
+                next_sequence: 2,
+                capacity: Some(1 << 20),
+                continued: None,
+                versions: vec![],
+            });
+            let seg_bytes3 =
+                Segment { data: Vec::new(), footer: footer3.clone() }.encode(&encrypting3);
+            let data_len3 = extent_frame::Frame::of(&seg_bytes3).unwrap().data_len;
+            let seg3 = w_raced
+                .add_segment(Objects {
+                    footer: footer3,
+                    segment: seg_bytes3.into(),
+                    own: vec![],
+                    data_len: data_len3,
+                })
+                .unwrap();
+            w_raced.upload(seg3).await.unwrap();
+            assert_eq!(w_raced.acknowledge().await.unwrap(), Some(seg3));
+            let err = w_raced
+                .acknowledge_with_checkpoint(&extent_frame::spent::Spent::default(), 5)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "expected Corrupt when head.end already advanced without cutover, got {err:?}"
+            );
+            assert!(w_raced.stopped().is_some(), "writer must stop when cutover did not run");
         });
     }
 }

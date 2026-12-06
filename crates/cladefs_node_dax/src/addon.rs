@@ -785,8 +785,23 @@ unsafe extern "C" fn js_disk_resize(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             attached.dax.resize(new_size)?;
         } else {
             ensure!(!handle.read_only, "cannot resize a read-only DAX disk");
+            ensure!(
+                new_size > 0 && new_size.is_multiple_of(crate::dax::DAX_PAGE_SIZE),
+                "newSize ({new_size}) must be a positive multiple of 4 KiB"
+            );
             let backend = handle.backend.as_ref().context("disk handle is closed")?;
-            backend.blocks().resize(new_size)?;
+            let current = backend.blocks().size()?;
+            ensure!(
+                new_size >= current,
+                "online shrink not supported ({new_size} < current diskSize {current})"
+            );
+            backend.ensure_capacity_for(new_size)?;
+            if new_size > current {
+                backend.blocks().resize(new_size)?;
+            }
+            // Always flush even when `new_size == current` because `BlockDevice::size()` reports
+            // the working size updated before `flush()`: a retry after a transient flush failure
+            // must still make the resize durable (review 620 #3913).
             backend.blocks().flush()?;
         }
         env.undefined()

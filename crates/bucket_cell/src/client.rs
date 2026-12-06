@@ -80,14 +80,45 @@ impl HttpConnector for Connector {
     }
 }
 
-/// Whether a request to `url` is of `bucket`'s own, as its backend's requests are: naming it as its
-/// host's first label (virtual-hosted, `bucket.s3.region.amazonaws.com`), or one of its path's first
-/// two segments (path-style S3's and GCS's first, Azure's container, the emulator's second, after
-/// its account), and at no link-local address, an instance's metadata service's (whose paths begin
-/// `/latest/`, a bucket's name as well as any). Its credentials' requests, to services of their
-/// own, name it nowhere.
-/// Whether `url` points at a link-local address (e.g. EC2/GCE/Azure instance metadata).
-fn is_link_local(url: &reqwest::Url) -> bool {
+/// Strips a known AWS partition domain suffix from an ASCII-lowercased, trailing-dot-stripped
+/// hostname, returning the labels before the partition suffix (review 633 #3997, review 635).
+fn strip_aws_partition_suffix(host: &str) -> Option<&str> {
+    const AWS_SUFFIXES: &[&str] = &[
+        ".amazonaws.com",
+        ".amazonaws.com.cn",
+        ".api.aws",
+        ".c2s.ic.gov",
+        ".sc2s.sgov.gov",
+        ".cloud.adc-e.uk",
+        ".csp.hci.ic.gov",
+    ];
+    AWS_SUFFIXES.iter().find_map(|suffix| host.strip_suffix(suffix))
+}
+
+/// Whether `host` (already ASCII-lowercased, with any trailing DNS root dot stripped) is an AWS
+/// STS endpoint (`sts.amazonaws.com`, `sts.<region>.amazonaws.com[.cn]`, `sts.<region>.api.aws`,
+/// `sts-fips.<region>.*`, or their dualstack variants) rather than a bucket's `*.s3...`
+/// virtual-hosted endpoint (review 633 #3997, review 635).
+fn is_aws_sts_host(host: &str) -> bool {
+    let Some(prefix) = strip_aws_partition_suffix(host) else {
+        return false;
+    };
+    let mut labels = prefix.split('.');
+    match (labels.next(), labels.next(), labels.next(), labels.next()) {
+        (Some("sts" | "sts-fips"), None, None, None) => true,
+        (Some("sts" | "sts-fips"), Some(region), None, None) => !region.starts_with("s3"),
+        (Some("sts" | "sts-fips"), Some("dualstack"), Some(region), None) => {
+            !region.starts_with("s3")
+        }
+        _ => false,
+    }
+}
+
+/// Whether `url` points at a cloud instance metadata or credential service (link-local IPv4/IPv6,
+/// GCE's `metadata.google.internal`, AWS STS, GCP OAuth/IAM, or Azure AD authority hosts), whose
+/// `Date` headers and retry/error statuses must never be attributed to the bucket (review 633
+/// #3997, #3998).
+fn is_credential_or_metadata_host(url: &reqwest::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_link_local(),
         // EC2's metadata service's, fd00:ec2::254, and link-local addresses.
@@ -95,31 +126,102 @@ fn is_link_local(url: &reqwest::Url) -> bool {
             let segments = ip.segments();
             segments[..2] == [0xfd00, 0xec2] || segments[0] & 0xffc0 == 0xfe80
         }
+        Some(url::Host::Domain(raw_host)) => {
+            // Strip an optional trailing DNS root dot (e.g. `metadata.google.internal.`).
+            let host = raw_host.strip_suffix('.').unwrap_or(raw_host);
+            matches!(
+                host,
+                "metadata.google.internal"
+                    | "oauth2.googleapis.com"
+                    | "accounts.google.com"
+                    | "iamcredentials.googleapis.com"
+                    | "www.googleapis.com"
+                    | "login.microsoftonline.com"
+                    | "login.microsoftonline.us"
+                    | "login.microsoftonline.de"
+                    | "login.chinacloudapi.cn"
+            ) || is_aws_sts_host(host)
+        }
         _ => false,
     }
 }
 
+/// Whether `url`'s domain begins with `bucket` as a complete DNS label prefix (matching both
+/// single-label `cladefs.s3.us-east-1.amazonaws.com` and dotted virtual-hosted bucket names such as
+/// `my.bucket.s3.us-east-1.amazonaws.com`). On AWS endpoints (`*.amazonaws.com[.cn]`), the label
+/// immediately following `bucket` must be an S3 service label (`s3`, `s3-*`, `s3express-*`) so
+/// non-S3 AWS service hosts like `sts.us-east-1.amazonaws.com` cannot collide with a dotted bucket
+/// name (review 633 #3997).
+fn host_names_bucket(bucket: &str, url: &reqwest::Url) -> bool {
+    if bucket.is_empty() {
+        return false;
+    }
+    let Some(url::Host::Domain(raw_host)) = url.host() else {
+        return false;
+    };
+    let host = raw_host.strip_suffix('.').unwrap_or(raw_host);
+    let Some(prefix) = host.get(..bucket.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(bucket) {
+        return false;
+    }
+    let Some(rest) = host.get(bucket.len()..) else {
+        return false;
+    };
+    let is_aws = strip_aws_partition_suffix(host).is_some();
+    if rest.is_empty() {
+        return !is_aws;
+    }
+    let Some(after_dot) = rest.strip_prefix('.') else {
+        return false;
+    };
+    if is_aws {
+        let next_label = after_dot.split('.').next().unwrap_or("");
+        next_label == "s3" || next_label.starts_with("s3-") || next_label.starts_with("s3express-")
+    } else {
+        true
+    }
+}
+
+/// Whether a single URL path segment percent-decodes to `bucket` (`object_store`'s GCS client
+/// percent-encodes bucket names with `NON_ALPHANUMERIC`, so `-`, `_`, and `.` arrive as `%2D`,
+/// `%5F`, and `%2E`, board 16191).
+fn segment_names_bucket(bucket: &str, segment: &str) -> bool {
+    !bucket.is_empty() && percent_decode_path(segment) == bucket
+}
+
+/// Whether a request to `url` is of `bucket`'s own, as its backend's requests are: naming it as its
+/// host's leading label(s) (virtual-hosted, `bucket.s3.region.amazonaws.com`), or one of its path's
+/// first two segments (path-style S3's and GCS's first, Azure's container, the emulator's second,
+/// after its account), and at no instance metadata or cloud credential host (link-local,
+/// `metadata.google.internal`, AWS STS, GCP OAuth/IAM, or Azure AD). Its credentials' requests, to
+/// services of their own, name it nowhere.
 pub(crate) fn names(bucket: &str, url: &reqwest::Url) -> bool {
-    let local = is_link_local(url);
-    let labelled = url.host_str().and_then(|host| host.split('.').next()) == Some(bucket);
-    let pathed = url.path_segments().is_some_and(|path| path.take(2).any(|at| at == bucket));
-    !local && (labelled || pathed)
+    if is_credential_or_metadata_host(url) {
+        return false;
+    }
+    let labelled = host_names_bucket(bucket, url);
+    let pathed = url
+        .path_segments()
+        .is_some_and(|path| path.take(2).any(|seg| segment_names_bucket(bucket, seg)));
+    labelled || pathed
 }
 
 /// Whether an HTTP request inside `tracking_delete_ambiguity` targets the bucket itself (covering
 /// S3 `POST ?delete`, Azure/S3 `DELETE`, and GCS `DELETE /storage/v1/b/<percent-encoded-bucket>/o/...`
 /// while excluding IMDS/STS/OAuth credential requests, review 479 #3029, review 482 #3039).
 fn is_tracked_bucket_delete(bucket: &str, method: &reqwest::Method, url: &reqwest::Url) -> bool {
-    if is_link_local(url) {
+    if is_credential_or_metadata_host(url) {
         return false;
     }
     if *method == reqwest::Method::DELETE {
         return true;
     }
-    let labelled = url.host_str().and_then(|host| host.split('.').next()) == Some(bucket);
+    let labelled = host_names_bucket(bucket, url);
     let pathed = url
         .path_segments()
-        .is_some_and(|mut path| path.any(|seg| percent_decode_path(seg) == bucket));
+        .is_some_and(|mut path| path.any(|seg| segment_names_bucket(bucket, seg)));
     labelled || pathed
 }
 
@@ -155,6 +257,7 @@ pub(crate) async fn tracking_delete_ambiguity<T>(
 }
 
 fn note_tracked_delete_ambiguous() {
+    // Outside a tracked DELETE's scope: no one asked whether it was ambiguous.
     let _ = TRACKED_DELETE_AMBIGUOUS.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
@@ -675,6 +778,7 @@ impl object_store::client::HttpService for Watched {
         if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
         }
+        // Outside a tracked DELETE's scope: none to mark.
         let tracked_ambiguous =
             if track_delete { TRACKED_DELETE_AMBIGUOUS.try_with(Arc::clone).ok() } else { None };
         let (parts, body) = hyper::Response::<reqwest::Body>::from(response).into_parts();
@@ -1154,6 +1258,48 @@ mod tests {
             assert!(!is_tracked_bucket_delete("team-data", &reqwest::Method::POST, &sts_post));
             let imds = reqwest::Url::parse("http://169.254.169.254/latest/meta-data/iam/").unwrap();
             assert!(!is_tracked_bucket_delete("team-data", &reqwest::Method::DELETE, &imds));
+            let gce_imds = reqwest::Url::parse(
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            )
+            .unwrap();
+            assert!(!is_tracked_bucket_delete("metadata", &reqwest::Method::DELETE, &gce_imds));
+            // Review 633 #3998: absolute DNS spelling with trailing root dot must also be excluded.
+            let gce_imds_fqdn = reqwest::Url::parse(
+                "http://metadata.google.internal./computeMetadata/v1/instance/service-accounts/default/token",
+            )
+            .unwrap();
+            assert!(!is_tracked_bucket_delete(
+                "metadata",
+                &reqwest::Method::DELETE,
+                &gce_imds_fqdn
+            ));
+            // Review 633 #3997 & review 635: regional STS POSTs (both `.amazonaws.com` and
+            // `.api.aws`) must never match a dotted bucket named `sts.us-east-1`, while its
+            // virtual-hosted S3 delete POST must match.
+            assert!(!is_tracked_bucket_delete("sts.us-east-1", &reqwest::Method::POST, &sts_post));
+            let sts_api_aws = reqwest::Url::parse("https://sts.us-east-1.api.aws/").unwrap();
+            assert!(!is_tracked_bucket_delete(
+                "sts.us-east-1",
+                &reqwest::Method::POST,
+                &sts_api_aws
+            ));
+            let sts_bucket_s3_post = reqwest::Url::parse(
+                "https://sts.us-east-1.s3.us-east-1.amazonaws.com/?delete",
+            )
+            .unwrap();
+            assert!(is_tracked_bucket_delete(
+                "sts.us-east-1",
+                &reqwest::Method::POST,
+                &sts_bucket_s3_post
+            ));
+            let dotted_s3_post =
+                reqwest::Url::parse("https://my.bucket.s3.us-east-1.amazonaws.com/?delete")
+                    .unwrap();
+            assert!(is_tracked_bucket_delete(
+                "my.bucket",
+                &reqwest::Method::POST,
+                &dotted_s3_post
+            ));
 
             server.abort();
         });

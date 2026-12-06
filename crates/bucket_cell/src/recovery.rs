@@ -278,6 +278,7 @@ impl<P: Places> State<P> {
     /// on if it goes on with it; then, after its own, holding those of the commit it goes on with,
     /// if any (TASK-92.41).
     pub fn apply_contents(&mut self, segment: u64, epoch: u64, contents: &Contents) {
+        // The segment's key, interned, is for the callers that keep it; no error.
         let _ = self.apply_contents_interned(segment, epoch, contents);
     }
 

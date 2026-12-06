@@ -678,6 +678,49 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
     );
 }
 
+/// The peers' address of the rendezvous owner of each of `reads`' parts `(sequence, part)` of
+/// `parent`'s `version`, among the first `hosts` hosts: as each host's peers rank them
+/// (`peers::owner_of` over its own address and its peers', the object's key, and the part's number
+/// in it), recovered on `node` (board 16186).
+async fn part_owners(
+    node: &madsim::runtime::NodeHandle,
+    bucket: &Arc<RoutedBucket>,
+    parent: u64,
+    version: u64,
+    reads: Vec<(u64, u64)>,
+    hosts: u8,
+) -> Vec<String> {
+    let bucket = bucket.clone();
+    node.spawn(async move {
+        let daemon = current_daemon().expect("a daemon");
+        let parent_id = CellId { tenant: 0, id: parent };
+        let head = bucket_cell::head::get(&*bucket, parent_id).await.unwrap().expect("parent head");
+        let at = head.versions.iter().find(|v| v.id == version).expect("parent version").at;
+        let ring = cladefs::bucket::memory_on(daemon.host()).keys().ring();
+        let recovered =
+            bucket_cell::recovery::recover_version(&*bucket, parent_id, at, &ring).await.unwrap();
+        let addresses: Vec<String> =
+            (1..=hosts).map(|host| crate::peer(host).to_string()).collect();
+        reads
+            .into_iter()
+            .map(|(sequence, part)| {
+                let extent = ExtentId { cell: parent, sequence };
+                let location = recovered.state.extents.get(&extent).expect("its location");
+                let key = location.key.to_string();
+                let number = location.offset / PART + part;
+                let owner = cladefs::bucket::peers::owner_of(
+                    addresses.iter().map(String::as_str),
+                    &key,
+                    number,
+                );
+                owner.expect("an owner").to_owned()
+            })
+            .collect()
+    })
+    .await
+    .unwrap()
+}
+
 /// Scenario 2: 4-node distributed cluster with `CLADEFSD_PEERS` (1 ms LAN vs 40 ms R2 WAN).
 ///
 /// Directly tests how CladeFS's existing distributed cooperative peer cache (`CLADEFSD_PEERS`)
@@ -798,10 +841,12 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
         "expected host1 to serve peers from local part_cache with 0 bucket pass-throughs \
          (part_cache={h1_served_cache}, bucket={h1_served_bucket})"
     );
-    assert!(
-        cold_peers_served_bucket >= 16,
+    let expected_cold_peer_bucket_parts = s1_deltas[2].bucket_parts + s1_deltas[3].bucket_parts;
+    assert_eq!(
+        cold_peers_served_bucket, expected_cold_peer_bucket_parts,
         "expected Prometheus peer_served_parts_by_source{{source=\"bucket\"}} on cold host3+host4 \
-         to expose R2 pass-throughs (got {cold_peers_served_bucket})"
+         to match every cold-peer R2 pass-through (got {cold_peers_served_bucket}, expected \
+         {expected_cold_peer_bucket_parts})"
     );
 
     // --- Step 2: host3 forks the same base and reads the SAME half A (now warm in cluster!) ---
@@ -905,10 +950,25 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
         0,
         "warm Step 2 peers must have 0 bucket pass-throughs"
     );
+    // Every part host3 was given by a peer, its peers served warm. How many that is depends on
+    // how many of half A's parts the seed's keys give host3 itself as their rendezvous owner,
+    // which it has in its own PartCache from Step 1's pass-throughs (28 of 48 at seed 62): at
+    // least each part of half A a peer owns, which host3 held nothing of before, asked of that
+    // peer, or of the bucket if it failed to answer.
+    assert_eq!(
+        peer_warm_after_s2 - peer_warm_before_s2,
+        s2_deltas[2].peer_parts,
+        "warm Step 2 peers must serve from memory/part_cache every part host3 was given by a peer"
+    );
+    let owners = part_owners(&nodes[2], &bucket, parent, version, half_a.clone(), 4).await;
+    let host3 = crate::peer(3).to_string();
+    let peer_owned = owners.iter().filter(|owner| **owner != host3).count() as u64;
     assert!(
-        peer_warm_after_s2 - peer_warm_before_s2 >= 30,
-        "warm Step 2 peers must serve >= 30 parts from memory/part_cache (got {})",
-        peer_warm_after_s2 - peer_warm_before_s2
+        s2_deltas[2].peer_parts + s2_deltas[2].bucket_parts >= peer_owned,
+        "host3 must ask peers (or the bucket) for each of the {peer_owned} parts of half A its \
+         peers own (got peer={}, bucket={})",
+        s2_deltas[2].peer_parts,
+        s2_deltas[2].bucket_parts,
     );
     assert_eq!(
         scrape_prom_u64(&nodes[2], "cladefsd_base_hydration_promotions_total{stage=\"1\"}"),
@@ -1538,6 +1598,16 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
 
     // --- Phase B: Read all 96 parts on host2 -> 100% local PartCache, 0 bucket part/tail GETs ---
     wan.reset_metrics();
+    let by_priority = |source: &str, priority: &str| {
+        scrape_prom_u64(
+            &nodes[1],
+            &format!(
+                "cladefsd_part_fetches_by_priority_total{{source=\"{source}\",priority=\"{priority}\"}}"
+            ),
+        )
+    };
+    let cache_demand_before = by_priority("part_cache", "demand");
+    let cache_ahead_before = by_priority("part_cache", "ahead");
     let h2_before = snapshot_node(&nodes[1]);
     let read_start = madsim::time::Instant::now();
     let version2 = base.version2;
@@ -1582,12 +1652,17 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
         0,
         "post-hydration scan must experience 0 foreground demand R2 stalls"
     );
-    assert!(
-        scrape_prom_u64(
-            &nodes[1],
-            "cladefsd_part_fetches_by_priority_total{source=\"part_cache\",priority=\"demand\"}"
-        ) >= total_extents * 2,
-        "post-hydration scan must record all demand parts served from part_cache in Prometheus"
+    // Each extent's part 0 is demanded, and its part 1, held in the local PartCache, is read ahead
+    // with it on that first touch (board 15816's zero-amplification local read-ahead): Prometheus
+    // records each of the 96 parts once, from part_cache, by the priority it was asked at.
+    assert_eq!(
+        (
+            by_priority("part_cache", "demand") - cache_demand_before,
+            by_priority("part_cache", "ahead") - cache_ahead_before,
+        ),
+        (total_extents, total_extents),
+        "post-hydration scan must record every part served from part_cache in Prometheus: \
+         (demand, ahead)"
     );
 }
 

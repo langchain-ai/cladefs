@@ -1049,6 +1049,9 @@ pub(crate) struct Shared<F: File> {
     /// segment's raw file reopened by name, its last holder a look ahead, read zeros where its
     /// blocks were (board 14235).
     openings: AtomicUsize,
+    /// Simulated host incarnation that opened this cached file so a killed simulated host drops
+    /// its cached handles without flushing dirty pages to disk during teardown (review 696 #4332).
+    incarnation: node_local::Incarnation,
 }
 
 /// A file through the page cache that keeps it open no more ([`Cached::downgrade`]): what a
@@ -1145,6 +1148,7 @@ impl<F: File> Cached<F> {
             unlinked: AtomicBool::new(false),
             listed_dirty: AtomicBool::new(false),
             openings: AtomicUsize::new(0),
+            incarnation: node_local::Incarnation::now(),
         });
         let paged: Arc<dyn Paged> = shared.clone();
         cache.track(Arc::downgrade(&paged));
@@ -1346,6 +1350,10 @@ impl<F: File> Shared<F> {
         if pages.dirty_pages == 0 {
             pages.dirtied = None;
             pages.first_dirty = u64::MAX;
+            // Dropping the last dirty page leaves no stuck write-back on this file; clear
+            // `pages.failing` and decrement `cache.failing_disks` immediately instead of leaving
+            // the disk permanently marked failing until `Shared::drop` (board 11675).
+            self.note_failing(&mut pages, None);
         }
         drop(pages);
         self.cache.frames.put_many(removed);
@@ -1571,9 +1579,12 @@ impl<F: File> Shared<F> {
     fn closed(&self) {
         fail::fail_point!("pages::closed");
         // Not as a panic unwinds: its pages' lock may be poisoned, and a second panic aborts.
+        // Also skip writeback when the simulated host incarnation died so a killed host's field
+        // drops never flush cached dirty pages into its crash image (review 696 #4332).
         // Dirty pages flushed on closing move off an async worker (board 10824).
         if !self.unlinked.load(Ordering::Relaxed)
             && !std::thread::panicking()
+            && !self.incarnation.is_gone()
             && self.dirtied().is_some()
             && let Err(err) = crate::upload::blocking(|| self.flush(0..u64::MAX, None))
         {
@@ -2383,6 +2394,51 @@ mod tests {
         let mut under = vec![1; PAGE as usize];
         file.file().read_at(&mut under, 0).unwrap();
         assert_eq!(under, vec![0; PAGE as usize]);
+    }
+
+    /// Board 11675: when write-back fails on a disk-backed file and `Cached::cancel` drops its
+    /// last dirty pages, `drop_pages` must clear `pages.failing` and decrement `failing_disks`
+    /// back to 0 immediately rather than leaving the disk stuck failing until `Shared::drop`.
+    #[test]
+    fn cancel_clears_failing_disk_state() {
+        struct FailingWriteFile;
+        impl File for FailingWriteFile {
+            fn read_at(&self, buf: &mut [u8], _offset: u64) -> io::Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_at(&self, _buf: &[u8], _offset: u64) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn size(&self) -> io::Result<u64> {
+                Ok(0)
+            }
+            fn sync(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let disk =
+            bucket_cell::host_disk::HostDisk::in_memory(bucket_cell::host_disk::Sample::default);
+        let cache = cache(Options { expire: Duration::from_secs(3600), ..Options::default() });
+        let file = Cached::on_disk(FailingWriteFile, &cache, Some(disk)).unwrap();
+        file.write_at(&pattern(9, PAGE as usize), 0).unwrap();
+        assert!(file.write_back_whole().is_err(), "write-back must fail with EIO");
+        assert_eq!(cache.failing_disks.lock().unwrap().len(), 1);
+        assert!(file.shared.failing().is_some());
+        assert_eq!(cache.stuck.load(Ordering::Relaxed), PAGE);
+
+        file.cancel();
+        assert!(
+            cache.failing_disks.lock().unwrap().is_empty(),
+            "cancel() must clear failing_disks while file is still open (board 11675)"
+        );
+        assert!(file.shared.failing().is_none());
+        assert_eq!(cache.usage().dirty, 0);
+        assert_eq!(cache.stuck.load(Ordering::Relaxed), 0);
+
+        drop(file);
+        assert!(cache.failing_disks.lock().unwrap().is_empty());
     }
 
     /// Writes from many threads, synced as they go, each read back as written, the file holding

@@ -14,7 +14,7 @@ use crate::bucket::{
 };
 use crate::layout;
 use crate::object_bucket::{ObjectBucket, Registered, Stats};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ struct Route<B: Bucket> {
 pub struct RoutedBucket<B: Bucket = ObjectBucket> {
     home: Arc<B>,
     route: Option<Route<B>>,
-    mirrored: Mutex<HashMap<layout::CellId, (bool, Instant)>>,
+    mirrored: Mutex<BTreeMap<layout::CellId, (bool, Instant)>>,
     mirrors: crate::mirror::Mirrors,
 }
 
@@ -457,8 +457,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         };
         match crate::gates::get(&*member).await? {
             Some(gates) => {
-                gates.validate()?;
-                let _ = member.ratchet().advance(gates);
+                member.ratchet().advance(gates)?;
                 Ok(gates.storage)
             }
             None => Ok(formats::gates::OLDEST_STORAGE),

@@ -5,20 +5,17 @@
 # Killer: open_cell::tests::maps_over_an_extents_own_range_put_its_window_on_it_once
 --- a/crates/cladefs_core/src/cache.rs
 +++ b/crates/cladefs_core/src/cache.rs
-@@ -2149,18 +2149,20 @@
+@@ -3907,7 +3907,8 @@
      /// registerOnce, TASK-602).
      fn mapped(&self, window: &Arc<Window>) {
          let mut table = self.parts.with(Mutex::lock);
 -        table.windows.insert(window_identity(window), Arc::downgrade(window));
 +        let key = window_identity(window) + 1 + table.windows.len();
 +        table.windows.insert(key, Arc::downgrade(window));
+         // Relaxed: `present` changes under the table's lock, held here.
          if !self.mapped.swap(true, Ordering::Relaxed)
              && self.present.load(Ordering::Relaxed) > 0
-             && let Some(cache) = self.cache.upgrade()
-         {
-             cache.eviction_set_mapped(self.eviction_id, true, self.used.load(Ordering::Relaxed));
-         }
-     }
+@@ -3919,7 +3920,8 @@
  
      fn unmapped(&self, window: &Window) {
          let mut table = self.parts.with(Mutex::lock);
@@ -30,7 +27,7 @@
          let flipped = self.mapped.swap(mapped, Ordering::Relaxed) != mapped;
 --- a/crates/cladefs_core/src/dax.rs
 +++ b/crates/cladefs_core/src/dax.rs
-@@ -1293,11 +1293,9 @@
+@@ -1633,11 +1633,9 @@
          private: Private,
      ) -> (Vec<PartSlab>, Vec<Arc<dyn Source>>) {
          let end = offset + len;

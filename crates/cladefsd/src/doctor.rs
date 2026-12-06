@@ -139,6 +139,7 @@ fn examine_vm_linux(target: &str) -> Report {
 
     let rel = if !target.is_empty() && target.chars().all(|c| c.is_ascii_digit()) {
         let proc_path = format!("/proc/{target}/cgroup");
+        // cladefs: outside the simulation: procfs, and none of this is built under madsim.
         match std::fs::read_to_string(&proc_path) {
             Err(err) => Err(format!("reading {proc_path}: {err}")),
             Ok(raw) => match cgroup_v2_path_of(&raw) {
@@ -163,6 +164,7 @@ fn examine_vm_linux(target: &str) -> Report {
     };
 
     let dir = Path::new("/sys/fs/cgroup").join(&rel);
+    // cladefs: outside the simulation: procfs, and none of this is built under madsim.
     let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
         .and_then(|s| cgroup_v2_path_of(&s).map(str::to_owned));
@@ -189,6 +191,7 @@ fn examine_vm_linux(target: &str) -> Report {
     let current_bytes = read_cgroup_u64(&dir.join("memory.current"));
     let swap_current_bytes = read_cgroup_u64(&dir.join("memory.swap.current")).unwrap_or(0);
     let reclaim_path = dir.join("memory.reclaim");
+    // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
     let mem_ctrl = match (current_bytes, reclaim_path.exists()) {
         (Some(cur), true) => Ok(format!(
             "memory.current={} MiB, memory.swap.current={} MiB",
@@ -233,6 +236,7 @@ fn examine_vm_linux(target: &str) -> Report {
     };
     check("VM swap headroom", Severity::Required, swap_check);
 
+    // cladefs: outside the simulation: cgroupfs, and none of this is built under madsim.
     let reclaim_access = match std::fs::OpenOptions::new().write(true).open(&reclaim_path) {
         Ok(_) => Ok(format!("{} writable by current user", reclaim_path.display())),
         Err(err) => Err(format!(
@@ -243,6 +247,7 @@ fn examine_vm_linux(target: &str) -> Report {
     };
     check("VM memory.reclaim access", Severity::Required, reclaim_access);
 
+    // cladefs: outside the simulation: procfs, and none of this is built under madsim.
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let host_swap_free = swap_free_of(&meminfo);
     let host_swap_total = swap_total_of(&meminfo);
@@ -430,6 +435,7 @@ fn psi() -> Result<String, String> {
 /// half of `MemTotal`, with `MemTotal` recommended by `cladefsd --setup-host`).
 #[cfg(all(target_os = "linux", not(madsim), not(feature = "tests-kms")))]
 fn swap_sizing() -> Result<String, String> {
+    // cladefs: outside the simulation: procfs, and not built under madsim.
     let meminfo = std::fs::read_to_string("/proc/meminfo")
         .map_err(|err| format!("reading /proc/meminfo: {err}"))?;
     let Some((total, _)) = crate::governor::meminfo_of(&meminfo) else {

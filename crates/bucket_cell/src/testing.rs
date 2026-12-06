@@ -1190,7 +1190,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             // cladefs: as its mirror's copy says ([`uncollected_copies`]).
             Kind::Hold { .. } => true,
             // cladefs: fast WAL objects are managed by fast-WAL tombstones, never cold GC (doc-29).
-            Kind::Wal { .. } => true,
+            Kind::Wal { .. } | Kind::SharedWal { .. } => true,
             Kind::Reference { .. } => !retirable.contains(key) && !unnamed.contains(key),
             Kind::Evidence { .. } => !doomed.contains(key.as_str()),
             Kind::Unknown => {

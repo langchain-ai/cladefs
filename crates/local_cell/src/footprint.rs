@@ -100,6 +100,7 @@ impl Footprint {
                 reserve: Reserve::BUCKET,
                 unflushed: 0,
                 checkpoint: 0,
+                forgotten: false,
             }),
             opened: Mutex::default(),
             replacing: Mutex::new(()),
@@ -205,8 +206,13 @@ impl Footprint {
     }
 
     /// Has `change` count in every tally it counts in, as [`Footprint::counting`] says, holding
-    /// `charging`; then its reserve, as its rule says of what it counts now.
+    /// `charging`; then its reserve, as its rule says of what it counts now. Ignored once
+    /// [`Footprint::forget`] has retired this footprint so an open [`crate::MeteredFile`] that
+    /// outlived its directory cannot recharge disk tallies after removal (review 678 #4267).
     fn counted(&self, charging: &Charging, change: impl Fn(&Tally)) {
+        if charging.forgotten {
+            return;
+        }
         let each = |change: &dyn Fn(&Tally)| {
             change(&self.tally);
             if let Some(allotment) = &charging.allotment {
@@ -248,9 +254,17 @@ impl Footprint {
         self.counting(|tally| tally.reframe(bytes, unframed));
     }
 
+    /// Whether any opening of this footprint's directory is currently alive.
+    fn has_openings(&self) -> bool {
+        self.opened.lock().unwrap().openings > 0
+    }
+
     /// Counts it in `allotment`'s, in place of the one it was in.
     fn allot(&self, allotment: &Arc<Allotment>) {
         let mut charging = self.charging.lock().unwrap();
+        if charging.forgotten {
+            return;
+        }
         if let Some(was) = charging.allotment.take() {
             moved(&self.tally, &was.tally, false);
             moved(&self.tally, &was.total.tally, false);
@@ -503,27 +517,43 @@ impl Footprint {
             staged.forgotten();
         }
         opened.dirs.clear();
-        self.reframe(self.unframed(), false);
-        self.discharge(self.bytes(), false);
-        self.set_open(0);
-        if opened.openings > 0 && !opened.forgotten {
-            self.counting(|tally| tally.cell(false));
-        }
+        let was_open = opened.openings > 0 && !opened.forgotten;
         opened.forgotten = true;
-        // cladefs: clear any remaining unflushed reserve and discharge any still-live pledges from
-        // the allotment and global total before detaching `charging.allotment`, so a Pledge
-        // outliving `forget()` can never permanently leak tenant or global quota (board 15063).
+        // Discharge every remaining count (bytes, unframed, open, open-cell reserve, unflushed,
+        // checkpoint, AND outstanding pledges across self, allotment, global total, and disk) in
+        // ONE `charging` critical section before setting `charging.forgotten = true`. This prevents
+        // both stranded disk pledges when `Pledge::drop` later sees `forgotten` (review 680 #4285,
+        // board 15063) and concurrent `MeteredFile::grow` charges slipping in between discharge
+        // and retirement (review 680 #4286).
         let mut charging = self.charging.lock().unwrap();
+        if charging.forgotten {
+            return;
+        }
+        let unframed = self.tally.unframed();
+        let bytes = self.tally.bytes();
+        let open = self.tally.open();
+        let pledged = self.tally.pledged();
         charging.unflushed = 0;
         charging.checkpoint = 0;
-        self.counted(&charging, |_| {});
-        if let Some(allotment) = charging.allotment.take() {
-            let pledged = self.tally.pledged();
-            if pledged > 0 {
-                allotment.tally.pledge(pledged, false);
-                allotment.total.tally.pledge(pledged, false);
+        self.counted(&charging, |tally| {
+            if unframed > 0 {
+                tally.reframe(unframed, false);
             }
-        }
+            if bytes > 0 {
+                tally.discharge(bytes, false);
+            }
+            if open > 0 {
+                tally.opened(open, false);
+            }
+            if was_open {
+                tally.cell(false);
+            }
+            if pledged > 0 {
+                tally.pledge(pledged, false);
+            }
+        });
+        charging.forgotten = true;
+        charging.allotment = None;
     }
 
     /// The file at `path`, made anew, its length nothing yet.
@@ -656,7 +686,14 @@ impl Footprint {
     /// Names `file` `path`, which names nothing: counted once at a name.
     fn name(&self, opened: &mut Opened, path: &str, file: &Arc<FileLen>) {
         let replaced = opened.files.insert(path.to_owned(), file.clone());
-        debug_assert!(replaced.is_none(), "{path} named twice");
+        debug_assert!(
+            replaced.is_none(),
+            "{path} named twice in {:?} ({} openings, {} takings, forgotten: {})",
+            self.path,
+            opened.openings,
+            opened.takings,
+            opened.forgotten,
+        );
         file.renamed(self, 1, unframed_path(path));
     }
 
@@ -702,6 +739,9 @@ struct Charging {
     /// What an ephemeral cell's next local checkpoint rewrite may add transiently while both old
     /// and new `local-checkpoint` files exist on disk ([`Footprint::set_checkpoint`], board 14993).
     checkpoint: u64,
+    /// Set by [`Footprint::forget`] under `charging` so concurrent [`Footprint::allot`] calls
+    /// never attach a forgotten footprint back onto an allotment (board 16199).
+    forgotten: bool,
 }
 
 /// What a cell's own work, never refused, may still add to its directory for what its guest wrote
@@ -991,13 +1031,15 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
             continue;
         }
         let id = dir_id(&path)?;
+        let canonical = host_fs::canonicalize(&path)?;
         let counted = host
             .footprints
             .ledger
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|ledger| ledger.contains_key(&id));
+            .and_then(|ledger| ledger.get(&id))
+            .is_some_and(|fp| fp.path() == Some(canonical.as_path()) || fp.has_openings());
         if !counted {
             drop(crate::HostDir::new_on(host, &path)?);
         }
@@ -1324,6 +1366,48 @@ impl LenState {
 }
 
 impl FileLen {
+    /// Computes `(new_size, delta_charge)` for a write over `[offset, offset + len)`, accounting
+    /// for both extending past `state.size` and filling uncharged interior blocks when
+    /// `state.len < state.size` (reopened or hole-punched sparse files, review 705 #4377). Dense
+    /// files (`state.len == state.size`) have zero interior charge.
+    fn delta_for_write(state: &LenState, offset: u64, len: u64) -> (u64, u64) {
+        if len == 0 {
+            return (state.size, 0);
+        }
+        let end = offset.saturating_add(len);
+        let end_counted = host_disk::counted(end);
+        let new_size = state.size.max(end_counted);
+        let tail = new_size - state.size;
+        let uncharged_interior = state.size.saturating_sub(state.len);
+        let interior = if uncharged_interior == 0 {
+            0
+        } else {
+            let block = host_disk::counted(1);
+            let first = (offset / block) * block;
+            let span = end_counted.saturating_sub(first);
+            span.saturating_sub(tail).min(uncharged_interior)
+        };
+        (new_size, tail.saturating_add(interior))
+    }
+
+    /// Disk bytes that writing `[offset, offset + len)` and extending the file to at least
+    /// `target_len` could newly charge (used for pre-write admission on sparse/reopened files,
+    /// review 705 #4377).
+    pub(crate) fn write_charge(&self, offset: u64, len: u64, target_len: u64) -> u64 {
+        let state = self.state.lock().unwrap();
+        let (write_size, write_delta) = Self::delta_for_write(&state, offset, len);
+        let final_size = write_size.max(host_disk::counted(target_len));
+        let extra_tail = final_size.saturating_sub(write_size);
+        write_delta.saturating_add(extra_tail)
+    }
+
+    /// Whether `state.len < state.size` (e.g. a reopened or hole-punched sparse file where an
+    /// interior write below EOF may allocate new blocks; review 713).
+    pub(crate) fn is_sparse(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.len < state.size
+    }
+
     /// It goes as far as `end` at least: counted, if it has a name, as far as that.
     pub(crate) fn grow(&self, footprint: &Footprint, end: u64) {
         let mut state = self.state.lock().unwrap();
@@ -1333,6 +1417,40 @@ impl FileLen {
         }
         let more = size - std::mem::replace(&mut state.size, size);
         state.len += more;
+        if state.counted() {
+            footprint.charge(more, state.unframed());
+        }
+    }
+
+    /// Charges a write over `[offset, offset + len)`, extending `state.size` and charging newly
+    /// written interior blocks on reopened or hole-punched sparse files where
+    /// `state.len < state.size` (review 705 #4377).
+    pub(crate) fn grow_range(&self, footprint: &Footprint, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let (new_size, more) = Self::delta_for_write(&state, offset, len);
+        if new_size == state.size && more == 0 {
+            return;
+        }
+        state.size = new_size;
+        let next_len = state.len.saturating_add(more).min(new_size);
+        let charged = next_len - std::mem::replace(&mut state.len, next_len);
+        if charged > 0 && state.counted() {
+            footprint.charge(charged, state.unframed());
+        }
+    }
+
+    /// Raises `state.len` to at least `counted(allocated).min(state.size)` after a failed/partial
+    /// interior write without ever lowering an existing reservation (review 705 #4377).
+    pub(crate) fn settle_up(&self, footprint: &Footprint, allocated: u64) {
+        let mut state = self.state.lock().unwrap();
+        let target = host_disk::counted(allocated).min(state.size);
+        if target <= state.len {
+            return;
+        }
+        let more = target - std::mem::replace(&mut state.len, target);
         if state.counted() {
             footprint.charge(more, state.unframed());
         }
@@ -1351,6 +1469,25 @@ impl FileLen {
             std::cmp::Ordering::Less => footprint.discharge(was - len, state.unframed()),
             std::cmp::Ordering::Greater => footprint.charge(len - was, state.unframed()),
             std::cmp::Ordering::Equal => {}
+        }
+    }
+
+    /// cladefs: truncated to `size` bytes ([`crate::File::truncate`], board 16208, review 702
+    /// #4356/#4357): lowers `size` and clamps `len` to the shortened logical length so sparse
+    /// interiors below `size` retain their staging reservation and later writes below EOF remain
+    /// accounted for without an extra `allocated()` stat that could fail post-truncate.
+    pub(crate) fn shrink(&self, footprint: &Footprint, size: u64) {
+        let mut state = self.state.lock().unwrap();
+        let size = host_disk::counted(size);
+        if size >= state.size {
+            return;
+        }
+        state.size = size;
+        if state.len > size {
+            let less = std::mem::replace(&mut state.len, size) - size;
+            if state.counted() {
+                footprint.discharge(less, state.unframed());
+            }
         }
     }
 
@@ -1396,20 +1533,40 @@ fn dir_id(path: &Path) -> io::Result<DirId> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-/// The footprint of the cell whose directory is at `path` on `host`, on `disk`: the one counted
-/// already, if it was opened on `host` before.
+/// The footprint of the cell whose directory is at `path` (opened at `id`) on `host`, on `disk`:
+/// the one counted already, if it was opened on `host` before. Verifies under `ledger` that `path`
+/// still identifies `id` so a delayed opening whose directory was unlinked and replaced while
+/// `removing_on`/`removing_io_on` finished cleanup cannot register the dead `id` and double-charge
+/// the replacement directory by pathname (review 683 #4301).
 pub(crate) fn of_host_on(
     host: &crate::Host,
     path: &Path,
+    id: DirId,
     disk: &Arc<HostDisk>,
 ) -> io::Result<Arc<Footprint>> {
-    let id = dir_id(path)?;
     let mut ledger = host.footprints.ledger.lock().unwrap();
-    let footprints = ledger.get_or_insert_with(HashMap::new);
-    if let Some(footprint) = footprints.get(&id) {
-        return Ok(footprint.clone());
+    let canonical = host_fs::canonicalize(path)?;
+    if dir_id(&canonical)? != id {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cell directory {} was replaced during open", path.display()),
+        ));
     }
-    let footprint = Footprint::new(Some(host_fs::canonicalize(path)?), Some(disk.clone()));
+    let footprints = ledger.get_or_insert_with(HashMap::new);
+    if let Some(existing) = footprints.get(&id) {
+        // Reuse the ledger entry only if it matches this canonical path or still has live openings
+        // (an open `DiskDir` holds a directory fd preventing POSIX inode reuse). If a closed
+        // directory was removed around `removing_on` and its `(dev, ino)` was reused at another
+        // path (or it was renamed while closed), forget the stale entry so the new directory
+        // starts clean and is allotted under its own path (board 16199).
+        if existing.path() == Some(canonical.as_path()) || existing.has_openings() {
+            return Ok(existing.clone());
+        }
+        if let Some(stale) = footprints.remove(&id) {
+            stale.forget();
+        }
+    }
+    let footprint = Footprint::new(Some(canonical), Some(disk.clone()));
     // An ephemeral cell, closed, counted before any opening says its rule, as a daemon starting
     // counts the cells of a tenant's directory: as its description says it is, of the options'
     // default flushes (board 14868). One with no description yet, being made, or unreadable,
@@ -1425,27 +1582,130 @@ pub(crate) fn of_host_on(
     Ok(footprint)
 }
 
+/// Pins a real (non-symlink) directory across removal so its `(dev, ino)` cannot be recycled by
+/// the OS kernel until after ledger cleanup completes (review 678 #4264/#4265, review 680
+/// #4287/#4292).
+struct PinnedDir {
+    id: DirId,
+    #[cfg(all(unix, not(madsim)))]
+    _fd: std::os::fd::OwnedFd,
+}
+
+/// Opens `path` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and reads its
+/// `(dev, ino)` via `fstat`. Returns `Ok(None)` if `path` does not exist or is not an actual
+/// directory (e.g., a symlink pointing to another cell; review 678 #4265). Holding the open fd
+/// across unlink and ledger removal guarantees the kernel cannot reuse `(dev, ino)` for a new
+/// directory (at the same or another path) before `forget_pinned_on` finishes, while still
+/// catching any first opening that raced during removal (review 680 #4287, #4292).
+#[cfg(all(unix, not(madsim)))]
+fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW` ensures symlinks
+    // and non-directories fail with `ELOOP`/`ENOTDIR` without following targets.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound
+            || err.raw_os_error() == Some(libc::ELOOP)
+            || err.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw` is a newly opened valid file descriptor.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `libc::stat` is plain old data.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open directory descriptor and `st` is a valid mutable `libc::stat`.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(PinnedDir { id: (st.st_dev as u64, st.st_ino as u64), _fd: fd }))
+}
+
+#[cfg(any(not(unix), madsim))]
+fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
+    use host_fs::MetadataExt as _;
+    match host_fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            Ok(Some(PinnedDir { id: (meta.dev(), meta.ino()) }))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes and forgets the footprint for `pinned` while `pinned` still holds the directory inode
+/// alive so no replacement directory can share `pinned.id` (review 680 #4287, #4292).
+fn forget_pinned_on(host: &crate::Host, pinned: Option<PinnedDir>) {
+    let Some(pinned) = pinned else {
+        return;
+    };
+    forget_pinned_id_on(host, pinned.id);
+    // Keep `_fd` open across `forget_pinned_id_on` so the inode cannot be reused before the
+    // ledger entry is removed; on `madsim` / non-Unix `PinnedDir` holds only `id` (board 16317).
+    #[cfg(all(unix, not(madsim)))]
+    drop(pinned._fd);
+}
+
+/// Removes and forgets the footprint for a directory whose `(dev, ino)` is pinned open by the
+/// caller's directory descriptor (review 680 #4291, board 16304). The caller must keep that
+/// descriptor open across this call so the kernel cannot reuse `id` before the ledger entry is
+/// removed, and must only call this when the pinned directory itself was actually removed.
+pub(crate) fn forget_pinned_id_on(host: &crate::Host, id: (u64, u64)) {
+    let footprint = {
+        let mut ledger = host.footprints.ledger.lock().unwrap();
+        ledger.as_mut().and_then(|map| map.remove(&id))
+    };
+    if let Some(footprint) = footprint {
+        footprint.forget();
+    }
+}
+
+/// [`removing_on`] for `io::Result`-returning directory removals (such as
+/// [`crate::remove_dir_all_on`], board 16199).
+pub(crate) fn removing_io_on<T>(
+    host: &crate::Host,
+    path: &Path,
+    forgotten: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let pinned = pin_dir_for_removal(path)?;
+    let removed = forgotten();
+    if removed.is_ok() {
+        forget_pinned_on(host, pinned);
+    }
+    removed
+}
+
 /// Forgets the footprint of the cell whose directory is at `path` on `host`, if it was counted:
 /// removed. `forgotten` runs between, the cell directory removed by it if it is `Ok`. A directory
-/// that is not there was counted by none; one whose identity can't be read fails it, never left
-/// counted for good.
+/// that is not there (or is a symlink) was counted by none; one whose identity can't be read fails
+/// it, never left counted for good.
 pub(crate) fn removing_on<T>(
     host: &crate::Host,
     path: &Path,
     forgotten: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let id = match dir_id(path) {
-        Ok(id) => Some(id),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(anyhow::Error::new(err).context(format!("{}", path.display()))),
-    };
+    let pinned = pin_dir_for_removal(path)
+        .map_err(|err| anyhow::Error::new(err).context(format!("{}", path.display())))?;
     let removed = forgotten();
     if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {
-        let mut ledger = host.footprints.ledger.lock().unwrap();
-        let footprint = id.and_then(|id| ledger.as_mut().and_then(|ledger| ledger.remove(&id)));
-        if let Some(footprint) = footprint {
-            footprint.forget();
-        }
+        forget_pinned_on(host, pinned);
     }
     removed
 }
@@ -2208,5 +2468,331 @@ mod tests {
         taken_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         taker.join().unwrap();
         assert_eq!(fp.bytes(), 3 * GRANULE);
+    }
+
+    /// Board 16199: `remove_dir_all_on` forgets a removed directory's footprint from `Host`'s
+    /// ledger, and `of_host_on` / `allotment_on` discard stale closed ledger entries when a
+    /// removed directory's `(dev, ino)` is reused at a new path so the new directory starts empty.
+    #[test]
+    fn reused_directory_inode_starts_with_empty_footprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::Host::new());
+        let tenant_a = temp.path().join("tenant-a");
+        let tenant_b = temp.path().join("tenant-b");
+        let staged = tenant_a.join(".staging-old");
+        let cell_new = tenant_b.join("cell-new");
+        host_fs::create_dir_all(&staged).unwrap();
+        host_fs::create_dir_all(&tenant_b).unwrap();
+
+        let allot_a = allotment_on(&host, &tenant_a).unwrap();
+        let allot_b = allotment_on(&host, &tenant_b).unwrap();
+
+        // 1. Removing a HostDir directory via `remove_dir_all_on` forgets its footprint and
+        //    discharges both the allotment and disk totals.
+        {
+            let dir = HostDir::new_on(&host, &staged).unwrap();
+            let f = dir.create("payload", false).unwrap();
+            f.write_at(&vec![0xAB; 2 * GRANULE as usize], 0).unwrap();
+            assert_eq!(dir.footprint().bytes(), 2 * GRANULE);
+            assert_eq!(allot_a.bytes(), 2 * GRANULE);
+        }
+        crate::remove_dir_all_on(&host, &staged).unwrap();
+        assert_eq!(allot_a.bytes(), 0, "remove_dir_all_on must discharge allotment bytes");
+
+        // 2. Simulate an out-of-band removal (bypassing `removing_on`) followed by OS inode reuse
+        //    at a brand-new cell directory path: seed `host.footprints.ledger` with a closed
+        //    stale footprint under `cell_new`'s `(dev, ino)` pointing at the dead path.
+        host_fs::create_dir_all(&cell_new).unwrap();
+        let reused_id = dir_id(&cell_new).unwrap();
+        let dead_path = tenant_a.join(".staging-dead");
+        host_fs::create_dir_all(&dead_path).unwrap();
+        let stale_fp = {
+            let dir = HostDir::new_on(&host, &dead_path).unwrap();
+            let f = dir.create("store", false).unwrap();
+            f.write_at(&vec![0xCD; 3 * GRANULE as usize], 0).unwrap();
+            assert_eq!(allot_a.bytes(), 3 * GRANULE);
+            dir.footprint().clone()
+        };
+        // Remove `dead_path` bypassing `removing_on`, and re-key its stale ledger entry under
+        // `reused_id` to simulate deterministic kernel inode reuse at `cell_new`.
+        let dead_id = dir_id(&dead_path).unwrap();
+        host_fs::remove_dir_all(&dead_path).unwrap();
+        {
+            let mut ledger = host.footprints.ledger.lock().unwrap();
+            let map = ledger.as_mut().unwrap();
+            let entry = map.remove(&dead_id).unwrap();
+            assert!(Arc::ptr_eq(&entry, &stale_fp));
+            map.insert(reused_id, entry);
+        }
+
+        // Opening `cell_new` must discard the stale footprint (discharging `allot_a`) and give
+        // `cell_new` a fresh empty footprint allotted to `allot_b`.
+        let new_dir = HostDir::new_on(&host, &cell_new).unwrap();
+        assert_eq!(
+            stale_fp.bytes(),
+            0,
+            "stale footprint must be forgotten when inode is reused at a new path"
+        );
+        assert_eq!(allot_a.bytes(), 0, "old allotment must be discharged on inode reuse");
+        assert_eq!(new_dir.footprint().bytes(), 0, "new cell directory footprint must start empty");
+        assert_eq!(
+            new_dir.footprint().path(),
+            Some(host_fs::canonicalize(&cell_new).unwrap().as_path())
+        );
+        // Naming the same file as the old directory must not trip `named twice`.
+        let f = new_dir.create("store", false).unwrap();
+        f.write_at(&vec![0xEF; GRANULE as usize], 0).unwrap();
+        assert_eq!(new_dir.footprint().bytes(), GRANULE);
+        assert_eq!(allot_b.bytes(), GRANULE);
+        assert_eq!(allot_a.bytes(), 0);
+
+        // 3. Review 680 #4287: pinning the directory fd across unlink prevents the OS from
+        //    recycling `(dev, ino)` before ledger cleanup, so even recreating a cell at the EXACT
+        //    SAME path during `removing_io_on` gets a fresh inode and keeps its live accounting.
+        let race_old = tenant_a.join(".staging-race-same-path");
+        host_fs::create_dir_all(&race_old).unwrap();
+        {
+            let d = HostDir::new_on(&host, &race_old).unwrap();
+            let f = d.create("old", false).unwrap();
+            f.write_at(&vec![0x11; GRANULE as usize], 0).unwrap();
+            assert_eq!(allot_a.bytes(), GRANULE);
+        }
+        let recreated_holder = std::cell::RefCell::new(None);
+        removing_io_on(&host, &race_old, || {
+            host_fs::remove_dir_all(&race_old)?;
+            host_fs::create_dir_all(&race_old)?;
+            let d = HostDir::new_on(&host, &race_old)?;
+            let f = d.create("live", false)?;
+            f.write_at(&vec![0x22; 2 * GRANULE as usize], 0)?;
+            let fp = d.footprint().clone();
+            *recreated_holder.borrow_mut() = Some((d, fp));
+            Ok(())
+        })
+        .unwrap();
+        let (live_dir, live_fp) = recreated_holder.into_inner().unwrap();
+        assert_eq!(
+            live_fp.bytes(),
+            2 * GRANULE,
+            "same-path recreated cell must NOT be forgotten by delayed cleanup (#4287)"
+        );
+        assert_eq!(allot_a.bytes(), 2 * GRANULE);
+
+        // 4. Review 678 #4265: removing a staging symlink pointing to a live cell must unlink the
+        //    symlink without discharging the target cell's footprint.
+        #[cfg(all(unix, not(madsim)))]
+        {
+            let link = tenant_a.join(".staging-link");
+            std::os::unix::fs::symlink(&race_old, &link).unwrap();
+            crate::remove_dir_all_on(&host, &link).unwrap();
+            assert!(!link.exists() && link.symlink_metadata().is_err());
+            assert_eq!(
+                live_fp.bytes(),
+                2 * GRANULE,
+                "removing a symlink must not forget its target cell's footprint (#4265)"
+            );
+            assert_eq!(allot_a.bytes(), 2 * GRANULE);
+        }
+        drop(live_dir);
+        crate::remove_dir_all_on(&host, &race_old).unwrap();
+        assert_eq!(allot_a.bytes(), 0);
+
+        // 5. Review 680 #4292: a directory NOT yet in `ledger` when removal starts, opened and
+        //    charged mid-removal before unlink completes, must still be forgotten when removal
+        //    succeeds.
+        let late_open_dir = tenant_a.join(".staging-late-open");
+        host_fs::create_dir_all(&late_open_dir).unwrap();
+        removing_io_on(&host, &late_open_dir, || {
+            {
+                let d = HostDir::new_on(&host, &late_open_dir)?;
+                let f = d.create("late", false)?;
+                f.write_at(&vec![0x55; 2 * GRANULE as usize], 0)?;
+                assert_eq!(allot_a.bytes(), 2 * GRANULE);
+            }
+            host_fs::remove_dir_all(&late_open_dir)
+        })
+        .unwrap();
+        assert_eq!(
+            allot_a.bytes(),
+            0,
+            "directory first opened during removal must still be forgotten (#4292)"
+        );
+
+        // 6. Review 678 #4267 & review 680 #4285: a `MeteredFile` AND a `Pledge` kept alive after
+        //    directory removal must neither leave disk/allotment pledges stranded nor recharge
+        //    tallies on subsequent file growth or pledge drop.
+        let orphan_dir = tenant_a.join(".staging-orphan-file");
+        host_fs::create_dir_all(&orphan_dir).unwrap();
+        let (orphan_file, orphan_pledge, disk) = {
+            let d = HostDir::new_on(&host, &orphan_dir).unwrap();
+            let f = d.create("orphan", false).unwrap();
+            f.write_at(&vec![0x33; GRANULE as usize], 0).unwrap();
+            let pledge = d.footprint().admit(4 * GRANULE, 4 * GRANULE).unwrap();
+            let disk = d.footprint().disk().unwrap().clone();
+            assert_eq!(allot_a.bytes(), GRANULE);
+            assert!(disk.cells.pledged() > 0);
+            (f, pledge, disk)
+        };
+        let disk_before_remove = disk.cells.bytes();
+        crate::remove_dir_all_on(&host, &orphan_dir).unwrap();
+        assert_eq!(allot_a.bytes(), 0);
+        assert_eq!(disk.cells.pledged(), 0, "forget() must discharge disk pledges (#4285)");
+        let disk_after_forget = disk.cells.bytes();
+        assert_eq!(disk_after_forget, disk_before_remove - GRANULE);
+        orphan_file.write_at(&vec![0x44; 4 * GRANULE as usize], 0).unwrap();
+        assert_eq!(allot_a.bytes(), 0, "forgotten footprint must not recharge allotment (#4267)");
+        assert_eq!(
+            disk.cells.bytes(),
+            disk_after_forget,
+            "open MeteredFile must not recharge disk tally after footprint is forgotten (#4267)"
+        );
+        drop(orphan_pledge);
+        assert_eq!(disk.cells.pledged(), 0, "dropping stale Pledge must leave disk pledged at 0");
+
+        // 7. Review 683 #4301: a late `of_host_on` holding a dead directory's `DirId` after the
+        //    path was unlinked and replaced must fail with `NotFound` under `ledger` without
+        //    registering the dead ID or double-charging the replacement directory.
+        let repl_path = tenant_a.join(".staging-replaced-during-open");
+        host_fs::create_dir_all(&repl_path).unwrap();
+        let stale_open_id = dir_id(&repl_path).unwrap();
+        let pin_old = pin_dir_for_removal(&repl_path).unwrap();
+        host_fs::remove_dir_all(&repl_path).unwrap();
+        host_fs::create_dir_all(&repl_path).unwrap();
+        let live_repl_dir = HostDir::new_on(&host, &repl_path).unwrap();
+        let live_f = live_repl_dir.create("data", false).unwrap();
+        live_f.write_at(&vec![0x77; 2 * GRANULE as usize], 0).unwrap();
+        assert_eq!(allot_a.bytes(), 2 * GRANULE);
+        let stale_err = of_host_on(&host, &repl_path, stale_open_id, &disk)
+            .err()
+            .expect("of_host_on with stale DirId must refuse replaced path (#4301)");
+        assert_eq!(stale_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !host
+                .footprints
+                .ledger
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&stale_open_id)),
+            "stale DirId must not be inserted into ledger (#4301)"
+        );
+        drop(pin_old);
+        drop(live_repl_dir);
+        crate::remove_dir_all_on(&host, &repl_path).unwrap();
+        assert_eq!(allot_a.bytes(), 0);
+
+        // 8. Review 680 #4291 (board 16304) & review 688 #4315: `remove_verified_unmade_dir_on`
+        //    and `discard_created_unmade_dir_on` must use the pinned `expected_inode` and gate
+        //    footprint discharge on actual unlink so replacing `cell_dir` AFTER the initial
+        //    descriptor check and BEFORE unlink/ledger cleanup never discharges the live
+        //    replacement directory, while an actual unlink does discharge the unmade directory.
+        #[cfg(all(unix, not(madsim)))]
+        {
+            let unmade_path = tenant_a.join(".staging-verified-unmade");
+            host_fs::create_dir_all(&unmade_path).unwrap();
+            let unmade_inode = dir_id(&unmade_path).unwrap();
+            {
+                let d = HostDir::new_on(&host, &unmade_path).unwrap();
+                let f = d.create("partial", false).unwrap();
+                f.write_at(&vec![0x11; GRANULE as usize], 0).unwrap();
+            }
+            assert_eq!(allot_a.bytes(), GRANULE);
+            crate::host::remove_verified_unmade_dir_on(
+                &host,
+                &unmade_path,
+                Some(unmade_inode),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                allot_a.bytes(),
+                0,
+                "actual unlink in remove_verified_unmade_dir_on must discharge footprint (#16304)"
+            );
+            host_fs::create_dir_all(&unmade_path).unwrap();
+            let discard_inode = dir_id(&unmade_path).unwrap();
+            {
+                let d = HostDir::new_on(&host, &unmade_path).unwrap();
+                let f = d.create("partial-discard", false).unwrap();
+                f.write_at(&vec![0x12; GRANULE as usize], 0).unwrap();
+            }
+            assert_eq!(allot_a.bytes(), GRANULE);
+            crate::host::discard_created_unmade_dir_on(
+                &host,
+                &unmade_path,
+                Some(discard_inode),
+                None,
+                None,
+            );
+            assert_eq!(
+                allot_a.bytes(),
+                0,
+                "actual unlink in discard_created_unmade_dir_on must discharge footprint (#16304)"
+            );
+
+            // True post-pin replacement race (#4315): `remove_verified_unmade_dir_after_pin_on`
+            // opens and validates `old_inode`, then `after_pin` renames `unmade_path` aside and
+            // creates a live replacement directory at `unmade_path` with a live footprint BEFORE
+            // unlink runs. The skipped unlink must preserve the replacement's files and footprint.
+            for use_discard in [false, true] {
+                let moved_aside = tenant_a.join(if use_discard {
+                    ".staging-moved-discard"
+                } else {
+                    ".staging-moved-verified"
+                });
+                host_fs::create_dir_all(&unmade_path).unwrap();
+                let old_inode = dir_id(&unmade_path).unwrap();
+                let mut replacement_handle = None;
+                let mut replacement_inode = (0u64, 0u64);
+                let swap_after_pin = || {
+                    host_fs::rename(&unmade_path, &moved_aside).unwrap();
+                    host_fs::create_dir_all(&unmade_path).unwrap();
+                    replacement_inode = dir_id(&unmade_path).unwrap();
+                    assert_ne!(replacement_inode, old_inode);
+                    let live = HostDir::new_on(&host, &unmade_path).unwrap();
+                    let f = live.create("live", false).unwrap();
+                    f.write_at(&vec![0x22; 2 * GRANULE as usize], 0).unwrap();
+                    replacement_handle = Some((live, f));
+                };
+                if use_discard {
+                    crate::host::discard_created_unmade_dir_after_pin_on(
+                        &host,
+                        &unmade_path,
+                        Some(old_inode),
+                        None,
+                        None,
+                        swap_after_pin,
+                    );
+                } else {
+                    crate::host::remove_verified_unmade_dir_after_pin_on(
+                        &host,
+                        &unmade_path,
+                        Some(old_inode),
+                        None,
+                        swap_after_pin,
+                    )
+                    .unwrap();
+                }
+                assert!(host_fs::exists(&unmade_path).unwrap());
+                assert_eq!(
+                    allot_a.bytes(),
+                    2 * GRANULE,
+                    "post-pin skipped unlink (discard={use_discard}) must never discharge live \
+                     replacement directory's footprint (#16304, #4315)"
+                );
+                assert!(
+                    host.footprints
+                        .ledger
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(&replacement_inode)),
+                    "live replacement directory must remain in footprint ledger (#16304, #4315)"
+                );
+                drop(replacement_handle);
+                crate::remove_dir_all_on(&host, &unmade_path).unwrap();
+                crate::remove_dir_all_on(&host, &moved_aside).unwrap();
+                assert_eq!(allot_a.bytes(), 0);
+            }
+        }
     }
 }

@@ -319,6 +319,78 @@ PROPAGATED = re.compile(r"\s*(?:\|[\w, ]*\|\s*)?(?:=>\s*)?(?:return\s+)?(?:Err\(
 # A line continuing the statement above it: a method chained, a closing bracket, a `?`, a
 # condition's next term.
 CONTINUES = re.compile(r"^\s*(?:\.|\?|\)|\]|&&|\|\|)")
+# Methods that keep an `Option`'s None a None; and those whose closure or argument, an `Option`,
+# a None leaves None (not `map`, whose closure's None is a Some).
+KEEPS_NONE = ("and_then", "map", "zip", "filter")
+PASSES_NONE_OUT = ("and_then", "zip")
+# A string or char literal, escapes within it.
+LITERAL = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
+# How many lines a statement the rule reads whole may run to.
+STATEMENT_LINES = 12
+
+
+def statement_on(lines, number, column):
+    """The code of the statement that line `number` of `lines`, from 1, is in, from `column` of
+    that line to its `;` or the end of its block's opening (comments aside), on at most
+    STATEMENT_LINES lines."""
+    code = lines[number - 1].split("//", 1)[0][column:]
+    depth = brackets(code)
+    for following in lines[number:number - 1 + STATEMENT_LINES]:
+        if depth <= 0 and code.rstrip().endswith((";", "{", "}")):
+            break
+        following = following.split("//", 1)[0]
+        code += " " + following.strip()
+        depth += brackets(following)
+    return code.strip()
+
+
+def closing(code, start):
+    """Where the bracket opened just before `start` in `code` closes, just past it; None if it
+    doesn't."""
+    depth = 1
+    for at in range(start, len(code)):
+        depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(code[at], 0)
+        if depth == 0:
+            return at + 1
+    return None
+
+
+def unclosed_call(code):
+    """The method whose call `code` ends within, its arguments not closed: `and_then` of
+    `x.and_then(|n| f(n`; None if not a method's."""
+    depth = 0
+    for at in range(len(code) - 1, -1, -1):
+        depth += {")": 1, "]": 1, "}": 1, "(": -1, "[": -1, "{": -1}.get(code[at], 0)
+        if depth < 0:
+            method = re.search(r"\.(\w+)\s*$", code[:at]) if code[at] == "(" else None
+            return method.group(1) if method else None
+    return None
+
+
+def erred_again(before, after):
+    """Whether the `Option` an `.ok()` makes, `before` the code before it on its line and `after`
+    its statement after it, is made an error again and given on: through methods that keep a None
+    a None, out of the closure or argument of one that passes it out (`and_then`, `zip`) at most
+    once, to an `.ok_or(..)` or `.ok_or_else(..)` and a `?` (board 16113: the checked conversions
+    of untrusted offsets, `.and_then(|n| usize::try_from(n).ok()).ok_or_else(|| corrupt(..))?`)."""
+    # Literals' brackets aren't the code's: blanked, quotes kept, so that none ends a call early.
+    before, after = (LITERAL.sub(lambda found: '""' if found.group().startswith('"') else "''", side)
+                     for side in (before, after))
+    rest, out = after, False
+    while True:
+        rest = rest.lstrip()
+        if rest.startswith(")") and not out and unclosed_call(before) in PASSES_NONE_OUT:
+            rest, out = rest[1:], True
+            continue
+        method = re.match(r"\.(\w+)\s*\(", rest)
+        end = method and closing(rest, method.end())
+        if not end:
+            return False
+        if method.group(1) in ("ok_or", "ok_or_else"):
+            return re.match(r"\s*\?", rest[end:]) is not None
+        if method.group(1) not in KEEPS_NONE:
+            return False
+        rest = rest[end:]
 
 
 def parent_module(path):
@@ -405,7 +477,9 @@ def silent_fallback(path, text):
                            re.fullmatch(r"\s*(?:\|[\w, ]*\|\s*)?(?:=>\s*)?\{\s*",
                                         code[found.end():]) and
                            PROPAGATED.match(following) or
-                           found.group().startswith("Err") and "matches!(" in code)
+                           found.group().startswith("Err") and "matches!(" in code or
+                           found.group() == ".ok()" and
+                           erred_again(code[:found.start()], statement_on(lines, number, found.end())))
                       for found in DROPPED.finditer(code))
         follows_await = re.match(r"\s*\.unwrap_or(?:_default|_else)?\(", code) and number > 1 \
             and lines[number - 2].split("//", 1)[0].rstrip().endswith(".await")

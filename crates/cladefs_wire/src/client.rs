@@ -194,18 +194,19 @@ impl WindowStage {
         }
     }
 
-    fn on_daemon_lost(&self) {
+    fn on_daemon_lost(&self) -> bool {
         match self {
             #[cfg(target_os = "macos")]
             Self::Platform(PlatformStage::Window(stage)) => stage.release(),
             #[cfg(target_os = "macos")]
-            Self::Platform(PlatformStage::Ram(_)) => {}
+            Self::Platform(PlatformStage::Ram(_)) => true,
             #[cfg(target_os = "linux")]
-            Self::Platform(_) => {}
+            Self::Platform(_) => true,
             Self::Custom(slot) => {
                 if let Some(stage) = slot.current() {
                     stage.on_daemon_lost();
                 }
+                true
             }
         }
     }
@@ -225,13 +226,14 @@ impl WindowStage {
         }
     }
 
-    fn release(&self) {
+    fn release(&self) -> bool {
         match self {
             Self::Platform(s) => s.release(),
             Self::Custom(s) => {
                 if let Some(c) = s.take() {
                     c.release();
                 }
+                true
             }
         }
     }
@@ -1537,17 +1539,32 @@ impl Drop for CellClient {
         // cladefs: the window lets go of the daemon's pages first, which the daemon frees once the
         // connection goes, for other VMs' extents, and makes none of the changes the daemon sent
         // before (TASK-79.8): the guest reaches nothing there until another connection's window
-        // takes the memory over.
-        if let Some(stage) = self.client.stage() {
-            stage.release();
-        }
+        // takes the memory over. If HVF teardown failed to unmap any guest range, do NOT close the
+        // daemon socket so `cladefsd` keeps those arena slots pinned until this VM process exits
+        // (board 16157, review 652 #4076).
+        let released = self.client.stage().is_none_or(|stage| stage.release());
         // The faults stop being served: the daemon stops serving them once disconnected.
         self.faults.get_mut().unwrap().take();
         // cladefs: what the window's changes cost, all of it, which the daemon counts (TASK-91.16).
         self.client.tell_stage_counts();
-        self.client.close();
-        if let Some(thread) = self.make_private_thread.get_mut().unwrap().take() {
-            let _ = thread.join();
+        if released {
+            self.client.close();
+            if let Some(thread) = self.make_private_thread.get_mut().unwrap().take() {
+                let _ = thread.join();
+            }
+        } else {
+            log::error!(
+                "cladefs: DAX stage release incomplete on CellClient drop; pinning daemon \
+                 connection until VM exit"
+            );
+            // Disconnect `window_work` so an idle worker exits, and detach `make_private_thread`
+            // without joining: if the worker is awaiting a fault reply on the pinned socket,
+            // joining here would hang VM teardown indefinitely (review 656 #4140, review 661
+            // #4158). When any in-flight fault resolves, `make_private`'s post-await
+            // `state.releasing` check returns `Err(Errno::ENOTCONN)` and the worker exits.
+            self.client.window_work.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(self.make_private_thread.get_mut().unwrap().take());
+            std::mem::forget(Arc::clone(&self.client));
         }
     }
 }
@@ -2098,16 +2115,18 @@ impl Client {
     /// order, and hands replies to their requests. cladefs: it tells the daemon what they cost,
     /// with each acknowledgement, and otherwise once [`STAGE_COUNTS_EVERY`] has passed since it
     /// last did, as it makes them (TASK-91.16).
-    fn receive(&self, mut receiver: Receiver) {
+    fn receive(self: Arc<Self>, mut receiver: Receiver) {
         /// RAII teardown guard so normal loop exit AND any panic inside `Client::receive` (such as
         /// a panicking stage op or callback) always marks the daemon lost, drains `waiting`
         /// (waking all pending fault/request futures), notifies `room`, and shuts down `sender`
-        /// without double-panicking on poisoned locks (board 14210).
-        struct ReceiveCleanup<'a>(&'a Client);
+        /// without double-panicking on poisoned locks (board 14210). If HVF teardown fails to
+        /// unmap a guest range, pins the client socket until process exit so `cladefsd` cannot
+        /// recycle arena pages still mapped by the guest (board 16157, review 652 #4076).
+        struct ReceiveCleanup(Option<Arc<Client>>);
 
-        impl Drop for ReceiveCleanup<'_> {
+        impl Drop for ReceiveCleanup {
             fn drop(&mut self) {
-                let client = self.0;
+                let Some(client) = self.0.take() else { return };
                 // The daemon went, unless the VM process closed the connection itself: no request
                 // is served, nor the window's faults, from now on, and the VM can't go on. Said
                 // before the requests waiting fail, so that what their failures do knows why, as
@@ -2115,6 +2134,7 @@ impl Client {
                 // abort it (TASK-231); and told of then too, so that a VMM stops its VM for it,
                 // rather than for what fails, a cell's open as its VM is created among them
                 // (TASK-232).
+                let mut released = true;
                 if !client.closing.load(Ordering::Acquire) && client.refused.get().is_none() {
                     if std::thread::panicking() {
                         log::error!(
@@ -2123,13 +2143,16 @@ impl Client {
                     } else {
                         log::error!("the extent daemon went: the cell's requests fail from now on");
                     }
-                    if let Some(stage) = client.stage()
-                        && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            stage.on_daemon_lost();
+                    if let Some(stage) = client.stage() {
+                        released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            stage.on_daemon_lost()
                         }))
-                        .is_err()
-                    {
-                        log::error!("window stage on_daemon_lost panicked during receiver cleanup");
+                        .unwrap_or_else(|_| {
+                            log::error!(
+                                "window stage on_daemon_lost panicked during receiver cleanup"
+                            );
+                            false
+                        });
                     }
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         client.lost.happen();
@@ -2143,16 +2166,24 @@ impl Client {
                 client.window_work.lock().unwrap_or_else(|e| e.into_inner()).take();
                 client.waiting.lock().unwrap_or_else(|e| e.into_inner()).take();
                 client.room.notify_all();
-                // cladefs: and a send under way, waiting for room in the socket, fails too: its
-                // end shut down here, as the daemon's shutting down its own fails no send on macOS
-                // (a BSD's), where it waited for good, a daemon that let the VM process go reading
-                // nothing more (board 13065). On Linux the daemon's shutdown failed it already.
-                client.sender.shutdown();
+                if released {
+                    // cladefs: and a send under way, waiting for room in the socket, fails too: its
+                    // end shut down here, as the daemon's shutting down its own fails no send on macOS
+                    // (a BSD's), where it waited for good, a daemon that let the VM process go reading
+                    // nothing more (board 13065). On Linux the daemon's shutdown failed it already.
+                    client.sender.shutdown();
+                } else {
+                    log::error!(
+                        "cladefs: DAX stage release incomplete during receiver cleanup; pinning \
+                         daemon connection until VM exit"
+                    );
+                    std::mem::forget(client);
+                }
             }
         }
 
         RECEIVING.set(true);
-        let cleanup = ReceiveCleanup(self);
+        let cleanup = ReceiveCleanup(Some(Arc::clone(&self)));
         {
             let _waiting = self.waiting.lock().unwrap();
             self.receiver_entered.store(true, Ordering::Release);

@@ -51,10 +51,51 @@ disk health/capacities and adjust per-disk caps, headroom, dirty budgets, or pla
 Grants don't survive a restart of the daemon. After one, call `Grant` again, and bind-mount the new
 socket.
 
-To show tenants' cells on the host as files, start `cladefsd` with `CLADEFSD_MOUNT` naming a mount
-version and `CLADEFSD_MOUNT_STORES` a directory for their cell directories: it mounts them with FUSE and serves
-the Mount service (`proto/cladefs/mount/v1/mount.proto`, Go `go/mount/v1`) on the same control
-socket. One daemon then holds every cell of the host, whether VMs or the mount serve it (TASK-475.2).
+### Disk cells as files (FUSE)
+
+On a host with FUSE and no kernel block devices (a container: no ublk, nbd), the daemon shows every
+disk cell kept on its disks as a file, for a process there to loop-mount and mount the filesystem on
+(board 16153, `crates/cladefsd/src/fuse.rs`). Name a mountpoint, an existing directory, in
+`cladefs.toml` (Linux only; a daemon elsewhere refuses to start with it):
+
+```toml
+[fuse]
+mountpoint = "/run/cladefs/disks"
+fsync = "local"     # what fsync(2) waits for: "local" (the host's disk) or "uploaded" (the bucket)
+```
+
+```text
+/run/cladefs/disks/TENANT/CELL/volume.img   the cell's disk image, its capacity's bytes
+/run/cladefs/disks/TENANT/CELL/cell.json    tenant, cell, kind, capacity, committed, uploaded,
+                                            placement_token, ephemeral, writer, writable
+```
+
+`TENANT` and `CELL` are written as the VM socket's `"TENANT/CELL"` writes them. Make the cell as for
+a VM (`CreateCell`, kind disk), then `mount -o loop /run/cladefs/disks/TENANT/CELL/volume.img /mnt`
+(`mkfs.xfs` it first if new). Opening `volume.img` opens the cell in the daemon as its writer:
+`EBUSY` while a VM process has it, and a VM process's opening is refused while a file has it; one
+file writes it at a time, others may read it beside. `fsync(2)` commits what was written at the
+level `fsync` names; the cell closes once its last file is let go of (the loop device detached), and
+its commits upload as any closed cell's do. The image's size is the cell's: `ResizeCell` of a cell
+whose file is open is refused (`EBUSY`). A punched hole (a loop device's discard, `fstrim`) frees
+its blocks.
+
+Callers name no host path: the mount is one, the daemon's. Tenants are logical here, not users:
+everything in the mount has one owner and mode, and only the user that mounted it reaches it, as
+with any FUSE mount by default (no `allow_other`). Loop-mount the files as that user, normally root.
+To let another user open them, as other FUSE filesystems without owners of their own do (`uid=`,
+`gid=`, `umask=`):
+
+```toml
+[fuse]
+uid = 1000           # every node's owner (default: the daemon's)
+gid = 1000
+mode = "0600"        # volume.img's bits (default "0644"); directories add x where r, cell.json r alone
+allow_other = true   # every user reaches the mount, the kernel holding each to uid/gid/mode
+```
+
+A daemon not running as root needs `user_allow_other` in `/etc/fuse.conf` for `allow_other`.
+Loop devices and `mount` need root whoever owns the file.
 
 ## Upgrading the daemon
 

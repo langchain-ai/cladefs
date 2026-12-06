@@ -1270,6 +1270,7 @@ async fn run_connection(
             // its VM told so, as at the daemon's exit, and its cell closed as a connection going
             // closes it (TASK-141.4).
             let ended = tokio::select! {
+                biased;
                 ended = &mut went => ended,
                 exited = peer.exited() => {
                     match exited {
@@ -1435,25 +1436,67 @@ fn receive(
                                 .as_mut()
                                 .and_then(|acks| acks.remove(&id))
                             {
-                                let _ = reply.send(status.map(|units| (units, file)));
+                                let _ = reply.send(
+                                    status
+                                        .map(|units| (units, file))
+                                        .map_err(DiskDirtyError::Retryable),
+                                );
                             }
                         }
-                        Err(errno)
-                            if should_log_refusal(&connection.tenant.daemon.malformed_messages) =>
-                        {
-                            log::warn!(
-                                "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
-                                match message.header.kind {
-                                    ACK => "ACK",
-                                    STAGE_COUNTS => "STAGE_COUNTS",
-                                    PRIVATE_ACK => "PRIVATE_ACK",
-                                    RESIZED_ACK => "RESIZED_ACK",
-                                    _ => "DISK_DIRTY_ACK",
-                                },
-                                message.header,
-                            );
+                        Err(errno) => {
+                            if should_log_refusal(&connection.tenant.daemon.malformed_messages) {
+                                log::warn!(
+                                    "cladefsd: a VM process's malformed {}, dropped ({errno:?}): \
+                                     {:?}",
+                                    match message.header.kind {
+                                        ACK => "ACK",
+                                        STAGE_COUNTS => "STAGE_COUNTS",
+                                        PRIVATE_ACK => "PRIVATE_ACK",
+                                        RESIZED_ACK => "RESIZED_ACK",
+                                        _ => "DISK_DIRTY_ACK",
+                                    },
+                                    message.header,
+                                );
+                            }
+                            // A malformed `DISK_DIRTY_ACK` (such as a positive unit count missing
+                            // its transfer fd) must never silently leave the commit's oneshot
+                            // waiter holding the disk mutex forever: fail the matching waiter
+                            // immediately and let the broken VM process go (board 16156,
+                            // review 620 #3917).
+                            if message.header.kind == DISK_DIRTY_ACK {
+                                if let Some(reply) = connection
+                                    .disk_dirty_acks
+                                    .with(Mutex::lock)
+                                    .as_mut()
+                                    .and_then(|acks| acks.remove(&message.header.id))
+                                {
+                                    let _ = reply.send(Err(DiskDirtyError::Fatal(errno)));
+                                }
+                                connection.peer.let_go(format_args!(
+                                    "sent malformed DISK_DIRTY_ACK (id {}, {errno:?})",
+                                    message.header.id,
+                                ));
+                                break;
+                            }
+                            if message.header.kind == PRIVATE_ACK
+                                && let Some(reply) = connection
+                                    .privates
+                                    .with(Mutex::lock)
+                                    .as_mut()
+                                    .and_then(|privates| privates.remove(&message.header.id))
+                            {
+                                let _ = reply.send(Err(errno));
+                            }
+                            if message.header.kind == RESIZED_ACK
+                                && let Some(reply) = connection
+                                    .resized_acks
+                                    .with(Mutex::lock)
+                                    .as_mut()
+                                    .and_then(|acks| acks.remove(&message.header.id))
+                            {
+                                drop(reply);
+                            }
                         }
-                        Err(_) => {}
                     }
                 }
                 Ok(Some((message, charge))) => {
@@ -1944,6 +1987,17 @@ const SHRINK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// What works behind a connection's cell, a task, and what stops it, dropped.
 type Behind = (tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>);
 
+/// Outcome of asking the VM process for dirty DAX disk pages (`DISK_DIRTY_ACK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiskDirtyError {
+    /// Valid negative `DISK_DIRTY_ACK` returned by the VMM before mutating dirty bits: caller may
+    /// retry on the next commit without poisoning `disk.failed` (review 630 #3989).
+    Retryable(Errno),
+    /// Malformed `DISK_DIRTY_ACK` or broken VM connection where dirty-bit state is unknown: caller
+    /// must abort staged writes and latch `disk.failed = true` (board 16156).
+    Fatal(Errno),
+}
+
 /// A connection's cell and window.
 pub(super) struct Connection {
     this: Weak<Connection>,
@@ -1981,7 +2035,10 @@ pub(super) struct Connection {
     disk_dirty_acks: SharedLock<
         Mutex<
             Option<
-                HashMap<u64, tokio::sync::oneshot::Sender<Result<(u64, Option<OwnedFd>), Errno>>>,
+                HashMap<
+                    u64,
+                    tokio::sync::oneshot::Sender<Result<(u64, Option<OwnedFd>), DiskDirtyError>>,
+                >,
             >,
         >,
     >,
@@ -2289,10 +2346,11 @@ impl Connection {
         let ending = self.ending.listen();
         if !self.ended.load(Ordering::Acquire) {
             tokio::select! {
+                biased;
+                () = ending => {}
                 turn = self.asking_mappings.clone().acquire_owned() => {
                     return Ok(turn.expect("a connection's MAPPINGS turns are never closed"));
                 }
-                () = ending => {}
             }
         }
         let what = "the connection ended waiting for its turn at MAPPINGS";
@@ -2323,8 +2381,9 @@ impl Connection {
         let ending = self.ending.listen();
         if !self.ended.load(Ordering::Acquire) {
             tokio::select! {
-                () = self.tenant.in_flight().take(bytes) => return Ok(()),
+                biased;
                 () = ending => {}
+                () = self.tenant.in_flight().take(bytes) => return Ok(()),
             }
         }
         let what = "the connection ended waiting for its tenant's bytes in flight";
@@ -2420,7 +2479,9 @@ impl Connection {
     /// cladefs: asks the VM process's second stage to re-arm dirty private disk units read-only
     /// and snapshot their bytes into a temp file (`Told::DiskDirty` / `Made::DiskDirtyAck`).
     #[cfg(all(target_os = "macos", not(madsim)))]
-    pub(super) async fn request_disk_dirty(&self) -> Result<(u64, Option<OwnedFd>), Errno> {
+    pub(super) async fn request_disk_dirty(
+        &self,
+    ) -> Result<(u64, Option<OwnedFd>), DiskDirtyError> {
         struct Pending<'a> {
             connection: &'a Connection,
             id: u64,
@@ -2437,7 +2498,7 @@ impl Connection {
         {
             let mut acks = self.disk_dirty_acks.with(Mutex::lock);
             let Some(acks) = acks.as_mut() else {
-                return Err(Errno::EIO);
+                return Err(DiskDirtyError::Fatal(Errno::EIO));
             };
             acks.insert(id, tx);
         }
@@ -2445,9 +2506,9 @@ impl Connection {
         let (header, payload) = Told::DiskDirty { id }.encode();
         if let Err(err) = self.peer.sender.send(header, payload, &[]) {
             log::warn!("cladefsd: asking a VM process for dirty disk pages: {err}");
-            return Err(Errno::EIO);
+            return Err(DiskDirtyError::Fatal(Errno::EIO));
         }
-        rx.await.unwrap_or(Err(Errno::EIO))
+        rx.await.unwrap_or(Err(DiskDirtyError::Fatal(Errno::EIO)))
     }
 
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
@@ -5612,5 +5673,134 @@ mod stop_accepting_tests {
             "serve_default_guarded spun instead of exiting after shutdown(2)"
         );
         handle.join().unwrap();
+    }
+}
+
+/// board 16156 (review 620 #3917): a malformed `DISK_DIRTY_ACK` (e.g. `units > 0` without its
+/// transfer fd) must immediately fail the waiting oneshot with `EINVAL` and let the VM process go
+/// instead of silently dropping the reply and deadlocking the commit holding the disk mutex; a
+/// malformed `PRIVATE_ACK` must likewise fail its matching waiter.
+#[cfg(all(test, not(madsim)))]
+mod malformed_ack_tests {
+    use super::*;
+    use crate::wire::{Header, PRIVATE_ACK, Sender};
+    use std::os::unix::net::UnixStream;
+
+    #[tokio::test]
+    async fn malformed_disk_dirty_ack_fails_waiter_and_lets_vm_go() {
+        let daemon = Daemon::new();
+        let tenant = default_tenant_on(&daemon).unwrap();
+        let (server_stream, client_stream) = UnixStream::pair().unwrap();
+        let sender_stream = server_stream.try_clone().unwrap();
+        sender_stream.set_nonblocking(true).unwrap();
+        let sender =
+            Arc::new(AsyncSender::counting(sender_stream, tenant.in_flight().clone()).unwrap());
+        let peer =
+            Peer::connected(&daemon, &server_stream, Connector::Socket, sender, tenant.id).unwrap();
+        let (alive, _gone_for_good) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let connection = Arc::new_cyclic(|this| Connection {
+            this: this.clone(),
+            tenant: Arc::clone(&tenant),
+            peer: Arc::clone(&peer),
+            wire_opening: Mutex::new(None),
+            open_cell: OnceLock::new(),
+            reads: OnceLock::new(),
+            phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
+            window: SharedLock::new("connection window", Mutex::new(None)),
+            behind: SharedLock::new("connection behind", Mutex::new(None)),
+            shrinking: Shrinking::new(),
+            privates: SharedLock::new("connection privates", Mutex::new(Some(HashMap::new()))),
+            resized_acks: SharedLock::new(
+                "connection resized_acks",
+                Mutex::new(Some(HashMap::new())),
+            ),
+            disk_dirty_acks: SharedLock::new(
+                "connection disk_dirty_acks",
+                Mutex::new(Some(HashMap::new())),
+            ),
+            next_vmm_ack: AtomicU64::new(1),
+            frozen: AtomicBool::new(false),
+            read_only: AtomicBool::new(false),
+            transfer: OnceLock::new(),
+            guest_stream: Mutex::default(),
+            streaming: Arc::default(),
+            stream_admitted: Arc::default(),
+            streams_pending: Arc::default(),
+            prefaulting: Arc::default(),
+            stream_window: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            stream_windows: OnceLock::new(),
+            stream_disk: AtomicBool::new(false),
+            stream_disk_size: AtomicU64::new(0),
+            notified_disk_size: AtomicU64::new(0),
+            disk_resizing: tokio::sync::Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            dax_disk: tokio::sync::Mutex::new(None),
+            versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
+            closing: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            asking_mappings: Arc::new(tokio::sync::Semaphore::new(1)),
+            ending: event_listener::Event::new(),
+            requests: SharedLock::new("connection requests", Mutex::new(Requests::default())),
+            drained: Arc::new(event_listener::Event::new()),
+            report: stats::Report::new(&daemon, &peer.sender),
+            page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
+            named: OnceLock::new(),
+            alive: Some(alive),
+        });
+
+        let (priv_tx, priv_rx) = tokio::sync::oneshot::channel();
+        connection.privates.with(Mutex::lock).as_mut().unwrap().insert(7, priv_tx);
+        let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+        connection.disk_dirty_acks.with(Mutex::lock).as_mut().unwrap().insert(41, retry_tx);
+        let (dirty_tx, dirty_rx) = tokio::sync::oneshot::channel();
+        connection.disk_dirty_acks.with(Mutex::lock).as_mut().unwrap().insert(42, dirty_tx);
+
+        let receiver = AsyncReceiver::new(server_stream).unwrap();
+        let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
+        let recv_task = tokio::spawn(receive(Arc::clone(&connection), receiver, gone_tx));
+
+        let client = Sender::new(client_stream).unwrap();
+        // 1. Send a malformed PRIVATE_ACK (positive status = 1 is invalid): wakes waiter with
+        //    EINVAL while keeping the receive loop running.
+        let bad_private = Header { status: 1, ..Header::new(PRIVATE_ACK, 7) };
+        client.send(bad_private, &[], &[]).unwrap();
+        let priv_res = tokio::time::timeout(std::time::Duration::from_secs(2), priv_rx)
+            .await
+            .expect("malformed PRIVATE_ACK must wake waiter")
+            .unwrap();
+        assert_eq!(priv_res, Err(Errno::EINVAL));
+        assert!(!peer.let_go.load(Ordering::Acquire));
+
+        // 2. Send a valid negative DISK_DIRTY_ACK (`Err(EIO)`): wakes waiter with
+        //    `DiskDirtyError::Retryable(EIO)` without letting the VM go (review 630 #3989).
+        let (retry_hdr, retry_payload) =
+            Made::DiskDirtyAck { id: 41, status: Err(Errno::EIO) }.encode();
+        client.send(retry_hdr, &retry_payload, &[]).unwrap();
+        let retry_res = tokio::time::timeout(std::time::Duration::from_secs(2), retry_rx)
+            .await
+            .expect("valid negative DISK_DIRTY_ACK must wake waiter")
+            .unwrap();
+        assert_eq!(retry_res.unwrap_err(), DiskDirtyError::Retryable(Errno::EIO));
+        assert!(!peer.let_go.load(Ordering::Acquire));
+
+        // 3. Send a malformed DISK_DIRTY_ACK (`units = 1`, 0 fds): must immediately wake waiter
+        //    with `DiskDirtyError::Fatal(EINVAL)`, mark `peer.let_go`, and terminate `receive()`.
+        let (bad_dirty_hdr, bad_dirty_payload) =
+            Made::DiskDirtyAck { id: 42, status: Ok(1) }.encode();
+        client.send(bad_dirty_hdr, &bad_dirty_payload, &[]).unwrap();
+
+        let dirty_res = tokio::time::timeout(std::time::Duration::from_secs(2), dirty_rx)
+            .await
+            .expect("malformed DISK_DIRTY_ACK must wake waiter without hanging")
+            .unwrap();
+        assert_eq!(dirty_res.unwrap_err(), DiskDirtyError::Fatal(Errno::EINVAL));
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), gone_rx)
+            .await
+            .expect("receive loop must terminate after malformed DISK_DIRTY_ACK")
+            .unwrap();
+        assert_eq!(ended, Ended::Closed);
+        assert!(peer.let_go.load(Ordering::Acquire), "malformed DISK_DIRTY_ACK must let VM go");
+        recv_task.await.unwrap();
     }
 }

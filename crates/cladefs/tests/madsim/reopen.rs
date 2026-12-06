@@ -993,7 +993,6 @@ async fn shadowed(
     number: usize,
     decided: &BTreeMap<CellId, Decided>,
 ) -> Result<Vec<String>, String> {
-    let handle = madsim::runtime::Handle::current();
     // Not between a crashed boot and the next, whose daemon holds nothing yet.
     let live = served(world.host, crate::STARTED_WITHIN).await?;
     // One instant, nothing awaited: what the live daemon holds, its disk, the bucket's objects.
@@ -1003,19 +1002,18 @@ async fn shadowed(
     let ip = shadow_ip(number);
     let seat = Seat { ip, token: u64::from(HOST), peers: Some(vec![ip]) };
     let root = world.root.clone();
-    let shadow = handle
-        .create_node()
-        .name(format!("shadow {number}"))
-        .ip(ip)
-        .init(move || {
+    let shadow = node_local::build_node(
+        |b| b.name(format!("shadow {number}")).ip(ip),
+        move || {
             let (seat, root, home) = (seat.clone(), root.clone(), Home::Shared(bucket.clone()));
             async move { crate::boot_at(seat, &root, home, KEPT, None).await }
-        })
-        .build();
+        },
+    );
     host_fs::copy_disk(world.host, shadow.id());
     let before = host_fs::walk_disk(shadow.id());
     let compared = compared_on(&shadow, &held, decided, &before, &world.root).await;
-    node_local::kill(shadow.id()).await;
+    // Nothing else starts the shadow again: down, as its kill leaves it.
+    assert!(node_local::kill(shadow.id()).await, "the shadow host started again as it was killed");
     host_fs::lose(shadow.id());
     crate::forget_daemon(shadow.id());
     compared

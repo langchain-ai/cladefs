@@ -1515,6 +1515,7 @@ mod linux_main {
 
         let listener_path =
             PathBuf::from(format!("/tmp/gstream-{}-{seed}.sock", std::process::id()));
+        // A stale socket of an earlier run, if any: bind fails loudly if it stays.
         let _ = std::fs::remove_file(&listener_path);
         let listener = UnixListener::bind(&listener_path)
             .with_context(|| format!("binding {}", listener_path.display()))?;
@@ -1537,11 +1538,15 @@ mod linux_main {
 
         // 1. Wrong-token connection must be rejected cleanly.
         if let Ok(mut bad) = UnixStream::connect(&listener_path) {
+            // Not zero: can't fail.
             let _ = bad.set_read_timeout(Some(Duration::from_millis(500)));
             let mut wrong = token;
             wrong[0] ^= 0xff;
+            // Hostile: the daemon may hang up first, as it should; the valid stream after is the
+            // check.
             let _ = bad.write_all(&wrong);
             let mut probe = [0u8; 1];
+            // Hostile: refused either way; the valid stream after is the check.
             let _ = bad.read(&mut probe);
         }
 
@@ -1564,6 +1569,7 @@ mod linux_main {
                     || x == cladefs::Errno::ETIMEDOUT.raw()
             );
             if is_transient {
+                // Failing already: a socket path left in /tmp harms no later run.
                 let _ = std::fs::remove_file(&listener_path);
                 anyhow::bail!("transient {op} status={st}");
             }
@@ -1664,6 +1670,7 @@ mod linux_main {
         check_ok(doc4_recv(&mut s)?.2, "THAW")?;
         let resv = doc4_req(doc4::VIRTIO_EXTENT_T_RESERVE, 0, 704, &65536u64.to_le_bytes(), &[]);
         doc4_send(&mut s, 704, &resv, 8)?;
+        // Its answer drained: granted or refused (a full disk refuses), either is right here.
         let _ = doc4_recv(&mut s)?;
         let stats_ok =
             doc4_req(doc4::VIRTIO_EXTENT_T_STATS, 0, 705, &1u64.to_le_bytes(), b"seals 1\n");
@@ -1708,7 +1715,7 @@ mod linux_main {
             rlen2 <= body.len() - 8 && &body[..rlen2] == root_msg.as_bytes(),
             "STREAM_CORRUPT post-supersede ROOT mismatch"
         );
-        let _ = writer_thread.join();
+        writer_thread.join().map_err(|_| anyhow::anyhow!("the superseded writer panicked"))?;
 
         // Free one of our extents on s2 and verify ENOENT on subsequent read.
         if let Some((fseq, _)) = payloads.first() {
@@ -1734,6 +1741,7 @@ mod linux_main {
         bad_hdr[0..8].copy_from_slice(&999u64.to_le_bytes());
         bad_hdr[8..12].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         bad_hdr[12..16].copy_from_slice(&0u32.to_le_bytes());
+        // Hostile: the daemon may hang up first, as it should; the reconnect after is the check.
         let _ = s2.write_all(&bad_hdr);
         drop(s2);
 
@@ -1747,6 +1755,7 @@ mod linux_main {
         check_ok(st, "post-hostile reconnect INFO")?;
         drop(s3);
         drop(cell);
+        // Cleanup: a socket path gone already, or left in /tmp, harms no later run.
         let _ = std::fs::remove_file(&listener_path);
         println!("STREAM_FUZZ_OK cell={cell_id} seed={seed} rounds={rounds}");
         Ok(())
@@ -2225,6 +2234,8 @@ mod linux_main {
         for _ in 0..count {
             match UnixStream::connect(&sock) {
                 Ok(s) => conns.push(s),
+                // Refused (descriptors out, its backlog full): the flood's end; `opened` says how
+                // far it got.
                 Err(_) => break,
             }
         }
@@ -2244,6 +2255,7 @@ mod linux_main {
             .with_context(|| format!("stalled-client connect {}", sock.display()))?;
         // Write a partial frame header and never finish or read (hostile stalled peer).
         let _ = s.write_all(&[0x40, 0x00, 0x00, 0x00, 0x01, 0x02]);
+        // Hostile stalled peer: the daemon may hang up first, as it should.
         let _ = s.flush();
         std::thread::sleep(Duration::from_millis(hold_ms));
         Ok(())
@@ -2347,7 +2359,7 @@ mod linux_main {
             }
             other => bail!("unknown tamper mode {other:?}"),
         }
-        let _ = f.sync_all();
+        f.sync_all().with_context(|| format!("syncing {}", target.display()))?;
         println!("TAMPER_FILE_OK path={} mode={mode} orig_len={orig_len}", target.display());
         Ok(())
     }
@@ -2626,6 +2638,24 @@ mod linux_main {
         stream.flush()
     }
 
+    /// The lines of `output` that came whole: a last one cut short (an ack cut to fewer digits)
+    /// left out.
+    fn whole_lines(output: &[u8]) -> String {
+        let whole = output.iter().rposition(|&b| b == b'\n').map_or(0, |end| end + 1);
+        String::from_utf8_lossy(&output[..whole]).into_owned()
+    }
+
+    /// The next line of `reader`, its end of line included: one cut short by the end of the
+    /// stream is an error, as is the end itself.
+    fn read_whole_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(line)
+    }
+
     fn read_http_req(
         reader: &mut BufReader<TcpStream>,
     ) -> std::io::Result<Option<(String, String, Vec<(String, String)>, Vec<u8>)>> {
@@ -2646,12 +2676,10 @@ mod linux_main {
         let mut content_len: usize = 0;
         let mut chunked = false;
         let mut expect_continue = false;
+        // A request cut short or framed wrong is no request: never one stored half.
+        let framing = |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
         loop {
-            let mut line = String::new();
-            let r = reader.read_line(&mut line)?;
-            if r == 0 {
-                break;
-            }
+            let line = read_whole_line(reader)?;
             let trim = line.trim_end_matches(&['\r', '\n'][..]);
             if trim.is_empty() {
                 break;
@@ -2660,7 +2688,7 @@ mod linux_main {
                 let kl = k.trim().to_ascii_lowercase();
                 let vt = v.trim().to_owned();
                 if kl == "content-length" {
-                    content_len = vt.parse().unwrap_or(0);
+                    content_len = vt.parse().map_err(|_| framing("content-length"))?;
                 } else if kl == "transfer-encoding" && vt.to_ascii_lowercase().contains("chunked") {
                     chunked = true;
                 } else if kl == "expect" && vt.to_ascii_lowercase().contains("100-continue") {
@@ -2670,26 +2698,20 @@ mod linux_main {
             }
         }
         if expect_continue {
+            // Its client gone: the read of its body after fails and ends the connection.
             let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            // Its client gone: the read of its body after fails and ends the connection.
             let _ = reader.get_mut().flush();
         }
         let mut body = Vec::new();
         if chunked {
             loop {
-                let mut sz_line = String::new();
-                if reader.read_line(&mut sz_line)? == 0 {
-                    break;
-                }
+                let sz_line = read_whole_line(reader)?;
                 let hex = sz_line.trim().split(';').next().unwrap_or("");
-                let Ok(len) = usize::from_str_radix(hex, 16) else {
-                    break;
-                };
+                let len = usize::from_str_radix(hex, 16).map_err(|_| framing("chunk size"))?;
                 if len == 0 {
                     loop {
-                        let mut trailer = String::new();
-                        if reader.read_line(&mut trailer)? == 0 {
-                            break;
-                        }
+                        let trailer = read_whole_line(reader)?;
                         let trim = trailer.trim_end_matches(&['\r', '\n'][..]);
                         if trim.is_empty() {
                             break;
@@ -2701,7 +2723,10 @@ mod linux_main {
                 body.resize(start + len, 0);
                 reader.read_exact(&mut body[start..])?;
                 let mut crlf = [0u8; 2];
-                let _ = reader.read_exact(&mut crlf);
+                reader.read_exact(&mut crlf)?;
+                if &crlf != b"\r\n" {
+                    return Err(framing("chunk delimiter"));
+                }
             }
         } else if content_len > 0 {
             body.resize(content_len, 0);
@@ -2711,6 +2736,7 @@ mod linux_main {
     }
 
     fn handle_fast_wal_conn(stream: TcpStream, store: Arc<std::sync::Mutex<FastWalStore>>) {
+        // Latency only: a connection without it still serves.
         let _ = stream.set_nodelay(true);
         let Ok(mut out) = stream.try_clone() else {
             return;
@@ -2724,6 +2750,7 @@ mod linux_main {
             let (raw_path, raw_query) = target.split_once('?').unwrap_or((target.as_str(), ""));
             let path = url_decode(raw_path);
             if path == "/health/ready" {
+                // Its client gone: the next read ends the connection.
                 let _ = write_http_resp(&mut out, 200, "OK", &[], b"ok", false);
                 if close_after {
                     break;
@@ -2732,6 +2759,7 @@ mod linux_main {
             }
             if path == "/_admin/fastwal-outage/on" {
                 store.lock().unwrap().fastwal_outage = true;
+                // Its client gone: the next read ends the connection.
                 let _ = write_http_resp(&mut out, 200, "OK", &[], b"on", false);
                 if close_after {
                     break;
@@ -2740,6 +2768,7 @@ mod linux_main {
             }
             if path == "/_admin/fastwal-outage/off" {
                 store.lock().unwrap().fastwal_outage = false;
+                // Its client gone: the next read ends the connection.
                 let _ = write_http_resp(&mut out, 200, "OK", &[], b"off", false);
                 if close_after {
                     break;
@@ -2749,12 +2778,14 @@ mod linux_main {
             let trimmed = path.trim_start_matches('/');
             let (bucket, key) = trimmed.split_once('/').unwrap_or((trimmed, ""));
             if bucket.is_empty() {
+                // Its client gone: the next read ends the connection.
                 let _ = write_http_resp(&mut out, 404, "Not Found", &[], b"", false);
                 continue;
             }
             let mut st = store.lock().unwrap();
             if st.fastwal_outage && (bucket == "fast-wal" || key.starts_with("fastwal/")) {
                 drop(st);
+                // Its client gone: the next read ends the connection.
                 let _ = write_http_resp(
                     &mut out,
                     503,
@@ -2854,6 +2885,7 @@ mod linux_main {
                     if let Some(off_str) = hdr("x-amz-write-offset-bytes") {
                         let Ok(offset) = off_str.parse::<u64>() else {
                             drop(st);
+                            // Its client gone: the next read ends the connection.
                             let _ = write_http_resp(&mut out, 400, "Bad Request", &[], b"", false);
                             continue;
                         };
@@ -3060,9 +3092,13 @@ mod linux_main {
     }
 
     fn find_daemon_panic_line() -> Option<String> {
-        let Ok(text) = std::fs::read_to_string(DAEMON_LOG_PATH) else {
+        // Not there yet (no daemon started), or unreadable for now: none this time; asked again at
+        // the next health check, and the host audit at the end fails on a log it can't read.
+        // Read lossily: a byte not UTF-8 (a line torn by a crash) must not hide a panic after it.
+        let Ok(bytes) = std::fs::read(DAEMON_LOG_PATH) else {
             return None;
         };
+        let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
             if line.contains("panicked at")
                 || line.contains("BUGGIFY VIOLATION")
@@ -3097,6 +3133,7 @@ mod linux_main {
         let listener = TcpListener::bind(listen_addr)
             .with_context(|| format!("binding chaos-agent on {listen_addr}"))?;
         println!("CHAOS_AGENT_READY addr={listen_addr}");
+        // No one reads stdout: the agent serves all the same.
         let _ = std::io::stdout().flush();
 
         for incoming in listener.incoming() {
@@ -3104,6 +3141,8 @@ mod linux_main {
                 continue;
             };
             std::thread::spawn(move || {
+                // A connection's failure is its client's: it reads no reply, which it takes for
+                // unreachable.
                 let _ = handle_agent_conn(stream);
             });
         }
@@ -3111,7 +3150,9 @@ mod linux_main {
     }
 
     fn handle_agent_conn(mut stream: TcpStream) -> Result<()> {
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let mut line = String::new();
         {
@@ -3160,6 +3201,7 @@ mod linux_main {
             let t_out = std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 if let Some(ref mut p) = stdout_pipe {
+                    // Its output cut short: for diagnostics alone; the verdict is its exit status.
                     let _ = p.read_to_end(&mut buf);
                 }
                 buf
@@ -3167,6 +3209,7 @@ mod linux_main {
             let t_err = std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 if let Some(ref mut p) = stderr_pipe {
+                    // Its output cut short: for diagnostics alone; the verdict is its exit status.
                     let _ = p.read_to_end(&mut buf);
                 }
                 buf
@@ -3178,7 +3221,9 @@ mod linux_main {
                     break Some(st);
                 }
                 if Instant::now() >= deadline {
+                    // Exited already: nothing to kill; answered as a timeout.
                     let _ = child.kill();
+                    // Reaped already, or killed just now: answered as a timeout.
                     let _ = child.wait();
                     break None;
                 }
@@ -3280,7 +3325,9 @@ mod linux_main {
         else {
             return HealthReply::Unreachable;
         };
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
         if stream.write_all(b"HEALTH\n").is_err() || stream.flush().is_err() {
             return HealthReply::Unreachable;
@@ -3309,7 +3356,9 @@ mod linux_main {
             return AgentReply::Unreachable;
         };
         let io_timeout = Duration::from_millis(timeout_ms.saturating_add(450));
+        // Not zero: can't fail.
         let _ = stream.set_read_timeout(Some(io_timeout));
+        // Not zero: can't fail.
         let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
         let req = format!("EXEC {timeout_ms} {cmd}\n");
         if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
@@ -3325,15 +3374,23 @@ mod linux_main {
             ["RC", rc_s, len_s] => {
                 let rc = rc_s.parse::<i32>().unwrap_or(1);
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
-                let mut buf = vec![0u8; len];
-                let _ = reader.read_exact(&mut buf);
+                let mut buf = Vec::with_capacity(len);
+                let read = (&mut reader).take(len as u64).read_to_end(&mut buf);
+                // Its output is evidence (COMMIT_ACK records, cell IDs). Cut short, the rc (sent
+                // once the command exited) stands, with the whole lines that came: an ack lost
+                // only lowers what the oracle expects, and a success marker lost reads as none.
+                if !matches!(read, Ok(n) if n == len) {
+                    return AgentReply::Ok(rc, whole_lines(&buf));
+                }
                 AgentReply::Ok(rc, String::from_utf8_lossy(&buf).into_owned())
             }
             ["TIMEOUT", len_s] => {
                 let len = len_s.parse::<usize>().unwrap_or(0).min(64 * 1024);
-                let mut buf = vec![0u8; len];
-                let _ = reader.read_exact(&mut buf);
-                AgentReply::Timeout(String::from_utf8_lossy(&buf).into_owned())
+                let mut buf = Vec::with_capacity(len);
+                // Cut short, the whole lines that came are all it says: an ack lost only lowers
+                // what the oracle expects of a command that timed out.
+                let _ = (&mut reader).take(len as u64).read_to_end(&mut buf);
+                AgentReply::Timeout(whole_lines(&buf))
             }
             _ => AgentReply::Unreachable,
         }
@@ -3541,6 +3598,8 @@ mod linux_main {
             let mut uploaded = false;
             for tok in line.split_whitespace() {
                 if let Some(v) = tok.strip_prefix("commits=") {
+                    // Cut short (the agent caps output at 64 KiB): no ack counted, which only
+                    // lowers what the oracle expects.
                     commits = v.parse::<u64>().ok();
                 } else if tok == "mode=uploaded" {
                     uploaded = true;
@@ -3792,6 +3851,8 @@ mod linux_main {
         let new_token = st.disk_cells[idx].token + 1;
         // Drop any stale local copy on new_host before taking (ignore ENOENT).
         if st.disk_cells[idx].stale_hosts.contains(&new_host) {
+            // Chaos, best effort: a host down or a cell gone already is the state the oracle
+            // tracks.
             let _ = agent_exec(
                 &st.hosts[new_host],
                 3000,
@@ -4340,6 +4401,8 @@ mod linux_main {
                         if up[owner] {
                             let cid = st.disk_cells[idx].id.clone();
                             let (vid, _) = st.disk_cells[idx].versions.remove(0);
+                            // Chaos, best effort: a host down or a cell gone already is the state
+                            // the oracle tracks.
                             let _ = agent_exec(
                                 &st.hosts[owner],
                                 1400,
@@ -4369,6 +4432,8 @@ mod linux_main {
                 // Concurrent race: Uploaded write on `owner` vs `take` at token+1 on `peer`!
                 let new_tok = st.disk_cells[idx].token + 1;
                 if st.disk_cells[idx].stale_hosts.contains(&peer) {
+                    // Chaos, best effort: a host down or a cell gone already is the state the
+                    // oracle tracks.
                     let _ = agent_exec(
                         &peer_addr,
                         800,
@@ -4465,7 +4530,9 @@ mod linux_main {
                 let a2 = owner_addr.clone();
                 let t1 = std::thread::spawn(move || agent_exec(&owner_addr, 1200, &c1));
                 let t2 = std::thread::spawn(move || agent_exec(&a2, 1200, &c2));
+                // A race: either outcome is the test; a panic was printed.
                 let _ = t1.join();
+                // A race: either outcome is the test; a panic was printed.
                 let _ = t2.join();
                 bucket_cell::buggify::probe("op_race_cancel_storm");
             }
@@ -4484,6 +4551,7 @@ mod linux_main {
         }
         let cid = st.sqlite_cells[idx].id.clone();
         let new_token = st.sqlite_cells[idx].token + 1;
+        // Chaos, best effort: a host down or a cell gone already is the state the oracle tracks.
         let _ = agent_exec(
             &st.hosts[new_host],
             800,
@@ -4810,7 +4878,9 @@ mod linux_main {
                /bin/cladefsctl --timeout 2 kms reload; \
              fi"
         );
+        // Chaos, best effort: a host down or a cell gone already is the state the oracle tracks.
         let _ = agent_exec(&st.hosts[0], 1400, &add_cmd);
+        // Chaos, best effort: a host down or a cell gone already is the state the oracle tracks.
         let _ = agent_exec(&st.hosts[1], 1400, &add_cmd);
         let rot_cmd = "if [ -f /data/master.keys ]; then \
                          CLADEFS_MASTER_KEY_FILE=/data/master.keys /bin/cladefs-gc s3://cladefs --rotate-master-key; \
@@ -4886,6 +4956,7 @@ mod linux_main {
             let mut blocks = None;
             for tok in line.split_whitespace() {
                 if let Some(v) = tok.strip_prefix("size=") {
+                    // Cut short (the agent caps output at 64 KiB): no state, as none printed.
                     sz = v.parse::<usize>().ok();
                 } else if let Some(v) = tok.strip_prefix("blocks=") {
                     blocks = Some(if v.is_empty() {
@@ -5220,6 +5291,8 @@ mod linux_main {
                     return;
                 }
                 if up[owner] {
+                    // Chaos, best effort: a host down or a cell gone already is the state the
+                    // oracle tracks.
                     let _ = agent_exec(
                         &st.hosts[owner],
                         1200,
@@ -5227,6 +5300,8 @@ mod linux_main {
                     );
                 }
                 if st.block_cells[idx].stale_hosts.contains(&peer) {
+                    // Chaos, best effort: a host down or a cell gone already is the state the
+                    // oracle tracks.
                     let _ = agent_exec(
                         &st.hosts[peer],
                         900,
@@ -5682,6 +5757,7 @@ mod linux_main {
         };
         let res = agent_exec(&host_addr, 2400, &cmd);
         if let Some(h) = side_handle {
+            // Side pressure: its outcome is not the oracle's; the main command's is.
             let _ = h.join();
         }
         match res {
@@ -5855,6 +5931,8 @@ mod linux_main {
                     AgentReply::Ok(0, _) => {
                         bucket_cell::buggify::probe("op_shred_tenant_oracle_ok");
                         if up[1 - host] {
+                            // Chaos, best effort: a host down or a cell gone already is the state
+                            // the oracle tracks.
                             let _ = agent_exec(
                                 &st.hosts[1 - host],
                                 1200,
@@ -6174,6 +6252,7 @@ mod linux_main {
         };
         let res = agent_exec(&host_addr, 3000, &cmd);
         if let Some(h) = side_handle {
+            // Side pressure: its outcome is not the oracle's; the main command's is.
             let _ = h.join();
         }
         match res {
@@ -6510,6 +6589,8 @@ mod linux_main {
             }
             let cid = st.disk_cells[idx].id.clone();
             let new_tok = st.disk_cells[idx].token + 1;
+            // Chaos, best effort: a host down or a cell gone already is the state the oracle
+            // tracks.
             let _ = agent_exec(
                 &st.hosts[dst],
                 1000,
@@ -6650,6 +6731,8 @@ mod linux_main {
                 }
                 _ => bucket_cell::buggify::probe("op_warm_hydrator_net"),
             }
+            // Chaos, best effort: a host down or a cell gone already is the state the oracle
+            // tracks.
             let _ = agent_exec(
                 &st.hosts[owner],
                 1200,
@@ -6676,6 +6759,8 @@ mod linux_main {
                 AgentReply::Ok(0, _) => {
                     bucket_cell::buggify::probe("op_warm_cancel_ok");
                     if up[peer] {
+                        // Chaos, best effort: a host down or a cell gone already is the state the
+                        // oracle tracks.
                         let _ = agent_exec(
                             &st.hosts[peer],
                             1200,
@@ -6776,6 +6861,8 @@ mod linux_main {
                     st.note(format!("kms_reload_add h{host}: {}", out.trim()));
                     bucket_cell::buggify::probe("op_kms_reload_add_ok");
                     if up[peer] {
+                        // Chaos, best effort: a host down or a cell gone already is the state the
+                        // oracle tracks.
                         let _ = agent_exec(&st.hosts[peer], 2000, &cmd);
                     }
                 }
@@ -6961,6 +7048,8 @@ mod linux_main {
                     );
                 }
                 _ => {
+                    // Chaos, best effort: a host down or a cell gone already is the state the
+                    // oracle tracks.
                     let _ = agent_exec(
                         &st.hosts[host],
                         1000,
@@ -6975,6 +7064,8 @@ mod linux_main {
             // 2. Share version on owner host.
             let share_cmd = format!("/bin/cladefsctl --timeout 2 share {cid} {ver}");
             let AgentReply::Ok(0, _) = agent_exec(&st.hosts[host], 2200, &share_cmd) else {
+                // Chaos, best effort: a host down or a cell gone already is the state the oracle
+                // tracks.
                 let _ = agent_exec(
                     &st.hosts[host],
                     1000,
@@ -7058,6 +7149,8 @@ mod linux_main {
                     }
                 }
             } else if !forked_id.is_empty() {
+                // Chaos, best effort: a host down or a cell gone already is the state the oracle
+                // tracks.
                 let _ = agent_exec(
                     &st.hosts[peer],
                     1000,
@@ -7066,6 +7159,8 @@ mod linux_main {
                     ),
                 );
             }
+            // Chaos, best effort: a host down or a cell gone already is the state the oracle
+            // tracks.
             let _ = agent_exec(
                 &st.hosts[host],
                 1000,
@@ -7471,6 +7566,8 @@ mod linux_main {
                 let dst = 1 - owner;
                 let cid = st.disk_cells[i].id.clone();
                 let tok = st.disk_cells[i].token + 10;
+                // Chaos, best effort: a host down or a cell gone already is the state the oracle
+                // tracks.
                 let _ = agent_exec(
                     &st.hosts[dst],
                     1000,
@@ -7495,6 +7592,8 @@ mod linux_main {
                 let dst = 1 - owner;
                 let cid = st.block_cells[i].id.clone();
                 let tok = st.block_cells[i].token + 10;
+                // Chaos, best effort: a host down or a cell gone already is the state the oracle
+                // tracks.
                 let _ = agent_exec(
                     &st.hosts[dst],
                     1000,
@@ -7516,6 +7615,7 @@ mod linux_main {
                 op_verify_sqlite(&mut st, i);
             }
         }
+        // For its PANIC check, which fails the run; which hosts are up matters no more.
         let _ = st.check_hosts_health();
         bucket_cell::buggify::probe("chaos_oracle_done");
         println!(

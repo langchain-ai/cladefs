@@ -1,0 +1,3097 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+diff --git a/include/v8-wasm.h b/include/v8-wasm.h
+index 5483421f..fbc72af0 100644
+--- a/include/v8-wasm.h
++++ b/include/v8-wasm.h
+@@ -5,10 +5,12 @@
+ #ifndef INCLUDE_V8_WASM_H_
+ #define INCLUDE_V8_WASM_H_
+ 
++#include <atomic>
+ #include <functional>
+ #include <memory>
+ #include <string>
+ 
++#include "v8-array-buffer.h"  // NOLINT(build/include_directory)
+ #include "v8-internal.h"      // NOLINT(build/include_directory)
+ #include "v8-local-handle.h"  // NOLINT(build/include_directory)
+ #include "v8-memory-span.h"   // NOLINT(build/include_directory)
+@@ -18,7 +20,9 @@
+ namespace v8 {
+ 
+ class ArrayBuffer;
++class Function;
+ class Promise;
++class Uint32Array;
+ 
+ namespace internal {
+ namespace wasm {
+@@ -66,6 +70,36 @@ class V8_EXPORT CompiledWasmModule {
+   const std::string source_url_;
+ };
+ 
++// Native fault callback for Wasm memory64 DAX windows.
++using WasmDaxFaultCallback = void (*)(void* ctx, uint64_t dax_offset,
++                                      uint32_t access_size, bool is_write);
++
++// Configuration for attaching a DAX window to a memory64 WebAssembly.Memory.
++struct WasmDaxOptions {
++  uint64_t ram_limit = 0;
++  uint64_t dax_total_size = 0;
++  uint8_t* state_table = nullptr;
++  size_t state_table_len = 0;
++  uint32_t* dirty_list = nullptr;
++  std::atomic<uint32_t>* dirty_count = nullptr;
++  uint32_t dirty_cap = 0;
++  WasmDaxFaultCallback fault_cb = nullptr;
++  void* fault_ctx = nullptr;
++  // When true and dirty_list is provided, clean->dirty (1 -> 2) write-protect
++  // transitions are handled inline in C++ via atomic CAS + dirty_list append
++  // without invoking fault_cb. Missing pages (0) still invoke fault_cb.
++  bool fast_wp_dirty_list = true;
++};
++
++// Raw backing store span for native addons (e.g. cladefs/fxdax).
++struct WasmMemorySpan {
++  void* data = nullptr;
++  size_t byte_length = 0;
++  size_t byte_capacity = 0;
++  bool is_memory64 = false;
++  bool is_shared = false;
++};
++
+ // An instance of WebAssembly.Memory.
+ class V8_EXPORT WasmMemoryObject : public Object {
+  public:
+@@ -76,6 +110,67 @@ class V8_EXPORT WasmMemoryObject : public Object {
+    */
+   Local<ArrayBuffer> Buffer();
+ 
++  /**
++   * Returns the raw host pointer and byte lengths of this Wasm memory's
++   * backing store.
++   */
++  WasmMemorySpan GetMemorySpan() const;
++
++  /**
++   * Creates a memory64 WebAssembly.Memory wrapping externally mapped memory.
++   * V8 invokes `deleter` when the backing store is destroyed and will not
++   * call mprotect/madvise/munmap on it.
++   */
++  static MaybeLocal<WasmMemoryObject> NewExternalMemory64(
++      Isolate* isolate, void* data, size_t byte_length, size_t max_byte_length,
++      bool shared, BackingStore::DeleterCallback deleter, void* deleter_data);
++
++  /**
++   * Attaches a native DAX configuration to a memory64 WebAssembly.Memory.
++   */
++  bool AttachDax(Isolate* isolate, const WasmDaxOptions& options);
++
++  /**
++   * Attaches a DAX configuration with optional JS callbacks and BackingStore
++   * lifetime retention for state_table and dirty_list.
++   */
++  bool AttachDaxJS(Isolate* isolate, const WasmDaxOptions& options,
++                   std::shared_ptr<BackingStore> state_table_bs,
++                   std::shared_ptr<BackingStore> dirty_list_bs,
++                   Local<Function> on_missing,
++                   Local<Function> on_write_protect);
++
++  /**
++   * Detaches DAX configuration and restores full bounds check limit.
++   */
++  void DetachDax(Isolate* isolate);
++
++  /**
++   * Clears any JS callback handles owned by the given isolate (safe to call
++   * during isolate/environment teardown).
++   */
++  void ClearDaxJSCallbacks(Isolate* isolate);
++
++  /**
++   * Resets all dirty pages (state 2 -> 1), resets dirty_count to 0, quiesces
++   * all isolates sharing this memory (SMP COMMIT barrier), and copies up to
++   * out_cap dirty PFNs into out_pfns. On dirty_list overflow, falls back to
++   * scanning state_table so no dirty page is ever dropped.
++   * Returns the total number of dirty pages that were rearmed.
++   */
++  size_t RearmDaxDirty(uint32_t* out_pfns, size_t out_cap);
++
++  /**
++   * Like RearmDaxDirty, returning an exact-sized Uint32Array of all rearmed
++   * dirty PFNs without truncation.
++   */
++  Local<Uint32Array> RearmDaxDirtyToTypedArray(Isolate* isolate);
++
++  /**
++   * Returns current dirty page count.
++   */
++  uint32_t GetDaxDirtyCount() const;
++
+   V8_INLINE static WasmMemoryObject* Cast(Value* value) {
+ #ifdef V8_ENABLE_CHECKS
+     CheckCast(value);
+diff --git a/src/api/api.cc b/src/api/api.cc
+index 18d762c6..4039dd19 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -8707,6 +8707,202 @@ Local<ArrayBuffer> v8::WasmMemoryObject::Buffer() {
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ }
+ 
++WasmMemorySpan v8::WasmMemoryObject::GetMemorySpan() const {
++#if V8_ENABLE_WEBASSEMBLY
++  WasmMemorySpan span;
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs) return span;
++  span.data = bs->buffer_start();
++  span.byte_length = bs->byte_length();
++  span.byte_capacity = bs->byte_capacity();
++  span.is_memory64 = obj->is_memory64();
++  span.is_shared = bs->is_shared();
++  return span;
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++MaybeLocal<WasmMemoryObject> v8::WasmMemoryObject::NewExternalMemory64(
++    Isolate* v8_isolate, void* data, size_t byte_length, size_t max_byte_length,
++    bool shared, BackingStore::DeleterCallback deleter, void* deleter_data) {
++#if V8_ENABLE_WEBASSEMBLY
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  i::DirectHandle<i::WasmMemoryObject> mem;
++  if (!i::WasmMemoryObject::NewExternalMemory64(
++           i_isolate, data, byte_length, max_byte_length,
++           shared ? i::SharedFlag::kShared : i::SharedFlag::kNotShared, deleter,
++           deleter_data)
++           .ToHandle(&mem)) {
++    return MaybeLocal<WasmMemoryObject>();
++  }
++  return Utils::ToLocal(i::Cast<i::JSObject>(mem)).As<WasmMemoryObject>();
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++bool v8::WasmMemoryObject::AttachDax(Isolate* v8_isolate,
++                                     const WasmDaxOptions& options) {
++  return AttachDaxJS(v8_isolate, options, nullptr, nullptr, Local<Function>(),
++                     Local<Function>());
++}
++
++bool v8::WasmMemoryObject::AttachDaxJS(
++    Isolate* v8_isolate, const WasmDaxOptions& options,
++    std::shared_ptr<BackingStore> state_table_bs,
++    std::shared_ptr<BackingStore> dirty_list_bs, Local<Function> on_missing,
++    Local<Function> on_write_protect) {
++#if V8_ENABLE_WEBASSEMBLY
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  auto obj = Utils::OpenDirectHandle(this);
++  if (!obj->is_memory64()) return false;
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs || !bs->is_wasm_memory64()) return false;
++
++  uint64_t total_size = options.dax_total_size != 0 ? options.dax_total_size
++                                                    : bs->byte_length();
++  if ((options.ram_limit & 4095) != 0) return false;
++  if (total_size == 0 || options.ram_limit > total_size) return false;
++  if (total_size > bs->byte_capacity()) return false;
++
++  uint64_t dax_len = total_size - options.ram_limit;
++  uint64_t needed_pages = (dax_len + 4095) >> 12;
++  if (needed_pages > 0 &&
++      (options.state_table == nullptr ||
++       options.state_table_len < needed_pages)) {
++    return false;
++  }
++
++  auto state = std::make_shared<i::WasmDaxState>();
++  state->ram_limit = options.ram_limit;
++  state->dax_total_size = total_size;
++  state->state_table = options.state_table;
++  state->state_table_len = options.state_table_len;
++  state->dirty_list = options.dirty_list;
++  state->dirty_cap = options.dirty_cap;
++  state->dirty_count = options.dirty_count != nullptr
++                           ? options.dirty_count
++                           : &state->owned_dirty_count;
++  state->fault_cb = options.fault_cb;
++  state->fault_ctx = options.fault_ctx;
++  state->fast_wp_dirty_list = options.fast_wp_dirty_list;
++  state->state_table_bs = std::move(state_table_bs);
++  state->dirty_list_bs = std::move(dirty_list_bs);
++
++  if (!on_missing.IsEmpty() || !on_write_protect.IsEmpty()) {
++    state->owner_isolate = v8_isolate;
++    if (!on_missing.IsEmpty()) {
++      state->on_missing.Reset(v8_isolate, on_missing);
++      state->has_js_on_missing.store(true, std::memory_order_release);
++    }
++    if (!on_write_protect.IsEmpty()) {
++      state->on_write_protect.Reset(v8_isolate, on_write_protect);
++      state->has_js_on_write_protect.store(true, std::memory_order_release);
++    }
++  }
++
++  bs->SetDaxState(std::move(state));
++  obj->UpdateInstances(i_isolate);
++  if (bs->is_shared()) {
++    bs->BroadcastSharedWasmMemoryGrow(i_isolate);
++  }
++  return true;
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++void v8::WasmMemoryObject::DetachDax(Isolate* v8_isolate) {
++#if V8_ENABLE_WEBASSEMBLY
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs) return;
++  if (auto old = bs->dax_state()) {
++    old->ClearJSCallbacks(v8_isolate);
++  }
++  bs->SetDaxState(nullptr);
++  obj->UpdateInstances(i_isolate);
++  if (bs->is_shared()) {
++    bs->BroadcastSharedWasmMemoryGrow(i_isolate);
++  }
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++void v8::WasmMemoryObject::ClearDaxJSCallbacks(Isolate* v8_isolate) {
++#if V8_ENABLE_WEBASSEMBLY
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs) return;
++  if (auto dax = bs->dax_state()) {
++    dax->ClearJSCallbacks(v8_isolate);
++  }
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++size_t v8::WasmMemoryObject::RearmDaxDirty(uint32_t* out_pfns, size_t out_cap) {
++#if V8_ENABLE_WEBASSEMBLY
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs) return 0;
++  auto dax = bs->dax_state();
++  if (!dax) return 0;
++  size_t total = dax->RearmDirtyLocked(out_pfns, out_cap, nullptr);
++  if (total > 0 && bs->is_shared()) {
++    bs->QuiesceSharedWasmMemory(i::Isolate::TryGetCurrent());
++  }
++  return total;
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++Local<v8::Uint32Array> v8::WasmMemoryObject::RearmDaxDirtyToTypedArray(
++    Isolate* v8_isolate) {
++#if V8_ENABLE_WEBASSEMBLY
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  std::vector<uint32_t> pfns;
++  if (bs) {
++    if (auto dax = bs->dax_state()) {
++      size_t total = dax->RearmDirtyLocked(nullptr, 0, &pfns);
++      if (total > 0 && bs->is_shared()) {
++        bs->QuiesceSharedWasmMemory(i_isolate);
++      }
++    }
++  }
++  Local<v8::ArrayBuffer> ab =
++      v8::ArrayBuffer::New(v8_isolate, pfns.size() * sizeof(uint32_t));
++  if (!pfns.empty()) {
++    std::memcpy(ab->GetBackingStore()->Data(), pfns.data(),
++                pfns.size() * sizeof(uint32_t));
++  }
++  return v8::Uint32Array::New(ab, 0, pfns.size());
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
++uint32_t v8::WasmMemoryObject::GetDaxDirtyCount() const {
++#if V8_ENABLE_WEBASSEMBLY
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs) return 0;
++  auto dax = bs->dax_state();
++  if (!dax) return 0;
++  return dax->GetDirtyCount();
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
+ CompiledWasmModule WasmModuleObject::GetCompiledModule() {
+ #if V8_ENABLE_WEBASSEMBLY
+   auto obj = i::Cast<i::WasmModuleObject>(Utils::OpenDirectHandle(this));
+diff --git a/src/builtins/builtins-wasm-gen.cc b/src/builtins/builtins-wasm-gen.cc
+index 3428ec2d..ce76aac9 100644
+--- a/src/builtins/builtins-wasm-gen.cc
++++ b/src/builtins/builtins-wasm-gen.cc
+@@ -113,6 +113,21 @@ TNode<Float64T> WasmBuiltinsAssembler::StringToFloat64(TNode<String> input) {
+ #endif
+ }
+ 
++TNode<Int32T> WasmBuiltinsAssembler::CallWasmDaxCheck(
++    TNode<WasmTrustedInstanceData> trusted_data, TNode<Uint32T> mem_index,
++    TNode<UintPtrT> index, TNode<UintPtrT> offset,
++    TNode<Uint32T> size_and_flags) {
++  TNode<ExternalReference> fn =
++      ExternalConstant(ExternalReference::wasm_dax_check());
++  return TNode<Int32T>::UncheckedCast(CallCFunction(
++      fn, MachineType::Int32(),
++      std::make_pair(MachineType::Pointer(), BitcastTaggedToWord(trusted_data)),
++      std::make_pair(MachineType::Uint32(), mem_index),
++      std::make_pair(MachineType::UintPtr(), index),
++      std::make_pair(MachineType::UintPtr(), offset),
++      std::make_pair(MachineType::Uint32(), size_and_flags)));
++}
++
+ TF_BUILTIN(WasmFloat32ToNumber, WasmBuiltinsAssembler) {
+   auto val = UncheckedParameter<Float32T>(Descriptor::kValue);
+   Return(ChangeFloat32ToTagged(val));
+diff --git a/src/builtins/builtins-wasm-gen.h b/src/builtins/builtins-wasm-gen.h
+index a3f08343..36d35c5d 100644
+--- a/src/builtins/builtins-wasm-gen.h
++++ b/src/builtins/builtins-wasm-gen.h
+@@ -38,6 +38,12 @@ class WasmBuiltinsAssembler : public CodeStubAssembler {
+ 
+   TNode<Float64T> StringToFloat64(TNode<String>);
+ 
++  TNode<Int32T> CallWasmDaxCheck(TNode<WasmTrustedInstanceData> trusted_data,
++                                 TNode<Uint32T> mem_index,
++                                 TNode<UintPtrT> index,
++                                 TNode<UintPtrT> offset,
++                                 TNode<Uint32T> size_and_flags);
++
+   TNode<Uint32T> ToUint(wasm::StandardType kind) {
+     return Uint32Constant(static_cast<uint32_t>(kind));
+   }
+diff --git a/src/builtins/wasm.tq b/src/builtins/wasm.tq
+index 13473a57..25edff20 100644
+--- a/src/builtins/wasm.tq
++++ b/src/builtins/wasm.tq
+@@ -7,6 +7,7 @@
+ 
+ namespace runtime {
+ extern runtime WasmMemoryGrow(Context, WasmTrustedInstanceData, Smi, Smi): Smi;
++extern runtime WasmDaxFault(Context, WasmTrustedInstanceData): JSAny;
+ extern runtime WasmRefFunc(Context, WasmTrustedInstanceData, Smi): JSAny;
+ extern runtime WasmInternalFunctionCreateExternal(
+     Context, WasmInternalFunction): JSFunction;
+@@ -147,6 +148,8 @@ extern macro WasmBuiltinsAssembler::LoadContextFromWasmOrJsFrame():
+     NativeContext;
+ 
+ extern macro WasmBuiltinsAssembler::StringToFloat64(String): float64;
++extern macro WasmBuiltinsAssembler::CallWasmDaxCheck(
++    WasmTrustedInstanceData, uint32, uintptr, uintptr, uint32): int32;
+ 
+ extern macro WasmBuiltinsAssembler::InSharedSpace(HeapObject): bool;
+ 
+@@ -227,6 +230,28 @@ builtin WasmMemoryGrow(memIndex: int32, numPages: int32): int32 {
+   return SmiToInt32(result);
+ }
+ 
++builtin WasmDaxCheck(
++    memIndex: uint32, index: uintptr, offset: uintptr,
++    sizeAndFlags: uint32): JSAny {
++  const trustedData: WasmTrustedInstanceData = LoadInstanceDataFromFrame();
++  const res: int32 =
++      CallWasmDaxCheck(trustedData, memIndex, index, offset, sizeAndFlags);
++  if (res == 0) {
++    return Undefined;
++  }
++  if (res == 1) {
++    tail ThrowWasmTrapMemOutOfBounds();
++  }
++  const context: NativeContext = LoadContextFromInstanceData(trustedData);
++  tail runtime::WasmDaxFault(context, trustedData);
++}
++
++builtin WasmDaxFault(): JSAny {
++  const trustedData: WasmTrustedInstanceData = LoadInstanceDataFromFrame();
++  const context: NativeContext = LoadContextFromInstanceData(trustedData);
++  tail runtime::WasmDaxFault(context, trustedData);
++}
++
+ builtin WasmTableInit(
+     dstRaw: intptr, srcRaw: uint32, sizeRaw: uint32, tableIndex: Smi,
+     segmentIndex: Smi, extractSharedData: Smi): JSAny {
+diff --git a/src/codegen/external-reference.cc b/src/codegen/external-reference.cc
+index 43cc237b..b1e0f7ce 100644
+--- a/src/codegen/external-reference.cc
++++ b/src/codegen/external-reference.cc
+@@ -710,6 +710,7 @@ FUNCTION_REFERENCE(wasm_f16x8_qfms, wasm::f16x8_qfms_wrapper)
+ FUNCTION_REFERENCE(wasm_memory_init, wasm::memory_init_wrapper)
+ FUNCTION_REFERENCE(wasm_memory_copy, wasm::memory_copy_wrapper)
+ FUNCTION_REFERENCE(wasm_memory_fill, wasm::memory_fill_wrapper)
++FUNCTION_REFERENCE(wasm_dax_check, wasm::dax_check_wrapper)
+ FUNCTION_REFERENCE(wasm_float64_pow, wasm::float64_pow_wrapper)
+ FUNCTION_REFERENCE(wasm_array_copy, wasm::array_copy_wrapper)
+ FUNCTION_REFERENCE(wasm_array_fill, wasm::array_fill_wrapper)
+diff --git a/src/codegen/external-reference.h b/src/codegen/external-reference.h
+index 3d0aa54c..3b04c95c 100644
+--- a/src/codegen/external-reference.h
++++ b/src/codegen/external-reference.h
+@@ -353,6 +353,7 @@ enum class IsolateFieldId : uint8_t;
+   IF_WASM(V, wasm_memory_init, "wasm::memory_init")                            \
+   IF_WASM(V, wasm_memory_copy, "wasm::memory_copy")                            \
+   IF_WASM(V, wasm_memory_fill, "wasm::memory_fill")                            \
++  IF_WASM(V, wasm_dax_check, "wasm::dax_check")                                \
+   IF_WASM(V, wasm_array_copy, "wasm::array_copy")                              \
+   IF_WASM(V, wasm_array_fill, "wasm::array_fill")                              \
+   IF_WASM(V, wasm_string_to_f64, "wasm_string_to_f64")                         \
+diff --git a/src/compiler/backend/arm64/code-generator-arm64.cc b/src/compiler/backend/arm64/code-generator-arm64.cc
+index b6375060..00aa06ff 100644
+--- a/src/compiler/backend/arm64/code-generator-arm64.cc
++++ b/src/compiler/backend/arm64/code-generator-arm64.cc
+@@ -19,6 +19,7 @@
+ 
+ #if V8_ENABLE_WEBASSEMBLY
+ #include "src/wasm/wasm-linkage.h"
++#include "src/codegen/register-configuration.h"
+ #include "src/wasm/wasm-objects.h"
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+@@ -555,6 +556,156 @@ class WasmOutOfLineTrap : public OutOfLineCode {
+   Instruction* instr_;
+ };
+ 
++class WasmOutOfLineDaxCheck final : public OutOfLineCode {
++ public:
++  WasmOutOfLineDaxCheck(CodeGenerator* gen, Instruction* instr)
++      : OutOfLineCode(gen), gen_(gen), instr_(instr) {}
++
++  void Generate() final {
++    Arm64OperandConverter i(gen_, instr_);
++    Register index = i.InputRegister(0);
++    uint32_t mem_index = i.InputUint32(2);
++    uint64_t offset = static_cast<uint64_t>(i.InputInt64(3));
++    uint32_t size_and_flags = i.InputUint32(4);
++    uint32_t access_size = size_and_flags >> 1;
++    bool is_write = (size_and_flags & 1u) != 0;
++
++    Label slow_call, trap_oob;
++    if (mem_index == 0) {
++      __ Push(x0, x1, x2, x3);
++      if (index != x1) __ Mov(x1, index);
++      // x0 = WasmTrustedInstanceData from current Wasm frame.
++      __ Ldr(x0, MemOperand(fp, WasmFrameConstants::kWasmInstanceDataOffset));
++      // x2 = dax_total_size. If 0, DAX is disabled -> trap OOB immediately.
++      __ Ldr(x2,
++             FieldMemOperand(x0, WasmTrustedInstanceData::kDaxTotalSizeOffset));
++      __ Cbz(x2, &trap_oob);
++      // eff_addr = index + offset (unsigned overflow -> slow_call -> OOB).
++      if (offset != 0) {
++        __ Mov(x3, offset);
++        __ Adds(x1, x1, x3);
++        __ B(cs, &slow_call);
++      }
++      // x3 = ram_limit (memory0_size).
++      __ Ldr(x3,
++             FieldMemOperand(x0, WasmTrustedInstanceData::kMemory0SizeOffset));
++      // Must not straddle ram_limit.
++      __ Cmp(x1, x3);
++      __ B(lo, &slow_call);
++      // Must fit within dax_total_size.
++      __ Subs(x2, x2, access_size);
++      __ B(lo, &slow_call);
++      __ Cmp(x1, x2);
++      __ B(hi, &slow_call);
++      // Must not straddle a 4 KiB page boundary.
++      if (access_size > 1) {
++        __ And(x2, x1, 4095);
++        __ Cmp(x2, 4096 - access_size);
++        __ B(hi, &slow_call);
++      }
++      // pfn = (eff_addr - ram_limit) >> 12.
++      __ Sub(x1, x1, x3);
++      __ Lsr(x1, x1, 12);
++      // state = dax_state_table[pfn].
++      __ Ldr(
++          x2,
++          FieldMemOperand(x0, WasmTrustedInstanceData::kDaxStateTableOffset));
++      __ Ldrb(w3, MemOperand(x2, x1));
++      __ Cmp(w3, is_write ? 2 : 1);
++      __ B(lo, &slow_call);
++      // Fast inline DAX hot hit!
++      __ Pop(x3, x2, x1, x0);
++      __ B(exit());
++
++      __ Bind(&trap_oob);
++      __ Pop(x3, x2, x1, x0);
++      gen_->AssembleSourcePosition(instr_);
++      __ Call(static_cast<Address>(TrapId::kTrapMemOutOfBounds),
++              RelocInfo::WASM_STUB_CALL);
++      ReferenceMap* trap_rmap = gen_->zone()->New<ReferenceMap>(gen_->zone());
++      gen_->RecordSafepoint(trap_rmap);
++      __ AssertUnreachable(AbortReason::kUnexpectedReturnFromWasmTrap);
++
++      __ Bind(&slow_call);
++      __ Pop(x3, x2, x1, x0);
++    }
++
++    // Slow fault path: preserve all allocatable GP + 128-bit SIMD registers,
++    // invoke Builtin::kWasmDaxCheck, record GC safepoint covering live stack
++    // slots and pushed tagged GP registers, restore, and resume hot path.
++    RegList gp_reglist = RegList::FromBits(
++        RegisterConfiguration::Default()->allocatable_general_codes_mask());
++    CPURegList simd_regs(
++        kQRegSizeInBits,
++        DoubleRegList::FromBits(
++            RegisterConfiguration::Default()->allocatable_simd128_codes_mask()));
++    const bool save_fp = frame()->DidAllocateDoubleRegisters();
++    __ PushAll(gp_reglist);
++    if (save_fp) __ PushCPURegList(simd_regs);
++
++    WasmDaxCheckDescriptor descriptor;
++    DCHECK_EQ(0, descriptor.GetStackParameterCount());
++    DCHECK_EQ(4, descriptor.GetRegisterParameterCount());
++    Register p_mem_idx = descriptor.GetRegisterParameter(0);
++    Register p_index = descriptor.GetRegisterParameter(1);
++    Register p_offset = descriptor.GetRegisterParameter(2);
++    Register p_flags = descriptor.GetRegisterParameter(3);
++    if (index != p_index) __ Mov(p_index, index);
++    __ Mov(p_mem_idx, mem_index);
++    __ Mov(p_offset, offset);
++    __ Mov(p_flags, size_and_flags);
++
++    gen_->AssembleSourcePosition(instr_);
++    __ Call(static_cast<Address>(Builtin::kWasmDaxCheck),
++            RelocInfo::WASM_STUB_CALL);
++    {
++      auto safepoint =
++          gen_->safepoint_table_builder()->DefineSafepoint(gen_->masm());
++      for (int tagged : frame()->tagged_slots()) {
++        safepoint.DefineTaggedStackSlot(tagged);
++      }
++      if (ReferenceMap* rmap = instr_->reference_map()) {
++        const int frame_header_offset = frame()->GetFixedSlotCount();
++        const int base_ool_slot = frame()->GetTotalFrameSlotCount();
++        bool recorded_ool_ref = false;
++        for (const InstructionOperand& op : rmap->reference_operands()) {
++          if (op.IsStackSlot()) {
++            int idx = LocationOperand::cast(op).index();
++            if (idx >= frame_header_offset) {
++              safepoint.DefineTaggedStackSlot(idx);
++            }
++          } else if (op.IsRegister()) {
++            int reg_code = LocationOperand::cast(op).register_code();
++            int k = 0;
++            bool found = false;
++            for (Register r : gp_reglist) {
++              if (r.code() == reg_code) {
++                safepoint.DefineTaggedStackSlot(base_ool_slot + k);
++                recorded_ool_ref = true;
++                found = true;
++                break;
++              }
++              ++k;
++            }
++            CHECK(found);
++          }
++        }
++        if (recorded_ool_ref) {
++          gen_->RecordOolSpillSlots(RoundUp(gp_reglist.Count(), 2));
++        }
++      }
++    }
++
++    if (save_fp) __ PopCPURegList(simd_regs);
++    __ PopAll(gp_reglist);
++    __ B(exit());
++  }
++
++ private:
++  CodeGenerator* gen_;
++  Instruction* instr_;
++};
++
+ void RecordTrapInfoIfNeeded(Zone* zone, CodeGenerator* codegen,
+                             InstructionCode opcode, Instruction* instr,
+                             int pc) {
+@@ -1320,6 +1471,21 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
+       __ Mov(sp, i.InputRegister(0));
+       break;
+     }
++    case kArchWasmDaxCheck: {
++      DCHECK_EQ(0, frame_access_state()->sp_delta());
++      Register index = i.InputRegister(0);
++      Register effective_size = i.InputRegister(1);
++      auto ool = zone()->New<WasmOutOfLineDaxCheck>(this, instr);
++      __ Cmp(index, effective_size);
++      if (CpuFeatures::IsSupported(HBC)) {
++        CpuFeatureScope scope(masm(), HBC);
++        __ Bc(hs, ool->entry());
++      } else {
++        __ B(hs, ool->entry());
++      }
++      __ Bind(ool->exit());
++      break;
++    }
+ #endif  // V8_ENABLE_WEBASSEMBLY
+     case kArchStackPointerGreaterThan: {
+       // Potentially apply an offset to the current stack pointer before the
+diff --git a/src/compiler/backend/code-generator.cc b/src/compiler/backend/code-generator.cc
+index 592a186b..6f952fa2 100644
+--- a/src/compiler/backend/code-generator.cc
++++ b/src/compiler/backend/code-generator.cc
+@@ -450,7 +450,8 @@ void CodeGenerator::AssembleCode() {
+   // Final alignment before starting on the metadata section.
+   masm()->Align(InstructionStream::kMetadataAlignment);
+ 
+-  safepoints()->Emit(masm(), frame()->GetTotalFrameSlotCount());
++  safepoints()->Emit(masm(),
++                     frame()->GetTotalFrameSlotCount() + ool_spill_slots_);
+ 
+   // Emit the exception handler table.
+   if (!handlers_.empty()) {
+diff --git a/src/compiler/backend/code-generator.h b/src/compiler/backend/code-generator.h
+index 818258ed..3e72ac37 100644
+--- a/src/compiler/backend/code-generator.h
++++ b/src/compiler/backend/code-generator.h
+@@ -127,6 +127,10 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
+   MacroAssembler* masm() { return &masm_; }
+   SafepointTableBuilder* safepoint_table_builder() { return &safepoints_; }
+   size_t handler_table_offset() const { return handler_table_offset_; }
++  int ool_spill_slots() const { return ool_spill_slots_; }
++  void RecordOolSpillSlots(int slots) {
++    if (slots > ool_spill_slots_) ool_spill_slots_ = slots;
++  }
+ 
+   const ZoneVector<int>& block_starts() const { return block_starts_; }
+   const ZoneVector<TurbolizerInstructionStartInfo>& instr_starts() const {
+@@ -438,6 +442,7 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
+   size_t inlined_function_count_ = 0;
+   FrameTranslationBuilder translations_;
+   int handler_table_offset_ = 0;
++  int ool_spill_slots_ = 0;
+ 
+   // Deoptimization exits must be as small as possible, since their count grows
+   // with function size. {jump_deoptimization_entry_labels_} is an optimization
+diff --git a/src/compiler/backend/frame-elider.cc b/src/compiler/backend/frame-elider.cc
+index 0e204b47..6ba33d3d 100644
+--- a/src/compiler/backend/frame-elider.cc
++++ b/src/compiler/backend/frame-elider.cc
+@@ -37,7 +37,8 @@ void FrameElider::MarkBlocks() {
+       const Instruction* instr = InstructionAt(i);
+       if (instr->IsCall() || instr->IsDeoptimizeCall() ||
+           instr->arch_opcode() == ArchOpcode::kArchStackPointerGreaterThan ||
+-          instr->arch_opcode() == ArchOpcode::kArchFramePointer) {
++          instr->arch_opcode() == ArchOpcode::kArchFramePointer ||
++          instr->arch_opcode() == ArchOpcode::kArchWasmDaxCheck) {
+         block->mark_needs_frame();
+         break;
+       }
+diff --git a/src/compiler/backend/instruction-codes.h b/src/compiler/backend/instruction-codes.h
+index 0517e118..1eaa0af8 100644
+--- a/src/compiler/backend/instruction-codes.h
++++ b/src/compiler/backend/instruction-codes.h
+@@ -163,6 +163,7 @@ inline RecordWriteMode WriteBarrierKindToRecordWriteMode(
+   V(ArchTruncateDoubleToI)                                                 \
+   V(ArchStackSlot)                                                         \
+   V(ArchStackPointerGreaterThan)                                           \
++  V(ArchWasmDaxCheck)                                                      \
+   V(ArchStackCheckOffset)                                                  \
+   V(Ieee754Float64Acos)                                                    \
+   V(Ieee754Float64Acosh)                                                   \
+diff --git a/src/compiler/backend/instruction-scheduler.cc b/src/compiler/backend/instruction-scheduler.cc
+index dc1428e5..26497449 100644
+--- a/src/compiler/backend/instruction-scheduler.cc
++++ b/src/compiler/backend/instruction-scheduler.cc
+@@ -286,6 +286,7 @@ int InstructionScheduler::GetInstructionFlags(const Instruction* instr) const {
+ #if V8_ENABLE_WEBASSEMBLY
+     case kArchStackPointer:
+     case kArchSetStackPointer:
++    case kArchWasmDaxCheck:
+       // Instructions that load or set the stack pointer must not be reordered
+       // with instructions with side effects or with each other.
+       return kHasSideEffect;
+diff --git a/src/compiler/backend/instruction-selector.cc b/src/compiler/backend/instruction-selector.cc
+index 9172d0c4..1b47c4da 100644
+--- a/src/compiler/backend/instruction-selector.cc
++++ b/src/compiler/backend/instruction-selector.cc
+@@ -2580,6 +2580,23 @@ void InstructionSelector::VisitTrapIf(OpIndex node) {
+ #endif
+ }
+ 
++void InstructionSelector::VisitWasmDaxBoundsCheck(OpIndex node) {
++#if V8_ENABLE_WEBASSEMBLY
++  const WasmDaxBoundsCheckOp& op = Cast<WasmDaxBoundsCheckOp>(node);
++  OperandGenerator g(this);
++  InstructionOperand inputs[] = {
++      g.UseRegister(op.index()),
++      g.UseRegister(op.effective_size()),
++      g.UseImmediate(static_cast<int32_t>(op.mem_index)),
++      g.UseImmediate64(static_cast<int64_t>(op.offset)),
++      g.UseImmediate(static_cast<int32_t>(op.size_and_flags)),
++  };
++  Emit(kArchWasmDaxCheck, 0, nullptr, arraysize(inputs), inputs);
++#else
++  UNREACHABLE();
++#endif
++}
++
+ void InstructionSelector::EmitIdentity(OpIndex node) {
+   const Operation& op = Get(node);
+   MarkAsUsed(op.input(0));
+@@ -3472,6 +3489,8 @@ void InstructionSelector::VisitNode(OpIndex node) {
+ #if V8_ENABLE_WEBASSEMBLY
+     case Opcode::kTrapIf:
+       return VisitTrapIf(node);
++    case Opcode::kWasmDaxBoundsCheck:
++      return VisitWasmDaxBoundsCheck(node);
+ #endif  // V8_ENABLE_WEBASSEMBLY
+     case Opcode::kCatchBlockBegin:
+       MarkAsTagged(node);
+diff --git a/src/compiler/backend/instruction-selector.h b/src/compiler/backend/instruction-selector.h
+index c8e5f409..3c5eaaba 100644
+--- a/src/compiler/backend/instruction-selector.h
++++ b/src/compiler/backend/instruction-selector.h
+@@ -1394,6 +1394,7 @@ class V8_EXPORT_PRIVATE InstructionSelector final
+       base::Vector<turboshaft::EffectHandler> wasm_effect_handlers = {});
+   void VisitDeoptimizeIf(turboshaft::OpIndex node);
+   void VisitTrapIf(turboshaft::OpIndex node);
++  void VisitWasmDaxBoundsCheck(turboshaft::OpIndex node);
+   void VisitTailCall(turboshaft::OpIndex call);
+   void VisitGoto(turboshaft::Block* target);
+   void VisitBranch(turboshaft::OpIndex input, turboshaft::Block* tbranch,
+diff --git a/src/compiler/backend/instruction.h b/src/compiler/backend/instruction.h
+index d482a9e2..66cf653d 100644
+--- a/src/compiler/backend/instruction.h
++++ b/src/compiler/backend/instruction.h
+@@ -1017,7 +1017,12 @@ class V8_EXPORT_PRIVATE Instruction final {
+     return this;
+   }
+   bool IsCall() const { return IsCallField::decode(bit_field_); }
+-  bool NeedsReferenceMap() const { return IsCall(); }
++  bool NeedsReferenceMap() const {
++#if V8_ENABLE_WEBASSEMBLY
++    if (arch_opcode() == kArchWasmDaxCheck) return true;
++#endif
++    return IsCall();
++  }
+   bool HasReferenceMap() const { return reference_map_ != nullptr; }
+ 
+   bool ClobbersRegisters() const { return IsCall(); }
+diff --git a/src/compiler/backend/register-allocator.cc b/src/compiler/backend/register-allocator.cc
+index f519d37d..892843a0 100644
+--- a/src/compiler/backend/register-allocator.cc
++++ b/src/compiler/backend/register-allocator.cc
+@@ -4792,7 +4792,6 @@ void ReferenceMapPopulator::PopulateReferenceMaps() {
+     if (!data()->code()->IsReference(range->vreg())) continue;
+     // Skip empty live ranges.
+     if (range->IsEmpty()) continue;
+-    if (range->has_preassigned_slot()) continue;
+     candidate_ranges.push_back(range);
+   }
+   std::sort(candidate_ranges.begin(), candidate_ranges.end(),
+@@ -4816,7 +4815,8 @@ void ReferenceMapPopulator::PopulateReferenceMaps() {
+     }
+ 
+     InstructionOperand spill_operand;
+-    if (((range->HasSpillOperand() &&
++    if (!range->has_preassigned_slot() &&
++        ((range->HasSpillOperand() &&
+           !range->GetSpillOperand()->IsConstant()) ||
+          range->HasSpillRange())) {
+       if (range->HasSpillOperand()) {
+diff --git a/src/compiler/backend/x64/code-generator-x64.cc b/src/compiler/backend/x64/code-generator-x64.cc
+index 164e2d76..59d3c120 100644
+--- a/src/compiler/backend/x64/code-generator-x64.cc
++++ b/src/compiler/backend/x64/code-generator-x64.cc
+@@ -33,6 +33,7 @@
+ 
+ #if V8_ENABLE_WEBASSEMBLY
+ #include "src/wasm/wasm-linkage.h"
++#include "src/codegen/register-configuration.h"
+ #include "src/wasm/wasm-objects.h"
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+@@ -664,6 +665,160 @@ class WasmOutOfLineTrap : public OutOfLineCode {
+   Instruction* instr_;
+ };
+ 
++class WasmOutOfLineDaxCheck final : public OutOfLineCode {
++ public:
++  WasmOutOfLineDaxCheck(CodeGenerator* gen, Instruction* instr)
++      : OutOfLineCode(gen), gen_(gen), instr_(instr) {}
++
++  void Generate() final {
++    X64OperandConverter i(gen_, instr_);
++    Register index = i.InputRegister(0);
++    uint32_t mem_index = i.InputUint32(2);
++    uint64_t offset = static_cast<uint64_t>(i.InputInt64(3));
++    uint32_t size_and_flags = i.InputUint32(4);
++    uint32_t access_size = size_and_flags >> 1;
++    bool is_write = (size_and_flags & 1u) != 0;
++
++    Label slow_call, trap_oob;
++    if (mem_index == 0) {
++      __ pushq(rax);
++      __ pushq(rcx);
++      __ pushq(rdx);
++      __ pushq(rdi);
++      if (index != rcx) __ movq(rcx, index);
++      // rax = WasmTrustedInstanceData from current Wasm frame.
++      __ movq(rax, Operand(rbp, WasmFrameConstants::kWasmInstanceDataOffset));
++      // rdx = dax_total_size. If 0, DAX is disabled -> trap OOB immediately.
++      __ movq(rdx,
++              FieldOperand(rax, WasmTrustedInstanceData::kDaxTotalSizeOffset));
++      __ testq(rdx, rdx);
++      __ j(zero, &trap_oob);
++      // eff_addr = rcx + offset (check unsigned overflow).
++      if (offset != 0) {
++        __ movq(rdi, Immediate64(static_cast<int64_t>(offset)));
++        __ addq(rcx, rdi);
++        __ j(carry, &slow_call);
++      }
++      // rdi = ram_limit (memory0_size).
++      __ movq(rdi,
++              FieldOperand(rax, WasmTrustedInstanceData::kMemory0SizeOffset));
++      __ cmpq(rcx, rdi);
++      __ j(below, &slow_call);
++      __ subq(rdx, Immediate(static_cast<int32_t>(access_size)));
++      __ j(carry, &slow_call);
++      __ cmpq(rcx, rdx);
++      __ j(above, &slow_call);
++      if (access_size > 1) {
++        __ movq(rdx, rcx);
++        __ andq(rdx, Immediate(4095));
++        __ cmpq(rdx, Immediate(static_cast<int32_t>(4096 - access_size)));
++        __ j(above, &slow_call);
++      }
++      // pfn = (eff_addr - ram_limit) >> 12.
++      __ subq(rcx, rdi);
++      __ shrq(rcx, Immediate(12));
++      __ movq(rdx,
++              FieldOperand(rax, WasmTrustedInstanceData::kDaxStateTableOffset));
++      __ movzxbl(rdi, Operand(rdx, rcx, times_1, 0));
++      __ cmpl(rdi, Immediate(is_write ? 2 : 1));
++      __ j(below, &slow_call);
++      // Fast inline DAX hot hit!
++      __ popq(rdi);
++      __ popq(rdx);
++      __ popq(rcx);
++      __ popq(rax);
++      __ jmp(exit());
++
++      __ bind(&trap_oob);
++      __ popq(rdi);
++      __ popq(rdx);
++      __ popq(rcx);
++      __ popq(rax);
++      gen_->AssembleSourcePosition(instr_);
++      __ near_call(static_cast<Address>(TrapId::kTrapMemOutOfBounds),
++                   RelocInfo::WASM_STUB_CALL);
++      ReferenceMap* trap_rmap = gen_->zone()->New<ReferenceMap>(gen_->zone());
++      gen_->RecordSafepoint(trap_rmap);
++      __ AssertUnreachable(AbortReason::kUnexpectedReturnFromWasmTrap);
++
++      __ bind(&slow_call);
++      __ popq(rdi);
++      __ popq(rdx);
++      __ popq(rcx);
++      __ popq(rax);
++    }
++
++    RegList gp_regs = RegList::FromBits(
++        RegisterConfiguration::Default()->allocatable_general_codes_mask());
++    DoubleRegList fp_regs = DoubleRegList::FromBits(
++        RegisterConfiguration::Default()->allocatable_simd128_codes_mask());
++    const bool save_fp = frame()->DidAllocateDoubleRegisters();
++    __ PushAll(gp_regs);
++    if (save_fp) __ PushAll(fp_regs, 2 * kDoubleSize);
++
++    WasmDaxCheckDescriptor descriptor;
++    DCHECK_EQ(0, descriptor.GetStackParameterCount());
++    DCHECK_EQ(4, descriptor.GetRegisterParameterCount());
++    Register p_mem_idx = descriptor.GetRegisterParameter(0);
++    Register p_index = descriptor.GetRegisterParameter(1);
++    Register p_offset = descriptor.GetRegisterParameter(2);
++    Register p_flags = descriptor.GetRegisterParameter(3);
++    if (index != p_index) __ movq(p_index, index);
++    __ movl(p_mem_idx, Immediate(mem_index));
++    __ movq(p_offset, Immediate64(static_cast<int64_t>(offset)));
++    __ movl(p_flags, Immediate(size_and_flags));
++
++    gen_->AssembleSourcePosition(instr_);
++    __ near_call(static_cast<Address>(Builtin::kWasmDaxCheck),
++                 RelocInfo::WASM_STUB_CALL);
++    {
++      auto safepoint =
++          gen_->safepoint_table_builder()->DefineSafepoint(gen_->masm());
++      for (int tagged : frame()->tagged_slots()) {
++        safepoint.DefineTaggedStackSlot(tagged);
++      }
++      if (ReferenceMap* rmap = instr_->reference_map()) {
++        const int frame_header_offset = frame()->GetFixedSlotCount();
++        const int base_ool_slot = frame()->GetTotalFrameSlotCount();
++        bool recorded_ool_ref = false;
++        for (const InstructionOperand& op : rmap->reference_operands()) {
++          if (op.IsStackSlot()) {
++            int idx = LocationOperand::cast(op).index();
++            if (idx >= frame_header_offset) {
++              safepoint.DefineTaggedStackSlot(idx);
++            }
++          } else if (op.IsRegister()) {
++            int reg_code = LocationOperand::cast(op).register_code();
++            int k = 0;
++            bool found = false;
++            for (Register r : gp_regs) {
++              if (r.code() == reg_code) {
++                safepoint.DefineTaggedStackSlot(base_ool_slot + k);
++                recorded_ool_ref = true;
++                found = true;
++                break;
++              }
++              ++k;
++            }
++            CHECK(found);
++          }
++        }
++        if (recorded_ool_ref) {
++          gen_->RecordOolSpillSlots(gp_regs.Count());
++        }
++      }
++    }
++
++    if (save_fp) __ PopAll(fp_regs, 2 * kDoubleSize);
++    __ PopAll(gp_regs);
++    __ jmp(exit());
++  }
++
++ private:
++  CodeGenerator* gen_;
++  Instruction* instr_;
++};
++
+ void RecordTrapInfoIfNeeded(Zone* zone, CodeGenerator* codegen,
+                             InstructionCode opcode, Instruction* instr,
+                             int pc) {
+@@ -1885,6 +2040,16 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
+         __ movq(rsp, i.InputOperand(0));
+       }
+       break;
++    case kArchWasmDaxCheck: {
++      DCHECK_EQ(0, frame_access_state()->sp_delta());
++      Register index = i.InputRegister(0);
++      Register effective_size = i.InputRegister(1);
++      auto ool = zone()->New<WasmOutOfLineDaxCheck>(this, instr);
++      __ cmpq(index, effective_size);
++      __ j(above_equal, ool->entry());
++      __ bind(ool->exit());
++      break;
++    }
+ #endif  // V8_ENABLE_WEBASSEMBLY
+     case kArchStackPointerGreaterThan: {
+       // Potentially apply an offset to the current stack pointer before the
+diff --git a/src/compiler/pipeline.cc b/src/compiler/pipeline.cc
+index 71d25459..5e6f25c5 100644
+--- a/src/compiler/pipeline.cc
++++ b/src/compiler/pipeline.cc
+@@ -3286,7 +3286,9 @@ wasm::WasmCompilationResult Pipeline::GenerateWasmCode(
+       static_cast<int>(code_generator->handler_table_offset()));
+ 
+   result.instr_buffer = code_generator->masm()->ReleaseBuffer();
+-  result.frame_slot_count = code_generator->frame()->GetTotalFrameSlotCount();
++  result.frame_slot_count = code_generator->frame()->GetTotalFrameSlotCount() +
++                            code_generator->ool_spill_slots();
++  result.ool_spill_count = code_generator->ool_spill_slots();
+   result.tagged_parameter_slots = call_descriptor->GetTaggedParameterSlots();
+   result.source_positions = code_generator->GetSourcePositionTable();
+   result.inlining_positions = SerializeInliningPositions(inlining_positions);
+diff --git a/src/compiler/turboshaft/assembler.h b/src/compiler/turboshaft/assembler.h
+index 5353b19d..18667410 100644
+--- a/src/compiler/turboshaft/assembler.h
++++ b/src/compiler/turboshaft/assembler.h
+@@ -4130,6 +4130,13 @@ class TurboshaftAssemblerOpInterface
+                  TrapId trap_id) {
+     ReduceIfReachableTrapIf(resolve(condition), frame_state, true, trap_id);
+   }
++
++  void WasmDaxBoundsCheck(V<WordPtr> index, V<WordPtr> effective_size,
++                          uint32_t mem_index, uintptr_t offset,
++                          uint32_t size_and_flags) {
++    ReduceIfReachableWasmDaxBoundsCheck(index, effective_size, mem_index,
++                                        offset, size_and_flags);
++  }
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+   void StaticAssert(V<Word32> condition, const char* source) {
+diff --git a/src/compiler/turboshaft/builtin-call-descriptors.h b/src/compiler/turboshaft/builtin-call-descriptors.h
+index 7a70d398..c03eaf69 100644
+--- a/src/compiler/turboshaft/builtin-call-descriptors.h
++++ b/src/compiler/turboshaft/builtin-call-descriptors.h
+@@ -991,6 +991,30 @@ struct BuiltinCallDescriptor {
+         base_effects.CanReadMemory().CanWriteMemory().CanAllocate();
+   };
+ 
++  struct WasmDaxCheck : public Descriptor<WasmDaxCheck> {
++    static constexpr auto kFunction = Builtin::kWasmDaxCheck;
++    using arguments_t = std::tuple<V<Word32>, V<WordPtr>, V<WordPtr>, V<Word32>>;
++    using results_t = std::tuple<V<Object>>;
++
++    static constexpr bool kNeedsFrameState = false;
++    static constexpr bool kNeedsContext = false;
++    static constexpr Operator::Properties kProperties = Operator::kNoProperties;
++    static constexpr OpEffects kEffects =
++        base_effects.CanReadMemory().CanWriteMemory().CanAllocate().CanThrowOrTrap();
++  };
++
++  struct WasmDaxFault : public Descriptor<WasmDaxFault> {
++    static constexpr auto kFunction = Builtin::kWasmDaxFault;
++    using arguments_t = std::tuple<>;
++    using results_t = std::tuple<V<Object>>;
++
++    static constexpr bool kNeedsFrameState = false;
++    static constexpr bool kNeedsContext = false;
++    static constexpr Operator::Properties kProperties = Operator::kNoProperties;
++    static constexpr OpEffects kEffects =
++        base_effects.CanReadMemory().CanWriteMemory().CanAllocate().CanThrowOrTrap();
++  };
++
+   struct WasmStringFromCodePoint : public Descriptor<WasmStringFromCodePoint> {
+     static constexpr auto kFunction = Builtin::kWasmStringFromCodePoint;
+     using arguments_t = std::tuple<V<Word32>>;
+diff --git a/src/compiler/turboshaft/operations.h b/src/compiler/turboshaft/operations.h
+index c306bd14..e4dd7c54 100644
+--- a/src/compiler/turboshaft/operations.h
++++ b/src/compiler/turboshaft/operations.h
+@@ -320,6 +320,7 @@ using Variable = SnapshotTable<OpIndex, VariableData>::Key;
+   V(FrameConstant)                           \
+   V(DeoptimizeIf)                            \
+   IF_WASM(V, TrapIf)                         \
++  IF_WASM(V, WasmDaxBoundsCheck)             \
+   IF_WASM(V, LoadStackPointer)               \
+   IF_WASM(V, SetStackPointer)                \
+   IF_WASM(V, MemoryCopy)                     \
+@@ -3989,6 +3990,43 @@ struct TrapIfOp : OperationT<TrapIfOp> {
+   auto options() const { return std::tuple{negated, trap_id}; }
+ };
+ 
++struct WasmDaxBoundsCheckOp
++    : FixedArityOperationT<2, WasmDaxBoundsCheckOp> {
++  uint32_t mem_index;
++  uintptr_t offset;
++  uint32_t size_and_flags;
++
++  static constexpr OpEffects effects =
++      OpEffects()
++          .CanDependOnChecks()
++          .CanReadMemory()
++          .CanAllocate()
++          .CanLeaveCurrentFunction();
++
++  base::Vector<const RegisterRepresentation> outputs_rep() const { return {}; }
++
++  base::Vector<const MaybeRegisterRepresentation> inputs_rep(
++      ZoneVector<MaybeRegisterRepresentation>& storage) const {
++    return MaybeRepVector<MaybeRegisterRepresentation::WordPtr(),
++                          MaybeRegisterRepresentation::WordPtr()>();
++  }
++
++  V<WordPtr> index() const { return input<WordPtr>(0); }
++  V<WordPtr> effective_size() const { return input<WordPtr>(1); }
++
++  WasmDaxBoundsCheckOp(V<WordPtr> index, V<WordPtr> effective_size,
++                       uint32_t mem_index, uintptr_t offset,
++                       uint32_t size_and_flags)
++      : Base(index, effective_size),
++        mem_index(mem_index),
++        offset(offset),
++        size_and_flags(size_and_flags) {}
++
++  void Validate(const Graph& graph) const {}
++
++  auto options() const { return std::tuple{mem_index, offset, size_and_flags}; }
++};
++
+ struct MemoryCopyOp : FixedArityOperationT<3, MemoryCopyOp> {
+   // Depends on one or more bounds checks.
+   static constexpr OpEffects effects =
+diff --git a/src/execution/stack-guard.cc b/src/execution/stack-guard.cc
+index 80159a57..5c3e7654 100644
+--- a/src/execution/stack-guard.cc
++++ b/src/execution/stack-guard.cc
+@@ -339,6 +339,10 @@ Tagged<Object> StackGuard::HandleInterrupts(InterruptLevel level) {
+     BackingStore::UpdateSharedWasmMemoryObjects(isolate_);
+   }
+ 
++  if (TestAndClear(&interrupt_flags, WASM_DAX_QUIESCE)) {
++    BackingStore::AcknowledgeDaxQuiesce(isolate_);
++  }
++
+   if (TestAndClear(&interrupt_flags, LOG_WASM_CODE)) {
+     TRACE_EVENT0("v8.wasm", "V8.LogCode");
+     wasm::GetWasmEngine()->LogOutstandingCodesForIsolate(isolate_);
+diff --git a/src/execution/stack-guard.h b/src/execution/stack-guard.h
+index 29ac411a..273b9d3e 100644
+--- a/src/execution/stack-guard.h
++++ b/src/execution/stack-guard.h
+@@ -79,7 +79,8 @@ class V8_EXPORT_PRIVATE V8_NODISCARD StackGuard final {
+   V(INSTALL_MAGLEV_CODE, InstallMaglevCode, 9, InterruptLevel::kAnyEffect)     \
+   V(GLOBAL_SAFEPOINT, GlobalSafepoint, 10, InterruptLevel::kNoHeapWrites)      \
+   V(START_INCREMENTAL_MARKING, StartIncrementalMarking, 11,                    \
+-    InterruptLevel::kNoHeapWrites)
++    InterruptLevel::kNoHeapWrites)                                             \
++  V(WASM_DAX_QUIESCE, WasmDaxQuiesce, 12, InterruptLevel::kNoGC)
+ 
+ #define V(NAME, Name, id, interrupt_level)                   \
+   inline bool Check##Name() { return CheckInterrupt(NAME); } \
+diff --git a/src/flags/flag-definitions.h b/src/flags/flag-definitions.h
+index 05c4818c..efe405d0 100644
+--- a/src/flags/flag-definitions.h
++++ b/src/flags/flag-definitions.h
+@@ -2133,7 +2133,7 @@ DEFINE_BOOL(trace_wasm_revectorize, false, "trace wasm revectorize")
+ #endif  // V8_ENABLE_WASM_SIMD256_REVEC
+ 
+ #if V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64
+-DEFINE_BOOL(wasm_memory64_trap_handling, true,
++DEFINE_BOOL(wasm_memory64_trap_handling, false,
+             "Use trap handling for Wasm memory64 bounds checks")
+ #else
+ DEFINE_BOOL_READONLY(wasm_memory64_trap_handling, false,
+diff --git a/src/heap/heap.h b/src/heap/heap.h
+index 30bb1a94..ac6ac3b3 100644
+--- a/src/heap/heap.h
++++ b/src/heap/heap.h
+@@ -1697,6 +1697,8 @@ class Heap final {
+   std::shared_ptr<v8::TaskRunner> GetForegroundTaskRunner(
+       TaskPriority priority = TaskPriority::kUserBlocking) const;
+ 
++  std::shared_ptr<v8::TaskRunner> task_runner() const { return task_runner_; }
++
+   bool ShouldUseBackgroundThreads() const;
+   bool ShouldUseIncrementalMarking() const;
+ 
+diff --git a/src/objects/backing-store.cc b/src/objects/backing-store.cc
+index 45fd7502..95d696be 100644
+--- a/src/objects/backing-store.cc
++++ b/src/objects/backing-store.cc
+@@ -6,8 +6,17 @@
+ 
+ #include <cstring>
+ #include <optional>
++#include <unordered_set>
+ 
++#if defined(__linux__)
++#include <linux/membarrier.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++#include "include/v8-platform.h"
+ #include "src/base/bits.h"
++#include "src/base/platform/condition-variable.h"
+ #include "src/execution/isolate.h"
+ #include "src/handles/global-handles.h"
+ #include "src/logging/counters.h"
+@@ -180,6 +189,13 @@ BackingStore::~BackingStore() {
+       SharedWasmMemoryData* shared_data = get_shared_wasm_memory_data();
+       delete shared_data;
+     }
++    if (custom_deleter()) {
++      if (wasm_external_deleter_) {
++        wasm_external_deleter_(buffer_start_, byte_length_,
++                               wasm_external_deleter_data_);
++      }
++      return;
++    }
+     // Wasm memories are always allocated through the page allocator.
+     FreeResizableMemory();
+     return;
+@@ -473,6 +489,39 @@ std::unique_ptr<BackingStore> BackingStore::AllocateWasmMemory(
+   return backing_store;
+ }
+ 
++std::unique_ptr<BackingStore> BackingStore::WrapWasmMemory64(
++    void* allocation_base, size_t byte_length, size_t max_byte_length,
++    v8::BackingStore::DeleterCallback deleter, void* deleter_data,
++    SharedFlag shared) {
++  CHECK_NOT_NULL(allocation_base);
++  CHECK_GT(byte_length, 0);
++  CHECK_GE(max_byte_length, byte_length);
++  CHECK_EQ(0, byte_length % wasm::kWasmPageSize);
++  CHECK_EQ(0, max_byte_length % wasm::kWasmPageSize);
++  bool is_empty_deleter =
++      (deleter == nullptr || deleter == v8::BackingStore::EmptyDeleter);
++  auto result = new BackingStore(allocation_base,               // start
++                                 byte_length,                   // length
++                                 max_byte_length,               // max_byte_length
++                                 max_byte_length,               // capacity
++                                 shared,                        // shared
++                                 ResizableFlag::kNotResizable,  // resizable
++                                 true,                          // is_wasm_memory
++                                 true,                          // is_wasm_memory64
++                                 false,                         // has_guard_regions
++                                 true,                          // custom_deleter
++                                 is_empty_deleter);             // empty_deleter
++  result->wasm_external_deleter_ = deleter;
++  result->wasm_external_deleter_data_ = deleter_data;
++  if (shared == SharedFlag::kShared) {
++    result->type_specific_data_.shared_wasm_memory_data =
++        new SharedWasmMemoryData();
++  }
++  TRACE_BS("BSw:wrap  bs=%p mem=%p (length=%zu, max=%zu)\n", result,
++           result->buffer_start(), byte_length, max_byte_length);
++  return std::unique_ptr<BackingStore>(result);
++}
++
+ std::unique_ptr<BackingStore> BackingStore::CopyWasmMemory(
+     Isolate* isolate, size_t new_pages, size_t max_pages,
+     WasmMemoryFlag wasm_memory) {
+@@ -531,6 +580,15 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+   //       compare_exchange after changing the permissions.
+   //     * This invariant is the reason why we cannot use a fetch_add.
+   DCHECK(is_wasm_memory());
++  if (custom_deleter()) {
++    // Externally-mapped Wasm memories are owned by the embedder; do not call
++    // mprotect or grow them via V8's page allocator.
++    return delta_pages == 0
++               ? std::optional<size_t>{byte_length_.load(
++                                           std::memory_order_relaxed) /
++                                       wasm::kWasmPageSize}
++               : std::nullopt;
++  }
+   max_pages = std::min(max_pages, byte_capacity_ / wasm::kWasmPageSize);
+ 
+   // Do a compare-exchange loop, because we also need to adjust page
+@@ -554,9 +612,29 @@ std::optional<size_t> BackingStore::GrowWasmMemoryInPlace(Isolate* isolate,
+ 
+     new_length = (current_pages + delta_pages) * wasm::kWasmPageSize;
+ 
+-    // Try to adjust the permissions on the memory.
+-    if (!i::SetPermissions(GetPlatformPageAllocator(), buffer_start_,
+-                           new_length, PageAllocator::kReadWrite)) {
++    // Try to adjust the permissions on the memory, strictly skipping any
++    // attached DAX window [ram_limit, dax_total_size) so V8 never mprotects
++    // over externally-managed DAX mappings.
++    std::shared_ptr<WasmDaxState> dax = dax_state();
++    bool perm_ok = true;
++    if (dax && dax->dax_total_size > dax->ram_limit) {
++      uint8_t* base = reinterpret_cast<uint8_t*>(buffer_start_);
++      size_t ram_end = std::min<size_t>(new_length, dax->ram_limit);
++      if (ram_end > 0) {
++        perm_ok = i::SetPermissions(GetPlatformPageAllocator(), base, ram_end,
++                                    PageAllocator::kReadWrite);
++      }
++      if (perm_ok && new_length > dax->dax_total_size) {
++        size_t tail_start = static_cast<size_t>(dax->dax_total_size);
++        perm_ok = i::SetPermissions(GetPlatformPageAllocator(),
++                                    base + tail_start, new_length - tail_start,
++                                    PageAllocator::kReadWrite);
++      }
++    } else {
++      perm_ok = i::SetPermissions(GetPlatformPageAllocator(), buffer_start_,
++                                  new_length, PageAllocator::kReadWrite);
++    }
++    if (!perm_ok) {
+       // This is a nondeterministic failure; mark as such in the WasmEngine (for
+       // differential fuzzing).
+       wasm::WasmEngine::set_had_nondeterminism();
+@@ -593,6 +671,14 @@ void BackingStore::UpdateSharedWasmMemoryObjects(Isolate* isolate) {
+   GlobalBackingStoreRegistry::UpdateSharedWasmMemoryObjects(isolate);
+ }
+ 
++void BackingStore::QuiesceSharedWasmMemory(Isolate* isolate) const {
++  GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(isolate, this);
++}
++
++void BackingStore::AcknowledgeDaxQuiesce(Isolate* isolate) {
++  GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(isolate);
++}
++
+ void BackingStore::MakeWasmMemoryResizableByJS(bool resizable) {
+   DCHECK(is_wasm_memory());
+   DCHECK(!is_shared());
+@@ -607,6 +693,9 @@ void BackingStore::MakeWasmMemoryResizableByJS(bool resizable) {
+ // Commit already reserved memory (for RAB backing stores (not shared)).
+ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+     Isolate* isolate, size_t new_byte_length) {
++#if V8_ENABLE_WEBASSEMBLY
++  if (has_dax()) return kFailure;
++#endif
+   size_t page_size = AllocatePageSize();
+   size_t new_committed_pages;
+   bool round_return_value =
+@@ -672,6 +761,9 @@ BackingStore::ResizeOrGrowResult BackingStore::ResizeInPlace(
+ // Commit already reserved memory (for GSAB backing stores (shared)).
+ BackingStore::ResizeOrGrowResult BackingStore::GrowInPlace(
+     Isolate* isolate, size_t new_byte_length) {
++#if V8_ENABLE_WEBASSEMBLY
++  if (has_dax()) return kFailure;
++#endif
+   size_t page_size = AllocatePageSize();
+   size_t new_committed_pages;
+   bool round_return_value =
+@@ -776,13 +868,94 @@ SharedWasmMemoryData* BackingStore::get_shared_wasm_memory_data() const {
+ }
+ 
+ namespace {
++
++void IssueDaxOsMembarrier() {
++#if defined(__linux__) && defined(SYS_membarrier) && \
++    defined(MEMBARRIER_CMD_PRIVATE_EXPEDITED)
++  static const bool registered = []() {
++    return syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
++                   0) == 0;
++  }();
++  if (registered) {
++    syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
++    return;
++  }
++#endif
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++}
++
++#if V8_ENABLE_WEBASSEMBLY
++struct DaxQuiesceWaiter {
++  base::Mutex mutex;
++  base::ConditionVariable cv;
++  std::unordered_set<Isolate*> remaining;
++
++  explicit DaxQuiesceWaiter(const std::vector<Isolate*>& targets)
++      : remaining(targets.begin(), targets.end()) {}
++
++  void Acknowledge(Isolate* isolate) {
++    base::MutexGuard lock(&mutex);
++    if (remaining.erase(isolate) > 0 && remaining.empty()) {
++      cv.NotifyAll();
++    }
++  }
++
++  void Wait() {
++    base::MutexGuard lock(&mutex);
++    while (!remaining.empty()) {
++      cv.Wait(&mutex);
++    }
++  }
++};
++
++// Plain v8::Task posted to an idle worker isolate's foreground TaskRunner so
++// that isolates parked in an embedder event loop (e.g. Node's libuv) wake up
++// and acknowledge the quiesce barrier promptly. Never dereferences `target_`.
++class DaxQuiesceTask final : public v8::Task {
++ public:
++  DaxQuiesceTask(Isolate* target, std::shared_ptr<DaxQuiesceWaiter> waiter)
++      : target_(target), waiter_(std::move(waiter)) {}
++
++  ~DaxQuiesceTask() override { Ack(); }
++
++  void Run() override {
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    Ack();
++  }
++
++ private:
++  void Ack() {
++    if (auto w = std::move(waiter_)) {
++      w->Acknowledge(target_);
++    }
++  }
++
++  Isolate* target_;
++  std::shared_ptr<DaxQuiesceWaiter> waiter_;
++};
++#endif  // V8_ENABLE_WEBASSEMBLY
++
+ // Implementation details of GlobalBackingStoreRegistry.
+ struct GlobalBackingStoreRegistryImpl {
+   GlobalBackingStoreRegistryImpl() = default;
+   base::Mutex mutex_;
+   std::unordered_map<const void*, std::weak_ptr<BackingStore>> map_;
++#if V8_ENABLE_WEBASSEMBLY
++  std::vector<std::shared_ptr<DaxQuiesceWaiter>> quiesce_waiters_;
++  std::unordered_map<Isolate*, int> quiescing_isolates_;
++#endif
+ };
+ 
++#if V8_ENABLE_WEBASSEMBLY
++void AcknowledgeDaxQuiesceLocked(GlobalBackingStoreRegistryImpl* impl,
++                                 Isolate* isolate) {
++  impl->mutex_.AssertHeld();
++  for (const auto& waiter : impl->quiesce_waiters_) {
++    waiter->Acknowledge(isolate);
++  }
++}
++#endif
++
+ DEFINE_LAZY_LEAKY_OBJECT_GETTER(GlobalBackingStoreRegistryImpl,
+                                 GetGlobalBackingStoreRegistryImpl)
+ }  // namespace
+@@ -831,12 +1004,22 @@ void GlobalBackingStoreRegistry::Purge(Isolate* isolate) {
+   std::vector<std::shared_ptr<BackingStore>> prevent_destruction_under_lock;
+   GlobalBackingStoreRegistryImpl* impl = GetGlobalBackingStoreRegistryImpl();
+   base::MutexGuard scope_lock(&impl->mutex_);
++#if V8_ENABLE_WEBASSEMBLY
++  // If any isolate is waiting for this tearing-down isolate in a DAX COMMIT
++  // quiesce barrier, acknowledge it now that this isolate is leaving Wasm/JS.
++  AcknowledgeDaxQuiesceLocked(impl, isolate);
++#endif
+   // Purge all entries in the map that refer to the given isolate.
+   for (auto& entry : impl->map_) {
+     auto backing_store = entry.second.lock();
+     prevent_destruction_under_lock.emplace_back(backing_store);
+     if (!backing_store) continue;  // skip entries where weak ptr is null
+     CHECK(backing_store->is_wasm_memory());
++#if V8_ENABLE_WEBASSEMBLY
++    if (auto dax = backing_store->dax_state()) {
++      dax->ClearJSCallbacks(reinterpret_cast<v8::Isolate*>(isolate));
++    }
++#endif
+     if (!backing_store->is_shared()) continue;       // skip non-shared memory
+     SharedWasmMemoryData* shared_data =
+         backing_store->get_shared_wasm_memory_data();
+@@ -918,6 +1101,92 @@ void GlobalBackingStoreRegistry::UpdateSharedWasmMemoryObjects(
+     }
+   }
+ }
++
++void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
++    Isolate* initiator, const BackingStore* backing_store) {
++  // Always issue a process-wide OS membarrier (Linux PRIVATE_EXPEDITED) or
++  // seq_cst fence so prior state_table 2 -> 1 stores are globally ordered.
++  IssueDaxOsMembarrier();
++  if (!backing_store || !backing_store->is_shared()) return;
++
++  GlobalBackingStoreRegistryImpl* impl = GetGlobalBackingStoreRegistryImpl();
++  std::shared_ptr<DaxQuiesceWaiter> waiter;
++  std::vector<std::pair<std::shared_ptr<v8::TaskRunner>,
++                        std::unique_ptr<v8::Task>>>
++      tasks_to_post;
++
++  {
++    base::MutexGuard scope_lock(&impl->mutex_);
++    if (initiator != nullptr) {
++      ++impl->quiescing_isolates_[initiator];
++      // Prevent mutual deadlock if two isolates call RearmDaxDirty at once.
++      AcknowledgeDaxQuiesceLocked(impl, initiator);
++    }
++
++    SharedWasmMemoryData* shared_data =
++        backing_store->get_shared_wasm_memory_data();
++    std::vector<Isolate*> targets;
++    targets.reserve(shared_data->isolates_.size());
++    for (Isolate* other : shared_data->isolates_) {
++      if (other == nullptr || other == initiator) continue;
++      if (impl->quiescing_isolates_.count(other) > 0) continue;
++      targets.push_back(other);
++    }
++
++    if (targets.empty()) {
++      if (initiator != nullptr) {
++        auto it = impl->quiescing_isolates_.find(initiator);
++        if (it != impl->quiescing_isolates_.end() && --it->second == 0) {
++          impl->quiescing_isolates_.erase(it);
++        }
++      }
++      std::atomic_thread_fence(std::memory_order_seq_cst);
++      return;
++    }
++
++    waiter = std::make_shared<DaxQuiesceWaiter>(targets);
++    impl->quiesce_waiters_.push_back(waiter);
++    tasks_to_post.reserve(targets.size());
++    for (Isolate* other : targets) {
++      // Interrupt running Wasm loops, function entries, JS, and Atomics.wait.
++      other->stack_guard()->RequestWasmDaxQuiesce();
++      // Also wake idle isolates parked in the embedder event loop (libuv).
++      if (auto runner = other->heap()->task_runner()) {
++        tasks_to_post.emplace_back(
++            std::move(runner),
++            std::make_unique<DaxQuiesceTask>(other, waiter));
++      }
++    }
++  }
++
++  for (auto& entry : tasks_to_post) {
++    entry.first->PostTask(std::move(entry.second));
++  }
++
++  waiter->Wait();
++
++  {
++    base::MutexGuard scope_lock(&impl->mutex_);
++    auto& waiters = impl->quiesce_waiters_;
++    waiters.erase(std::remove(waiters.begin(), waiters.end(), waiter),
++                  waiters.end());
++    if (initiator != nullptr) {
++      auto it = impl->quiescing_isolates_.find(initiator);
++      if (it != impl->quiescing_isolates_.end() && --it->second == 0) {
++        impl->quiescing_isolates_.erase(it);
++      }
++    }
++  }
++
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++}
++
++void GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(Isolate* isolate) {
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++  GlobalBackingStoreRegistryImpl* impl = GetGlobalBackingStoreRegistryImpl();
++  base::MutexGuard scope_lock(&impl->mutex_);
++  AcknowledgeDaxQuiesceLocked(impl, isolate);
++}
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+ }  // namespace v8::internal
+diff --git a/src/objects/backing-store.h b/src/objects/backing-store.h
+index 609307b0..a40ea6fc 100644
+--- a/src/objects/backing-store.h
++++ b/src/objects/backing-store.h
+@@ -5,12 +5,18 @@
+ #ifndef V8_OBJECTS_BACKING_STORE_H_
+ #define V8_OBJECTS_BACKING_STORE_H_
+ 
++#include <algorithm>
++#include <atomic>
+ #include <memory>
+ #include <optional>
++#include <vector>
+ 
+ #include "include/v8-array-buffer.h"
+ #include "include/v8-internal.h"
++#include "include/v8-persistent-handle.h"
++#include "include/v8-wasm.h"
+ #include "src/base/bit-field.h"
++#include "src/base/platform/mutex.h"
+ #include "src/handles/handles.h"
+ #include "src/sandbox/sandbox.h"
+ 
+@@ -36,6 +42,119 @@ enum class InitializedFlag : uint8_t { kUninitialized, kZeroInitialized };
+ // backing store.
+ struct SharedWasmMemoryData;
+ 
++#if V8_ENABLE_WEBASSEMBLY
++// Per-BackingStore state for memory64 DAX bounds-check instrumentation.
++struct WasmDaxState {
++  uint64_t ram_limit = 0;
++  uint64_t dax_total_size = 0;
++  uint8_t* state_table = nullptr;
++  size_t state_table_len = 0;
++  uint32_t* dirty_list = nullptr;
++  std::atomic<uint32_t>* dirty_count = nullptr;
++  std::atomic<uint32_t> owned_dirty_count{0};
++  uint32_t dirty_cap = 0;
++  v8::WasmDaxFaultCallback fault_cb = nullptr;
++  void* fault_ctx = nullptr;
++  bool fast_wp_dirty_list = true;
++
++  std::shared_ptr<v8::BackingStore> state_table_bs;
++  std::shared_ptr<v8::BackingStore> dirty_list_bs;
++
++  base::Mutex js_cb_mutex;
++  mutable base::Mutex dirty_mutex;
++  v8::Isolate* owner_isolate = nullptr;
++  v8::Global<v8::Function> on_missing;
++  v8::Global<v8::Function> on_write_protect;
++  std::atomic<bool> has_js_on_missing{false};
++  std::atomic<bool> has_js_on_write_protect{false};
++
++  ~WasmDaxState() { ClearJSCallbacks(nullptr); }
++
++  void ClearJSCallbacks(v8::Isolate* isolate) {
++    base::MutexGuard lock(&js_cb_mutex);
++    if (isolate == nullptr || owner_isolate == isolate) {
++      on_missing.Reset();
++      on_write_protect.Reset();
++      owner_isolate = nullptr;
++      has_js_on_missing.store(false, std::memory_order_release);
++      has_js_on_write_protect.store(false, std::memory_order_release);
++    }
++  }
++
++  // Atomically promotes state_table[pfn] from 1 -> 2 and records pfn in
++  // dirty_list under dirty_mutex so RearmDirtyLocked can never race with
++  // dirty_count / dirty_list updates. Returns true if state is now >= 2,
++  // false if state dropped to 0 concurrently.
++  bool PromoteCleanToDirty(uint64_t pfn) {
++    base::MutexGuard lock(&dirty_mutex);
++    uint8_t expected = 1;
++    if (__atomic_compare_exchange_n(&state_table[pfn], &expected, 2, false,
++                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++      if (dirty_list && dirty_count) {
++        uint32_t idx = dirty_count->fetch_add(1, std::memory_order_acq_rel);
++        if (idx < dirty_cap) {
++          dirty_list[idx] = static_cast<uint32_t>(pfn);
++        }
++      }
++      return true;
++    }
++    return expected >= 2;
++  }
++
++  // Resets dirty pages (2 -> 1) with seq_cst ordering and populates either
++  // `out_vec` (if non-null) or `out_pfns[0..out_cap)`. On dirty_list overflow
++  // (`count > dirty_cap`) or when `dirty_list == nullptr`, scans the entire
++  // `state_table` so no dirty page can ever be silently dropped.
++  // Returns the total number of dirty pages that were rearmed.
++  size_t RearmDirtyLocked(uint32_t* out_pfns, size_t out_cap,
++                          std::vector<uint32_t>* out_vec) {
++    if (!state_table) return 0;
++    base::MutexGuard lock(&dirty_mutex);
++    uint32_t count =
++        dirty_count ? dirty_count->exchange(0, std::memory_order_acq_rel) : 0;
++    if (dirty_list && count <= dirty_cap) {
++      size_t rearmed = 0;
++      for (uint32_t i = 0; i < count; ++i) {
++        uint32_t pfn = dirty_list[i];
++        if (pfn < state_table_len) {
++          uint8_t expected = 2;
++          if (__atomic_compare_exchange_n(&state_table[pfn], &expected, 1,
++                                          false, __ATOMIC_SEQ_CST,
++                                          __ATOMIC_RELAXED)) {
++            if (out_vec) {
++              out_vec->push_back(pfn);
++            } else if (out_pfns && rearmed < out_cap) {
++              out_pfns[rearmed] = pfn;
++            }
++            ++rearmed;
++          }
++        }
++      }
++      return rearmed;
++    }
++    // Overflow (count > dirty_cap) or no dirty_list: scan full state_table.
++    size_t total = 0;
++    for (size_t pfn = 0; pfn < state_table_len; ++pfn) {
++      uint8_t expected = 2;
++      if (__atomic_compare_exchange_n(&state_table[pfn], &expected, 1, false,
++                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
++        if (out_vec) {
++          out_vec->push_back(static_cast<uint32_t>(pfn));
++        } else if (out_pfns && total < out_cap) {
++          out_pfns[total] = static_cast<uint32_t>(pfn);
++        }
++        ++total;
++      }
++    }
++    return total;
++  }
++
++  uint32_t GetDirtyCount() const {
++    return dirty_count ? dirty_count->load(std::memory_order_acquire) : 0;
++  }
++};
++#endif  // V8_ENABLE_WEBASSEMBLY
++
+ // The {BackingStore} data structure stores all the low-level details about the
+ // backing store of an array buffer or Wasm memory, including its base address
+ // and length, whether it is shared, provided by the embedder, has guard
+@@ -58,6 +177,12 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+   static std::unique_ptr<BackingStore> AllocateWasmMemory(
+       Isolate* isolate, size_t initial_pages, size_t maximum_pages,
+       WasmMemoryFlag wasm_memory, SharedFlag shared);
++
++  // Wrap externally-mapped memory as a memory64 Wasm BackingStore.
++  static std::unique_ptr<BackingStore> WrapWasmMemory64(
++      void* allocation_base, size_t byte_length, size_t max_byte_length,
++      v8::BackingStore::DeleterCallback deleter, void* deleter_data,
++      SharedFlag shared);
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+   // Tries to allocate `maximum_pages` of memory and commit `initial_pages`.
+@@ -160,6 +285,26 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+ 
+   // Update all shared memory objects in this isolate (after a grow operation).
+   static void UpdateSharedWasmMemoryObjects(Isolate* isolate);
++
++  // SMP COMMIT quiesce barrier: ensures all isolates sharing this Wasm memory
++  // have observed prior state_table 2 -> 1 transitions and completed any
++  // in-flight Wasm store that passed an earlier inline state == 2 check.
++  void QuiesceSharedWasmMemory(Isolate* isolate) const;
++  static void AcknowledgeDaxQuiesce(Isolate* isolate);
++
++  // DAX window state attached to this memory64 backing store (if any).
++  std::shared_ptr<WasmDaxState> dax_state() const {
++    base::MutexGuard lock(&dax_mutex_);
++    return dax_state_;
++  }
++  void SetDaxState(std::shared_ptr<WasmDaxState> state) {
++    base::MutexGuard lock(&dax_mutex_);
++    dax_state_ = std::move(state);
++  }
++  bool has_dax() const {
++    base::MutexGuard lock(&dax_mutex_);
++    return dax_state_ != nullptr && dax_state_->dax_total_size > 0;
++  }
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+   // Returns the size of the external memory owned by this backing store.
+@@ -290,6 +435,13 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+   } type_specific_data_;
+ 
+   std::atomic<base::EnumSet<Flag, uint16_t>> flags_;
++
++#if V8_ENABLE_WEBASSEMBLY
++  mutable base::Mutex dax_mutex_;
++  std::shared_ptr<WasmDaxState> dax_state_;
++  v8::BackingStore::DeleterCallback wasm_external_deleter_ = nullptr;
++  void* wasm_external_deleter_data_ = nullptr;
++#endif  // V8_ENABLE_WEBASSEMBLY
+ };
+ 
+ // A global, per-process mapping from buffer addresses to backing stores
+@@ -322,6 +474,11 @@ class GlobalBackingStoreRegistry {
+ 
+   // Update all shared memory objects in the given isolate.
+   static void UpdateSharedWasmMemoryObjects(Isolate* isolate);
++
++  // Quiesce all isolates sharing the given Wasm backing store.
++  static void QuiesceSharedWasmMemory(Isolate* isolate,
++                                      const BackingStore* backing_store);
++  static void AcknowledgeDaxQuiesce(Isolate* isolate);
+ };
+ 
+ }  // namespace v8::internal
+diff --git a/src/runtime/runtime-wasm.cc b/src/runtime/runtime-wasm.cc
+index d6ade127..93d98581 100644
+--- a/src/runtime/runtime-wasm.cc
++++ b/src/runtime/runtime-wasm.cc
+@@ -4,6 +4,7 @@
+ 
+ #include <optional>
+ 
++#include "src/api/api-inl.h"
+ #include "src/builtins/builtins-inl.h"
+ #include "src/builtins/data-view-ops.h"
+ #include "src/common/assert-scope.h"
+@@ -29,6 +30,7 @@
+ #include "src/wasm/wasm-debug.h"
+ #include "src/wasm/wasm-engine.h"
+ #include "src/wasm/wasm-export-wrapper-cache.h"
++#include "src/wasm/wasm-external-refs.h"
+ #include "src/wasm/wasm-objects.h"
+ #include "src/wasm/wasm-opcodes-inl.h"
+ #include "src/wasm/wasm-subtyping.h"
+@@ -211,6 +213,231 @@ RUNTIME_FUNCTION(Runtime_WasmMemoryGrow) {
+   return Smi::FromInt(ret);
+ }
+ 
++namespace {
++
++enum class DaxJsResolveResult { kOk, kOob, kException };
++
++DaxJsResolveResult ResolveDaxRangeJS(Isolate* isolate,
++                                     const std::shared_ptr<WasmDaxState>& dax,
++                                     uint64_t addr, uint64_t size,
++                                     bool is_write) {
++  if (size == 0) return DaxJsResolveResult::kOk;
++  uint64_t end = 0;
++  if (__builtin_add_overflow(addr, size, &end)) return DaxJsResolveResult::kOob;
++  if (end <= dax->ram_limit) return DaxJsResolveResult::kOk;
++  if (end > dax->dax_total_size || !dax->state_table) {
++    return DaxJsResolveResult::kOob;
++  }
++
++  uint64_t start = std::max(addr, dax->ram_limit);
++  uint64_t first_pfn = (start - dax->ram_limit) >> 12;
++  uint64_t last_pfn = (end - 1 - dax->ram_limit) >> 12;
++  if (last_pfn >= dax->state_table_len) return DaxJsResolveResult::kOob;
++
++  v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
++  const uint8_t min_needed = is_write ? 2 : 1;
++
++  for (uint64_t pfn = first_pfn; pfn <= last_pfn; ++pfn) {
++    uint8_t state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
++    if (state >= min_needed) continue;
++
++    if (state == 0) {
++      if (dax->fault_cb != nullptr) {
++        dax->fault_cb(dax->fault_ctx, pfn << 12, 4096, is_write);
++      } else {
++        DirectHandle<JSReceiver> fn;
++        {
++          base::MutexGuard lock(&dax->js_cb_mutex);
++          if (dax->owner_isolate == v8_isolate && !dax->on_missing.IsEmpty()) {
++            fn = Utils::OpenDirectHandle(*dax->on_missing.Get(v8_isolate));
++          }
++        }
++        if (fn.is_null()) return DaxJsResolveResult::kOob;
++        DirectHandle<Object> argv[4] = {
++            isolate->factory()->NewNumber(static_cast<double>(pfn)),
++            BigInt::FromUint64(isolate, pfn << 12),
++            direct_handle(Smi::FromInt(4096), isolate),
++            isolate->factory()->ToBoolean(is_write),
++        };
++        if (Execution::Call(isolate, fn, isolate->factory()->undefined_value(),
++                            base::VectorOf(argv))
++                .is_null()) {
++          return DaxJsResolveResult::kException;
++        }
++      }
++      state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
++      if (state == 0) return DaxJsResolveResult::kOob;
++      if (state >= min_needed) continue;
++    }
++
++    if (is_write && state == 1) {
++      DirectHandle<JSReceiver> wp_fn;
++      {
++        base::MutexGuard lock(&dax->js_cb_mutex);
++        if (dax->owner_isolate == v8_isolate &&
++            !dax->on_write_protect.IsEmpty()) {
++          wp_fn =
++              Utils::OpenDirectHandle(*dax->on_write_protect.Get(v8_isolate));
++        }
++      }
++      if (!wp_fn.is_null()) {
++        DirectHandle<Object> argv[3] = {
++            isolate->factory()->NewNumber(static_cast<double>(pfn)),
++            BigInt::FromUint64(isolate, pfn << 12),
++            direct_handle(Smi::FromInt(4096), isolate),
++        };
++        if (Execution::Call(isolate, wp_fn,
++                            isolate->factory()->undefined_value(),
++                            base::VectorOf(argv))
++                .is_null()) {
++          return DaxJsResolveResult::kException;
++        }
++        state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
++        if (state == 1) {
++          if (!dax->PromoteCleanToDirty(pfn)) {
++            return DaxJsResolveResult::kOob;
++          }
++        } else if (state < 2) {
++          return DaxJsResolveResult::kOob;
++        }
++      } else {
++        if (!dax->PromoteCleanToDirty(pfn)) {
++          --pfn;
++          continue;
++        }
++      }
++    }
++  }
++  return DaxJsResolveResult::kOk;
++}
++
++}  // namespace
++
++RUNTIME_FUNCTION(Runtime_WasmDaxFault) {
++  HandleScope scope(isolate);
++  DCHECK_EQ(1, args.length());
++  DirectHandle<WasmTrustedInstanceData> trusted_data(
++      TrustedCast<WasmTrustedInstanceData>(args[0]), isolate);
++
++  wasm::WasmDaxPendingFault* tls = wasm::GetThreadLocalDaxPendingFault();
++  wasm::WasmDaxPendingFault pending = *tls;
++  tls->kind = wasm::WasmDaxPendingKind::kNone;
++
++  if (pending.kind == wasm::WasmDaxPendingKind::kNone) {
++    return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++  }
++
++  std::shared_ptr<BackingStore> bs =
++      trusted_data->memory_object(0)->array_buffer()->GetBackingStore();
++  std::shared_ptr<WasmDaxState> dax = bs ? bs->dax_state() : nullptr;
++  if (!dax || dax->dax_total_size == 0) {
++    return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++  }
++
++  auto EffectiveSize = [&](uint32_t mem_index) -> size_t {
++    if (mem_index == 0) {
++      size_t dax_total = trusted_data->dax_total_size();
++      if (dax_total != 0) return dax_total;
++    }
++    return trusted_data->memory_size(mem_index);
++  };
++
++  if (pending.kind == wasm::WasmDaxPendingKind::kAccess) {
++    DaxJsResolveResult res = ResolveDaxRangeJS(
++        isolate, dax, pending.dst, pending.size, pending.is_write);
++    if (res == DaxJsResolveResult::kException) {
++      return ReadOnlyRoots(isolate).exception();
++    }
++    if (res == DaxJsResolveResult::kOob) {
++      return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++    }
++    return ReadOnlyRoots(isolate).undefined_value();
++  }
++
++  if (pending.kind == wasm::WasmDaxPendingKind::kMemoryCopy) {
++    if (pending.src_mem_index == 0) {
++      DaxJsResolveResult res =
++          ResolveDaxRangeJS(isolate, dax, pending.src, pending.size, false);
++      if (res == DaxJsResolveResult::kException) {
++        return ReadOnlyRoots(isolate).exception();
++      }
++      if (res == DaxJsResolveResult::kOob) {
++        return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++      }
++    }
++    if (pending.mem_index == 0) {
++      DaxJsResolveResult res =
++          ResolveDaxRangeJS(isolate, dax, pending.dst, pending.size, true);
++      if (res == DaxJsResolveResult::kException) {
++        return ReadOnlyRoots(isolate).exception();
++      }
++      if (res == DaxJsResolveResult::kOob) {
++        return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++      }
++    }
++    DisallowGarbageCollection no_gc;
++    if (!base::IsInBounds<size_t>(pending.dst, pending.size,
++                                  EffectiveSize(pending.mem_index)) ||
++        !base::IsInBounds<size_t>(pending.src, pending.size,
++                                  EffectiveSize(pending.src_mem_index))) {
++      AllowGarbageCollection allow_gc;
++      return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++    }
++    std::memmove(trusted_data->memory_base(pending.mem_index) + pending.dst,
++                 trusted_data->memory_base(pending.src_mem_index) + pending.src,
++                 pending.size);
++    return ReadOnlyRoots(isolate).undefined_value();
++  }
++
++  if (pending.kind == wasm::WasmDaxPendingKind::kMemoryFill) {
++    DaxJsResolveResult res =
++        ResolveDaxRangeJS(isolate, dax, pending.dst, pending.size, true);
++    if (res == DaxJsResolveResult::kException) {
++      return ReadOnlyRoots(isolate).exception();
++    }
++    if (res == DaxJsResolveResult::kOob) {
++      return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++    }
++    DisallowGarbageCollection no_gc;
++    if (!base::IsInBounds<size_t>(pending.dst, pending.size,
++                                  EffectiveSize(pending.mem_index))) {
++      AllowGarbageCollection allow_gc;
++      return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++    }
++    std::memset(trusted_data->memory_base(pending.mem_index) + pending.dst,
++                pending.fill_value, pending.size);
++    return ReadOnlyRoots(isolate).undefined_value();
++  }
++
++  if (pending.kind == wasm::WasmDaxPendingKind::kMemoryInit) {
++    DaxJsResolveResult res =
++        ResolveDaxRangeJS(isolate, dax, pending.dst, pending.size, true);
++    if (res == DaxJsResolveResult::kException) {
++      return ReadOnlyRoots(isolate).exception();
++    }
++    if (res == DaxJsResolveResult::kOob) {
++      return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++    }
++    DisallowGarbageCollection no_gc;
++    uint32_t seg_size = trusted_data->data_segment_sizes()->get(pending.seg_index);
++    if (!base::IsInBounds<size_t>(pending.dst, pending.size,
++                                  EffectiveSize(pending.mem_index)) ||
++        !base::IsInBounds<uint32_t>(static_cast<uint32_t>(pending.src),
++                                    static_cast<uint32_t>(pending.size),
++                                    seg_size)) {
++      AllowGarbageCollection allow_gc;
++      return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++    }
++    uint8_t* seg_start = reinterpret_cast<uint8_t*>(
++        trusted_data->data_segment_starts()->get(pending.seg_index));
++    std::memcpy(trusted_data->memory_base(pending.mem_index) + pending.dst,
++                seg_start + pending.src, pending.size);
++    return ReadOnlyRoots(isolate).undefined_value();
++  }
++
++  return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++}
++
+ RUNTIME_FUNCTION(Runtime_TrapHandlerThrowWasmError) {
+   CHECK(isolate->IsOnCentralStack());
+   HandleScope scope(isolate);
+diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
+index 518f0b58..eaa93486 100644
+--- a/src/runtime/runtime.h
++++ b/src/runtime/runtime.h
+@@ -687,6 +687,7 @@ constexpr bool CanTriggerGC(T... properties) {
+   F(WasmI32AtomicWait, 4, 1)                                     \
+   F(WasmI64AtomicWait, 5, 1)                                     \
+   F(WasmMemoryGrow, 2, 1)                                        \
++  F(WasmDaxFault, 1, 1)                                          \
+   F(WasmStackGuard, 1, 1)                                        \
+   F(WasmStackGuardLoop, 0, 1)                                    \
+   F(WasmThrow, 2, 1)                                             \
+diff --git a/src/wasm/baseline/liftoff-compiler.cc b/src/wasm/baseline/liftoff-compiler.cc
+index 449ab033..8ce52f87 100644
+--- a/src/wasm/baseline/liftoff-compiler.cc
++++ b/src/wasm/baseline/liftoff-compiler.cc
+@@ -706,6 +706,11 @@ class LiftoffCompiler {
+     // These two pointers will only be used for debug code:
+     SpilledRegistersForInspection* spilled_registers;
+     DebugSideTableBuilder::EntryBuilder* debug_sidetable_entry_builder;
++    // Extra payload for OutOfLineCode::DaxCheck:
++    Register dax_index_reg = no_reg;
++    uint32_t dax_mem_index = 0;
++    uintptr_t dax_offset = 0;
++    uint32_t dax_size_and_flags = 0;
+ 
+     // Named constructors:
+     static OutOfLineCode Trap(
+@@ -766,6 +771,28 @@ class LiftoffCompiler {
+           debug_sidetable_entry_builder  // debug_side_table_entry_builder
+       };
+     }
++    static OutOfLineCode DaxCheck(
++        Zone* zone, WasmCodePosition pos, LiftoffRegList regs_to_save,
++        Register cached_instance_data, OutOfLineSafepointInfo* safepoint_info,
++        DebugSideTableBuilder::EntryBuilder* debug_sidetable_entry_builder,
++        Register index_reg, uint32_t mem_index, uintptr_t offset,
++        uint32_t size_and_flags) {
++      return {
++          MovableLabel{zone},             // label
++          MovableLabel{zone},             // continuation
++          Builtin::kWasmDaxCheck,         // builtin
++          pos,                            // position
++          regs_to_save,                   // regs_to_save
++          cached_instance_data,           // cached_instance_data
++          safepoint_info,                 // safepoint_info
++          nullptr,                        // spilled_registers
++          debug_sidetable_entry_builder,  // debug_sidetable_entry_builder
++          index_reg,                      // dax_index_reg
++          mem_index,                      // dax_mem_index
++          offset,                         // dax_offset
++          size_and_flags                  // dax_size_and_flags
++      };
++    }
+   };
+ 
+   LiftoffCompiler(compiler::CallDescriptor* call_descriptor,
+@@ -1297,6 +1324,7 @@ class LiftoffCompiler {
+         ool->builtin == Builtin::kWasmStackGuard ||
+         ool->builtin == Builtin::kWasmGrowableStackGuard;
+     const bool is_tierup = ool->builtin == Builtin::kWasmTriggerTierUp;
++    const bool is_dax_check = ool->builtin == Builtin::kWasmDaxCheck;
+ 
+     if (!ool->regs_to_save.is_empty()) {
+       __ PushRegisters(ool->regs_to_save);
+@@ -1317,6 +1345,23 @@ class LiftoffCompiler {
+       __ LoadConstant(LiftoffRegister(param_reg),
+                       WasmValue::ForUintPtr(descriptor_->ParameterSlotCount() *
+                                             kSystemPointerSize));
++    } else if (is_dax_check) {
++      WasmDaxCheckDescriptor descriptor;
++      DCHECK_EQ(0, descriptor.GetStackParameterCount());
++      DCHECK_EQ(4, descriptor.GetRegisterParameterCount());
++      Register p_mem_idx = descriptor.GetRegisterParameter(0);
++      Register p_index = descriptor.GetRegisterParameter(1);
++      Register p_offset = descriptor.GetRegisterParameter(2);
++      Register p_flags = descriptor.GetRegisterParameter(3);
++      if (ool->dax_index_reg != p_index) {
++        __ Move(p_index, ool->dax_index_reg, kIntPtrKind);
++      }
++      __ LoadConstant(LiftoffRegister(p_mem_idx),
++                      WasmValue{ool->dax_mem_index});
++      __ LoadConstant(LiftoffRegister(p_offset),
++                      WasmValue::ForUintPtr(ool->dax_offset));
++      __ LoadConstant(LiftoffRegister(p_flags),
++                      WasmValue{ool->dax_size_and_flags});
+     }
+ 
+     source_position_table_builder_.AddPosition(
+@@ -1349,12 +1394,13 @@ class LiftoffCompiler {
+     if (V8_UNLIKELY(ool->debug_sidetable_entry_builder)) {
+       ool->debug_sidetable_entry_builder->set_pc_offset(pc_offset_after_call);
+     }
+-    DCHECK_EQ(ool->continuation.get()->is_bound(), is_stack_check || is_tierup);
++    DCHECK_EQ(ool->continuation.get()->is_bound(),
++              is_stack_check || is_tierup || is_dax_check);
+     if (is_stack_check) {
+       MaybeOSR();
+     }
+     if (!ool->regs_to_save.is_empty()) __ PopRegisters(ool->regs_to_save);
+-    if (is_stack_check || is_tierup) {
++    if (is_stack_check || is_tierup || is_dax_check) {
+       if (V8_UNLIKELY(ool->spilled_registers != nullptr)) {
+         DCHECK(for_debugging_);
+         for (auto& entry : ool->spilled_registers->entries) {
+@@ -3668,7 +3714,8 @@ class LiftoffCompiler {
+                           uint32_t access_size, uint64_t offset,
+                           LiftoffRegister index, LiftoffRegList pinned,
+                           ForceCheck force_check,
+-                          AlignmentCheck check_alignment) {
++                          AlignmentCheck check_alignment,
++                          bool is_write = false) {
+     // The decoder ensures that the access is not statically OOB.
+     DCHECK(base::IsInBounds<uintptr_t>(offset, access_size,
+                                        memory->max_memory_size));
+@@ -3746,6 +3793,7 @@ class LiftoffCompiler {
+     // Note that allocating the registers here before creating the trap label is
+     // needed to prevent the tagged bits for the ool safe point to be
+     // invalidated!
++    LiftoffRegList caller_pinned = pinned;
+     LiftoffRegister end_offset_reg =
+         pinned.set(__ GetUnusedRegister(kGpReg, pinned));
+     LiftoffRegister mem_size = pinned.set(__ GetUnusedRegister(kGpReg, pinned));
+@@ -3763,6 +3811,48 @@ class LiftoffCompiler {
+       __ LoadFullPointer(mem_size.gp(), mem_size.gp(), buffer_offset);
+     }
+ 
++    if (memory->is_memory64() && kSystemPointerSize == kInt64Size) {
++      OutOfLineSafepointInfo* safepoint_info =
++          zone_->New<OutOfLineSafepointInfo>(zone_);
++      __ cache_state()->GetTaggedSlotsForOOLCode(
++          &safepoint_info->slots, &safepoint_info->spills,
++          LiftoffAssembler::CacheState::SpillLocation::kTopOfStack);
++      LiftoffRegList regs_to_save =
++          __ cache_state()->used_registers | caller_pinned;
++      regs_to_save.set(index_ptrsize);
++      if (__ cache_state()->cached_instance_data != no_reg) {
++        regs_to_save.clear(__ cache_state()->cached_instance_data);
++      }
++      uint32_t size_and_flags = (access_size << 1) | (is_write ? 1u : 0u);
++      out_of_line_code_.push_back(OutOfLineCode::DaxCheck(
++          zone_, decoder->position(), regs_to_save,
++          __ cache_state()->cached_instance_data, safepoint_info,
++          RegisterOOLDebugSideTableEntry(decoder), index_ptrsize,
++          memory->index, offset, size_and_flags));
++      OutOfLineCode& ool = out_of_line_code_.back();
++      {
++        FREEZE_STATE(dax_check);
++        if (end_offset == 0) {
++          __ emit_cond_jump(kUnsignedGreaterThanEqual, ool.label.get(),
++                            kIntPtrKind, index_ptrsize, mem_size.gp(),
++                            dax_check);
++        } else {
++          __ LoadConstant(end_offset_reg, WasmValue::ForUintPtr(end_offset));
++          __ emit_cond_jump(kUnsignedGreaterThanEqual, ool.label.get(),
++                            kIntPtrKind, end_offset_reg.gp(), mem_size.gp(),
++                            dax_check);
++          LiftoffRegister effective_size_reg = end_offset_reg;
++          __ emit_ptrsize_sub(effective_size_reg.gp(), mem_size.gp(),
++                              end_offset_reg.gp());
++          __ emit_cond_jump(kUnsignedGreaterThanEqual, ool.label.get(),
++                            kIntPtrKind, index_ptrsize, effective_size_reg.gp(),
++                            dax_check);
++        }
++      }
++      __ bind(ool.continuation.get());
++      return index_ptrsize;
++    }
++
+     // {for_debugging_} needs spill slots in out of line code.
+     OolTrapLabel trap =
+         AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
+@@ -3933,6 +4023,7 @@ class LiftoffCompiler {
+   bool IndexStaticallyInBounds(const WasmMemory* memory,
+                                const VarState& index_slot, int access_size,
+                                uintptr_t* offset) {
++    if (memory->is_memory64()) return false;
+     if (!index_slot.is_const()) return false;
+ 
+     // memory64: Sign-extend to restore the original index value.
+@@ -4207,7 +4298,8 @@ class LiftoffCompiler {
+                                    : kDoForceCheck;
+       index =
+           BoundsCheckMem(decoder, imm.memory, type.size(), imm.offset,
+-                         full_index, pinned, force_check, kDontCheckAlignment);
++                         full_index, pinned, force_check, kDontCheckAlignment,
++                         true);
+ 
+       pinned.set(index);
+       SCOPED_CODE_COMMENT("store to memory");
+@@ -4242,7 +4334,7 @@ class LiftoffCompiler {
+                                  : kDoForceCheck;
+     Register index =
+         BoundsCheckMem(decoder, imm.memory, type.size(), imm.offset, full_index,
+-                       pinned, force_check, kDontCheckAlignment);
++                       pinned, force_check, kDontCheckAlignment, true);
+ 
+     bool i64_offset = imm.memory->is_memory64();
+     DCHECK_EQ(i64_offset ? kI64 : kI32, _index.type.kind());
+@@ -4277,6 +4369,20 @@ class LiftoffCompiler {
+     if (imm.index == 0) {
+       LOAD_INSTANCE_FIELD(mem_size.gp(), Memory0Size, kSystemPointerSize,
+                           pinned);
++      if (imm.memory->is_memory64()) {
++        LiftoffRegister dax_total =
++            pinned.set(__ GetUnusedRegister(kGpReg, pinned));
++        LOAD_INSTANCE_FIELD(dax_total.gp(), DaxTotalSize, kSystemPointerSize,
++                            pinned);
++        Label no_dax;
++        {
++          FREEZE_STATE(frozen);
++          __ emit_cond_jump(kEqual, &no_dax, kIntPtrKind, dax_total.gp(),
++                            no_reg, frozen);
++          __ Move(mem_size.gp(), dax_total.gp(), kIntPtrKind);
++          __ bind(&no_dax);
++        }
++      }
+     } else {
+       LOAD_PROTECTED_PTR_INSTANCE_FIELD(mem_size.gp(), MemoryBasesAndSizes,
+                                         pinned);
+@@ -5919,7 +6025,8 @@ class LiftoffCompiler {
+       LiftoffRegister full_index = __ PopToRegister(pinned);
+       index =
+           BoundsCheckMem(decoder, imm.memory, type.size(), imm.offset,
+-                         full_index, pinned, kDoForceCheck, kCheckAlignment);
++                         full_index, pinned, kDoForceCheck, kCheckAlignment,
++                         true);
+       pinned.set(index);
+       CODE_COMMENT("atomic store");
+     }
+@@ -6010,7 +6117,8 @@ class LiftoffCompiler {
+       LiftoffRegister full_index = __ PopToRegister(pinned);
+       index =
+           BoundsCheckMem(decoder, imm.memory, type.size(), imm.offset,
+-                         full_index, pinned, kDoForceCheck, kCheckAlignment);
++                         full_index, pinned, kDoForceCheck, kCheckAlignment,
++                         true);
+ 
+       pinned.set(index);
+       CODE_COMMENT("atomic binop");
+@@ -6034,7 +6142,7 @@ class LiftoffCompiler {
+ 
+     Register index =
+         BoundsCheckMem(decoder, imm.memory, type.size(), imm.offset, full_index,
+-                       {}, kDoForceCheck, kCheckAlignment);
++                       {}, kDoForceCheck, kCheckAlignment, true);
+     LiftoffRegList pinned{index};
+ 
+     uintptr_t offset = imm.offset;
+@@ -6090,7 +6198,8 @@ class LiftoffCompiler {
+       LiftoffRegister full_index = __ PopToRegister(pinned);
+       index =
+           BoundsCheckMem(decoder, imm.memory, type.size(), imm.offset,
+-                         full_index, pinned, kDoForceCheck, kCheckAlignment);
++                         full_index, pinned, kDoForceCheck, kCheckAlignment,
++                         true);
+       pinned.set(index);
+       CODE_COMMENT("atomic cmpxchg");
+     }
+@@ -7066,10 +7175,17 @@ class LiftoffCompiler {
+                        {kI32, static_cast<int32_t>(imm.data_segment.index), 0},
+                        size},
+                       ExternalReference::wasm_memory_init());
+-    OolTrapLabel trap =
+-        AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
+-    __ emit_cond_jump(kEqual, trap.label(), kI32, result.gp(), no_reg,
+-                      trap.frozen());
++    Label done;
++    {
++      OolTrapLabel trap =
++          AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
++      __ emit_i32_cond_jumpi(kEqual, &done, result.gp(), 1, trap.frozen());
++      __ emit_cond_jump(kEqual, trap.label(), kI32, result.gp(), no_reg,
++                        trap.frozen());
++    }
++    CallBuiltin(Builtin::kWasmDaxFault, MakeSig::Returns(kRef), {},
++                decoder->position());
++    __ bind(&done);
+   }
+ 
+   void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
+@@ -7137,10 +7253,17 @@ class LiftoffCompiler {
+                        src,
+                        size},
+                       ExternalReference::wasm_memory_copy());
+-    OolTrapLabel trap =
+-        AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
+-    __ emit_cond_jump(kEqual, trap.label(), kI32, result.gp(), no_reg,
+-                      trap.frozen());
++    Label done;
++    {
++      OolTrapLabel trap =
++          AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
++      __ emit_i32_cond_jumpi(kEqual, &done, result.gp(), 1, trap.frozen());
++      __ emit_cond_jump(kEqual, trap.label(), kI32, result.gp(), no_reg,
++                        trap.frozen());
++    }
++    CallBuiltin(Builtin::kWasmDaxFault, MakeSig::Returns(kRef), {},
++                decoder->position());
++    __ bind(&done);
+   }
+ 
+   void MemoryFill(FullDecoder* decoder, const MemoryIndexImmediate& imm,
+@@ -7180,10 +7303,17 @@ class LiftoffCompiler {
+                        value,
+                        size},
+                       ExternalReference::wasm_memory_fill());
+-    OolTrapLabel trap =
+-        AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
+-    __ emit_cond_jump(kEqual, trap.label(), kI32, result.gp(), no_reg,
+-                      trap.frozen());
++    Label done;
++    {
++      OolTrapLabel trap =
++          AddOutOfLineTrap(decoder, Builtin::kThrowWasmTrapMemOutOfBounds);
++      __ emit_i32_cond_jumpi(kEqual, &done, result.gp(), 1, trap.frozen());
++      __ emit_cond_jump(kEqual, trap.label(), kI32, result.gp(), no_reg,
++                        trap.frozen());
++    }
++    CallBuiltin(Builtin::kWasmDaxFault, MakeSig::Returns(kRef), {},
++                decoder->position());
++    __ bind(&done);
+   }
+ 
+   void LoadSmi(LiftoffRegister reg, int value) {
+diff --git a/src/wasm/turboshaft-graph-interface.cc b/src/wasm/turboshaft-graph-interface.cc
+index 476d13c7..bf788565 100644
+--- a/src/wasm/turboshaft-graph-interface.cc
++++ b/src/wasm/turboshaft-graph-interface.cc
+@@ -1253,9 +1253,9 @@ class TurboshaftGraphBuildingInterface
+         MemoryRepresentation::FromMachineType(type.mem_type());
+ 
+     auto [final_index, strategy] =
+-        BoundsCheckMem(imm.memory, repr, index.op, imm.offset,
++        BoundsCheckMem(decoder, imm.memory, repr, index.op, imm.offset,
+                        compiler::EnforceBoundsCheck::kCanOmitBoundsCheck,
+-                       compiler::AlignmentCheck::kNo);
++                       compiler::AlignmentCheck::kNo, false);
+ 
+     V<WordPtr> mem_start = MemStart(imm.mem_index);
+ 
+@@ -1301,9 +1301,9 @@ class TurboshaftGraphBuildingInterface
+             : MemoryRepresentation::FromMachineType(type.mem_type());
+ 
+     auto [final_index, strategy] =
+-        BoundsCheckMem(imm.memory, repr, index.op, imm.offset,
++        BoundsCheckMem(decoder, imm.memory, repr, index.op, imm.offset,
+                        compiler::EnforceBoundsCheck::kCanOmitBoundsCheck,
+-                       compiler::AlignmentCheck::kNo);
++                       compiler::AlignmentCheck::kNo, false);
+ 
+     compiler::turboshaft::Simd128LoadTransformOp::LoadKind load_kind =
+         GetMemoryAccessKind(repr, strategy);
+@@ -1372,9 +1372,9 @@ class TurboshaftGraphBuildingInterface
+         MemoryRepresentation::FromMachineType(type.mem_type());
+ 
+     auto [final_index, strategy] =
+-        BoundsCheckMem(imm.memory, repr, index.op, imm.offset,
++        BoundsCheckMem(decoder, imm.memory, repr, index.op, imm.offset,
+                        compiler::EnforceBoundsCheck::kCanOmitBoundsCheck,
+-                       compiler::AlignmentCheck::kNo);
++                       compiler::AlignmentCheck::kNo, false);
+     Simd128LaneMemoryOp::Kind kind = GetMemoryAccessKind(repr, strategy);
+ 
+     Simd128LaneMemoryOp::LaneKind lane_kind;
+@@ -1429,8 +1429,9 @@ class TurboshaftGraphBuildingInterface
+             : compiler::EnforceBoundsCheck::kNeedsBoundsCheck;
+ 
+     auto [final_index, strategy] =
+-        BoundsCheckMem(imm.memory, repr, index.op, imm.offset,
+-                       enforce_bounds_check, compiler::AlignmentCheck::kNo);
++        BoundsCheckMem(decoder, imm.memory, repr, index.op, imm.offset,
++                       enforce_bounds_check, compiler::AlignmentCheck::kNo,
++                       true);
+ 
+     V<WordPtr> mem_start = MemStart(imm.mem_index);
+ 
+@@ -1478,8 +1479,9 @@ class TurboshaftGraphBuildingInterface
+             : compiler::EnforceBoundsCheck::kNeedsBoundsCheck;
+ 
+     auto [final_index, strategy] =
+-        BoundsCheckMem(imm.memory, repr, index.op, imm.offset,
+-                       enforce_bounds_check, compiler::AlignmentCheck::kNo);
++        BoundsCheckMem(decoder, imm.memory, repr, index.op, imm.offset,
++                       enforce_bounds_check, compiler::AlignmentCheck::kNo,
++                       true);
+     Simd128LaneMemoryOp::Kind kind = GetMemoryAccessKind(repr, strategy);
+ 
+     Simd128LaneMemoryOp::LaneKind lane_kind;
+@@ -1518,8 +1520,22 @@ class TurboshaftGraphBuildingInterface
+ 
+   void CurrentMemoryPages(FullDecoder* decoder, const MemoryIndexImmediate& imm,
+                           Value* result) {
++    V<WordPtr> mem_size = MemSize(imm.index);
++    if (imm.index == 0 && imm.memory->is_memory64()) {
++      V<WordPtr> dax_total = __ Load(
++          trusted_instance_data(false),
++          LoadOp::Kind::TaggedBase().NotLoadEliminable(),
++          MemoryRepresentation::UintPtr(),
++          WasmTrustedInstanceData::kDaxTotalSizeOffset);
++      mem_size = __ Select(
++          __ WordPtrEqual(dax_total, 0), mem_size, dax_total,
++          RegisterRepresentation::WordPtr(), BranchHint::kNone,
++          SupportedOperations::word64_select()
++              ? compiler::turboshaft::SelectOp::Implementation::kCMove
++              : compiler::turboshaft::SelectOp::Implementation::kBranch);
++    }
+     V<WordPtr> result_wordptr =
+-        __ WordPtrShiftRightArithmetic(MemSize(imm.index), kWasmPageSizeLog2);
++        __ WordPtrShiftRightArithmetic(mem_size, kWasmPageSizeLog2);
+     // In the 32-bit case, truncation happens implicitly.
+     if (imm.memory->is_memory64()) {
+       result->op = __ ChangeIntPtrToInt64(result_wordptr);
+@@ -3873,9 +3889,9 @@ class TurboshaftGraphBuildingInterface
+     V<WordPtr> converted_index;
+     compiler::BoundsCheckResult bounds_check_result;
+     std::tie(converted_index, bounds_check_result) = BoundsCheckMem(
+-        imm.memory, MemoryRepresentation::Int32(), index, imm.offset,
++        decoder, imm.memory, MemoryRepresentation::Int32(), index, imm.offset,
+         compiler::EnforceBoundsCheck::kNeedsBoundsCheck,
+-        compiler::AlignmentCheck::kYes);
++        compiler::AlignmentCheck::kYes, false);
+ 
+     OpIndex effective_offset = __ WordPtrAdd(converted_index, imm.offset);
+     OpIndex addr = __ WordPtrAdd(MemStart(imm.mem_index), effective_offset);
+@@ -3893,11 +3909,11 @@ class TurboshaftGraphBuildingInterface
+     V<WordPtr> converted_index;
+     compiler::BoundsCheckResult bounds_check_result;
+     std::tie(converted_index, bounds_check_result) = BoundsCheckMem(
+-        imm.memory,
++        decoder, imm.memory,
+         opcode == kExprI32AtomicWait ? MemoryRepresentation::Int32()
+                                      : MemoryRepresentation::Int64(),
+         index, imm.offset, compiler::EnforceBoundsCheck::kNeedsBoundsCheck,
+-        compiler::AlignmentCheck::kYes);
++        compiler::AlignmentCheck::kYes, false);
+ 
+     OpIndex effective_offset = __ WordPtrAdd(converted_index, imm.offset);
+     V<BigInt> bigint_timeout = BuildChangeInt64ToBigInt(timeout, kStubMode);
+@@ -4048,9 +4064,11 @@ class TurboshaftGraphBuildingInterface
+     V<WordPtr> index;
+     compiler::BoundsCheckResult bounds_check_result;
+     std::tie(index, bounds_check_result) =
+-        BoundsCheckMem(imm.memory, info.memory_rep, args[0].op, imm.offset,
++        BoundsCheckMem(decoder, imm.memory, info.memory_rep, args[0].op,
++                       imm.offset,
+                        compiler::EnforceBoundsCheck::kCanOmitBoundsCheck,
+-                       compiler::AlignmentCheck::kYes);
++                       compiler::AlignmentCheck::kYes,
++                       info.op_type != kLoad);
+     // MemoryAccessKind::kUnaligned is impossible due to explicit aligment
+     // check.
+     MemoryAccessKind access_kind =
+@@ -4154,6 +4172,10 @@ class TurboshaftGraphBuildingInterface
+                __ Word32Constant(imm.memory.index), dst_uintptr, src.op,
+                __ Word32Constant(imm.data_segment.index), size.op});
+     __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
++    IF (UNLIKELY(__ Word32Equal(result, 2))) {
++      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
++                                                                       {});
++    }
+   }
+ 
+   void MemCopyBoundsCheck(const WasmMemory* dst_memory,
+@@ -4274,6 +4296,7 @@ class TurboshaftGraphBuildingInterface
+ #ifdef V8_TARGET_ARCH_64_BIT
+     DCHECK_IMPLIES(!size.op.valid(), __ generating_unreachable_operations());
+     if ((v8_flags.wasm_bulkmem_inlining) &&
++        !dst_memory->is_memory64() && !src_memory->is_memory64() &&
+         !__ generating_unreachable_operations()) {
+       static constexpr uint32_t kMaxInlineBytes = 112;
+       if (SupportedOperations::HasFullUnalignedSupport()) {
+@@ -4289,7 +4312,8 @@ class TurboshaftGraphBuildingInterface
+ #endif  // V8_TARGET_ARCH_64_BIT
+ 
+ #if V8_TARGET_ARCH_ARM64
+-    if (CpuFeatures::IsSupported(MOPS)) {
++    if (CpuFeatures::IsSupported(MOPS) && !dst_memory->is_memory64() &&
++        !src_memory->is_memory64()) {
+       MemCopyBoundsCheck(dst_memory, src_memory, dst_offset, src_offset,
+                          size_op);
+       // Calculate the effective addresses of src and dst.
+@@ -4314,6 +4338,10 @@ class TurboshaftGraphBuildingInterface
+                __ Word32Constant(imm.memory_src.index), dst_offset, src_offset,
+                size_op});
+     __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
++    IF (UNLIKELY(__ Word32Equal(result, 2))) {
++      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
++                                                                       {});
++    }
+   }
+ 
+   void MemFillBoundsCheck(const WasmMemory* memory, V<WordPtr> offset,
+@@ -4393,7 +4421,7 @@ class TurboshaftGraphBuildingInterface
+     V<WordPtr> size_op = MemoryAddressToUintPtrOrOOBTrap(address_type, size.op);
+ 
+     DCHECK_IMPLIES(!size.op.valid(), __ generating_unreachable_operations());
+-    if ((v8_flags.wasm_bulkmem_inlining) &&
++    if ((v8_flags.wasm_bulkmem_inlining) && !imm.memory->is_memory64() &&
+         !__ generating_unreachable_operations()) {
+       static constexpr uint32_t kMaxInlineBytes = 144;
+       if (SupportedOperations::HasFullUnalignedSupport()) {
+@@ -4408,7 +4436,7 @@ class TurboshaftGraphBuildingInterface
+     }
+ 
+ #if V8_TARGET_ARCH_ARM64
+-    if (CpuFeatures::IsSupported(MOPS)) {
++    if (CpuFeatures::IsSupported(MOPS) && !imm.memory->is_memory64()) {
+       const WasmMemory* memory = imm.memory;
+       MemFillBoundsCheck(memory, dst_offset, size_op);
+       // Calculate the effective address of dst.
+@@ -4430,6 +4458,10 @@ class TurboshaftGraphBuildingInterface
+                __ Word32Constant(imm.index), dst_offset, value.op, size_op});
+ 
+     __ TrapIfNot(result, TrapId::kTrapMemOutOfBounds);
++    IF (UNLIKELY(__ Word32Equal(result, 2))) {
++      CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmDaxFault>(decoder,
++                                                                       {});
++    }
+   }
+ 
+   void DataDrop(FullDecoder* decoder, const IndexImmediate& imm) {
+@@ -5974,6 +6006,7 @@ class TurboshaftGraphBuildingInterface
+         memory_can_move_ = mem.bounds_checks != kTrapHandler &&
+                            memory_can_grow_ && !mem.is_shared;
+         memory_is_shared_ = mem.is_shared;
++        memory_is_memory64_ = mem.is_memory64();
+         if (memory_size_cached_) {
+           mem_size_ = LoadMemSize();
+         }
+@@ -5985,7 +6018,9 @@ class TurboshaftGraphBuildingInterface
+     // from Turbofan.
+     void ReloadCachedMemory() {
+       if (memory_can_move()) mem_start_ = LoadMemStart();
+-      if (memory_can_grow_ && memory_size_cached_) mem_size_ = LoadMemSize();
++      if ((memory_can_grow_ || memory_is_memory64_) && memory_size_cached_) {
++        mem_size_ = LoadMemSize();
++      }
+     }
+ 
+     V<WasmTrustedInstanceData> trusted_instance_data() { return trusted_data_; }
+@@ -6023,7 +6058,7 @@ class TurboshaftGraphBuildingInterface
+         // can be modified by another thread.
+         kind = kind.NotLoadEliminable();
+       }
+-      if (!memory_can_grow_) kind = kind.Immutable();
++      if (!memory_can_grow_ && !memory_is_memory64_) kind = kind.Immutable();
+       return __ Load(trusted_data_, kind, MemoryRepresentation::UintPtr(),
+                      WasmTrustedInstanceData::kMemory0SizeOffset);
+     }
+@@ -6045,6 +6080,7 @@ class TurboshaftGraphBuildingInterface
+     // Other fields for internal usage.
+     Assembler& asm_;
+     bool memory_is_shared_{false};
++    bool memory_is_memory64_{false};
+     bool memory_can_grow_{false};
+     bool memory_can_move_{false};
+     bool memory_size_cached_{false};
+@@ -7555,9 +7591,10 @@ class TurboshaftGraphBuildingInterface
+   }
+ 
+   std::pair<V<WordPtr>, compiler::BoundsCheckResult> BoundsCheckMem(
+-      const wasm::WasmMemory* memory, MemoryRepresentation repr, OpIndex index,
+-      uintptr_t offset, compiler::EnforceBoundsCheck enforce_bounds_check,
+-      compiler::AlignmentCheck alignment_check) {
++      FullDecoder* decoder, const wasm::WasmMemory* memory,
++      MemoryRepresentation repr, OpIndex index, uintptr_t offset,
++      compiler::EnforceBoundsCheck enforce_bounds_check,
++      compiler::AlignmentCheck alignment_check, bool is_write = false) {
+     // The function body decoder already validated that the access is not
+     // statically OOB.
+     DCHECK(base::IsInBounds(offset, static_cast<uintptr_t>(repr.SizeInBytes()),
+@@ -7616,8 +7653,10 @@ class TurboshaftGraphBuildingInterface
+     DCHECK_LT(end_offset, memory->max_memory_size);
+ 
+     // The index can be invalid if we are generating unreachable operations.
+-    if (end_offset <= memory->min_memory_size && index.valid() &&
+-        __ output_graph().Get(index).Is<ConstantOp>()) {
++    // Never omit memory64 bounds checks based on min_memory_size because
++    // attaching a DAX window lowers memory0_size to ram_limit (< min_memory_size).
++    if (!memory->is_memory64() && end_offset <= memory->min_memory_size &&
++        index.valid() && __ output_graph().Get(index).Is<ConstantOp>()) {
+       ConstantOp& constant_index_op =
+           __ output_graph().Get(index).Cast<ConstantOp>();
+       uintptr_t constant_index = memory->is_memory64()
+@@ -7649,6 +7688,33 @@ class TurboshaftGraphBuildingInterface
+ #endif  // V8_TRAP_HANDLER_SUPPORTED
+ 
+     V<WordPtr> memory_size = MemSize(memory->index);
++    if (memory->is_memory64() && kSystemPointerSize == kInt64Size) {
++      if (__ generating_unreachable_operations()) {
++        return {converted_index,
++                compiler::BoundsCheckResult::kDynamicallyChecked};
++      }
++      V<WordPtr> effective_size;
++      if (end_offset == 0) {
++        effective_size = memory_size;
++      } else {
++        V<WordPtr> sub = __ WordPtrSub(memory_size, end_offset);
++        effective_size = __ Select(
++            __ UintPtrLessThan(__ UintPtrConstant(end_offset), memory_size),
++            sub, __ UintPtrConstant(0), RegisterRepresentation::WordPtr(),
++            BranchHint::kTrue,
++            SupportedOperations::word64_select()
++                ? compiler::turboshaft::SelectOp::Implementation::kCMove
++                : compiler::turboshaft::SelectOp::Implementation::kBranch);
++      }
++      uint32_t size_and_flags =
++          (static_cast<uint32_t>(repr.SizeInBytes()) << 1) |
++          (is_write ? 1u : 0u);
++      __ WasmDaxBoundsCheck(converted_index, effective_size, memory->index,
++                            offset, size_and_flags);
++      return {converted_index,
++              compiler::BoundsCheckResult::kDynamicallyChecked};
++    }
++
+     if (end_offset > memory->min_memory_size) {
+       // The end offset is larger than the smallest memory.
+       // Dynamically check the end offset against the dynamic memory size.
+diff --git a/src/wasm/wasm-builtin-list.h b/src/wasm/wasm-builtin-list.h
+index 95970025..7eb8191d 100644
+--- a/src/wasm/wasm-builtin-list.h
++++ b/src/wasm/wasm-builtin-list.h
+@@ -39,6 +39,8 @@ namespace v8::internal::wasm {
+   V(WasmRefFunc)                                                               \
+   V(WasmInternalFunctionCreateExternal)                                        \
+   V(WasmMemoryGrow)                                                            \
++  V(WasmDaxCheck)                                                              \
++  V(WasmDaxFault)                                                              \
+   V(WasmTableInit)                                                             \
+   V(WasmTableCopy)                                                             \
+   V(WasmTableFill)                                                             \
+diff --git a/src/wasm/wasm-external-refs.cc b/src/wasm/wasm-external-refs.cc
+index eb98d61d..0195e921 100644
+--- a/src/wasm/wasm-external-refs.cc
++++ b/src/wasm/wasm-external-refs.cc
+@@ -719,8 +719,114 @@ V ReadAndIncrementOffset(Address data, size_t* offset) {
+ 
+ constexpr int32_t kSuccess = 1;
+ constexpr int32_t kOutOfBounds = 0;
++constexpr int32_t kDaxNeedJsBulk = 2;
++
++constexpr int32_t kDaxFastOk = 0;
++constexpr int32_t kDaxFastOob = 1;
++constexpr int32_t kDaxFastNeedJs = 2;
++
++size_t EffectiveMemorySize(Tagged<WasmTrustedInstanceData> trusted_data,
++                           uint32_t mem_index) {
++  if (mem_index == 0) {
++    size_t dax_total = trusted_data->dax_total_size();
++    if (dax_total != 0) return dax_total;
++  }
++  return trusted_data->memory_size(mem_index);
++}
++
++int32_t CheckDaxRangeFast(WasmDaxState* dax, uint64_t addr, uint64_t size,
++                          bool is_write) {
++  if (size == 0) return kDaxFastOk;
++  uint64_t end = 0;
++  if (__builtin_add_overflow(addr, size, &end)) return kDaxFastOob;
++  if (end <= dax->ram_limit) return kDaxFastOk;
++  if (end > dax->dax_total_size) return kDaxFastOob;
++  if (!dax->state_table) return kDaxFastOob;
++
++  uint64_t start = std::max(addr, dax->ram_limit);
++  uint64_t first_pfn = (start - dax->ram_limit) >> 12;
++  uint64_t last_pfn = (end - 1 - dax->ram_limit) >> 12;
++  if (last_pfn >= dax->state_table_len) return kDaxFastOob;
++
++  const uint8_t min_needed = is_write ? 2 : 1;
++  for (uint64_t pfn = first_pfn; pfn <= last_pfn; ++pfn) {
++    uint8_t state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
++    if (state >= min_needed) continue;
++
++    if (state == 0) {
++      if (dax->fault_cb != nullptr) {
++        dax->fault_cb(dax->fault_ctx, pfn << 12, 4096, is_write);
++        state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
++        if (state == 0) return kDaxFastOob;
++        if (state >= min_needed) continue;
++      } else if (dax->has_js_on_missing.load(std::memory_order_acquire)) {
++        return kDaxFastNeedJs;
++      } else {
++        return kDaxFastOob;
++      }
++    }
++
++    if (is_write && state == 1) {
++      if (dax->has_js_on_write_protect.load(std::memory_order_acquire)) {
++        return kDaxFastNeedJs;
++      }
++      if (dax->fault_cb != nullptr && !dax->fast_wp_dirty_list) {
++        dax->fault_cb(dax->fault_ctx, pfn << 12, 4096, true);
++        state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
++        if (state == 1) {
++          if (!dax->PromoteCleanToDirty(pfn)) {
++            return kDaxFastOob;
++          }
++        } else if (state < 2) {
++          return kDaxFastOob;
++        }
++      } else {
++        if (!dax->PromoteCleanToDirty(pfn)) {
++          --pfn;
++          continue;
++        }
++      }
++    }
++  }
++  return kDaxFastOk;
++}
+ }  // namespace
+ 
++WasmDaxPendingFault* GetThreadLocalDaxPendingFault() {
++  static thread_local WasmDaxPendingFault pending;
++  return &pending;
++}
++
++int32_t dax_check_wrapper(Address trusted_data_addr, uint32_t mem_index,
++                          uintptr_t index, uintptr_t offset,
++                          uint32_t size_and_flags) {
++  DisallowGarbageCollection no_gc;
++  Tagged<WasmTrustedInstanceData> trusted_data =
++      TrustedCast<WasmTrustedInstanceData>(Tagged<Object>{trusted_data_addr});
++  if (mem_index != 0) return kDaxFastOob;
++  size_t dax_total = trusted_data->dax_total_size();
++  WasmDaxState* dax = trusted_data->dax_config();
++  if (dax_total == 0 || dax == nullptr) return kDaxFastOob;
++
++  uint64_t eff_addr = 0;
++  if (__builtin_add_overflow(static_cast<uint64_t>(index),
++                             static_cast<uint64_t>(offset), &eff_addr)) {
++    return kDaxFastOob;
++  }
++  uint32_t access_size = size_and_flags >> 1;
++  bool is_write = (size_and_flags & 1u) != 0;
++  int32_t rc = CheckDaxRangeFast(dax, eff_addr, access_size, is_write);
++  if (rc == kDaxFastNeedJs) {
++    WasmDaxPendingFault* pending = GetThreadLocalDaxPendingFault();
++    pending->kind = WasmDaxPendingKind::kAccess;
++    pending->mem_index = mem_index;
++    pending->dst = static_cast<uintptr_t>(eff_addr);
++    pending->size = access_size;
++    pending->is_write = is_write;
++  }
++  return rc;
++}
++
+ int32_t memory_init_wrapper(Address trusted_data_addr, uint32_t mem_index,
+                             uintptr_t dst, uint32_t src, uint32_t seg_index,
+                             uint32_t size) {
+@@ -728,12 +834,30 @@ int32_t memory_init_wrapper(Address trusted_data_addr, uint32_t mem_index,
+   Tagged<WasmTrustedInstanceData> trusted_data =
+       TrustedCast<WasmTrustedInstanceData>(Tagged<Object>{trusted_data_addr});
+ 
+-  uint64_t mem_size = trusted_data->memory_size(mem_index);
++  uint64_t mem_size = EffectiveMemorySize(trusted_data, mem_index);
+   if (!base::IsInBounds<uint64_t>(dst, size, mem_size)) return kOutOfBounds;
+ 
+   uint32_t seg_size = trusted_data->data_segment_sizes()->get(seg_index);
+   if (!base::IsInBounds<uint32_t>(src, size, seg_size)) return kOutOfBounds;
+ 
++  if (mem_index == 0 && size > 0) {
++    WasmDaxState* dax = trusted_data->dax_config();
++    if (dax != nullptr && trusted_data->dax_total_size() != 0) {
++      int32_t rc = CheckDaxRangeFast(dax, dst, size, true);
++      if (rc == kDaxFastOob) return kOutOfBounds;
++      if (rc == kDaxFastNeedJs) {
++        WasmDaxPendingFault* pending = GetThreadLocalDaxPendingFault();
++        pending->kind = WasmDaxPendingKind::kMemoryInit;
++        pending->mem_index = mem_index;
++        pending->dst = dst;
++        pending->src = src;
++        pending->seg_index = seg_index;
++        pending->size = size;
++        return kDaxNeedJsBulk;
++      }
++    }
++  }
++
+   uint8_t* seg_start = reinterpret_cast<uint8_t*>(
+       trusted_data->data_segment_starts()->get(seg_index));
+   std::memcpy(EffectiveAddress(trusted_data, mem_index, dst), seg_start + src,
+@@ -748,12 +872,46 @@ int32_t memory_copy_wrapper(Address trusted_data_addr, uint32_t dst_mem_index,
+   Tagged<WasmTrustedInstanceData> trusted_data =
+       TrustedCast<WasmTrustedInstanceData>(Tagged<Object>{trusted_data_addr});
+ 
+-  size_t dst_mem_size = trusted_data->memory_size(dst_mem_index);
+-  size_t src_mem_size = trusted_data->memory_size(src_mem_index);
++  size_t dst_mem_size = EffectiveMemorySize(trusted_data, dst_mem_index);
++  size_t src_mem_size = EffectiveMemorySize(trusted_data, src_mem_index);
+   static_assert(std::is_same_v<size_t, uintptr_t>);
+   if (!base::IsInBounds<size_t>(dst, size, dst_mem_size)) return kOutOfBounds;
+   if (!base::IsInBounds<size_t>(src, size, src_mem_size)) return kOutOfBounds;
+ 
++  if (size > 0) {
++    WasmDaxState* dax = trusted_data->dax_config();
++    if (dax != nullptr && trusted_data->dax_total_size() != 0) {
++      if (src_mem_index == 0) {
++        int32_t rc = CheckDaxRangeFast(dax, src, size, false);
++        if (rc == kDaxFastOob) return kOutOfBounds;
++        if (rc == kDaxFastNeedJs) {
++          WasmDaxPendingFault* pending = GetThreadLocalDaxPendingFault();
++          pending->kind = WasmDaxPendingKind::kMemoryCopy;
++          pending->mem_index = dst_mem_index;
++          pending->src_mem_index = src_mem_index;
++          pending->dst = dst;
++          pending->src = src;
++          pending->size = size;
++          return kDaxNeedJsBulk;
++        }
++      }
++      if (dst_mem_index == 0) {
++        int32_t rc = CheckDaxRangeFast(dax, dst, size, true);
++        if (rc == kDaxFastOob) return kOutOfBounds;
++        if (rc == kDaxFastNeedJs) {
++          WasmDaxPendingFault* pending = GetThreadLocalDaxPendingFault();
++          pending->kind = WasmDaxPendingKind::kMemoryCopy;
++          pending->mem_index = dst_mem_index;
++          pending->src_mem_index = src_mem_index;
++          pending->dst = dst;
++          pending->src = src;
++          pending->size = size;
++          return kDaxNeedJsBulk;
++        }
++      }
++    }
++  }
++
+   // Use std::memmove, because the ranges can overlap.
+   std::memmove(EffectiveAddress(trusted_data, dst_mem_index, dst),
+                EffectiveAddress(trusted_data, src_mem_index, src), size);
+@@ -767,9 +925,26 @@ int32_t memory_fill_wrapper(Address trusted_data_addr, uint32_t mem_index,
+   Tagged<WasmTrustedInstanceData> trusted_data =
+       TrustedCast<WasmTrustedInstanceData>(Tagged<Object>{trusted_data_addr});
+ 
+-  uint64_t mem_size = trusted_data->memory_size(mem_index);
++  uint64_t mem_size = EffectiveMemorySize(trusted_data, mem_index);
+   if (!base::IsInBounds<uint64_t>(dst, size, mem_size)) return kOutOfBounds;
+ 
++  if (mem_index == 0 && size > 0) {
++    WasmDaxState* dax = trusted_data->dax_config();
++    if (dax != nullptr && trusted_data->dax_total_size() != 0) {
++      int32_t rc = CheckDaxRangeFast(dax, dst, size, true);
++      if (rc == kDaxFastOob) return kOutOfBounds;
++      if (rc == kDaxFastNeedJs) {
++        WasmDaxPendingFault* pending = GetThreadLocalDaxPendingFault();
++        pending->kind = WasmDaxPendingKind::kMemoryFill;
++        pending->mem_index = mem_index;
++        pending->dst = dst;
++        pending->fill_value = value;
++        pending->size = size;
++        return kDaxNeedJsBulk;
++      }
++    }
++  }
++
+   std::memset(EffectiveAddress(trusted_data, mem_index, dst), value, size);
+   return kSuccess;
+ }
+diff --git a/src/wasm/wasm-external-refs.h b/src/wasm/wasm-external-refs.h
+index bc019099..26bb9aad 100644
+--- a/src/wasm/wasm-external-refs.h
++++ b/src/wasm/wasm-external-refs.h
+@@ -160,6 +160,7 @@ V8_EXPORT_PRIVATE void f16x8_qfms_wrapper(Address data);
+ 
+ // The return type is {int32_t} instead of {bool} to enforce the compiler to
+ // zero-extend the result in the return register.
++// Returns 1 = success, 0 = OOB, 2 = needs JS DAX callback (Runtime_WasmDaxFault).
+ int32_t memory_init_wrapper(Address instance_addr, uint32_t mem_index,
+                             uintptr_t dst, uint32_t src, uint32_t seg_index,
+                             uint32_t size);
+@@ -175,6 +176,34 @@ int32_t memory_copy_wrapper(Address instance_addr, uint32_t dst_mem_index,
+ int32_t memory_fill_wrapper(Address instance_addr, uint32_t mem_index,
+                             uintptr_t dst, uint8_t value, uintptr_t size);
+ 
++enum class WasmDaxPendingKind : uint8_t {
++  kNone = 0,
++  kAccess = 1,
++  kMemoryInit = 2,
++  kMemoryCopy = 3,
++  kMemoryFill = 4,
++};
++
++struct WasmDaxPendingFault {
++  WasmDaxPendingKind kind = WasmDaxPendingKind::kNone;
++  uint32_t mem_index = 0;
++  uint32_t src_mem_index = 0;
++  uintptr_t dst = 0;
++  uintptr_t src = 0;
++  uintptr_t size = 0;
++  uint32_t seg_index = 0;
++  uint8_t fill_value = 0;
++  bool is_write = false;
++};
++
++V8_EXPORT_PRIVATE WasmDaxPendingFault* GetThreadLocalDaxPendingFault();
++
++// Out-of-line DAX bounds/state-table check for memory64 accesses.
++// Returns 0 = OK, 1 = OOB, 2 = needs JS callback (Runtime_WasmDaxFault).
++int32_t dax_check_wrapper(Address trusted_data_addr, uint32_t mem_index,
++                          uintptr_t index, uintptr_t offset,
++                          uint32_t size_and_flags);
++
+ // Assumes copy ranges are in-bounds and length > 0.
+ void array_copy_wrapper(Address raw_dst_array, uint32_t dst_index,
+                         Address raw_src_array, uint32_t src_index,
+diff --git a/src/wasm/wasm-limits.h b/src/wasm/wasm-limits.h
+index aa38c266..0b155674 100644
+--- a/src/wasm/wasm-limits.h
++++ b/src/wasm/wasm-limits.h
+@@ -23,7 +23,11 @@ namespace v8::internal::wasm {
+ // The spec limits are defined in
+ // https://webassembly.github.io/spec/js-api/index.html#limits.
+ constexpr size_t kSpecMaxMemory32Pages = 65'536;  // 4GB
++#if V8_ENABLE_SANDBOX
+ constexpr size_t kSpecMaxMemory64Pages = 262'144;  // 16GB
++#else
++constexpr size_t kSpecMaxMemory64Pages = 16'777'216;  // 1 TiB
++#endif
+ 
+ // The following limits are imposed by V8 on WebAssembly modules.
+ // The limits are agreed upon with other engines for consistency.
+@@ -44,7 +48,7 @@ constexpr size_t kV8MaxWasmMemory32Pages = kSystemPointerSize == 4
+                                                : 65'536;  // = 4 GiB
+ constexpr size_t kV8MaxWasmMemory64Pages = kSystemPointerSize == 4
+                                                ? 32'767    // = 2 GiB - 64Kib
+-                                               : 262'144;  // = 16 GiB
++                                               : kSpecMaxMemory64Pages;
+ constexpr size_t kV8MaxWasmModuleSize = 1024 * 1024 * 1024;  // = 1 GiB
+ constexpr size_t kV8MaxWasmFunctionSize = 7'654'321;
+ constexpr size_t kV8MaxWasmFunctionLocals = 50'000;
+diff --git a/src/wasm/wasm-objects-inl.h b/src/wasm/wasm-objects-inl.h
+index 103afacb..b5eb8a57 100644
+--- a/src/wasm/wasm-objects-inl.h
++++ b/src/wasm/wasm-objects-inl.h
+@@ -201,6 +201,12 @@ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, hook_on_function_call_address,
+                     Address, kHookOnFunctionCallAddressOffset)
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, tiering_budget_array,
+                     std::atomic<uint32_t>*, kTieringBudgetArrayOffset)
++PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, dax_total_size, size_t,
++                    kDaxTotalSizeOffset)
++PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, dax_state_table, uint8_t*,
++                    kDaxStateTableOffset)
++PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, dax_config, WasmDaxState*,
++                    kDaxConfigOffset)
+ PROTECTED_POINTER_ACCESSORS(WasmTrustedInstanceData, memory_bases_and_sizes,
+                             TrustedFixedAddressArray,
+                             kProtectedMemoryBasesAndSizesOffset)
+diff --git a/src/wasm/wasm-objects.cc b/src/wasm/wasm-objects.cc
+index e932a8bf..8e90a424 100644
+--- a/src/wasm/wasm-objects.cc
++++ b/src/wasm/wasm-objects.cc
+@@ -855,7 +855,23 @@ void SetInstanceMemory(Tagged<WasmTrustedInstanceData> trusted_instance_data,
+   // corruption primitive could have modified it since then.
+   SBXCHECK_GE(byte_length, memory.min_memory_size);
+ 
+-  trusted_instance_data->SetRawMemory(memory_index, base_address, byte_length);
++  if (memory_index == 0 && is_wasm_module) {
++    std::shared_ptr<WasmDaxState> dax = backing_store->dax_state();
++    if (dax && dax->dax_total_size > 0) {
++      trusted_instance_data->SetRawMemory(0, base_address, dax->ram_limit);
++      trusted_instance_data->set_dax_total_size(dax->dax_total_size);
++      trusted_instance_data->set_dax_state_table(dax->state_table);
++      trusted_instance_data->set_dax_config(dax.get());
++    } else {
++      trusted_instance_data->SetRawMemory(0, base_address, byte_length);
++      trusted_instance_data->set_dax_total_size(0);
++      trusted_instance_data->set_dax_state_table(nullptr);
++      trusted_instance_data->set_dax_config(nullptr);
++    }
++  } else {
++    trusted_instance_data->SetRawMemory(memory_index, base_address,
++                                        byte_length);
++  }
+ 
+ #if V8_ENABLE_DRUMBRAKE
+   if (v8_flags.wasm_jitless &&
+@@ -954,8 +970,12 @@ MaybeDirectHandle<WasmMemoryObject> WasmMemoryObject::New(
+     heuristic_maximum = initial;
+   }
+ #else
++  int default_unbounded_max =
++      address_type == wasm::AddressType::kI64
++          ? std::max(initial, std::min(engine_maximum, 262'144))
++          : engine_maximum;
+   int heuristic_maximum =
+-      has_maximum ? std::min(engine_maximum, maximum) : engine_maximum;
++      has_maximum ? std::min(engine_maximum, maximum) : default_unbounded_max;
+ #endif
+ 
+   std::unique_ptr<BackingStore> backing_store =
+@@ -975,6 +995,31 @@ MaybeDirectHandle<WasmMemoryObject> WasmMemoryObject::New(
+   return New(isolate, buffer, maximum, address_type);
+ }
+ 
++MaybeDirectHandle<WasmMemoryObject> WasmMemoryObject::NewExternalMemory64(
++    Isolate* isolate, void* data, size_t byte_length, size_t max_byte_length,
++    SharedFlag shared, v8::BackingStore::DeleterCallback deleter,
++    void* deleter_data) {
++  if (!data || byte_length == 0 || byte_length % wasm::kWasmPageSize != 0 ||
++      max_byte_length < byte_length ||
++      max_byte_length % wasm::kWasmPageSize != 0) {
++    return {};
++  }
++  size_t max_pages = max_byte_length / wasm::kWasmPageSize;
++  if (max_pages > wasm::max_mem64_pages()) return {};
++
++  std::unique_ptr<BackingStore> backing_store = BackingStore::WrapWasmMemory64(
++      data, byte_length, max_byte_length, deleter, deleter_data, shared);
++  if (!backing_store) return {};
++
++  DirectHandle<JSArrayBuffer> buffer =
++      shared == SharedFlag::kShared
++          ? isolate->factory()->NewJSSharedArrayBuffer(std::move(backing_store))
++          : isolate->factory()->NewJSArrayBuffer(std::move(backing_store));
++
++  return New(isolate, buffer, static_cast<int>(max_pages),
++             wasm::AddressType::kI64);
++}
++
+ void WasmMemoryObject::UseInInstance(
+     Isolate* isolate, DirectHandle<WasmMemoryObject> memory,
+     DirectHandle<WasmTrustedInstanceData> trusted_instance_data,
+@@ -1183,7 +1228,8 @@ int32_t WasmMemoryObject::Grow(Isolate* isolate,
+ 
+   const bool must_grow_in_place =
+       old_buffer->is_shared() || backing_store->has_guard_regions() ||
+-      backing_store->is_resizable_by_js() || pages == 0;
++      backing_store->is_resizable_by_js() || backing_store->has_dax() ||
++      pages == 0;
+   const bool try_grow_in_place =
+       must_grow_in_place || !v8_flags.stress_wasm_memory_moving;
+ 
+@@ -1804,6 +1850,9 @@ DirectHandle<WasmTrustedInstanceData> WasmTrustedInstanceData::New(
+     trusted_data->InitDataSegmentArrays(native_module.get());
+     trusted_data->set_memory0_start(empty_backing_store_buffer);
+     trusted_data->set_memory0_size(0);
++    trusted_data->set_dax_total_size(0);
++    trusted_data->set_dax_state_table(nullptr);
++    trusted_data->set_dax_config(nullptr);
+     trusted_data->set_memory_objects(*memory_objects);
+     trusted_data->set_memory_bases_and_sizes(*memory_bases_and_sizes);
+ 
+diff --git a/src/wasm/wasm-objects.h b/src/wasm/wasm-objects.h
+index 1136115d..608513ef 100644
+--- a/src/wasm/wasm-objects.h
++++ b/src/wasm/wasm-objects.h
+@@ -372,6 +372,12 @@ class WasmMemoryObject
+       Isolate* isolate, int initial, int maximum, SharedFlag shared,
+       wasm::AddressType address_type);
+ 
++  V8_EXPORT_PRIVATE static MaybeDirectHandle<WasmMemoryObject>
++  NewExternalMemory64(Isolate* isolate, void* data, size_t byte_length,
++                      size_t max_byte_length, SharedFlag shared,
++                      v8::BackingStore::DeleterCallback deleter,
++                      void* deleter_data);
++
+   // Assign a new (grown) buffer to this memory, also updating the shortcut
+   // fields of all instances that use this memory.
+   void SetNewBuffer(Isolate* isolate, Tagged<JSArrayBuffer> new_buffer);
+@@ -520,6 +526,9 @@ class V8_EXPORT_PRIVATE WasmTrustedInstanceData : public ExposedTrustedObject {
+   DECL_PRIMITIVE_ACCESSORS(jump_table_start, Address)
+   DECL_PRIMITIVE_ACCESSORS(hook_on_function_call_address, Address)
+   DECL_PRIMITIVE_ACCESSORS(tiering_budget_array, std::atomic<uint32_t>*)
++  DECL_PRIMITIVE_ACCESSORS(dax_total_size, size_t)
++  DECL_PRIMITIVE_ACCESSORS(dax_state_table, uint8_t*)
++  DECL_PRIMITIVE_ACCESSORS(dax_config, WasmDaxState*)
+   DECL_PROTECTED_POINTER_ACCESSORS(memory_bases_and_sizes,
+                                    TrustedFixedAddressArray)
+   DECL_ACCESSORS(data_segment_starts, Tagged<FixedAddressArray>)
+@@ -562,6 +571,9 @@ class V8_EXPORT_PRIVATE WasmTrustedInstanceData : public ExposedTrustedObject {
+   /* Continue with system pointer size fields to maintain alignment. */   \
+   V(kHookOnFunctionCallAddressOffset, kSystemPointerSize)                 \
+   V(kTieringBudgetArrayOffset, kSystemPointerSize)                        \
++  V(kDaxTotalSizeOffset, kSizetSize)                                      \
++  V(kDaxStateTableOffset, kSystemPointerSize)                             \
++  V(kDaxConfigOffset, kSystemPointerSize)                                 \
+   /* Less than system pointer size aligned fields are below. */           \
+   V(kProtectedMemoryBasesAndSizesOffset, kTaggedSize)                     \
+   V(kDataSegmentStartsOffset, kTaggedSize)                                \

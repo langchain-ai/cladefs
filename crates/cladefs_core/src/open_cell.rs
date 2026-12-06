@@ -846,7 +846,10 @@ impl OpenCell {
             return Err(Errno::EINVAL.into());
         }
         let cell = self.new_child(tenant).await?;
-        let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+        let child = bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
             Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
         };
@@ -877,7 +880,10 @@ impl OpenCell {
         }
         let cell = self.new_child(tenant).await?;
         let path = parent_dir.as_ref().join(base32_id::Padded(cell.id).to_string());
-        let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+        let child = bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
             Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
         };
@@ -948,7 +954,8 @@ impl OpenCell {
             if !uploader.is_at_version() {
                 return Err(Errno::EINVAL.into());
             }
-            let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+            let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
+            let child = bucket_cell::layout::Child { cell, owner };
             let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
                 Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
             };
@@ -993,7 +1000,10 @@ impl OpenCell {
         // cladefs: the child's owner, which every record of it in object storage names, whoever
         // writes it, so that another fork to its ID, whose owner differs, is told apart
         // (TASK-79.82, TASK-153.9).
-        let child = bucket_cell::layout::Child { cell, owner: rand::random() };
+        let child = bucket_cell::layout::Child {
+            cell,
+            owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+        };
         // cladefs: what is attached to it stays attached to the fork, a restored VM's too; and what
         // is public of it, and what it was forked from.
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
@@ -2005,20 +2015,22 @@ impl OpenCell {
     /// ([`OpenCell::window_mappings`]) are mapped again so as its VM is restored, where a `MAP`
     /// each took a change of their own (TASK-92.14).
     pub async fn map_many(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, false, crate::dax::Private::End).await
+        self.map_many_with(mappings, false, crate::dax::Private::End, false).await
     }
 
-    /// Maps `mappings` while keeping existing private pages in the stage (`Private::Keep`): used
-    /// when lazily populating or refreshing `F_DAX` + `F_DISK` chunk mappings so live dirty or
-    /// clean-private guest pages are never discarded.
+    /// Maps `mappings` atomically while keeping existing private pages in the stage
+    /// (`Private::Keep`): used when lazily populating or refreshing `F_DAX` + `F_DISK` chunk
+    /// mappings so live dirty or clean-private guest pages are never discarded, and a failed
+    /// extent lookup never installs a partial `Zeros` prefix over a live sibling unit on a
+    /// sub-host-page boundary (board 16129).
     pub async fn map_many_keeping_private(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, false, crate::dax::Private::Keep).await
+        self.map_many_with(mappings, false, crate::dax::Private::Keep, true).await
     }
 
     /// cladefs: [`OpenCell::map_many`], warming each mapped extent range in the daemon's
     /// [`ExtentCache`] before installing the mappings (`MAP_MANY_WARM`, board 11681).
     pub async fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, true, crate::dax::Private::End).await
+        self.map_many_with(mappings, true, crate::dax::Private::End, false).await
     }
 
     async fn map_many_with(
@@ -2026,6 +2038,7 @@ impl OpenCell {
         mappings: &[WindowMapping],
         warm: bool,
         private: crate::dax::Private,
+        atomic: bool,
     ) -> Result<()> {
         let start = std::time::Instant::now();
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
@@ -2094,6 +2107,10 @@ impl OpenCell {
                 break;
             }
         }
+        if atomic && failed.is_some() {
+            pieces.clear();
+            piece_extents.clear();
+        }
         // Reconcile any piece promoted while later pieces in the batch were collected/warmed (or
         // right before acquiring `self.dax`), warming promoted default-arena ranges outside the
         // DAX lock so `MAP_MANY_WARM` never installs a cold public extent (hotbed review 410
@@ -2140,9 +2157,12 @@ impl OpenCell {
                         && let Err(errno) = self.held_sealed(extent)
                     {
                         failed = Some((at, errno));
-                        kept = starts[at];
+                        kept = if atomic { 0 } else { starts[at] };
                         break;
                     }
+                }
+                if atomic && failed.is_some() {
+                    kept = 0;
                 }
                 pieces.truncate(kept);
                 piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
@@ -2170,9 +2190,11 @@ impl OpenCell {
                             }
                         }
                     }
-                    match private {
-                        crate::dax::Private::End => dax.map_many(&pieces),
-                        crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                    if !pieces.is_empty() {
+                        match private {
+                            crate::dax::Private::End => dax.map_many(&pieces),
+                            crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                        }
                     }
                     // If any kept piece's source was promoted concurrently after `promoted_to()`
                     // above and after the promoter snapshotted `from.windows()`, rebind
@@ -2223,6 +2245,7 @@ impl OpenCell {
         for (at, mapping) in mappings[..tried].iter().enumerate() {
             let result = match failed {
                 Some((failed, errno)) if failed == at => Err(errno),
+                Some(_) if atomic => continue,
                 _ => Ok(()),
             };
             let is_extent = matches!(mapping.contents, MappingContents::Extent { .. });
@@ -2415,7 +2438,7 @@ impl OpenCell {
         quiescent: bool,
     ) -> Result<u64, Error> {
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
-        let id = rand::random::<u64>().max(1);
+        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
         let version = bucket_cell::layout::NewVersion { id, keep_last };
         admitted.local().commit_version(version, quiescent).await.map_err(|err| match err
             .is::<NotQuiescent>(

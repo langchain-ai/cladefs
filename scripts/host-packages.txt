@@ -3,6 +3,10 @@
 # (scripts/lib/linux-host-setup.sh) run. A word per package; `#` starts a comment.
 
 build-essential pkg-config python3 curl ca-certificates git rsync e2fsprogs sqlite3
+# libarchive, which mke2fs loads to read the tar an ext4 disk import streams it (`mke2fs -d -`, of
+# e2fsprogs 1.47.1 or later, docs/operating-a-host.md): Debian's and Ubuntu's e2fsprogs only suggest
+# it. Its -dev package, named alike across their releases, unlike the library's own.
+libarchive-dev
 # mkfs.xfs, for the guest tests' own kernel XFS, which they make as root (script_run's Loop): a
 # jailed run's are root's (scripts/lib/test-linux-host.sh).
 xfsprogs
@@ -26,6 +30,6 @@ coccinelle
 # mkfs.erofs, which makes the EROFS image a mounted disk's test mounts (crates/cladefs/tests/mounted.rs,
 # board 15893).
 erofs-utils
-# fusermount3, which mounts FUSE filesystems for users other than root, as cladefsd's mount of
-# cells does (TASK-222, TASK-475.2).
+# fusermount3, which mounts FUSE filesystems for users other than root, as cladefsd's FUSE disk
+# files do when it doesn't run as root (crates/cladefsd/src/fuse.rs, board 16153).
 fuse3

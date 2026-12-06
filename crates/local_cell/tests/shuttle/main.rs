@@ -732,23 +732,23 @@ fn failing_during_a_commit() {
 }
 
 /// One run of the cell closing while a commit waits for a write in progress (TASK-83): a writer
-/// begins a write, which it finishes once the cell closed; a committer commits, which waits for
-/// it; and the cell closes meanwhile, after which it may be opened again. The commit fails
-/// then, changing nothing, as all changes of a closed cell do.
+/// begins a write, which it finishes once the cell begins closing; a committer commits, which waits
+/// for it; and the cell closes meanwhile. The closing waits for the commit, which goes on whole
+/// (review 255 #1384): it succeeds, and the cell, closed, holds it durably, as a crash finds.
 fn closing_during_a_commit() {
     block_on(async {
         let dir = MemDir::new();
         let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
         let cell = Arc::new(LocalCell::create(dir.clone(), description, OPTIONS).unwrap());
-        let (begun, closed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (begun, closing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let writer = {
-            let (cell, begun, closed) = (cell.clone(), begun.clone(), closed.clone());
+            let (cell, begun, closing) = (cell.clone(), begun.clone(), closing.clone());
             thread::spawn(move || {
                 block_on(async move {
                     let write = cell.begin_write(extent(1), 0, BLOCK as u64).await.unwrap();
                     write.write(&pattern(1, BLOCK), 0).unwrap();
                     begun.store(true, Ordering::SeqCst);
-                    while !closed.load(Ordering::SeqCst) {
+                    while !closing.load(Ordering::SeqCst) {
                         thread::yield_now();
                     }
                     write.finish();
@@ -773,18 +773,17 @@ fn closing_during_a_commit() {
                     while !cell.holding_writes() {
                         thread::yield_now();
                     }
+                    closing.store(true, Ordering::SeqCst);
                     cell.close().await.unwrap();
-                    closed.store(true, Ordering::SeqCst);
                 })
             })
         };
         writer.join().unwrap();
         closer.join().unwrap();
         let committed = committer.join().unwrap().map_err(|error| error.to_string());
-        assert!(
-            committed == Err(format!("cell {CELL} is closed")),
-            "a commit went on over a cell closed: {committed:?}"
-        );
+        assert!(committed == Ok(()), "a closing cut a commit short: {committed:?}");
+        let epoch = LocalCell::open(dir.crash(0), OPTIONS).unwrap().last_commit().unwrap();
+        assert!(epoch == 1, "a crash after the cell closed recovered commit {epoch} of 1");
     })
 }
 
@@ -1346,6 +1345,7 @@ fn replay() {
             "close_waits_for_writers" => rules.close_waits_for_writers = false,
             "commit_waits_for_writes" => rules.commit_waits_for_writes = false,
             "recheck_after_waiting" => rules.recheck_after_waiting = false,
+            "close_waits_for_commits" => rules.close_waits_for_commits = false,
             "drop_writes_to_freed_extents" => rules.drop_writes_to_freed_extents = false,
             "close_waits_for_flushes" => rules.close_waits_for_flushes = false,
             "close_waits_for_framings" => rules.close_waits_for_framings = false,
@@ -1458,12 +1458,14 @@ fn needs_rechecks_after_waiting_for_failures() {
     fails_without(rules, &["a commit went on over a cell that failed"], failing_during_a_commit);
 }
 
-/// Commits that waited for the writes in progress going on over a cell closed meanwhile, which
-/// it may have been opened again since.
+/// A closing that begins while a commit waits for the writes in progress cuts the commit short:
+/// it fails, saying the cell is closed, though nothing it waited for failed (review 255 #1384).
+/// Closings no longer come between a commit's wait and its recheck, which
+/// `needs_rechecks_after_waiting_for_failures` shows needed of failures.
 #[test]
-fn needs_rechecks_after_waiting_for_closings() {
-    let rules = Rules { recheck_after_waiting: false, ..Rules::ALL };
-    fails_without(rules, &["a commit went on over a cell closed"], closing_during_a_commit);
+fn needs_closes_to_wait_for_commits() {
+    let rules = Rules { close_waits_for_commits: false, ..Rules::ALL };
+    fails_without(rules, &["a closing cut a commit short"], closing_during_a_commit);
 }
 
 /// Writes to extents freed since they began recorded as they finish: the extent holds the

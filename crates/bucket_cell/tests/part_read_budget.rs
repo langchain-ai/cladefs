@@ -24,12 +24,17 @@ use storage_device::ExtentId;
 
 struct CountingAlloc;
 
+// Relaxed in the allocator: a count, no synchronizer. Every thread's allocations count while
+// COUNTING is set; the measuring thread's SeqCst store that opens the window, and its SeqCst
+// load of the total once the window is closed, order it on that thread. Other threads' allocations
+// inside the window count too: the total bounds the measured closure's own from above.
 static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: Delegates directly to `System` while tracking allocation bytes when `COUNTING` is set.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // Relaxed: see COUNTING.
         if COUNTING.load(Ordering::Relaxed) {
             ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         }
@@ -38,6 +43,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // Relaxed: see COUNTING.
         if COUNTING.load(Ordering::Relaxed) {
             ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         }
@@ -51,6 +57,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // Relaxed: see COUNTING.
         if COUNTING.load(Ordering::Relaxed) && new_size > layout.size() {
             ALLOC_BYTES.fetch_add((new_size - layout.size()) as u64, Ordering::Relaxed);
         }

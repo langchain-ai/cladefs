@@ -172,6 +172,45 @@ fn resolve_kms_pin(
     Ok(())
 }
 
+/// cladefs: whether the KMS choice of the bucket at `url`, `bucket`, is settled, as
+/// `format-bucket` and `add-bucket` (its root) take it: formatted to the end (a member's identity,
+/// or a root's and its registry's entry), or begun by a formatting that recorded its pin before it
+/// was cut short (this build writes the registry first, board 16149), whose pin
+/// `bucket_cell::identity::format` keeps. Only then do they skip the KMS-pin requirement (review
+/// 427 #2654/#2655): any other formatting cut short (an older build's, before its registry) is
+/// finished under `require_pin`, so that a retry never publishes an unpinned root. One begun with
+/// no pin is refused where a pin is required (`EINVAL`): hosts may have booted under it already,
+/// and an extent daemon's next cell finishes it as it began (review 675 #4247, #4248).
+#[cfg(not(madsim))]
+fn pin_settled(
+    bucket: &impl bucket_cell::Bucket,
+    url: &str,
+    what: &str,
+    require_pin: bool,
+) -> Result<bool, crate::Error> {
+    use bucket_cell::identity::{self, ROOT};
+    let found = on_buckets(identity::get(bucket))?;
+    let registry = on_buckets(identity::registry(bucket))?;
+    let has_root_entry = registry.as_ref().is_some_and(|r| r.bucket(ROOT).is_some());
+    if found.is_some_and(|id| id.number != ROOT) || (found.is_some() && has_root_entry) {
+        return Ok(true);
+    }
+    let Some(begun) = registry.as_ref().and_then(identity::formatting).filter(|_| found.is_none())
+    else {
+        return Ok(false);
+    };
+    let pinned = begun.details.kms.is_some() || begun.details.master_key_id.is_some();
+    if require_pin && !pinned {
+        let refused = anyhow::anyhow!(
+            "{what}: {url}'s formatting began with no KMS pin (an extent daemon's first cell) and \
+             was cut short, and hosts may have booted under it: refusing to pin it now; an extent \
+             daemon's next cell finishes it as it began"
+        );
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
+    Ok(pinned)
+}
+
 /// cladefs: formats the bucket at `url` (`cladefsctl format-bucket`; `bucket_cell::identity`,
 /// TASK-633.9): unless it was formatted or added, the root of buckets of its own, number 1, its
 /// registry recording it, with `details`. Its identity either way.
@@ -194,24 +233,64 @@ pub fn format_bucket_on(
         .kms_vars()
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
-    // Only skip the KMS-pin requirement when the bucket is already completely formatted: either a
-    // non-root member identity already exists, or the root registry entry already exists. If a
-    // prior `format-bucket` crashed after writing `identity` and before writing `buckets`, we
-    // still enforce `require_pin` so retry cannot publish an unpinned root (review 427 #2655).
-    let existing_id = on_buckets(bucket_cell::identity::get(&*bucket))?;
-    let has_root_entry = on_buckets(bucket_cell::identity::registry(&*bucket))?
-        .is_some_and(|r| r.bucket(bucket_cell::identity::ROOT).is_some());
-    let already_complete =
-        existing_id.is_some_and(|id| id.number != bucket_cell::identity::ROOT) || has_root_entry;
+    let settled = pin_settled(&*bucket, url, "format-bucket", require_pin)?;
     resolve_kms_pin(
         &mut details,
         &vars,
         bucket_cell::identity::ROOT,
         "format-bucket",
-        require_pin && !already_complete,
+        require_pin && !settled,
     )?;
     let details = located(url, details)?;
-    on_buckets(bucket_cell::identity::format(&*bucket, &details))
+    let identity = on_buckets(bucket_cell::identity::format(&*bucket, &details))?;
+    if identity.number == bucket_cell::identity::ROOT {
+        if require_pin && !settled {
+            root_pinned(&*bucket, url, "format-bucket")?;
+        }
+        // If this root already has members (for example after repairing a mismatched root ID in a
+        // multi-bucket registry; board 16303, review 693 #4325), spread the current registry to
+        // every member so stale copies do not keep resolving the old root ID with ESTALE. Runs
+        // unconditionally when members exist so retrying `format-bucket` finishes any interrupted
+        // spread even if the root itself was already repaired.
+        if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))?
+            && registry.buckets.len() > 1
+        {
+            for entry in &registry.buckets {
+                if entry.number == bucket_cell::identity::ROOT {
+                    continue;
+                }
+                if let Some(member_url) = &entry.details.url {
+                    let member = crate::host_cell::bucket_of_on(host, member_url, entry.number)
+                        .map_err(crate::Error::new)?;
+                    on_buckets(bucket_cell::identity::spread_to(&registry, entry, &*member))?;
+                }
+            }
+        }
+    }
+    Ok(identity)
+}
+
+/// cladefs: refuses (`EINVAL`) when the root bucket at `url`, `bucket`, whose KMS pin a command
+/// resolved as unsettled ([`pin_settled`]), records none once it finished it: an extent daemon's
+/// formatting, with no pin, landed its registry after the check, and `identity::format` kept it
+/// (review 682 #4299, review 687 #4307). Said, never reported as the pinned root asked for.
+#[cfg(not(madsim))]
+fn root_pinned(
+    bucket: &impl bucket_cell::Bucket,
+    url: &str,
+    what: &str,
+) -> Result<(), crate::Error> {
+    use bucket_cell::identity::{self, ROOT};
+    let recorded = on_buckets(identity::registry(bucket))?;
+    let entry = recorded.as_ref().and_then(|r| r.bucket(ROOT));
+    if entry.is_none_or(|e| e.details.kms.is_none() && e.details.master_key_id.is_none()) {
+        let refused = anyhow::anyhow!(
+            "{what}: {url} was formatted by an extent daemon's first cell, with no KMS pin, while \
+             this command ran: its root records none"
+        );
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
+    Ok(())
 }
 
 /// cladefs: adds the bucket at `url`, with `details`, to the buckets of the root bucket at
@@ -274,11 +353,11 @@ pub fn add_bucket_on(
     };
     let root = open(root_url, ROOT)?;
     let found = on_buckets(identity::registry(&*root))?;
-    let root_has_entry = found.as_ref().is_some_and(|r| r.bucket(ROOT).is_some());
     let mut root_details = located(root_url, Details::default())?;
-    // Only resolve/require a root KMS pin when `add-bucket` is creating or finishing the root
-    // registry entry; never touch an already-pinned root entry's KMS choice (review 427 #2654/#2655).
-    if !root_has_entry {
+    // Only resolve/require a root KMS pin when `add-bucket` is creating or finishing the root's
+    // formatting; never touch a formatted root entry's KMS choice (review 427 #2654/#2655).
+    let root_settled = pin_settled(&*root, root_url, "add-bucket (root)", require_pin)?;
+    if !root_settled {
         resolve_kms_pin(&mut root_details, &vars, ROOT, "add-bucket (root)", require_pin)?;
     }
     let number = identity::number_for(found.as_ref(), url).map_err(Failure::from)?;
@@ -323,6 +402,11 @@ pub fn add_bucket_on(
             on_buckets(identity::spread_to(&registry, entry, &*open(url, entry.number)?))?;
         }
     }
+    // The member added and spread: the root's missing pin said, if an extent daemon's formatting
+    // finished it under one (review 687 #4307).
+    if require_pin && !root_settled {
+        root_pinned(&*root, root_url, "add-bucket (root)")?;
+    }
     Ok(identity)
 }
 
@@ -356,14 +440,18 @@ pub fn ratchet_bucket(
         on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
     let _ = bucket_cell::Bucket::ratchet(&*bucket).advance(gates);
+    let own = on_buckets(bucket_cell::identity::get(&*bucket))?;
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
         for entry in &registry.buckets {
+            if own.is_some_and(|id| id.number == entry.number) {
+                continue;
+            }
             if let Some(member_url) = &entry.details.url
                 && member_url != url
             {
                 let member = crate::host_cell::bucket_of(member_url, entry.number)
                     .map_err(crate::Error::new)?;
-                on_buckets(bucket_cell::gates::spread(gates, &*member))?;
+                on_buckets(bucket_cell::gates::spread_to(gates, entry, &*member))?;
                 let _ = bucket_cell::Bucket::ratchet(&*member).advance(gates);
             }
         }
@@ -439,6 +527,8 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         Error::Formatted(_) => Some(Errno::EEXIST),
         Error::NotRoot(_) => Some(Errno::EINVAL),
         Error::NoNumbers => Some(Errno::ENOSPC),
+        // cladefs: a bucket to add whose gates are ahead of the root's (board 16149).
+        Error::AheadOfRoot { .. } => Some(Errno::EINVAL),
         // cladefs: a bucket no registry records, or one other than the registry says (TASK-633.3).
         Error::NoBucket(_) => Some(Errno::ENOENT),
         Error::Mismatched { .. } => Some(Errno::ESTALE),
@@ -780,6 +870,8 @@ fn host_bucket_on(host: &crate::Host) -> Result<Arc<RoutedBucket>, String> {
 enum OwnKmsMode {
     Named(String),
     Bucket(Arc<BucketKms<ObjectBucket>>),
+    /// Constructed by `set_kms_on` (`not(madsim)`), `#[cfg(test)]`, and `feature = "tests-kms"`.
+    #[cfg_attr(all(madsim, not(test), not(feature = "tests-kms")), allow(dead_code))]
     Custom,
 }
 
@@ -1289,6 +1381,10 @@ async fn publish_peers_on(
     addresses: Vec<String>,
 ) -> Result<u64, bucket_cell::Error> {
     let (auth, number) = bucket_cell::events::resolve_authority(bucket).await?;
+    // The bucket's `formats` first, as this build writes it before any other object of a bucket
+    // (board 16149): `events` alone in a new bucket, set up before its first daemon, would make
+    // the bucket pass for pre-ratchet to that daemon, pinning storage 1 and refusing disk cells.
+    bucket_cell::gates::ensure_formatted(&*auth).await?;
     let log = bucket_cell::events::publish(
         &*auth,
         bucket_cell::events::Publish::PeersUpdated { bucket: number, addresses },
@@ -5677,13 +5773,14 @@ mod tests {
                 super::publish_peers_on(&routed, vec!["127.0.0.1:9100".into()]).await.unwrap();
             assert_eq!(generation, 1);
 
-            // Expect exactly 2 GETs on `home`: 1 for `identity` (via `resolve_authority`) + 1 for
-            // `events` (inside `events::publish`), never 2 `identity` reads.
+            // Expect exactly 3 GETs on `home`: 1 for `identity` (via `resolve_authority`), 1 for
+            // `formats` (`gates::ensure_formatted`, board 16149) and 1 for `events` (inside
+            // `events::publish`), never 2 `identity` reads.
             let gets_after = home.stats().requests(Request::Get);
             assert_eq!(
                 gets_after - gets_before,
-                2,
-                "publish_peers_on should read identity once plus events once (got {} GETs)",
+                3,
+                "publish_peers_on should read identity, formats and events once each (got {} GETs)",
                 gets_after - gets_before
             );
             let update = bucket_cell::events::Poller::new()
@@ -5803,5 +5900,217 @@ mod tests {
             details: bucket_cell::identity::Details { kms: Some(url_b1), ..Default::default() },
         };
         super::initialize_kms_on(&host, Some(&home_entry)).unwrap();
+    }
+
+    /// Board 16294 (review 662 #4169): `ratchet_bucket` must verify each member bucket's identity
+    /// before spreading updated `formats` gates so a repointed member URL cannot advance an
+    /// unrelated older bucket.
+    #[test]
+    fn ratchet_bucket_refuses_repointed_unrelated_member_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        let member_dir = dir.path().join("member");
+        let old_dir = dir.path().join("unrelated");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let root_url = format!("file://{}", root_dir.display());
+        let member_url = format!("file://{}", member_dir.display());
+
+        let old_gates = formats::Gates {
+            storage: formats::gates::OLDEST_STORAGE,
+            removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
+        };
+        let root_bucket = bucket_cell::object_bucket::ObjectBucket::from_url(&root_url).unwrap();
+        let member_bucket =
+            bucket_cell::object_bucket::ObjectBucket::from_url(&member_url).unwrap();
+        local_cell::upload::block_on(async {
+            bucket_cell::bucket::create(
+                &root_bucket,
+                bucket_cell::layout::FORMATS,
+                old_gates.encode(),
+            )
+            .await
+            .unwrap();
+            let root_details = bucket_cell::identity::Details {
+                url: Some(root_url.clone()),
+                ..Default::default()
+            };
+            let member_details = bucket_cell::identity::Details {
+                url: Some(member_url.clone()),
+                ..Default::default()
+            };
+            bucket_cell::identity::format(&root_bucket, &root_details).await.unwrap();
+            bucket_cell::identity::add(&root_bucket, &root_details, &member_bucket, member_details)
+                .await
+                .unwrap();
+
+            // Prepare an unrelated older bucket and swap it into `member_dir` (repointed URL).
+            let unrelated_url = format!("file://{}", old_dir.display());
+            let unrelated =
+                bucket_cell::object_bucket::ObjectBucket::from_url(&unrelated_url).unwrap();
+            bucket_cell::bucket::create(
+                &unrelated,
+                bucket_cell::layout::FORMATS,
+                old_gates.encode(),
+            )
+            .await
+            .unwrap();
+            bucket_cell::identity::format(&unrelated, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+        })
+        .unwrap();
+
+        let displaced = dir.path().join("member-displaced");
+        std::fs::rename(&member_dir, &displaced).unwrap();
+        std::fs::rename(&old_dir, &member_dir).unwrap();
+
+        let err = super::ratchet_bucket(&root_url, Some(formats::gates::CURRENT_STORAGE), None)
+            .unwrap_err();
+        assert_eq!(
+            err.errno(),
+            Some(crate::Errno::ESTALE),
+            "expected ESTALE for repointed URL: {err:#}"
+        );
+
+        let unrelated_after =
+            bucket_cell::object_bucket::ObjectBucket::from_url(&member_url).unwrap();
+        let gates_after = local_cell::upload::block_on(bucket_cell::gates::get(&unrelated_after))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            gates_after,
+            Some(old_gates),
+            "unrelated bucket at repointed URL must not have its formats ratcheted"
+        );
+    }
+
+    /// Board 16303 (review 693 #4325): `format_bucket_on` must spread a repaired multi-bucket
+    /// root registry to every member bucket (and remain retryable if the root was already repaired
+    /// on an earlier attempt) so a member can resolve the root without ESTALE/Mismatched.
+    #[test]
+    fn format_bucket_repairs_and_spreads_mismatched_root_id_to_members() {
+        use bucket_cell::identity::{self, Details, Entry, Identity, ROOT, Registry};
+        use bucket_cell::object_bucket::{ObjectBucket, Registered};
+        use bucket_cell::{bucket, gates, layout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("root");
+        let member_dir = dir.path().join("member");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&member_dir).unwrap();
+        let root_url = format!("file://{}", root_dir.display());
+        let member_url = format!("file://{}", member_dir.display());
+
+        let root_bucket = ObjectBucket::from_url(&root_url).unwrap();
+        let member_bucket = ObjectBucket::from_url(&member_url).unwrap();
+        let root_id_val = 0x5555u64;
+        let stale_root_id_val = 0x1111u64;
+        let member_id_val = 0x2222u64;
+
+        local_cell::upload::block_on(async {
+            let g = gates::ensure_formatted(&root_bucket).await.unwrap();
+            gates::spread(g, &member_bucket).await.unwrap();
+            let fmt = layout::format_for_storage(g.storage);
+            let root_identity = Identity { format: fmt, number: ROOT, id: root_id_val };
+            let member_identity = Identity { format: fmt, number: 2, id: member_id_val };
+            bucket::create(&root_bucket, layout::IDENTITY, layout::encode(&root_identity))
+                .await
+                .unwrap();
+            bucket::create(&member_bucket, layout::IDENTITY, layout::encode(&member_identity))
+                .await
+                .unwrap();
+            let stale_registry = Registry {
+                format: fmt,
+                version: 2,
+                buckets: vec![
+                    Entry {
+                        number: ROOT,
+                        id: stale_root_id_val,
+                        details: Details { url: Some(root_url.clone()), ..Default::default() },
+                    },
+                    Entry {
+                        number: 2,
+                        id: member_id_val,
+                        details: Details { url: Some(member_url.clone()), ..Default::default() },
+                    },
+                ],
+            };
+            let encoded = layout::encode(&stale_registry);
+            bucket::create(&root_bucket, layout::BUCKETS, encoded.clone()).await.unwrap();
+            bucket::create(&member_bucket, layout::BUCKETS, encoded).await.unwrap();
+
+            // Before repair: member resolving root via its stale registry copy fails Mismatched.
+            let routed = ObjectBucket::from_url(&member_url)
+                .unwrap()
+                .routed(std::sync::Arc::new(Registered::new([])));
+            let err = routed
+                .numbered(ROOT)
+                .await
+                .err()
+                .expect("stale member registry must fail root lookup");
+            assert!(
+                matches!(err, bucket_cell::Error::Mismatched { number: ROOT, found: Some(ROOT) }),
+                "expected Mismatched from stale member registry before repair, got {err:?}"
+            );
+        })
+        .unwrap();
+
+        // Repair root and spread to member via `format_bucket_on`.
+        let host = crate::Host::new();
+        let id = super::format_bucket_on(&host, &root_url, Details::default(), false).unwrap();
+        assert_eq!(id.number, ROOT);
+        assert_eq!(id.id, root_id_val);
+
+        // Verify member received the repaired registry and can now reach ROOT without Mismatched.
+        local_cell::upload::block_on(async {
+            use bucket_cell::Bucket as _;
+
+            let member_reg = identity::registry(&member_bucket).await.unwrap().unwrap();
+            assert_eq!(member_reg.version, 3);
+            assert_eq!(member_reg.bucket(ROOT).unwrap().id, root_id_val);
+            let routed = ObjectBucket::from_url(&member_url)
+                .unwrap()
+                .routed(std::sync::Arc::new(Registered::new([])));
+            let reached_root = routed.numbered(ROOT).await.unwrap();
+            assert_eq!(identity::get(&*reached_root).await.unwrap().unwrap().id, root_id_val);
+
+            // Simulate a member that missed the first spread (still at version 2 with stale root):
+            // retrying `format_bucket_on` when the root is already repaired must still spread it.
+            let stale_again = Registry {
+                format: member_reg.format,
+                version: 2,
+                buckets: vec![
+                    Entry {
+                        number: ROOT,
+                        id: stale_root_id_val,
+                        details: Details { url: Some(root_url.clone()), ..Default::default() },
+                    },
+                    Entry {
+                        number: 2,
+                        id: member_id_val,
+                        details: Details { url: Some(member_url.clone()), ..Default::default() },
+                    },
+                ],
+            };
+            member_bucket
+                .put(
+                    layout::BUCKETS,
+                    layout::encode(&stale_again).into(),
+                    bucket::PutMode::Overwrite,
+                )
+                .await
+                .unwrap();
+        })
+        .unwrap();
+
+        super::format_bucket_on(&host, &root_url, Details::default(), false).unwrap();
+        local_cell::upload::block_on(async {
+            let member_reg = identity::registry(&member_bucket).await.unwrap().unwrap();
+            assert_eq!(member_reg.version, 3);
+            assert_eq!(member_reg.bucket(ROOT).unwrap().id, root_id_val);
+        })
+        .unwrap();
     }
 }

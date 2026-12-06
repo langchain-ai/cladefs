@@ -168,7 +168,7 @@ impl FastWalOpener for UrlFastWalOpener {
         let url = url.to_owned();
         async move {
             let bucket = Arc::new(ObjectBucket::from_url(&url)?);
-            bucket.probed_append(rand::random()).await?;
+            bucket.probed_append(node_local::sim_random_u64().unwrap_or_else(rand::random)).await?;
             Ok(Arc::new(AnyBucket::new(bucket)))
         }
         .boxed()
@@ -226,11 +226,11 @@ pub(super) async fn open_fast_wal(
         ObjectBucket::from_url(&url).map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?,
     );
     bucket
-        .probed_append(rand::random())
+        .probed_append(node_local::sim_random_u64().unwrap_or_else(rand::random))
         .await
         .map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?;
     let bucket = Arc::new(AnyBucket::new(bucket));
-    let mut incarnation: u64 = rand::random();
+    let mut incarnation: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
     if incarnation == 0 {
         incarnation = 1;
     }
@@ -243,11 +243,27 @@ pub(super) async fn open_fast_wal(
         local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
         clock,
     );
-    tokio::spawn(shared_driver.run());
     let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }))
         .with_shared(shared_hub);
-    let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(slot.get_or_insert(Some((config, large_extent))).clone())
+    // Install under lock BEFORE spawning so concurrent `open_fast_wal` callers never leak a
+    // losing driver and the winning driver's lifetime is bound to `daemon`'s own runtime
+    // (Hotbed review 624 #3942).
+    let (installed, result) = {
+        let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.clone() {
+            (false, existing)
+        } else {
+            let value = Some((config, large_extent));
+            *slot = Some(value.clone());
+            (true, value)
+        }
+    };
+    if installed {
+        crate::run::Runtime::of(daemon).spawn(shared_driver.run());
+    } else {
+        drop(shared_driver);
+    }
+    Ok(result)
 }
 
 /// Returns `daemon`'s fast WAL configuration, opened at boot from TOML `[fast_wal]` (or injected

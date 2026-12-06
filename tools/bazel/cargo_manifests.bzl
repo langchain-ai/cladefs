@@ -7,7 +7,7 @@
 1. `workspace`: Mirrors the main cladefs Cargo workspace manifests with `madsim-tokio`
    un-aliased (working around rules_rust 0.75.0 duplicate hub alias collision with direct
    `tokio = "=1.53.1"`), keeps `Cargo.lock` 100% locked and untouched, materializes
-   optional/cfg(madsim)/seccompiler deps in `@crates`, and mirrors out-of-workspace path
+   optional/cfg(madsim) deps in `@crates`, and mirrors out-of-workspace path
    dependencies inside the external repo so `cargo-bazel` never writes BUILD files into
    `vendor/firecracker`.
 
@@ -82,17 +82,6 @@ tracing-subscriber = "0.3.23"
             'cladefs = { path = ".", features = ["testing", "tests-kms"] }',
         )
         text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
-        # Replace the out-of-workspace seccompiler path dev-dep with its locked crate deps
-        # so //vendor:seccompiler links them natively and cargo-bazel never touches vendor/firecracker.
-        text = text.replace(
-            'seccompiler = { path = "../../vendor/firecracker/src/seccompiler" }\n',
-            "",
-        )
-        text = text.replace(
-            "[dev-dependencies]\n",
-            '[dev-dependencies]\nbitcode = { version = "0.6.9", features = ["serde"] }\nclap = { version = "4.6.1", features = ["derive", "string"] }\ndisplaydoc = "0.2.6"\n',
-            1,
-        )
     return text
 
 def _cargo_manifests_repo_impl(rctx):

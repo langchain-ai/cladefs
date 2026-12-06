@@ -11,19 +11,22 @@
 //! encryption (`doc-16`) and independent per-cell takeover recovery (`doc-29`).
 
 use crate::fast_wal::{
-    AdaptiveBatcher, FastWalCommit, FastWalSink, MAX_BATCH_BYTES, MAX_BATCH_COMMITS,
-    MAX_RECORD_PAYLOAD, StagedCommit, StagedLargeData, put_large,
+    AdaptiveBatcher, FENCE_REFUSALS, FastWalCommit, FastWalSink, MAX_BATCH_BYTES,
+    MAX_BATCH_COMMITS, MAX_RECORD_PAYLOAD, MAX_RECOVERY_WAL_OBJECT_BYTES, StagedCommit,
+    StagedLargeData, put_large,
 };
-use crate::hot_budget::Holding;
+use crate::hot_budget::{Holding, HotBudget};
 use crate::upload::{Clock, Failure};
 use bucket_cell::any_bucket::AnyBucket;
-use bucket_cell::bucket::{self, Appended, Bucket};
+use bucket_cell::bucket::{self, Bucket, ByteRange, PutMode};
+use bucket_cell::fetch::{Budget, Priority};
 use bucket_cell::keys::Ring;
-use bucket_cell::layout::{self, CellId, SharedWal};
+use bucket_cell::layout::{self, CellId, Fsync, Head, SharedWal};
 use bucket_cell::{Bytes, Writer, rules};
-use futures::future::BoxFuture;
-use futures::future::{Either, FutureExt as _};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use futures::StreamExt as _;
+use futures::future::{BoxFuture, FutureExt as _};
+use futures::stream::FuturesUnordered;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,6 +49,11 @@ pub const SHARED_TOMBSTONE_LEN: usize = 24;
 
 /// Maximum per-cell sub-records packed into a single `CFWB` shared batch record.
 pub const MAX_SHARED_BATCH_ENTRIES: usize = 256;
+
+/// Reserve bytes below `MAX_RECOVERY_WAL_OBJECT_BYTES` so every appended segment still has room
+/// for its `CFWAL002` header (40 B) and a terminal `CFWS` roll (12 B) or `CFWX` fence (48 B)
+/// without ever exceeding the takeover recovery size limit (Hotbed review 624 #3938).
+const SHARED_SEGMENT_OVERHEAD: u64 = 128;
 
 const SHARED_BATCH_MAGIC: [u8; 4] = *b"CFWB";
 const SHARED_ROLLED_MAGIC: [u8; 4] = *b"CFWS";
@@ -79,35 +87,142 @@ pub struct DecodedSharedSegment {
     pub ended_by_fence: bool,
 }
 
-/// Type-erased per-cell cold-bucket uploader for `StagedLargeExtent`s (`largeBeforeWal`).
+/// Type-erased per-cell cold-bucket backend for `StagedLargeExtent` uploads (`largeBeforeWal`),
+/// authoritative cold-head reclamation checks (board 16164, review 624 #3941), and post-fence
+/// stream re-activation (board 16170).
 pub trait SharedLargeUploader: Send + Sync + 'static {
     fn upload_large(
         &self,
         uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
     ) -> BoxFuture<'static, Result<(), Failure>>;
-}
 
-impl<C: Bucket> SharedLargeUploader for Writer<C> {
-    fn upload_large(
+    /// Queries the cell's authoritative cold head to determine whether this cell no longer needs
+    /// `(host_incarnation, stream_epoch)` (deleted, removed, or `head.fast_wal.active` moved away
+    /// after takeover/reactivation). Used when the cell's local sink has stopped or failed.
+    fn cold_released_segment(
         &self,
-        uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
-    ) -> BoxFuture<'static, Result<(), Failure>> {
-        // Note: callers wrap `Arc<Writer<C>>`; see impl below.
-        let _ = uploads;
-        async { Ok(()) }.boxed()
+        _host_incarnation: u64,
+        _stream_epoch: u64,
+        _max_commit_epoch: u64,
+    ) -> BoxFuture<'static, Result<bool, Failure>> {
+        async { Ok(false) }.boxed()
+    }
+
+    /// Swaps this cell's cold `head.fast_wal.active.shared` to `target` once all commits written to
+    /// the previous shared stream have been acknowledged in the cold head (board 16170).
+    /// Returns `Ok(true)` if activated, `Ok(false)` if this backend does not support reactivation,
+    /// or `Err(Failure)` on fence/deletion/error.
+    fn reactivate_shared_stream(
+        &self,
+        _target: SharedWal,
+    ) -> BoxFuture<'static, Result<bool, Failure>> {
+        async { Ok(false) }.boxed()
+    }
+
+    /// Optional upload [`Budget`] for charging bounded conflict-reconciliation reads (`#4063`).
+    fn upload_budget(&self) -> Option<Arc<Budget>> {
+        None
+    }
+
+    /// Returns `true` if the backing cold [`Writer`] is permanently stopped (so retrying
+    /// reactivation would only return the cached terminal error, `#4075`).
+    fn is_writer_stopped(&self) -> bool {
+        false
     }
 }
 
-/// Wraps an `Arc<Writer<C>>` to upload large extents directly to that cell's cold regional bucket.
-pub struct WriterLargeUploader<C: Bucket>(pub Arc<Writer<C>>);
+/// Wraps an `Arc<Writer<C>>` and its cold bucket to upload large extents, verify cold-head
+/// release of retired/rolled shared segments, and re-activate surviving cells onto a new shared
+/// stream after a fence.
+pub struct WriterLargeUploader<C: Bucket> {
+    pub writer: Arc<Writer<C>>,
+    pub cold_bucket: Arc<C>,
+    pub fsync: Fsync,
+    pub fast_wal_bucket_url: String,
+}
+
+impl<C: Bucket> WriterLargeUploader<C> {
+    pub fn new(
+        writer: Arc<Writer<C>>,
+        cold_bucket: Arc<C>,
+        fsync: Fsync,
+        fast_wal_bucket_url: String,
+    ) -> Self {
+        Self { writer, cold_bucket, fsync, fast_wal_bucket_url }
+    }
+}
 
 impl<C: Bucket> SharedLargeUploader for WriterLargeUploader<C> {
     fn upload_large(
         &self,
         uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
     ) -> BoxFuture<'static, Result<(), Failure>> {
-        let writer = self.0.clone();
+        let writer = self.writer.clone();
         async move { put_large(&writer, uploads).await }.boxed()
+    }
+
+    fn cold_released_segment(
+        &self,
+        host_incarnation: u64,
+        stream_epoch: u64,
+        _max_commit_epoch: u64,
+    ) -> BoxFuture<'static, Result<bool, Failure>> {
+        let cold_bucket = self.cold_bucket.clone();
+        let cell = self.writer.cell();
+        let wal_epoch = self.writer.epoch();
+        async move {
+            let key = layout::head(cell);
+            match cold_bucket.get(&key).await {
+                Ok(obj) => {
+                    let head = Head::decode(cell, &obj.bytes).map_err(Failure::from)?;
+                    if head.deleted() {
+                        return Ok(true);
+                    }
+                    let still_pointing =
+                        head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_some_and(|a| {
+                            a.epoch == wal_epoch
+                                && a.shared.is_some_and(|s| {
+                                    s.host_incarnation == host_incarnation
+                                        && s.stream_epoch == stream_epoch
+                                })
+                        });
+                    Ok(!still_pointing)
+                }
+                Err(bucket::Error::NotFound) => Ok(true),
+                Err(err) => Err(Failure::msg(format!("reading cold head for {cell}: {err}"))),
+            }
+        }
+        .boxed()
+    }
+
+    fn reactivate_shared_stream(
+        &self,
+        target: SharedWal,
+    ) -> BoxFuture<'static, Result<bool, Failure>> {
+        let writer = self.writer.clone();
+        let fsync = self.fsync;
+        let bucket_url = self.fast_wal_bucket_url.clone();
+        async move {
+            let fw = layout::FastWal {
+                fsync,
+                active: Some(layout::ActiveWal {
+                    epoch: writer.epoch(),
+                    bucket: bucket_url,
+                    shared: Some(target),
+                }),
+            };
+            writer.activate_fast_wal(Some(fw)).await.map_err(Failure::from)?;
+            Ok(true)
+        }
+        .boxed()
+    }
+
+    fn upload_budget(&self) -> Option<Arc<Budget>> {
+        Some(self.writer.budget().clone())
+    }
+
+    fn is_writer_stopped(&self) -> bool {
+        self.writer.stopped().is_some()
     }
 }
 
@@ -393,7 +508,28 @@ pub(crate) mod wire {
             )));
         }
         let prepend_header = start_offset == 0;
-        let mut out = Vec::new();
+        let mut exact_sizes: Vec<usize> = Vec::with_capacity(entries.len());
+        let mut exact_sizes_u64: Vec<u64> = Vec::with_capacity(entries.len());
+        for input in entries {
+            let exact = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .serialized_size(input.commits)
+                .map_err(|err| Error::Corrupt(format!("shared fast WAL size: {err}")))?;
+            let exact_usize = usize::try_from(exact).map_err(|_| {
+                Error::Corrupt(format!("shared fast WAL entry exceeds limit: {exact} bytes"))
+            })?;
+            if exact_usize > MAX_RECORD_PAYLOAD {
+                return Err(Error::Corrupt(format!(
+                    "shared fast WAL entry exceeds limit: {exact} bytes"
+                )));
+            }
+            exact_sizes.push(exact_usize);
+            exact_sizes_u64.push(exact);
+        }
+        let exact_total = shared_batch_encoded_len(prepend_header, &exact_sizes_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Error::Corrupt("shared fast WAL batch total length overflow".into()))?;
+        let mut out = Vec::with_capacity(exact_total);
         if prepend_header {
             out.extend_from_slice(&encode_shared_header(header));
         }
@@ -402,7 +538,7 @@ pub(crate) mod wire {
         out.extend_from_slice(&SHARED_BATCH_MAGIC);
         out.extend_from_slice(&entry_count.to_le_bytes());
 
-        for input in entries {
+        for (input, exact) in entries.iter().zip(exact_sizes) {
             let entry_offset = start_offset
                 .checked_add(out.len() as u64)
                 .ok_or_else(|| Error::Corrupt("shared fast WAL entry offset overflow".into()))?;
@@ -415,18 +551,6 @@ pub(crate) mod wire {
                 &input.salt,
                 input.keys,
             )?;
-            let exact = bincode::DefaultOptions::new()
-                .with_fixint_encoding()
-                .serialized_size(input.commits)
-                .map_err(|err| Error::Corrupt(format!("shared fast WAL size: {err}")))?;
-            let exact = usize::try_from(exact).map_err(|_| {
-                Error::Corrupt(format!("shared fast WAL entry exceeds limit: {exact} bytes"))
-            })?;
-            if exact > MAX_RECORD_PAYLOAD {
-                return Err(Error::Corrupt(format!(
-                    "shared fast WAL entry exceeds limit: {exact} bytes"
-                )));
-            }
             let ct_len = u32::try_from(exact).map_err(|_| {
                 Error::Corrupt(format!("shared fast WAL entry exceeds limit: {exact} bytes"))
             })?;
@@ -700,6 +824,169 @@ pub(crate) mod wire {
         }
         Ok(DecodedSharedSegment { header, commits, ended_by_roll, ended_by_fence })
     }
+
+    /// Exact encoded byte length of a `CFWB` shared batch record (plus optional 40-byte
+    /// `CFWAL002` header when `include_header` is true) given each cell's bincode-serialized
+    /// `Vec<FastWalCommit>` payload length (`#3938`).
+    pub(crate) fn shared_batch_encoded_len(
+        include_header: bool,
+        payload_lens: &[u64],
+    ) -> Option<u64> {
+        let mut total: u64 = if include_header { SHARED_HEADER_LEN as u64 } else { 0 };
+        total = total.checked_add(8)?;
+        for &ct_len in payload_lens {
+            let entry = 64u64.checked_add(ct_len)?.checked_add(TAG_LEN as u64)?;
+            total = total.checked_add(entry)?;
+        }
+        Some(total)
+    }
+
+    /// Structural inspection of a shared WAL segment for `Precondition` reconciliation (`#3937`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SegmentInspection {
+        pub batch_count: u32,
+        pub ended_by_roll: bool,
+        pub ended_by_fence: bool,
+        pub matches_at_offset: bool,
+    }
+
+    /// Walks the framing of a v2 shared segment without needing every cell's DEK, verifying header
+    /// coordinates, counting `CFWB` batches, detecting terminal `CFWS`/`CFWX` records, and checking
+    /// whether `expected_payload` already landed verbatim at `start_offset` (lost-reply retry).
+    pub(crate) fn inspect_shared_segment(
+        bytes: &[u8],
+        expected: &SharedWalHeader,
+        start_offset: u64,
+        expected_payload: &[u8],
+    ) -> Result<SegmentInspection, Error> {
+        let header = decode_shared_header(
+            bytes,
+            expected.host_incarnation,
+            expected.stream_epoch,
+            expected.segment,
+        )?;
+        let _ = header;
+        // An offset past usize is past `bytes`: not there.
+        let matches_at_offset = usize::try_from(start_offset)
+            .ok()
+            .and_then(|start| start.checked_add(expected_payload.len()).map(|end| (start, end)))
+            .and_then(|(start, end)| bytes.get(start..end))
+            .is_some_and(|slice| slice == expected_payload);
+
+        let rest = bytes
+            .get(SHARED_HEADER_LEN..)
+            .ok_or_else(|| Error::Corrupt("shared fast WAL truncated header".into()))?;
+        let mut cursor = Cursor::new(rest);
+        let mut batch_count: u32 = 0;
+        let mut ended_by_roll = false;
+        let mut ended_by_fence = false;
+
+        while let Some(magic) = cursor.array::<4>() {
+            if magic == SHARED_ROLLED_MAGIC {
+                let host = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated roll host".into()))?;
+                let stream = cursor.u64().ok_or_else(|| {
+                    Error::Corrupt("shared fast WAL truncated roll stream".into())
+                })?;
+                let seg = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated roll seg".into()))?;
+                let next_segment = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated roll next".into()))?;
+                let expected_next = expected
+                    .segment
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL segment overflow".into()))?;
+                if host != expected.host_incarnation
+                    || stream != expected.stream_epoch
+                    || seg != expected.segment
+                    || next_segment != expected_next
+                {
+                    return Err(Error::Corrupt(format!(
+                        "shared fast WAL roll marker mismatch: ({host}, {stream}, {seg}->{next_segment})"
+                    )));
+                }
+                ended_by_roll = true;
+                break;
+            }
+            if magic == SHARED_FENCE_MAGIC {
+                let _tenant = cursor.u64().ok_or_else(|| {
+                    Error::Corrupt("shared fast WAL truncated fence tenant".into())
+                })?;
+                let _id = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated fence cell".into()))?;
+                let by_epoch = cursor.u64().ok_or_else(|| {
+                    Error::Corrupt("shared fast WAL truncated fence epoch".into())
+                })?;
+                let _key_gen = cursor.u32().ok_or_else(|| {
+                    Error::Corrupt("shared fast WAL truncated fence key_gen".into())
+                })?;
+                let _tag = cursor
+                    .array::<TAG_LEN>()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated fence tag".into()))?;
+                if by_epoch == 0 {
+                    return Err(Error::Corrupt(
+                        "shared fast WAL fence record has zero epoch".into(),
+                    ));
+                }
+                ended_by_fence = true;
+                break;
+            }
+            if magic != SHARED_BATCH_MAGIC {
+                return Err(Error::Corrupt("shared fast WAL bad record magic".into()));
+            }
+            let entry_count = cursor
+                .u32()
+                .ok_or_else(|| Error::Corrupt("shared fast WAL truncated entry count".into()))?
+                as usize;
+            if entry_count == 0 || entry_count > MAX_SHARED_BATCH_ENTRIES {
+                return Err(Error::Corrupt(format!(
+                    "shared fast WAL entry count {entry_count} out of bounds"
+                )));
+            }
+            for _ in 0..entry_count {
+                let _tenant = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated tenant".into()))?;
+                let _id = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated cell id".into()))?;
+                let _cell_epoch = cursor
+                    .u64()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated cell epoch".into()))?;
+                let _key_gen = cursor
+                    .u32()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated key_gen".into()))?;
+                let _salt = cursor
+                    .array::<32>()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated salt".into()))?;
+                let ct_len = cursor
+                    .u32()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated ct_len".into()))?;
+                if (ct_len as usize) > MAX_RECORD_PAYLOAD {
+                    return Err(Error::Corrupt(format!(
+                        "shared fast WAL entry too large: {ct_len}"
+                    )));
+                }
+                let _ct = cursor
+                    .take(ct_len as usize)
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated ciphertext".into()))?;
+                let _tag = cursor
+                    .array::<TAG_LEN>()
+                    .ok_or_else(|| Error::Corrupt("shared fast WAL truncated tag".into()))?;
+            }
+            batch_count = batch_count.saturating_add(1);
+        }
+        if cursor.take(1).is_some() {
+            return Err(Error::Corrupt(
+                "shared fast WAL trailing bytes after terminal record".into(),
+            ));
+        }
+        Ok(SegmentInspection { batch_count, ended_by_roll, ended_by_fence, matches_at_offset })
+    }
 }
 
 struct RegisteredCell {
@@ -709,11 +996,38 @@ struct RegisteredCell {
     keys: Arc<Ring>,
     sink: Arc<FastWalSink>,
     large_uploader: Arc<dyn SharedLargeUploader>,
+    /// Highest commit epoch ever appended to the current (or previous) shared WAL stream by this
+    /// registration. Re-activating onto a newer `stream_epoch` after a fence MUST wait until
+    /// `sink.head_acked() >= last_appended_epoch` so no durable commit on the old stream is
+    /// orphaned before swapping `head.fast_wal.active.shared` (board 16170).
+    last_appended_epoch: u64,
+    /// Per-cell durability barrier (`#3931`): when an uncovered batch through `ep` is dropped on
+    /// upload/oversize/encode failure, no later commit for this registration may be appended to the
+    /// shared WAL until `sink.head_acked() >= halted_until` (unless `!rules().wal_contiguous`).
+    halted_until: u64,
+    /// True while a non-blocking cold large-extent upload for this cell is running (`#3948`).
+    large_in_flight: bool,
+    /// Dropping cancels the in-flight large-extent upload on unregister or stream rotation
+    /// (`#4064`).
+    large_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Commits whose large extents have finished uploading to cold and are ready for the next
+    /// shared WAL batch, paired with their `Holding` budget guards (`#3939`, `#3948`).
+    ready_large: Option<(Vec<StagedCommit>, Vec<Holding>)>,
+    /// True while a non-blocking `reactivate_shared_stream` head swap is in flight (board 16170).
+    reactivating: bool,
+    /// True while waiting on a driver `retry_timers` reactivation backoff (`#4069`).
+    reactivate_waiting: bool,
+    /// True when the backend reported reactivation unsupported (`Ok(false)`).
+    reactivate_unsupported: bool,
 }
 
 struct HubState {
     stream_epoch: u64,
     cur_seg: u64,
+    /// Whether any segment has been opened or written on `stream_epoch` (so unregistering the last
+    /// cell on a written stream rotates `stream_epoch` cleanly and prevents collector deletion
+    /// races with future cells).
+    stream_written: bool,
     next_reg_id: u64,
     cells: BTreeMap<u64, RegisteredCell>,
     stopped: bool,
@@ -764,16 +1078,19 @@ impl SharedFastWalHub {
         clock: Clock,
     ) -> (Arc<Self>, SharedFastWalDriver) {
         assert!(host_incarnation != 0, "shared fast WAL host_incarnation must be non-zero");
+        let hard_cap = MAX_RECOVERY_WAL_OBJECT_BYTES.saturating_sub(SHARED_SEGMENT_OVERHEAD);
+        let bounded_segment = max_segment_bytes.min(hard_cap).max(SHARED_HEADER_LEN as u64 + 4096);
         let wake_writer = Arc::new(tokio::sync::Notify::new());
         let hub = Arc::new(Self {
             host_incarnation,
             bucket_url,
             max_writer_appends: max_writer_appends.max(1),
-            max_segment_bytes: max_segment_bytes.max(SHARED_HEADER_LEN as u64 + 4096),
+            max_segment_bytes: bounded_segment,
             wake_writer: wake_writer.clone(),
             state: Mutex::new(HubState {
                 stream_epoch: 1,
                 cur_seg: 0,
+                stream_written: false,
                 next_reg_id: 1,
                 cells: BTreeMap::new(),
                 stopped: false,
@@ -785,9 +1102,12 @@ impl SharedFastWalHub {
             active_stream_epoch: 1,
             open: None,
             next_segment: 0,
-            rolled: VecDeque::new(),
-            reclaim_failures: 0,
-            reclaim_wait: None,
+            rolled: Vec::new(),
+            cold_check_state: BTreeMap::new(),
+            large_uploads: FuturesUnordered::new(),
+            reactivations: FuturesUnordered::new(),
+            cold_checks: FuturesUnordered::new(),
+            retry_timers: FuturesUnordered::new(),
             batcher: AdaptiveBatcher::new(),
             clock,
             rr_cursor: 0,
@@ -814,9 +1134,12 @@ impl SharedFastWalHub {
     /// Advances the hub past `fenced_stream_epoch` before same-host takeover/reopen fences that
     /// stream in `fence_and_recover`, so the reopened cell records a fresh unfenced `stream_epoch`
     /// in its cold head and never self-fences on its first append. Any surviving cells still
-    /// attached to `<= fenced_stream_epoch` degrade safely to cold upload.
+    /// attached to `<= fenced_stream_epoch` degrade safely to cold upload (and automatically
+    /// re-activate onto the new stream once their old-stream commits are cold-acknowledged,
+    /// board 16170) unless `wal_shared_degrade_on_fence` is disabled for fault injection.
     pub fn advance_past_fenced(&self, fenced_stream_epoch: u64) {
-        let affected: Vec<Arc<FastWalSink>> = {
+        let degrade = rules().wal_shared_degrade_on_fence;
+        let to_urge: Vec<Arc<FastWalSink>> = {
             let mut s = self.state.lock().unwrap();
             if s.stream_epoch > fenced_stream_epoch {
                 return;
@@ -824,14 +1147,40 @@ impl SharedFastWalHub {
             let next_stream = fenced_stream_epoch.saturating_add(1);
             s.stream_epoch = next_stream;
             s.cur_seg = 0;
-            s.cells
-                .values()
-                .filter(|r| r.stream_epoch <= fenced_stream_epoch)
-                .map(|r| r.sink.clone())
-                .collect()
+            s.stream_written = false;
+            let mut urge = Vec::new();
+            for reg in s.cells.values_mut() {
+                if reg.stream_epoch <= fenced_stream_epoch {
+                    if degrade {
+                        // Cancel any in-flight large upload on the outgoing stream (`#4064`) and
+                        // drain any stale `ready_large` while recording its prefix barrier so it
+                        // never permanently blocks reactivation (`#4061`).
+                        let _ = reg.large_cancel.take();
+                        let mut dropped_uncovered = false;
+                        if let Some((commits, _holdings)) = reg.ready_large.take() {
+                            let last_ep = commits.last().map_or(0, |c| c.epoch);
+                            if last_ep > reg.sink.head_acked() {
+                                reg.halted_until = reg.halted_until.max(last_ep);
+                                dropped_uncovered = true;
+                            }
+                        }
+                        // Set atomic degraded flag WHILE holding `hub.state` lock so an in-flight
+                        // append on the outgoing stream cannot clear it afterward (#3935).
+                        if !reg.sink.set_degraded_flag(true) || dropped_uncovered {
+                            urge.push(reg.sink.clone());
+                        }
+                    } else {
+                        // Fault-injection mode (`!wal_shared_degrade_on_fence`, board 16171):
+                        // move surviving cells onto `next_stream` without degrading or swapping
+                        // their cold heads first.
+                        reg.stream_epoch = next_stream;
+                    }
+                }
+            }
+            urge
         };
-        for sink in affected {
-            sink.set_degraded(true);
+        for sink in to_urge {
+            sink.urge_cold_now();
         }
         self.wake_writer.notify_one();
     }
@@ -843,6 +1192,9 @@ impl SharedFastWalHub {
     }
 
     /// Registers an active cell on `stream_epoch` to multiplex its staged commits through this hub.
+    /// If the hub already rotated past `stream_epoch` while the cell was opening asynchronously,
+    /// immediately marks the sink degraded (urging cold upload) and queues it for safe
+    /// re-activation onto the current stream epoch (`#3934`, board 16170).
     pub fn register_cell(
         self: &Arc<Self>,
         cell: CellId,
@@ -852,23 +1204,64 @@ impl SharedFastWalHub {
         sink: Arc<FastWalSink>,
         large_uploader: Arc<dyn SharedLargeUploader>,
     ) -> SharedCellRegistration {
-        let reg_id = {
+        let (reg_id, urge_now) = {
             let mut s = self.state.lock().unwrap();
             let id = s.next_reg_id;
             s.next_reg_id = s.next_reg_id.wrapping_add(1);
+            let stale = stream_epoch < s.stream_epoch;
+            let effective_stream = if stale && !rules().wal_shared_degrade_on_fence {
+                s.stream_epoch
+            } else {
+                stream_epoch
+            };
+            let mut urge_now = false;
+            if stale && rules().wal_shared_degrade_on_fence {
+                sink.set_degraded_flag(true);
+                urge_now = true;
+            }
             s.cells.insert(
                 id,
-                RegisteredCell { cell, wal_epoch, stream_epoch, keys, sink, large_uploader },
+                RegisteredCell {
+                    cell,
+                    wal_epoch,
+                    stream_epoch: effective_stream,
+                    keys,
+                    sink: sink.clone(),
+                    large_uploader,
+                    last_appended_epoch: 0,
+                    halted_until: 0,
+                    large_in_flight: false,
+                    large_cancel: None,
+                    ready_large: None,
+                    reactivating: false,
+                    reactivate_waiting: false,
+                    reactivate_unsupported: false,
+                },
             );
-            id
+            (id, urge_now)
         };
+        if urge_now {
+            sink.urge_cold_now();
+        }
         self.wake_writer.notify_one();
         SharedCellRegistration { hub: self.clone(), reg_id }
     }
 
     fn unregister_cell(&self, reg_id: u64) {
         let mut s = self.state.lock().unwrap();
-        s.cells.remove(&reg_id);
+        if let Some(removed) = s.cells.remove(&reg_id) {
+            // If the last cell on a written active stream unregisters cleanly, rotate to a fresh
+            // `stream_epoch` so future cells never reuse a stream that the collector may sweep once
+            // no live cold head references it (board 16165, review 624 #3940).
+            if removed.stream_epoch == s.stream_epoch
+                && s.stream_written
+                && !s.cells.values().any(|r| r.stream_epoch == s.stream_epoch)
+            {
+                s.stream_epoch = s.stream_epoch.saturating_add(1);
+                s.cur_seg = 0;
+                s.stream_written = false;
+            }
+        }
         drop(s);
         self.wake_writer.notify_one();
     }
@@ -880,31 +1273,111 @@ impl SharedFastWalHub {
     }
 }
 
+struct RolledDep {
+    cell: CellId,
+    wal_epoch: u64,
+    max_commit_epoch: u64,
+    sink: Arc<FastWalSink>,
+    cold: Arc<dyn SharedLargeUploader>,
+}
+
 struct OpenSharedSegment {
     stream_epoch: u64,
     segment: u64,
     offset: u64,
     appends: u32,
-    /// Per-cell highest commit epoch appended into this shared segment, paired with its sink so
-    /// rolled segments are reclaimed only after EVERY referenced cell's cold head catches up
-    /// (`sharedReclaimAllCells`).
-    cell_max_epochs: HashMap<CellId, (u64, Arc<FastWalSink>)>,
+    /// Per-cell highest commit epoch appended into this shared segment, paired with its sink and
+    /// cold-head verifier so rolled/retired segments are reclaimed only after EVERY referenced
+    /// cell's cold head catches up or moves off the stream (`sharedReclaimAllCells`, board 16164).
+    cell_max_epochs: BTreeMap<CellId, RolledDep>,
 }
 
 struct RolledSharedSegment {
     stream_epoch: u64,
     segment: u64,
-    deps: Vec<(u64, Arc<FastWalSink>)>,
+    /// `true` when closed cleanly by `CFWS` roll (reclaimed with `CFTT` Rolled tombstone so later
+    /// recovery walks to `segment + 1`); `false` when retired/fenced as a terminal segment
+    /// (reclaimed with `CFTX` EmptyFence once all dependent cells have moved past it, `#3940`).
+    was_rolled: bool,
+    /// Tracks whether at least one dependent cell in this segment has cold-acknowledged (preserved
+    /// across `deps.retain(...)` pruning so `!rules().wal_shared_reclaim_all_cells` triggers
+    /// immediately on the first cell's ack, board 16171).
+    any_dep_acked: bool,
+    deps: Vec<RolledDep>,
+    /// Per-segment transient reclaim failure count (`#4073`).
+    reclaim_failures: u32,
+    /// True while this segment is waiting on its per-segment `retry_timers` backoff (`#4073`).
+    reclaim_waiting: bool,
+}
+
+#[derive(Default)]
+struct ColdCheckState {
+    in_flight: bool,
+    waiting: bool,
+    failures: u32,
+}
+
+enum RetryWake {
+    Reactivate(u64),
+    ColdCheck(CellId, u64, u64),
+    Reclaim(u64, u64),
+}
+
+enum ReconcileReadError {
+    Bucket(bucket::Error),
+    Oversize(u64),
+    Changed,
 }
 
 struct CellBatch {
+    reg_id: u64,
     cell: CellId,
     wal_epoch: u64,
     keys: Arc<Ring>,
     sink: Arc<FastWalSink>,
-    large_uploader: Arc<dyn SharedLargeUploader>,
+    cold: Arc<dyn SharedLargeUploader>,
     commits: Vec<StagedCommit>,
+    holdings: Vec<Holding>,
+}
+
+struct EncodedCell {
+    reg_id: u64,
+    cell: CellId,
+    wal_epoch: u64,
+    keys: Arc<Ring>,
+    sink: Arc<FastWalSink>,
+    cold: Arc<dyn SharedLargeUploader>,
+    last_ep: u64,
+    wire_commits: Vec<FastWalCommit>,
+    payload_len: u64,
     _holdings: Vec<Holding>,
+}
+
+struct LargeUploadOutcome {
+    reg_id: u64,
+    cell: CellId,
+    stream_epoch: u64,
+    sink: Arc<FastWalSink>,
+    commits: Vec<StagedCommit>,
+    holdings: Vec<Holding>,
+    /// `None` if cancelled on unregister or stream rotation (`#4064`).
+    result: Option<Result<(), Failure>>,
+}
+
+struct ReactivationOutcome {
+    reg_id: u64,
+    cell: CellId,
+    target_stream: u64,
+    sink: Arc<FastWalSink>,
+    cold: Arc<dyn SharedLargeUploader>,
+    result: Result<bool, Failure>,
+}
+
+struct ColdCheckOutcome {
+    stream_epoch: u64,
+    cell: CellId,
+    wal_epoch: u64,
+    released: Result<bool, Failure>,
 }
 
 /// Single background writer task driving one host's [`SharedFastWalHub`].
@@ -914,9 +1387,16 @@ pub struct SharedFastWalDriver {
     active_stream_epoch: u64,
     open: Option<OpenSharedSegment>,
     next_segment: u64,
-    rolled: VecDeque<RolledSharedSegment>,
-    reclaim_failures: u32,
-    reclaim_wait: Option<BoxFuture<'static, ()>>,
+    rolled: Vec<RolledSharedSegment>,
+    /// Deduplicated per-`(cell, wal_epoch, stream_epoch)` stopped-sink cold-head check backoff
+    /// state (`#4065`).
+    cold_check_state: BTreeMap<(CellId, u64, u64), ColdCheckState>,
+    large_uploads: FuturesUnordered<BoxFuture<'static, LargeUploadOutcome>>,
+    reactivations: FuturesUnordered<BoxFuture<'static, ReactivationOutcome>>,
+    cold_checks: FuturesUnordered<BoxFuture<'static, ColdCheckOutcome>>,
+    /// Clock-injected wakeup timers for reactivation, cold-head check, and per-segment reclaim
+    /// backoff so an idle driver always wakes deterministically (`#4065`, `#4069`, `#4073`).
+    retry_timers: FuturesUnordered<BoxFuture<'static, RetryWake>>,
     batcher: AdaptiveBatcher,
     clock: Clock,
     rr_cursor: u64,
@@ -926,74 +1406,508 @@ impl SharedFastWalDriver {
     /// Runs the shared fast WAL writer loop until [`SharedFastWalHub::stop`] is called.
     pub async fn run(mut self) {
         loop {
+            self.drain_background_completions();
+            self.sync_stream_epoch();
+            self.schedule_reactivations();
             self.reclaim_rolled().await;
-            let (batches, stopped) = self.take_batch().await;
+            let (batches, stopped) = Box::pin(self.take_batch()).await;
             if batches.is_empty() {
                 if stopped {
                     break;
                 }
                 continue;
             }
-            self.flush_batches(batches).await;
+            Box::pin(self.flush_batches(batches)).await;
         }
+        self.drain_background_completions();
         self.reclaim_rolled().await;
     }
 
-    fn rolled_ready(&self) -> bool {
-        self.rolled
-            .front()
-            .is_some_and(|seg| seg.deps.iter().all(|(max_ep, sink)| sink.head_acked() >= *max_ep))
+    fn schedule_retry_timer(&mut self, delay: Duration, wake: RetryWake) {
+        let sleep = (self.clock)(delay);
+        self.retry_timers.push(
+            async move {
+                sleep.await;
+                wake
+            }
+            .boxed(),
+        );
     }
 
-    fn reclaim_backing_off(&mut self) -> bool {
-        let Some(wait) = self.reclaim_wait.as_mut() else { return false };
-        if wait.as_mut().now_or_never().is_none() {
+    fn handle_retry_wake(&mut self, wake: RetryWake) {
+        match wake {
+            RetryWake::Reactivate(reg_id) => {
+                let mut s = self.hub.state.lock().unwrap();
+                if let Some(reg) = s.cells.get_mut(&reg_id) {
+                    reg.reactivate_waiting = false;
+                }
+            }
+            RetryWake::ColdCheck(cell, wal_epoch, stream_epoch) => {
+                if let Some(st) = self.cold_check_state.get_mut(&(cell, wal_epoch, stream_epoch)) {
+                    st.waiting = false;
+                }
+            }
+            RetryWake::Reclaim(stream_epoch, segment) => {
+                for seg in &mut self.rolled {
+                    if seg.stream_epoch == stream_epoch && seg.segment == segment {
+                        seg.reclaim_waiting = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_background_completions(&mut self) {
+        while let Some(Some(outcome)) = self.large_uploads.next().now_or_never() {
+            self.finish_large_upload(outcome);
+        }
+        while let Some(Some(outcome)) = self.reactivations.next().now_or_never() {
+            self.finish_reactivation(outcome);
+        }
+        while let Some(Some(outcome)) = self.cold_checks.next().now_or_never() {
+            self.finish_cold_check(outcome);
+        }
+        while let Some(Some(wake)) = self.retry_timers.next().now_or_never() {
+            self.handle_retry_wake(wake);
+        }
+    }
+
+    fn finish_large_upload(&mut self, outcome: LargeUploadOutcome) {
+        let mut urge = false;
+        {
+            let mut s = self.hub.state.lock().unwrap();
+            let cur_stream = s.stream_epoch;
+            if let Some(reg) = s.cells.get_mut(&outcome.reg_id) {
+                reg.large_in_flight = false;
+                reg.large_cancel = None;
+                match outcome.result {
+                    Some(Ok(())) => {
+                        if reg.stream_epoch == outcome.stream_epoch
+                            && cur_stream == outcome.stream_epoch
+                            && !reg.sink.is_stopped()
+                        {
+                            let acked = reg.sink.head_acked();
+                            let mut commits = outcome.commits;
+                            let mut holdings = outcome.holdings;
+                            let mut kept_commits = Vec::with_capacity(commits.len());
+                            let mut kept_holdings = Vec::with_capacity(holdings.len());
+                            for (c, h) in commits.drain(..).zip(holdings.drain(..)) {
+                                if c.epoch > acked {
+                                    kept_commits.push(c);
+                                    kept_holdings.push(h);
+                                }
+                            }
+                            if !kept_commits.is_empty() {
+                                reg.ready_large = Some((kept_commits, kept_holdings));
+                            }
+                        } else if !reg.sink.is_stopped() {
+                            // Stream rotated while this large upload was in flight (`#4059`):
+                            // record the uncovered prefix barrier before discarding so a later
+                            // reactivation + append can NEVER acknowledge across the gap!
+                            let last_ep = outcome.commits.last().map_or(0, |c| c.epoch);
+                            if last_ep > reg.sink.head_acked() {
+                                reg.halted_until = reg.halted_until.max(last_ep);
+                                reg.sink.set_degraded_flag(true);
+                                urge = true;
+                            }
+                        }
+                    }
+                    None => {
+                        // Cancelled on stream rotation (`#4064`): record prefix barrier for any
+                        // uncovered commits that were popped before cancellation.
+                        if !reg.sink.is_stopped() {
+                            let last_ep = outcome.commits.last().map_or(0, |c| c.epoch);
+                            if last_ep > reg.sink.head_acked() {
+                                reg.halted_until = reg.halted_until.max(last_ep);
+                                reg.sink.set_degraded_flag(true);
+                                urge = true;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let last_ep = outcome.commits.last().map_or(0, |c| c.epoch);
+                        log::warn!(
+                            "cladefs: shared fast WAL large extent upload failed for {}: {err}; \
+                             degrading cell to cold upload",
+                            outcome.cell
+                        );
+                        if last_ep > reg.sink.head_acked() {
+                            reg.halted_until = reg.halted_until.max(last_ep);
+                        }
+                        reg.sink.set_degraded_flag(true);
+                        urge = true;
+                    }
+                }
+            }
+        }
+        if urge {
+            outcome.sink.urge_cold_now();
+        }
+    }
+
+    fn schedule_reactivations(&mut self) {
+        if !rules().wal_shared_degrade_on_fence {
+            return;
+        }
+        let target = self.hub.current_stream();
+        let (to_start, to_urge): (
+            Vec<(u64, CellId, Arc<FastWalSink>, Arc<dyn SharedLargeUploader>)>,
+            Vec<Arc<FastWalSink>>,
+        ) = {
+            let mut s = self.hub.state.lock().unwrap();
+            if s.stopped {
+                return;
+            }
+            let cur_stream = s.stream_epoch;
+            let mut list = Vec::new();
+            let mut urge = Vec::new();
+            for (&reg_id, reg) in s.cells.iter_mut() {
+                if reg.stream_epoch >= cur_stream || reg.sink.is_stopped() {
+                    continue;
+                }
+                // Drain any stale `ready_large` left over on an old stream epoch while preserving
+                // its prefix barrier (`#4061`) so it never permanently blocks reactivation.
+                if let Some((commits, _holdings)) = reg.ready_large.take() {
+                    let last_ep = commits.last().map_or(0, |c| c.epoch);
+                    if last_ep > reg.sink.head_acked() {
+                        reg.halted_until = reg.halted_until.max(last_ep);
+                        reg.sink.set_degraded_flag(true);
+                        urge.push(reg.sink.clone());
+                    }
+                }
+                if reg.reactivating
+                    || reg.reactivate_waiting
+                    || reg.reactivate_unsupported
+                    || reg.large_in_flight
+                {
+                    continue;
+                }
+                // Safety invariant (board 16170, `#3931`): NEVER switch `head.fast_wal.active.shared`
+                // to the new stream until the cold head has acknowledged both every commit ever
+                // appended to the previous stream AND any uncovered batch dropped on fence/error!
+                let required_cold = if rules().wal_contiguous {
+                    reg.last_appended_epoch.max(reg.halted_until)
+                } else {
+                    reg.last_appended_epoch
+                };
+                if reg.sink.head_acked() < required_cold {
+                    continue;
+                }
+                reg.reactivating = true;
+                list.push((reg_id, reg.cell, reg.sink.clone(), reg.large_uploader.clone()));
+            }
+            (list, urge)
+        };
+        for sink in to_urge {
+            sink.urge_cold_now();
+        }
+        for (reg_id, cell, sink, cold) in to_start {
+            let cold_for_outcome = cold.clone();
+            let fut = async move {
+                let result = cold.reactivate_shared_stream(target).await;
+                ReactivationOutcome {
+                    reg_id,
+                    cell,
+                    target_stream: target.stream_epoch,
+                    sink,
+                    cold: cold_for_outcome,
+                    result,
+                }
+            }
+            .boxed();
+            self.reactivations.push(fut);
+        }
+    }
+
+    fn finish_reactivation(&mut self, outcome: ReactivationOutcome) {
+        match outcome.result {
+            Ok(true) => {
+                let mut s = self.hub.state.lock().unwrap();
+                let cur_stream = s.stream_epoch;
+                if let Some(reg) = s.cells.get_mut(&outcome.reg_id) {
+                    reg.reactivating = false;
+                    reg.reactivate_waiting = false;
+                    reg.stream_epoch = outcome.target_stream;
+                    // Only clear `degraded` if the hub is still on `target_stream` and no uncovered
+                    // drop barrier is active (`#3931`, `#3935`).
+                    if cur_stream == outcome.target_stream
+                        && (reg.sink.head_acked() >= reg.halted_until || !rules().wal_contiguous)
+                    {
+                        reg.sink.set_degraded_flag(false);
+                    }
+                }
+            }
+            Ok(false) => {
+                // Backend does not support stream reactivation (e.g. unit-test stub): leave
+                // degraded and don't spin retrying.
+                let mut s = self.hub.state.lock().unwrap();
+                if let Some(reg) = s.cells.get_mut(&outcome.reg_id) {
+                    reg.reactivating = false;
+                    reg.reactivate_unsupported = true;
+                }
+            }
+            Err(err) => {
+                // `Writer::activate_fast_wal` stops the writer permanently on ANY error (`head::swap`
+                // already retries transient bucket errors internally). Never spin retrying a
+                // permanently stopped writer or permanent bucket error (`#4075`).
+                let terminal = outcome.cold.is_writer_stopped()
+                    || matches!(
+                        err,
+                        Failure::Bucket(
+                            bucket_cell::Error::Stale
+                                | bucket_cell::Error::Fenced
+                                | bucket_cell::Error::Deleted
+                                | bucket_cell::Error::Refused(_)
+                                | bucket_cell::Error::FormatGated { .. }
+                                | bucket_cell::Error::Corrupt(_)
+                        )
+                    );
+                let mut schedule_retry = false;
+                {
+                    let mut s = self.hub.state.lock().unwrap();
+                    if let Some(reg) = s.cells.get_mut(&outcome.reg_id) {
+                        reg.reactivating = false;
+                        if !terminal {
+                            reg.reactivate_waiting = true;
+                            schedule_retry = true;
+                        }
+                    }
+                }
+                if terminal {
+                    log::info!(
+                        "cladefs: shared fast WAL reactivation for {} terminal ({err}); \
+                         stopping sink",
+                        outcome.cell
+                    );
+                    outcome.sink.fail(err);
+                } else {
+                    log::warn!(
+                        "cladefs: shared fast WAL reactivation for {} failed ({err}); retrying",
+                        outcome.cell
+                    );
+                    if schedule_retry {
+                        self.schedule_retry_timer(
+                            Duration::from_millis(250),
+                            RetryWake::Reactivate(outcome.reg_id),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_cold_check(&mut self, outcome: ColdCheckOutcome) {
+        let key = (outcome.cell, outcome.wal_epoch, outcome.stream_epoch);
+        match outcome.released {
+            Ok(true) => {
+                for seg in &mut self.rolled {
+                    if seg.stream_epoch == outcome.stream_epoch {
+                        seg.deps.retain(|d| {
+                            !(d.cell == outcome.cell && d.wal_epoch == outcome.wal_epoch)
+                        });
+                    }
+                }
+                self.cold_check_state.remove(&key);
+            }
+            Ok(false) => {
+                let st = self.cold_check_state.entry(key).or_default();
+                st.in_flight = false;
+                st.failures = 0;
+                st.waiting = true;
+                self.schedule_retry_timer(
+                    Duration::from_millis(250),
+                    RetryWake::ColdCheck(outcome.cell, outcome.wal_epoch, outcome.stream_epoch),
+                );
+            }
+            Err(ref err) => {
+                log::debug!(
+                    "cladefs: cold-head release check for {} (stream {}) failed: {err}",
+                    outcome.cell,
+                    outcome.stream_epoch,
+                );
+                let st = self.cold_check_state.entry(key).or_default();
+                st.in_flight = false;
+                st.failures = st.failures.saturating_add(1);
+                let delay = Duration::from_millis((50u64 << st.failures.min(7)).min(5_000));
+                st.waiting = true;
+                self.schedule_retry_timer(
+                    delay,
+                    RetryWake::ColdCheck(outcome.cell, outcome.wal_epoch, outcome.stream_epoch),
+                );
+            }
+        }
+    }
+
+    fn dep_satisfied(dep: &RolledDep) -> bool {
+        dep.sink.head_acked() >= dep.max_commit_epoch
+    }
+
+    fn segment_ready(seg: &RolledSharedSegment) -> bool {
+        if !rules().wal_reclaims_after_ack {
             return true;
         }
-        self.reclaim_wait = None;
-        false
+        if seg.deps.is_empty() {
+            return true;
+        }
+        if !rules().wal_shared_reclaim_all_cells {
+            return seg.any_dep_acked || seg.deps.iter().any(Self::dep_satisfied);
+        }
+        seg.deps.iter().all(Self::dep_satisfied)
     }
 
-    fn has_reclaimable_rolled(&mut self) -> bool {
-        self.rolled_ready() && !self.reclaim_backing_off()
+    fn segment_reclaimable(seg: &RolledSharedSegment) -> bool {
+        Self::segment_ready(seg) && !seg.reclaim_waiting
+    }
+
+    fn has_reclaimable_rolled(&self) -> bool {
+        self.rolled.iter().any(Self::segment_reclaimable)
+    }
+
+    /// Prunes cold-acknowledged deps across all rolled/retired segments and spawns deduplicated,
+    /// backoff-governed cold-head release checks for any `(cell, wal_epoch, stream_epoch)` whose
+    /// local sink has stopped or failed (board 16164, review 624 #3941, review 649 #4065).
+    fn poll_stopped_rolled_deps(&mut self) {
+        let host_incarnation = self.hub.host_incarnation;
+        let mut needed: BTreeSet<(CellId, u64, u64)> = BTreeSet::new();
+        let mut to_spawn: Vec<(CellId, u64, u64, u64, Arc<dyn SharedLargeUploader>)> = Vec::new();
+        for seg in &mut self.rolled {
+            let before = seg.deps.len();
+            seg.deps.retain(|d| !Self::dep_satisfied(d));
+            if seg.deps.len() < before {
+                seg.any_dep_acked = true;
+            }
+            for dep in &seg.deps {
+                if !dep.sink.is_stopped() {
+                    continue;
+                }
+                let key = (dep.cell, dep.wal_epoch, seg.stream_epoch);
+                if needed.insert(key) {
+                    let st = self.cold_check_state.entry(key).or_default();
+                    if !st.in_flight && !st.waiting {
+                        st.in_flight = true;
+                        to_spawn.push((
+                            dep.cell,
+                            dep.wal_epoch,
+                            seg.stream_epoch,
+                            dep.max_commit_epoch,
+                            dep.cold.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        self.cold_check_state.retain(|k, st| st.in_flight || needed.contains(k));
+        for (cell, wal_epoch, stream_epoch, max_commit_epoch, cold) in to_spawn {
+            self.cold_checks.push(
+                async move {
+                    let released = cold
+                        .cold_released_segment(host_incarnation, stream_epoch, max_commit_epoch)
+                        .await;
+                    ColdCheckOutcome { stream_epoch, cell, wal_epoch, released }
+                }
+                .boxed(),
+            );
+        }
     }
 
     async fn reclaim_rolled(&mut self) {
-        while self.has_reclaimable_rolled() {
-            let Some(front) = self.rolled.front() else { break };
-            let key =
-                layout::shared_wal(self.hub.host_incarnation, front.stream_epoch, front.segment);
-            let tomb = wire::encode_shared_tombstone(SharedTombstone::Rolled {
-                host_incarnation: self.hub.host_incarnation,
-                segment: front.segment,
-            });
-            match bucket::overwrite(&*self.fast_bucket, &key, Bytes::from(tomb.to_vec())).await {
-                Ok(_) => {
-                    self.rolled.pop_front();
-                    self.reclaim_failures = 0;
+        self.poll_stopped_rolled_deps();
+        while let Some(idx) = self.rolled.iter().position(Self::segment_reclaimable) {
+            let stream_epoch = self.rolled[idx].stream_epoch;
+            let segment = self.rolled[idx].segment;
+            let was_rolled = self.rolled[idx].was_rolled;
+            let key = layout::shared_wal(self.hub.host_incarnation, stream_epoch, segment);
+            let outcome = if was_rolled && !rules().wal_rolled_tombstones {
+                // Fault-injection mode (`!wal_rolled_tombstones`): delete instead of tombstoning.
+                self.fast_bucket.delete(&key).await.map(|_| ())
+            } else {
+                let tomb = if was_rolled {
+                    wire::encode_shared_tombstone(SharedTombstone::Rolled {
+                        host_incarnation: self.hub.host_incarnation,
+                        segment,
+                    })
+                } else {
+                    // Retired/fenced terminal segment: overwrite with EmptyFence (`CFTX`) so any
+                    // late reader stops immediately without following to `seg + 1` (`#3940`).
+                    wire::encode_shared_tombstone(SharedTombstone::EmptyFence {
+                        host_incarnation: self.hub.host_incarnation,
+                        by_epoch: stream_epoch.saturating_add(1),
+                    })
+                };
+                self.fast_bucket
+                    .put(&key, Bytes::from(tomb.to_vec()), PutMode::Overwrite)
+                    .await
+                    .map(|_| ())
+            };
+            match outcome {
+                Ok(()) => {
+                    self.rolled.remove(idx);
+                }
+                Err(bucket::Error::Refused(refusal)) => {
+                    log::error!(
+                        "cladefs: reclaiming rolled shared fast WAL {key} permanently refused \
+                         ({refusal:?}); dropping segment so later segments continue"
+                    );
+                    self.rolled.remove(idx);
+                }
+                Err(bucket::Error::Unsupported) => {
+                    log::error!(
+                        "cladefs: reclaiming rolled shared fast WAL {key} unsupported; dropping \
+                         segment so later segments continue"
+                    );
+                    self.rolled.remove(idx);
                 }
                 Err(err) => {
-                    self.reclaim_failures = self.reclaim_failures.saturating_add(1);
+                    let seg = &mut self.rolled[idx];
+                    seg.reclaim_failures = seg.reclaim_failures.saturating_add(1);
                     let delay =
-                        Duration::from_millis((50u64 << self.reclaim_failures.min(7)).min(5_000));
+                        Duration::from_millis((50u64 << seg.reclaim_failures.min(7)).min(5_000));
+                    seg.reclaim_waiting = true;
                     log::warn!(
                         "cladefs: reclaiming rolled shared fast WAL {key} failed ({err}); \
                          retrying after {delay:?}"
                     );
-                    self.reclaim_wait = Some((self.clock)(delay));
-                    break;
+                    self.schedule_retry_timer(delay, RetryWake::Reclaim(stream_epoch, segment));
                 }
             }
+        }
+    }
+
+    fn retire_open_segment(&mut self) {
+        if let Some(closed) = self.open.take() {
+            if closed.offset == 0 && closed.cell_max_epochs.is_empty() {
+                return;
+            }
+            let deps: Vec<RolledDep> = closed.cell_max_epochs.into_values().collect();
+            self.rolled.push(RolledSharedSegment {
+                stream_epoch: closed.stream_epoch,
+                segment: closed.segment,
+                was_rolled: false,
+                any_dep_acked: false,
+                deps,
+                reclaim_failures: 0,
+                reclaim_waiting: false,
+            });
         }
     }
 
     fn sync_stream_epoch(&mut self) {
         let cur = self.hub.state.lock().unwrap().stream_epoch;
         if cur > self.active_stream_epoch {
-            self.open = None;
+            self.retire_open_segment();
             self.active_stream_epoch = cur;
             self.next_segment = 0;
         }
+    }
+
+    fn cell_eligible(reg: &RegisteredCell, active_stream: u64) -> bool {
+        if reg.stream_epoch != active_stream || reg.large_in_flight || reg.sink.is_stopped() {
+            return false;
+        }
+        if rules().wal_contiguous && reg.sink.head_acked() < reg.halted_until {
+            return false;
+        }
+        true
     }
 
     fn scan_ready_totals(&mut self) -> (usize, usize, usize, usize, bool) {
@@ -1004,11 +1918,22 @@ impl SharedFastWalDriver {
         let mut ready_cells = 0usize;
         let mut active_cells = 0usize;
         for reg in state.cells.values() {
-            if reg.stream_epoch != self.active_stream_epoch {
+            if !Self::cell_eligible(reg, self.active_stream_epoch) {
                 continue;
             }
             active_cells = active_cells.saturating_add(1);
-            let (c, b) = reg.sink.drain_covered_and_count();
+            let (mut c, mut b) = reg.sink.drain_covered_and_count();
+            if let Some((ready, _)) = &reg.ready_large {
+                let acked = reg.sink.head_acked();
+                let rc = ready.iter().filter(|x| x.epoch > acked).count();
+                let rb: usize = ready
+                    .iter()
+                    .filter(|x| x.epoch > acked)
+                    .map(StagedCommit::estimated_wal_bytes)
+                    .sum();
+                c = c.saturating_add(rc);
+                b = b.saturating_add(rb);
+            }
             if c > 0 {
                 ready_cells = ready_cells.saturating_add(1);
             }
@@ -1018,12 +1943,82 @@ impl SharedFastWalDriver {
         (total_commits, total_bytes, ready_cells, active_cells, state.stopped)
     }
 
+    /// Waits for `wake_writer`, any background `large_uploads` / `reactivations` / `cold_checks`
+    /// completion, or an optional timer, polling all active futures concurrently so no cell stalls
+    /// waiting for unrelated background work (`#3936`, `#3941`, `#3948`, board 16170).
+    async fn wait_for_event(&mut self, timer: Option<&mut BoxFuture<'static, ()>>) -> bool {
+        let hub = self.hub.clone();
+        let notified = hub.wake_writer.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let large_fut = async {
+            if self.large_uploads.is_empty() {
+                std::future::pending().await
+            } else {
+                self.large_uploads.next().await
+            }
+        };
+        let react_fut = async {
+            if self.reactivations.is_empty() {
+                std::future::pending().await
+            } else {
+                self.reactivations.next().await
+            }
+        };
+        let check_fut = async {
+            if self.cold_checks.is_empty() {
+                std::future::pending().await
+            } else {
+                self.cold_checks.next().await
+            }
+        };
+        let retry_fut = async {
+            if self.retry_timers.is_empty() {
+                std::future::pending().await
+            } else {
+                self.retry_timers.next().await
+            }
+        };
+        let timer_fut = async {
+            match timer {
+                Some(t) => t.as_mut().await,
+                None => std::future::pending().await,
+            }
+        };
+        // Deterministic branch polling (`biased;`) so madsim determinism checks never draw from
+        // tokio's non-seeded `select!` PRNG (board 16322). Poll `timer_fut` first so an expired
+        // linger timer breaks immediately, then background completions, then `notified`.
+        tokio::select! {
+            biased;
+            _ = timer_fut => true,
+            Some(outcome) = large_fut => {
+                self.finish_large_upload(outcome);
+                false
+            }
+            Some(outcome) = react_fut => {
+                self.finish_reactivation(outcome);
+                false
+            }
+            Some(outcome) = check_fut => {
+                self.finish_cold_check(outcome);
+                false
+            }
+            Some(wake) = retry_fut => {
+                self.handle_retry_wake(wake);
+                false
+            }
+            _ = notified => false,
+        }
+    }
+
     async fn take_batch(&mut self) -> (Vec<CellBatch>, bool) {
         loop {
-            let hub = self.hub.clone();
-            let notified = hub.wake_writer.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            self.drain_background_completions();
+            self.sync_stream_epoch();
+            self.schedule_reactivations();
+            self.poll_stopped_rolled_deps();
+
             let (count, bytes, ready_cells, active_cells, stopped) = self.scan_ready_totals();
             if count == 0 {
                 if stopped {
@@ -1032,16 +2027,7 @@ impl SharedFastWalDriver {
                 if self.has_reclaimable_rolled() {
                     return (Vec::new(), false);
                 }
-                if self.rolled_ready()
-                    && let Some(wait) = self.reclaim_wait.as_mut()
-                {
-                    if let Either::Right(_) = futures::future::select(notified, wait.as_mut()).await
-                    {
-                        self.reclaim_wait = None;
-                    }
-                    continue;
-                }
-                notified.await;
+                self.wait_for_event(None).await;
                 continue;
             }
             self.batcher.note_queued(count);
@@ -1054,9 +2040,6 @@ impl SharedFastWalDriver {
             if !linger.is_zero() {
                 let mut sleep = (self.clock)(linger);
                 loop {
-                    let wake = hub.wake_writer.notified();
-                    tokio::pin!(wake);
-                    wake.as_mut().enable();
                     let (cur_c, cur_b, cur_ready, cur_active, cur_stopped) =
                         self.scan_ready_totals();
                     if cur_stopped
@@ -1066,189 +2049,450 @@ impl SharedFastWalDriver {
                     {
                         break;
                     }
-                    match futures::future::select(wake, sleep.as_mut()).await {
-                        Either::Left(_) => continue,
-                        Either::Right(_) => break,
+                    if self.wait_for_event(Some(&mut sleep)).await {
+                        break;
                     }
                 }
             }
 
-            // Pop commits fairly across all ready cells attached to `active_stream_epoch`.
-            let snapshot: Vec<(
-                u64,
-                CellId,
-                u64,
-                Arc<Ring>,
-                Arc<FastWalSink>,
-                Arc<dyn SharedLargeUploader>,
-            )> = {
-                let s = self.hub.state.lock().unwrap();
-                let mut list: Vec<_> = s
-                    .cells
-                    .iter()
-                    .filter(|(_, reg)| reg.stream_epoch == self.active_stream_epoch)
-                    .map(|(&id, reg)| {
-                        (
-                            id,
-                            reg.cell,
-                            reg.wal_epoch,
-                            reg.keys.clone(),
-                            reg.sink.clone(),
-                            reg.large_uploader.clone(),
-                        )
-                    })
-                    .collect();
-                if !list.is_empty() {
-                    let pos = list.partition_point(|(id, ..)| *id <= self.rr_cursor);
-                    let mid = pos % list.len();
-                    list.rotate_left(mid);
-                }
-                list
-            };
+            // Pop commits fairly across all eligible cells on `active_stream_epoch`.
+            // Cells whose next commit carries large extents (`largeBeforeWal`) launch a
+            // non-blocking upload on `self.large_uploads` so inline-only cells proceed without
+            // waiting (`#3948`).
+            let max_single_batch_bytes = usize::try_from(
+                self.hub
+                    .max_segment_bytes
+                    .saturating_sub(SHARED_HEADER_LEN as u64 + SHARED_SEGMENT_OVERHEAD),
+            )
+            .unwrap_or(MAX_BATCH_BYTES);
+            let batch_byte_cap = MAX_BATCH_BYTES.min(max_single_batch_bytes);
+            let active_stream = self.active_stream_epoch;
+            let need_large_upload = rules().wal_after_large;
 
             let mut out = Vec::new();
+            let mut started_large = false;
             let mut batch_commits = 0usize;
             let mut batch_bytes = 0usize;
             let mut last_id = self.rr_cursor;
-            for (reg_id, cell, wal_epoch, keys, sink, large_uploader) in snapshot {
-                if batch_commits >= MAX_BATCH_COMMITS
-                    || (batch_commits > 0 && batch_bytes >= MAX_BATCH_BYTES)
-                {
-                    break;
+            {
+                let mut s = self.hub.state.lock().unwrap();
+                let mut reg_ids: Vec<u64> = s
+                    .cells
+                    .iter()
+                    .filter(|(_, reg)| Self::cell_eligible(reg, active_stream))
+                    .map(|(&id, _)| id)
+                    .collect();
+                if !reg_ids.is_empty() {
+                    let pos = reg_ids.partition_point(|id| *id <= self.rr_cursor);
+                    let mid = pos % reg_ids.len();
+                    reg_ids.rotate_left(mid);
                 }
-                let rem_commits = MAX_BATCH_COMMITS.saturating_sub(batch_commits);
-                let rem_bytes = if batch_commits == 0 {
-                    usize::MAX
-                } else {
-                    MAX_BATCH_BYTES.saturating_sub(batch_bytes)
-                };
-                let (popped, used_bytes) = sink.pop_up_to(rem_commits, rem_bytes);
-                if popped.is_empty() {
-                    continue;
+                for reg_id in reg_ids {
+                    if batch_commits >= MAX_BATCH_COMMITS
+                        || (batch_commits > 0 && batch_bytes >= batch_byte_cap)
+                    {
+                        break;
+                    }
+                    let Some(reg) = s.cells.get_mut(&reg_id) else { continue };
+                    // First, drain any pre-uploaded large-extent batch for this cell in order.
+                    if let Some((mut commits, mut holdings)) = reg.ready_large.take() {
+                        let acked = reg.sink.head_acked();
+                        let mut kept_c = Vec::with_capacity(commits.len());
+                        let mut kept_h = Vec::with_capacity(holdings.len());
+                        for (c, h) in commits.drain(..).zip(holdings.drain(..)) {
+                            if c.epoch > acked {
+                                kept_c.push(c);
+                                kept_h.push(h);
+                            }
+                        }
+                        if !kept_c.is_empty() {
+                            let used: usize =
+                                kept_c.iter().map(StagedCommit::estimated_wal_bytes).sum();
+                            batch_commits = batch_commits.saturating_add(kept_c.len());
+                            batch_bytes = batch_bytes.saturating_add(used);
+                            last_id = reg_id;
+                            out.push(CellBatch {
+                                reg_id,
+                                cell: reg.cell,
+                                wal_epoch: reg.wal_epoch,
+                                keys: reg.keys.clone(),
+                                sink: reg.sink.clone(),
+                                cold: reg.large_uploader.clone(),
+                                commits: kept_c,
+                                holdings: kept_h,
+                            });
+                            continue;
+                        }
+                    }
+                    let rem_commits = MAX_BATCH_COMMITS.saturating_sub(batch_commits);
+                    let rem_bytes = if batch_commits == 0 {
+                        batch_byte_cap
+                    } else {
+                        batch_byte_cap.saturating_sub(batch_bytes)
+                    };
+                    let allow_first_oversize = batch_commits == 0;
+                    let (popped, used_bytes, has_large) = reg.sink.pop_up_to_split(
+                        rem_commits,
+                        rem_bytes,
+                        allow_first_oversize,
+                        need_large_upload,
+                    );
+                    if popped.is_empty() {
+                        continue;
+                    }
+                    let (mut commits, holdings): (Vec<_>, Vec<_>) = popped.into_iter().unzip();
+                    if has_large && need_large_upload {
+                        let mut uploads = Vec::new();
+                        for commit in &mut commits {
+                            for large in &mut commit.large_extents {
+                                let key = layout::extent(
+                                    reg.cell,
+                                    reg.wal_epoch,
+                                    large.bucket_segment,
+                                    ExtentId::new(reg.cell.id, large.sequence),
+                                );
+                                let data = std::mem::replace(
+                                    &mut large.data,
+                                    StagedLargeData::Bytes(Vec::new()),
+                                );
+                                uploads.push((key, large.bucket_segment, data.into_body()));
+                            }
+                        }
+                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                        reg.large_in_flight = true;
+                        reg.large_cancel = Some(cancel_tx);
+                        started_large = true;
+                        let cell = reg.cell;
+                        let sink = reg.sink.clone();
+                        let uploader = reg.large_uploader.clone();
+                        self.large_uploads.push(
+                            async move {
+                                let result = if uploads.is_empty() {
+                                    Some(Ok(()))
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_rx => None,
+                                        res = uploader.upload_large(uploads) => Some(res),
+                                    }
+                                };
+                                LargeUploadOutcome {
+                                    reg_id,
+                                    cell,
+                                    stream_epoch: active_stream,
+                                    sink,
+                                    commits,
+                                    holdings,
+                                    result,
+                                }
+                            }
+                            .boxed(),
+                        );
+                        continue;
+                    }
+                    batch_commits = batch_commits.saturating_add(commits.len());
+                    batch_bytes = batch_bytes.saturating_add(used_bytes);
+                    last_id = reg_id;
+                    out.push(CellBatch {
+                        reg_id,
+                        cell: reg.cell,
+                        wal_epoch: reg.wal_epoch,
+                        keys: reg.keys.clone(),
+                        sink: reg.sink.clone(),
+                        cold: reg.large_uploader.clone(),
+                        commits,
+                        holdings,
+                    });
                 }
-                batch_commits = batch_commits.saturating_add(popped.len());
-                batch_bytes = batch_bytes.saturating_add(used_bytes);
-                last_id = reg_id;
-                let (commits, holdings): (Vec<_>, Vec<_>) = popped.into_iter().unzip();
-                out.push(CellBatch {
-                    cell,
-                    wal_epoch,
-                    keys,
-                    sink,
-                    large_uploader,
-                    commits,
-                    _holdings: holdings,
-                });
             }
             self.rr_cursor = last_id;
+            if out.is_empty() && started_large {
+                // Only large-extent uploads were started on this pass; loop to await their
+                // completion or new inline commits from other cells.
+                continue;
+            }
             let stopped_now = self.hub.state.lock().unwrap().stopped;
             return (out, stopped_now);
         }
     }
 
+    fn halt_cell_on_drop(&self, reg_id: u64, sink: &FastWalSink, last_ep: u64) {
+        let mut urge = false;
+        {
+            let mut s = self.hub.state.lock().unwrap();
+            if let Some(reg) = s.cells.get_mut(&reg_id) {
+                if last_ep > sink.head_acked() {
+                    reg.halted_until = reg.halted_until.max(last_ep);
+                }
+                sink.set_degraded_flag(true);
+                urge = true;
+            }
+        }
+        if urge {
+            sink.urge_cold_now();
+        }
+    }
+
+    fn halt_uncovered_cells(&self, encoded_cells: &[EncodedCell]) {
+        for ec in encoded_cells {
+            if ec.sink.head_acked() < ec.last_ep {
+                self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+            }
+        }
+    }
+
+    fn degrade_active_stream_cells(&self, stream_epoch: u64) {
+        let to_urge: Vec<Arc<FastWalSink>> = {
+            let s = self.hub.state.lock().unwrap();
+            s.cells
+                .values()
+                .filter(|r| r.stream_epoch == stream_epoch)
+                .filter_map(|r| (!r.sink.set_degraded_flag(true)).then(|| r.sink.clone()))
+                .collect()
+        };
+        for sink in to_urge {
+            sink.urge_cold_now();
+        }
+    }
+
     async fn flush_batches(&mut self, mut batches: Vec<CellBatch>) {
-        // Drop any commits already covered by cold heads.
+        // Drop any commits already covered by cold heads while keeping remaining `Holding` guards.
         batches.retain_mut(|cb| {
             let acked = cb.sink.head_acked();
-            cb.commits.retain(|c| c.epoch > acked);
+            let mut kept_c = Vec::with_capacity(cb.commits.len());
+            let mut kept_h = Vec::with_capacity(cb.holdings.len());
+            for (c, h) in cb.commits.drain(..).zip(cb.holdings.drain(..)) {
+                if c.epoch > acked {
+                    kept_c.push(c);
+                    kept_h.push(h);
+                }
+            }
+            cb.commits = kept_c;
+            cb.holdings = kept_h;
             !cb.commits.is_empty()
         });
         if batches.is_empty() {
             return;
         }
 
-        // Step 1 (`largeBeforeWal`): upload each cell's large extents to its cold regional bucket
-        // concurrently before appending the shared WAL batch.
-        if rules().wal_after_large {
-            let mut failed_cells = Vec::new();
-            for (idx, cb) in batches.iter_mut().enumerate() {
-                let mut uploads = Vec::new();
-                for commit in &mut cb.commits {
-                    for large in &mut commit.large_extents {
-                        let key = layout::extent(
-                            cb.cell,
-                            cb.wal_epoch,
-                            large.bucket_segment,
-                            ExtentId::new(cb.cell.id, large.sequence),
-                        );
-                        let data =
-                            std::mem::replace(&mut large.data, StagedLargeData::Bytes(Vec::new()));
-                        uploads.push((key, large.bucket_segment, data.into_body()));
-                    }
-                }
-                if !uploads.is_empty()
-                    && let Err(err) = cb.large_uploader.upload_large(uploads).await
-                {
-                    log::warn!(
-                        "cladefs: shared fast WAL large extent upload failed for {}: {err}; \
-                         degrading cell to cold upload",
-                        cb.cell
-                    );
-                    cb.sink.set_degraded(true);
-                    failed_cells.push(idx);
-                }
-            }
-            for idx in failed_cells.into_iter().rev() {
-                batches.remove(idx);
-            }
-            batches.retain_mut(|cb| {
-                let acked = cb.sink.head_acked();
-                cb.commits.retain(|c| c.epoch > acked);
-                !cb.commits.is_empty()
-            });
-            if batches.is_empty() {
-                return;
-            }
-        }
-
-        let total_commits: usize = batches.iter().map(|cb| cb.commits.len()).sum();
-        let mut encoded_cells: Vec<(
-            CellId,
-            u64,
-            Arc<Ring>,
-            Arc<FastWalSink>,
-            u64,
-            Vec<FastWalCommit>,
-        )> = Vec::with_capacity(batches.len());
-        let mut approx_bytes = 64usize;
+        let hard_limit = self
+            .hub
+            .max_segment_bytes
+            .min(MAX_RECOVERY_WAL_OBJECT_BYTES.saturating_sub(SHARED_SEGMENT_OVERHEAD));
+        let mut encoded_cells: Vec<EncodedCell> = Vec::with_capacity(batches.len());
         for cb in batches {
             let last_ep = cb.commits.last().map_or(0, |c| c.epoch);
             let wire_commits: Vec<FastWalCommit> =
                 cb.commits.into_iter().map(StagedCommit::into_wire_commit).collect();
             let sz = bincode::serialized_size(&wire_commits).unwrap_or(u64::MAX);
-            if sz > MAX_RECORD_PAYLOAD as u64 {
+            let single_len = wire::shared_batch_encoded_len(true, &[sz]).unwrap_or(u64::MAX);
+            if sz > MAX_RECORD_PAYLOAD as u64 || single_len > hard_limit {
                 log::warn!(
-                    "cladefs: shared fast WAL batch for {} ({sz} bytes) exceeds limit; \
-                     degrading to cold upload",
+                    "cladefs: shared fast WAL batch for {} ({sz} bytes, encoded {single_len}) \
+                     exceeds recovery limit {hard_limit}; halting cell until cold head catches up",
                     cb.cell
                 );
-                cb.sink.set_degraded(true);
+                self.halt_cell_on_drop(cb.reg_id, &cb.sink, last_ep);
                 continue;
             }
-            approx_bytes = approx_bytes.saturating_add(sz as usize).saturating_add(128);
-            encoded_cells.push((cb.cell, cb.wal_epoch, cb.keys, cb.sink, last_ep, wire_commits));
+            encoded_cells.push(EncodedCell {
+                reg_id: cb.reg_id,
+                cell: cb.cell,
+                wal_epoch: cb.wal_epoch,
+                keys: cb.keys,
+                sink: cb.sink,
+                cold: cb.cold,
+                last_ep,
+                wire_commits,
+                payload_len: sz,
+                _holdings: cb.holdings,
+            });
         }
         if encoded_cells.is_empty() {
             return;
         }
 
-        if self.hub.state.lock().unwrap().stream_epoch > self.active_stream_epoch {
-            // Same-host reopen already rotated past this stream while our batch was being staged;
-            // surviving cells on `self.active_stream_epoch` were already marked degraded.
-            self.sync_stream_epoch();
-            return;
+        // Partition `encoded_cells` into sub-batches that each fit strictly within `hard_limit`
+        // even on a fresh segment (including `CFWAL002` header + terminal marker overhead, `#3938`).
+        let mut sub_batches: Vec<Vec<EncodedCell>> = Vec::new();
+        let mut cur: Vec<EncodedCell> = Vec::new();
+        let mut cur_lens: Vec<u64> = Vec::new();
+        for item in encoded_cells {
+            cur_lens.push(item.payload_len);
+            let would_len = wire::shared_batch_encoded_len(true, &cur_lens).unwrap_or(u64::MAX);
+            if !cur.is_empty() && (cur.len() >= MAX_SHARED_BATCH_ENTRIES || would_len > hard_limit)
+            {
+                cur_lens.pop();
+                sub_batches.push(std::mem::take(&mut cur));
+                cur_lens.clear();
+                cur_lens.push(item.payload_len);
+            }
+            cur.push(item);
+        }
+        if !cur.is_empty() {
+            sub_batches.push(cur);
         }
 
-        // Step 2: proactive segment rollover (`rollBeforeLimit`, `rollBeforeNext`).
+        let mut sub_iter = sub_batches.into_iter();
+        while let Some(sub) = sub_iter.next() {
+            if !self.flush_sub_batch(sub, hard_limit).await {
+                // Halt any remaining unprocessed sub-batches so a later append can never
+                // acknowledge across a dropped commit gap (`#4060`).
+                for remaining in sub_iter {
+                    self.halt_uncovered_cells(&remaining);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Acquires an upload [`Budget`] slot while continuing to poll driver-owned background futures
+    /// (`large_uploads`, `reactivations`, `cold_checks`, `retry_timers`) so reconciliation can
+    /// NEVER self-deadlock on a slot held by an in-flight large upload (`#4146`).
+    async fn hold_upload_budget_polling(
+        &mut self,
+        budget: &Arc<Budget>,
+        bytes: u64,
+    ) -> bucket_cell::fetch::Slot {
+        let hold = budget.hold(Priority::Demand, bytes);
+        tokio::pin!(hold);
+        loop {
+            let large_fut = async {
+                if self.large_uploads.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.large_uploads.next().await
+                }
+            };
+            let react_fut = async {
+                if self.reactivations.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.reactivations.next().await
+                }
+            };
+            let check_fut = async {
+                if self.cold_checks.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.cold_checks.next().await
+                }
+            };
+            let retry_fut = async {
+                if self.retry_timers.is_empty() {
+                    std::future::pending().await
+                } else {
+                    self.retry_timers.next().await
+                }
+            };
+            tokio::select! {
+                biased;
+                permit = &mut hold => return permit,
+                Some(outcome) = large_fut => self.finish_large_upload(outcome),
+                Some(outcome) = react_fut => self.finish_reactivation(outcome),
+                Some(outcome) = check_fut => self.finish_cold_check(outcome),
+                Some(wake) = retry_fut => self.handle_retry_wake(wake),
+            }
+        }
+    }
+
+    /// Bounded, memory-budgeted raw read of a fast WAL segment for `Precondition` reconciliation
+    /// (`#4063`, `#4146`), preserving raw `bucket::Error` visibility for the driver and polling
+    /// background `large_uploads` while waiting for any upload-budget grant so the driver never
+    /// deadlocks itself.
+    async fn read_segment_for_reconcile(
+        &mut self,
+        key: &str,
+        hot_budget: Option<Arc<HotBudget>>,
+        upload_budget: Option<Arc<Budget>>,
+    ) -> Result<(Vec<u8>, Holding), ReconcileReadError> {
+        let fast = self.fast_bucket.clone();
+        let meta = fast.head(key).await.map_err(ReconcileReadError::Bucket)?;
+        if meta.size > MAX_RECOVERY_WAL_OBJECT_BYTES {
+            return Err(ReconcileReadError::Oversize(meta.size));
+        }
+        let _upload_slot = match upload_budget {
+            Some(ref b) => Some(self.hold_upload_budget_polling(b, meta.size).await),
+            None => None,
+        };
+        let mut holding = Holding::on(hot_budget);
+        holding.hold(meta.size);
+        let bytes = if meta.size == 0 {
+            Vec::new()
+        } else {
+            fast.get_range(key, ByteRange::Bounded(0..meta.size))
+                .await
+                .map_err(ReconcileReadError::Bucket)?
+        };
+        let after = fast.head(key).await.map_err(ReconcileReadError::Bucket)?;
+        if after.version != meta.version
+            || after.size != meta.size
+            || bytes.len() as u64 != meta.size
+        {
+            return Err(ReconcileReadError::Changed);
+        }
+        Ok((bytes, holding))
+    }
+
+    /// Interruptible credential-refresh probe on `bucket::Error::Expired` (`#4074`): sends cheap
+    /// `HEAD` probes until credentials recover rather than resending a multi-MiB encrypted batch.
+    /// Returns `Ok(true)` once ready to resend, `Ok(false)` if interrupted (covered/stopped/rotated),
+    /// or `Err(bucket::Error)` on permanent refusal.
+    async fn probe_expired_interruptible(
+        &mut self,
+        key: &str,
+        encoded_cells: &[EncodedCell],
+        batch_stream_epoch: u64,
+    ) -> Result<bool, bucket::Error> {
+        self.degrade_active_stream_cells(batch_stream_epoch);
+        let mut checks = 0u32;
+        loop {
+            if Self::all_cells_covered(encoded_cells) {
+                return Ok(false);
+            }
+            checks = checks.saturating_add(1);
+            let delay = Duration::from_millis((50u64 << checks.min(7)).min(5_000));
+            if !self.sleep_interruptible(delay, encoded_cells, batch_stream_epoch).await {
+                return Ok(false);
+            }
+            match self.fast_bucket.head(key).await {
+                Ok(_) | Err(bucket::Error::NotFound) => return Ok(true),
+                Err(err @ (bucket::Error::Refused(_) | bucket::Error::Unsupported)) => {
+                    return Err(err);
+                }
+                // Any other answer, credentials still expired among them: probe again.
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Appends one bounded sub-batch while holding both its staged plaintext `Holding` guards
+    /// (`#3939`) and an explicit `Holding` for the encoded wire buffer (`#4066`).
+    /// Returns `true` if more sub-batches may proceed, `false` if the stream rotated/stopped.
+    async fn flush_sub_batch(&mut self, encoded_cells: Vec<EncodedCell>, hard_limit: u64) -> bool {
+        let total_commits: usize = encoded_cells.iter().map(|ec| ec.wire_commits.len()).sum();
+        let payload_lens: Vec<u64> = encoded_cells.iter().map(|ec| ec.payload_len).collect();
+        let hot_budget = encoded_cells.iter().find_map(|ec| ec.sink.hot_budget());
+        let upload_budget = encoded_cells.iter().find_map(|ec| ec.cold.upload_budget());
+
+        if self.hub.state.lock().unwrap().stream_epoch > self.active_stream_epoch {
+            self.halt_uncovered_cells(&encoded_cells);
+            self.sync_stream_epoch();
+            return false;
+        }
+
+        // Step 2: proactive segment rollover (`rollBeforeLimit`, `rollBeforeNext`, `#3938`).
         if let Some(open) = &self.open {
+            let exact_append_len =
+                wire::shared_batch_encoded_len(open.offset == 0, &payload_lens).unwrap_or(u64::MAX);
             let hit_parts =
                 rules().wal_rolls_before_limit && open.appends >= self.hub.max_writer_appends;
-            let hit_bytes = open.offset > 0
-                && open.offset.saturating_add(approx_bytes as u64) > self.hub.max_segment_bytes;
+            let hit_bytes =
+                open.offset > 0 && open.offset.saturating_add(exact_append_len) > hard_limit;
             if hit_parts || hit_bytes {
-                if !self.roll_current_segment().await {
-                    // Stream was fenced while rolling; cells on this stream were degraded.
-                    return;
+                if !self.roll_current_segment(&encoded_cells).await {
+                    self.halt_uncovered_cells(&encoded_cells);
+                    return false;
                 }
             }
         }
@@ -1260,6 +2504,7 @@ impl SharedFastWalDriver {
                 let mut s = self.hub.state.lock().unwrap();
                 if s.stream_epoch == self.active_stream_epoch {
                     s.cur_seg = seg;
+                    s.stream_written = true;
                 }
             }
             self.open = Some(OpenSharedSegment {
@@ -1267,171 +2512,935 @@ impl SharedFastWalDriver {
                 segment: seg,
                 offset: 0,
                 appends: 0,
-                cell_max_epochs: HashMap::new(),
+                cell_max_epochs: BTreeMap::new(),
             });
         }
 
-        let open = self.open.as_ref().expect("open shared segment");
-        let header = SharedWalHeader {
-            host_incarnation: self.hub.host_incarnation,
-            stream_epoch: open.stream_epoch,
-            segment: open.segment,
-        };
-        let start_offset = open.offset;
+        let batch_stream_epoch = self.active_stream_epoch;
         let salts: Vec<extent_keys::Salt> =
             (0..encoded_cells.len()).map(|_| extent_keys::Salt::random()).collect();
-        let inputs: Vec<wire::SharedBatchInput<'_>> = encoded_cells
-            .iter()
-            .zip(&salts)
-            .map(|((cell, wal_epoch, keys, _, _, commits), salt)| wire::SharedBatchInput {
-                cell: *cell,
-                cell_epoch: *wal_epoch,
-                keys,
-                salt: *salt,
-                commits,
-            })
-            .collect();
-        let payload = match wire::encode_shared_batch(&header, start_offset, &inputs) {
-            Ok(bytes) => Bytes::from(bytes),
-            Err(err) => {
-                log::error!("cladefs: encoding shared fast WAL batch failed: {err}");
-                for (_, _, _, sink, _, _) in &encoded_cells {
-                    sink.set_degraded(true);
-                }
-                return;
+        let mut header = {
+            let open = self.open.as_ref().expect("open shared segment");
+            SharedWalHeader {
+                host_incarnation: self.hub.host_incarnation,
+                stream_epoch: open.stream_epoch,
+                segment: open.segment,
             }
         };
-        let payload_len = payload.len() as u64;
-        let key = layout::shared_wal(header.host_incarnation, header.stream_epoch, header.segment);
+        let mut start_offset = self.open.as_ref().expect("open shared segment").offset;
+        let (mut payload, payload_cap) =
+            match Self::encode_cells(&header, start_offset, &encoded_cells, &salts) {
+                Ok(encoded) => encoded,
+                Err(err) => {
+                    log::error!("cladefs: encoding shared fast WAL batch failed: {err}");
+                    for ec in &encoded_cells {
+                        self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+                    }
+                    return true;
+                }
+            };
+        let mut payload_holding = Holding::on(hot_budget.clone());
+        payload_holding.hold(payload_cap);
+        let mut payload_len = payload.len() as u64;
+        debug_assert!(
+            start_offset.saturating_add(payload_len) <= hard_limit,
+            "shared WAL segment would exceed recovery limit"
+        );
+        let mut key =
+            layout::shared_wal(header.host_incarnation, header.stream_epoch, header.segment);
 
         let started = Instant::now();
         let mut transient_failures = 0u32;
+        let mut in_progress = 0u32;
         loop {
-            match bucket::append(&*self.fast_bucket, &key, start_offset, payload.clone()).await {
-                Ok(Appended::Appended(_)) => {
+            fail::fail_point!("fast_wal::shared_append");
+            match self.fast_bucket.append(&key, start_offset, payload.clone()).await {
+                Ok(new_len) => {
                     let rtt = started.elapsed();
-                    let open = self.open.as_mut().expect("open shared segment");
-                    open.offset = open.offset.saturating_add(payload_len);
-                    open.appends = open.appends.saturating_add(1);
-                    for (cell, _, _, sink, last_ep, _) in &encoded_cells {
-                        open.cell_max_epochs
-                            .entry(*cell)
-                            .and_modify(|(ep, _)| *ep = (*ep).max(*last_ep))
-                            .or_insert((*last_ep, sink.clone()));
-                        sink.set_degraded(false);
-                        sink.mark_durable(*last_ep);
-                    }
+                    self.record_append_success(&encoded_cells, batch_stream_epoch, new_len, None);
                     self.batcher.observe(total_commits, rtt);
-                    return;
+                    return true;
                 }
-                Ok(Appended::Precondition) => {
-                    // Shared segment was fenced by a taker recovering some cell on this host.
-                    // Degrade all cells attached to this stream_epoch so each swaps its cold head
-                    // safely (taken-over cells fail CAS and halt; surviving cells lose zero
-                    // commits) and advance the hub to `stream_epoch + 1` for future activations.
-                    log::warn!(
-                        "cladefs: shared fast WAL {key} fenced at offset {start_offset}; \
-                         rotating host stream epoch"
-                    );
-                    self.handle_stream_fenced();
-                    return;
+                Err(bucket::Error::Precondition | bucket::Error::AlreadyExists)
+                    if !rules().wal_offset_checked =>
+                {
+                    let new_offset = match self.fast_bucket.head(&key).await {
+                        Ok(meta) => meta.size,
+                        Err(bucket::Error::NotFound) => 0,
+                        Err(err) => {
+                            self.abort_stream_on(&key, &err);
+                            return false;
+                        }
+                    };
+                    start_offset = new_offset;
+                    match Self::encode_cells(&header, start_offset, &encoded_cells, &salts) {
+                        Ok((bytes, cap)) => {
+                            payload_len = bytes.len() as u64;
+                            payload_holding = Holding::on(hot_budget.clone());
+                            payload_holding.hold(cap);
+                            payload = bytes;
+                        }
+                        Err(err) => {
+                            self.abort_stream_on(&key, &err);
+                            return false;
+                        }
+                    }
                 }
-                Err(err) => {
-                    for (_, _, _, sink, _, _) in &encoded_cells {
-                        sink.set_degraded(true);
+                Err(bucket::Error::Precondition | bucket::Error::AlreadyExists) => {
+                    // Reconcile lost-reply retry, transient 409 write-in-progress, or late
+                    // timed-out batch before assuming a takeover fence (`#3937`, `#4063`, `#4067`).
+                    match self
+                        .read_segment_for_reconcile(&key, hot_budget.clone(), upload_budget.clone())
+                        .await
+                    {
+                        Ok((bytes, _read_holding)) => {
+                            if bytes.len() == SHARED_TOMBSTONE_LEN {
+                                match wire::decode_shared_tombstone(
+                                    &bytes,
+                                    header.host_incarnation,
+                                    header.segment,
+                                ) {
+                                    Ok(SharedTombstone::EmptyFence { .. }) => {
+                                        if !rules().wal_shared_degrade_on_fence {
+                                            // Fault-injection mode (board 16171): rotate without
+                                            // degrading and append directly to the new stream.
+                                            self.handle_stream_fenced();
+                                            let seg = self.next_segment;
+                                            self.next_segment = self.next_segment.saturating_add(1);
+                                            {
+                                                let mut s = self.hub.state.lock().unwrap();
+                                                if s.stream_epoch == self.active_stream_epoch {
+                                                    s.cur_seg = seg;
+                                                    s.stream_written = true;
+                                                }
+                                            }
+                                            self.open = Some(OpenSharedSegment {
+                                                stream_epoch: self.active_stream_epoch,
+                                                segment: seg,
+                                                offset: 0,
+                                                appends: 0,
+                                                cell_max_epochs: BTreeMap::new(),
+                                            });
+                                            header = SharedWalHeader {
+                                                host_incarnation: self.hub.host_incarnation,
+                                                stream_epoch: self.active_stream_epoch,
+                                                segment: seg,
+                                            };
+                                            key = layout::shared_wal(
+                                                header.host_incarnation,
+                                                header.stream_epoch,
+                                                header.segment,
+                                            );
+                                            start_offset = 0;
+                                            match Self::encode_cells(
+                                                &header,
+                                                start_offset,
+                                                &encoded_cells,
+                                                &salts,
+                                            ) {
+                                                Ok((bytes, cap)) => {
+                                                    payload_len = bytes.len() as u64;
+                                                    payload_holding =
+                                                        Holding::on(hot_budget.clone());
+                                                    payload_holding.hold(cap);
+                                                    payload = bytes;
+                                                    continue;
+                                                }
+                                                Err(err) => {
+                                                    log::error!(
+                                                        "cladefs: shared fast WAL {key}: encoding its batch: {err}"
+                                                    );
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                        self.halt_uncovered_cells(&encoded_cells);
+                                        self.handle_stream_fenced();
+                                        return false;
+                                    }
+                                    Ok(SharedTombstone::Rolled { .. }) => {
+                                        log::error!(
+                                            "cladefs: shared fast WAL {key} unexpectedly holds \
+                                             CFTT rolled tombstone at offset {start_offset}; \
+                                             rotating without overwriting"
+                                        );
+                                        self.halt_uncovered_cells(&encoded_cells);
+                                        self.abort_stream_without_overwrite();
+                                        return false;
+                                    }
+                                    Err(err) => {
+                                        log::error!(
+                                            "cladefs: shared fast WAL {key} holds invalid 24-byte \
+                                             tombstone ({err}); rotating without overwriting"
+                                        );
+                                        self.halt_uncovered_cells(&encoded_cells);
+                                        self.abort_stream_without_overwrite();
+                                        return false;
+                                    }
+                                }
+                            }
+                            match wire::inspect_shared_segment(
+                                &bytes,
+                                &header,
+                                start_offset,
+                                &payload,
+                            ) {
+                                Ok(insp) if insp.matches_at_offset => {
+                                    // Our exact batch already landed (lost-reply retry)!
+                                    let rtt = started.elapsed();
+                                    let landed_end = start_offset.saturating_add(payload_len);
+                                    let cur_len = bytes.len() as u64;
+                                    self.record_append_success(
+                                        &encoded_cells,
+                                        batch_stream_epoch,
+                                        cur_len,
+                                        Some(insp.batch_count),
+                                    );
+                                    self.batcher.observe(total_commits, rtt);
+                                    if insp.ended_by_fence {
+                                        self.handle_stream_fenced();
+                                        return false;
+                                    }
+                                    if insp.ended_by_roll || cur_len > landed_end {
+                                        self.abort_stream_without_overwrite();
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                Ok(insp)
+                                    if !insp.ended_by_fence
+                                        && !insp.ended_by_roll
+                                        && bytes.len() as u64 == start_offset
+                                        && in_progress + 1 < FENCE_REFUSALS =>
+                                {
+                                    // Unchanged at `start_offset` and unfenced: S3 409 write in
+                                    // progress. Pause interruptibly and retry.
+                                    in_progress = in_progress.saturating_add(1);
+                                    let delay = Duration::from_millis(
+                                        (50u64 << in_progress.min(7)).min(5_000),
+                                    );
+                                    if !self
+                                        .sleep_interruptible(
+                                            delay,
+                                            &encoded_cells,
+                                            batch_stream_epoch,
+                                        )
+                                        .await
+                                    {
+                                        return false;
+                                    }
+                                }
+                                Ok(insp)
+                                    if !insp.ended_by_fence
+                                        && !insp.ended_by_roll
+                                        && (bytes.len() as u64) > start_offset =>
+                                {
+                                    // An earlier timed-out batch of our own stream landed late.
+                                    // Advance cursor and re-encode (rolling first if needed).
+                                    let cur_len = bytes.len() as u64;
+                                    if let Some(open) = self.open.as_mut() {
+                                        open.offset = cur_len;
+                                        open.appends = open.appends.max(insp.batch_count);
+                                    }
+                                    let next_append_len =
+                                        wire::shared_batch_encoded_len(false, &payload_lens)
+                                            .unwrap_or(u64::MAX);
+                                    if cur_len.saturating_add(next_append_len) > hard_limit
+                                        || (rules().wal_rolls_before_limit
+                                            && insp.batch_count >= self.hub.max_writer_appends)
+                                    {
+                                        if !self.roll_current_segment(&encoded_cells).await {
+                                            self.halt_uncovered_cells(&encoded_cells);
+                                            return false;
+                                        }
+                                        let seg = self.next_segment;
+                                        self.next_segment = self.next_segment.saturating_add(1);
+                                        {
+                                            let mut s = self.hub.state.lock().unwrap();
+                                            if s.stream_epoch == self.active_stream_epoch {
+                                                s.cur_seg = seg;
+                                                s.stream_written = true;
+                                            }
+                                        }
+                                        self.open = Some(OpenSharedSegment {
+                                            stream_epoch: self.active_stream_epoch,
+                                            segment: seg,
+                                            offset: 0,
+                                            appends: 0,
+                                            cell_max_epochs: BTreeMap::new(),
+                                        });
+                                        header = SharedWalHeader {
+                                            host_incarnation: self.hub.host_incarnation,
+                                            stream_epoch: self.active_stream_epoch,
+                                            segment: seg,
+                                        };
+                                        key = layout::shared_wal(
+                                            header.host_incarnation,
+                                            header.stream_epoch,
+                                            header.segment,
+                                        );
+                                        start_offset = 0;
+                                    } else {
+                                        start_offset = cur_len;
+                                    }
+                                    match Self::encode_cells(
+                                        &header,
+                                        start_offset,
+                                        &encoded_cells,
+                                        &salts,
+                                    ) {
+                                        Ok((bytes, cap)) => {
+                                            payload_len = bytes.len() as u64;
+                                            payload_holding = Holding::on(hot_budget.clone());
+                                            payload_holding.hold(cap);
+                                            payload = bytes;
+                                        }
+                                        Err(err) => {
+                                            log::error!(
+                                                "cladefs: shared fast WAL {key}: encoding its batch: {err}"
+                                            );
+                                            for ec in &encoded_cells {
+                                                self.halt_cell_on_drop(
+                                                    ec.reg_id, &ec.sink, ec.last_ep,
+                                                );
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                }
+                                Ok(insp) if insp.ended_by_fence => {
+                                    // Verified takeover fence (`CFWX`, `#4067`)!
+                                    log::warn!(
+                                        "cladefs: shared fast WAL {key} fenced at offset \
+                                         {start_offset}; rotating host stream epoch"
+                                    );
+                                    if !rules().wal_shared_degrade_on_fence {
+                                        // Fault-injection mode (board 16171): rotate to the next
+                                        // stream epoch WITHOUT degrading or waiting for cold-head
+                                        // reactivation and append `encoded_cells` directly there.
+                                        self.handle_stream_fenced();
+                                        let seg = self.next_segment;
+                                        self.next_segment = self.next_segment.saturating_add(1);
+                                        {
+                                            let mut s = self.hub.state.lock().unwrap();
+                                            if s.stream_epoch == self.active_stream_epoch {
+                                                s.cur_seg = seg;
+                                                s.stream_written = true;
+                                            }
+                                        }
+                                        self.open = Some(OpenSharedSegment {
+                                            stream_epoch: self.active_stream_epoch,
+                                            segment: seg,
+                                            offset: 0,
+                                            appends: 0,
+                                            cell_max_epochs: BTreeMap::new(),
+                                        });
+                                        header = SharedWalHeader {
+                                            host_incarnation: self.hub.host_incarnation,
+                                            stream_epoch: self.active_stream_epoch,
+                                            segment: seg,
+                                        };
+                                        key = layout::shared_wal(
+                                            header.host_incarnation,
+                                            header.stream_epoch,
+                                            header.segment,
+                                        );
+                                        start_offset = 0;
+                                        match Self::encode_cells(
+                                            &header,
+                                            start_offset,
+                                            &encoded_cells,
+                                            &salts,
+                                        ) {
+                                            Ok((bytes, cap)) => {
+                                                payload_len = bytes.len() as u64;
+                                                payload_holding = Holding::on(hot_budget.clone());
+                                                payload_holding.hold(cap);
+                                                payload = bytes;
+                                                continue;
+                                            }
+                                            Err(err) => {
+                                                log::error!(
+                                                    "cladefs: shared fast WAL {key}: encoding its batch: {err}"
+                                                );
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    self.halt_uncovered_cells(&encoded_cells);
+                                    self.handle_stream_fenced();
+                                    return false;
+                                }
+                                Ok(insp) => {
+                                    // Unfenced persistent conflict (exhausted 409 retries or
+                                    // unexpected roll): NOT a verified fence (`#4067`). Rotate
+                                    // without overwriting the segment with `CFTX`.
+                                    log::error!(
+                                        "cladefs: shared fast WAL {key} persistent conflict at \
+                                         offset {start_offset} (insp={insp:?}, retries={in_progress}); \
+                                         rotating without overwriting"
+                                    );
+                                    self.halt_uncovered_cells(&encoded_cells);
+                                    self.abort_stream_without_overwrite();
+                                    return false;
+                                }
+                                Err(err) => {
+                                    // Corrupt segment framing: NEVER overwrite evidence with `CFTX`
+                                    // (`#4067`).
+                                    log::error!(
+                                        "cladefs: shared fast WAL {key} corrupt framing during \
+                                         reconcile ({err}); rotating without overwriting"
+                                    );
+                                    self.halt_uncovered_cells(&encoded_cells);
+                                    self.abort_stream_without_overwrite();
+                                    return false;
+                                }
+                            }
+                        }
+                        Err(ReconcileReadError::Changed) => {
+                            // Object changed between HEAD and post-read HEAD: retry loop cleanly.
+                            continue;
+                        }
+                        Err(ReconcileReadError::Oversize(size)) => {
+                            log::error!(
+                                "cladefs: shared fast WAL {key} size {size} exceeds recovery \
+                                 limit {MAX_RECOVERY_WAL_OBJECT_BYTES}; rotating without overwriting"
+                            );
+                            self.halt_uncovered_cells(&encoded_cells);
+                            self.abort_stream_without_overwrite();
+                            return false;
+                        }
+                        Err(ReconcileReadError::Bucket(bucket::Error::NotFound))
+                            if start_offset == 0 && in_progress + 1 < FENCE_REFUSALS =>
+                        {
+                            in_progress = in_progress.saturating_add(1);
+                            let delay =
+                                Duration::from_millis((50u64 << in_progress.min(7)).min(5_000));
+                            if !self
+                                .sleep_interruptible(delay, &encoded_cells, batch_stream_epoch)
+                                .await
+                            {
+                                return false;
+                            }
+                        }
+                        Err(ReconcileReadError::Bucket(bucket::Error::NotFound)) => {
+                            log::error!(
+                                "cladefs: shared fast WAL {key} missing during reconcile at \
+                                 offset {start_offset}; rotating without overwriting"
+                            );
+                            self.halt_uncovered_cells(&encoded_cells);
+                            self.abort_stream_without_overwrite();
+                            return false;
+                        }
+                        Err(ReconcileReadError::Bucket(bucket::Error::Expired)) => {
+                            match self
+                                .probe_expired_interruptible(
+                                    &key,
+                                    &encoded_cells,
+                                    batch_stream_epoch,
+                                )
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => return false,
+                                Err(err) => {
+                                    log::error!(
+                                        "cladefs: shared fast WAL {key} expired-probe refused \
+                                         ({err}); halting uncovered cells"
+                                    );
+                                    self.halt_uncovered_cells(&encoded_cells);
+                                    return false;
+                                }
+                            }
+                        }
+                        Err(ReconcileReadError::Bucket(bucket::Error::Unavailable)) => {
+                            self.degrade_active_stream_cells(batch_stream_epoch);
+                            if !self
+                                .handle_transient_append_error(
+                                    &key,
+                                    &encoded_cells,
+                                    batch_stream_epoch,
+                                    &mut transient_failures,
+                                    "reconcile get unavailable",
+                                )
+                                .await
+                            {
+                                return false;
+                            }
+                        }
+                        Err(ReconcileReadError::Bucket(err)) => {
+                            log::error!(
+                                "cladefs: shared fast WAL {key} reconcile refused ({err}); \
+                                 halting uncovered cells until cold catches up"
+                            );
+                            for ec in &encoded_cells {
+                                self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+                            }
+                            return false;
+                        }
                     }
-                    let all_covered = encoded_cells
-                        .iter()
-                        .all(|(_, _, _, sink, last_ep, _)| sink.head_acked() >= *last_ep);
-                    if all_covered || self.hub.state.lock().unwrap().stopped {
-                        return;
-                    }
-                    transient_failures = transient_failures.saturating_add(1);
-                    let delay =
-                        Duration::from_millis((50u64 << transient_failures.min(7)).min(5_000));
-                    log::warn!(
-                        "cladefs: shared fast WAL append {key} failed ({err}); retrying after {delay:?}"
+                }
+                Err(bucket::Error::Unsupported | bucket::Error::Refused(_)) => {
+                    log::error!(
+                        "cladefs: shared fast WAL append {key} permanently refused; \
+                         halting uncovered cells until cold catches up"
                     );
-                    (self.clock)(delay).await;
+                    for ec in &encoded_cells {
+                        self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+                    }
+                    return false;
+                }
+                Err(bucket::Error::Expired) => {
+                    // Probe credential refresh via cheap HEAD before resending payload (`#4074`).
+                    match self
+                        .probe_expired_interruptible(&key, &encoded_cells, batch_stream_epoch)
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => return false,
+                        Err(err) => {
+                            log::error!(
+                                "cladefs: shared fast WAL {key} expired-probe refused ({err}); \
+                                 halting uncovered cells until cold catches up"
+                            );
+                            self.halt_uncovered_cells(&encoded_cells);
+                            return false;
+                        }
+                    }
+                }
+                Err(bucket::Error::Unavailable | bucket::Error::NotFound) => {
+                    self.degrade_active_stream_cells(batch_stream_epoch);
+                    if !self
+                        .handle_transient_append_error(
+                            &key,
+                            &encoded_cells,
+                            batch_stream_epoch,
+                            &mut transient_failures,
+                            "append transient failure",
+                        )
+                        .await
+                    {
+                        return false;
+                    }
                 }
             }
         }
     }
 
-    async fn roll_current_segment(&mut self) -> bool {
+    fn encode_cells(
+        header: &SharedWalHeader,
+        start_offset: u64,
+        encoded_cells: &[EncodedCell],
+        salts: &[extent_keys::Salt],
+    ) -> Result<(Bytes, u64), bucket_cell::Error> {
+        let inputs: Vec<wire::SharedBatchInput<'_>> = encoded_cells
+            .iter()
+            .zip(salts)
+            .map(|(ec, salt)| wire::SharedBatchInput {
+                cell: ec.cell,
+                cell_epoch: ec.wal_epoch,
+                keys: &ec.keys,
+                salt: *salt,
+                commits: &ec.wire_commits,
+            })
+            .collect();
+        wire::encode_shared_batch(header, start_offset, &inputs).map(|buf| {
+            let cap = buf.capacity() as u64;
+            (Bytes::from(buf), cap)
+        })
+    }
+
+    fn record_append_success(
+        &mut self,
+        encoded_cells: &[EncodedCell],
+        batch_stream_epoch: u64,
+        new_len: u64,
+        reconciled_appends: Option<u32>,
+    ) {
+        let open = self.open.as_mut().expect("open shared segment");
+        open.offset = new_len;
+        open.appends = match reconciled_appends {
+            Some(n) => open.appends.max(n),
+            None => open.appends.saturating_add(1),
+        };
+        for ec in encoded_cells {
+            open.cell_max_epochs
+                .entry(ec.cell)
+                .and_modify(|dep| {
+                    if ec.last_ep > dep.max_commit_epoch {
+                        dep.max_commit_epoch = ec.last_ep;
+                    }
+                })
+                .or_insert_with(|| RolledDep {
+                    cell: ec.cell,
+                    wal_epoch: ec.wal_epoch,
+                    max_commit_epoch: ec.last_ep,
+                    sink: ec.sink.clone(),
+                    cold: ec.cold.clone(),
+                });
+        }
+        // Linearize `degraded = false` under `hub.state` lock so an in-flight append on an
+        // outgoing stream can NEVER clear `degraded = true` set by `advance_past_fenced` (`#3935`).
+        {
+            let mut s = self.hub.state.lock().unwrap();
+            let stream_still_active = s.stream_epoch == batch_stream_epoch;
+            for ec in encoded_cells {
+                if let Some(reg) = s.cells.get_mut(&ec.reg_id) {
+                    reg.last_appended_epoch = reg.last_appended_epoch.max(ec.last_ep);
+                    if stream_still_active
+                        && reg.stream_epoch == batch_stream_epoch
+                        && (ec.sink.head_acked() >= reg.halted_until || !rules().wal_contiguous)
+                    {
+                        ec.sink.set_degraded_flag(false);
+                    }
+                }
+            }
+        }
+        for ec in encoded_cells {
+            ec.sink.mark_durable(ec.last_ep);
+        }
+    }
+
+    fn all_cells_covered(encoded_cells: &[EncodedCell]) -> bool {
+        if !rules().wal_contiguous {
+            return true;
+        }
+        encoded_cells.iter().all(|ec| ec.sink.head_acked() >= ec.last_ep)
+    }
+
+    async fn sleep_interruptible(
+        &mut self,
+        delay: Duration,
+        encoded_cells: &[EncodedCell],
+        batch_stream_epoch: u64,
+    ) -> bool {
+        let mut sleep = (self.clock)(delay);
+        loop {
+            if Self::all_cells_covered(encoded_cells) {
+                return false;
+            }
+            let (stopped, rotated) = {
+                let s = self.hub.state.lock().unwrap();
+                (s.stopped, s.stream_epoch > batch_stream_epoch)
+            };
+            if stopped || rotated {
+                for ec in encoded_cells {
+                    if ec.sink.head_acked() < ec.last_ep {
+                        self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+                    }
+                }
+                if rotated {
+                    self.sync_stream_epoch();
+                }
+                return false;
+            }
+            if self.wait_for_event(Some(&mut sleep)).await {
+                return true;
+            }
+        }
+    }
+
+    async fn handle_transient_append_error(
+        &mut self,
+        key: &str,
+        encoded_cells: &[EncodedCell],
+        batch_stream_epoch: u64,
+        transient_failures: &mut u32,
+        reason: &str,
+    ) -> bool {
+        if Self::all_cells_covered(encoded_cells) {
+            return false;
+        }
+        let (stopped, rotated) = {
+            let s = self.hub.state.lock().unwrap();
+            (s.stopped, s.stream_epoch > batch_stream_epoch)
+        };
+        if stopped || rotated {
+            for ec in encoded_cells {
+                if ec.sink.head_acked() < ec.last_ep {
+                    self.halt_cell_on_drop(ec.reg_id, &ec.sink, ec.last_ep);
+                }
+            }
+            if rotated {
+                self.sync_stream_epoch();
+            }
+            return false;
+        }
+        *transient_failures = transient_failures.saturating_add(1);
+        let delay = Duration::from_millis((50u64 << (*transient_failures).min(7)).min(5_000));
+        log::warn!("cladefs: shared fast WAL {key} {reason}; retrying after {delay:?}");
+        self.sleep_interruptible(delay, encoded_cells, batch_stream_epoch).await
+    }
+
+    async fn roll_current_segment(&mut self, pending_cells: &[EncodedCell]) -> bool {
         let Some(open) = self.open.as_ref() else { return true };
         let header = SharedWalHeader {
             host_incarnation: self.hub.host_incarnation,
             stream_epoch: open.stream_epoch,
             segment: open.segment,
         };
+        let batch_stream_epoch = open.stream_epoch;
         let offset = open.offset;
         let key = layout::shared_wal(header.host_incarnation, header.stream_epoch, header.segment);
+        let hot_budget = pending_cells.iter().find_map(|ec| ec.sink.hot_budget());
+        let upload_budget = pending_cells.iter().find_map(|ec| ec.cold.upload_budget());
         let rolled_bytes = match wire::encode_shared_rolled(&header) {
             Ok(b) => Bytes::from(b),
             Err(err) => {
                 log::error!("cladefs: encoding shared fast WAL roll failed: {err}");
-                self.handle_stream_fenced();
+                self.abort_stream_without_overwrite();
                 return false;
             }
         };
         if rules().wal_rolls_before_next {
             let mut failures = 0u32;
+            let mut in_progress = 0u32;
             loop {
-                match bucket::append(&*self.fast_bucket, &key, offset, rolled_bytes.clone()).await {
-                    Ok(Appended::Appended(_)) => break,
-                    Ok(Appended::Precondition) => {
-                        self.handle_stream_fenced();
+                match self.fast_bucket.append(&key, offset, rolled_bytes.clone()).await {
+                    Ok(_) => break,
+                    Err(bucket::Error::Precondition | bucket::Error::AlreadyExists) => {
+                        // Reconcile whether our `CFWS` roll already landed (lost reply) or a
+                        // transient 409 write-in-progress occurred before assuming fence
+                        // (`#3937`, `#4062`, `#4063`, `#4067`).
+                        match self
+                            .read_segment_for_reconcile(
+                                &key,
+                                hot_budget.clone(),
+                                upload_budget.clone(),
+                            )
+                            .await
+                        {
+                            Ok((bytes, _read_holding)) => {
+                                if bytes.len() == SHARED_TOMBSTONE_LEN {
+                                    match wire::decode_shared_tombstone(
+                                        &bytes,
+                                        header.host_incarnation,
+                                        header.segment,
+                                    ) {
+                                        Ok(SharedTombstone::Rolled { .. }) => break,
+                                        Ok(SharedTombstone::EmptyFence { .. }) => {
+                                            self.handle_stream_fenced();
+                                            return false;
+                                        }
+                                        Err(err) => {
+                                            log::error!(
+                                                "cladefs: shared fast WAL roll {key} invalid \
+                                                 tombstone ({err}); rotating without overwriting"
+                                            );
+                                            self.abort_stream_without_overwrite();
+                                            return false;
+                                        }
+                                    }
+                                }
+                                match wire::inspect_shared_segment(
+                                    &bytes,
+                                    &header,
+                                    offset,
+                                    &rolled_bytes,
+                                ) {
+                                    Ok(insp) if insp.ended_by_roll => break,
+                                    Ok(insp) if insp.ended_by_fence => {
+                                        self.handle_stream_fenced();
+                                        return false;
+                                    }
+                                    Ok(_)
+                                        if bytes.len() as u64 == offset
+                                            && in_progress + 1 < FENCE_REFUSALS =>
+                                    {
+                                        in_progress = in_progress.saturating_add(1);
+                                        let delay = Duration::from_millis(
+                                            (50u64 << in_progress.min(7)).min(5_000),
+                                        );
+                                        if !self
+                                            .sleep_interruptible(
+                                                delay,
+                                                pending_cells,
+                                                batch_stream_epoch,
+                                            )
+                                            .await
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    Ok(insp) => {
+                                        log::error!(
+                                            "cladefs: shared fast WAL roll {key} persistent \
+                                             conflict (insp={insp:?}, retries={in_progress}); \
+                                             rotating without overwriting"
+                                        );
+                                        self.abort_stream_without_overwrite();
+                                        return false;
+                                    }
+                                    Err(err) => {
+                                        log::error!(
+                                            "cladefs: shared fast WAL roll {key} corrupt framing \
+                                             ({err}); rotating without overwriting"
+                                        );
+                                        self.abort_stream_without_overwrite();
+                                        return false;
+                                    }
+                                }
+                            }
+                            Err(ReconcileReadError::Changed) => continue,
+                            Err(ReconcileReadError::Oversize(size)) => {
+                                log::error!(
+                                    "cladefs: shared fast WAL roll {key} size {size} exceeds \
+                                     recovery limit; rotating without overwriting"
+                                );
+                                self.abort_stream_without_overwrite();
+                                return false;
+                            }
+                            Err(ReconcileReadError::Bucket(bucket::Error::Expired)) => {
+                                match self
+                                    .probe_expired_interruptible(
+                                        &key,
+                                        pending_cells,
+                                        batch_stream_epoch,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => continue,
+                                    Ok(false) => return false,
+                                    Err(err) => {
+                                        self.abort_stream_on(&key, &err);
+                                        return false;
+                                    }
+                                }
+                            }
+                            Err(ReconcileReadError::Bucket(bucket::Error::Unavailable)) => {
+                                self.degrade_active_stream_cells(batch_stream_epoch);
+                                if !self
+                                    .handle_transient_append_error(
+                                        &key,
+                                        pending_cells,
+                                        batch_stream_epoch,
+                                        &mut failures,
+                                        "roll reconcile unavailable",
+                                    )
+                                    .await
+                                {
+                                    return false;
+                                }
+                            }
+                            Err(ReconcileReadError::Bucket(_)) => {
+                                self.abort_stream_without_overwrite();
+                                return false;
+                            }
+                        }
+                    }
+                    Err(bucket::Error::Unsupported | bucket::Error::Refused(_)) => {
+                        self.abort_stream_without_overwrite();
                         return false;
                     }
-                    Err(err) => {
-                        failures = failures.saturating_add(1);
-                        let delay = Duration::from_millis((50u64 << failures.min(7)).min(5_000));
-                        log::warn!(
-                            "cladefs: shared fast WAL roll {key} failed ({err}); retrying after {delay:?}"
-                        );
-                        if self.hub.state.lock().unwrap().stopped {
+                    Err(bucket::Error::Expired) => {
+                        match self
+                            .probe_expired_interruptible(&key, pending_cells, batch_stream_epoch)
+                            .await
+                        {
+                            Ok(true) => continue,
+                            Ok(false) => return false,
+                            Err(err) => {
+                                self.abort_stream_on(&key, &err);
+                                return false;
+                            }
+                        }
+                    }
+                    Err(bucket::Error::Unavailable | bucket::Error::NotFound) => {
+                        self.degrade_active_stream_cells(batch_stream_epoch);
+                        if !self
+                            .handle_transient_append_error(
+                                &key,
+                                pending_cells,
+                                batch_stream_epoch,
+                                &mut failures,
+                                "roll transient failure",
+                            )
+                            .await
+                        {
+                            // Keep `self.open` intact if we aborted because pending cells were
+                            // cold-covered so we never open `seg + 1` without a roll marker.
                             return false;
                         }
-                        (self.clock)(delay).await;
                     }
                 }
             }
         }
         let closed = self.open.take().expect("open segment checked above");
-        let deps: Vec<(u64, Arc<FastWalSink>)> = closed.cell_max_epochs.into_values().collect();
-        self.rolled.push_back(RolledSharedSegment {
+        let deps: Vec<RolledDep> = closed.cell_max_epochs.into_values().collect();
+        self.rolled.push(RolledSharedSegment {
             stream_epoch: closed.stream_epoch,
             segment: closed.segment,
+            was_rolled: true,
+            any_dep_acked: false,
             deps,
+            reclaim_failures: 0,
+            reclaim_waiting: false,
         });
         true
     }
 
-    fn handle_stream_fenced(&mut self) {
+    fn rotate_stream_on_driver(&mut self, degrade: bool, retire_open: bool) {
         let old_stream = self.active_stream_epoch;
         let next_stream = old_stream.saturating_add(1);
-        let (target_stream, affected): (u64, Vec<Arc<FastWalSink>>) = {
+        let (target_stream, to_urge): (u64, Vec<Arc<FastWalSink>>) = {
             let mut s = self.hub.state.lock().unwrap();
             let target = s.stream_epoch.max(next_stream);
             if target > s.stream_epoch {
                 s.stream_epoch = target;
                 s.cur_seg = 0;
+                s.stream_written = false;
             }
-            let affected = s
-                .cells
-                .values()
-                .filter(|r| r.stream_epoch <= old_stream)
-                .map(|r| r.sink.clone())
-                .collect();
-            (target, affected)
+            let mut urge = Vec::new();
+            for reg in s.cells.values_mut() {
+                if reg.stream_epoch <= old_stream {
+                    if degrade {
+                        // Cancel any in-flight large upload on the outgoing stream (`#4064`).
+                        let _ = reg.large_cancel.take();
+                        let mut dropped_uncovered = false;
+                        if let Some((commits, _holdings)) = reg.ready_large.take() {
+                            let last_ep = commits.last().map_or(0, |c| c.epoch);
+                            if last_ep > reg.sink.head_acked() {
+                                reg.halted_until = reg.halted_until.max(last_ep);
+                                dropped_uncovered = true;
+                            }
+                        }
+                        if !reg.sink.set_degraded_flag(true) || dropped_uncovered {
+                            urge.push(reg.sink.clone());
+                        }
+                    } else {
+                        // Fault-injection mode (`!wal_shared_degrade_on_fence`, board 16171).
+                        reg.stream_epoch = target;
+                    }
+                }
+            }
+            (target, urge)
         };
-        for sink in affected {
-            sink.set_degraded(true);
+        for sink in to_urge {
+            sink.urge_cold_now();
         }
-        self.open = None;
+        if retire_open {
+            self.retire_open_segment();
+        } else {
+            self.open = None;
+        }
         self.active_stream_epoch = target_stream;
         self.next_segment = 0;
+    }
+
+    fn handle_stream_fenced(&mut self) {
+        self.rotate_stream_on_driver(rules().wal_shared_degrade_on_fence, true);
+    }
+
+    /// Rotates past an unverified corruption or persistent conflict WITHOUT queueing `self.open`
+    /// for `CFTX` overwrite so evidence is preserved (`#4067`).
+    fn abort_stream_without_overwrite(&mut self) {
+        self.rotate_stream_on_driver(true, false);
+    }
+
+    /// Ends the stream on `err`, said in the log, rotating without overwriting.
+    fn abort_stream_on(&mut self, key: &str, err: &dyn std::fmt::Display) {
+        log::warn!("cladefs: shared fast WAL {key}: {err}; rotating without overwriting");
+        self.abort_stream_without_overwrite();
     }
 }
 
@@ -1449,11 +3458,17 @@ impl FastWalSink {
         (state.queue.len(), state.queued_bytes)
     }
 
-    pub(crate) fn pop_up_to(
+    /// Pops up to `max_commits` / `max_bytes` commits from this sink, splitting inline-only
+    /// prefixes from commits carrying large extents when `split_large` is true so one cell's cold
+    /// large-extent upload never stalls inline-only cells (`#3948`). Only allows the first commit
+    /// to exceed `max_bytes` when `allow_first_oversize` is true (`#3938`).
+    pub(crate) fn pop_up_to_split(
         &self,
         max_commits: usize,
         max_bytes: usize,
-    ) -> (Vec<(StagedCommit, Holding)>, usize) {
+        allow_first_oversize: bool,
+        split_large: bool,
+    ) -> (Vec<(StagedCommit, Holding)>, usize, bool) {
         let acked = self.head_acked.load(Ordering::Acquire);
         let mut state = self.state.lock().unwrap();
         while state.queue.front().is_some_and(|(c, _)| c.epoch <= acked) {
@@ -1464,19 +3479,30 @@ impl FastWalSink {
         }
         let mut out = Vec::new();
         let mut bytes = 0usize;
+        let mut has_large = false;
         while out.len() < max_commits
             && let Some((front, _)) = state.queue.front()
         {
-            let est = front.estimated_wal_bytes();
-            if !out.is_empty() && bytes.saturating_add(est) > max_bytes {
+            let front_has_large = split_large && !front.large_extents.is_empty();
+            // Keep inline prefix separate from large-extent commits so inline commits flush
+            // immediately without waiting for cold large uploads (`#3948`).
+            if !out.is_empty() && front_has_large != has_large {
                 break;
+            }
+            let est = front.estimated_wal_bytes();
+            let exceeds = bytes.saturating_add(est) > max_bytes;
+            if exceeds && (!out.is_empty() || !allow_first_oversize) {
+                break;
+            }
+            if out.is_empty() {
+                has_large = front_has_large;
             }
             let item = state.queue.pop_front().unwrap();
             state.queued_bytes = state.queued_bytes.saturating_sub(est);
             bytes = bytes.saturating_add(est);
             out.push(item);
         }
-        (out, bytes)
+        (out, bytes, has_large)
     }
 }
 
@@ -1495,6 +3521,34 @@ mod tests {
 
     fn mem_bucket() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
+    }
+
+    /// Writes a real commit segment into `writer`'s cold bucket and swaps the cold head before
+    /// acknowledging the sink (`#3944`, `#4072`).
+    async fn cold_upload_commit(
+        writer: &Writer<ObjectBucket>,
+        cell: CellId,
+        seq: u64,
+        payload: &[u8],
+    ) {
+        let mut chain = writer.chain();
+        let encrypting = writer.keys().try_encrypting().unwrap();
+        let mut builder = bucket_cell::batch::SegmentBuilder::default();
+        let ext = ExtentId::new(cell.id, seq);
+        builder.commit(bucket_cell::batch::Commit {
+            tag: layout::tag(writer.epoch(), seq),
+            extents: vec![(ext, payload.to_vec())],
+            own: Vec::new(),
+            own_preframed: Vec::new(),
+            frees: Vec::new(),
+            root: Some(format!("root-{}-{seq}", cell.id).into_bytes()),
+            capacity: None,
+            next_sequence: seq + 1,
+        });
+        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
+        let seg_num = writer.add_segment(objects).unwrap();
+        writer.upload(seg_num).await.unwrap();
+        writer.acknowledge().await.unwrap();
     }
 
     fn test_clock() -> Clock {
@@ -1591,7 +3645,12 @@ mod tests {
                     shared_coords.stream_epoch,
                     w.keys().clone(),
                     sink.clone(),
-                    Arc::new(WriterLargeUploader(w.clone())),
+                    Arc::new(WriterLargeUploader::new(
+                        w.clone(),
+                        cold.clone(),
+                        Fsync::FastWal,
+                        "memory:///fast".into(),
+                    )),
                 );
                 active_wals.push(active);
                 writers.push(w);
@@ -1722,7 +3781,12 @@ mod tests {
                 coords.stream_epoch,
                 w1.keys().clone(),
                 s1.clone(),
-                Arc::new(WriterLargeUploader(w1.clone())),
+                Arc::new(WriterLargeUploader::new(
+                    w1.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
             );
             let _r2 = hub.register_cell(
                 c2,
@@ -1730,7 +3794,12 @@ mod tests {
                 coords.stream_epoch,
                 w2.keys().clone(),
                 s2.clone(),
-                Arc::new(WriterLargeUploader(w2.clone())),
+                Arc::new(WriterLargeUploader::new(
+                    w2.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
             );
 
             // Batch 1 lands both c1 and c2 in seg 0.
@@ -1747,7 +3816,9 @@ mod tests {
             let before_ack = bucket::get(&*fast_raw, &seg0_key).await.unwrap().unwrap();
             assert!(before_ack.bytes.len() > SHARED_TOMBSTONE_LEN);
 
-            // Acknowledge ONLY c1's cold head: seg 0 MUST NOT be reclaimed yet (`sharedReclaimAllCells`).
+            // Upload and acknowledge ONLY c1's cold head through commit 1: seg 0 MUST NOT be
+            // reclaimed yet (`sharedReclaimAllCells`).
+            cold_upload_commit(&w1, c1, 1, b"c1-1").await;
             s1.head_acknowledged(1);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let after_c1_only = bucket::get(&*fast_raw, &seg0_key).await.unwrap().unwrap();
@@ -1756,7 +3827,9 @@ mod tests {
                 "rolled shared segment must not be reclaimed while c2 is still unacked"
             );
 
-            // Acknowledge c2's cold head through epoch 1: seg 0 MUST now become a 24-byte `CFTT` tombstone!
+            // Upload and acknowledge c2's real cold head through commit 1: seg 0 MUST now become a
+            // 24-byte `CFTT` tombstone!
+            cold_upload_commit(&w2, c2, 1, b"c2-1").await;
             s2.head_acknowledged(1);
             let mut reclaimed = false;
             for _ in 0..50 {
@@ -1777,14 +3850,48 @@ mod tests {
             hub.stop();
             driver_task.await.unwrap();
 
-            // Takeover of c2 starting from seg 0 must walk past `CFTT` and recover commit 2 from seg 1!
+            // Takeover of c2 starting from seg 0 must walk past `CFTT`, preserve commit 1 from its
+            // real cold head, AND recover commit 2 from seg 1 — complete history & extent contents!
             let w2_next = Arc::new(Writer::open(cold.clone(), c2, 20, 2).await.unwrap());
             let recovered =
                 fence_and_recover(&w2_next, &cold, &fast, &active2, None).await.unwrap();
-            assert!(recovered >= 1);
+            assert_eq!(recovered, 1, "expected exactly commit 2 recovered from seg 1");
+            let state2 = w2_next.state();
             assert_eq!(
-                w2_next.state().root.as_deref(),
-                Some(format!("root-{}-2", c2.id).as_bytes())
+                state2.root.as_deref(),
+                Some(format!("root-{}-2", c2.id).as_bytes()),
+                "final root must match commit 2"
+            );
+            assert!(
+                state2.extents.contains_key(&ExtentId::new(c2.id, 1)),
+                "commit 1 extent must remain present in cold state"
+            );
+            assert!(
+                state2.extents.contains_key(&ExtentId::new(c2.id, 2)),
+                "commit 2 extent must be recovered from seg 1"
+            );
+            let ext1_id = ExtentId::new(c2.id, 1);
+            let ext2_id = ExtentId::new(c2.id, 2);
+            let ext1 = bucket_cell::read(&cold, w2_next.keys(), ext1_id, &state2.extents[&ext1_id])
+                .await
+                .unwrap();
+            let ext2 = bucket_cell::read(&cold, w2_next.keys(), ext2_id, &state2.extents[&ext2_id])
+                .await
+                .unwrap();
+            assert_eq!(&ext1[..], b"c2-1");
+            assert_eq!(&ext2[..], b"c2-2");
+
+            // Negative check (`#3944`): inconsistent `CFTT` tombstone (wrong segment coordinate) must
+            // fail takeover recovery with a corruption error.
+            let bad_tomb = wire::encode_shared_tombstone(SharedTombstone::Rolled {
+                host_incarnation,
+                segment: 99,
+            });
+            bucket::overwrite(&*fast_raw, &seg0_key, Bytes::from(bad_tomb.to_vec())).await.unwrap();
+            let w2_bad = Arc::new(Writer::open(cold.clone(), c2, 30, 3).await.unwrap());
+            assert!(
+                fence_and_recover(&w2_bad, &cold, &fast, &active2, None).await.is_err(),
+                "mismatched CFTT segment coordinate must fail recovery"
             );
         });
     }
@@ -2149,7 +4256,12 @@ mod tests {
                             coords.stream_epoch,
                             w.keys().clone(),
                             s.clone(),
-                            Arc::new(WriterLargeUploader(w.clone())),
+                            Arc::new(WriterLargeUploader::new(
+                                w.clone(),
+                                cold.clone(),
+                                Fsync::FastWal,
+                                fast_url.clone(),
+                            )),
                         );
                         regs.push(reg);
                         s
@@ -2256,6 +4368,788 @@ mod tests {
                      (per-cell={req_pc}, shared={req_sh})"
                 );
             }
+        });
+    }
+
+    /// Review 624 `#3931`: when a cell's large-extent upload fails, the dropped commit MUST halt
+    /// that cell on the shared hub until its cold head acknowledges past the dropped epoch so a
+    /// later small commit can never advance `durable` over a missing hole.
+    #[test]
+    fn shared_fast_wal_dropped_batch_halts_cell_until_cold_ack() {
+        struct FailOnceUploader(std::sync::atomic::AtomicBool);
+        impl SharedLargeUploader for FailOnceUploader {
+            fn upload_large(
+                &self,
+                _uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
+            ) -> BoxFuture<'static, Result<(), Failure>> {
+                if self.0.swap(true, Ordering::AcqRel) {
+                    async { Ok(()) }.boxed()
+                } else {
+                    async { Err(Failure::msg("injected large extent failure")) }.boxed()
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(mem_bucket()));
+            let (hub, driver) = SharedFastWalHub::new(
+                0xA1,
+                "memory:///fast".into(),
+                fast,
+                64,
+                32 << 20,
+                test_clock(),
+            );
+            let drv = tokio::spawn(driver.run());
+
+            let c1 = CellId { tenant: 1, id: (1 << 48) | 101 };
+            let c2 = CellId { tenant: 2, id: (1 << 48) | 102 };
+            lifecycle::create(&*cold, c1, 1).await.unwrap();
+            lifecycle::create(&*cold, c2, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), c1, 10, 1).await.unwrap());
+            let w2 = Arc::new(Writer::open(cold.clone(), c2, 10, 1).await.unwrap());
+            let coords = hub.current_stream();
+            let ev1 = Arc::new(Event::new());
+            let ev2 = Arc::new(Event::new());
+            let s1 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev1.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let s2 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev2.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let _r1 = hub.register_cell(
+                c1,
+                w1.epoch(),
+                coords.stream_epoch,
+                w1.keys().clone(),
+                s1.clone(),
+                Arc::new(FailOnceUploader(std::sync::atomic::AtomicBool::new(false))),
+            );
+            let _r2 = hub.register_cell(
+                c2,
+                w2.epoch(),
+                coords.stream_epoch,
+                w2.keys().clone(),
+                s2.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w2.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+
+            // Commit 1 for c1 carries a large extent whose upload fails; commit 2 is inline.
+            let mut large_commit = make_commit(c1, w1.epoch(), 1, b"c1-1");
+            large_commit.large_extents.push(crate::fast_wal::StagedLargeExtent {
+                sequence: 10,
+                logical_len: 4096,
+                bucket_segment: 0,
+                data: StagedLargeData::Bytes(vec![7u8; 4096]),
+            });
+            s1.push(vec![large_commit], 1);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(s1.degraded(), "c1 must degrade after large upload failure");
+            assert_eq!(s1.durable(), 0, "failed commit 1 must not be marked durable");
+
+            // Push inline commit 2 on c1 AND commit 1 on c2: c2 must advance, c1 MUST stay at 0!
+            s1.push(vec![make_commit(c1, w1.epoch(), 2, b"c1-2")], 2);
+            s2.push(vec![make_commit(c2, w2.epoch(), 1, b"c2-1")], 1);
+            wait_durable(&s2, &ev2, 1).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                s1.durable(),
+                0,
+                "c1 commit 2 must NOT advance durable past dropped uncovered commit 1"
+            );
+
+            // Once c1's cold head covers commit 1, commit 2 may proceed on the fast WAL.
+            s1.head_acknowledged(1);
+            wait_durable(&s1, &ev1, 2).await;
+
+            drop(_r1);
+            drop(_r2);
+            hub.stop();
+            drv.await.unwrap();
+        });
+    }
+
+    /// Review 624 `#3948`: a stalled cold large-extent upload on cell A MUST NOT stall an inline
+    /// commit on unrelated cell B sharing the same hub.
+    #[test]
+    fn shared_fast_wal_isolated_large_upload_does_not_stall_inline_cell() {
+        struct GatedUploader(Arc<tokio::sync::Notify>);
+        impl SharedLargeUploader for GatedUploader {
+            fn upload_large(
+                &self,
+                _uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
+            ) -> BoxFuture<'static, Result<(), Failure>> {
+                let gate = self.0.clone();
+                async move {
+                    gate.notified().await;
+                    Ok(())
+                }
+                .boxed()
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(mem_bucket()));
+            let (hub, driver) = SharedFastWalHub::new(
+                0xA2,
+                "memory:///fast".into(),
+                fast,
+                64,
+                32 << 20,
+                test_clock(),
+            );
+            let drv = tokio::spawn(driver.run());
+
+            let c1 = CellId { tenant: 1, id: (1 << 48) | 111 };
+            let c2 = CellId { tenant: 2, id: (1 << 48) | 112 };
+            lifecycle::create(&*cold, c1, 1).await.unwrap();
+            lifecycle::create(&*cold, c2, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), c1, 10, 1).await.unwrap());
+            let w2 = Arc::new(Writer::open(cold.clone(), c2, 10, 1).await.unwrap());
+            let coords = hub.current_stream();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let ev1 = Arc::new(Event::new());
+            let ev2 = Arc::new(Event::new());
+            let s1 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev1.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let s2 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev2.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let _r1 = hub.register_cell(
+                c1,
+                w1.epoch(),
+                coords.stream_epoch,
+                w1.keys().clone(),
+                s1.clone(),
+                Arc::new(GatedUploader(gate.clone())),
+            );
+            let _r2 = hub.register_cell(
+                c2,
+                w2.epoch(),
+                coords.stream_epoch,
+                w2.keys().clone(),
+                s2.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w2.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+
+            let mut large_c1 = make_commit(c1, w1.epoch(), 1, b"c1-large");
+            large_c1.large_extents.push(crate::fast_wal::StagedLargeExtent {
+                sequence: 20,
+                logical_len: 4096,
+                bucket_segment: 0,
+                data: StagedLargeData::Bytes(vec![9u8; 4096]),
+            });
+            s1.push(vec![large_c1], 1);
+            // Push inline commit on c2 while c1's large upload is blocked on `gate`.
+            s2.push(vec![make_commit(c2, w2.epoch(), 1, b"c2-inline")], 1);
+            tokio::time::timeout(Duration::from_secs(2), wait_durable(&s2, &ev2, 1))
+                .await
+                .expect("inline cell c2 must not stall behind c1's cold large upload");
+            assert_eq!(s1.durable(), 0, "c1 must still wait for its large upload");
+
+            gate.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), wait_durable(&s1, &ev1, 1))
+                .await
+                .expect("c1 must finish once its large upload completes");
+
+            drop(_r1);
+            drop(_r2);
+            hub.stop();
+            drv.await.unwrap();
+        });
+    }
+
+    /// Review 624 `#3934`: registering a cell with a stale `stream_epoch` sampled before
+    /// `advance_past_fenced` MUST mark its sink degraded immediately and urge cold upload.
+    #[test]
+    fn shared_fast_wal_stale_registration_marks_degraded_and_urges_cold() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(mem_bucket()));
+            let (hub, _driver) = SharedFastWalHub::new(
+                0xA3,
+                "memory:///fast".into(),
+                fast,
+                64,
+                32 << 20,
+                test_clock(),
+            );
+            let stale_coords = hub.current_stream();
+            hub.advance_past_fenced(stale_coords.stream_epoch);
+
+            let c = CellId { tenant: 1, id: (1 << 48) | 121 };
+            lifecycle::create(&*cold, c, 1).await.unwrap();
+            let w = Arc::new(Writer::open(cold.clone(), c, 10, 1).await.unwrap());
+            let urged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let u = urged.clone();
+            let sink = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                Arc::new(Event::new()),
+                Arc::new(move || u.store(true, Ordering::Release)),
+                None,
+                hub.wake_handle(),
+            );
+            let _reg = hub.register_cell(
+                c,
+                w.epoch(),
+                stale_coords.stream_epoch,
+                w.keys().clone(),
+                sink.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+            assert!(sink.degraded(), "stale stream_epoch registration must start degraded");
+            assert!(urged.load(Ordering::Acquire), "stale registration must urge cold upload");
+        });
+    }
+
+    /// Board 16164 / review 624 `#3941`: taking over cell A stops its original sink, but rolled
+    /// shared segments MUST still be reclaimed once cell A's cold head moves off the stream and
+    /// surviving cell B acknowledges cold.
+    #[test]
+    fn shared_fast_wal_reclaims_rolled_segments_after_cell_takeover() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = mem_bucket();
+            let fast_raw = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(fast_raw.clone()));
+            let host_incarnation = 0xA4u64;
+
+            let (hub, driver) = SharedFastWalHub::new(
+                host_incarnation,
+                "memory:///fast".into(),
+                fast.clone(),
+                1,
+                32 << 20,
+                test_clock(),
+            );
+            let drv = tokio::spawn(driver.run());
+
+            let c1 = CellId { tenant: 1, id: (1 << 48) | 131 };
+            let c2 = CellId { tenant: 2, id: (1 << 48) | 132 };
+            lifecycle::create(&*cold, c1, 1).await.unwrap();
+            lifecycle::create(&*cold, c2, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), c1, 10, 1).await.unwrap());
+            let w2 = Arc::new(Writer::open(cold.clone(), c2, 10, 1).await.unwrap());
+            let coords = hub.current_stream();
+            let active1 = ActiveWal {
+                epoch: w1.epoch(),
+                bucket: "memory:///fast".into(),
+                shared: Some(coords),
+            };
+            let active2 = ActiveWal {
+                epoch: w2.epoch(),
+                bucket: "memory:///fast".into(),
+                shared: Some(coords),
+            };
+            w1.activate_fast_wal(Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(active1.clone()),
+            }))
+            .await
+            .unwrap();
+            w2.activate_fast_wal(Some(FastWal { fsync: Fsync::FastWal, active: Some(active2) }))
+                .await
+                .unwrap();
+
+            let ev1 = Arc::new(Event::new());
+            let ev2 = Arc::new(Event::new());
+            let s1 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev1.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let s2 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev2.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let r1 = hub.register_cell(
+                c1,
+                w1.epoch(),
+                coords.stream_epoch,
+                w1.keys().clone(),
+                s1.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w1.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+            let _r2 = hub.register_cell(
+                c2,
+                w2.epoch(),
+                coords.stream_epoch,
+                w2.keys().clone(),
+                s2.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w2.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+
+            // Seg 0 gets both c1 and c2; seg 1 rolls seg 0 with c2's commit 2.
+            s1.push(vec![make_commit(c1, w1.epoch(), 1, b"c1-1")], 1);
+            s2.push(vec![make_commit(c2, w2.epoch(), 1, b"c2-1")], 1);
+            wait_durable(&s1, &ev1, 1).await;
+            wait_durable(&s2, &ev2, 1).await;
+            s2.push(vec![make_commit(c2, w2.epoch(), 2, b"c2-2")], 2);
+            wait_durable(&s2, &ev2, 2).await;
+
+            // Another host takes over c1 (moving c1's cold head off stream 1) and c1's old sink
+            // stops without ever advancing `s1.head_acked()`!
+            let w1_taker = Arc::new(Writer::open(cold.clone(), c1, 20, 2).await.unwrap());
+            let taker_target = Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(ActiveWal {
+                    epoch: w1_taker.epoch(),
+                    bucket: "memory:///fast".into(),
+                    shared: None,
+                }),
+            });
+            fence_and_recover(&w1_taker, &cold, &fast, &active1, taker_target).await.unwrap();
+            s1.fail(Failure::Bucket(bucket_cell::Error::Stale));
+            drop(r1);
+
+            // Now c2 uploads and acknowledges its real cold commits through epoch 2 (`#4072`):
+            // seg 0 MUST be reclaimed even though `s1.head_acked() == 0`, and recovering c2 must
+            // read back both extents intact!
+            cold_upload_commit(&w2, c2, 1, b"c2-1").await;
+            cold_upload_commit(&w2, c2, 2, b"c2-2").await;
+            s2.head_acknowledged(2);
+            let seg0_key = layout::shared_wal(host_incarnation, 1, 0);
+            let mut reclaimed = false;
+            for _ in 0..80 {
+                if let Some(obj) = bucket::get(&*fast_raw, &seg0_key).await.unwrap()
+                    && obj.bytes.len() == SHARED_TOMBSTONE_LEN
+                {
+                    reclaimed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                reclaimed,
+                "rolled seg 0 must reclaim after c1 is taken over and c2 acknowledges cold"
+            );
+
+            drop(_r2);
+            hub.stop();
+            drv.await.unwrap();
+
+            // Verify c2 recovers cleanly with both extents readable after seg 0 reclamation.
+            let w2_after = Arc::new(Writer::open(cold.clone(), c2, 20, 2).await.unwrap());
+            let head2_raw = bucket::get(&*cold, &layout::head(c2)).await.unwrap().unwrap();
+            let head2 = Head::decode(c2, &head2_raw.bytes).unwrap();
+            let active2_cur = head2.fast_wal.unwrap().active.unwrap();
+            fence_and_recover(&w2_after, &cold, &fast, &active2_cur, None).await.unwrap();
+            let st2 = w2_after.state();
+            for (seq, want) in [(1u64, b"c2-1".as_slice()), (2u64, b"c2-2".as_slice())] {
+                let ext = ExtentId::new(c2.id, seq);
+                let got = bucket_cell::read(&cold, w2_after.keys(), ext, &st2.extents[&ext])
+                    .await
+                    .unwrap();
+                assert_eq!(&got[..], want, "c2 extent {seq} must read back intact");
+            }
+        });
+    }
+
+    /// Board 16170: after another host fences stream 1 (taking over cell A), surviving cell B on
+    /// this host degrades, acknowledges its stream-1 commit to cold, automatically re-activates
+    /// its cold head onto stream 2, and serves its next commit on stream 2 with `degraded == false`.
+    #[test]
+    fn shared_fast_wal_surviving_cell_reactivates_on_new_stream_after_fence() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = mem_bucket();
+            let fast_raw = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(fast_raw.clone()));
+            let host_incarnation = 0xA5u64;
+
+            let (hub, driver) = SharedFastWalHub::new(
+                host_incarnation,
+                "memory:///fast".into(),
+                fast.clone(),
+                64,
+                32 << 20,
+                test_clock(),
+            );
+            let drv = tokio::spawn(driver.run());
+
+            let c1 = CellId { tenant: 1, id: (1 << 48) | 141 };
+            let c2 = CellId { tenant: 2, id: (1 << 48) | 142 };
+            lifecycle::create(&*cold, c1, 1).await.unwrap();
+            lifecycle::create(&*cold, c2, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), c1, 10, 1).await.unwrap());
+            let w2 = Arc::new(Writer::open(cold.clone(), c2, 10, 1).await.unwrap());
+            let coords = hub.current_stream();
+            let active1 = ActiveWal {
+                epoch: w1.epoch(),
+                bucket: "memory:///fast".into(),
+                shared: Some(coords),
+            };
+            let active2 = ActiveWal {
+                epoch: w2.epoch(),
+                bucket: "memory:///fast".into(),
+                shared: Some(coords),
+            };
+            w1.activate_fast_wal(Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(active1.clone()),
+            }))
+            .await
+            .unwrap();
+            w2.activate_fast_wal(Some(FastWal { fsync: Fsync::FastWal, active: Some(active2) }))
+                .await
+                .unwrap();
+
+            let ev1 = Arc::new(Event::new());
+            let ev2 = Arc::new(Event::new());
+            let s1 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev1.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let s2 = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev2.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let r1 = hub.register_cell(
+                c1,
+                w1.epoch(),
+                coords.stream_epoch,
+                w1.keys().clone(),
+                s1.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w1.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+            let _r2 = hub.register_cell(
+                c2,
+                w2.epoch(),
+                coords.stream_epoch,
+                w2.keys().clone(),
+                s2.clone(),
+                Arc::new(WriterLargeUploader::new(
+                    w2.clone(),
+                    cold.clone(),
+                    Fsync::FastWal,
+                    "memory:///fast".into(),
+                )),
+            );
+
+            // Commit 1 on both cells lands in stream 1.
+            s1.push(vec![make_commit(c1, w1.epoch(), 1, b"c1-1")], 1);
+            s2.push(vec![make_commit(c2, w2.epoch(), 1, b"c2-1")], 1);
+            wait_durable(&s1, &ev1, 1).await;
+            wait_durable(&s2, &ev2, 1).await;
+
+            // External takeover of c1 fences stream 1!
+            let w1_taker = Arc::new(Writer::open(cold.clone(), c1, 20, 2).await.unwrap());
+            fence_and_recover(&w1_taker, &cold, &fast, &active1, None).await.unwrap();
+            drop(r1);
+
+            // Trigger driver to notice fence via a commit on c2, then ack c2's stream-1 commit.
+            s2.push(vec![make_commit(c2, w2.epoch(), 2, b"c2-2")], 2);
+            for _ in 0..50 {
+                if s2.degraded() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(s2.degraded(), "c2 must degrade when stream 1 is fenced");
+
+            // Cold uploader writes and acknowledges c2's real cold commits through epoch 2
+            // (covering both stream-1's commit 1 and commit 2 that observed the fence, `#4072`):
+            // driver must automatically re-activate c2's cold head onto stream 2 and clear
+            // `degraded`, so commit 3 is served directly on stream 2 at fast-WAL latency!
+            cold_upload_commit(&w2, c2, 1, b"c2-1").await;
+            cold_upload_commit(&w2, c2, 2, b"c2-2").await;
+            s2.head_acknowledged(2);
+            for _ in 0..80 {
+                if !s2.degraded() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!s2.degraded(), "c2 must recover out of degraded mode on stream 2");
+
+            s2.push(vec![make_commit(c2, w2.epoch(), 3, b"c2-3")], 3);
+            tokio::time::timeout(Duration::from_secs(2), wait_durable(&s2, &ev2, 3))
+                .await
+                .expect("c2 commit 3 must become durable on stream 2 after automatic reactivation");
+            assert!(!s2.degraded(), "c2 must remain healthy on stream 2");
+
+            let head2_raw = bucket::get(&*cold, &layout::head(c2)).await.unwrap().unwrap();
+            let head2 = Head::decode(c2, &head2_raw.bytes).unwrap();
+            let active2_stream2 = head2.fast_wal.unwrap().active.unwrap();
+            let shared2 = active2_stream2.shared.unwrap();
+            assert_eq!(shared2.stream_epoch, 2, "c2 cold head must point to stream_epoch=2");
+            let stream2_objs =
+                bucket::list(&*fast_raw, &layout::shared_wal_prefix(host_incarnation, 2))
+                    .await
+                    .unwrap();
+            assert!(!stream2_objs.is_empty(), "commit 3 must be written to stream 2");
+
+            drop(_r2);
+            hub.stop();
+            drv.await.unwrap();
+
+            // Takeover of c2 after reactivation must recover commit 3 from stream 2 and preserve
+            // commits 1 & 2 from cold with every extent byte-identical (`#4072`).
+            let w2_taker = Arc::new(Writer::open(cold.clone(), c2, 20, 2).await.unwrap());
+            let recovered =
+                fence_and_recover(&w2_taker, &cold, &fast, &active2_stream2, None).await.unwrap();
+            assert_eq!(recovered, 1, "expected commit 3 recovered from stream 2");
+            let st2 = w2_taker.state();
+            for (seq, want) in
+                [(1u64, b"c2-1".as_slice()), (2u64, b"c2-2".as_slice()), (3u64, b"c2-3".as_slice())]
+            {
+                let ext = ExtentId::new(c2.id, seq);
+                let got = bucket_cell::read(&cold, w2_taker.keys(), ext, &st2.extents[&ext])
+                    .await
+                    .unwrap();
+                assert_eq!(&got[..], want, "c2 extent {seq} must read back intact after takeover");
+            }
+        });
+    }
+
+    /// Review 649 `#4062`: `wire::inspect_shared_segment` must accept the writer's own 36-byte
+    /// `CFWS` rollover marker (with all 4 coordinates: host, stream, seg, next_seg) and reject
+    /// mismatched coordinates or trailing bytes.
+    #[test]
+    fn inspect_shared_segment_validates_four_coordinate_cfws_roll_marker() {
+        let header = SharedWalHeader { host_incarnation: 0x1234, stream_epoch: 5, segment: 7 };
+        let mut bytes = wire::encode_shared_header(&header).to_vec();
+        let roll = wire::encode_shared_rolled(&header).unwrap();
+        let roll_offset = bytes.len() as u64;
+        bytes.extend_from_slice(&roll);
+
+        let insp = wire::inspect_shared_segment(&bytes, &header, roll_offset, &roll)
+            .expect("valid CFWS roll marker must pass inspection");
+        assert!(insp.ended_by_roll);
+        assert!(!insp.ended_by_fence);
+        assert!(insp.matches_at_offset);
+
+        // Trailing garbage after CFWS must be rejected.
+        let mut with_trailing = bytes.clone();
+        with_trailing.push(0xFF);
+        assert!(
+            wire::inspect_shared_segment(&with_trailing, &header, roll_offset, &roll).is_err(),
+            "trailing bytes after CFWS must be rejected"
+        );
+
+        // Wrong host coordinate inside CFWS must be rejected.
+        let wrong_header =
+            SharedWalHeader { host_incarnation: 0x9999, stream_epoch: 5, segment: 7 };
+        let wrong_roll = wire::encode_shared_rolled(&wrong_header).unwrap();
+        let mut bad_bytes = wire::encode_shared_header(&header).to_vec();
+        bad_bytes.extend_from_slice(&wrong_roll);
+        assert!(
+            wire::inspect_shared_segment(&bad_bytes, &header, roll_offset, &wrong_roll).is_err(),
+            "CFWS with mismatched host coordinate must be rejected"
+        );
+    }
+
+    /// Review 649 `#4069` & `#4075`:
+    /// - A transient reactivation failure wakes an idle driver via `retry_timers` (using the
+    ///   injected clock) and succeeds on retry.
+    /// - A terminal `Refused` reactivation failure immediately fails the sink without retrying.
+    #[test]
+    fn reactivation_retries_transient_while_idle_and_fails_fast_on_terminal_refused() {
+        struct FlakyReactivator {
+            attempts: Arc<std::sync::atomic::AtomicUsize>,
+            stopped: Arc<std::sync::atomic::AtomicBool>,
+            fail_terminal: bool,
+        }
+        impl SharedLargeUploader for FlakyReactivator {
+            fn upload_large(
+                &self,
+                _uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
+            ) -> BoxFuture<'static, Result<(), Failure>> {
+                async { Ok(()) }.boxed()
+            }
+            fn reactivate_shared_stream(
+                &self,
+                _target: SharedWal,
+            ) -> BoxFuture<'static, Result<bool, Failure>> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let terminal = self.fail_terminal;
+                let stopped = self.stopped.clone();
+                async move {
+                    if terminal {
+                        // Mimic `Writer::activate_fast_wal` stopping the writer on any error
+                        // (such as `Error::Refused`, `#4075`).
+                        stopped.store(true, Ordering::SeqCst);
+                        Err(Failure::msg("permanently refused"))
+                    } else if n == 0 {
+                        Err(Failure::msg("transient network glitch"))
+                    } else {
+                        Ok(true)
+                    }
+                }
+                .boxed()
+            }
+            fn is_writer_stopped(&self) -> bool {
+                self.stopped.load(Ordering::SeqCst)
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let fast_raw = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(fast_raw.clone()));
+            let fast_clock: Clock =
+                Arc::new(|_| Box::pin(tokio::time::sleep(Duration::from_millis(5))));
+            let (hub, driver) = SharedFastWalHub::new(
+                0xC1,
+                "memory:///fast".into(),
+                fast,
+                64,
+                32 << 20,
+                fast_clock,
+            );
+            let drv = tokio::spawn(driver.run());
+
+            let c_retry = CellId { tenant: 1, id: (1 << 48) | 201 };
+            let c_term = CellId { tenant: 1, id: (1 << 48) | 202 };
+            let keys = Ring::keyless();
+            let ev_retry = Arc::new(Event::new());
+            let ev_term = Arc::new(Event::new());
+            let s_retry = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev_retry,
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let s_term = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                ev_term,
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let retry_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let term_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            // Advance stream to 2 BEFORE registering both cells at stale stream 1 so the driver is
+            // otherwise completely idle (`count == 0`).
+            hub.advance_past_fenced(1);
+            let _r1 = hub.register_cell(
+                c_retry,
+                1,
+                1,
+                keys.clone(),
+                s_retry.clone(),
+                Arc::new(FlakyReactivator {
+                    attempts: retry_attempts.clone(),
+                    stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    fail_terminal: false,
+                }),
+            );
+            let _r2 = hub.register_cell(
+                c_term,
+                1,
+                1,
+                keys,
+                s_term.clone(),
+                Arc::new(FlakyReactivator {
+                    attempts: term_attempts.clone(),
+                    stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    fail_terminal: true,
+                }),
+            );
+
+            // Idle driver must wake via `retry_timers` and recover `s_retry` (`#4069`), while
+            // failing `s_term` once with zero retries (`#4075`).
+            for _ in 0..80 {
+                if !s_retry.degraded() && s_term.is_stopped() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !s_retry.degraded(),
+                "idle driver must wake for reactivation backoff and succeed on retry"
+            );
+            assert!(
+                retry_attempts.load(Ordering::SeqCst) >= 2,
+                "transient failure must have retried via retry_timers"
+            );
+            assert!(s_term.is_stopped(), "terminal Refused reactivation must stop the sink");
+            assert_eq!(
+                term_attempts.load(Ordering::SeqCst),
+                1,
+                "terminal Refused reactivation must not retry"
+            );
+
+            drop(_r1);
+            drop(_r2);
+            hub.stop();
+            drv.await.unwrap();
         });
     }
 }

@@ -194,6 +194,9 @@ pub struct Daemon {
     pub(super) mounted: crate::mounted::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
+    /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
+    #[cfg(not(madsim))]
+    pub(super) fuse: crate::fuse::State,
     /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
     /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
     /// without killing its VM process.
@@ -287,6 +290,8 @@ impl Daemon {
             promotions: promote::State::new(),
             mounted: crate::mounted::State::default(),
             exports: crate::export::State::default(),
+            #[cfg(not(madsim))]
+            fuse: crate::fuse::State::default(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends: crate::memory_backend::LiveBackends::new(),
             stats_reports: Mutex::new(Vec::new()),
@@ -346,7 +351,7 @@ impl Daemon {
     }
 
     /// The daemon's consolidated Tokio runtime (outside `madsim`), shared by VM socket I/O,
-    /// control gRPC, peer gRPC, the memory governor, and FUSE-mounted Fxfs cells.
+    /// control gRPC, peer gRPC, the memory governor, and its FUSE mount's disk files.
     #[cfg(not(madsim))]
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
         self.runtime.get_or_init(|| {
@@ -702,6 +707,12 @@ impl Daemon {
     #[cfg(any(test, madsim))]
     pub fn use_bucket(self: &Arc<Self>, bucket: Arc<RoutedBucket>) {
         crate::storage::use_bucket_on(self, bucket);
+    }
+
+    /// Its home bucket, once its boot opened it (`madsim`'s checks of what a boot left there).
+    #[cfg(any(test, madsim))]
+    pub fn home_bucket(&self) -> Option<Arc<RoutedBucket>> {
+        self.bucket.get().cloned()
     }
 
     /// Opens and append-probes `daemon`'s fast WAL bucket from a TOML `[fast_wal]` section.

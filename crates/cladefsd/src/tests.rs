@@ -8575,8 +8575,13 @@ fn tenants_sockets_are_of_their_mode_from_the_first() {
     fail::remove("cladefsd::bound");
     assert_eq!(granted, Ok(socket));
     assert_eq!(modes.try_iter().collect::<Vec<_>>(), [0o660]);
-    // Where it was bound went.
-    assert_eq!(std::fs::read_dir(&sockets).unwrap().count(), 1);
+    // Where it was bound went: the socket is there, and its lock, which pins it (board 15892).
+    let mut names: Vec<_> = std::fs::read_dir(&sockets)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".1.sock.lock", "1.sock"]);
 }
 
 /// TASK-159: a socket bound where one is already, as a running daemon's, fails with `EEXIST`, and
@@ -11908,8 +11913,16 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
     // (hotbed review 406 #2484).
     host();
 
+    let started = Instant::now();
+    let step = Arc::new(std::sync::Mutex::new(("init", started)));
+    let step_worker = Arc::clone(&step);
+    let mark = move |label: &'static str| {
+        *step_worker.lock().unwrap() = (label, Instant::now());
+    };
+
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
+        mark("setup_tempdir");
         let dir = tempfile::tempdir().unwrap();
         let disk_root = dir.path().join("disk0");
         let grants_dir = dir.path().join("grants");
@@ -11927,11 +11940,13 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
         let fifo_str = fifo.to_string_lossy().into_owned();
 
+        mark("configure_disks");
         let daemon = crate::Daemon::new();
         daemon.configure_disks(&[disk_root]).unwrap();
 
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
+            mark("bind_and_connect");
             let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
             let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
             let serving = tokio::spawn(crate::control::serve_control_with(
@@ -11953,6 +11968,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
 
             // 1. Positive control: valid regular files succeed through both RPCs, proving
             //    `keeping(daemon)` passed and the importers are actually reached (#2484).
+            mark("import_memory_valid");
             let mem_ok = client
                 .import_memory(ImportMemoryRequest {
                     file: valid_str.clone(),
@@ -11964,6 +11980,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
                 .expect("valid ImportMemory must succeed so FIFO rejection is not an auth/token error");
             assert_ne!(mem_ok.into_inner().cell, 0);
 
+            mark("import_image_raw_valid");
             let raw_ok = client
                 .import_image(ImportImageRequest {
                     capacity: 4 << 20,
@@ -11979,6 +11996,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
             assert_ne!(raw_ok.into_inner().cell, 0);
 
             // 2. FIFO inputs are rejected immediately with `InvalidArgument` without blocking.
+            mark("import_memory_fifo");
             let mem_status = client
                 .import_memory(ImportMemoryRequest {
                     file: fifo_str.clone(),
@@ -11994,10 +12012,11 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
                 "ImportMemory on FIFO: {mem_status}"
             );
 
-            let mut filesystems = vec![ImportFilesystem::Raw];
+            let mut filesystems = vec![(ImportFilesystem::Raw, "import_image_raw_fifo")];
             #[cfg(target_os = "linux")]
-            filesystems.push(ImportFilesystem::Ext4);
-            for fs in filesystems {
+            filesystems.push((ImportFilesystem::Ext4, "import_image_ext4_fifo"));
+            for (fs, label) in filesystems {
+                mark(label);
                 let img_status = client
                     .import_image(ImportImageRequest {
                         capacity: 4 << 20,
@@ -12018,6 +12037,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
             }
             drop(client);
 
+            mark("drain_daemon");
             let drained = crate::drain::drain_daemon(&daemon, Duration::from_secs(5)).await;
             assert_eq!(
                 drained,
@@ -12028,15 +12048,27 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
             assert_eq!(daemon.cleanup_work.count(), 0);
 
             // Explicitly stop the owned control listener task during teardown (#2485).
+            mark("stop_serving");
             serving.abort();
             let _ = serving.await;
+            mark("done");
         });
 
         let _ = done_tx.send(());
     });
-    done_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("daemon FIFO import + drain test blocked past 10s watchdog");
+    // Bound by an independent OS-thread watchdog so a blocking FIFO `open(2)` fails fast while
+    // leaving headroom for two real ephemeral cell imports (with fsyncs) + 5s drain under heavy
+    // CI load (board 16213); on timeout, report the exact step and elapsed time.
+    let watchdog = Duration::from_secs(30);
+    if let Err(err) = done_rx.recv_timeout(watchdog) {
+        let (stuck_step, entered_at) = *step.lock().unwrap();
+        panic!(
+            "daemon FIFO import + drain test blocked past {watchdog:?} watchdog at step \
+             `{stuck_step}` (in step {:?}, total {:?}): {err}",
+            entered_at.elapsed(),
+            started.elapsed(),
+        );
+    }
     worker.join().unwrap();
 }
 
@@ -12621,4 +12653,115 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
     drop(rw_client);
     drop(guard);
     daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+}
+
+/// Board 16159: `ResizeCell` over the control API must refuse an open embedded `Kind::Disk` cell
+/// with `EBUSY` (leaving both quota and `BlockDevice` image size unchanged), while still allowing
+/// `ResizeCell` on an open embedded `Kind::Sqlite` cell and on the `Kind::Disk` cell once closed
+/// (growing both quota and `BlockDevice` image size).
+#[cfg(not(madsim))]
+#[test]
+fn resize_cell_refuses_open_embedded_disk_cell_via_control_api() {
+    use crate::control::proto::ResizeCellRequest;
+    use bucket_cell::cell::Kind;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let disk0 = dir.path().join("disk0");
+    daemon.configure_disks(std::slice::from_ref(&disk0)).unwrap();
+    let _ = default_tenant().unwrap();
+
+    let socket = dir.path().join("control.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let tenants = dir.path().join("tenants");
+    std::fs::create_dir(&tenants).unwrap();
+    std::thread::spawn(move || crate::control::serve_control(listener, tenants));
+
+    let initial: u64 = 2 << 20;
+    let grown: u64 = 4 << 20;
+
+    control(async {
+        let mut api = crate::control::connect(&socket).await.unwrap();
+
+        // 1. Create an embedded `Kind::Disk` cell and initialize its `BlockDevice` image.
+        let disk_cap = cladefs_core::memory::disk_cell_capacity(initial);
+        let disk_embedded = daemon.create_embedded(0, disk_cap, Kind::Disk).await.unwrap();
+        let disk_cell = disk_embedded.id();
+        let cached_dev = disk_embedded.cached_device().unwrap();
+        let blocks = tokio::task::spawn_blocking(move || {
+            let bd = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(cached_dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            bd.resize(initial).unwrap();
+            bd.flush().unwrap();
+            bd
+        })
+        .await
+        .unwrap();
+
+        // Control API `ResizeCell` on the open embedded `Kind::Disk` cell must refuse with `EBUSY`
+        // (`FailedPrecondition`) without changing quota or `BlockDevice` image size.
+        let err = api
+            .resize_cell(ResizeCellRequest {
+                tenant: disk_cell.tenant,
+                cell: disk_cell.id,
+                capacity: grown,
+            })
+            .await
+            .expect_err("ResizeCell on open embedded Kind::Disk cell must be refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert_eq!(
+            disk_embedded.open_cell().info().unwrap().capacity,
+            disk_cap,
+            "refused ResizeCell must leave embedded Kind::Disk quota unchanged"
+        );
+        assert_eq!(blocks.size().unwrap(), initial, "BlockDevice image size must stay unchanged");
+
+        // 2. Open embedded `Kind::Sqlite` cell continues to allow `ResizeCell`.
+        let sqlite_embedded = daemon.create_embedded(0, initial, Kind::Sqlite).await.unwrap();
+        let sqlite_cell = sqlite_embedded.id();
+        api.resize_cell(ResizeCellRequest {
+            tenant: sqlite_cell.tenant,
+            cell: sqlite_cell.id,
+            capacity: grown,
+        })
+        .await
+        .expect("ResizeCell on open embedded Kind::Sqlite cell must still succeed");
+        assert_eq!(sqlite_embedded.open_cell().info().unwrap().capacity, grown);
+        drop(sqlite_embedded);
+
+        // 3. Once the embedded `Kind::Disk` cell is closed, `ResizeCell` grows both quota and
+        //    the `BlockDevice` image together.
+        drop(blocks);
+        drop(disk_embedded);
+        daemon.embedded_work.done().await;
+        api.resize_cell(ResizeCellRequest {
+            tenant: disk_cell.tenant,
+            cell: disk_cell.id,
+            capacity: grown,
+        })
+        .await
+        .expect("ResizeCell on closed Kind::Disk cell must succeed");
+
+        let reopened = daemon.open_embedded(disk_cell).await.unwrap();
+        let expected_grown_cap = cladefs_core::memory::disk_cell_capacity(grown);
+        assert_eq!(reopened.open_cell().info().unwrap().capacity, expected_grown_cap);
+        let reopened_dev = reopened.cached_device().unwrap();
+        let img_size = tokio::task::spawn_blocking(move || {
+            let bd = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(reopened_dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            bd.size().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(img_size, grown, "closed Kind::Disk resize must grow BlockDevice image too");
+        drop(reopened);
+        daemon.embedded_work.done().await;
+    });
 }

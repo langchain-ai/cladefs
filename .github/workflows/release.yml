@@ -2,8 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Build and publish static musl Linux release binaries (cladefsd, firecracker with --features
-# cladefs + seccomp) and Firecracker guest kernels (x86_64 vmlinux, arm64 Image) for amd64 and
+# Build and publish static musl Linux release binaries (cladefsd, cladefsctl, firecracker with
+# --features cladefs + seccomp) and Firecracker guest kernels (x86_64 vmlinux, arm64 Image) for amd64 and
 # arm64, machined and its machined-vm helper for macOS on Apple silicon, and the bucket collector as
 # a library for a Cloudflare Worker to embed (cladefs-gc-collector.tar.gz), along with SHA256SUMS.
 # Triggered by pushing a cladefs-* tag or manually via workflow_dispatch.
@@ -69,12 +69,14 @@ jobs:
             target
           key: release-bin-${{ matrix.musl }}-${{ hashFiles('Cargo.lock', 'vendor/firecracker.lock') }}
           restore-keys: release-bin-${{ matrix.musl }}-
-      - name: Build static musl cladefsd, machined, and firecracker
+      - name: Build static musl cladefsd, cladefsctl, machined, and firecracker
         run: |
           set -euo pipefail
           mkdir -p release-out
+          # build-musl.sh refuses any of its binaries not statically linked (musl_verify_static).
           scripts/build-musl.sh --target "${{ matrix.musl }}" --out release-out/musl
           cp release-out/musl/cladefsd "release-out/cladefsd-linux-${{ matrix.goarch }}"
+          cp release-out/musl/cladefsctl "release-out/cladefsctl-linux-${{ matrix.goarch }}"
           cp release-out/musl/machined "release-out/machined-linux-${{ matrix.goarch }}"
 
           musl="${{ matrix.musl }}"
@@ -92,6 +94,7 @@ jobs:
           name: release-binaries-${{ matrix.goarch }}
           path: |
             release-out/cladefsd-linux-${{ matrix.goarch }}
+            release-out/cladefsctl-linux-${{ matrix.goarch }}
             release-out/machined-linux-${{ matrix.goarch }}
             release-out/firecracker-linux-${{ matrix.goarch }}
 
@@ -250,6 +253,8 @@ jobs:
           assets=(
             cladefsd-linux-amd64
             cladefsd-linux-arm64
+            cladefsctl-linux-amd64
+            cladefsctl-linux-arm64
             machined-linux-amd64
             machined-linux-arm64
             firecracker-linux-amd64
@@ -277,9 +282,9 @@ jobs:
           fi
 
           if [[ ${BINARIES_ONLY:-false} == "true" ]]; then
-            notes="Static musl release binaries (cladefsd, firecracker with cladefs feature + seccomp) built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}."
+            notes="Static musl release binaries (cladefsd, cladefsctl, firecracker with cladefs feature + seccomp) built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}."
           else
-            notes="Static musl release binaries (cladefsd, firecracker with cladefs feature + seccomp), Firecracker guest kernels (x86_64 vmlinux and arm64 Image with BTF, dynamic ftrace, kprobes, syscall tracepoints, BPF JIT, schedstats, and nested KVM), and machined with its machined-vm helper for macOS on Apple silicon, built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}."
+            notes="Static musl release binaries (cladefsd, cladefsctl, firecracker with cladefs feature + seccomp), Firecracker guest kernels (x86_64 vmlinux and arm64 Image with BTF, dynamic ftrace, kprobes, syscall tracepoints, BPF JIT, schedstats, and nested KVM), and machined with its machined-vm helper for macOS on Apple silicon, built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}."
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" --clobber "${assets[@]}" SHA256SUMS

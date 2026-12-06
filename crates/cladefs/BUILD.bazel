@@ -290,7 +290,10 @@ _INTEGRATION_TESTS = {
     "cas": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "cells": {"linux": True, "common": False, "bins": ["cladefsctl", "cladefsd"], "data": []},
     "cladefsctl": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": []},
-    "control": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True},
+    # exclusive, one test at a time: its wall-clock budget test
+    # (cells_are_made_within_their_budget_on_a_spaced_bucket) runs with nothing beside it, no other
+    # target nor another of its own tests (the isolated runner's 4 workers otherwise; board 16444).
+    "control": {"linux": True, "common": True, "bins": ["cladefsd"], "data": [], "isolated": True, "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
     "disk": {"linux": True, "common": True, "bins": [], "data": []},
     "disk_full": {"linux": True, "common": True, "bins": [], "data": []},
     "drain": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
@@ -300,11 +303,14 @@ _INTEGRATION_TESTS = {
     "import": {"linux": False, "common": True, "bins": ["cladefsctl"], "data": []},
     "isolation": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
     # cladefs: board 16307: the control RPCs' latency budgets, judged against tests/budget-known.
-    "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"]},
+    # exclusive, one test at a time: wall-clock budgets mean nothing beside other tests' load,
+    # its own Ordered and Fast WAL cases' included (board 16444).
+    "latency_budget": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True, "compile_data": ["tests/budget-known"], "tags": ["exclusive"], "env": {"CLADEFS_ISOLATED_JOBS": "1"}},
     "memory": {"linux": True, "common": True, "bins": [], "data": [], "isolated": True},
     "memory_cell": {"linux": True, "common": False, "bins": [], "data": [], "isolated": True},
     "migration": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
     "mounted": {"linux": True, "common": True, "bins": [], "data": []},
+    "fuse": {"linux": True, "common": True, "bins": [], "data": []},
     "serve_9p": {"linux": True, "common": True, "bins": [], "data": []},
     "serve_nfs": {"linux": True, "common": True, "bins": [], "data": []},
     "page_in_tracing": {"linux": True, "common": True, "bins": [], "data": []},
@@ -329,6 +335,8 @@ _BIN_TARGETS = {
         compile_data = cfg.get("compile_data", []),
         data = cfg["data"] + [_BIN_TARGETS[b] for b in cfg["bins"]],
         isolated = cfg.get("isolated", False),
+        tags = cfg.get("tags"),
+        env = cfg.get("env"),
         proc_macro_deps = _INTEGRATION_TEST_PROC_MACRO_DEPS,
         rustc_env = {
             "CARGO_BIN_EXE_" + b: "$(rootpath " + _BIN_TARGETS[b] + ")"
@@ -340,19 +348,3 @@ _BIN_TARGETS = {
     for test_name, cfg in _INTEGRATION_TESTS.items()
 ]
 
-cladefs_rust_test(
-    name = "seccomp_test",
-    srcs = ["tests/seccomp.rs"] + _COMMON_TEST_SRCS,
-    aliases = _CLADEFS_ALIASES,
-    crate_root = "tests/seccomp.rs",
-    data = [
-        "Cargo.toml",
-        "//vendor:firecracker_seccomp_resources",
-    ],
-    proc_macro_deps = _INTEGRATION_TEST_PROC_MACRO_DEPS,
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = _INTEGRATION_TEST_DEPS + [
-        "//crates/fault_injection",
-        "//vendor:seccompiler",
-    ],
-)

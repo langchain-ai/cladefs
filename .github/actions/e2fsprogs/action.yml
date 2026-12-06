@@ -1,0 +1,60 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# e2fsprogs new enough for cladefs's ext4 disk imports, first on PATH (board 16112). An import
+# streams a tar into `mke2fs -d -`, which e2fsprogs reads from 1.47.1 on, with libarchive; GitHub's
+# ubuntu-24.04 has Ubuntu noble's 1.47.0, which takes `-` for a directory, and every import test
+# failed on it ("set_inode_xattr: No such file or directory while listing attributes of "-"").
+# kernel.org's release that build.sh, beside it, pins, built once and kept in the cache by
+# build.sh's digest, a minute's build; and libarchive, which its mke2fs loads as it runs.
+name: e2fsprogs
+description: Put e2fsprogs, built from a pinned kernel.org release, first on PATH
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: cache
+      with:
+        path: ~/e2fsprogs
+        key: e2fsprogs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/e2fsprogs/build.sh') }}
+    - name: Install what e2fsprogs builds with
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: ./.github/actions/apt-install
+      with:
+        packages: pkg-config libarchive-dev uuid-dev libblkid-dev
+    - name: Build e2fsprogs
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/build.sh" ~/e2fsprogs'
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: ~/e2fsprogs
+        key: e2fsprogs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/actions/e2fsprogs/build.sh') }}
+    # A build from the cache needs libarchive too, which a runner may lack.
+    - name: Whether libarchive is installed
+      id: libarchive
+      shell: bash
+      run: |
+        if dpkg-query -W -f='${Status}' libarchive13t64 2> /dev/null | grep -q 'install ok installed'; then
+          echo missing=false >> "$GITHUB_OUTPUT"
+        else
+          echo missing=true >> "$GITHUB_OUTPUT"
+        fi
+    - name: Install libarchive
+      if: steps.libarchive.outputs.missing == 'true'
+      uses: ./.github/actions/apt-install
+      with:
+        packages: libarchive13t64
+    # As an import runs it: an image from a tar on standard input, here an empty one.
+    - name: Put it first on PATH, and see it read a tar
+      shell: bash
+      run: |
+        echo "$HOME/e2fsprogs/sbin" >> "$GITHUB_PATH"
+        "$HOME/e2fsprogs/sbin/mke2fs" -V
+        image=$(mktemp)
+        truncate -s 4M "$image"
+        "$HOME/e2fsprogs/sbin/mke2fs" -q -F -t ext4 -d - "$image" < /dev/null
+        rm -- "$image"

@@ -14,15 +14,14 @@ on:
   pull_request:
   workflow_dispatch:
 
-# cladefs: one run of a ref at a time, each going on to its end, and every push made meanwhile
-# waiting its turn (`queue: max`, up to 100 waiting): each push to main is tested, none replaced by
-# the next (the user, 2026-11-26), and a stream of pushes from many sessions cancels no run before
-# its slow jobs end, as five in a row were on 2026-11-15. Literal values: `queue: max` with
-# `cancel-in-progress: true` is refused, and GitHub's docs don't say `queue` takes an expression.
+# cladefs: one run of a ref at a time, going on to its end (a stream of pushes from many sessions
+# cancels no run before its slow jobs end, as five in a row were on 2026-11-15), and only the newest
+# push waiting: a push made meanwhile replaces the one waiting, not the one running (the user,
+# 2026-12-05, board 16231). Every push waiting its turn (`queue: max`, 2026-11-26) let pushes
+# outpace runs, until GitHub's cap of 100 waiting runs refused each new one with no jobs.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: false
-  queue: max
 
 # cladefs: the token reads the repository and nothing more (board 8603), as no job writes to it (firecracker-forward's gh
 # reads a public fork's history);
@@ -89,8 +88,8 @@ jobs:
       # crates/cladefs/tests/madsim-known lists said as known, any other failing it (board 2912).
       CLADEFS_MADSIM_SEEDS: 200
     steps:
-      # With vendor/firecracker, whose seccompiler cladefs's tests compile Firecracker's seccomp
-      # filters with, to run the VMM's side of DAX windows under them (TASK-149.28).
+      # With vendor/firecracker: the firecracker part builds and tests the VMM as cladefs builds it,
+      # and the scripts part checks vendor/firecracker.lock.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -116,6 +115,11 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: clang elfutils sqlite3 fuse3 libseccomp-dev ${{ matrix.packages }}
+      # The workspace's ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads from
+      # 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
+      - name: e2fsprogs, new enough for disk imports
+        if: matrix.parts == 'workspace'
+        uses: ./.github/actions/e2fsprogs
       - name: Rust, as rust-toolchain.toml pins it
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -208,7 +212,6 @@ jobs:
     env:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
     steps:
-      # With vendor/firecracker, a path dependency of the workspace's, which Cargo reads.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
@@ -253,15 +256,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      # With vendor/firecracker, a path dependency of the workspace's, which Cargo reads.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-      # libseccomp, which Firecracker's seccompiler links, a dependency of cladefs's tests.
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
-          packages: clang libseccomp-dev
+          packages: clang
       - name: Rust, as rust-toolchain.toml pins it
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -301,10 +300,7 @@ jobs:
     env:
       CLADEFS_SOAK_SECS: 300
     steps:
-      # With vendor/firecracker, whose seccompiler cladefs's tests build with (TASK-149.28).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
@@ -467,10 +463,10 @@ jobs:
           fi
           scripts/firecracker-forward.sh "$BASE" HEAD
 
-  # Every commit of the Firecracker series builds both ways, as it promises those who take it onto
-  # forks of their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs
-  # builds it (scripts/firecracker-series-check.sh), from its upstream release up; when
-  # vendor/firecracker moved, or the run was asked for by hand, a build of each commit.
+  # The Firecracker series' tip builds both ways, as it promises those who take it onto forks of
+  # their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs
+  # builds it (scripts/firecracker-series-check.sh), the series linear on its upstream release;
+  # when vendor/firecracker moved, or the run was asked for by hand.
   firecracker-series:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -1,0 +1,43 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*.rs"], allow_empty = True),
+)
+
+rust_library(
+    name = "unkernel_host",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/tests.rs"],
+    ),
+    edition = "2024",
+    deps = [
+        "//crates/v8_wasm:v8_wasm",
+        "@crates//:anyhow",
+        "@crates//:libc",
+        "@crates//:log",
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "unkernel_host_test",
+    srcs = glob(["src/**/*.rs"]),
+    edition = "2024",
+    deps = [
+        "//crates/v8_wasm:v8_wasm",
+        "@crates//:anyhow",
+        "@crates//:libc",
+        "@crates//:log",
+        "@crates//:thiserror",
+    ],
+)

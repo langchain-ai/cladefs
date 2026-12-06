@@ -31,7 +31,7 @@ filegroup(
 )
 
 # -----------------------------------------------------------------------------
-# seccompiler (Apache-2.0, linked by crates/cladefs/tests/seccomp.rs and Firecracker build.rs)
+# seccompiler (Apache-2.0, linked by Firecracker build.rs), from Firecracker's own locked crates
 # -----------------------------------------------------------------------------
 cargo_build_script(
     name = "seccompiler_build_script",
@@ -50,18 +50,18 @@ rust_library(
     crate_root = "firecracker/src/seccompiler/src/lib.rs",
     edition = "2024",
     proc_macro_deps = [
-        "@crates//:displaydoc",
+        "@firecracker_crates//:displaydoc",
     ],
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":seccompiler_build_script",
-        "@crates//:bitcode",
-        "@crates//:clap",
-        "@crates//:libc",
-        "@crates//:serde",
-        "@crates//:serde_json",
-        "@crates//:thiserror",
-        "@crates//:zerocopy",
+        "@firecracker_crates//:bitcode",
+        "@firecracker_crates//:clap",
+        "@firecracker_crates//:libc",
+        "@firecracker_crates//:serde",
+        "@firecracker_crates//:serde_json",
+        "@firecracker_crates//:thiserror",
+        "@firecracker_crates//:zerocopy",
     ],
 )
 
@@ -76,7 +76,7 @@ rust_binary(
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         ":seccompiler",
-        "@crates//:clap",
+        "@firecracker_crates//:clap",
     ],
 )
 

@@ -2,9 +2,9 @@
 // Copyright 2026 The cladefs Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-// Full-stack live NFSv4 (`ServeNfs`) E2E verifier for board 16074.
-// Exercises real `cladefsd` + `cladefsctl` + `serve-export-worker.mjs` + `cladefs-nfsd` +
-// `unkernel` Linux 7.3 `knfsd` + XFS-DAX over both plain TCP and mTLS.
+// Full-stack live NFSv4 (`ServeNfs`) E2E verifier for boards 16074 and 16258.
+// Exercises real `cladefsd` (in-process V8 + Rust `unkernel_host`) + `cladefsctl` +
+// `cladefs-nfsd` + `unkernel` Linux 7.3 `knfsd` + XFS-DAX over both plain TCP and mTLS.
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -359,19 +359,14 @@ async function main() {
   const cladefsdBin = process.env.CLADEFSD_BIN || path.join(repoRoot, 'bazel-bin/crates/cladefs/cladefsd');
   const cladefsctlBin = process.env.CLADEFSCTL_BIN || path.join(repoRoot, 'bazel-bin/crates/cladefs/cladefsctl');
   const guestNfsdBin = process.env.GUEST_NFSD_BIN || path.join(repoRoot, 'bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd');
-  const nodeBin = process.env.NODE_BIN || path.join(repoRoot, 'target/node-wasm-dax/out/node');
-  const unkernelDir = process.env.UNKERNEL_DIR || path.join(repoRoot, 'vendor/unkernel');
   const kernelPath = process.env.UNKERNEL_KERNEL;
   const initrdPath = process.env.UNKERNEL_INITRD;
-  const addonPath = process.env.CLADEFS_NODE_DAX_ADDON;
-  const workerScript = path.join(repoRoot, 'crates/cladefs_node_dax/serve-export-worker.mjs');
 
   assert(kernelPath && fs.existsSync(kernelPath), `missing UNKERNEL_KERNEL: ${kernelPath}`);
   assert(initrdPath && fs.existsSync(initrdPath), `missing UNKERNEL_INITRD: ${initrdPath}`);
   assert(fs.existsSync(cladefsdBin), `missing cladefsd: ${cladefsdBin}`);
   assert(fs.existsSync(cladefsctlBin), `missing cladefsctl: ${cladefsctlBin}`);
   assert(fs.existsSync(guestNfsdBin), `missing cladefs-nfsd: ${guestNfsdBin}`);
-  assert(fs.existsSync(nodeBin), `missing node: ${nodeBin}`);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cladefs-nfs-e2e-'));
   console.log(`[e2e] tmp=${tmp}`);
@@ -424,15 +419,9 @@ enabled = true
 listen = "127.0.0.1:0"
 threads = 4
 guest_nfsd_bin = ${JSON.stringify(guestNfsdBin)}
-node_bin = ${JSON.stringify(nodeBin)}
-unkernel_dir = ${JSON.stringify(unkernelDir)}
 kernel = ${JSON.stringify(kernelPath)}
 initrd = ${JSON.stringify(initrdPath)}
-worker_script = ${JSON.stringify(workerScript)}
 `;
-    if (addonPath) {
-      toml += `addon_path = ${JSON.stringify(addonPath)}\n`;
-    }
     if (tlsDir) {
       toml += `tls_dir = ${JSON.stringify(tlsDir)}\n`;
     }

@@ -4,7 +4,7 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefs_wire/src/codec.rs
 +++ b/crates/cladefs_wire/src/codec.rs
-@@ -598,9 +598,6 @@
+@@ -693,9 +693,6 @@
                  nothing()?;
                  let body: WindowBody = header.decode_body()?;
                  // cladefs: past it, the daemon's room for its VM process's replies (TASK-150.3).
@@ -16,11 +16,11 @@
                      copying: has(WINDOW_COPYING),
 --- a/crates/cladefsd/src/server.rs
 +++ b/crates/cladefsd/src/server.rs
-@@ -2788,7 +2788,6 @@
+@@ -4491,7 +4491,6 @@
      /// Its window is of `size` bytes, whose mappings, a logical block each at most, a reply to
      /// `MAPPINGS` holds (TASK-79.43).
      fn set_window(&self, size: u64) {
 -        assert!(size <= MAX_WINDOW, "a window past the most the daemon gives credit for");
          let mappings = size / cladefs_core::dax::map_unit() * MAPPING_BYTES;
-         self.mappings.store(mappings, Ordering::Relaxed);
+         self.mappings.store(mappings, Ordering::Release);
      }

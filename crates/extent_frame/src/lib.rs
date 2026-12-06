@@ -193,6 +193,7 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
 #[cfg(feature = "crypto")]
 const LEVEL: i32 = DEFAULT_ZSTD_LEVEL;
 
+// Per node: a NodeAtomicI32 holds a level for each simulated node (review 424).
 #[cfg(feature = "crypto")]
 static ZSTD_LEVEL: node_local::NodeAtomicI32 = node_local::NodeAtomicI32::new(LEVEL);
 

@@ -76,6 +76,8 @@ filegroup(
         "//crates/sqlite_cladefs:crate_files",
         "//crates/storage_device:crate_files",
         "//crates/storage_xts:crate_files",
+        "//crates/unkernel_host:crate_files",
+        "//crates/v8_wasm:crate_files",
         "//crates/virtio_extent:crate_files",
         "//guest/linux:all_sources",
         "//specs:all_files",

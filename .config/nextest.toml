@@ -49,6 +49,7 @@ not (
         | test(=tests::window_mappings_are_answered_beside_the_stream_data_in_flight)
         | test(=tests::hostile::mappings_asked_for_past_the_credit_let_their_vm_process_go)
         | test(=tests::hostile::what_requests_hold_is_within_the_credit)
+        | test(=tests::hostile::a_cell_filling_every_open_file_kind_stays_within_cell_open_files)
         | test(=tests::forks_opening_reads_nothing_more_of_a_larger_base)
         | test(=tests::restores_wait_for_a_version_however_long_its_opening_takes)))
     | (binary_id(cladefs::control) & (
@@ -74,6 +75,15 @@ not (
         | test(=mapped_reads_follow_commits)))
 )
 """
+
+# Wall-clock latency budgets (board 16305): a control RPC's time under 100 ms means nothing measured
+# beside the heaviest tests' fsyncs and CPU (a full run missed ForkCell at 234 ms and ResizeCell at
+# 138 ms, with no wait for the bucket's spacing, where the same tests alone pass every time, board
+# 16444): each runs with every test thread to itself, so nothing else runs beside it. The madsim
+# budgets are in simulated time and need none of this.
+[[profile.default.overrides]]
+filter = "binary_id(cladefs::latency_budget) | (binary_id(cladefs::control) & test(=cells_are_made_within_their_budget_on_a_spaced_bucket))"
+threads-required = "num-test-threads"
 
 # The full-stack simulation's seeds (scripts/madsim-seeds.py, board 2912): each seed's tests all
 # run, whatever fails, and the failures written to JUnit's report, in the target's

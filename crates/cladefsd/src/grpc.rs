@@ -7,7 +7,7 @@
 //! nothing in a handler:
 //!
 //! - **Counted** (board 8565): each method's calls, those that failed, and how long they took, to
-//!   their answer's end, served ([`Served`]: the control API, its Mount service, the peer service)
+//!   their answer's end, served ([`Served`]: the control API, the peer service)
 //!   and made ([`Made`]: the peer service's clients), for the daemon's metrics
 //!   (`cladefsd_grpc_server_*`, `cladefsd_grpc_client_*`, `super::metrics`). A call fails as its
 //!   status says, a status other than OK, in its headers or its trailers; or as its answer's stream
@@ -353,8 +353,7 @@ impl Extractor for Metadata<'_> {
 }
 
 /// cladefs: the service `S` of the daemon's, its calls counted, timed and traced as the module
-/// says, a child of the trace its caller sent: the control API's, its Mount service's, the peer
-/// service's.
+/// says, a child of the trace its caller sent: the control API's, the peer service's.
 #[derive(Clone)]
 pub(super) struct Served<S> {
     service: S,

@@ -151,7 +151,7 @@ pub fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
     let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES)? {
         Some(incarnation) => incarnation,
         None => {
-            let incarnation = rand::random::<u64>() | 1;
+            let incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
             write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?)?;
             incarnation
         }
@@ -508,7 +508,7 @@ impl Host {
             local_cell::upload::blocking(|| {
                 let dropped = match host_fs::exists(&staged) {
                     Ok(false) => Ok(()),
-                    Ok(true) => host_fs::remove_dir_all(&staged),
+                    Ok(true) => local_cell::remove_dir_all_on(&self.local, &staged),
                     Err(err) => Err(err),
                 };
                 if let Err(err) = dropped {
@@ -1538,7 +1538,7 @@ fn staged_path(path: &Path) -> Result<PathBuf, Error> {
         .file_name()
         .ok_or_else(|| anyhow::anyhow!("{} has no filename", path.display()))?
         .to_os_string();
-    name.push(format!(".new.{:016x}", rand::random::<u64>()));
+    name.push(format!(".new.{:016x}", node_local::sim_random_u64().unwrap_or_else(rand::random)));
     Ok(path.with_file_name(name))
 }
 

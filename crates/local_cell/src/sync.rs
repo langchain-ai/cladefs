@@ -256,6 +256,9 @@ pub struct Rules {
     /// A commit, or a closing between commits, that waited for the writes in progress goes on
     /// only if the cell did not fail, nor the cell close, meanwhile (TASK-83).
     pub recheck_after_waiting: bool,
+    /// Closing a cell waits for a commit in progress, the writes it waits for among it, before it
+    /// begins: no commit is cut short by a closing (review 255 #1384).
+    pub close_waits_for_commits: bool,
     /// A write to an extent freed since it began is dropped as it finishes (TASK-79.1).
     pub drop_writes_to_freed_extents: bool,
     /// Closing a cell waits for a flush in flight to finish.
@@ -276,6 +279,7 @@ impl Rules {
         close_waits_for_writers: true,
         commit_waits_for_writes: true,
         recheck_after_waiting: true,
+        close_waits_for_commits: true,
         drop_writes_to_freed_extents: true,
         close_waits_for_flushes: true,
         close_waits_for_framings: true,

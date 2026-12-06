@@ -45,29 +45,26 @@ pub(super) fn collector_node(
     bucket: &Arc<RoutedBucket>,
     number: u8,
 ) -> madsim::runtime::NodeHandle {
-    let handle = madsim::runtime::Handle::current();
     let bucket = bucket.clone();
-    let node = handle
-        .create_node()
-        .name(format!("collector {number}"))
-        .ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, number)));
-    node.init(move || {
-        let bucket = bucket.clone();
-        async move {
-            // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
-            // And the hosts' KMS master key, which their tenants' KEKs are under ([`crate::master_key`]).
-            let vars = [
-                ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
-                ("CLADEFSD_TOKEN", "1000".to_owned()),
-                ("CLADEFS_MASTER_KEY", crate::master_key()),
-            ];
-            node_local::env::set_vars(vars);
-            let daemon = cladefs::cladefsd::Daemon::new();
-            daemon.use_bucket(bucket);
-            std::future::pending::<()>().await;
-        }
-    })
-    .build()
+    node_local::build_node(
+        |b| b.name(format!("collector {number}")).ip(IpAddr::V4(Ipv4Addr::new(10, 0, 1, number))),
+        move || {
+            let bucket = bucket.clone();
+            async move {
+                // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
+                // And the hosts' KMS master key, which their tenants' KEKs are under ([`crate::master_key`]).
+                let vars = [
+                    ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
+                    ("CLADEFSD_TOKEN", "1000".to_owned()),
+                    ("CLADEFS_MASTER_KEY", crate::master_key()),
+                ];
+                node_local::env::set_vars(vars);
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket);
+                std::future::pending::<()>().await;
+            }
+        },
+    )
 }
 
 /// A cell for a pass over one cell: one the bucket lists, as the seed picks, or `own`, the
@@ -165,6 +162,17 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 /// could have found.
 pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     let cell = healed.cell;
+    // Fence and stop any non-owner hosts (`nodes[1..]`) before the final sweeps when checking zero
+    // leftover garbage: earlier rounds that finished on fast WAL or timed out without killing their
+    // host can leave stale old-epoch cold uploaders sleeping on their upload interval, and a
+    // delayed `restart_on_panic_matching` timer could otherwise reboot a non-owner mid-sweep,
+    // writing an unreferenced segment right before `uncollected` checks (board 16324, review 696
+    // #4333).
+    if !(healed.profile.zombies || healed.profile.stale) {
+        for node in healed.nodes.iter().skip(1) {
+            crate::fence_host(node.id()).await;
+        }
+    }
     // Nothing of the cell's host's in flight: what its uploader had behind, in the bucket.
     let synced = healed.manager.spawn(async move {
         crate::calling(1, || async move {
@@ -285,30 +293,71 @@ async fn sweep_until_quiet(
     Err(bucket_cell::Error::Read("production sweep did not quiesce".to_owned()))
 }
 
-/// Checks that no fast WAL bucket still holds `Kind::Wal` objects of any deleted or absent cell
-/// (board 14460, review 483 #3049).
+/// Checks that no fast WAL bucket still holds `Kind::Wal` objects of any deleted or absent cell,
+/// nor any `Kind::SharedWal` objects whose `(host_incarnation, stream_epoch)` is no longer named
+/// by any live cell's cold head (board 14460, board 16165, review 483 #3049, review 624 #3940).
 async fn check_no_deleted_fast_wal(
     cold: &RoutedBucket,
     fast: &crate::FastBuckets,
 ) -> Result<(), String> {
+    use futures::StreamExt as _;
+    let mut live_shared: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
+    let mut cold_cells = std::pin::pin!(bucket_cell::cell::listed(&*cold));
+    while let Some(cell) = cold_cells.next().await {
+        let cell = cell.map_err(|err| format!("listing cold cells: {err}"))?;
+        if let Some(head) = bucket_cell::head::get(cold, cell)
+            .await
+            .map_err(|err| format!("reading cold head of {cell}: {err}"))?
+            && !head.deleted()
+            && let Some(shared) =
+                head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).and_then(|a| a.shared)
+        {
+            live_shared.insert((shared.host_incarnation, shared.stream_epoch));
+        }
+    }
     for (url, bucket) in fast.named_buckets() {
         let listed = bucket_cell::bucket::list(&*bucket, "")
             .await
             .map_err(|err| format!("listing fast bucket {url}: {err}"))?;
         for meta in listed {
-            let bucket_cell::layout::Kind::Wal { cell, .. } = bucket_cell::layout::kind(&meta.key)
-            else {
-                continue;
-            };
-            let live = bucket_cell::head::get(cold, cell)
-                .await
-                .map_err(|err| format!("reading cold head of {cell}: {err}"))?
-                .is_some_and(|head| !head.deleted());
-            if !live {
-                return Err(format!(
-                    "fast bucket {url} still holds {} of deleted cell {cell}",
-                    meta.key
-                ));
+            match bucket_cell::layout::kind(&meta.key) {
+                bucket_cell::layout::Kind::Wal { cell, .. } => {
+                    let live = bucket_cell::head::get(cold, cell)
+                        .await
+                        .map_err(|err| format!("reading cold head of {cell}: {err}"))?
+                        .is_some_and(|head| !head.deleted());
+                    if !live {
+                        return Err(format!(
+                            "fast bucket {url} still holds {} of deleted cell {cell}",
+                            meta.key
+                        ));
+                    }
+                }
+                bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } => {
+                    if !live_shared.contains(&(host_incarnation, stream_epoch)) {
+                        // A 24-byte `CFTX` empty fence MUST be retained to block late offset-0
+                        // writer appends (review 649 `#4056`); any data segment or `CFTT` rolled
+                        // tombstone on a dead fenced stream must be reclaimed.
+                        let is_cftx = if meta.size == 24 {
+                            bucket_cell::bucket::get(&*bucket, &meta.key)
+                                .await
+                                .map_err(|err| format!("reading {}: {err}", meta.key))?
+                                .is_some_and(|obj| {
+                                    obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX"
+                                })
+                        } else {
+                            false
+                        };
+                        if !is_cftx {
+                            return Err(format!(
+                                "fast bucket {url} still holds unreclaimed shared WAL {} \
+                                 (size={}, incarnation={host_incarnation}, stream={stream_epoch})",
+                                meta.key, meta.size
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -364,6 +413,9 @@ async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
                 matches!(
                     bucket_cell::layout::kind(&meta.key),
                     bucket_cell::layout::Kind::Wal { cell: of, .. } if of == cid
+                ) || matches!(
+                    bucket_cell::layout::kind(&meta.key),
+                    bucket_cell::layout::Kind::SharedWal { .. }
                 )
             })
             .count();
@@ -418,6 +470,111 @@ async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
         .await
         .unwrap();
     assert!(left.is_empty(), "production sweep left cold garbage: {left:?}");
+}
+
+/// Board 16165 / review 624 `#3940`: restarting a daemon with host-shared fast WAL cells gives it
+/// a new random `host_incarnation`; once the reopened cells activate on the new incarnation,
+/// production `Sweep` deletes every `hosts/<old_incarnation>/wal/...` object while keeping the
+/// live incarnation's stream intact.
+#[madsim::test]
+async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
+    let (bucket, faults) = crate::world();
+    let fast = crate::fast_buckets();
+    let (nodes, _roots) = crate::hosts_keeping(2, &bucket, crate::Kept::NONE, Some(fast.clone()));
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let manager = crate::manager();
+    let told = Arc::new(crate::Told::default());
+    faults.set(bucket_cell::faults::Odds::NONE);
+    for f in &fast.faults {
+        f.set(bucket_cell::faults::Odds::NONE);
+    }
+
+    let cell = manager.spawn(crate::make_fast_wal_cell(1)).await.unwrap();
+    let handle = madsim::runtime::Handle::current();
+    let node0 = handle.get_node(nodes[0].id()).unwrap();
+    assert_eq!(
+        node0.spawn(crate::write_round(Some(cell), 0, 4, told.clone())).await.unwrap(),
+        Some(cell)
+    );
+
+    let cid = CellId { tenant: 0, id: cell };
+    let head_before = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+    let old_inc = head_before
+        .fast_wal
+        .as_ref()
+        .and_then(|fw| fw.active.as_ref())
+        .and_then(|a| a.shared)
+        .expect("cell must run on host-shared fast WAL (storage v5)")
+        .host_incarnation;
+
+    // Kill and restart host 1 -> boots with a fresh random `host_incarnation`, reopens cell.
+    crate::restart_host(nodes[0].id()).await;
+    manager
+        .spawn(async move { crate::try_take(1, cell, crate::token_of(1)).await })
+        .await
+        .unwrap()
+        .unwrap();
+    let node0_after = handle.get_node(nodes[0].id()).unwrap();
+    assert_eq!(
+        node0_after.spawn(crate::write_round(Some(cell), 1, 4, told.clone())).await.unwrap(),
+        Some(cell)
+    );
+    let head_after = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+    let new_inc = head_after
+        .fast_wal
+        .as_ref()
+        .and_then(|fw| fw.active.as_ref())
+        .and_then(|a| a.shared)
+        .expect("reopened cell must run on new host-shared incarnation")
+        .host_incarnation;
+    assert_ne!(old_inc, new_inc, "restarted daemon must mint a new host_incarnation");
+
+    // Run production Sweep with exclusive fast buckets: old incarnation's fenced stream MUST be
+    // compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0 appends
+    // still blocked, `#4056`), while the new incarnation's stream remains intact.
+    let gc_node = collector_node(&bucket, HEALED_AT);
+    let sweep_bucket = bucket.clone();
+    let fast_buckets = fast.named_buckets();
+    gc_node
+        .spawn(async move { sweep_until_quiet(&sweep_bucket, fast_buckets).await })
+        .await
+        .unwrap()
+        .unwrap();
+
+    check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
+    let mut old_data_left = 0usize;
+    let mut old_cftx_by_stream: std::collections::BTreeMap<u64, usize> =
+        std::collections::BTreeMap::new();
+    let mut new_present = 0usize;
+    for (_, fb) in fast.named_buckets() {
+        for meta in bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
+            .await
+            .unwrap()
+        {
+            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } =
+                bucket_cell::layout::kind(&meta.key)
+            {
+                if host_incarnation == old_inc {
+                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
+                    if obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX" {
+                        *old_cftx_by_stream.entry(stream_epoch).or_default() += 1;
+                    } else {
+                        old_data_left += 1;
+                    }
+                } else if host_incarnation == new_inc {
+                    new_present += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(old_data_left, 0, "old incarnation {old_inc} shared WAL data must be reclaimed");
+    for (stream_epoch, count) in &old_cftx_by_stream {
+        assert!(
+            *count <= 1,
+            "at most one 24-byte CFTX fence may remain per retired stream ({old_inc}, {stream_epoch}): {count}"
+        );
+    }
+    assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
 }
 
 /// cladefs: doc-24, board 14568: the attrition profile, its writers freeing blocks and making

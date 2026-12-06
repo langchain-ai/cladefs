@@ -53,6 +53,12 @@ pub trait File: Send + Sync + 'static {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// cladefs: truncates the file in place to `len` bytes, preserving bytes in `0..len`
+    /// (board 16208). A file that can't refuses (`Unsupported`).
+    fn truncate(&self, _len: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// cladefs: the bytes of the host's disk the file takes: its size, but for what [`File::punch`]
     /// gave back (doc-25, TASK-698.2), as its footprint counts it.
     fn allocated(&self) -> io::Result<u64> {
@@ -336,7 +342,7 @@ impl HostDir {
         dir: DiskDir,
         cache: Arc<crate::pages::PageCache>,
     ) -> io::Result<Self> {
-        let footprint = crate::footprint::of_host_on(host, &dir.path, &dir.disk)?;
+        let footprint = crate::footprint::of_host_on(host, &dir.path, dir.id, &dir.disk)?;
         Self::over(crate::CachedDir::over(dir, cache), footprint)
     }
 
@@ -417,8 +423,18 @@ impl DiskDir {
     /// `file`, opened at `path`, bypassing the host's page cache, or refused, naming it, if its
     /// file system refuses that (`InvalidInput`, [`bucket_cell::direct::bypass`]).
     fn file(&self, path: &str, file: host_fs::File) -> io::Result<DiskFile> {
+        use host_fs::MetadataExt as _;
         bucket_cell::direct::bypass(&file, &self.path.join(path))?;
-        Ok(DiskFile { file, tail: Mutex::default(), deferral: self.deferral.clone() })
+        let meta = file.metadata()?;
+        let inode = (meta.dev(), meta.ino());
+        let tail = self.host.dirs.file_tail(inode);
+        Ok(DiskFile {
+            host: Arc::clone(&self.host),
+            inode,
+            file,
+            tail: Some(tail),
+            deferral: self.deferral.clone(),
+        })
     }
 }
 
@@ -670,6 +686,10 @@ pub(crate) struct Locks {
     /// recovery after reopen never punches a segment still held by an active reader or
     /// [`crate::LocatedParts`] (board 15828, review 477 #3012).
     punch_pins: Mutex<BTreeMap<DirId, std::sync::Weak<crate::cell::PunchPins>>>,
+    /// Per-inode direct-I/O tail cache and write/truncate serializer shared across all sibling
+    /// [`DiskFile`] handles to the same `(dev, ino)` on this host (review 702 #4358, review 705
+    /// #4378).
+    file_tails: Mutex<BTreeMap<DirId, std::sync::Weak<Mutex<bucket_cell::direct::Tail>>>>,
 }
 
 impl Locks {
@@ -681,7 +701,19 @@ impl Locks {
             unclaimed_event: event_listener::Event::new(),
             replacing: Mutex::new(BTreeMap::new()),
             punch_pins: Mutex::new(BTreeMap::new()),
+            file_tails: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn file_tail(&self, id: DirId) -> Arc<Mutex<bucket_cell::direct::Tail>> {
+        let mut tails = self.file_tails.lock().unwrap();
+        if let Some(tail) = tails.get(&id).and_then(std::sync::Weak::upgrade) {
+            return tail;
+        }
+        tails.retain(|_, weak| weak.strong_count() > 0);
+        let tail = Arc::new(Mutex::new(bucket_cell::direct::Tail::default()));
+        tails.insert(id, Arc::downgrade(&tail));
+        tail
     }
 
     pub(crate) fn punch_pins(&self, id: DirId) -> Arc<crate::cell::PunchPins> {
@@ -881,12 +913,39 @@ type DirId = (u64, u64);
 /// cladefs: a file of the host's disk, bypassing its page cache ([`DiskDir`]): read and written by
 /// the blocks around what is asked, from memory aligned to them, the block ending the last write
 /// held, so that an append, a log's, reads nothing back (`bucket_cell::direct`, TASK-433).
+/// Sibling handles to the same inode share one per-inode `tail` mutex so overlapping writes and
+/// truncates stay strictly serialized (review 705 #4378).
 pub struct DiskFile {
+    host: Arc<crate::Host>,
+    inode: DirId,
     file: host_fs::File,
-    tail: Mutex<bucket_cell::direct::Tail>,
+    tail: Option<Arc<Mutex<bucket_cell::direct::Tail>>>,
     /// cladefs: its directory's durability's deferral, if its maker defers it
     /// ([`crate::defer_durability`]).
     deferral: Option<Arc<crate::deferral::Deferral>>,
+}
+
+impl DiskFile {
+    fn tail_lock(&self) -> std::sync::MutexGuard<'_, bucket_cell::direct::Tail> {
+        self.tail.as_ref().expect("DiskFile alive").lock().unwrap()
+    }
+}
+
+impl Drop for DiskFile {
+    fn drop(&mut self) {
+        let mut tails =
+            self.host.dirs.file_tails.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tail) = self.tail.take() {
+            let ptr = Arc::as_ptr(&tail);
+            drop(tail);
+            if tails
+                .get(&self.inode)
+                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), ptr) && weak.strong_count() == 0)
+            {
+                tails.remove(&self.inode);
+            }
+        }
+    }
 }
 
 impl HostFile {
@@ -903,14 +962,14 @@ impl File for DiskFile {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail_lock();
         bucket_cell::direct::write_at(&self.file, &mut tail, buf, offset)
     }
 
     /// Taken as no write is in flight: a write of part of a block writes it whole, the file cut
     /// back after, which a size taken between would see past the file's end.
     fn size(&self) -> io::Result<u64> {
-        let _writes = self.tail.lock().unwrap();
+        let _writes = self.tail_lock();
         Ok(self.file.metadata()?.len())
     }
 
@@ -928,16 +987,27 @@ impl File for DiskFile {
         }
     }
 
-    /// Held as no write is in flight, as [`DiskFile::size`] is: a write of part of a block writes
-    /// it whole.
+    /// Held as no write is in flight, as [`DiskFile::size`] is: clears the shared per-inode
+    /// direct-I/O tail cache atomically under `tail_lock` before punching so sibling handles
+    /// cannot restore pre-punch bytes during a partial-block write (review 713).
     fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
-        let _writes = self.tail.lock().unwrap();
+        let mut tail = self.tail_lock();
+        tail.clear();
         host_fs::punch_hole(&self.file, offset, len)
+    }
+
+    /// Serialized per-inode with all sibling [`DiskFile`] writes, clearing the shared direct-I/O
+    /// tail cache atomically with `set_len` so neither concurrent nor subsequent sibling writes
+    /// can resurrect truncated bytes (board 16208, review 702 #4358, review 705 #4378).
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        let mut tail = self.tail_lock();
+        tail.clear();
+        self.file.set_len(len)
     }
 
     fn allocated(&self) -> io::Result<u64> {
         use host_fs::MetadataExt as _;
-        let _writes = self.tail.lock().unwrap();
+        let _writes = self.tail_lock();
         Ok(self.file.metadata()?.blocks() * 512)
     }
 }
@@ -986,6 +1056,89 @@ mod tests {
                 !host.dirs.replacing.lock().unwrap().contains_key(&id),
                 "concurrent last-two drops left dead replacing entry on round {round}"
             );
+        }
+    }
+
+    /// Review 702 #4358: truncating via one raw `DiskFile` handle must invalidate cached tail
+    /// blocks on sibling raw handles so a later write past the new EOF leaves the gap zeroed.
+    #[test]
+    fn sibling_raw_handle_does_not_resurrect_truncated_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::Host::new());
+        let disk = DiskDir::new_on(&host, dir.path()).unwrap();
+        let f1 = disk.create("raw", false).unwrap();
+        let f2 = disk.open("raw", false).unwrap();
+        f1.write_at(&vec![0xAA; 1000], 0).unwrap();
+        f2.truncate(100).unwrap();
+        f1.write_at(&[0xBB; 16], 200).unwrap();
+        let mut got = vec![0u8; 216];
+        f1.read_at(&mut got, 0).unwrap();
+        assert_eq!(&got[..100], &vec![0xAA; 100][..]);
+        assert_eq!(
+            &got[100..200],
+            &vec![0u8; 100][..],
+            "gap 100..200 must stay zero after truncate"
+        );
+        assert_eq!(&got[200..216], &[0xBB; 16][..]);
+
+        // Review 705 #4378: overlapping write_at and truncate across sibling handles share the
+        // same per-inode tail mutex, so neither concurrent nor later writes can resurrect bytes
+        // from the truncated region, and dropping all handles cleans up `file_tails`.
+        let inode = f1.inode;
+        assert!(Arc::ptr_eq(f1.tail.as_ref().unwrap(), f2.tail.as_ref().unwrap()));
+        let f1 = Arc::new(f1);
+        let f2 = Arc::new(f2);
+        for _ in 0..64 {
+            f1.write_at(&vec![0xCC; 1000], 0).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b = Arc::clone(&barrier);
+            let h1 = Arc::clone(&f1);
+            let h2 = Arc::clone(&f2);
+            let t = std::thread::spawn(move || {
+                b.wait();
+                h2.truncate(100).unwrap();
+            });
+            barrier.wait();
+            h1.write_at(&[0xDD; 16], 200).unwrap();
+            t.join().unwrap();
+            let sz = f1.size().unwrap();
+            assert!(sz == 100 || sz == 216, "unexpected serialized size {sz}");
+            if sz == 216 {
+                let mut check = vec![0u8; 216];
+                f1.read_at(&mut check, 0).unwrap();
+                assert_eq!(&check[200..216], &[0xDD; 16][..]);
+                // Either write ran before truncate (impossible if sz==216) or write ran strictly
+                // after truncate, in which case 100..200 must be zeroed.
+                assert_eq!(
+                    &check[100..200],
+                    &vec![0u8; 100][..],
+                    "concurrent sibling write_at/truncate resurrected truncated bytes"
+                );
+            }
+        }
+        drop(f1);
+        drop(f2);
+        assert!(
+            !host.dirs.file_tails.lock().unwrap().contains_key(&inode),
+            "file_tails entry must be cleared when last DiskFile drops"
+        );
+
+        // Review 713: punching a hole via one handle must clear the shared cached tail block so a
+        // subsequent partial-block write does not resurrect pre-punch bytes.
+        let p1 = disk.create("punched", false).unwrap();
+        let p2 = disk.open("punched", false).unwrap();
+        p1.write_at(&vec![0xEE; 1000], 0).unwrap();
+        // Best-effort punch (only assert when the backing FS supports hole punching on block 0).
+        if p2.punch(0, 4096).is_ok() {
+            p1.write_at(&[0x55; 16], 200).unwrap();
+            let mut got = vec![0u8; 1000];
+            p1.read_at(&mut got, 0).unwrap();
+            assert_eq!(
+                &got[..200],
+                &vec![0u8; 200][..],
+                "pre-punch bytes 0..200 must stay zero after sibling punch + write"
+            );
+            assert_eq!(&got[200..216], &[0x55; 16][..]);
         }
     }
 }

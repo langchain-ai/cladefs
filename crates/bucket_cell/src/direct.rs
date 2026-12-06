@@ -254,6 +254,11 @@ impl Tail {
     fn block(&self, at: u64) -> Option<&[u8]> {
         self.held.as_ref().filter(|(held, _)| *held == at).map(|(_, block)| &**block)
     }
+
+    /// Drops any cached tail block (e.g. before truncating the file, board 16208).
+    pub fn clear(&mut self) {
+        self.held = None;
+    }
 }
 
 /// Writes `bytes` at `offset` in `file`, which bypasses the page cache ([`bypass`]): whole blocks,

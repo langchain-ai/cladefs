@@ -264,18 +264,18 @@ impl Local {
                 continue;
             };
             let location = Path::from_iter(dir_path_obj.parts().chain(std::iter::once(part)));
-            let sort_key = if is_dir {
-                format!("{}/", location.as_ref())
-            } else {
-                location.as_ref().to_owned()
-            };
+            // Order and paginate by decoded logical `Bucket` key rather than percent-encoded
+            // `Path` bytes so keys like `#` (`%23`, 0x23) sort before `$` (0x24) consistently
+            // across single-item pages and match unpaged listings (board 16138, review 630 #3993).
+            let decoded = crate::object_bucket::decode_object_path(location.as_ref());
+            let sort_key = if is_dir { format!("{decoded}/") } else { decoded };
             if let Some(after) = after
                 && sort_key.as_str() <= after
             {
                 continue;
             }
             if let Some(offset) = offset
-                && sort_key.as_str() <= offset
+                && sort_key.as_str() <= crate::object_bucket::decode_object_path(offset).as_str()
             {
                 continue;
             }
@@ -518,6 +518,8 @@ mod outside_tokio {
         wake: Condvar,
     }
 
+    // The process's: I/O threads every file bucket shares, each job its caller's; no host's
+    // state. File buckets are outside the simulation (doc-24).
     static POOL: OnceLock<Pool> = OnceLock::new();
 
     fn pool() -> &'static Pool {
@@ -593,6 +595,7 @@ mod outside_tokio {
         let (tx, rx) = mpsc::sync_channel(1);
         let job: Job = Box::new(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            // Its caller gone: no one to answer.
             let _ = tx.send(outcome);
         });
         let pool = pool();

@@ -583,34 +583,86 @@ impl Refresher {
     }
 }
 
-/// The blob `digest` from the bucket at `remote`, checked: none if it isn't there (its pack gone,
-/// or shorter than its range: review 509 finding 3223), or isn't the blob (counted as corrupt, and
-/// said), that place then forgotten (review 501 finding 3162); the place noted as the bucket's own
-/// say-so once the blob read there is checked. An error if the bucket doesn't answer, which says
-/// nothing of what it holds. The empty blob is read of no pack, nor any place of it noted (review
-/// 509 finding 3222): every host has it.
+/// Result of an ordinary bucket range GET (`remote::read`): separates verified payload bytes (safe
+/// to return to byte readers) from whether `confirm_remote_if_current` confirmed the coordinate as
+/// a current durable bucket location (`confirmed`) or validated it under direct live-suffix rules
+/// for `RejectAll` packs (`verified_direct`; review 678 #4263, review 680 #4288).
+#[derive(Debug)]
+pub(crate) struct ReadOutcome {
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) confirmed: bool,
+    pub(crate) verified_direct: bool,
+}
+
+/// Outcome of [`read_at_gen`], preserving whether a negative read (`404`, range past pack size,
+/// or checksum mismatch) was superseded by a newer pack/coordinate mutation so callers can retry
+/// discovery instead of treating a moved blob as absent (review 685 #4305, board 16310).
+#[derive(Debug)]
+pub(crate) enum ReadAtGen {
+    Found(ReadOutcome),
+    Missing,
+    Superseded,
+}
+
+/// Reads `digest` from `remote` in the bucket, checking its CRC and SHA-256: its uncompressed
+/// bytes plus whether `remote` was confirmed/verified at the current generation, or `None` if it
+/// isn't there or isn't `digest`, which forgets it (its whole pack if the pack is gone). On an I/O
+/// error, says so, forgetting nothing of what it holds. The empty blob is read of no pack, nor any
+/// place of it noted (review 509 finding 3222): every host has it.
 pub(crate) async fn read(
     cas: &Cas,
     digest: &Digest,
     remote: &Remote,
-) -> Result<Option<Arc<[u8]>>, String> {
+) -> Result<Option<ReadOutcome>, String> {
+    let seen_gen = cas.quarantine_gen();
+    match read_at_gen(cas, digest, remote, seen_gen).await? {
+        ReadAtGen::Found(outcome) => Ok(Some(outcome)),
+        ReadAtGen::Missing | ReadAtGen::Superseded => Ok(None),
+    }
+}
+
+/// Like [`read`], fencing metadata confirmation/retirement against an earlier `seen_gen` captured
+/// by the caller (e.g., before reading a Phase 2 live pack suffix, so a replacement reconciled
+/// between suffix discovery and payload GET cannot combine two pack versions; review 683 #4303),
+/// and surfacing [`ReadAtGen::Superseded`] when a negative read's retirement was rejected due to a
+/// newer pack/coordinate mutation (review 685 #4305, board 16310).
+pub(crate) async fn read_at_gen(
+    cas: &Cas,
+    digest: &Digest,
+    remote: &Remote,
+    seen_gen: u64,
+) -> Result<ReadAtGen, String> {
     let stored = remote.stored;
     if stored.raw_len != digest.size {
-        return Ok(None);
+        return Ok(ReadAtGen::Missing);
     }
     if stored.len == 0 {
-        return Ok(stored.unpack(&digest.sha, &[]).ok().map(Arc::from));
+        return Ok(match stored.unpack(&digest.sha, &[]) {
+            Ok(bytes) => ReadAtGen::Found(ReadOutcome {
+                bytes: Arc::from(bytes),
+                confirmed: true,
+                verified_direct: true,
+            }),
+            Err(_) => ReadAtGen::Missing,
+        });
     }
-    let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
+    let Some(end) = stored.offset.checked_add(stored.len) else {
+        return Ok(ReadAtGen::Missing);
+    };
     let range = ByteRange::Bounded(stored.offset..end);
     let read = tokio::time::timeout(DEADLINE, cas.bucket.get_range(&remote.key, range)).await;
     let bytes = match read {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => {
             log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
-            cas.retire_pack(&remote.key);
-            cas.retire(&digest.sha, remote);
-            return Ok(None);
+            return Ok(
+                if cas.retire_pack_and_coord_if_current(&remote.key, &digest.sha, remote, seen_gen)
+                {
+                    ReadAtGen::Missing
+                } else {
+                    ReadAtGen::Superseded
+                },
+            );
         }
         Ok(Err(err)) => {
             // Distinguish an out-of-range peer hint (HTTP 416 / range past EOF) or vanished pack
@@ -622,9 +674,18 @@ pub(crate) async fn read(
                         "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
                         remote.key
                     );
-                    cas.retire_pack(&remote.key);
-                    cas.retire(&digest.sha, remote);
-                    return Ok(None);
+                    return Ok(
+                        if cas.retire_pack_and_coord_if_current(
+                            &remote.key,
+                            &digest.sha,
+                            remote,
+                            seen_gen,
+                        ) {
+                            ReadAtGen::Missing
+                        } else {
+                            ReadAtGen::Superseded
+                        },
+                    );
                 }
                 Ok(Ok(meta)) if end > meta.size => {
                     log::warn!(
@@ -634,8 +695,11 @@ pub(crate) async fn read(
                         end,
                         meta.size
                     );
-                    cas.retire(&digest.sha, remote);
-                    return Ok(None);
+                    return Ok(if cas.retire_if_current(&digest.sha, remote, seen_gen) {
+                        ReadAtGen::Missing
+                    } else {
+                        ReadAtGen::Superseded
+                    });
                 }
                 _ => {
                     return Err(format!(
@@ -657,8 +721,12 @@ pub(crate) async fn read(
         Ok(blob) => {
             bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
-            cas.confirm_remote(digest.sha, remote.clone());
-            Ok(Some(blob.into()))
+            let outcome = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
+            Ok(ReadAtGen::Found(ReadOutcome {
+                bytes: blob.into(),
+                confirmed: outcome.confirmed,
+                verified_direct: outcome.verified_direct,
+            }))
         }
         Err(err) => {
             bucket_cell::buggify::probe("cas_corrupt_detected");
@@ -668,8 +736,11 @@ pub(crate) async fn read(
                 format::hex(&digest.sha),
                 remote.key
             );
-            cas.retire(&digest.sha, remote);
-            Ok(None)
+            Ok(if cas.retire_if_current(&digest.sha, remote, seen_gen) {
+                ReadAtGen::Missing
+            } else {
+                ReadAtGen::Superseded
+            })
         }
     }
 }
@@ -685,35 +756,138 @@ enum Unread {
     TimedOut(String),
 }
 
-/// Fetches a verified remote suffix table on demand when `upload::write_manifests` encodes a
-/// bounded manifest chunk containing a recovered `.up` pack whose local table was corrupt (review
-/// 612 #3861). Returns `Ok(None)` if the object is gone (`404`) or corrupt so the caller discards
-/// and retires it; returns `Err` on transient bucket outages so the chunk is retried later.
+/// Cryptographic fingerprint of a decoded pack [`Table`] (entry count plus every record's digest,
+/// byte range, encoding, and CRC) so `upload::write_manifests` detects if a recovered remote pack
+/// was replaced by a different same-length pack between reconciliation and manifest retry (board
+/// 16140, review 615 #3863).
+pub(super) fn table_fingerprint(table: &Table) -> [u8; 32] {
+    table_fingerprint_entries(&table.entries)
+}
+
+pub(super) fn table_fingerprint_entries(entries: &[(Sha, format::Stored)]) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (sha, stored) in entries {
+        hasher.update(sha);
+        hasher.update(stored.offset.to_le_bytes());
+        hasher.update(stored.len.to_le_bytes());
+        hasher.update(stored.raw_len.to_le_bytes());
+        hasher.update([stored.encoding.code()]);
+        hasher.update(stored.crc.to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// Outcome of re-fetching a recovered `.up` pack's remote suffix table during manifest write
+/// (board 16140, review 615 #3863).
+pub(super) enum ReconciledTable {
+    /// Remote object still has the exact size and table fingerprint verified at reconciliation.
+    Matched(Table),
+    /// Remote object disappeared (`404`) or is corrupt: retire `key` and discard the local `.up`.
+    GoneOrCorrupt,
+    /// Remote object was replaced by a different valid pack (different size or table fingerprint):
+    /// invalidate stale coordinates for `key`, learn the replacement's table, and discard the
+    /// stale local `.up` WITHOUT blacklisting `key` so the replacement stays visible.
+    Replaced { size: u64, table: Table },
+}
+
+/// Result of stably reading a bucket pack's suffix table across concurrent object replacement
+/// (board 16140, review 620 #3912).
+enum StableTable {
+    Present { size: u64, table: Table },
+    NotFound,
+    Corrupt(String),
+}
+
+/// Reads `key`'s metadata and suffix table, retrying when a concurrent overwrite changes
+/// `(meta.size, meta.version)` between `HEAD` and the suffix range read so a valid newer
+/// generation is never misclassified as corrupt and blacklisted (board 16140, review 620 #3912).
+async fn read_table_stable(cas: &Cas, key: &str) -> Result<StableTable, String> {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 0..MAX_ATTEMPTS {
+        let meta = match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(Error::NotFound)) => return Ok(StableTable::NotFound),
+            Ok(Err(err)) => return Err(format!("checking reconciled {key}: {err}")),
+            Err(_) => {
+                return Err(format!("checking reconciled {key}: no answer within {DEADLINE:?}"));
+            }
+        };
+        match read_table(cas, key, meta.size).await {
+            Ok(table) => return Ok(StableTable::Present { size: meta.size, table }),
+            Err(Unread::Corrupt(err)) => {
+                // Re-check HEAD before concluding the object is genuinely corrupt: if another
+                // writer replaced `key` with a newer generation between `HEAD` and `get_range`,
+                // retry against the new metadata instead of blacklisting a valid replacement.
+                match tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await {
+                    Ok(Ok(after)) if after.size != meta.size || after.version != meta.version => {
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            continue;
+                        }
+                        return Err(format!(
+                            "reconciled {key} changed concurrently during verification ({} -> {})",
+                            meta.size, after.size
+                        ));
+                    }
+                    Ok(Ok(_)) => return Ok(StableTable::Corrupt(err)),
+                    Ok(Err(Error::NotFound)) => return Ok(StableTable::NotFound),
+                    Ok(Err(head_err)) => {
+                        return Err(format!("re-checking reconciled {key}: {head_err}"));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "re-checking reconciled {key}: no answer within {DEADLINE:?}"
+                        ));
+                    }
+                }
+            }
+            Err(Unread::Unavailable(err)) => {
+                if matches!(
+                    tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await,
+                    Ok(Err(Error::NotFound))
+                ) {
+                    return Ok(StableTable::NotFound);
+                }
+                return Err(err);
+            }
+            Err(Unread::TimedOut(err)) => return Err(err),
+        }
+    }
+    Err(format!("reconciled {key} did not stabilize across {MAX_ATTEMPTS} attempts"))
+}
+
+/// Fetches and re-verifies a remote suffix table on demand when `upload::write_manifests` encodes
+/// a bounded manifest chunk containing a recovered `.up` pack (review 612 #3861, board 16140 /
+/// review 615 #3863, review 620 #3912).
 pub(super) async fn read_reconciled_table(
     cas: &Cas,
     key: &str,
     size: u64,
-) -> Result<Option<Table>, String> {
-    match read_table(cas, key, size).await {
-        Ok(table) => Ok(Some(table)),
-        Err(Unread::Corrupt(err)) => {
+    expected_fp: [u8; 32],
+) -> Result<ReconciledTable, String> {
+    match read_table_stable(cas, key).await? {
+        StableTable::Present { size: cur_size, table }
+            if cur_size == size && table_fingerprint(&table) == expected_fp =>
+        {
+            Ok(ReconciledTable::Matched(table))
+        }
+        StableTable::Present { size: cur_size, table } => {
+            log::warn!(
+                "cladefsd: CAS: reconciled {key} changed before manifest write (size {cur_size} \
+                 vs {size}): discarding stale local .up pack without blacklisting key"
+            );
+            Ok(ReconciledTable::Replaced { size: cur_size, table })
+        }
+        StableTable::NotFound => {
+            log::info!(
+                "cladefsd: CAS: reconciled {key} disappeared before manifest write: retiring"
+            );
+            Ok(ReconciledTable::GoneOrCorrupt)
+        }
+        StableTable::Corrupt(err) => {
             log::warn!("cladefsd: CAS: {err}: discarding reconciled .up pack");
-            Ok(None)
+            Ok(ReconciledTable::GoneOrCorrupt)
         }
-        Err(Unread::Unavailable(err)) => {
-            if matches!(
-                tokio::time::timeout(DEADLINE, cas.bucket.head(key)).await,
-                Ok(Err(Error::NotFound))
-            ) {
-                log::info!(
-                    "cladefsd: CAS: reconciled {key} disappeared before manifest write: retiring"
-                );
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        }
-        Err(Unread::TimedOut(err)) => Err(err),
     }
 }
 
@@ -810,12 +984,11 @@ async fn read_bounded_within(
     Ok(Some(bytes))
 }
 
-/// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says.
-fn learn(cas: &Cas, key: &Arc<str>, table: Table) {
-    for (sha, stored) in table.entries {
-        let remote = Remote { key: Arc::clone(key), stored };
-        cas.learn_remote(sha, remote);
-    }
+/// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says,
+/// atomically checking for fingerprint/quarantine/replacement conflicts and pinning `fp` on
+/// `DigestIndex` (board 16219, review 702 #4359, review 705 #4376).
+fn learn(cas: &Cas, key: &Arc<str>, table: Table, fp: [u8; 32]) -> super::LearnOutcome {
+    cas.learn_table(key, table, fp)
 }
 
 /// Floor and ceiling for [`Known`]'s bounded manifest and pack key caches (board 15953): scaled to
@@ -874,7 +1047,7 @@ fn key_day<'a>(key: &'a str, root: &str) -> Option<&'a str> {
 /// highest historical day completed and pruned during `bootstrap` (board 15953).
 struct Known {
     manifests: super::Bounded<String, ()>,
-    packs: super::Bounded<Arc<str>, ()>,
+    packs: super::Bounded<Arc<str>, Option<[u8; 32]>>,
     manifest_day_digests: HashMap<String, DayDigest>,
     pack_day_digests: HashMap<String, DayDigest>,
     manifests_covered_day: Option<String>,
@@ -1032,26 +1205,92 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
             }
         }
         if !new.is_empty() {
+            // Preserve chronological manifest key order while downloading in parallel so a newer
+            // replacement/repair manifest always wins over an earlier stale manifest (board 16140,
+            // review 622 #3920).
             let mut reads = futures::stream::iter(new)
                 .map(|key| async move {
                     let res = read_bounded(cas, &key, format::MAX_MANIFEST_BYTES).await;
                     (key, res)
                 })
-                .buffer_unordered(MANIFEST_READS_AT_ONCE);
+                .buffered(MANIFEST_READS_AT_ONCE);
             while let Some((key, res)) = reads.next().await {
                 match res {
                     Ok(Some(bytes)) => {
-                        known.manifests.insert(key.clone(), ());
                         match format::decode_manifest(&bytes, &cas.settings.packs()) {
                             Ok(listed) => {
-                                for Listed { key, table } in listed {
-                                    cas.mark_up_manifested(&key, &table);
-                                    learn(cas, &key, table);
-                                    known.packs.insert(key, ());
+                                let mut manifest_ok = true;
+                                for Listed { key: pack_key, table } in listed {
+                                    let fp = table_fingerprint(&table);
+                                    cas.mark_up_manifested(&pack_key, &table);
+                                    let known_conflict = cas.is_conflict_quarantined(&pack_key)
+                                        || matches!(
+                                            known.packs.peek(&pack_key),
+                                            Some(Some(prev)) if *prev != fp
+                                        );
+                                    // Always validate against the live `DigestIndex` fingerprint
+                                    // atomically with table installation (review 705 #4376).
+                                    let conflict = known_conflict
+                                        || matches!(
+                                            learn(cas, &pack_key, table, fp),
+                                            super::LearnOutcome::Conflict
+                                        );
+                                    if conflict {
+                                        // Two manifests disagree on `pack_key`'s table (e.g. a
+                                        // retried older manifest GET arriving after a newer
+                                        // replacement manifest, or same-millisecond random suffix):
+                                        // quarantine `pack_key` immediately BEFORE awaiting the
+                                        // live bucket read so a transient `HEAD` failure cannot
+                                        // let `PutBlob` deduplicate against stale indexed entries
+                                        // (board 16140, review 623 #3928, board 16174 / review
+                                        // 626 #3957).
+                                        let q_gen = cas.quarantine_pack(&pack_key);
+                                        match read_table_stable(cas, &pack_key).await {
+                                            Ok(StableTable::Present { table: actual, .. }) => {
+                                                let actual_fp = table_fingerprint(&actual);
+                                                if cas.replace_pack_entries_if_current(
+                                                    &pack_key, &actual, q_gen,
+                                                ) {
+                                                    known.packs.insert(pack_key, Some(actual_fp));
+                                                } else {
+                                                    first_err.get_or_insert_with(|| {
+                                                        format!(
+                                                            "reconcile of {pack_key} superseded by \
+                                                             newer quarantine"
+                                                        )
+                                                    });
+                                                    manifest_ok = false;
+                                                }
+                                            }
+                                            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                                if cas.retire_pack_if_current(&pack_key, q_gen) {
+                                                    known.packs.insert(pack_key, None);
+                                                } else {
+                                                    first_err.get_or_insert_with(|| {
+                                                        format!(
+                                                            "retire of {pack_key} superseded by \
+                                                             newer quarantine"
+                                                        )
+                                                    });
+                                                    manifest_ok = false;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                first_err.get_or_insert(err);
+                                                manifest_ok = false;
+                                            }
+                                        }
+                                    } else {
+                                        known.packs.insert(pack_key, Some(fp));
+                                    }
                                 }
-                                read_count += 1;
+                                if manifest_ok {
+                                    known.manifests.insert(key.clone(), ());
+                                    read_count += 1;
+                                }
                             }
                             Err(err) => {
+                                known.manifests.insert(key.clone(), ());
                                 cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                                 log::error!("cladefsd: CAS: {key}: {err}: skipped");
                             }
@@ -1085,6 +1324,48 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
     Ok(read_count)
 }
 
+/// Reconciles every pack currently in `cas.conflict_quarantined_packs` directly against the live
+/// bucket independently of day digests, directory listings, or whether the conflicting manifest
+/// was deleted before retry (board 16174, review 630 #3992, review 641 #4033).
+async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let keys = cas.conflict_quarantined_snapshot();
+    if keys.is_empty() {
+        return (0, None);
+    }
+    let mut learned = 0usize;
+    let mut first_err: Option<String> = None;
+    for key in keys {
+        let q_gen = cas.quarantine_gen();
+        match read_table_stable(cas, &key).await {
+            Ok(StableTable::Present { table: actual, .. }) => {
+                let actual_fp = table_fingerprint(&actual);
+                if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                    known.packs.insert(key, Some(actual_fp));
+                    learned = learned.saturating_add(1);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("reconcile of quarantined {key} superseded by newer quarantine")
+                    });
+                }
+            }
+            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                if cas.retire_pack_if_current(&key, q_gen) {
+                    known.packs.insert(key, None);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of quarantined {key} superseded by newer quarantine")
+                    });
+                }
+            }
+            Err(err) => {
+                log::warn!("cladefsd: CAS: reconciling quarantined {key}: {err}: will retry");
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    (learned, first_err)
+}
+
 /// Reads the suffix tables of packs under day prefix `prefix` not yet in `known.packs`,
 /// paginating listings and streaming up to [`READS_AT_ONCE`] table reads in flight so decoded
 /// tables and full-directory listings are never accumulated in memory (review 517 finding 3311,
@@ -1102,6 +1383,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
         }
     }
     let mut learned = 0usize;
+    let mut skipped_pending = false;
     let mut first_err: Option<String> = None;
     let mut after: Option<String> = None;
     let mut digest = DayDigestBuilder::default();
@@ -1117,7 +1399,12 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             if format::is_pack_key(&meta.key, &packs_root) {
                 digest.push(&meta.key, meta.size);
                 let key = Arc::<str>::from(meta.key);
-                if known.packs.peek(&key).is_none() {
+                if cas.is_pending_reconcile(&key) {
+                    // Keep recovered `.up` and conflict-quarantined packs out of authoritative
+                    // discovery until `write_manifests` / `reconcile_conflict_quarantined`
+                    // resolves them (board 16140, review 620 #3910, review 641 #4033).
+                    skipped_pending = true;
+                } else if known.packs.peek(&key).is_none() {
                     unlisted.push((key, meta.size));
                 }
             }
@@ -1132,14 +1419,81 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             while let Some((key, table)) = reads.next().await {
                 match table {
                     Ok(table) => {
-                        learn(cas, &key, table);
-                        known.packs.insert(key, ());
-                        learned += 1;
+                        let fp = table_fingerprint(&table);
+                        if matches!(learn(cas, &key, table, fp), super::LearnOutcome::Conflict) {
+                            // A pack whose fingerprint was evicted from `known.packs` was replaced
+                            // while stale coordinates remain indexed (or a concurrent upload
+                            // pinned a different fingerprint): quarantine and reconcile against the
+                            // live bucket pack instead of leaving stale digests indexed (board
+                            // 16219, review 705 #4376).
+                            let q_gen = cas.quarantine_pack(&key);
+                            match read_table_stable(cas, &key).await {
+                                Ok(StableTable::Present { table: actual, .. }) => {
+                                    let actual_fp = table_fingerprint(&actual);
+                                    if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                        known.packs.insert(key, Some(actual_fp));
+                                        learned += 1;
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "reconcile of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                    if cas.retire_pack_if_current(&key, q_gen) {
+                                        known.packs.insert(key, None);
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "retire of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    first_err.get_or_insert(err);
+                                }
+                            }
+                        } else {
+                            known.packs.insert(key, Some(fp));
+                            learned += 1;
+                        }
                     }
                     Err(Unread::Corrupt(err)) => {
                         cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                         log::error!("cladefsd: CAS: {err}: its blobs not found through it");
-                        known.packs.insert(key, ());
+                        // Unconditionally quarantine, stably verify, and retire/replace corrupt
+                        // packs even when `DigestIndex` has already evicted all SHAs for `key`, so
+                        // queued/in-flight action outputs holding coordinates in `key` are also
+                        // invalidated (review 702 #4363, review 705 #4379).
+                        let q_gen = cas.quarantine_pack(&key);
+                        match read_table_stable(cas, &key).await {
+                            Ok(StableTable::Present { table: actual, .. }) => {
+                                let actual_fp = table_fingerprint(&actual);
+                                if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                    known.packs.insert(key, Some(actual_fp));
+                                    learned += 1;
+                                } else {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("reconcile of {key} superseded by newer quarantine")
+                                    });
+                                }
+                            }
+                            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                if cas.retire_pack_if_current(&key, q_gen) {
+                                    known.packs.insert(key, None);
+                                } else {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("retire of {key} superseded by newer quarantine")
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                first_err.get_or_insert(err);
+                            }
+                        }
                     }
                     // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
                     Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
@@ -1157,7 +1511,9 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     if let Some(err) = first_err {
         return Err(err);
     }
-    known.pack_day_digests.insert(prefix.to_owned(), digest.finish());
+    if !skipped_pending {
+        known.pack_day_digests.insert(prefix.to_owned(), digest.finish());
+    }
     Ok(learned)
 }
 
@@ -1175,16 +1531,17 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
         return Ok(());
     }
     let remaining = cas.unverified_up_packs();
-    let mut batch: Vec<(Arc<str>, Arc<super::store::Pack>, Option<u64>, u64)> = Vec::new();
+    let mut batch: Vec<(Arc<str>, Arc<super::store::Pack>, (u64, [u8; 32], bool), u64)> =
+        Vec::new();
     let mut batch_entries = 0u64;
     let max_packs = usize::try_from(format::MAX_MANIFEST_PACKS)
         .unwrap_or(RECONCILE_BATCH_PACKS)
         .min(RECONCILE_BATCH_PACKS);
     for (key, pack) in remaining {
-        let head = tokio::time::timeout(DEADLINE, cas.bucket.head(&key)).await;
-        let meta = match head {
-            Ok(Ok(meta)) => meta,
-            Ok(Err(Error::NotFound)) => {
+        let q_gen = cas.quarantine_gen();
+        let (remote_size, remote_table) = match read_table_stable(cas, &key).await {
+            Ok(StableTable::Present { size, table }) => (size, table),
+            Ok(StableTable::NotFound) => {
                 log::info!(
                     "cladefsd: CAS: recovered {key} is no longer in the bucket: retiring local \
                      .up pack"
@@ -1192,38 +1549,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 cas.retire_recovered_up(&key, &pack, true);
                 continue;
             }
-            Ok(Err(err)) => {
-                cas.enqueue_reconciled_up_batch(batch);
-                return Err(format!("verifying recovered uploaded pack {key}: {err}"));
-            }
-            Err(_) => {
-                cas.enqueue_reconciled_up_batch(batch);
-                return Err(format!(
-                    "verifying recovered uploaded pack {key}: no answer within {DEADLINE:?}"
-                ));
-            }
-        };
-        let corrupt_local = pack.has_corrupt_local_table();
-        if !corrupt_local && meta.size != pack.size() {
-            log::warn!(
-                "cladefsd: CAS: recovered {key} has bucket size {} != local size {}: discarding \
-                 stale local .up pack",
-                meta.size,
-                pack.size()
-            );
-            // Do NOT blacklist `key` in `retired_packs`: a valid replacement pack may now live
-            // at `key` (review 605 #3831).
-            cas.retire_recovered_up(&key, &pack, false);
-            continue;
-        }
-        // Verify the remote suffix table before publishing manifest coordinates so a same-length
-        // replacement pack with different records never gets false manifest entries, and so a
-        // damaged local `.up` trailer still reconciles from the verified bucket table without
-        // retaining full remote tables in `progress.listed` (review 605 #3830/#3831, review 612
-        // #3861).
-        let remote_table = match read_table(cas, &key, meta.size).await {
-            Ok(table) => table,
-            Err(Unread::Corrupt(err)) => {
+            Ok(StableTable::Corrupt(err)) => {
                 log::warn!(
                     "cladefsd: CAS: recovered {key} remote table is corrupt ({err}): retiring \
                      local .up pack"
@@ -1231,30 +1557,39 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 cas.retire_recovered_up(&key, &pack, true);
                 continue;
             }
-            Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {
+            Err(err) => {
                 cas.enqueue_reconciled_up_batch(batch);
-                return Err(format!("verifying recovered uploaded pack {key} table: {err}"));
+                return Err(format!("verifying recovered uploaded pack {key}: {err}"));
             }
         };
-        let (entries, remote_size) = if corrupt_local {
+        let corrupt_local = pack.has_corrupt_local_table();
+        let (entries, reconciled_remote) = if corrupt_local {
             log::info!(
                 "cladefsd: CAS: recovered damaged local .up {key} verified from remote suffix \
                  table; scheduling manifest"
             );
             let count = remote_table.entries.len() as u64;
-            for (sha, stored) in remote_table.entries {
-                cas.confirm_remote(sha, Remote { key: Arc::clone(&key), stored });
-            }
-            (count, Some(meta.size))
+            let fp = table_fingerprint(&remote_table);
+            (count, (remote_size, fp, true))
         } else {
             let local_entries = pack.entries();
-            if remote_table.entries != local_entries {
+            if remote_size != pack.size() || remote_table.entries != local_entries {
                 log::warn!(
-                    "cladefsd: CAS: recovered {key} remote table differs from local .up table: \
-                     discarding stale local .up pack without publishing"
+                    "cladefsd: CAS: recovered {key} remote object differs from local .up \
+                     (size {remote_size} vs {}): discarding stale local .up pack without \
+                     publishing",
+                    pack.size()
                 );
-                // Do NOT blacklist `key` in `retired_packs`: the replacement pack is valid and
-                // will be discovered via `_cas/packs/` (review 605 #3831).
+                // Record the replacement table's allowed coordinates without blacklisting `key` in
+                // `retired_packs` so stale coordinates cannot be re-learned while the valid
+                // replacement remains discoverable (review 605 #3831, review 620 #3911, review
+                // 652 #4080).
+                if !cas.replace_pack_entries_if_current(&key, &remote_table, q_gen) {
+                    cas.enqueue_reconciled_up_batch(batch);
+                    return Err(format!(
+                        "reconciling recovered uploaded pack {key} superseded by newer pack state"
+                    ));
+                }
                 cas.retire_recovered_up(&key, &pack, false);
                 continue;
             }
@@ -1262,7 +1597,8 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
                 "cladefsd: CAS: recovered legacy uploaded pack {key} lacks a bucket manifest; \
                  publishing one"
             );
-            (local_entries.len() as u64, None)
+            let fp = table_fingerprint(&remote_table);
+            (local_entries.len() as u64, (remote_size, fp, false))
         };
         if !batch.is_empty()
             && (batch.len() >= max_packs
@@ -1272,7 +1608,7 @@ async fn reconcile_unverified_up(cas: &Cas) -> Result<(), String> {
             batch_entries = 0;
         }
         batch_entries = batch_entries.saturating_add(entries);
-        batch.push((key, pack, remote_size, entries));
+        batch.push((key, pack, reconciled_remote, entries));
     }
     cas.enqueue_reconciled_up_batch(batch);
     cas.mark_up_reconciled();
@@ -1305,6 +1641,11 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
         let prefix = format!("{manifests_root}{day}/");
         manifests = manifests.saturating_add(read_manifests(cas, &prefix, known).await?);
     }
+    let (reconciled_n, reconciled_err) = reconcile_conflict_quarantined(cas, known).await;
+    if let Some(err) = reconciled_err {
+        return Err(err);
+    }
+    let _ = reconciled_n;
     reconcile_unverified_up(cas).await?;
 
     // Phase 2: scan unlisted packs day-by-day and prune historical days once both manifests and
@@ -1432,14 +1773,22 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
             }
         }
     }
+    let (reconciled_n, reconciled_err) = reconcile_conflict_quarantined(cas, known).await;
+    learned = learned.saturating_add(reconciled_n);
+    if let Some(err) = reconciled_err {
+        first_err.get_or_insert(err);
+    }
     if first_err.is_none() {
         advance_covered_day(&mut known.manifests_covered_day, started_day);
         known.prune_covered(cas);
+    } else {
+        cas.refresher.record_known(known.manifests.len(), known.packs.len());
     }
     (learned, first_err)
 }
 
 async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
+    let (mut learned, mut first_err) = reconcile_conflict_quarantined(cas, known).await;
     let (prefixes, started_day) = match prefixes_to_poll(
         cas,
         &cas.settings.packs(),
@@ -1450,11 +1799,9 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
         Ok(res) => res,
         Err(err) => {
             log::warn!("cladefsd: CAS: listing pack day prefixes: {err}");
-            return (0, Some(err));
+            return (learned, first_err.or(Some(err)));
         }
     };
-    let mut learned = 0usize;
-    let mut first_err = None;
     for prefix in prefixes {
         match read_unlisted_packs(cas, &prefix, known).await {
             Ok(n) => learned = learned.saturating_add(n),
@@ -1573,13 +1920,35 @@ pub(crate) async fn lookup_evicted(
     lookup_evicted_with_budget(cas, wanted, exclude, EVICTED_BUDGET).await
 }
 
+/// Like [`lookup_evicted`], preserving the `Some(suffix_gen)` captured BEFORE a Phase 2 live
+/// pack suffix read vs. `None` for index/manifest/captured sources, so retirement overflow
+/// revalidation can verify live-suffix `RejectAll` packs against the suffix's own epoch without
+/// combining two pack versions or promoting stale manifests (review 680 #4288, review 683 #4303).
+pub(crate) async fn lookup_evicted_with_provenance(
+    cas: &Cas,
+    wanted: &HashSet<Digest>,
+    exclude: &HashSet<(Sha, Remote)>,
+) -> (HashMap<Digest, (Remote, Option<u64>)>, Option<String>) {
+    lookup_evicted_inner(cas, wanted, exclude, EVICTED_BUDGET).await
+}
+
 pub(crate) async fn lookup_evicted_with_budget(
     cas: &Cas,
     wanted: &HashSet<Digest>,
     exclude: &HashSet<(Sha, Remote)>,
     budget: EvictedBudget,
 ) -> (HashMap<Digest, Remote>, Option<String>) {
-    let mut found: HashMap<Digest, Remote> = HashMap::new();
+    let (found, err) = lookup_evicted_inner(cas, wanted, exclude, budget).await;
+    (found.into_iter().map(|(d, (r, _))| (d, r)).collect(), err)
+}
+
+async fn lookup_evicted_inner(
+    cas: &Cas,
+    wanted: &HashSet<Digest>,
+    exclude: &HashSet<(Sha, Remote)>,
+    budget: EvictedBudget,
+) -> (HashMap<Digest, (Remote, Option<u64>)>, Option<String>) {
+    let mut found: HashMap<Digest, (Remote, Option<u64>)> = HashMap::new();
     if wanted.is_empty() {
         return (found, None);
     }
@@ -1611,7 +1980,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                 .filter(|remote| remote.stored.raw_len == digest.size)
                 && acceptable(&digest.sha, &remote)
             {
-                found.insert(digest, remote);
+                found.insert(digest, (remote, None));
             }
         }
     }
@@ -1629,7 +1998,7 @@ pub(crate) async fn lookup_evicted_with_budget(
     for &digest in wanted {
         if let Some(remote) = progress_map.get(&digest).and_then(|p| p.discovered.as_ref()) {
             if acceptable(&digest.sha, remote) {
-                found.entry(digest).or_insert_with(|| remote.clone());
+                found.entry(digest).or_insert_with(|| (remote.clone(), None));
             } else {
                 // Retained or captured coordinate was retired/excluded since the prior attempt:
                 // reset its scan progress to `NotStarted` so we search for any alternate live
@@ -1751,6 +2120,10 @@ pub(crate) async fn lookup_evicted_with_budget(
     let mut p2_io_err = false;
     let mut first_err: Option<String> = None;
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
+    // Fingerprints observed per pack across Phase 1 manifests (`None` = conflicting manifests
+    // seen for that pack, so leave it out of `seen_packs` for Phase 2 live suffix verification;
+    // review 705 #4381).
+    let mut manifest_fps: HashMap<Arc<str>, Option<[u8; 32]>> = HashMap::new();
 
     // Lists one delimited page under `prefix`, respecting total scan deadline and page budget.
     #[allow(clippy::too_many_arguments)]
@@ -2059,7 +2432,57 @@ pub(crate) async fn lookup_evicted_with_budget(
                                     match format::decode_manifest(&bytes, &cas.settings.packs()) {
                                         Ok(entries) => {
                                             for Listed { key: pack_key, table } in entries {
-                                                if seen_packs.len() < budget.max_seen_packs {
+                                                // Verify manifest table against live `DigestIndex`
+                                                // fingerprint, conflict quarantine, and earlier
+                                                // manifests in this scan; on any conflict, strip
+                                                // stale hits and leave `pack_key` out of
+                                                // `seen_packs` so Phase 2 reads its live pack
+                                                // suffix directly (review 705 #4381).
+                                                let fp = table_fingerprint(&table);
+                                                let conflicts = cas
+                                                    .is_conflict_quarantined(&pack_key)
+                                                    || cas.pack_table_conflicts(
+                                                        &pack_key, fp, &table,
+                                                    );
+                                                let manifest_mismatch = if conflicts {
+                                                    true
+                                                } else if let Some(prev) =
+                                                    manifest_fps.get(&pack_key)
+                                                {
+                                                    *prev != Some(fp)
+                                                } else if manifest_fps.len() < budget.max_seen_packs
+                                                {
+                                                    manifest_fps
+                                                        .insert(Arc::clone(&pack_key), Some(fp));
+                                                    false
+                                                } else {
+                                                    // Fingerprint cache full: cannot prove no
+                                                    // earlier manifest disagreed for `pack_key`,
+                                                    // so refuse to trust this manifest and leave
+                                                    // `pack_key` out of `seen_packs` for Phase 2
+                                                    // live suffix verification (review 713).
+                                                    true
+                                                };
+                                                if manifest_mismatch {
+                                                    if manifest_fps.len() < budget.max_seen_packs
+                                                        || manifest_fps.contains_key(&pack_key)
+                                                    {
+                                                        manifest_fps
+                                                            .insert(Arc::clone(&pack_key), None);
+                                                    }
+                                                    seen_packs.remove(&pack_key);
+                                                    found.retain(|_, (remote, _)| {
+                                                        remote.key.as_ref() != pack_key.as_ref()
+                                                    });
+                                                    continue;
+                                                }
+                                                // Leave large `RejectAll` replacement packs out of
+                                                // `seen_packs` so Phase 2 scans their live suffix
+                                                // table directly instead of trusting manifests
+                                                // (review 623 #3929).
+                                                if seen_packs.len() < budget.max_seen_packs
+                                                    && !cas.is_replaced_reject_all(&pack_key)
+                                                {
                                                     seen_packs.insert(Arc::clone(&pack_key));
                                                 }
                                                 for (sha, stored) in table.entries {
@@ -2074,7 +2497,7 @@ pub(crate) async fn lookup_evicted_with_budget(
                                                             stored,
                                                         };
                                                         if acceptable(&sha, &remote) {
-                                                            found.insert(digest, remote);
+                                                            found.insert(digest, (remote, None));
                                                         }
                                                     }
                                                 }
@@ -2275,13 +2698,14 @@ pub(crate) async fn lookup_evicted_with_budget(
                         packs_read += batch.len();
                         let mut reads = futures::stream::iter(batch.iter().cloned())
                             .map(|(key, size)| async move {
+                                let suffix_gen = cas.quarantine_gen();
                                 let table = read_table_within(cas, &key, size, left).await;
-                                (key, table)
+                                (key, suffix_gen, table)
                             })
                             .buffered(READS_AT_ONCE);
                         let mut batch_io_err = false;
                         let mut batch_timed_out = false;
-                        while let Some((key, table)) = reads.next().await {
+                        while let Some((key, suffix_gen, table)) = reads.next().await {
                             match table {
                                 Ok(table) => {
                                     for (sha, stored) in table.entries {
@@ -2290,8 +2714,10 @@ pub(crate) async fn lookup_evicted_with_budget(
                                         if wanted.contains(&digest) && !found.contains_key(&digest)
                                         {
                                             let remote = Remote { key: Arc::clone(&key), stored };
-                                            if acceptable(&sha, &remote) {
-                                                found.insert(digest, remote);
+                                            if !exclude.contains(&(sha, remote.clone()))
+                                                && !cas.is_retired_pack_direct(&sha, &remote)
+                                            {
+                                                found.insert(digest, (remote, Some(suffix_gen)));
                                             }
                                         }
                                     }
@@ -2365,7 +2791,7 @@ pub(crate) async fn lookup_evicted_with_budget(
     };
     for (digest, remote) in concurrent_hits {
         if !found.contains_key(&digest) && acceptable(&digest.sha, &remote) {
-            found.insert(digest, remote);
+            found.insert(digest, (remote, None));
         }
     }
 
@@ -2422,7 +2848,7 @@ pub(crate) async fn lookup_evicted_with_budget(
         }
         let returning_err = found.len() < wanted.len() && (any_incomplete || first_err.is_some());
         if returning_err {
-            for (&digest, remote) in &found {
+            for (&digest, (remote, _)) in &found {
                 let reg_gen = progress_map.get(&digest).map_or(new_reg_gen, |p| p.registered_gen);
                 progress.insert(
                     digest,
@@ -2486,7 +2912,9 @@ pub(crate) async fn lookup_evicted_with_budget(
     (found, first_err)
 }
 
-/// Writes an index manifest of `listed`.
+/// Writes an index manifest of `listed`. Uses [`bucket_cell::ObjectBucket::put_once`] so transient
+/// bucket failures return to [`super::upload::write_manifests`] for retry and re-verification of
+/// any pending reconciled `.up` packs rather than retrying stale manifest bytes internally.
 pub(crate) async fn write_manifest(cas: &Cas, listed: &[Listed]) -> Result<(), String> {
     let millis = cas.bucket_now();
     let key = format!(
@@ -2497,7 +2925,7 @@ pub(crate) async fn write_manifest(cas: &Cas, listed: &[Listed]) -> Result<(), S
     );
     let bytes = format::encode_manifest(listed);
     cas.bucket
-        .put(&key, bytes.into(), PutMode::Create)
+        .put_once(&key, bytes.into(), PutMode::Create)
         .await
         .map(drop)
         .map_err(|err| format!("{key}: {err}"))

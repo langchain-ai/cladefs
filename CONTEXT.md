@@ -298,7 +298,11 @@ _Avoid_: checkpoint (recovery's)
 
 **Mounted disk**:
 A version of a `Kind::Disk` cell the daemon serves on its host as a read-only kernel block device (`/dev/ublkbN`, through Linux's ublk; MountDisk, board 15893), for the host to mount the filesystem on it read-only where it wants: a build worker's toolchain images, say. Its reads are the version's, fetched as they are first read.
-_Avoid_: FUSE mount (retired with Fxfs), host mount alone (that is the filesystem the host mounts on it)
+_Avoid_: FUSE mount (retired with Fxfs; a disk cell's file is a **FUSE disk file**), host mount alone (that is the filesystem the host mounts on it)
+
+**FUSE disk file**:
+A `Kind::Disk` cell kept on the daemon's disks, shown as one regular file of its FUSE mount, `MOUNTPOINT/TENANT/CELL/volume.img` (`[fuse].mountpoint`, `cladefsd::fuse`, board 16153): its disk image, read and written as the cell's head, beside `cell.json`, what the cell is. Opening it opens the cell in the daemon's process as its writer; its last file let go of closes it. For a host with FUSE and no kernel block devices, whose consumer loop-mounts the file.
+_Avoid_: FUSE mount alone, volume (Fxfs's), disk image alone (the cell's contents, whatever serves them)
 
 **9P export**:
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`, board 16073) through a sandboxed out-of-process `unkernel` worker sharing the daemon's DAX page cache, mounted by remote Linux hosts or Firecracker guests (`mount -t 9p`).

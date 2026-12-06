@@ -61,6 +61,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod mke2fs;
+
 /// Maximum blocks per `BlockDevice` extent for `F_DISK` cells: 512 * 4 KiB = 2 MiB (+ owners
 /// stays well under `local_cell`'s 4 MiB `large_extent` threshold, matching `memory_backend`).
 pub const DISK_MAX_EXTENT_BLOCKS: u32 = 512;
@@ -222,10 +225,28 @@ pub async fn import_disk_keeping_on(
                  pre-built disk image on this host",
             ));
         }
-        // Fail fast on missing/unreadable or invalid source before allocating a cell directory or
-        // ID.
+        // Fail fast on missing/unreadable or invalid source before probing external tools or
+        // allocating a cell directory or ID (board 16213, review 688 #4314).
         if options.fs == DiskFs::Raw {
-            validate_raw_image_source(source, reference, disk_size)?;
+            let source_check = source.to_owned();
+            let ref_check = reference.map(str::to_owned);
+            local_cell::upload::blocking(|| {
+                validate_raw_image_source(&source_check, ref_check.as_deref(), disk_size)
+            })?;
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                let source_check = source.to_owned();
+                let ref_check = reference.map(str::to_owned);
+                local_cell::upload::blocking(|| {
+                    validate_fs_image_source(&source_check, ref_check.as_deref())
+                })?;
+            }
+        }
+        // And on an `mke2fs` that can't read the tar an ext4 import streams it (board 16112).
+        #[cfg(target_os = "linux")]
+        if options.fs == DiskFs::Ext4 {
+            local_cell::upload::blocking(|| mke2fs::checked(path.parent())).map_err(Error::new)?;
         }
         let source_owned = source.to_owned();
         let ref_owned = reference.map(str::to_owned);
@@ -1166,7 +1187,7 @@ impl DiskImporter {
     fn materialize_ext4(&mut self, image_path: &Path) -> anyhow::Result<()> {
         use std::process::{Command, Stdio};
 
-        let mke2fs = find_tool("mke2fs")?;
+        let mke2fs = mke2fs::checked(Some(self.scratch.path()))?;
         bucket_cell::buggify::probe("import_ext4_start");
         let entries = self.walk_preorder();
         // Pre-validate xattr names and debugfs paths before spawning subprocesses.
@@ -1248,20 +1269,7 @@ impl DiskImporter {
         drop(img);
 
         let mut child = Command::new(&mke2fs)
-            .args([
-                "-q",
-                "-F",
-                "-t",
-                "ext4",
-                "-b",
-                "4096",
-                "-O",
-                "^inline_data",
-                "-E",
-                "lazy_itable_init=0,lazy_journal_init=0,nodiscard",
-                "-d",
-                "-",
-            ])
+            .args(mke2fs::ARGS)
             .arg(image_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2555,6 +2563,35 @@ fn apply_at_metadata(
         ));
     }
     Ok(())
+}
+
+/// Validates a caller-supplied ext4/XFS disk image source path before probing external tools or
+/// allocating a cell directory (board 16213).
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn validate_fs_image_source(source: &Path, reference: Option<&str>) -> Result<(), Error> {
+    let meta = std::fs::metadata(source).map_err(|err| {
+        let errno = match err.kind() {
+            std::io::ErrorKind::NotFound => Errno::ENOENT,
+            std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+            _ => Errno::EIO,
+        };
+        Error::new(anyhow::Error::new(errno).context(format!("{}: {err}", source.display())))
+    })?;
+    if meta.is_file() {
+        if reference.is_some() {
+            return Err(Error::new(refused(
+                "a tar layer holds one image, which no reference names",
+            )));
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        return Ok(());
+    }
+    Err(Error::new(refused(format!(
+        "{} is neither a regular file nor a directory",
+        source.display()
+    ))))
 }
 
 /// Validates a caller-supplied raw disk image source path before creating any cell directory.

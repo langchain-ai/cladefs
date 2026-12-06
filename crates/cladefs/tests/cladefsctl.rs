@@ -1599,6 +1599,55 @@ fn review_424_kms_pinning_registry_and_standalone_shred() {
     );
     assert!(err.contains("no buckets registry"), "expected registry refusal: {err}");
 
+    // Review 675 #4247: a formatting cut short before its identity, its registry recording no
+    // pin (this build writes the registry first, board 16149), is not pinned by a later
+    // format-bucket, as hosts may have booted under it; a pinned one is finished, its pin kept.
+    let begun = mk_dir("begun-unpinned");
+    let format_begun = |dir: &Path, kms: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsctl"));
+        command.args(["format-bucket", &file_url(dir)]);
+        if let Some(kms) = kms {
+            command.args(["--kms", kms]);
+        }
+        command
+            .env_remove("CLADEFS_CONFIG")
+            .env_remove("CLADEFS_KMS")
+            .env_remove("CLADEFS_MASTER_KEY")
+            .env_remove("CLADEFS_MASTER_KEY_FILE")
+            .output()
+            .unwrap()
+    };
+    let unpinned = bucket_cell::identity::Registry {
+        format: bucket_cell::layout::FORMAT.current,
+        version: 1,
+        buckets: vec![bucket_cell::identity::Entry {
+            number: bucket_cell::identity::ROOT,
+            id: 0x64,
+            details: bucket_cell::identity::Details::default(),
+        }],
+    };
+    std::fs::write(begun.join("buckets"), bucket_cell::layout::encode(&unpinned)).unwrap();
+    let out = format_begun(&begun, Some(&host_kms_url));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "pinning a formatting begun unpinned must fail");
+    assert!(
+        stderr.contains("began with no KMS pin"),
+        "expected the begun-unpinned refusal: {stderr}"
+    );
+    assert!(!begun.join("identity").exists(), "a refused format-bucket wrote an identity");
+    let begun_pinned = mk_dir("begun-pinned");
+    let mut pinned = unpinned.clone();
+    pinned.buckets[0].details.kms = Some(host_kms_url.clone());
+    std::fs::write(begun_pinned.join("buckets"), bucket_cell::layout::encode(&pinned)).unwrap();
+    let out = format_begun(&begun_pinned, None);
+    assert!(
+        out.status.success(),
+        "finishing a pinned formatting: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let identity = std::fs::read(begun_pinned.join("identity")).unwrap();
+    assert_eq!(bucket_cell::identity::parse(&identity).map(|found| found.id), Ok(0x64));
+
     // #2632: standalone shred-tenant with TOML [kms].url refuses to claim success on an unpinned
     // external-KMS bucket (instead of ignoring [kms].url and publishing TenantShredded).
     let mut shred_cfg = cladefs::config::Config::default();

@@ -6,12 +6,12 @@
 # Killer: cladefsd::tests::hostile::a_tenant_filling_its_disk_leaves_others_committing
 --- a/crates/bucket_cell/src/host_disk.rs
 +++ b/crates/bucket_cell/src/host_disk.rs
-@@ -275,7 +275,7 @@
+@@ -206,7 +206,7 @@
      /// What its cells are charged: what they take, reserve and hold admitted, which an admission
      /// weighs a write against, and the allowance, limits and shares they are held to.
      pub fn charged(&self) -> u64 {
--        self.bytes() + self.reserved() + self.pledged()
-+        self.bytes() + self.pledged()
+-        self.charged.get()
++        self.charged.get().saturating_sub(self.reserved())
      }
  
      /// Counts `bytes` more, `unframed` if so.

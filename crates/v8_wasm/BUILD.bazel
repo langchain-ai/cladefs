@@ -1,0 +1,75 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"] + glob(["patches/*.patch"]))
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*.rs", "cpp/**/*"], allow_empty = True),
+)
+
+cc_library(
+    name = "v8_wasm_cc",
+    srcs = ["cpp/v8_wasm.cc"],
+    hdrs = ["cpp/v8_wasm.h"],
+    copts = [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-Wno-deprecated-declarations",
+        "-Wno-comment",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "//tools/platforms:gnu",
+    ],
+    deps = [
+        "@v8//:v8_noicu",
+    ],
+)
+
+rust_library(
+    name = "v8_wasm",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/tests.rs"],
+    ),
+    crate_features = select({
+        "//tools/bazel:linux_gnu_native": ["v8"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    link_deps = select({
+        "//tools/bazel:linux_gnu_native": [":v8_wasm_cc"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "@crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "v8_wasm_test",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = select({
+        "//tools/bazel:linux_gnu_native": ["v8"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    link_deps = select({
+        "//tools/bazel:linux_gnu_native": [":v8_wasm_cc"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        "@crates//:libc",
+        "@crates//:thiserror",
+    ],
+)

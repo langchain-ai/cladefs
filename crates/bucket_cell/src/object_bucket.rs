@@ -329,7 +329,7 @@ impl Upload {
             Kind::Segment { .. } => Self::Segments,
             Kind::Extent { .. } => Self::Extents,
             Kind::Checkpoint { .. } => Self::Checkpoints,
-            Kind::Wal { .. } => Self::Wal,
+            Kind::Wal { .. } | Kind::SharedWal { .. } => Self::Wal,
             _ => Self::Other,
         }
     }
@@ -888,24 +888,73 @@ impl ObjectBucket {
         }
     }
 
-    /// The key at `location`, under its prefix.
-    fn key<'a>(&self, location: &'a str) -> &'a str {
-        match self.prefix.is_empty() {
-            true => location,
-            false => location
-                .strip_prefix(&self.prefix)
-                .map_or(location, |key| key.trim_start_matches('/')),
-        }
+    /// Decodes percent-escaped `object_store::path::Path` segments back into raw `Bucket` keys so
+    /// keys containing characters escaped by `Path::from` (such as `#` -> `%23` or `%` -> `%25`)
+    /// round-trip across `put` -> `list`/`list_delimited` -> `get`/`head`/`list_delimited` without
+    /// double-encoding (board 16138).
+    fn key(&self, location: &str) -> String {
+        let stripped = if self.prefix.is_empty() {
+            location
+        } else {
+            let encoded_prefix = Path::from(self.prefix.as_str());
+            let prefix_str = encoded_prefix.as_ref();
+            if location == prefix_str {
+                ""
+            } else {
+                location
+                    .strip_prefix(prefix_str)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .unwrap_or(location)
+            }
+        };
+        decode_object_path(stripped)
     }
 
     fn meta(&self, meta: ObjectMeta) -> Meta {
         Meta {
-            key: self.key(meta.location.as_ref()).to_owned(),
+            key: self.key(meta.location.as_ref()),
             version: Version { e_tag: meta.e_tag, version: meta.version },
             size: meta.size,
             modified: meta.last_modified.timestamp_millis().max(0) as u64,
         }
     }
+}
+
+/// Decodes `%XX` percent-escapes emitted by `object_store::path::Path::from` back into raw
+/// `Bucket` key strings (leaving `%2F`/`%2f` intact so an encoded slash cannot split a segment;
+/// board 16138).
+pub(crate) fn decode_object_path(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            let decoded = (hi << 4) | lo;
+            if decoded != b'/' {
+                out.push(decoded);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// The object store at `url`, as [`ObjectBucket::from_url`] reaches it, and the prefix the URL
@@ -1134,6 +1183,8 @@ fn resolve_option_values(
 #[derive(Clone)]
 pub struct Registered {
     vars: Arc<[(String, OptionValue)]>,
+    #[cfg(test)]
+    test_stores: Arc<std::collections::HashMap<String, Arc<dyn ObjectStore>>>,
 }
 
 impl std::fmt::Debug for Registered {
@@ -1153,11 +1204,19 @@ impl Registered {
                 is_bucket_option(unnumbered(&name)).then_some((name, OptionValue::Valid(value)))
             })
             .collect();
-        Self { vars: filtered.into() }
+        Self {
+            vars: filtered.into(),
+            #[cfg(test)]
+            test_stores: Arc::default(),
+        }
     }
 
     pub fn from_env() -> Self {
-        Self { vars: env_bucket_options().into() }
+        Self {
+            vars: env_bucket_options().into(),
+            #[cfg(test)]
+            test_stores: Arc::default(),
+        }
     }
 
     /// Combines ambient cloud bucket-option environment variables (`AWS_*`, `GOOGLE_*`, `AZURE_*`,
@@ -1171,14 +1230,28 @@ impl Registered {
                 vars.push((name, OptionValue::Valid(value)));
             }
         }
-        Self { vars: vars.into() }
+        Self {
+            vars: vars.into(),
+            #[cfg(test)]
+            test_stores: Arc::default(),
+        }
     }
 
     #[cfg(test)]
     fn from_os_vars(
         vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Self {
-        Self { vars: filter_os_bucket_options(vars).into() }
+        Self { vars: filter_os_bucket_options(vars).into(), test_stores: Arc::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_stores(
+        vars: impl IntoIterator<Item = (String, String)>,
+        stores: impl IntoIterator<Item = (String, Arc<dyn ObjectStore>)>,
+    ) -> Self {
+        let mut reg = Self::new(vars);
+        reg.test_stores = Arc::new(stores.into_iter().collect());
+        reg
     }
 
     /// Opens the bucket at `url` using the host's unnumbered options in this shared snapshot.
@@ -1206,12 +1279,16 @@ impl Registered {
     ) -> Result<ObjectBucket, crate::Error> {
         let number = entry.number;
         let url = entry.details.url.as_deref().ok_or(crate::Error::NoBucket(number))?;
-        let options =
-            resolve_option_values(numbered_option_values(self.vars.iter().cloned(), number))
-                .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?;
-        let reached = reach(url, options, &Client::DEFAULT)
-            .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?;
-        let bucket = ObjectBucket::reached(reached);
+        #[cfg(test)]
+        let test_store = self.test_stores.get(url).cloned();
+        #[cfg(not(test))]
+        let test_store: Option<Arc<dyn ObjectStore>> = None;
+        let bucket = match test_store {
+            Some(store) => ObjectBucket::new(store, ""),
+            None => self
+                .open_url_numbered(url, number)
+                .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?,
+        };
         crate::identity::verified(entry, crate::identity::get_once(&bucket).await?)?;
         // Load and validate the member bucket's storage format gate (board 15151): rejects
         // future-ratcheted member buckets with `Error::Gates` and pins storage-1 / pre-ratchet
@@ -1376,7 +1453,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         }
         None => (backend, no_retry, pages, appends),
     };
-    let prefix = path.as_ref().to_owned();
+    let prefix = path.to_string();
     Ok(Reached {
         objects,
         no_retry,
@@ -2111,6 +2188,10 @@ impl ObjectBucket {
                 None => backend.list_with_delimiter(path.as_ref()).await.map(|whole| (whole, None)),
             };
             let (listed, next) = timed.answered(listed, |_| 0)?;
+            // `Local` and `InMemory` order decoded logical keys across pages; cloud
+            // `PaginatedListStore` backends (S3/GCS/Azure) paginate in `object_store::path::Path`
+            // percent-encoded key order (identical to logical order for all cladefs layout keys
+            // `[A-Za-z0-9._/-]`; review 641 #4035).
             let mut prefixes: Vec<String> = (listed.common_prefixes.iter())
                 .map(|path| format!("{}/", self.key(path.as_ref())))
                 .collect();
@@ -2178,7 +2259,7 @@ impl ObjectBucket {
                         seen += 1;
                         let key = self.key(meta.location.as_ref());
                         if key.strip_prefix(prefix).is_some_and(|rest| !rest.contains('/'))
-                            && matches(key)
+                            && matches(&key)
                         {
                             found = true;
                             break;
@@ -4179,7 +4260,7 @@ pub(crate) mod tests {
     /// TASK-633.4: a bucket routing by the registry sends the requests of a cell of another bucket
     /// there, and keeps those of its own cells, of the cells tests name, and of no cell's: reads,
     /// writes, listings, and each bucket's share of a batch of deletions. A number no registry
-    /// records is unavailable to its request, not answered here.
+    /// records is refused its request for good, naming it, not answered here (board 14543).
     #[test]
     fn requests_go_to_the_bucket_of_their_cell() {
         use crate::identity::{self, Details};
@@ -4242,7 +4323,8 @@ pub(crate) mod tests {
             assert_eq!(by_bucket[1].1.requests(Request::Create), 1, "bucket 2's one write");
 
             let unrecorded = layout::head(layout::CellId { tenant: 1, id: 9 << 48 | 1 });
-            assert_eq!(routed.get(&unrecorded).await.map(drop), Err(Error::Unavailable));
+            let refused = Err(Error::Refused(Refusal::NoBucket(9)));
+            assert_eq!(routed.get(&unrecorded).await.map(drop), refused);
             assert_eq!(routed.numbered(9).await.map(drop), Err(crate::Error::NoBucket(9)));
         });
     }
@@ -5128,24 +5210,65 @@ pub(crate) mod tests {
         use object_store::client::{HttpConnector as _, HttpRequestBody};
         let url = |url: &str| reqwest::Url::parse(url).unwrap();
         let named = [
-            "https://s3.us-east-1.amazonaws.com/cladefs/cells/1",
-            "https://cladefs.s3.us-east-1.amazonaws.com/cells/1",
-            "https://storage.googleapis.com/cladefs?list-type=2",
-            "http://127.0.0.1:10000/devstoreaccount1/cladefs/cells/1",
+            ("cladefs", "https://s3.us-east-1.amazonaws.com/cladefs/cells/1"),
+            ("cladefs", "https://cladefs.s3.us-east-1.amazonaws.com/cells/1"),
+            ("cladefs", "https://storage.googleapis.com/cladefs?list-type=2"),
+            ("cladefs", "http://127.0.0.1:10000/devstoreaccount1/cladefs/cells/1"),
+            // Board 16191: object_store's GCS client percent-encodes bucket names with
+            // NON_ALPHANUMERIC (`-` -> `%2D`, `_` -> `%5F`, `.` -> `%2E`).
+            ("my-bucket", "https://storage.googleapis.com/my%2Dbucket/cells/1"),
+            ("my-bucket", "https://storage.googleapis.com/my%2dbucket?list-type=2"),
+            ("my_bucket", "https://storage.googleapis.com/my%5Fbucket/prefix%2Fcells%2F1"),
+            ("my.bucket", "https://storage.googleapis.com/my%2Ebucket/cells/1"),
+            ("team-data_01.prod", "https://storage.googleapis.com/team%2Ddata%5F01%2Eprod/cells/1"),
+            ("my-bucket", "http://127.0.0.1:10000/devstoreaccount1/my%2Dbucket/cells/1"),
+            // Dotted S3 virtual-hosted-style bucket names (including one sharing a prefix with
+            // regional STS, review 633 #3997) and trailing DNS root dot.
+            ("my.bucket", "https://my.bucket.s3.us-east-1.amazonaws.com/cells/1"),
+            ("my.bucket", "https://my.bucket.s3.us-east-1.amazonaws.com./cells/1"),
+            ("sts.us-east-1", "https://sts.us-east-1.s3.us-east-1.amazonaws.com/cells/1"),
+            (
+                "my-bucket--use1-az4--x-s3",
+                "https://my-bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/cells/1",
+            ),
         ];
         let unnamed = [
-            "http://169.254.169.254/cladefs/meta-data/iam/security-credentials/",
-            "http://[fd00:ec2::254]/cladefs/api/token",
-            "https://sts.us-east-1.amazonaws.com/",
-            "https://oauth2.googleapis.com/token",
-            "https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
-            "https://storage.googleapis.com/a/b/cladefs",
+            ("cladefs", "http://169.254.169.254/cladefs/meta-data/iam/security-credentials/"),
+            ("my-bucket", "http://169.254.169.254/my%2Dbucket/meta-data/iam/security-credentials/"),
+            ("cladefs", "http://[fd00:ec2::254]/cladefs/api/token"),
+            (
+                "metadata",
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            (
+                "metadata",
+                "http://metadata.google.internal./computeMetadata/v1/instance/service-accounts/default/token",
+            ),
+            ("cladefs", "https://sts.us-east-1.amazonaws.com/"),
+            ("sts", "https://sts.us-east-1.amazonaws.com/"),
+            ("sts.us-east-1", "https://sts.us-east-1.amazonaws.com/"),
+            ("sts.us-east-1", "https://sts.us-east-1.amazonaws.com./"),
+            ("sts.us-east-1", "https://sts.us-east-1.api.aws/"),
+            ("sts.us-east-1", "https://sts.us-east-1.api.aws./"),
+            ("sts-fips.us-east-1", "https://sts-fips.us-east-1.amazonaws.com/"),
+            ("sts-fips.us-east-1", "https://sts-fips.us-east-1.api.aws/"),
+            ("oauth2", "https://oauth2.googleapis.com/token"),
+            ("oauth2", "https://oauth2.googleapis.com./token"),
+            ("cladefs", "https://oauth2.googleapis.com/token"),
+            ("login", "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"),
+            ("cladefs", "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"),
+            ("cladefs", "https://storage.googleapis.com/a/b/cladefs"),
+            ("my-bucket", "https://storage.googleapis.com/a/b/my%2Dbucket"),
+            ("my.bucket", "https://my.bucket-other.s3.us-east-1.amazonaws.com/cells/1"),
+            ("my.bucket", "https://my.s3.us-east-1.amazonaws.com/cells/1"),
+            ("127", "http://127.0.0.1:10000/other/path"),
+            ("", "https://storage.googleapis.com/"),
         ];
-        for at in named {
-            assert!(crate::client::names("cladefs", &url(at)), "{at}");
+        for (bucket_name, at) in named {
+            assert!(crate::client::names(bucket_name, &url(at)), "{bucket_name} @ {at}");
         }
-        for at in unnamed {
-            assert!(!crate::client::names("cladefs", &url(at)), "{at}");
+        for (bucket_name, at) in unnamed {
+            assert!(!crate::client::names(bucket_name, &url(at)), "{bucket_name} @ {at}");
         }
 
         let serving = runtime();
@@ -5171,6 +5294,185 @@ pub(crate) mod tests {
         get("cladefs/absent");
         let host = crate::clock::Clock::Host.now();
         assert!(served.now() <= host && served.now() + 2_000 >= host, "{}", served.now());
+    }
+
+    /// Board 16191: `object_store`'s GCS client percent-encodes bucket names with
+    /// `NON_ALPHANUMERIC` (`-` -> `%2D`, `_` -> `%5F`, `.` -> `%2E`). Real `gs://` buckets
+    /// opened through `reach` and wired through `client::Connector` must still recognise their
+    /// own responses, date their backend clock, and pass `probe`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn gcs_buckets_with_punctuation_pass_probe() {
+        use http_body_util::{BodyExt as _, Full};
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let objects: Arc<Mutex<BTreeMap<String, (u64, Vec<u8>, std::time::SystemTime)>>> =
+                Arc::new(Mutex::new(BTreeMap::new()));
+            let next_gen = Arc::new(AtomicU64::new(1));
+            let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let objects_srv = Arc::clone(&objects);
+            let gen_srv = Arc::clone(&next_gen);
+            let paths_srv = Arc::clone(&seen_paths);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let objects = Arc::clone(&objects_srv);
+                    let next_gen = Arc::clone(&gen_srv);
+                    let seen_paths = Arc::clone(&paths_srv);
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let objects = Arc::clone(&objects);
+                            let next_gen = Arc::clone(&next_gen);
+                            let seen_paths = Arc::clone(&seen_paths);
+                            async move {
+                                let method = req.method().clone();
+                                let path = req.uri().path().to_owned();
+                                let if_gen = req
+                                    .headers()
+                                    .get("x-goog-if-generation-match")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes().to_vec())
+                                    .unwrap_or_default();
+                                seen_paths.lock().unwrap().push(path.clone());
+                                let now = std::time::SystemTime::now();
+                                let date = httpdate::fmt_http_date(now);
+                                let resp = match method {
+                                    hyper::Method::PUT => {
+                                        let mut map = objects.lock().unwrap();
+                                        let cur_gen = map.get(&path).map(|(g, _, _)| *g);
+                                        let conflict = match if_gen.as_deref() {
+                                            Some("0") => cur_gen.is_some(),
+                                            Some(expected) => cur_gen
+                                                .is_none_or(|g| g.to_string() != expected),
+                                            None => false,
+                                        };
+                                        if conflict {
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::PRECONDITION_FAILED)
+                                                .header(hyper::header::DATE, date)
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        } else {
+                                            let generation =
+                                                next_gen.fetch_add(1, Ordering::Relaxed);
+                                            map.insert(path, (generation, body_bytes, now));
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::OK)
+                                                .header(hyper::header::DATE, date)
+                                                .header(
+                                                    hyper::header::ETAG,
+                                                    format!("\"{generation}\""),
+                                                )
+                                                .header(
+                                                    "x-goog-generation",
+                                                    generation.to_string(),
+                                                )
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        }
+                                    }
+                                    hyper::Method::HEAD => {
+                                        let map = objects.lock().unwrap();
+                                        if let Some((generation, bytes, modified)) = map.get(&path)
+                                        {
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::OK)
+                                                .header(hyper::header::DATE, date)
+                                                .header(
+                                                    hyper::header::LAST_MODIFIED,
+                                                    httpdate::fmt_http_date(*modified),
+                                                )
+                                                .header(
+                                                    hyper::header::ETAG,
+                                                    format!("\"{generation}\""),
+                                                )
+                                                .header(
+                                                    "x-goog-generation",
+                                                    generation.to_string(),
+                                                )
+                                                .header(
+                                                    hyper::header::CONTENT_LENGTH,
+                                                    bytes.len().to_string(),
+                                                )
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        } else {
+                                            hyper::Response::builder()
+                                                .status(hyper::StatusCode::NOT_FOUND)
+                                                .header(hyper::header::DATE, date)
+                                                .body(Full::new(bytes::Bytes::new()))
+                                                .unwrap()
+                                        }
+                                    }
+                                    hyper::Method::DELETE => {
+                                        objects.lock().unwrap().remove(&path);
+                                        hyper::Response::builder()
+                                            .status(hyper::StatusCode::NO_CONTENT)
+                                            .header(hyper::header::DATE, date)
+                                            .body(Full::new(bytes::Bytes::new()))
+                                            .unwrap()
+                                    }
+                                    _ => hyper::Response::builder()
+                                        .status(hyper::StatusCode::METHOD_NOT_ALLOWED)
+                                        .header(hyper::header::DATE, date)
+                                        .body(Full::new(bytes::Bytes::new()))
+                                        .unwrap(),
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        },
+                    );
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            });
+
+            let sa_key = format!(
+                r#"{{"private_key":"k","private_key_id":"id","client_email":"e@example.com","disable_oauth":true,"gcs_base_url":"http://{addr}"}}"#
+            );
+            for (bucket_name, expected_prefix) in [
+                ("my-bucket", "/my%2Dbucket/"),
+                ("my_bucket", "/my%5Fbucket/"),
+                ("my.bucket", "/my%2Ebucket/"),
+                ("team-data_01.prod", "/team%2Ddata%5F01%2Eprod/"),
+            ] {
+                seen_paths.lock().unwrap().clear();
+                let options = [
+                    ("google_service_account_key".to_owned(), sa_key.clone()),
+                    ("allow_http".to_owned(), "true".to_owned()),
+                ];
+                let url = format!("gs://{bucket_name}/prefix");
+                let bucket =
+                    ObjectBucket::reached(reach(&url, options, &Client::DEFAULT).unwrap());
+                assert_eq!(bucket.now(), 0, "{bucket_name}");
+                assert_eq!(probe(&bucket, 1).await, Ok(()), "{bucket_name}");
+                assert!(bucket.now() > 0, "{bucket_name} clock should be dated after probe");
+                let paths = seen_paths.lock().unwrap();
+                assert!(!paths.is_empty(), "{bucket_name}");
+                for path in paths.iter() {
+                    assert!(
+                        path.starts_with(expected_prefix),
+                        "expected percent-encoded bucket prefix {expected_prefix}, got {path}"
+                    );
+                }
+            }
+
+            server.abort();
+        });
     }
 
     /// Board 8467: a bucket over HTTP keeps its backend's clock, as its responses date it, whatever
@@ -6357,5 +6659,155 @@ pub(crate) mod tests {
             az_fabric_url.origin_endpoint
         );
         assert_ne!(az_fabric_url.origin_endpoint, az_acct_a.origin_endpoint);
+    }
+
+    /// Board 16138: `ObjectBucket` must decode `object_store::path::Path` percent-escapes back
+    /// into raw `Bucket` keys so keys containing `#` or `%23` round-trip through `put` ->
+    /// `list`/`list_delimited` -> `get`/`head`/`list_delimited` without double-encoding, both
+    /// unprefixed and under a bucket prefix, on both `InMemory` and paginated `Local`.
+    #[test]
+    fn escaped_keys_round_trip_through_object_bucket_list_and_get() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for prefix in ["", "pref#1"] {
+                // 1. InMemory backend (unpaged `list_with_delimiter`).
+                let mem = ObjectBucket::new(Arc::new(InMemory::new()), prefix);
+                mem.put("a#b", b"hash-root".as_slice().into(), PutMode::Create).await.unwrap();
+                mem.put("dir#1/obj#2", b"hash-nested".as_slice().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+                mem.put("lit%23x", b"literal-pct".as_slice().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+
+                let root = mem.list_delimited("", Page::FIRST).await.unwrap();
+                assert!(
+                    root.objects.iter().any(|m| m.key == "a#b"),
+                    "prefix={prefix:?}: expected a#b in {:?}",
+                    root.objects
+                );
+                assert!(
+                    root.objects.iter().any(|m| m.key == "lit%23x"),
+                    "prefix={prefix:?}: expected lit%23x in {:?}",
+                    root.objects
+                );
+                assert!(
+                    root.prefixes.iter().any(|p| p == "dir#1/"),
+                    "prefix={prefix:?}: expected dir#1/ in {:?}",
+                    root.prefixes
+                );
+                assert_eq!(mem.get("a#b").await.unwrap().bytes, b"hash-root");
+                assert_eq!(mem.get("lit%23x").await.unwrap().bytes, b"literal-pct");
+
+                let sub = mem.list_delimited("dir#1/", Page::FIRST).await.unwrap();
+                assert_eq!(sub.objects.len(), 1);
+                assert_eq!(sub.objects[0].key, "dir#1/obj#2");
+                assert_eq!(mem.get(&sub.objects[0].key).await.unwrap().bytes, b"hash-nested");
+                assert_eq!(mem.head(&sub.objects[0].key).await.unwrap().key, "dir#1/obj#2");
+
+                // 2. Paginated `Local` backend (`Local::list_paginated`).
+                let dir = tempfile::tempdir().unwrap();
+                let local = Arc::new(crate::local::Local::new(dir.path()).unwrap());
+                let fs_bucket = ObjectBucket::paged(
+                    local.clone() as Arc<dyn ObjectStore>,
+                    Some(local as Arc<dyn PaginatedListStore>),
+                    prefix,
+                );
+                fs_bucket.put("a#b", b"fs-root".as_slice().into(), PutMode::Create).await.unwrap();
+                fs_bucket
+                    .put("dir#1/obj#2", b"fs-nested".as_slice().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+                let root = fs_bucket.list_delimited("", Page::FIRST).await.unwrap();
+                assert!(
+                    root.objects.iter().any(|m| m.key == "a#b"),
+                    "local prefix={prefix:?}: expected a#b in {:?}",
+                    root.objects
+                );
+                assert!(
+                    root.prefixes.iter().any(|p| p == "dir#1/"),
+                    "local prefix={prefix:?}: expected dir#1/ in {:?}",
+                    root.prefixes
+                );
+                assert_eq!(fs_bucket.get("a#b").await.unwrap().bytes, b"fs-root");
+                let sub = fs_bucket.list_delimited("dir#1/", Page::FIRST).await.unwrap();
+                assert_eq!(sub.objects.len(), 1);
+                assert_eq!(sub.objects[0].key, "dir#1/obj#2");
+                assert_eq!(fs_bucket.get(&sub.objects[0].key).await.unwrap().bytes, b"fs-nested");
+
+                // Review 630 #3993: single-item pagination (`max = 1`) must preserve decoded
+                // logical key order (`#` 0x23 < `$` 0x24 < `%` 0x25) across page boundaries on
+                // both paginated `Local` and unpaged `InMemory`.
+                for k in ["#", "$", "%"] {
+                    mem.put(k, k.as_bytes().into(), PutMode::Create).await.unwrap();
+                    fs_bucket.put(k, k.as_bytes().into(), PutMode::Create).await.unwrap();
+                }
+                async fn collect_single_pages(b: &ObjectBucket) -> Vec<String> {
+                    let mut out = Vec::new();
+                    let mut after: Option<String> = None;
+                    loop {
+                        let page = b
+                            .list_delimited("", Page { after: after.as_deref(), max: 1 })
+                            .await
+                            .unwrap();
+                        for obj in page.objects {
+                            out.push(obj.key);
+                        }
+                        for pref in page.prefixes {
+                            out.push(pref);
+                        }
+                        match page.next {
+                            Some(tok) => after = Some(tok),
+                            None => break,
+                        }
+                    }
+                    out
+                }
+                let mem_pages = collect_single_pages(&mem).await;
+                let fs_pages = collect_single_pages(&fs_bucket).await;
+                let expected_sorted = |mut keys: Vec<String>| {
+                    keys.sort();
+                    keys
+                };
+                assert_eq!(
+                    mem_pages,
+                    expected_sorted(mem_pages.clone()),
+                    "prefix={prefix:?}: InMemory single-item pages must be globally sorted"
+                );
+                assert_eq!(
+                    fs_pages,
+                    expected_sorted(fs_pages.clone()),
+                    "prefix={prefix:?}: paginated Local single-item pages must be globally sorted"
+                );
+                let hash_pos = fs_pages.iter().position(|k| k == "#").unwrap();
+                let dollar_pos = fs_pages.iter().position(|k| k == "$").unwrap();
+                let pct_pos = fs_pages.iter().position(|k| k == "%").unwrap();
+                assert!(
+                    hash_pos < dollar_pos && dollar_pos < pct_pos,
+                    "prefix={prefix:?}: expected `#` < `$` < `%`, got {fs_pages:?}"
+                );
+            }
+
+            // Review 630 #3990: URL prefix parsing must NOT double-decode `%2523` into `#`,
+            // keeping `memory:///p%2523` and `memory:///p%23` on distinct physical roots.
+            let b_pct = ObjectBucket::from_url("memory:///p%2523").unwrap();
+            let b_hash = ObjectBucket::from_url("memory:///p%23").unwrap();
+            assert_ne!(
+                b_pct.prefix, b_hash.prefix,
+                "p%2523 and p%23 URL prefixes must remain distinct"
+            );
+            assert_ne!(
+                b_pct.path("k").as_ref(),
+                b_hash.path("k").as_ref(),
+                "p%2523 and p%23 must map to distinct physical object paths"
+            );
+            for (label, b) in [("p%2523", &b_pct), ("p%23", &b_hash)] {
+                b.put("a#b", label.as_bytes().into(), PutMode::Create).await.unwrap();
+                let listed = b.list("").await.unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].key, "a#b");
+                assert_eq!(b.get("a#b").await.unwrap().bytes, label.as_bytes());
+            }
+        });
     }
 }

@@ -390,10 +390,10 @@ impl HvfRamStage {
     /// Lets go of every page the daemon's are: each the RAM's anonymous zeros, so that nothing of
     /// the RAM reads a page the daemon may make another's, as the cell's connection goes. The
     /// guest's RAM is gone by then, or broken.
-    pub fn release(&self) {
+    pub fn release(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.released {
-            return;
+            return true;
         }
         state.released = true;
         let named: Vec<u64> = std::mem::take(&mut state.named).into_keys().collect();
@@ -412,6 +412,7 @@ impl HvfRamStage {
                 runs.iter().map(|&(start, len)| start..start + len).collect()
             });
         }
+        true
     }
 }
 

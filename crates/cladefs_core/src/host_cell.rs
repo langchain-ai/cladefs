@@ -964,13 +964,17 @@ pub async fn create_unmade_with_kind_on(
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
                 let cell = new_cell(&bucket, tenant).await?;
-                root = Some(upload::First::Root { owner: rand::random() });
+                root = Some(upload::First::Root {
+                    owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+                });
                 (cell, kind, None, true)
             }
             CellOf::Minted(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
-                root = Some(upload::First::Root { owner: rand::random() });
+                root = Some(upload::First::Root {
+                    owner: node_local::sim_random_u64().unwrap_or_else(rand::random),
+                });
                 (cell, kind, None, true)
             }
             CellOf::Named(cell) => {
@@ -1123,7 +1127,13 @@ async fn make_keys_on(
     cell: CellId,
 ) -> Result<bool, Failure> {
     let kms = crate::bucket::kms_on(host)?;
-    Ok(bucket_cell::keys::make(bucket, &kms, cell, rand::random()).await?)
+    Ok(bucket_cell::keys::make(
+        bucket,
+        &kms,
+        cell,
+        node_local::sim_random_u64().unwrap_or_else(rand::random),
+    )
+    .await?)
 }
 
 /// Reads `cell`'s head to check whether the bucket holds it, returning the [`head::Read`] so the
@@ -1287,7 +1297,7 @@ pub async fn take_with_head_on(
 
 fn next_holder() -> u64 {
     loop {
-        let holder: u64 = rand::random();
+        let holder: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
         if holder != 0 {
             return holder;
         }
@@ -1832,9 +1842,14 @@ pub async fn create_ephemeral_unmade_on(
     let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
-    let (checkpoint, ring, ring_hold) =
-        upload::create_standalone_ephemeral(&*bucket, &runtime, cell, capacity, rand::random())
-            .await?;
+    let (checkpoint, ring, ring_hold) = upload::create_standalone_ephemeral(
+        &*bucket,
+        &runtime,
+        cell,
+        capacity,
+        node_local::sim_random_u64().unwrap_or_else(rand::random),
+    )
+    .await?;
     upload::blocking(|| local_cell::create_cell_dir(path))
         .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
     let made = upload::blocking(|| -> anyhow::Result<LocalCell<HostDir>> {
@@ -3192,7 +3207,7 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(head_v3.bytes[..4].try_into().unwrap()),
             layout::format_for_storage(layout::STORAGE_DISK_KIND),
-            "storage=3 must write v37 bucket Head (layout 38 is storage 5's)"
+            "storage=3 must write v37 bucket Head"
         );
         assert_eq!(
             layout::Head::decode(disk_cell, &head_v3.bytes).unwrap().kind,
@@ -3424,9 +3439,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = crate::Host::new();
         crate::bucket::set_kms_on(&host, Arc::new(extent_keys::testing::KnownKms)).unwrap();
-        // Host home ratchet remains at CURRENT_STORAGE (4) throughout the test so we prove foreign
+        // Host home ratchet remains at CURRENT_STORAGE throughout the test so we prove foreign
         // storage-3 buckets never inherit the host's home ratchet (#2884).
-        assert_eq!(host.bucket_host().ratchet().storage(), STORAGE_BLOCK_DEVICE_JOURNAL);
+        assert_eq!(host.bucket_host().ratchet().storage(), formats::gates::CURRENT_STORAGE);
         let keeping = keeping_on(&host).unwrap();
 
         let v3_gates = formats::Gates {
@@ -3453,11 +3468,11 @@ mod tests {
             .create_ephemeral_kind(&eph_path, MIB, 7, cell::Kind::Disk)
             .await
             .unwrap();
-        assert_eq!(host.bucket_host().ratchet().storage(), STORAGE_BLOCK_DEVICE_JOURNAL);
+        assert_eq!(host.bucket_host().ratchet().storage(), formats::gates::CURRENT_STORAGE);
         assert_eq!(
             eph_cell.storage_version(),
             STORAGE_DISK_KIND,
-            "new ephemeral disk in storage-3 bucket must report storage 3, not host home 4"
+            "new ephemeral disk in storage-3 bucket must report storage 3, not host home ratchet"
         );
         eph_cell.close().await;
 

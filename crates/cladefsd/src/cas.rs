@@ -537,8 +537,24 @@ pub(crate) struct Entry {
     pub holders: Vec<Arc<str>>,
     /// The last place in the bucket a read found it isn't at, or isn't it: noted again by no word
     /// of a peer's, nor of a manifest's or an action's wrapper, but a read's alone (review 509
-    /// finding 3224).
-    pub retired: Option<Remote>,
+    /// Why a `(Sha, Remote)` coordinate was retired: `PayloadCorrupt` records a failed payload
+    /// read/verification (never cleared by suffix-only metadata), whereas `Replaced` records
+    /// absence from an earlier `Exact` replacement table (superseded if a later live verified pack
+    /// restores that coordinate; review 652 #4079, review 661 #4157).
+    pub retired: Option<(Remote, RetireReason)>,
+}
+
+/// Reason a specific `(Sha, Remote)` coordinate is retired in [`Cas::retired`] and
+/// [`Entry::retired`] (review 661 #4157).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetireReason {
+    /// A payload read or verification failed (corrupt bytes or 404 on this coordinate): must not
+    /// be cleared by a suffix-only match.
+    PayloadCorrupt,
+    /// Absent from an earlier `Exact` replacement table for the same pack key: blocks stale
+    /// manifests even if `replaced_packs` evicts the pack key, while allowing a subsequent live
+    /// verified table for that pack key to supersede it.
+    Replaced,
 }
 
 /// The most peers an owner keeps as holding a blob.
@@ -591,10 +607,37 @@ impl Entry {
         self.holders.truncate(MOST_HOLDERS);
     }
 
+    fn is_retired_coord(&self, remote: &Remote) -> bool {
+        self.retired.as_ref().is_some_and(|(r, _)| r == remote)
+    }
+
+    fn is_retired_corrupt(&self, remote: &Remote) -> bool {
+        self.retired
+            .as_ref()
+            .is_some_and(|(r, reason)| r == remote && *reason == RetireReason::PayloadCorrupt)
+    }
+
+    fn retire_coord(&mut self, remote: Remote, reason: RetireReason) {
+        if reason == RetireReason::Replaced && self.is_retired_corrupt(&remote) {
+            return;
+        }
+        self.retired = Some((remote, reason));
+    }
+
+    fn clear_replaced_retirement(&mut self, remote: &Remote) {
+        if self
+            .retired
+            .as_ref()
+            .is_some_and(|(r, reason)| r == remote && *reason == RetireReason::Replaced)
+        {
+            self.retired = None;
+        }
+    }
+
     /// Notes that a peer says it is in the bucket at `remote`, unless the bucket said where (in a
     /// non-retired pack), or a read found it isn't there.
     fn hint(&mut self, remote: Remote, retired_packs: &Bounded<Arc<str>, ()>) {
-        if self.live_remote(retired_packs).is_none() && self.retired.as_ref() != Some(&remote) {
+        if self.live_remote(retired_packs).is_none() && !self.is_retired_coord(&remote) {
             self.hinted = Some(remote);
         }
     }
@@ -661,23 +704,21 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         }
     }
 
-    /// Changes what `key` holds by `change`, from what it held or its default, weighed again: the
-    /// most recently used.
-    fn update(&mut self, key: K, change: impl FnOnce(&mut V))
-    where
-        V: Default,
-    {
-        let mut value = self.remove(&key).unwrap_or_default();
-        change(&mut value);
-        self.insert(key, value);
+    fn insert(&mut self, key: K, value: V) {
+        self.insert_with_evicted(key, value, |_, _| {});
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    fn insert_with_evicted(&mut self, key: K, value: V, mut on_evict: impl FnMut(&K, V)) {
         self.weight = self.weight.saturating_add((self.weigh)(&value));
         if let Some(old) = self.map.insert(key, value) {
             self.weight = self.weight.saturating_sub((self.weigh)(&old));
         }
-        self.evict_to(self.most);
+        while self.weight > self.most {
+            let Some((ev_key, ev_val)) = self.map.pop_oldest() else { break };
+            self.weight = self.weight.saturating_sub((self.weigh)(&ev_val));
+            self.evictions = self.evictions.saturating_add(1);
+            on_evict(&ev_key, ev_val);
+        }
     }
 
     fn remove(&mut self, key: &K) -> Option<V> {
@@ -693,6 +734,201 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
             self.weight = self.weight.saturating_sub((self.weigh)(&value));
             self.evictions = self.evictions.saturating_add(1);
         }
+    }
+}
+
+/// Per-pack reverse entry in [`DigestIndex`]: live `Sha`s referencing this pack key plus the
+/// exact table fingerprint recorded while those references survive, so `known.packs` LRU eviction
+/// cannot hide a conflicting or superset manifest (board 16219, review 702 #4359).
+#[derive(Default)]
+struct PackIndex {
+    shas: HashSet<Sha>,
+    fingerprint: Option<[u8; 32]>,
+}
+
+/// Bounded digest index paired with a reverse map from bucket pack key to the `Sha`s currently
+/// referencing that pack (via `remote` or `hinted`), kept in sync across updates, in-place edits,
+/// and LRU evictions with amortized shrinking so backing capacity stays proportional to live
+/// membership (board 16219, review 702 #4359/#4361).
+struct DigestIndex {
+    map: Bounded<Sha, Entry>,
+    pack_shas: HashMap<Arc<str>, PackIndex>,
+}
+
+impl DigestIndex {
+    fn new(most: u64) -> Self {
+        Self { map: Bounded::new(most, |_| 1), pack_shas: HashMap::new() }
+    }
+
+    fn evictions(&self) -> u64 {
+        self.map.evictions()
+    }
+
+    fn get(&mut self, key: &Sha) -> Option<&Entry> {
+        self.map.get(key)
+    }
+
+    fn peek(&self, key: &Sha) -> Option<&Entry> {
+        self.map.peek(key)
+    }
+
+    fn pack_entry(&self, pack_key: &str) -> Option<&PackIndex> {
+        self.pack_shas.get(pack_key)
+    }
+
+    fn set_pack_fingerprint(&mut self, pack_key: &str, fp: [u8; 32]) {
+        if let Some(pack) = self.pack_shas.get_mut(pack_key) {
+            pack.fingerprint = Some(fp);
+        }
+    }
+
+    fn pack_fingerprint(&self, pack_key: &str) -> Option<[u8; 32]> {
+        self.pack_shas.get(pack_key).and_then(|pack| pack.fingerprint)
+    }
+
+    fn pack_table_conflicts_locked(
+        &self,
+        pack_key: &str,
+        fp: [u8; 32],
+        table: &format::Table,
+    ) -> bool {
+        let Some(pack) = self.pack_entry(pack_key) else {
+            return false;
+        };
+        if pack.shas.is_empty() {
+            return false;
+        }
+        if let Some(prev_fp) = pack.fingerprint {
+            return prev_fp != fp;
+        }
+        // Pack entries were learned only from individual hints/reads without a full table: collect
+        // only the retained `(Sha, Stored)` coordinates in `pack.shas` (bounded by `DigestIndex`'s
+        // own capacity, never `table.entries.len()`) and scan `table.entries` once so a small index
+        // never copies a million-entry table under CAS locks (review 702 #4360, review 713).
+        let mut needed: HashSet<(Sha, Stored)> = HashSet::with_capacity(pack.shas.len());
+        for sha in &pack.shas {
+            let Some(entry) = self.peek(sha) else { continue };
+            if let Some(remote) = &entry.remote
+                && remote.key.as_ref() == pack_key
+            {
+                needed.insert((*sha, remote.stored));
+            }
+            if let Some(hinted) = &entry.hinted
+                && hinted.key.as_ref() == pack_key
+            {
+                needed.insert((*sha, hinted.stored));
+            }
+        }
+        if needed.is_empty() {
+            return false;
+        }
+        for entry in &table.entries {
+            needed.remove(entry);
+            if needed.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn shas_for_pack(&self, pack_key: &str) -> Vec<Sha> {
+        self.pack_shas
+            .get(pack_key)
+            .map(|pack| pack.shas.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn link_key(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: Sha, key: &Arc<str>) {
+        pack_shas.entry(Arc::clone(key)).or_default().shas.insert(sha);
+    }
+
+    fn unlink_key(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: &Sha, key: &str) {
+        let removed_pack = if let Some(pack) = pack_shas.get_mut(key) {
+            pack.shas.remove(sha);
+            if pack.shas.is_empty() {
+                pack_shas.remove(key);
+                true
+            } else {
+                // Amortized shrink so sparse surviving sets cannot retain historical peak
+                // allocations past the digest budget (review 702 #4361).
+                if pack.shas.capacity() > 64
+                    && pack.shas.len().saturating_mul(4) < pack.shas.capacity()
+                {
+                    pack.shas.shrink_to(pack.shas.len().saturating_mul(2));
+                }
+                false
+            }
+        } else {
+            false
+        };
+        if removed_pack
+            && pack_shas.capacity() > 64
+            && pack_shas.len().saturating_mul(4) < pack_shas.capacity()
+        {
+            pack_shas.shrink_to(pack_shas.len().saturating_mul(2));
+        }
+    }
+
+    fn entry_keys(entry: &Entry) -> [Option<Arc<str>>; 2] {
+        [
+            entry.remote.as_ref().map(|r| Arc::clone(&r.key)),
+            entry.hinted.as_ref().map(|h| Arc::clone(&h.key)),
+        ]
+    }
+
+    /// Reconciles `pack_shas` reverse links for `sha` by set difference: links newly added keys
+    /// first and only unlinks keys no longer referenced by `entry`, preserving any retained
+    /// pack's `PackIndex` and pinned `fingerprint` even for a single-record pack (review 705
+    /// #4375).
+    fn sync_entry_links(
+        pack_shas: &mut HashMap<Arc<str>, PackIndex>,
+        sha: Sha,
+        old_keys: &[Option<Arc<str>>; 2],
+        entry: &Entry,
+    ) {
+        let new_keys = [
+            entry.remote.as_ref().map(|r| r.key.as_ref()),
+            entry.hinted.as_ref().map(|h| h.key.as_ref()),
+        ];
+        for key in [&entry.remote, &entry.hinted].into_iter().flatten() {
+            let was_present = old_keys.iter().flatten().any(|old| old.as_ref() == key.key.as_ref());
+            if !was_present {
+                Self::link_key(pack_shas, sha, &key.key);
+            }
+        }
+        for old in old_keys.iter().flatten() {
+            let still_present = new_keys.iter().flatten().any(|new| *new == old.as_ref());
+            if !still_present {
+                Self::unlink_key(pack_shas, &sha, old.as_ref());
+            }
+        }
+    }
+
+    fn unlink_entry(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: &Sha, entry: &Entry) {
+        if let Some(remote) = &entry.remote {
+            Self::unlink_key(pack_shas, sha, &remote.key);
+        }
+        if let Some(hinted) = &entry.hinted {
+            Self::unlink_key(pack_shas, sha, &hinted.key);
+        }
+    }
+
+    fn update(&mut self, sha: Sha, change: impl FnOnce(&mut Entry)) {
+        let mut entry = self.map.remove(&sha).unwrap_or_default();
+        let old_keys = Self::entry_keys(&entry);
+        change(&mut entry);
+        Self::sync_entry_links(&mut self.pack_shas, sha, &old_keys, &entry);
+        let pack_shas = &mut self.pack_shas;
+        self.map.insert_with_evicted(sha, entry, |ev_sha, ev_entry| {
+            Self::unlink_entry(pack_shas, ev_sha, &ev_entry);
+        });
+    }
+
+    fn edit(&mut self, sha: &Sha, change: impl FnOnce(&mut Entry)) {
+        let Some(entry) = self.map.peek_mut(sha) else { return };
+        let old_keys = Self::entry_keys(entry);
+        change(entry);
+        Self::sync_entry_links(&mut self.pack_shas, *sha, &old_keys, entry);
     }
 }
 
@@ -744,10 +980,249 @@ struct Announcing {
 /// #3607).
 const RETIRED_LIMIT: u64 = 65_536;
 
+/// Replacement invalidation record for a single bucket pack key whose object was replaced by a
+/// different valid pack (board 16140, review 620 #3911, review 622 #3922).
+enum ReplacedPack {
+    /// Replacement table fit within the global exact-entry budget (`RETIRED_LIMIT`): only
+    /// `(sha, stored)` coordinates present in this set are valid for the pack key.
+    Exact(Arc<HashSet<(Sha, Stored)>>),
+    /// Replacement table exceeded the exact-entry budget: conservatively reject all coordinates
+    /// citing this pack key so stale coordinates from old manifests/wrappers can never be
+    /// resurrected while keeping memory strictly bounded (1 slot, 0 heap entries).
+    RejectAll,
+}
+
+impl ReplacedPack {
+    fn exact_len(&self) -> usize {
+        match self {
+            Self::Exact(allowed) => allowed.len(),
+            Self::RejectAll => 0,
+        }
+    }
+
+    fn rejects(&self, sha: Sha, stored: Stored) -> bool {
+        match self {
+            Self::Exact(allowed) => !allowed.contains(&(sha, stored)),
+            Self::RejectAll => true,
+        }
+    }
+
+    /// Rejection check for a coordinate just read directly from the live bucket pack suffix:
+    /// honors `Exact` allowlists while allowing live suffix reads of large `RejectAll` packs so
+    /// valid blobs whose only copy lives in a >65,536-entry replacement pack remain readable
+    /// (review 623 #3929).
+    fn rejects_direct(&self, sha: Sha, stored: Stored) -> bool {
+        match self {
+            Self::Exact(allowed) => !allowed.contains(&(sha, stored)),
+            Self::RejectAll => false,
+        }
+    }
+
+    fn is_reject_all(&self) -> bool {
+        matches!(self, Self::RejectAll)
+    }
+}
+
+/// Bounded map of replaced pack keys (`RETIRED_LIMIT` pack keys at cost 1 each, plus a separate
+/// `RETIRED_LIMIT` cap on total `Exact` coordinate entries) so a single legal large pack
+/// (>65,536 entries) never evicts its own replacement record (review 622 #3922).
+pub(crate) struct ReplacedPacks {
+    map: Bounded<Arc<str>, ReplacedPack>,
+    exact_entries: usize,
+    reject_all_count: usize,
+}
+
+impl ReplacedPacks {
+    fn new() -> Self {
+        Self { map: Bounded::new(RETIRED_LIMIT, |_| 1), exact_entries: 0, reject_all_count: 0 }
+    }
+
+    /// Records `replacement` for `key`. Returns `true` if the full `Exact` set was installed, or
+    /// `false` if the entry fell back to conservative `RejectAll`.
+    fn insert(&mut self, key: Arc<str>, replacement: &format::Table) -> bool {
+        if let Some(prev) = self.map.remove(&key) {
+            self.exact_entries = self.exact_entries.saturating_sub(prev.exact_len());
+            if prev.is_reject_all() {
+                self.reject_all_count = self.reject_all_count.saturating_sub(1);
+            }
+        }
+        let max_exact = RETIRED_LIMIT as usize;
+        let len = replacement.entries.len();
+        let (entry, is_exact) =
+            if len <= max_exact && self.exact_entries.saturating_add(len) <= max_exact {
+                let allowed: HashSet<(Sha, Stored)> = replacement.entries.iter().copied().collect();
+                self.exact_entries = self.exact_entries.saturating_add(allowed.len());
+                (ReplacedPack::Exact(Arc::new(allowed)), true)
+            } else {
+                self.reject_all_count = self.reject_all_count.saturating_add(1);
+                (ReplacedPack::RejectAll, false)
+            };
+        let evictions_before = self.map.evictions();
+        self.map.insert(key, entry);
+        if self.map.evictions() > evictions_before {
+            self.exact_entries = self.map.map.iter_lru().map(|(_, v)| v.exact_len()).sum();
+            self.reject_all_count =
+                self.map.map.iter_lru().filter(|(_, v)| v.is_reject_all()).count();
+        }
+        is_exact
+    }
+
+    fn remove(&mut self, key: &Arc<str>) {
+        if let Some(prev) = self.map.remove(key) {
+            self.exact_entries = self.exact_entries.saturating_sub(prev.exact_len());
+            if prev.is_reject_all() {
+                self.reject_all_count = self.reject_all_count.saturating_sub(1);
+            }
+        }
+    }
+
+    pub(crate) fn rejects(&self, sha: Sha, remote: &Remote) -> bool {
+        self.map.peek(&remote.key).is_some_and(|rp| rp.rejects(sha, remote.stored))
+    }
+
+    pub(crate) fn rejects_direct(&self, sha: Sha, remote: &Remote) -> bool {
+        self.map.peek(&remote.key).is_some_and(|rp| rp.rejects_direct(sha, remote.stored))
+    }
+
+    pub(crate) fn is_reject_all(&self, pack_key: &str) -> bool {
+        self.map.peek(&Arc::<str>::from(pack_key)).is_some_and(ReplacedPack::is_reject_all)
+    }
+
+    /// Whether `pack_key` currently holds an `Exact` allowlist whose coordinate set differs from
+    /// `table` (including when `table` is a strict subset of `allowed`, review 661 #4156).
+    fn differs_from_exact(&self, pack_key: &str, table: &format::Table) -> bool {
+        let Some(ReplacedPack::Exact(allowed)) = self.map.peek(&Arc::<str>::from(pack_key)) else {
+            return false;
+        };
+        if table.entries.len() < allowed.len()
+            || table.entries.iter().any(|entry| !allowed.contains(entry))
+        {
+            return true;
+        }
+        let unique: HashSet<(Sha, Stored)> = table.entries.iter().copied().collect();
+        unique.len() != allowed.len()
+    }
+
+    fn has_reject_all(&self) -> bool {
+        self.reject_all_count > 0
+    }
+
+    fn evictions(&self) -> u64 {
+        self.map.evictions()
+    }
+}
+
 /// Maximum bounded re-scan rounds in `Cas::get` when an evicted coordinate returned by
 /// `lookup_evicted` turns out to be stale/missing while an older manifest/pack still holds an
 /// intact copy (review 562 #3608).
 const MAX_EVICTED_RETRIES: usize = 4;
+
+struct ConflictQuarantine {
+    next_gen: u64,
+    keys: HashMap<Arc<str>, u64>,
+    /// Bounded per-pack last-mutated generation (whole-pack quarantine, replacement,
+    /// reconciliation, whole-pack retirement, and fresh upload confirmation) so unrelated pack
+    /// mutations never spuriously reject each other (review 678 #4262), with `evicted_pack_gen`
+    /// as a monotonic conservative floor whenever more than `RETIRED_LIMIT` distinct packs mutate.
+    pack_gens: Bounded<Arc<str>, u64>,
+    evicted_pack_gen: u64,
+    /// Bounded per-coordinate last-mutated generation (per-coordinate corruption retirement and
+    /// positive revalidation clearing a prior retirement) kept separate from `pack_gens` so one
+    /// bad coordinate never masks a concurrent bad sibling or whole-pack 404 in the same pack
+    /// (review 680 #4289, #4290).
+    coord_gens: Bounded<(Sha, Remote), u64>,
+    evicted_coord_gen: u64,
+}
+
+impl Default for ConflictQuarantine {
+    fn default() -> Self {
+        Self {
+            next_gen: 0,
+            keys: HashMap::new(),
+            pack_gens: Bounded::new(RETIRED_LIMIT, |_| 1),
+            evicted_pack_gen: 0,
+            coord_gens: Bounded::new(RETIRED_LIMIT, |_| 1),
+            evicted_coord_gen: 0,
+        }
+    }
+}
+
+impl ConflictQuarantine {
+    fn pack_gen(&self, pack_key: &str) -> u64 {
+        self.pack_gens.peek(&Arc::<str>::from(pack_key)).copied().unwrap_or(self.evicted_pack_gen)
+    }
+
+    fn coord_gen(&self, sha: Sha, remote: &Remote) -> u64 {
+        self.coord_gens.peek(&(sha, remote.clone())).copied().unwrap_or(self.evicted_coord_gen)
+    }
+
+    fn bump_pack(&mut self, pack_key: &Arc<str>) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        let epoch = self.next_gen;
+        let evicted = &mut self.evicted_pack_gen;
+        self.pack_gens.insert_with_evicted(Arc::clone(pack_key), epoch, |_, old_gen| {
+            *evicted = (*evicted).max(old_gen);
+        });
+        epoch
+    }
+
+    fn bump_coord(&mut self, sha: Sha, remote: &Remote) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        let epoch = self.next_gen;
+        let evicted = &mut self.evicted_coord_gen;
+        self.coord_gens.insert_with_evicted((sha, remote.clone()), epoch, |_, old_gen| {
+            *evicted = (*evicted).max(old_gen);
+        });
+        epoch
+    }
+}
+
+/// Global mutation generation captured before `put_pack` so a concurrent 404, corruption
+/// retirement, quarantine, or replacement during upload or inline manifest publication is detected
+/// before confirming outputs or allowing local eviction, without unrelated uploads evicting older
+/// entries causing false retries (review 685 #4304, review 688 #4313, board 16309).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UploadFence {
+    started_gen: u64,
+}
+
+/// Outcome of [`Cas::learn_table`] atomically validating a manifest or pack table against live
+/// index/quarantine/replacement state (review 705 #4376).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LearnOutcome {
+    /// Table entries learned (or pack already retired / awaiting `.up` reconciliation).
+    Applied,
+    /// Pack is conflict-quarantined, already replaced differently, or conflicts with the pinned
+    /// fingerprint/coordinates in `DigestIndex`; caller must reconcile against the live bucket pack.
+    Conflict,
+}
+
+/// Result of attempting to atomically publish or manifest an uploaded pack under [`UploadFence`]
+/// or a `confirmed_gen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmUpload {
+    /// No conflicting retirement/replacement intervened; carries the pack generation at which the
+    /// upload was confirmed so batched manifest publication can fence local eviction against later
+    /// 404s (review 688 #4311).
+    Confirmed(u64),
+    /// A concurrent 404, coordinate retirement, quarantine, or reconciliation intervened; caller
+    /// must re-validate/re-upload without confirming outputs or allowing local eviction.
+    Retry,
+    /// The pack key is invalidated by `replaced_packs`; caller must repack under a fresh key.
+    Repack,
+}
+
+/// Metadata-commit outcome of [`Cas::confirm_remote_if_current`] (review 680 #4288).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConfirmOutcome {
+    /// Coordinate was confirmed into `index` and waiting uploads (false for `RejectAll`, retired,
+    /// quarantined, or generation-fenced packs).
+    pub(crate) confirmed: bool,
+    /// Coordinate is valid at the current generation under direct live-suffix rules (true when
+    /// `confirmed` is true, OR when the pack is `RejectAll` and neither quarantined, superseded,
+    /// whole-pack retired, pending reconcile, nor coordinate-retired).
+    pub(crate) verified_direct: bool,
+}
 
 /// The daemon's CAS. See the module docs.
 pub(crate) struct Cas {
@@ -761,15 +1236,35 @@ pub(crate) struct Cas {
     store: store::Store,
     writer: store::Writer,
     uploads: upload::Uploads,
-    index: Mutex<Bounded<Sha, Entry>>,
+    index: Mutex<DigestIndex>,
     /// Retired `(Sha, Remote)` coordinates preserved independently of `index` capacity so
     /// `index_entries` evictions never resurrect coordinates proved missing or corrupt (strict
     /// `index` -> `retired` -> `retired_packs` -> `uploads.progress` lock order; review 562
     /// #3607).
-    retired: Mutex<Bounded<(Sha, Remote), ()>>,
+    retired: Mutex<Bounded<(Sha, Remote), RetireReason>>,
     /// Pack keys proved absent (`404 NotFound`) in the bucket, so a missing pack with >65,536
-    /// entries consumes 1 retirement slot instead of overflowing `retired` (review 563 #3623).
+    /// entries consumes 1 retirement slot instead of overflowing `retired` (strict `index` ->
+    /// `retired` -> `retired_packs` -> `replaced_packs` -> `pending_reconcile_packs` ->
+    /// `uploads.progress` lock order; review 563 #3623, board 16140 / review 620 #3910/#3911).
     retired_packs: Mutex<Bounded<Arc<str>, ()>>,
+    /// Pack keys whose bucket object was replaced by a different valid pack: maps `pack_key` to
+    /// either the replacement table's allowed `(sha, stored)` coordinates (`Exact`) or a compact
+    /// `RejectAll` marker when the table exceeds the exact-entry budget so a single large legal
+    /// pack (>65,536 entries) never evicts its replacement record while memory stays bounded
+    /// (board 16140, review 620 #3911, review 622 #3922).
+    replaced_packs: Mutex<ReplacedPacks>,
+    /// Recovered `.up` pack keys still awaiting startup manifest reconciliation or manifest
+    /// publication: kept out of authoritative remote deduplication across discovery, hints, and
+    /// `FindMissingBlobs`/`PutBlob` until their manifest is durably published or the key is
+    /// retired/replaced (board 16140, review 620 #3910).
+    pending_reconcile_packs: Mutex<HashSet<Arc<str>>>,
+    /// Pack keys quarantined because two manifests disagreed on their table fingerprint while live
+    /// bucket verification failed transiently: tracked independently of the bounded `known.packs`
+    /// LRU with a monotonic generation counter so fingerprint eviction or a delayed upload
+    /// verification can never strand or prematurely clear a newer quarantine (board 16174,
+    /// review 630 #3992, review 645 #4047/#4048). Lock order: acquired strictly after
+    /// `pending_reconcile_packs` and before `uploads.progress`.
+    conflict_quarantined_packs: Mutex<ConflictQuarantine>,
     memory: Mutex<Bounded<Sha, Arc<[u8]>>>,
     actions: Mutex<Bounded<Sha, Arc<ActionResult>>>,
     /// Per-peer circuit breakers (Closed / Open with backoff / Half-Open single probe / Foreign).
@@ -1004,7 +1499,6 @@ impl Cas {
             &settings.prefix,
         )?;
         let (writer, writing) = store::Writer::with_limit(writer_queue_bytes);
-        let (uploads, uploading) = upload::Uploads::new(max_pending_action_bytes);
         let index_entries = settings.index_entries;
         let memory_bytes = settings.memory_bytes;
         let cache_fill_limit_kib = bytes_to_kib(cache_fill_bytes);
@@ -1015,7 +1509,10 @@ impl Cas {
                 unverified_up.insert(key, Arc::clone(pack));
             }
         }
+        let pending_reconcile_packs: HashSet<Arc<str>> = unverified_up.keys().cloned().collect();
         let reconciled_initially = unverified_up.is_empty();
+        let (uploads, uploading) =
+            upload::Uploads::new(max_pending_action_bytes, reconciled_initially);
         let cas = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             mesh,
@@ -1025,9 +1522,12 @@ impl Cas {
             store,
             writer,
             uploads,
-            index: Mutex::new(Bounded::new(index_entries, |_| 1)),
+            index: Mutex::new(DigestIndex::new(index_entries)),
             retired: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
             retired_packs: Mutex::new(Bounded::new(RETIRED_LIMIT, |_| 1)),
+            replaced_packs: Mutex::new(ReplacedPacks::new()),
+            pending_reconcile_packs: Mutex::new(pending_reconcile_packs),
+            conflict_quarantined_packs: Mutex::new(ConflictQuarantine::default()),
             memory: Mutex::new(Bounded::new(memory_bytes, |blob: &Arc<[u8]>| {
                 (blob.len() as u64).saturating_add(64)
             })),
@@ -1053,9 +1553,15 @@ impl Cas {
         });
         let recovered_packs = recovered.len();
         for pack in recovered {
-            cas.learn_pack(&pack);
+            // Do not index unverified recovered `.up` packs into `entry.local` before startup
+            // manifest reconciliation proves their remote copy matches: otherwise
+            // `FindMissingBlobs` can suppress a client upload while reconciliation later discards
+            // the stale local `.up` (board 16140, review 622 #3924).
+            if !pack.is_uploaded_own() {
+                cas.learn_pack(&pack);
+            }
             if pack.waits_for_upload() {
-                cas.uploads.sealed(pack);
+                cas.uploads.sealed_recovered(pack);
             }
         }
         log::info!(
@@ -1182,7 +1688,7 @@ impl Cas {
     }
     /// Notes what `pack`'s table says: each blob on this host's disk there, and, uploaded, in the
     /// bucket at its key. Nothing if the pack was given back meanwhile.
-    fn learn_pack(&self, pack: &store::Pack) {
+    pub(crate) fn learn_pack(&self, pack: &store::Pack) {
         // Only install remote coordinates and Bloom bits once a pack's bucket presence is
         // confirmed by a durable manifest (recovered `.up` packs remain unverified until
         // startup reconciliation completes; review 595 #3766).
@@ -1192,18 +1698,42 @@ impl Cas {
         if !self.store.holds(pack.id) {
             return;
         }
-        let remote = remote.filter(|key| self.retired_packs.lock().unwrap().peek(key).is_none());
-        for (sha, stored) in pack.entries() {
-            if remote.is_some() {
-                self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
-            }
+        let retired = self.retired.lock().unwrap();
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let remote = remote
+            .filter(|key| retired_packs.peek(key).is_none() && !pending_reconcile.contains(key));
+        let entries = pack.entries();
+        let mut any_remote = false;
+        for &(sha, stored) in &entries {
+            // Respect per-coordinate payload-corruption retirements (`retired` / `entry.retired`)
+            // while still learning `entry.local` (review 656 #4142).
+            let entry_remote =
+                remote.as_ref().map(|key| Remote { key: Arc::clone(key), stored }).filter(|r| {
+                    retired.peek(&(sha, r.clone())).is_none() && !replaced_packs.rejects(sha, r)
+                });
+            let mut installed_remote = false;
             index.update(sha, |entry| {
                 entry.size = stored.raw_len;
                 entry.local = Some(Local { pack: pack.id, stored, own });
-                if let Some(key) = &remote {
-                    entry.remote = Some(Remote { key: Arc::clone(key), stored });
+                if let Some(r) = entry_remote
+                    && !entry.is_retired_coord(&r)
+                {
+                    if entry.hinted.as_ref() == Some(&r) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(r);
+                    installed_remote = true;
                 }
             });
+            if installed_remote {
+                any_remote = true;
+                self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
+            }
+        }
+        if any_remote && let Some(key) = remote.as_ref() {
+            index.set_pack_fingerprint(key, remote::table_fingerprint_entries(&entries));
         }
     }
 
@@ -1228,10 +1758,306 @@ impl Cas {
     }
 
     /// Whether `(sha, remote)` or its pack key has been retired by a failed/corrupt/404 bucket
-    /// read, checked across digest-index evictions (review 562 #3607, review 563 #3623).
+    /// read, excluded by a verified pack replacement, or held out of authoritative remote
+    /// deduplication while awaiting startup `.up` manifest reconciliation (review 562 #3607,
+    /// review 563 #3623, board 16140 / review 620 #3910/#3911, review 622 #3922).
     pub(crate) fn is_retired(&self, sha: &Sha, remote: &Remote) -> bool {
         self.retired.lock().unwrap().peek(&(*sha, remote.clone())).is_some()
             || self.retired_packs.lock().unwrap().peek(&remote.key).is_some()
+            || self.replaced_packs.lock().unwrap().rejects(*sha, remote)
+            || self.pending_reconcile_packs.lock().unwrap().contains(&remote.key)
+    }
+
+    /// Like [`Self::is_retired`], but for coordinates just read directly from the live bucket pack
+    /// suffix in `lookup_evicted` Phase 2 so valid blobs in a >65,536-entry `RejectAll`
+    /// replacement pack remain readable (review 623 #3929).
+    pub(crate) fn is_retired_pack_direct(&self, sha: &Sha, remote: &Remote) -> bool {
+        self.retired.lock().unwrap().peek(&(*sha, remote.clone())).is_some()
+            || self.retired_packs.lock().unwrap().peek(&remote.key).is_some()
+            || self.replaced_packs.lock().unwrap().rejects_direct(*sha, remote)
+            || self.pending_reconcile_packs.lock().unwrap().contains(&remote.key)
+    }
+
+    /// Whether `pack_key` is currently tracked as a large `RejectAll` replacement pack whose live
+    /// suffix must be read directly instead of trusting manifests (review 623 #3929).
+    pub(crate) fn is_replaced_reject_all(&self, pack_key: &str) -> bool {
+        self.replaced_packs.lock().unwrap().is_reject_all(pack_key)
+    }
+
+    fn has_reject_all_replaced_packs(&self) -> bool {
+        self.replaced_packs.lock().unwrap().has_reject_all()
+    }
+
+    /// Whether `pack_key` is a recovered `.up` pack still awaiting reconciliation or manifest
+    /// publication (board 16140, review 620 #3910).
+    pub(crate) fn is_pending_reconcile(&self, pack_key: &str) -> bool {
+        self.pending_reconcile_packs.lock().unwrap().contains(pack_key)
+    }
+
+    /// Current monotonic pack-state generation: capture BEFORE starting a live bucket read so
+    /// [`Self::replace_pack_entries_if_current`], [`Self::retire_pack_if_current`], and
+    /// [`Self::confirm_reconciled_pack_if_current`] can detect and reject results superseded by a
+    /// newer quarantine, replacement, or pack retirement — even after that quarantine has already
+    /// resolved (review 645 #4048, board 16235 / review 648 #4054, board 16236 / review 648
+    /// #4055).
+    pub(crate) fn quarantine_gen(&self) -> u64 {
+        self.conflict_quarantined_packs.lock().unwrap().next_gen
+    }
+
+    /// Whether `pack_key` is currently quarantined due to a manifest fingerprint conflict whose live
+    /// bucket verification has not yet succeeded (board 16174, review 630 #3992).
+    pub(crate) fn is_conflict_quarantined(&self, pack_key: &str) -> bool {
+        self.conflict_quarantined_packs.lock().unwrap().keys.contains_key(pack_key)
+    }
+
+    /// Snapshot of all pack keys currently in `conflict_quarantined_packs` so discovery retries
+    /// reconcile them independently of day digests or deleted manifests (review 641 #4033).
+    pub(crate) fn conflict_quarantined_snapshot(&self) -> Vec<Arc<str>> {
+        self.conflict_quarantined_packs.lock().unwrap().keys.keys().cloned().collect()
+    }
+
+    /// Atomically validates `pack_key`'s live fingerprint/quarantine/replacement state under the
+    /// standard lock order and learns every accepted `(sha, stored)` entry of `table` in bounded
+    /// batches (`LEARN_BATCH`), pinning `fp` on `DigestIndex` without buffering a full second copy
+    /// of large tables under global locks (board 16219, review 702 #4359, review 705 #4376/#4380).
+    pub(crate) fn learn_table(
+        &self,
+        pack_key: &Arc<str>,
+        table: format::Table,
+        fp: [u8; 32],
+    ) -> LearnOutcome {
+        const LEARN_BATCH: usize = 512;
+        if table.entries.is_empty() {
+            let index = self.index.lock().unwrap();
+            let _retired = self.retired.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            let replaced_packs = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.contains_key(pack_key.as_ref()) {
+                return LearnOutcome::Conflict;
+            }
+            if retired_packs.peek(pack_key).is_some() || pending_reconcile.contains(pack_key) {
+                return LearnOutcome::Applied;
+            }
+            if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
+                || replaced_packs.is_reject_all(pack_key.as_ref())
+                || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
+                || self.uploads.has_waiting_mismatch(pack_key.as_ref(), &table.entries)
+            {
+                return LearnOutcome::Conflict;
+            }
+            return LearnOutcome::Applied;
+        }
+        let mut batch: Vec<(Digest, Remote)> =
+            Vec::with_capacity(table.entries.len().min(LEARN_BATCH));
+        let mut start_pack_gen: Option<u64> = None;
+        for chunk in table.entries.chunks(LEARN_BATCH) {
+            {
+                let mut index = self.index.lock().unwrap();
+                let retired = self.retired.lock().unwrap();
+                let retired_packs = self.retired_packs.lock().unwrap();
+                let replaced_packs = self.replaced_packs.lock().unwrap();
+                let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+                let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+                if quarantined.keys.contains_key(pack_key.as_ref()) {
+                    return LearnOutcome::Conflict;
+                }
+                if retired_packs.peek(pack_key).is_some() || pending_reconcile.contains(pack_key) {
+                    return LearnOutcome::Applied;
+                }
+                match start_pack_gen {
+                    None => {
+                        if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
+                            || replaced_packs.is_reject_all(pack_key.as_ref())
+                            || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
+                            || self.uploads.has_waiting_mismatch(pack_key.as_ref(), &table.entries)
+                        {
+                            return LearnOutcome::Conflict;
+                        }
+                        start_pack_gen = Some(quarantined.pack_gen(pack_key.as_ref()));
+                    }
+                    Some(seen_gen) => {
+                        if quarantined.pack_gen(pack_key.as_ref()) != seen_gen
+                            || index.pack_fingerprint(pack_key.as_ref()).is_some_and(|p| p != fp)
+                        {
+                            return LearnOutcome::Conflict;
+                        }
+                    }
+                }
+                for &(sha, stored) in chunk {
+                    let remote = Remote { key: Arc::clone(pack_key), stored };
+                    if retired.peek(&(sha, remote.clone())).is_some()
+                        || replaced_packs.rejects(sha, &remote)
+                    {
+                        continue;
+                    }
+                    let mut accepted = false;
+                    index.update(sha, |entry| {
+                        if entry.is_retired_coord(&remote)
+                            || !entry.sized(remote.stored.raw_len, &retired_packs)
+                        {
+                            return;
+                        }
+                        if entry.hinted.as_ref() == Some(&remote) {
+                            entry.hinted = None;
+                        }
+                        entry.remote = Some(remote.clone());
+                        accepted = true;
+                    });
+                    if accepted {
+                        batch.push((Digest { sha, size: stored.raw_len }, remote));
+                    }
+                }
+                index.set_pack_fingerprint(pack_key, fp);
+            }
+            for (digest, remote) in batch.drain(..) {
+                self.refresher.note_bucket_digest(digest);
+                self.refresher.capture_discovered(digest, &remote);
+            }
+        }
+        LearnOutcome::Applied
+    }
+
+    /// Whether `self.index` currently holds a conflicting fingerprint or coordinate for `pack_key`
+    /// relative to `(fp, table)` — catching a first manifest/pack conflict (including delayed
+    /// stale superset manifests) even after `known.packs` has evicted `pack_key`'s fingerprint
+    /// (board 16219, review 702 #4359/#4360, review 705 #4381).
+    pub(crate) fn pack_table_conflicts(
+        &self,
+        pack_key: &str,
+        fp: [u8; 32],
+        table: &format::Table,
+    ) -> bool {
+        self.index.lock().unwrap().pack_table_conflicts_locked(pack_key, fp, table)
+            || self.uploads.has_waiting_mismatch(pack_key, &table.entries)
+    }
+
+    /// Atomically clears `pack_key` from `pending_reconcile_packs` and confirms all verified
+    /// `table.entries` into `index` and waiting uploads under strict `index -> retired ->
+    /// retired_packs -> replaced_packs -> pending_reconcile_packs -> conflict_quarantined_packs ->
+    /// progress` lock order (board 16236, review 648 #4055).
+    ///
+    /// - Returns `false` without mutating state if an active conflict quarantine is held on
+    ///   `pack_key` or if any quarantine, replacement, or pack retirement advanced
+    ///   `conflict_quarantined_packs.next_gen` past `seen_gen`.
+    /// - If `pack_key` was previously whole-pack retired in `retired_packs` OR disagrees with an
+    ///   obsolete `Exact` allowlist in `replaced_packs`, reconciles `table` as a live replacement
+    ///   in the same generation-fenced commit — stripping stale siblings before lifting the
+    ///   whole-pack retirement mask and updating the obsolete allowlist so `Flush` never stalls
+    ///   (review 656 #4143, #4144).
+    /// - If `replaced_packs` holds a compact `RejectAll` marker for `pack_key` (and `pack_key` was
+    ///   not whole-pack retired), clears `pending_reconcile_packs` and updates the Bloom filter
+    ///   while keeping `RejectAll`'s restrictions on indexing and waiting outputs (review 652
+    ///   #4077).
+    /// - Never clears per-coordinate payload-corruption retirements (`retired` / `entry.retired`),
+    ///   because a suffix match verifies table metadata only and not blob payloads (review 652
+    ///   #4079).
+    pub(crate) fn confirm_reconciled_pack_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        table: &format::Table,
+        seen_gen: u64,
+    ) -> bool {
+        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
+        let reject_all = {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let mut replaced = self.replaced_packs.lock().unwrap();
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.contains_key(pack_key.as_ref())
+                || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+            {
+                return false;
+            }
+            let was_retired_pack = retired_packs.peek(pack_key).is_some();
+            let replaced_reject_all = replaced.is_reject_all(pack_key.as_ref());
+            let replaced_disagrees =
+                !replaced_reject_all && replaced.differs_from_exact(pack_key.as_ref(), table);
+            if was_retired_pack || replaced_disagrees {
+                !self.apply_replacement_locked(
+                    pack_key,
+                    table,
+                    true,
+                    &mut index,
+                    &mut retired,
+                    &mut retired_packs,
+                    &mut replaced,
+                    &mut pending,
+                    &mut quarantined,
+                    &mut discovered,
+                )
+            } else if replaced_reject_all {
+                pending.remove(pack_key.as_ref());
+                Self::clear_replaced_retirements_locked(
+                    pack_key,
+                    &table.entries,
+                    &mut index,
+                    &mut retired,
+                );
+                // Advance this pack's fence epoch so delayed 404/corrupt GETs from before this
+                // live reconciliation cannot retire the restored pack (review 678 #4261).
+                quarantined.bump_pack(pack_key);
+                true
+            } else {
+                pending.remove(pack_key.as_ref());
+                // Advance this pack's fence epoch under the locks so delayed 404/corrupt GETs
+                // cannot undo this verified confirmation (review 678 #4261).
+                quarantined.bump_pack(pack_key);
+                discovered.reserve(table.entries.len());
+                for &(sha, stored) in &table.entries {
+                    let remote = Remote { key: Arc::clone(pack_key), stored };
+                    if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::PayloadCorrupt) {
+                        continue;
+                    }
+                    let mut accepted = false;
+                    index.update(sha, |entry| {
+                        if entry.is_retired_corrupt(&remote)
+                            || !entry.sized(stored.raw_len, &retired_packs)
+                        {
+                            return;
+                        }
+                        entry.clear_replaced_retirement(&remote);
+                        if entry.hinted.as_ref() == Some(&remote) {
+                            entry.hinted = None;
+                        }
+                        entry.remote = Some(remote.clone());
+                        accepted = true;
+                    });
+                    if accepted {
+                        retired.remove(&(sha, remote.clone()));
+                        self.uploads.confirm_output(&sha, &remote);
+                        discovered.push((Digest { sha, size: stored.raw_len }, remote));
+                    }
+                }
+                index.set_pack_fingerprint(pack_key, remote::table_fingerprint(table));
+                false
+            }
+        };
+        if reject_all {
+            for &(sha, stored) in &table.entries {
+                self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
+            }
+        } else {
+            for (digest, remote) in discovered {
+                self.refresher.note_bucket_digest(digest);
+                self.refresher.capture_discovered(digest, &remote);
+            }
+        }
+        true
+    }
+
+    /// Test helper releasing `pack_key` from `pending_reconcile_packs` when no conflict quarantine
+    /// is active on `pack_key`.
+    #[cfg(test)]
+    pub(crate) fn clear_pending_reconcile(&self, pack_key: &str) {
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if !quarantined.keys.contains_key(pack_key) {
+            pending.remove(pack_key);
+        }
     }
 
     /// Whether `pack_key` was retired as a missing (`404 NotFound`) bucket pack (review 563 #3623).
@@ -1243,42 +2069,339 @@ impl Cas {
     /// Records a whole pack key proved absent (`404 NotFound`) in the bucket so a missing pack
     /// with tens of thousands of entries consumes one retirement slot instead of overflowing
     /// `retired`, and strips sibling outputs referencing `pack_key` from pending/waiting actions
-    /// under strict `index -> retired_packs -> progress` lock order (review 563 #3623, review 564
-    /// #3628).
+    /// under strict `index -> retired_packs -> replaced_packs -> pending_reconcile_packs ->
+    /// progress` lock order (review 563 #3623, review 564 #3628).
     pub(crate) fn retire_pack(&self, pack_key: &Arc<str>) {
-        bucket_cell::buggify::probe("cas_retire_pack");
-        let _index = self.index.lock().unwrap();
-        self.retired_packs.lock().unwrap().insert(Arc::clone(pack_key), ());
-        self.uploads.retire_pack(pack_key);
+        let _ = self.retire_pack_if_current(pack_key, u64::MAX);
     }
 
-    /// Whether either bounded retirement cache has evicted an older invalidation, requiring
-    /// conservative bucket revalidation of manifest coordinates recovered after index eviction
-    /// (review 563 #3623).
+    /// Generation-checked variant of [`Self::retire_pack`]: refuses to apply a retirement
+    /// superseded by a newer quarantine, replacement, or retirement after `seen_gen` — even if
+    /// that quarantine has already resolved — and advances `conflict_quarantined_packs.next_gen`
+    /// on commit so any concurrent confirmation or stale read is rejected (review 645 #4048,
+    /// board 16235 / review 648 #4054, board 16236 / review 648 #4055).
+    pub(crate) fn retire_pack_if_current(&self, pack_key: &Arc<str>, seen_gen: u64) -> bool {
+        bucket_cell::buggify::probe("cas_retire_pack");
+        let _index = self.index.lock().unwrap();
+        let mut retired_packs = self.retired_packs.lock().unwrap();
+        let mut replaced_packs = self.replaced_packs.lock().unwrap();
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+            || quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen)
+        {
+            return false;
+        }
+        retired_packs.insert(Arc::clone(pack_key), ());
+        replaced_packs.remove(pack_key);
+        pending.remove(pack_key.as_ref());
+        quarantined.keys.remove(pack_key.as_ref());
+        quarantined.bump_pack(pack_key);
+        self.uploads.retire_pack(pack_key);
+        true
+    }
+
+    /// Quarantines `pack_key` immediately when a manifest table-fingerprint conflict is observed
+    /// (BEFORE awaiting live bucket verification): atomically inserts `pack_key` into both
+    /// `pending_reconcile_packs` and `conflict_quarantined_packs` with a fresh monotonic
+    /// generation under strict `index -> retired_packs -> replaced_packs ->
+    /// pending_reconcile_packs -> conflict_quarantined_packs -> progress` lock order, strips
+    /// cached `entry.remote` and `entry.hinted` coordinates pointing at `pack_key` (without
+    /// permanently inserting them into `retired`), and strips queued/waiting action outputs
+    /// referencing `pack_key` (board 16174, review 626 #3957, review 645 #4047/#4048).
+    pub(crate) fn quarantine_pack(&self, pack_key: &Arc<str>) -> u64 {
+        let mut index = self.index.lock().unwrap();
+        let _retired_packs = self.retired_packs.lock().unwrap();
+        let _replaced_packs = self.replaced_packs.lock().unwrap();
+        let q_gen = {
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let q_gen = quarantined.bump_pack(pack_key);
+            pending.insert(Arc::clone(pack_key));
+            quarantined.keys.insert(Arc::clone(pack_key), q_gen);
+            q_gen
+        };
+        let affected = index.shas_for_pack(pack_key);
+        for sha in affected {
+            index.edit(&sha, |entry| {
+                entry.remote.take_if(|r| r.key == *pack_key);
+                entry.hinted.take_if(|r| r.key == *pack_key);
+            });
+        }
+        self.uploads.retire_pack(pack_key);
+        q_gen
+    }
+
+    /// Invalidates cached remote or hinted coordinates pointing at `pack_key` whose `(sha, stored)`
+    /// does not appear in `replacement`, records the replacement's allowed coordinate set (or a
+    /// compact `RejectAll` marker when `replacement` exceeds the exact-entry budget) in
+    /// `replaced_packs` so cleared hints or evicted digests from stale manifests/action wrappers
+    /// can never be re-learned, and keeps `pack_key` unblacklisted so `replacement` stays
+    /// discoverable (board 16140, review 615 #3863, review 620 #3911, review 622 #3922, board
+    /// 16175 / review 626 #3958). Does NOT clear a whole-pack retirement in `retired_packs`; only
+    /// generation-checked live bucket pack reads ([`Self::replace_pack_entries_if_current`]) have
+    /// authority to un-retire a pack (review 652 #4080).
+    #[cfg(test)]
+    pub(crate) fn replace_pack_entries(&self, pack_key: &Arc<str>, replacement: &format::Table) {
+        let _ = self.replace_pack_entries_inner(pack_key, replacement, u64::MAX, false);
+    }
+
+    /// Manifest-driven variant of [`Self::replace_pack_entries`]: atomically checks that
+    /// `pack_key` is neither actively conflict-quarantined nor already whole-pack retired before
+    /// clearing `pending_reconcile_packs` and installing `replacement` (review 652 #4080).
+    fn replace_pack_entries_from_manifest(&self, pack_key: &Arc<str>, replacement: &format::Table) {
+        let _ = self.replace_pack_entries_inner(pack_key, replacement, u64::MAX, false);
+    }
+
+    /// Generation-checked variant of [`Self::replace_pack_entries`] for live bucket pack suffix
+    /// reads: if any quarantine, replacement, or pack retirement advanced
+    /// `conflict_quarantined_packs.next_gen` past `seen_gen` (even after a newer quarantine
+    /// already resolved), leaves current state intact without installing `replacement` and returns
+    /// `false` (review 645 #4048, board 16235 / review 648 #4054).
+    pub(crate) fn replace_pack_entries_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        replacement: &format::Table,
+        seen_gen: u64,
+    ) -> bool {
+        self.replace_pack_entries_inner(pack_key, replacement, seen_gen, true)
+    }
+
+    fn replace_pack_entries_inner(
+        &self,
+        pack_key: &Arc<str>,
+        replacement: &format::Table,
+        seen_gen: u64,
+        live_pack_verified: bool,
+    ) -> bool {
+        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
+        let installed_exact = {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let mut replaced = self.replaced_packs.lock().unwrap();
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if live_pack_verified {
+                if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+                    || quarantined
+                        .keys
+                        .get(pack_key.as_ref())
+                        .is_some_and(|&q_gen| q_gen > seen_gen)
+                {
+                    return false;
+                }
+            } else {
+                // An unverified manifest must never clear an active conflict quarantine or undo a
+                // whole-pack retirement recorded by a 404 (review 652 #4080).
+                if quarantined.keys.contains_key(pack_key.as_ref()) {
+                    return false;
+                }
+                if retired_packs.peek(pack_key).is_some() {
+                    pending.remove(pack_key.as_ref());
+                    return false;
+                }
+            }
+            self.apply_replacement_locked(
+                pack_key,
+                replacement,
+                live_pack_verified,
+                &mut index,
+                &mut retired,
+                &mut retired_packs,
+                &mut replaced,
+                &mut pending,
+                &mut quarantined,
+                &mut discovered,
+            )
+        };
+        if installed_exact {
+            for (digest, remote) in discovered {
+                self.refresher.note_bucket_digest(digest);
+                self.refresher.capture_discovered(digest, &remote);
+            }
+        } else {
+            // Keep the Bloom filter aware of valid blobs in a large `RejectAll` replacement pack
+            // so `GetBlob` can still recover them from the live pack suffix via `lookup_evicted`
+            // without trusting stale manifests/wrappers (review 623 #3929).
+            for &(sha, stored) in &replacement.entries {
+                self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_replacement_locked(
+        &self,
+        pack_key: &Arc<str>,
+        replacement: &format::Table,
+        live_pack_verified: bool,
+        index: &mut DigestIndex,
+        retired: &mut Bounded<(Sha, Remote), RetireReason>,
+        retired_packs: &mut Bounded<Arc<str>, ()>,
+        replaced: &mut ReplacedPacks,
+        pending: &mut HashSet<Arc<str>>,
+        quarantined: &mut ConflictQuarantine,
+        discovered: &mut Vec<(Digest, Remote)>,
+    ) -> bool {
+        let installed_exact = replaced.insert(Arc::clone(pack_key), replacement);
+        if live_pack_verified {
+            retired_packs.remove(pack_key);
+            quarantined.keys.remove(pack_key.as_ref());
+        }
+        pending.remove(pack_key.as_ref());
+        quarantined.bump_pack(pack_key);
+        let stale_shas = index.shas_for_pack(pack_key);
+        for sha in stale_shas {
+            index.edit(&sha, |entry| {
+                if let Some(old) =
+                    entry.remote.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
+                {
+                    // Record membership invalidation as `RetireReason::Replaced` (never downgrading a
+                    // `PayloadCorrupt` record) when `installed_exact` proved `(sha, old)` absent from
+                    // `replacement`: stale manifests stay blocked even if `replaced_packs` evicts
+                    // `pack_key`, while a later live verified pack restoring `(sha, old)` can
+                    // supersede it (board 16175 / review 626 #3958, review 661 #4157).
+                    if installed_exact {
+                        if !entry.is_retired_corrupt(&old)
+                            && retired.peek(&(sha, old.clone()))
+                                != Some(&RetireReason::PayloadCorrupt)
+                        {
+                            retired.insert((sha, old.clone()), RetireReason::Replaced);
+                        }
+                        entry.retire_coord(old, RetireReason::Replaced);
+                    }
+                }
+                if let Some(old_hint) =
+                    entry.hinted.take_if(|r| r.key == *pack_key && replaced.rejects(sha, r))
+                {
+                    if installed_exact
+                        && !entry.is_retired_corrupt(&old_hint)
+                        && retired.peek(&(sha, old_hint.clone()))
+                            != Some(&RetireReason::PayloadCorrupt)
+                    {
+                        retired.insert((sha, old_hint), RetireReason::Replaced);
+                    }
+                }
+            });
+        }
+        self.uploads.retire_pack(pack_key);
+        if installed_exact {
+            discovered.reserve(replacement.entries.len());
+            for &(sha, stored) in &replacement.entries {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                match retired.peek(&(sha, remote.clone())).copied() {
+                    Some(RetireReason::PayloadCorrupt) => continue,
+                    Some(RetireReason::Replaced) if !live_pack_verified => continue,
+                    Some(RetireReason::Replaced) | None => {}
+                }
+                let mut accepted = false;
+                index.update(sha, |entry| {
+                    if !entry.sized(remote.stored.raw_len, retired_packs) {
+                        return;
+                    }
+                    if live_pack_verified {
+                        if entry.is_retired_corrupt(&remote) {
+                            return;
+                        }
+                        entry.clear_replaced_retirement(&remote);
+                    } else if entry.is_retired_coord(&remote) {
+                        return;
+                    }
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                    accepted = true;
+                });
+                if accepted {
+                    if live_pack_verified {
+                        retired.remove(&(sha, remote.clone()));
+                    }
+                    discovered.push((Digest { sha, size: stored.raw_len }, remote.clone()));
+                    self.uploads.confirm_output(&sha, &remote);
+                }
+            }
+            index.set_pack_fingerprint(pack_key, remote::table_fingerprint(replacement));
+        } else if live_pack_verified {
+            // A generation-checked verified `RejectAll` table cannot populate `index` (keeping
+            // unverified metadata blocked), but must clear earlier `RetireReason::Replaced`
+            // entries for coordinates restored in the live pack so `lookup_evicted` Phase 2
+            // (`is_retired_pack_direct`) can recover them while preserving `PayloadCorrupt`
+            // (board 16272, review 669 #4204).
+            Self::clear_replaced_retirements_locked(pack_key, &replacement.entries, index, retired);
+        }
+        installed_exact
+    }
+
+    /// Clears `RetireReason::Replaced` markers in `retired` and `index` for coordinates verified
+    /// present in a live `RejectAll` pack table, while never clearing `RetireReason::PayloadCorrupt`
+    /// or indexing coordinates into `entry.remote` (board 16272, review 669 #4204).
+    fn clear_replaced_retirements_locked(
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        index: &mut DigestIndex,
+        retired: &mut Bounded<(Sha, Remote), RetireReason>,
+    ) {
+        for &(sha, stored) in entries {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::PayloadCorrupt) {
+                continue;
+            }
+            let mut skipped_corrupt = false;
+            index.edit(&sha, |entry| {
+                if entry.is_retired_corrupt(&remote) {
+                    skipped_corrupt = true;
+                    return;
+                }
+                entry.clear_replaced_retirement(&remote);
+            });
+            if skipped_corrupt {
+                continue;
+            }
+            if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::Replaced) {
+                retired.remove(&(sha, remote));
+            }
+        }
+    }
+
+    pub(crate) fn forget_local_pack(&self, pack: &Arc<store::Pack>) {
+        self.forget_local(std::slice::from_ref(pack));
+    }
+
+    /// Whether any bounded retirement/replacement cache has evicted an older invalidation,
+    /// requiring conservative bucket revalidation of manifest coordinates recovered after index
+    /// eviction (review 563 #3623, board 16140 / review 620 #3911).
     fn retirement_overflowed(&self) -> bool {
         self.retired.lock().unwrap().evictions() > 0
             || self.retired_packs.lock().unwrap().evictions() > 0
+            || self.replaced_packs.lock().unwrap().evictions() > 0
     }
 
     /// Notes that the blob `sha` is in the bucket at `remote`, as the bucket says: a manifest, a
     /// pack's table, an action's wrapper. Not a place a read found it isn't at since (review 509
     /// finding 3224, review 562 #3607), nor one of a length other than what this host knows
-    /// (finding 3225).
+    /// (finding 3225), nor a stale coordinate of a replaced pack or a pending recovered `.up` pack
+    /// (board 16140, review 620 #3910/#3911).
     pub(crate) fn learn_remote(&self, sha: Sha, remote: Remote) {
         let digest = Digest { sha, size: remote.stored.raw_len };
-        self.refresher.note_bucket_digest(digest);
         let mut accepted = false;
         {
             let mut index = self.index.lock().unwrap();
             let retired = self.retired.lock().unwrap();
             let retired_packs = self.retired_packs.lock().unwrap();
+            let replaced_packs = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
             if retired.peek(&(sha, remote.clone())).is_some()
                 || retired_packs.peek(&remote.key).is_some()
+                || replaced_packs.rejects(sha, &remote)
+                || pending_reconcile.contains(&remote.key)
             {
                 return;
             }
             index.update(sha, |entry| {
-                if entry.retired.as_ref() == Some(&remote)
+                if entry.is_retired_coord(&remote)
                     || !entry.sized(remote.stored.raw_len, &retired_packs)
                 {
                     return;
@@ -1290,27 +2413,248 @@ impl Cas {
                 accepted = true;
             });
         }
-        // Only capture accepted (non-retired, length-valid) coordinates into `evicted_progress`
-        // so rejected stale refresh metadata can never overwrite a live captured coordinate
-        // (review 567 #3646).
         if accepted {
+            self.refresher.note_bucket_digest(digest);
+            // Only capture accepted (non-retired, length-valid) coordinates into `evicted_progress`
+            // so rejected stale refresh metadata can never overwrite a live captured coordinate
+            // (review 567 #3646).
             self.refresher.capture_discovered(digest, &remote);
         }
+    }
+
+    /// Captures the global mutation generation BEFORE `put_pack` begins so a concurrent post-PUT
+    /// 404, corruption retirement, quarantine, or replacement cannot be silently erased by delayed
+    /// upload confirmation, while unrelated uploads evicting older map entries (`<= started_gen`)
+    /// never trigger spurious retries (review 685 #4304, review 688 #4313, board 16309).
+    pub(crate) fn pack_upload_fence(&self) -> UploadFence {
+        UploadFence { started_gen: self.quarantine_gen() }
+    }
+
+    /// Read-only pre-check of [`UploadFence`] used inside `upload()` after `put_pack` (and any
+    /// inline manifest write) to detect intervening retirements or replacements immediately before
+    /// returning to the uploader loop (board 16309).
+    pub(crate) fn check_upload_fence(
+        &self,
+        pack_key: &str,
+        entries: &[(Sha, format::Stored)],
+        fence: UploadFence,
+    ) -> ConfirmUpload {
+        let key: Arc<str> = Arc::from(pack_key);
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        Self::upload_fence_status(&replaced, &pending_reconcile, &quarantined, &key, entries, fence)
+    }
+
+    fn upload_fence_status(
+        replaced: &ReplacedPacks,
+        pending_reconcile: &HashSet<Arc<str>>,
+        quarantined: &ConflictQuarantine,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        fence: UploadFence,
+    ) -> ConfirmUpload {
+        if replaced.is_reject_all(pack_key)
+            || entries.iter().any(|&(sha, stored)| {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                replaced.rejects(sha, &remote)
+            })
+        {
+            return ConfirmUpload::Repack;
+        }
+        if pending_reconcile.contains(pack_key.as_ref())
+            || quarantined.keys.contains_key(pack_key.as_ref())
+            || quarantined.pack_gen(pack_key) > fence.started_gen
+        {
+            return ConfirmUpload::Retry;
+        }
+        for &(sha, stored) in entries {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            if quarantined.coord_gen(sha, &remote) > fence.started_gen {
+                return ConfirmUpload::Retry;
+            }
+        }
+        ConfirmUpload::Confirmed(fence.started_gen)
+    }
+
+    /// Atomically publishes every entry of a pack this host just uploaded to the bucket under one
+    /// lock acquisition and a single pack-epoch bump (`quarantined.bump_pack`), fenced against
+    /// `fence` captured before `put_pack`, and performs the in-memory `store.mark_manifested` (for
+    /// inline-manifested packs) or `store.in_bucket` transition BEFORE releasing the metadata locks
+    /// so no post-confirm 404 can race between confirmation and marking the pack evictable (review
+    /// 680 #4290, review 683 #4302, review 685 #4304, review 688 #4311/#4313, board 16309).
+    pub(crate) fn try_confirm_uploaded_pack(
+        &self,
+        pack_key: &Arc<str>,
+        pack: Option<&Arc<store::Pack>>,
+        entries: &[(Sha, format::Stored)],
+        fence: UploadFence,
+        manifested: bool,
+    ) -> ConfirmUpload {
+        let confirmed_gen = {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            let status = Self::upload_fence_status(
+                &replaced,
+                &pending_reconcile,
+                &quarantined,
+                pack_key,
+                entries,
+                fence,
+            );
+            if !matches!(status, ConfirmUpload::Confirmed(_)) {
+                return status;
+            }
+            retired_packs.remove(pack_key);
+            let confirmed_gen = quarantined.bump_pack(pack_key);
+            for &(sha, stored) in entries {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                retired.remove(&(sha, remote.clone()));
+                index.update(sha, |entry| {
+                    if entry.is_retired_coord(&remote) {
+                        entry.retired = None;
+                    }
+                    entry.size = stored.raw_len;
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                });
+                self.uploads.confirm_output(&sha, &remote);
+            }
+            index.set_pack_fingerprint(pack_key, remote::table_fingerprint_entries(entries));
+            if let Some(pack) = pack {
+                if manifested {
+                    self.store.mark_manifested(pack);
+                } else {
+                    self.store.in_bucket(pack);
+                }
+            }
+            confirmed_gen
+        };
+        for &(sha, stored) in entries {
+            let digest = Digest { sha, size: stored.raw_len };
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            self.refresher.note_bucket_digest(digest);
+            self.refresher.capture_discovered(digest, &remote);
+        }
+        ConfirmUpload::Confirmed(confirmed_gen)
+    }
+
+    /// Checks whether a previously confirmed `LocalUpload` pack is still unretired and unreplaced
+    /// at `confirmed_gen` before listing it in a batched manifest (review 688 #4311).
+    pub(crate) fn check_local_upload_current(
+        &self,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        confirmed_gen: u64,
+    ) -> ConfirmUpload {
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        Self::local_upload_manifest_status(
+            &retired_packs,
+            &replaced,
+            &pending_reconcile,
+            &quarantined,
+            pack_key,
+            entries,
+            confirmed_gen,
+        )
+    }
+
+    /// Atomically marks a batched-manifested `LocalUpload` pack evictable in memory under the CAS
+    /// metadata locks ONLY if no 404, corruption retirement, quarantine, or replacement occurred
+    /// since `confirmed_gen` (review 688 #4311). If a conflict occurred, leaves the local `.pack`
+    /// file non-evictable so the caller re-uploads or repacks it.
+    pub(crate) fn try_manifest_uploaded_pack(
+        &self,
+        pack_key: &Arc<str>,
+        pack: &Arc<store::Pack>,
+        entries: &[(Sha, format::Stored)],
+        confirmed_gen: u64,
+    ) -> ConfirmUpload {
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        let status = Self::local_upload_manifest_status(
+            &retired_packs,
+            &replaced,
+            &pending_reconcile,
+            &quarantined,
+            pack_key,
+            entries,
+            confirmed_gen,
+        );
+        if matches!(status, ConfirmUpload::Confirmed(_)) {
+            self.store.mark_manifested(pack);
+        }
+        status
+    }
+
+    fn local_upload_manifest_status(
+        retired_packs: &Bounded<Arc<str>, ()>,
+        replaced: &ReplacedPacks,
+        pending_reconcile: &HashSet<Arc<str>>,
+        quarantined: &ConflictQuarantine,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        confirmed_gen: u64,
+    ) -> ConfirmUpload {
+        if replaced.is_reject_all(pack_key)
+            || entries.iter().any(|&(sha, stored)| {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                replaced.rejects(sha, &remote)
+            })
+        {
+            return ConfirmUpload::Repack;
+        }
+        if retired_packs.peek(pack_key).is_some()
+            || pending_reconcile.contains(pack_key.as_ref())
+            || quarantined.keys.contains_key(pack_key.as_ref())
+            || quarantined.pack_gen(pack_key) > confirmed_gen
+        {
+            return ConfirmUpload::Retry;
+        }
+        for &(sha, stored) in entries {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            if quarantined.coord_gen(sha, &remote) > confirmed_gen {
+                return ConfirmUpload::Retry;
+            }
+        }
+        ConfirmUpload::Confirmed(confirmed_gen)
     }
 
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
     /// this host's upload of it, says, and directly attaches it to any queued/pending action
     /// output waiting on `sha` so small `index_entries` cannot lose post-admission uploads
-    /// (review 563 #3620).
+    /// (review 563 #3620). Never promotes a key still in `pending_reconcile_packs` or overrides a
+    /// `replaced_packs` invalidation so delayed range reads from a pre-replacement generation
+    /// cannot restore stale coordinates or erase the replacement allowlist (board 16140, review
+    /// 622 #3921).
+    #[cfg(test)]
     pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
         let digest = Digest { sha, size: remote.stored.raw_len };
-        self.refresher.note_bucket_digest(digest);
         {
             let mut index = self.index.lock().unwrap();
-            self.retired.lock().unwrap().remove(&(sha, remote.clone()));
-            self.retired_packs.lock().unwrap().remove(&remote.key);
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if replaced.rejects(sha, &remote) || pending_reconcile.contains(&remote.key) {
+                return;
+            }
+            retired.remove(&(sha, remote.clone()));
+            retired_packs.remove(&remote.key);
             index.update(sha, |entry| {
-                if entry.retired.as_ref() == Some(&remote) {
+                if entry.is_retired_coord(&remote) {
                     entry.retired = None;
                 }
                 entry.size = remote.stored.raw_len;
@@ -1319,14 +2663,18 @@ impl Cas {
                 }
                 entry.remote = Some(remote.clone());
             });
+            // Advance this pack's fence epoch so a delayed 404 from before this upload completed
+            // cannot retire the newly uploaded pack (review 680 #4290).
+            quarantined.bump_pack(&remote.key);
             self.uploads.confirm_output(&sha, &remote);
         }
+        self.refresher.note_bucket_digest(digest);
         self.refresher.capture_discovered(digest, &remote);
     }
 
     /// Attaches a manifest/pack-recovered bucket coordinate to any queued action waiting on `sha`
     /// unless `(sha, remote)` is retired, under strict `index -> retired -> retired_packs ->
-    /// progress` lock order (review 563 #3620).
+    /// replaced_packs -> pending_reconcile_packs -> progress` lock order (review 563 #3620).
     pub(crate) fn attach_waiting_output(&self, sha: Sha, remote: Remote) {
         let _index = self.index.lock().unwrap();
         if self.is_retired(&sha, &remote) {
@@ -1340,8 +2688,12 @@ impl Cas {
         let mut index = self.index.lock().unwrap();
         let retired = self.retired.lock().unwrap();
         let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
         if retired.peek(&(sha, remote.clone())).is_some()
             || retired_packs.peek(&remote.key).is_some()
+            || replaced_packs.rejects(sha, &remote)
+            || pending_reconcile.contains(&remote.key)
         {
             return;
         }
@@ -1352,33 +2704,178 @@ impl Cas {
         });
     }
 
-    /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
-    /// (review 501 finding 3162); noted so in both `index` and `retired` so that eviction cannot
-    /// resurrect it from old manifests (review 509 finding 3224, review 562 #3607).
-    pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
+    /// Generation-checked variant of [`Self::confirm_remote`] for ordinary bucket range GETs
+    /// (board 16259, review 652 #4081): refuses to mutate metadata if `remote.key` is currently
+    /// conflict-quarantined, if any quarantine/replacement/retirement advanced
+    /// `conflict_quarantined_packs.next_gen` past `seen_gen`, or if `remote.key` is already
+    /// whole-pack retired in `retired_packs` (a single-blob GET must never unmask stale sibling
+    /// entries). Returns whether metadata was updated; callers may still return already-verified
+    /// payload bytes to the requesting reader.
+    pub(crate) fn confirm_remote_if_current(
+        &self,
+        sha: Sha,
+        remote: Remote,
+        seen_gen: u64,
+    ) -> ConfirmOutcome {
+        let digest = Digest { sha, size: remote.stored.raw_len };
+        let outcome = {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.contains_key(remote.key.as_ref())
+                || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
+                || quarantined.coord_gen(sha, &remote) > seen_gen
+                || retired_packs.peek(&remote.key).is_some()
+                || pending_reconcile.contains(&remote.key)
+            {
+                ConfirmOutcome { confirmed: false, verified_direct: false }
+            } else if replaced.rejects(sha, &remote) {
+                // `RejectAll` packs cannot be indexed or promoted from unverified hints, but a
+                // live-suffix-discovered coordinate whose payload just passed SHA-256 at the
+                // current generation (and is not coordinate-retired) stays valid for direct
+                // verification (review 680 #4288).
+                let verified_direct = !replaced.rejects_direct(sha, &remote)
+                    && retired.peek(&(sha, remote.clone())).is_none()
+                    && !index.peek(&sha).is_some_and(|entry| entry.is_retired_coord(&remote));
+                ConfirmOutcome { confirmed: false, verified_direct }
+            } else {
+                let mut cleared_retirement = retired.remove(&(sha, remote.clone())).is_some();
+                index.update(sha, |entry| {
+                    if entry.is_retired_coord(&remote) {
+                        entry.retired = None;
+                        cleared_retirement = true;
+                    }
+                    entry.size = remote.stored.raw_len;
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                });
+                if cleared_retirement {
+                    // Advance this coordinate's fence epoch on a positive state transition
+                    // clearing a prior retirement so a delayed earlier corrupt/416 read cannot
+                    // undo this newer revalidation, without bumping on repeated reads of an
+                    // unchanged live coordinate (review 680 #4290).
+                    quarantined.bump_coord(sha, &remote);
+                }
+                self.uploads.confirm_output(&sha, &remote);
+                ConfirmOutcome { confirmed: true, verified_direct: true }
+            }
+        };
+        if outcome.confirmed {
+            self.refresher.note_bucket_digest(digest);
+            self.refresher.capture_discovered(digest, &remote);
+        }
+        outcome
+    }
+
+    /// Generation-checked whole-pack + coordinate retirement for ordinary bucket range GET 404s
+    /// (board 16259, review 652 #4081): refuses to retire a newer replacement or actively
+    /// quarantined pack if `conflict_quarantined_packs.next_gen` advanced past `seen_gen`, and
+    /// advances `next_gen` on commit so older in-flight GETs cannot undo the retirement.
+    pub(crate) fn retire_pack_and_coord_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        sha: &Sha,
+        remote: &Remote,
+        seen_gen: u64,
+    ) -> bool {
+        bucket_cell::buggify::probe("cas_retire_pack");
         let mut index = self.index.lock().unwrap();
-        if let Some(entry) = index.map.peek_mut(sha) {
+        let mut retired = self.retired.lock().unwrap();
+        let mut retired_packs = self.retired_packs.lock().unwrap();
+        let mut replaced_packs = self.replaced_packs.lock().unwrap();
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.keys.contains_key(pack_key.as_ref())
+            || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+        {
+            return false;
+        }
+        index.edit(sha, |entry| {
             if entry.remote.as_ref() == Some(remote) {
                 entry.remote = None;
             }
             if entry.hinted.as_ref() == Some(remote) {
                 entry.hinted = None;
             }
-            entry.retired = Some(remote.clone());
+            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
+        });
+        retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
+        retired_packs.insert(Arc::clone(pack_key), ());
+        replaced_packs.remove(pack_key);
+        pending.remove(pack_key.as_ref());
+        quarantined.bump_pack(pack_key);
+        self.uploads.retire_pack(pack_key);
+        self.uploads.retire(sha, remote);
+        true
+    }
+
+    /// Generation-checked per-coordinate payload retirement for ordinary bucket range GET 416 /
+    /// corruption failures (board 16259, review 652 #4081): refuses to mark a coordinate corrupt
+    /// if `remote.key` is quarantined or either the pack or this specific coordinate was
+    /// superseded after `seen_gen`, and advances ONLY this coordinate's epoch so sibling
+    /// coordinates or a concurrent whole-pack 404 in the same pack are never masked (review 680
+    /// #4289).
+    pub(crate) fn retire_if_current(&self, sha: &Sha, remote: &Remote, seen_gen: u64) -> bool {
+        let mut index = self.index.lock().unwrap();
+        let mut retired = self.retired.lock().unwrap();
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.keys.contains_key(remote.key.as_ref())
+            || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
+            || quarantined.coord_gen(*sha, remote) > seen_gen
+        {
+            return false;
         }
-        self.retired.lock().unwrap().insert((*sha, remote.clone()), ());
+        index.edit(sha, |entry| {
+            if entry.remote.as_ref() == Some(remote) {
+                entry.remote = None;
+            }
+            if entry.hinted.as_ref() == Some(remote) {
+                entry.hinted = None;
+            }
+            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
+        });
+        retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
+        quarantined.bump_coord(*sha, remote);
+        self.uploads.retire(sha, remote);
+        true
+    }
+
+    /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
+    /// (review 501 finding 3162); noted so in both `index` and `retired` so that eviction cannot
+    /// resurrect it from old manifests (review 509 finding 3224, review 562 #3607).
+    #[cfg(test)]
+    pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
+        let mut index = self.index.lock().unwrap();
+        index.edit(sha, |entry| {
+            if entry.remote.as_ref() == Some(remote) {
+                entry.remote = None;
+            }
+            if entry.hinted.as_ref() == Some(remote) {
+                entry.hinted = None;
+            }
+            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
+        });
+        self.retired.lock().unwrap().insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        quarantined.bump_coord(*sha, remote);
         // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
         // waiting / in-flight action admissions happen atomically under strict
-        // `index` -> `retired` -> `progress` lock order (review 527 finding 3395, board 15996).
+        // `index` -> `retired` -> `conflict_quarantined_packs` -> `progress` lock order (review
+        // 527 finding 3395, board 15996, board 16259).
         self.uploads.retire(sha, remote);
     }
 
     /// Forgets that `holder` holds the blob `sha`: it said it doesn't.
     fn forget_holder(&self, sha: &Sha, holder: &str) {
         let mut index = self.index.lock().unwrap();
-        if let Some(entry) = index.map.peek_mut(sha) {
+        index.edit(sha, |entry| {
             entry.holders.retain(|known| **known != *holder);
-        }
+        });
     }
 
     /// Forgets the blobs of `packs`, given back or dropped, as on this host's disk.
@@ -1386,10 +2883,11 @@ impl Cas {
         let mut index = self.index.lock().unwrap();
         for pack in packs {
             for (sha, _) in pack.entries() {
-                let Some(entry) = index.map.peek_mut(&sha) else { continue };
-                if entry.local.is_some_and(|local| local.pack == pack.id) {
-                    entry.local = None;
-                }
+                index.edit(&sha, |entry| {
+                    if entry.local.is_some_and(|local| local.pack == pack.id) {
+                        entry.local = None;
+                    }
+                });
             }
         }
     }
@@ -1404,10 +2902,11 @@ impl Cas {
     fn forget_placed(&self, sha: &Sha, pack: store::PackId, stored: Stored) {
         let mut index = self.index.lock().unwrap();
         self.store.forget_entry(pack, sha, stored);
-        let Some(entry) = index.map.peek_mut(sha) else { return };
-        if entry.local.is_some_and(|local| local.pack == pack && local.stored == stored) {
-            entry.local = None;
-        }
+        index.edit(sha, |entry| {
+            if entry.local.is_some_and(|local| local.pack == pack && local.stored == stored) {
+                entry.local = None;
+            }
+        });
     }
 
     /// Whether this CAS stores its packs on `disk`.
@@ -1442,19 +2941,35 @@ impl Cas {
                     "cladefsd: CAS: manifest for {key} does not match recovered local .up table: \
                      discarding stale local .up pack"
                 );
+                let key_arc: Arc<str> = Arc::from(key);
+                self.replace_pack_entries_from_manifest(&key_arc, remote_table);
                 local_cell::upload::blocking(|| {
                     let _unlink = self.unlink_lock.lock().unwrap();
                     self.store.discard(&pack);
                     self.forget_local(std::slice::from_ref(&pack));
                 });
             } else {
+                let allow_local = {
+                    let retired_packs = self.retired_packs.lock().unwrap();
+                    let mut pending = self.pending_reconcile_packs.lock().unwrap();
+                    let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+                    let is_quarantined = quarantined.keys.contains_key(key);
+                    if !is_quarantined {
+                        pending.remove(key);
+                    }
+                    !is_quarantined && retired_packs.peek(&Arc::<str>::from(key)).is_none()
+                };
                 // File is already named `.up`; `manifested` flips it out of `pending_manifest` into
-                // `evictable` without any filesystem rename.
+                // `evictable` without any filesystem rename, and only now do we index its local
+                // copy (review 622 #3924).
                 let _ = self.store.manifested(&pack);
+                if allow_local {
+                    self.learn_pack(&pack);
+                }
                 self.evict_soon(self.settings.disk_bytes);
             }
             if now_empty {
-                self.up_reconciled.send_replace(true);
+                self.mark_up_reconciled();
             }
         }
     }
@@ -1482,6 +2997,13 @@ impl Cas {
         retire_remote_key: bool,
     ) {
         self.unverified_up.lock().unwrap().remove(key.as_ref());
+        {
+            let mut pending = self.pending_reconcile_packs.lock().unwrap();
+            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if !quarantined.keys.contains_key(key.as_ref()) {
+                pending.remove(key.as_ref());
+            }
+        }
         if retire_remote_key {
             self.retire_pack(key);
         }
@@ -1494,39 +3016,32 @@ impl Cas {
 
     /// Commits one bounded reconciled batch of verified unmanifested legacy `.up` packs: removes
     /// them from `unverified_up` (preserving progress across retries while `pending_manifest`
-    /// keeps their `.up` files pinned on disk until `write_manifests` succeeds), confirms healthy
-    /// local packs' remote coordinates, and queues lightweight pack metadata (never cloning or
-    /// retaining full remote tables in `progress.listed`; board 16051, review 595 #3765/#3766/#3767,
-    /// review 605 #3832, review 612 #3861).
+    /// keeps their `.up` files pinned on disk and `pending_reconcile_packs` keeps them out of
+    /// authoritative remote deduplication until `write_manifests` succeeds), and queues
+    /// lightweight pack metadata (never cloning or retaining full remote tables in
+    /// `progress.listed`; board 16051, review 595 #3765/#3766/#3767, review 605 #3832, review 612
+    /// #3861, board 16140 / review 620 #3910).
     pub(crate) fn enqueue_reconciled_up_batch(
         &self,
-        batch: Vec<(Arc<str>, Arc<store::Pack>, Option<u64>, u64)>,
+        batch: Vec<(Arc<str>, Arc<store::Pack>, (u64, [u8; 32], bool), u64)>,
     ) {
         if batch.is_empty() {
             return;
         }
         {
             let mut unverified = self.unverified_up.lock().unwrap();
-            for (key, pack, remote_size, _) in &batch {
-                if remote_size.is_none() {
-                    pack.mark_verified_in_bucket();
-                }
+            for (key, _, _, _) in &batch {
                 unverified.remove(key.as_ref());
-            }
-        }
-        for (key, pack, remote_size, _) in &batch {
-            if remote_size.is_none() {
-                for (sha, stored) in pack.entries() {
-                    self.confirm_remote(sha, Remote { key: Arc::clone(key), stored });
-                }
             }
         }
         self.uploads.queue_pending_manifests(batch);
     }
 
     /// Marks startup legacy `.up` reconciliation complete once `unverified_up` is empty,
-    /// unblocking `Flush` (board 16051, review 595 #3768).
+    /// unblocking `Flush` and allowing `uploads.manifests` to advance past `0` (board 16051,
+    /// review 595 #3768, review 691 #4321).
     pub(crate) fn mark_up_reconciled(&self) {
+        self.uploads.mark_up_reconciled();
         self.up_reconciled.send_replace(true);
     }
 
@@ -2334,7 +3849,7 @@ impl Cas {
             // review 563 #3621/#3622).
             if discovery_err.is_none()
                 && needs_discovery(&found, &unavailable)
-                && self.index_has_evictions()
+                && (self.index_has_evictions() || self.has_reject_all_replaced_packs())
             {
                 let mut tried: HashSet<(Sha, Remote)> = HashSet::new();
                 for round in 0..MAX_EVICTED_RETRIES {
@@ -2452,7 +3967,9 @@ impl Cas {
         for (at, remote) in reads {
             let digest = wanted[at];
             reading.push(async move {
-                let blob = remote::read(self, &digest, &remote).await;
+                let blob = remote::read(self, &digest, &remote)
+                    .await
+                    .map(|opt| opt.map(|outcome| outcome.bytes));
                 if let Ok(Some(blob)) = &blob {
                     self.cache(&digest, blob);
                 }
@@ -2730,7 +4247,7 @@ impl Cas {
         confirm: bool,
     ) -> Result<(Vec<Digest>, HashMap<Sha, Remote>), Status> {
         let mut recovered_remotes: HashMap<Sha, Remote> = HashMap::new();
-        let known = |index: &mut Bounded<Sha, Entry>,
+        let known = |index: &mut DigestIndex,
                      retired_packs: &Bounded<Arc<str>, ()>,
                      recovered: &mut HashMap<Sha, Remote>,
                      digest: &Digest| {
@@ -2816,7 +4333,8 @@ impl Cas {
                 let digest = Digest { sha: *sha, size: wanted[ats[0]].size };
                 reading.push(async move {
                     let read = remote::read(self, &digest, &remote).await;
-                    matches!(read, Ok(Some(_))).then_some((digest.sha, remote))
+                    matches!(read, Ok(Some(outcome)) if outcome.confirmed)
+                        .then_some((digest.sha, remote))
                 });
             }
             let read_map: HashMap<Sha, Remote> = futures::stream::iter(reading)
@@ -2898,7 +4416,10 @@ impl Cas {
                     });
                 }
             }
-            if !missing.is_empty() && refresh_err.is_none() && self.index_has_evictions() {
+            if !missing.is_empty()
+                && refresh_err.is_none()
+                && (self.index_has_evictions() || self.has_reject_all_replaced_packs())
+            {
                 let still_wanted: HashSet<Digest> = missing
                     .iter()
                     .copied()
@@ -2913,51 +4434,107 @@ impl Cas {
                     .collect();
                 if !still_wanted.is_empty() {
                     let empty_exclude = HashSet::new();
-                    let (recovered, err) =
-                        remote::lookup_evicted(self, &still_wanted, &empty_exclude).await;
-                    // If either bounded retirement map has ever overflowed, conservatively
-                    // revalidate recovered manifest coordinates via `remote::read` before trusting
-                    // them as present so overflowed negative history can never resurrect known-bad
-                    // coordinates (review 563 #3623).
-                    let verified: HashMap<Digest, Remote> = if self.retirement_overflowed() {
-                        let mut checks = Vec::with_capacity(recovered.len());
-                        for (digest, remote) in recovered {
-                            checks.push(async move {
-                                match remote::read(self, &digest, &remote).await {
-                                    Ok(Some(_)) => Ok(Some((digest, remote))),
-                                    Ok(None) => Ok(None),
-                                    Err(err) => Err(err),
-                                }
-                            });
+                    let mut remaining = still_wanted.clone();
+                    let mut verified: HashMap<Digest, Remote> = HashMap::new();
+                    let mut last_err: Option<String> = None;
+                    for attempt in 0..2 {
+                        let (recovered, err) = remote::lookup_evicted_with_provenance(
+                            self,
+                            &remaining,
+                            &empty_exclude,
+                        )
+                        .await;
+                        if let Some(err) = err {
+                            last_err.get_or_insert(err);
                         }
-                        let mut ok_map = HashMap::new();
-                        let results: Vec<Result<Option<(Digest, Remote)>, String>> =
-                            futures::stream::iter(checks)
-                                .buffer_unordered(HINTS_AT_ONCE)
-                                .collect()
-                                .await;
-                        for res in results {
-                            match res {
-                                Ok(Some((digest, remote))) => {
-                                    ok_map.insert(digest, remote);
-                                }
-                                Ok(None) => {}
-                                Err(read_err) => {
-                                    refresh_err.get_or_insert(read_err);
+                        // If either bounded retirement map has ever overflowed, conservatively
+                        // revalidate recovered coordinates via `remote::read` / `read_at_gen` before
+                        // trusting them as present so overflowed negative history can never
+                        // resurrect known-bad coordinates (review 563 #3623). Phase 2 live-suffix
+                        // coordinates carry the generation captured BEFORE reading the pack suffix
+                        // so a replacement reconciled between suffix discovery and payload GET is
+                        // rejected rather than combining two pack versions, and triggers one retry
+                        // of discovery (review 680 #4288, review 683 #4303).
+                        let mut retry_stale: HashSet<Digest> = HashSet::new();
+                        if self.retirement_overflowed() {
+                            let mut checks = Vec::with_capacity(recovered.len());
+                            for (digest, (remote, live_suffix_gen)) in recovered {
+                                checks.push(async move {
+                                    let seen_gen =
+                                        live_suffix_gen.unwrap_or_else(|| self.quarantine_gen());
+                                    match remote::read_at_gen(self, &digest, &remote, seen_gen)
+                                        .await
+                                    {
+                                        Ok(remote::ReadAtGen::Found(outcome))
+                                            if outcome.confirmed
+                                                || (live_suffix_gen.is_some()
+                                                    && outcome.verified_direct) =>
+                                        {
+                                            Ok((digest, Some(remote), false))
+                                        }
+                                        Ok(remote::ReadAtGen::Found(_))
+                                            if live_suffix_gen.is_some() =>
+                                        {
+                                            Ok((digest, None, true))
+                                        }
+                                        Ok(remote::ReadAtGen::Superseded) => {
+                                            Ok((digest, None, true))
+                                        }
+                                        Ok(
+                                            remote::ReadAtGen::Found(_)
+                                            | remote::ReadAtGen::Missing,
+                                        ) => Ok((digest, None, false)),
+                                        Err(err) => Err(err),
+                                    }
+                                });
+                            }
+                            let results: Vec<Result<(Digest, Option<Remote>, bool), String>> =
+                                futures::stream::iter(checks)
+                                    .buffer_unordered(HINTS_AT_ONCE)
+                                    .collect()
+                                    .await;
+                            for res in results {
+                                match res {
+                                    Ok((digest, Some(remote), _)) => {
+                                        verified.insert(digest, remote);
+                                    }
+                                    Ok((digest, None, true)) => {
+                                        retry_stale.insert(digest);
+                                    }
+                                    Ok((_, None, false)) => {}
+                                    Err(read_err) => {
+                                        refresh_err.get_or_insert(read_err);
+                                    }
                                 }
                             }
+                        } else {
+                            for (d, (r, _)) in recovered {
+                                verified.insert(d, r);
+                            }
                         }
-                        ok_map
-                    } else {
-                        recovered
-                    };
+                        if retry_stale.is_empty() {
+                            break;
+                        }
+                        if attempt == 1 {
+                            // If a concurrent pack replacement superseded revalidation a second
+                            // time, surface a retriable UNAVAILABLE error rather than falsely
+                            // reporting a durable output as missing (review 685 #4305, board
+                            // 16310).
+                            refresh_err.get_or_insert_with(|| {
+                                "pack metadata superseded concurrently during revalidation"
+                                    .to_owned()
+                            });
+                            break;
+                        }
+                        remaining = retry_stale;
+                    }
                     for (digest, remote) in &verified {
                         self.learn_remote(digest.sha, remote.clone());
                         recovered_remotes.insert(digest.sha, remote.clone());
                     }
                     missing.retain(|digest| !verified.contains_key(digest));
                     if still_wanted.iter().any(|digest| !verified.contains_key(digest))
-                        && let Some(err) = err
+                        && let Some(err) = last_err
                     {
                         refresh_err.get_or_insert(err);
                     }
@@ -3053,12 +4630,24 @@ impl Cas {
         let index = self.index.lock().unwrap();
         let retired = self.retired.lock().unwrap();
         let retired_packs = self.retired_packs.lock().unwrap();
-        let resolved = Self::outputs_known_in(&index, &retired, &retired_packs, &unplaced);
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let resolved = Self::outputs_known_in(
+            &index,
+            &retired,
+            &retired_packs,
+            &replaced_packs,
+            &pending_reconcile,
+            &unplaced,
+        );
         let kept = Arc::new(ActionResult { result, outputs: resolved });
-        // Hold `index`, `retired`, and `retired_packs` across `admit_resolved` (strict
-        // `index` -> `retired` -> `retired_packs` -> `progress` lock order) so no retirement can
-        // slip between reading them and indexing the admission in `Uploads`.
+        // Hold `index`, `retired`, `retired_packs`, `replaced_packs`, and
+        // `pending_reconcile_packs` across `admit_resolved` (strict lock order) so no retirement
+        // or pack replacement can slip between reading them and indexing the admission in
+        // `Uploads` (review 622 #3923).
         let admission = self.uploads.admit_resolved(Arc::clone(&kept));
+        drop(pending_reconcile);
+        drop(replaced_packs);
         drop(retired_packs);
         drop(retired);
         drop(index);
@@ -3069,23 +4658,36 @@ impl Cas {
     /// `outputs`, each with where in the bucket it is, as the bucket says: where this host's index
     /// says now, of the output's length (review 509 finding 3225); or, the index saying nowhere,
     /// where `outputs` says, unless a read found it isn't there since (review 509 finding 3221,
-    /// review 562 #3607, review 563 #3623).
+    /// review 562 #3607, review 563 #3623, review 622 #3923).
     fn outputs_known(&self, outputs: &[Output]) -> Vec<Output> {
         let index = self.index.lock().unwrap();
         let retired = self.retired.lock().unwrap();
         let retired_packs = self.retired_packs.lock().unwrap();
-        Self::outputs_known_in(&index, &retired, &retired_packs, outputs)
+        let replaced_packs = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        Self::outputs_known_in(
+            &index,
+            &retired,
+            &retired_packs,
+            &replaced_packs,
+            &pending_reconcile,
+            outputs,
+        )
     }
 
     fn outputs_known_in(
-        index: &Bounded<Sha, Entry>,
-        retired: &Bounded<(Sha, Remote), ()>,
+        index: &DigestIndex,
+        retired: &Bounded<(Sha, Remote), RetireReason>,
         retired_packs: &Bounded<Arc<str>, ()>,
+        replaced_packs: &ReplacedPacks,
+        pending_reconcile: &HashSet<Arc<str>>,
         outputs: &[Output],
     ) -> Vec<Output> {
         let is_retired = |sha: &Sha, remote: &Remote| {
             retired.peek(&(*sha, remote.clone())).is_some()
                 || retired_packs.peek(&remote.key).is_some()
+                || replaced_packs.rejects(*sha, remote)
+                || pending_reconcile.contains(&remote.key)
         };
         let at = |output: &Output| {
             let entry = index.peek(&output.sha);
@@ -3098,7 +4700,7 @@ impl Cas {
             }
             let (key, stored) = output.at.as_ref()?;
             let said = Remote { key: Arc::clone(key), stored: *stored };
-            let retired_hit = entry.is_some_and(|entry| entry.retired.as_ref() == Some(&said))
+            let retired_hit = entry.is_some_and(|entry| entry.is_retired_coord(&said))
                 || is_retired(&output.sha, &said);
             (stored.raw_len == output.size && !retired_hit).then_some((said.key, said.stored))
         };
@@ -3138,20 +4740,20 @@ impl Cas {
     /// Keeps the result of `action` a peer gave this host, its owner: where it says its outputs
     /// are in the bucket a peer's say-so.
     pub(crate) fn keep_action(&self, action: Sha, kept: ActionResult) {
-        self.learn_outputs(&kept.outputs, false);
+        self.learn_outputs(&kept.outputs);
         self.actions.lock().unwrap().insert(action, Arc::new(kept));
     }
 
-    /// Notes where in the bucket each of `outputs` is, if it says: as the bucket says, if
-    /// `bucket`, as a peer says otherwise.
-    fn learn_outputs(&self, outputs: &[Output], bucket: bool) {
+    /// Notes where in the bucket each of `outputs` says it lives as an unverified hint rather than
+    /// an authoritative remote coordinate: `get_action`'s subsequent `find_missing(..., true)`
+    /// checks already-indexed manifests with zero extra GETs and range-verifies any unindexed
+    /// coordinate before promoting it, so an old action wrapper from before a pack replacement can
+    /// never restore a stale coordinate after restart (board 16140, review 623 #3930).
+    fn learn_outputs(&self, outputs: &[Output]) {
         for output in outputs {
             if let Some((key, stored)) = &output.at {
                 let remote = Remote { key: Arc::clone(key), stored: *stored };
-                match bucket {
-                    true => self.learn_remote(output.sha, remote),
-                    false => self.learn_hint(output.sha, remote),
-                }
+                self.learn_hint(output.sha, remote);
             }
         }
     }
@@ -3169,7 +4771,6 @@ impl Cas {
         action: Sha,
     ) -> Result<Option<Arc<ActionResult>>, Status> {
         let mut found = self.held_action(&action);
-        let mut from_bucket = false;
         if found.is_none()
             && let Some(owner) = self.other_owner(&action)
             && let Some(mut guard) = self.admit_peer(&owner)
@@ -3187,10 +4788,9 @@ impl Cas {
         }
         if found.is_none() {
             found = remote::get_action(self, &action).await?.map(Arc::new);
-            from_bucket = found.is_some();
         }
         let Some(found) = found else { return Ok(None) };
-        self.learn_outputs(&found.outputs, from_bucket);
+        self.learn_outputs(&found.outputs);
         let outputs: Vec<Digest> = found
             .outputs
             .iter()

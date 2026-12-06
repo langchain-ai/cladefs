@@ -744,7 +744,7 @@ pub(super) async fn migrate_on(
     if crate::drain::draining(daemon) {
         return Err(draining_status());
     }
-    let migration = rand::random::<u64>() | 1;
+    let migration = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
     let (mut client, channel) = client(daemon, &peer).map_err(control_errno)?;
     let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
     let entry = {
@@ -2862,7 +2862,8 @@ pub(super) mod target {
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
         }
-        let token = token.unwrap_or_else(|| rand::random::<u64>() | 1);
+        let token =
+            token.unwrap_or_else(|| node_local::sim_random_u64().unwrap_or_else(rand::random) | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
         let entry = Entry { child, origin, path, bucket, epoch, migrating };
         local_cell::upload::blocking(|| host.note(&entry))
@@ -3253,21 +3254,21 @@ pub(super) mod target {
             opened => Some(opened.map_err(failed)?),
         };
         let size = file.as_ref().map_or(Ok(0), |file| file.size()).map_err(failed)?;
-        // Sent again shorter than before, from its start: made anew, as no file shrinks in place.
-        let (file, size) = match size > len {
-            false => (file, size),
-            true if offset == 0 => {
-                drop(file);
-                staging.remove(&path).map_err(failed)?;
-                (None, 0)
-            }
-            true => {
-                return Err(Status::invalid_argument(format!(
-                    "{path:?}: {len} bytes long, {size} staged, sent at {offset}"
-                )));
-            }
+        // Staged longer than `len` (e.g. a direct write's `set_len` failed on its last unaligned
+        // block, or a delayed EOF piece from a timed-out send extended the file past the retry's
+        // length): truncate in place rather than unlinking so any already-acknowledged prefix
+        // `0..offset` of the active retry stays intact (board 16186, board 16208).
+        if let Some(existing) = file.as_ref()
+            && size > len
+        {
+            existing.truncate(len).map_err(failed)?;
+        }
+        // Account for both tail growth past `size` and newly written interior blocks in reopened
+        // or hole-punched sparse segments whose `FileLen::len < FileLen::size` (review 705 #4377).
+        let grows = match file.as_ref() {
+            Some(existing) => existing.write_charge(offset, bytes.len() as u64, len),
+            None => len,
         };
-        let grows = len.saturating_sub(size);
         if staging
             .footprint()
             .bytes()
@@ -5005,6 +5006,199 @@ pub(super) mod target {
                 .unwrap_err();
                 assert_eq!(status.code(), tonic::Code::InvalidArgument, "{bad_offset} {bad_len}");
             }
+        }
+
+        /// Board 16208: when a delayed unaligned EOF piece extends a staged file past `len` (e.g.
+        /// its `set_len` failed after writing the full direct block), a subsequent nonzero-offset
+        /// piece of the active retry must trim the file in place without erasing the already-
+        /// acknowledged prefix `0..offset`.
+        #[test]
+        fn delayed_oversized_piece_preserves_acknowledged_prefix() {
+            let dir = tempfile::tempdir().unwrap();
+            let staging = local_cell::HostDir::new(dir.path()).unwrap();
+            let total_len: u64 = 16_384 + 123;
+            let expected: Vec<u8> =
+                (0..total_len as usize).map(|i| (i.wrapping_mul(37) ^ (i >> 4)) as u8).collect();
+            let name = "logs/1".to_owned();
+
+            // 1. Retry writes piece 0 (0..8192) and receives an acknowledgement.
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: name.clone(),
+                    offset: 0,
+                    bytes: expected[..8192].to_vec(),
+                    len: total_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+
+            // 2. Simulate a delayed unaligned EOF piece from an earlier send that wrote its full
+            // 4 KiB direct block at 16384..20480 and failed `set_len`, leaving file size > total_len.
+            let raw_path = dir.path().join(&name);
+            let extended_len = 16_384 + 4096;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&raw_path)
+                .unwrap()
+                .set_len(extended_len)
+                .unwrap();
+            assert_eq!(std::fs::metadata(&raw_path).unwrap().len(), extended_len);
+
+            // 3. Retry sends piece 1 (8192..16384) and piece 2 (16384..total_len).
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: name.clone(),
+                    offset: 8192,
+                    bytes: expected[8192..16_384].to_vec(),
+                    len: total_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: name.clone(),
+                    offset: 16_384,
+                    bytes: expected[16_384..].to_vec(),
+                    len: total_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+
+            let actual = std::fs::read(&raw_path).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual, expected, "acknowledged prefix 0..8192 must survive in-place trim");
+
+            // Review 702 #4356: trimming a sparse pre-extended staging file must preserve its
+            // logical footprint reservation so subsequent dense writes below EOF stay accounted
+            // for in `staging.footprint()`.
+            let sparse_len: u64 = 128 * 1024;
+            let sparse_name = "segments/1/sparse".to_owned();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: sparse_name.clone(),
+                    offset: 0,
+                    bytes: vec![0x11; 4096],
+                    len: sparse_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            let before_ext = staging.footprint().bytes();
+            let sparse_path = dir.path().join(&sparse_name);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&sparse_path)
+                .unwrap()
+                .set_len(sparse_len + 4096)
+                .unwrap();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: sparse_name,
+                    offset: 4096,
+                    bytes: vec![0x22; 4096],
+                    len: sparse_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            assert!(
+                staging.footprint().bytes() >= before_ext,
+                "sparse interior reservation must not drop after in-place trim ({} < {})",
+                staging.footprint().bytes(),
+                before_ext
+            );
+
+            // Review 705 #4377: reopening a staging directory (or punching holes) counts a sparse
+            // segment by its allocated blocks (`state.len < state.size`). Trimming it to 64 KiB
+            // and filling its interior without holes must charge the newly written dense blocks
+            // under footprint and admission.
+            let reopened_name = "segments/1/reopened-sparse".to_owned();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: reopened_name.clone(),
+                    offset: 0,
+                    bytes: vec![0x33; 4096],
+                    len: 128 * 1024,
+                    holes: vec![Range { offset: 4096, len: 120 * 1024 }],
+                },
+            )
+            .unwrap();
+            drop(staging);
+            let reopened = local_cell::HostDir::new(dir.path()).unwrap();
+            let before_fill = reopened.footprint().bytes();
+            // Trim 128 KiB -> 64 KiB and fill 56 KiB of its interior densely (4 KiB..60 KiB).
+            write(
+                &reopened,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: reopened_name.clone(),
+                    offset: 4096,
+                    bytes: vec![0x44; 56 * 1024],
+                    len: 64 * 1024,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            let after_fill = reopened.footprint().bytes();
+            assert!(
+                after_fill >= before_fill + 48 * 1024,
+                "filling interior of trimmed reopened sparse segment must increase footprint \
+                 (before={before_fill}, after={after_fill})"
+            );
+
+            // Review 713: replaying an already-allocated interior piece on a reopened sparse
+            // segment must be idempotent and never inflate footprint across retries.
+            let reopened_replay_name = "segments/1/reopened-replay".to_owned();
+            write(
+                &reopened,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: reopened_replay_name.clone(),
+                    offset: 0,
+                    bytes: vec![0x55; 4096],
+                    len: 128 * 1024,
+                    holes: vec![Range { offset: 4096, len: 120 * 1024 }],
+                },
+            )
+            .unwrap();
+            drop(reopened);
+            let reopened2 = local_cell::HostDir::new(dir.path()).unwrap();
+            let before_replay = reopened2.footprint().bytes();
+            for _ in 0..8 {
+                write(
+                    &reopened2,
+                    MigrateFileRequest {
+                        migration: 1,
+                        path: reopened_replay_name.clone(),
+                        offset: 0,
+                        bytes: vec![0x55; 4096],
+                        len: 128 * 1024,
+                        holes: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                reopened2.footprint().bytes(),
+                before_replay,
+                "replaying an already-allocated piece on a reopened sparse segment must not \
+                 inflate footprint"
+            );
         }
 
         /// Board 5376, board 11530: `prune_extra_files` removes staged files not listed in the

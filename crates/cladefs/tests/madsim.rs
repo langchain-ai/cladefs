@@ -171,6 +171,11 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
     // As a host's process boots: its statics anew, its node started again by madsim itself too, as
     // after a boot failing (`BOOT_FAILED`), which `node_local::restart` doesn't start.
     node_local::starting();
+    // If the test fenced this host for final quiescence (`fence_host`, review 696 #4333), park
+    // immediately so a delayed `restart_on_panic_matching` timer cannot touch disk or bucket.
+    if is_fenced(madsim::plugin::node()) {
+        std::future::pending::<()>().await;
+    }
     // Its root on its own disk, in memory, which a kill crashes (host_fs, TASK-685.4): as a host's
     // root is, there before its daemon, durable. Made by its setup, which retries a call its disk
     // fails as the seed says (a stat's among them, board 14722) until it is made.
@@ -251,13 +256,47 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
     }
     if let Some(fast) = fast {
         // As the host whose token it has: its zone's, its threshold.
-        let (config, large_extent) = fast.config(u8::try_from(token).unwrap());
+        let (mut config, large_extent) = fast.config(u8::try_from(token).unwrap());
+        if fast.shared {
+            let mut incarnation: u64 = madsim::rand::random();
+            if incarnation == 0 {
+                incarnation = 1;
+            }
+            let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(madsim::time::sleep(d)));
+            let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
+                incarnation,
+                config.bucket_url.clone(),
+                config.bucket.clone(),
+                config.max_writer_appends,
+                config.max_segment_bytes,
+                clock,
+            );
+            tokio::spawn(shared_driver.run());
+            config = config.with_shared(shared_hub);
+        }
         daemon.use_fast_wal(config, large_extent);
     }
     if let Err(err) = daemon.boot_embedded(cfg).await {
-        // As its supervisor starts a daemon whose boot failed again: its node, started anew.
-        panic!("{BOOT_FAILED}: {err:#}");
+        // As its supervisor starts a daemon whose boot failed again: kill immediately and let
+        // `node_local::exit_and_restart` schedule a `node_local::restart` backoff (board 16201,
+        // review 698 #4339).
+        log::error!("madsim: {BOOT_FAILED}: {err:#}");
+        node_local::exit_and_restart();
+        std::future::pending::<()>().await;
     }
+    // Every world's buckets are this build's, made empty or given their gates first: none is
+    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells. A daemon booting
+    // leaves its bucket's `formats` written, before anything else of its own, and loads what it
+    // says: one that left it unwritten made the bucket pass for pre-ratchet once its first objects
+    // landed, to the hosts booting after it and to the bucket's formatting (board 16149).
+    let gates = daemon.host().bucket_host().ratchet().snapshot();
+    let home = daemon.home_bucket().expect("a booted daemon's home bucket");
+    let written = bucket_cell::gates::get(&*home.own()).await;
+    assert_eq!(
+        written,
+        Ok(Some(gates)),
+        "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
+    );
     // As cladefsd's main parks once it booted: a node whose init returns exits, its tasks with it.
     std::future::pending::<()>().await;
 }
@@ -317,13 +356,47 @@ fn forget_daemon(node: madsim::task::NodeId) {
     daemons().lock().unwrap().remove(&key);
 }
 
+/// Simulated host nodes fenced against delayed `restart_on_panic_matching` reboots during final
+/// quiescence and garbage checks (board 16324, review 696 #4333).
+fn fenced_hosts() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, madsim::task::NodeId)>> {
+    static FENCED: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(std::thread::ThreadId, madsim::task::NodeId)>>,
+    > = std::sync::OnceLock::new();
+    FENCED.get_or_init(Default::default)
+}
+
+fn is_fenced(node: madsim::task::NodeId) -> bool {
+    let key = (std::thread::current().id(), node);
+    fenced_hosts().lock().unwrap().contains(&key)
+}
+
+fn unfence_host(node: madsim::task::NodeId) {
+    let key = (std::thread::current().id(), node);
+    fenced_hosts().lock().unwrap().retain(|entry| *entry != key);
+}
+
+/// Fences `node` so any delayed supervised restart parks before touching disk or bucket, then
+/// kills it until `node_local::kill` observes it stayed down through its full drain (board 16324,
+/// review 696 #4333).
+async fn fence_host(node: madsim::task::NodeId) {
+    let key = (std::thread::current().id(), node);
+    {
+        let mut fenced = fenced_hosts().lock().unwrap();
+        if !fenced.contains(&key) {
+            fenced.push(key);
+        }
+    }
+    while !node_local::kill(node).await {}
+    forget_daemon(node);
+}
+
 /// cladefs: kills simulated host `node` and starts it again, as `node_local::restart` does, its
 /// daemon forgotten between: so that none takes the killed one, which says it serves still, for
 /// the one its start boots (board 15001).
 async fn restart_host(node: madsim::task::NodeId) {
     node_local::kill(node).await;
     forget_daemon(node);
-    madsim::runtime::Handle::current().restart(node);
+    node_local::start(node);
 }
 
 /// What a host's daemon whose boot failed says as it exits, which has its node started again, as a
@@ -438,6 +511,7 @@ const FAST_APPENDS: u32 = 3;
 struct FastBuckets {
     zones: Vec<Arc<bucket_cell::any_bucket::AnyBucket>>,
     faults: Vec<Arc<bucket_cell::faults::Seeded>>,
+    shared: bool,
 }
 
 impl FastBuckets {
@@ -498,14 +572,25 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
 }
 
 /// cladefs: the zones' fast WAL buckets, their requests ordered and failed as the cold bucket's are
-/// ([`world`]).
+/// ([`world`]), with host-shared multi-cell fast WAL hubs enabled on each host (`storage` v5,
+/// Hotbed review 624 `#3946`).
 fn fast_buckets() -> Arc<FastBuckets> {
-    fast_buckets_failing(ODDS)
+    fast_buckets_mode(true, ODDS)
+}
+
+/// cladefs: the zones' fast WAL buckets as [`fast_buckets`] makes them, each cell with a fast WAL
+/// of its own (no host-shared hub).
+fn fast_buckets_per_cell() -> Arc<FastBuckets> {
+    fast_buckets_mode(false, ODDS)
 }
 
 /// cladefs: the zones' fast WAL buckets, their requests ordered as the cold bucket's are, and
 /// failed as `odds` say.
 fn fast_buckets_failing(odds: bucket_cell::faults::Odds) -> Arc<FastBuckets> {
+    fast_buckets_mode(true, odds)
+}
+
+fn fast_buckets_mode(shared: bool, odds: bucket_cell::faults::Odds) -> Arc<FastBuckets> {
     let (mut zones, mut faults) = (Vec::new(), Vec::new());
     for _ in 0..FAST_ZONES {
         let objects = Arc::new(object_store::memory::InMemory::new());
@@ -519,7 +604,7 @@ fn fast_buckets_failing(odds: bucket_cell::faults::Odds) -> Arc<FastBuckets> {
         zones.push(Arc::new(bucket_cell::any_bucket::AnyBucket::new(Arc::new(bucket))));
         faults.push(seeded);
     }
-    Arc::new(FastBuckets { zones, faults })
+    Arc::new(FastBuckets { zones, faults, shared })
 }
 
 /// Hosts 1 to `count`, booted, their cell directories under [`ROOTS`]' `hostN`, their cells in
@@ -538,25 +623,20 @@ fn hosts_keeping(
     kept: Kept,
     fast: Option<Arc<FastBuckets>>,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
-    let handle = madsim::runtime::Handle::current();
     let roots: Vec<PathBuf> =
         (1..=count).map(|host| Path::new(ROOTS).join(format!("host{host}"))).collect();
     let nodes = (1..=count)
         .zip(&roots)
         .map(|(host, root)| {
             let (root, bucket, fast) = (root.clone(), bucket.clone(), fast.clone());
-            handle
-                .create_node()
-                .name(format!("host{host}"))
-                .ip(control(host).ip())
-                .restart_on_panic_matching(BOOT_FAILED)
-                .restart_on_panic_matching(cladefs::cladefsd::EXITS)
-                .init(move || {
+            node_local::build_node(
+                |b| b.name(format!("host{host}")).ip(control(host).ip()),
+                move || {
                     let (root, home) = (root.clone(), Home::Shared(bucket.clone()));
                     let fast = fast.clone();
                     async move { boot(host, &root, home, kept, fast).await }
-                })
-                .build()
+                },
+            )
         })
         .collect();
     (nodes, roots)
@@ -1651,6 +1731,9 @@ struct Profile {
     /// 14495), each host appending to its zone's fast bucket ([`fast_buckets`]), its guests' syncs
     /// waiting for it.
     fast_wal: bool,
+    /// cladefs: force per-cell v1 fast WAL streams even on `storage >= 5` buckets (used only to
+    /// test v1-specific `wal_sweep_tombstones`).
+    fast_wal_per_cell: bool,
     /// cladefs: whether a host killed may lose its disk, as the seed says, as a host replaced does
     /// (`host_fs::lose`): what was uploaded, or told durable by a fast WAL, survives it.
     lose: bool,
@@ -1687,6 +1770,7 @@ impl Profile {
         collector: false,
         pressure: false,
         fast_wal: false,
+        fast_wal_per_cell: false,
         lose: false,
         zombies: false,
         stale: false,
@@ -1739,6 +1823,7 @@ impl Profile {
             collector: rng.gen_bool(0.5),
             pressure: rng.gen_bool(0.3),
             fast_wal: rng.gen_bool(0.3),
+            fast_wal_per_cell: false,
             lose: rng.gen_bool(0.3),
             zombies: rng.gen_bool(0.3),
             stale: rng.gen_bool(0.3),
@@ -1918,25 +2003,25 @@ async fn base_round(
 /// the hosts' KMS: its environment a host's, as far as the bucket goes, which the KMS keeps
 /// tenants' KEKs in.
 fn collector(bucket: &Arc<RoutedBucket>) -> madsim::runtime::NodeHandle {
-    let handle = madsim::runtime::Handle::current();
     let bucket = bucket.clone();
-    let node = handle.create_node().name("collector").ip("10.0.0.101".parse().unwrap());
-    node.init(move || {
-        let bucket = bucket.clone();
-        async move {
-            // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
-            let vars = [
-                ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
-                ("CLADEFSD_TOKEN", "1000".to_owned()),
-                ("CLADEFS_MASTER_KEY", master_key()),
-            ];
-            node_local::env::set_vars(vars);
-            let daemon = cladefs::cladefsd::Daemon::new();
-            daemon.use_bucket(bucket);
-            std::future::pending::<()>().await;
-        }
-    })
-    .build()
+    node_local::build_node(
+        |b| b.name("collector").ip("10.0.0.101".parse().unwrap()),
+        move || {
+            let bucket = bucket.clone();
+            async move {
+                // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
+                let vars = [
+                    ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
+                    ("CLADEFSD_TOKEN", "1000".to_owned()),
+                    ("CLADEFS_MASTER_KEY", master_key()),
+                ];
+                node_local::env::set_vars(vars);
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket);
+                std::future::pending::<()>().await;
+            }
+        },
+    )
 }
 
 /// A pass of the collector over `bucket`, as `holder`, which no other pass is: what it did,
@@ -2082,9 +2167,13 @@ struct Ended(Vec<madsim::task::NodeId>);
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let handle = madsim::runtime::Handle::current();
         for &node in &self.0 {
-            handle.kill(node);
+            // Kill first (marking killing before `Handle::kill` clears paused tasks, review 698
+            // #4339) so `OpenCell`/`Uploader`/`LocalCell` dropped by `forget_daemon` see the node
+            // as gone rather than alive, then clear host harness tables for subsequent runs.
+            node_local::kill_now(node);
+            forget_daemon(node);
+            unfence_host(node);
         }
     }
 }
@@ -2098,7 +2187,9 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     let Profile { kept, net, loss, versions, disk, peers, drains, frees, bases, .. } = profile;
     let spacing = if profile.gcs { GCS_REWRITE_EVERY } else { Duration::ZERO };
     let (bucket, faults, _) = world_spaced(spacing);
-    let fast = profile.fast_wal.then(fast_buckets);
+    let fast = profile
+        .fast_wal
+        .then(|| if profile.fast_wal_per_cell { fast_buckets_per_cell() } else { fast_buckets() });
     let (nodes, _roots) = hosts_keeping(3, &bucket, kept, fast.clone());
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
@@ -2247,9 +2338,10 @@ async fn attrition(profile: Profile) -> Result<(), String> {
                         });
                         log::info!("host {}: drained: {:?}", host + 1, drained.await);
                     }
-                    node_local::kill(nodes[host].id()).await;
-                    // cladefs: its disk lost, as the seed says, as a host replaced is.
-                    if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) {
+                    let down = node_local::kill(nodes[host].id()).await;
+                    // cladefs: its disk lost, as the seed says, as a host replaced is: if down
+                    // still, not started again as it drained by a family's restart.
+                    if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
                         log::info!("host {}: its disk lost", host + 1);
                         host_fs::lose(nodes[host].id());
                     }
@@ -2701,6 +2793,7 @@ where
             Ok(done) => return Ok(done),
             Err(status) => match cladefs::cladefsd::control::errno(&status) {
                 Some(errno) if !matches!(errno, cladefs::Errno::ENOTCONN | cladefs::Errno::EIO) => {
+                    log::info!("host {host}: answered {errno:?}: {}", status.message());
                     return Err(errno);
                 }
                 errno => {
@@ -3164,20 +3257,13 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
             let fresh_host = fresh as u8 + 1;
             let fresh_root = Path::new(ROOTS).join(format!("host{fresh_host}"));
             let (root_init, bucket_init) = (fresh_root.clone(), bucket.clone());
-            let fresh_node =
-                handle
-                    .create_node()
-                    .name(format!("host{fresh_host}"))
-                    .ip(control(fresh_host).ip())
-                    .restart_on_panic_matching(BOOT_FAILED)
-                    .restart_on_panic_matching(cladefs::cladefsd::EXITS)
-                    .init(move || {
-                        let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
-                        async move {
-                            boot(fresh_host, &root, home, Kept::ephemeral(fresh_host), None).await
-                        }
-                    })
-                    .build();
+            let fresh_node = node_local::build_node(
+                |b| b.name(format!("host{fresh_host}")).ip(control(fresh_host).ip()),
+                move || {
+                    let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
+                    async move { boot(fresh_host, &root, home, Kept::ephemeral(fresh_host), None).await }
+                },
+            );
             nodes.push(fresh_node);
             roots.push(fresh_root);
             handle

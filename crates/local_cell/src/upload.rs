@@ -2442,6 +2442,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) {
         let interval = self.options.interval;
         self.holders.lock().unwrap().0 = holder;
+        // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
         let started_as = match self.start(recovering, options, &bucket, holder, first, cancel).await
         {
@@ -3700,7 +3701,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     shared_coords.stream_epoch,
                     writer.keys().clone(),
                     sink.clone(),
-                    Arc::new(crate::fast_wal_shared::WriterLargeUploader(writer.clone())),
+                    Arc::new(crate::fast_wal_shared::WriterLargeUploader::new(
+                        writer.clone(),
+                        bucket.clone(),
+                        fw.fsync,
+                        cfg.bucket_url.clone(),
+                    )),
                 );
                 let (done_tx, done_rx) = futures::channel::oneshot::channel();
                 *self.fast_wal_done.lock().unwrap() = Some(done_rx);
@@ -3788,10 +3794,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if let Some(writer) = self.writer() {
                 return Ok(Some(writer));
             }
+            // A failure ends the wait though the cell is still unborn: an aborted or panicked
+            // uploader records one and notifies, leaving `unborn` set (review 720, #4445).
+            if let Some(failed) = self.failed() {
+                return Err(failed);
+            }
             if !self.unborn.load(std::sync::atomic::Ordering::Acquire) {
-                return match self.failed() {
-                    Some(failed) => Err(failed),
-                    None => Ok(None),
+                // `took` installs the writer before it clears `unborn`: read it again, or a writer
+                // published between the two reads is taken for none (review 720, #4446).
+                return match (self.writer(), self.failed()) {
+                    (Some(writer), _) => Ok(Some(writer)),
+                    (None, Some(failed)) => Err(failed),
+                    (None, None) => Ok(None),
                 };
             }
             listener.await;

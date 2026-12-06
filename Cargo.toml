@@ -1,8 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Firecracker is its own workspace (vendor/firecracker), though cladefs's tests compile its
-# seccomp filters with its seccompiler (TASK-149.28); guest/tests is its own workspace.
+# Firecracker is its own workspace (vendor/firecracker); guest/tests is its own workspace.
 exclude = ["guest", "vendor"]
 
 [workspace.package]
@@ -123,6 +122,8 @@ cladefs_wire = { path = "crates/cladefs_wire" }
 cladefs_fs = { path = "crates/cladefs_fs" }
 cladefsd = { path = "crates/cladefsd" }
 libcladefs = { path = "crates/libcladefs" }
+unkernel_host = { path = "crates/unkernel_host" }
+v8_wasm = { path = "crates/v8_wasm" }
 
 # libmachine, the library VMM (crates/libmachine, board 13054), and its guest agent: on the
 # rust-vmm crates (Apache-2.0 OR BSD-3-Clause).

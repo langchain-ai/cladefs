@@ -553,3 +553,666 @@ fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_devic
     );
     assert!(block_on(bucket_cell::head::get(&*bucket, bad_cell)).unwrap().is_none());
 }
+
+/// Board 16166: `make_version` and `share_version` must never swallow a fenced or ambiguous head
+/// swap; they must return the error and latch `is_fenced()` / `is_failed()` just like
+/// `seal_and_upload`.
+#[test]
+fn make_version_and_share_version_fail_and_latch_on_fenced_head_swap() {
+    use bucket_cell::bucket::{
+        ByteRange, Error as BucketError, Listing, Meta, Object, Page, Refusal, Version,
+    };
+    use bytes::Bytes;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::sync::Mutex;
+
+    struct FaultyHeadBucket {
+        inner: Arc<Direct>,
+        head_key: String,
+        head_put_faults: Mutex<VecDeque<Option<BucketError>>>,
+    }
+
+    impl FaultyHeadBucket {
+        fn new(inner: Arc<Direct>, cell: CellId) -> Self {
+            Self {
+                inner,
+                head_key: layout::head(cell),
+                head_put_faults: Mutex::new(VecDeque::new()),
+            }
+        }
+
+        fn enqueue(&self, faults: impl IntoIterator<Item = Option<BucketError>>) {
+            self.head_put_faults.lock().unwrap().extend(faults);
+        }
+    }
+
+    impl Bucket for FaultyHeadBucket {
+        fn get(&self, key: &str) -> impl Future<Output = Result<Object, BucketError>> + Send {
+            self.inner.get(key)
+        }
+        fn get_range(
+            &self,
+            key: &str,
+            range: ByteRange,
+        ) -> impl Future<Output = Result<Vec<u8>, BucketError>> + Send {
+            self.inner.get_range(key, range)
+        }
+        fn head(&self, key: &str) -> impl Future<Output = Result<Meta, BucketError>> + Send {
+            self.inner.head(key)
+        }
+        fn list(
+            &self,
+            prefix: &str,
+        ) -> impl Future<Output = Result<Vec<Meta>, BucketError>> + Send {
+            self.inner.list(prefix)
+        }
+        fn list_delimited(
+            &self,
+            prefix: &str,
+            page: Page<'_>,
+        ) -> impl Future<Output = Result<Listing, BucketError>> + Send {
+            self.inner.list_delimited(prefix, page)
+        }
+        fn put(
+            &self,
+            key: &str,
+            bytes: Bytes,
+            mode: PutMode,
+        ) -> impl Future<Output = Result<Version, BucketError>> + Send {
+            let fault = if key == self.head_key {
+                self.head_put_faults.lock().unwrap().pop_front().flatten()
+            } else {
+                None
+            };
+            let inner = Arc::clone(&self.inner);
+            let key = key.to_string();
+            async move {
+                if let Some(err) = fault {
+                    return Err(err);
+                }
+                inner.put(&key, bytes, mode).await
+            }
+        }
+        fn delete(&self, key: &str) -> impl Future<Output = Result<(), BucketError>> + Send {
+            self.inner.delete(key)
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
+    // 1. Real two-writer fencing directly on `share_version` (writer1's head is stolen between
+    //    `make_version` and `share_version`).
+    let (bucket, _) = init_bucket();
+    let gw_kms =
+        GatewayBucketKms::new(bucket.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let cell = CellId { tenant: 42, id: (1u64 << 48) | 16166 };
+
+    let writer1 = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        Kind::Disk,
+        64 * 1024,
+        10,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        writer1.write(0, &vec![0x55u8; 4096]).await.unwrap();
+        writer1.flush().await.unwrap();
+    });
+    let v1 = block_on(writer1.make_version(None)).unwrap();
+    assert!(!writer1.device().is_fenced());
+    assert!(!writer1.device().is_failed());
+
+    let _writer2 = block_on(CladefsCell::open_writable(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        Kind::Disk,
+        20,
+        2,
+    ))
+    .unwrap();
+    let share_err = block_on(writer1.share_version(v1.raw_id_u64(), true)).unwrap_err();
+    assert_eq!(
+        share_err.to_string(),
+        bucket_cell::Error::Fenced.to_string(),
+        "expected Fenced, got {share_err:?}"
+    );
+    assert!(writer1.device().is_fenced(), "fenced share_version must latch is_fenced()");
+
+    // 2. Specifically exercise `make_version`'s SECOND `head::swap` (checkpoint advance after
+    //    `seal_and_upload` succeeds): fencing there must return `Error::Fenced` and latch
+    //    `is_fenced()` instead of silently swallowing the error.
+    let cell2 = CellId { tenant: 42, id: (1u64 << 48) | 16167 };
+    let faulty = Arc::new(FaultyHeadBucket::new(bucket.clone(), cell2));
+    let faulty_kms =
+        GatewayBucketKms::new(faulty.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let w_ckpt_fenced = block_on(CladefsCell::create_and_open(
+        faulty.clone(),
+        &faulty_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell2,
+        Kind::Disk,
+        64 * 1024,
+        30,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        w_ckpt_fenced.write(0, &vec![0x66u8; 4096]).await.unwrap();
+        w_ckpt_fenced.flush().await.unwrap();
+    });
+    // First head put (seal_and_upload) succeeds; second head put (checkpoint advance) fails with
+    // Precondition -> Error::Fenced.
+    faulty.enqueue([None, Some(BucketError::Precondition)]);
+    let err = block_on(w_ckpt_fenced.make_version(None)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        bucket_cell::Error::Fenced.to_string(),
+        "expected Fenced, got {err:?}"
+    );
+    assert!(
+        w_ckpt_fenced.device().is_fenced(),
+        "fenced checkpoint head::swap in make_version must latch is_fenced()"
+    );
+
+    // 3. Non-Fenced error on `make_version`'s checkpoint `head::swap` AND on `share_version`'s
+    //    `head::swap` must fail and latch `is_failed()`.
+    let cell3 = CellId { tenant: 42, id: (1u64 << 48) | 16168 };
+    let faulty3 = Arc::new(FaultyHeadBucket::new(bucket.clone(), cell3));
+    let faulty3_kms =
+        GatewayBucketKms::new(faulty3.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let w_ckpt_failed = block_on(CladefsCell::create_and_open(
+        faulty3.clone(),
+        &faulty3_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell3,
+        Kind::Disk,
+        64 * 1024,
+        40,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        w_ckpt_failed.write(0, &vec![0x77u8; 4096]).await.unwrap();
+        w_ckpt_failed.flush().await.unwrap();
+    });
+    faulty3.enqueue([None, Some(BucketError::Refused(Refusal::Denied))]);
+    assert!(block_on(w_ckpt_failed.make_version(None)).is_err());
+    assert!(
+        w_ckpt_failed.device().is_failed(),
+        "non-Fenced checkpoint head::swap error in make_version must latch is_failed()"
+    );
+
+    let cell4 = CellId { tenant: 42, id: (1u64 << 48) | 16169 };
+    let faulty4 = Arc::new(FaultyHeadBucket::new(bucket.clone(), cell4));
+    let faulty4_kms =
+        GatewayBucketKms::new(faulty4.clone(), MasterKeys::parse(MASTER_HEX, "test").unwrap());
+    let w_share_failed = block_on(CladefsCell::create_and_open(
+        faulty4.clone(),
+        &faulty4_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell4,
+        Kind::Disk,
+        64 * 1024,
+        50,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        w_share_failed.write(0, &vec![0x88u8; 4096]).await.unwrap();
+        w_share_failed.flush().await.unwrap();
+    });
+    let v4 = block_on(w_share_failed.make_version(None)).unwrap();
+    faulty4.enqueue([Some(BucketError::Refused(Refusal::Denied))]);
+    assert!(block_on(w_share_failed.share_version(v4.raw_id_u64(), true)).is_err());
+    assert!(
+        w_share_failed.device().is_failed(),
+        "non-Fenced head::swap error in share_version must latch is_failed()"
+    );
+}
+
+/// Board 16167: `validate_head_transition` must refuse dropping or rewriting existing DEKs,
+/// inherited DEKs, existing KEKs, or mutating `owner`, while still allowing appending a rotated
+/// DEK generation and abandoning a `Made::Forking` head.
+#[test]
+fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
+    use bucket_cell::keys::{Dek, InheritedDek};
+    use bucket_cell::layout::{Head, Origin};
+    use bucket_cell::record::Made;
+    use cladefs_wasm::validate_head_transition;
+
+    let bucket = Arc::new(Direct(SimBucket::new()));
+    let master = MasterKeys::parse(MASTER_HEX, "test").unwrap();
+    let kms = GatewayBucketKms::new(bucket.clone(), master);
+    let parent_cell = CellId { tenant: 42, id: (1u64 << 48) | 16167 };
+    let child_cell = CellId { tenant: 42, id: (1u64 << 48) | 16168 };
+    let formats_bytes = bucket_cell::gates::Gates::current().encode();
+
+    // Create a keyed parent cell and fork a keyed child cell so `child_head` has `owner`, `keks`,
+    // `deks`, and `inherited`.
+    let parent = block_on(CladefsCell::create_and_open(
+        bucket.clone(),
+        &kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        parent_cell,
+        Kind::Disk,
+        64 * 1024,
+        10,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        parent.write(0, &vec![0x55u8; 4096]).await.unwrap();
+        parent.flush().await.unwrap();
+    });
+    let parent_ver = block_on(parent.make_version(None)).unwrap();
+    block_on(CladefsCell::<Direct, MemoryPartCache>::fork_version(
+        &bucket,
+        &kms,
+        parent_cell,
+        parent_ver.raw_id_u64(),
+        child_cell,
+    ))
+    .unwrap();
+    let child = block_on(CladefsCell::open_writable(
+        bucket.clone(),
+        &kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        child_cell,
+        Kind::Disk,
+        20,
+        1,
+    ))
+    .unwrap();
+    block_on(child.close()).unwrap();
+    block_on(parent.close()).unwrap();
+
+    let prev_raw = block_on(bucket.get(&layout::head(child_cell))).unwrap().bytes;
+    let prev = Head::decode(child_cell, &prev_raw).unwrap();
+    assert!(!prev.keks.is_empty() && !prev.deks.is_empty() && !prev.inherited.is_empty());
+
+    let encode = |h: &Head| h.encode_for_storage(4).unwrap().1;
+    let next_base = || {
+        let mut h = prev.clone();
+        h.epoch += 1;
+        h.swaps += 1;
+        h.holder = 99;
+        h.token += 1;
+        h
+    };
+
+    // 1. Mutating `owner` is refused.
+    let mut bad_owner = next_base();
+    bad_owner.owner = prev.owner.wrapping_add(1);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&bad_owner),
+        )
+        .is_err(),
+        "mutating owner must be refused"
+    );
+
+    // 2. Dropping an existing DEK is refused.
+    let mut dropped_dek = next_base();
+    dropped_dek.deks.clear();
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&dropped_dek),
+        )
+        .is_err(),
+        "dropping existing DEKs must be refused"
+    );
+
+    // 3. Rewriting an existing DEK's wrapped bytes or KEK generation is refused.
+    let mut rewritten_dek = next_base();
+    rewritten_dek.deks[0].wrapped.0[0] ^= 0xff;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_dek),
+        )
+        .is_err(),
+        "rewriting an existing DEK must be refused"
+    );
+
+    // 4. Appending a rotated DEK generation referencing an existing KEK stays allowed.
+    let mut rotated_dek = next_base();
+    rotated_dek.deks.push(Dek {
+        generation: prev.deks.last().unwrap().generation + 1,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rotated_dek),
+        )
+        .is_ok(),
+        "appending a rotated DEK generation must stay allowed"
+    );
+
+    // 5. Appending a DEK with non-increasing generation or unknown KEK generation is refused.
+    let mut bad_dek_gen = next_base();
+    bad_dek_gen.deks.push(prev.deks[0].clone());
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&bad_dek_gen),
+        )
+        .is_err(),
+        "duplicate DEK generation must be refused"
+    );
+    let mut bad_dek_kek = next_base();
+    bad_dek_kek.deks.push(Dek {
+        generation: prev.deks.last().unwrap().generation + 1,
+        kek: prev.keks[0].generation + 99,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&bad_dek_kek),
+        )
+        .is_err(),
+        "DEK referencing unknown KEK generation must be refused"
+    );
+
+    // 6. Dropping or rewriting an inherited DEK is refused.
+    let mut dropped_inh = next_base();
+    dropped_inh.inherited.clear();
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&dropped_inh),
+        )
+        .is_err(),
+        "dropping inherited DEKs must be refused"
+    );
+    let mut rewritten_inh = next_base();
+    rewritten_inh.inherited[0].dek.wrapped.0[0] ^= 0xff;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_inh),
+        )
+        .is_err(),
+        "rewriting an inherited DEK must be refused"
+    );
+    let mut injected_inh = next_base();
+    injected_inh.inherited.push(InheritedDek {
+        cell: CellId { tenant: 42, id: 999 },
+        dek: Dek {
+            generation: 1,
+            kek: prev.keks[0].generation,
+            wrapped: prev.deks[0].wrapped.clone(),
+        },
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&injected_inh),
+        )
+        .is_err(),
+        "injecting extra inherited DEKs after initial keying must be refused"
+    );
+
+    // 7. Rewriting an existing KEK's generation is refused.
+    let mut rewritten_kek = next_base();
+    rewritten_kek.keks[0].generation += 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&rewritten_kek),
+        )
+        .is_err(),
+        "rewriting an existing KEK generation must be refused"
+    );
+
+    // 8. Abandoning a `Made::Forking` head may clear `deks` and `inherited`, but still cannot
+    //    mutate `owner`.
+    let mut forking_prev = prev.clone();
+    forking_prev.made = Made::Forking {
+        origin: Origin { parent: parent_cell, at: 0, epoch: 1 },
+        version: parent_ver.raw_id_u64(),
+    };
+    let forking_prev_raw = encode(&forking_prev);
+    let mut abandoned = forking_prev.clone();
+    abandoned.epoch = Head::FINAL;
+    abandoned.deks.clear();
+    abandoned.inherited.clear();
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&forking_prev_raw),
+            &encode(&abandoned),
+        )
+        .is_ok(),
+        "abandoning a Forking head with cleared DEKs/inherited must stay allowed"
+    );
+    let mut abandoned_bad_owner = abandoned;
+    abandoned_bad_owner.owner = forking_prev.owner.wrapping_add(1);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&forking_prev_raw),
+            &encode(&abandoned_bad_owner),
+        )
+        .is_err(),
+        "abandoning a Forking head must still refuse owner mutation"
+    );
+
+    // 9. Review 652 #4078: duplicate KEK generation numbers must be refused on both head creation
+    //    and head updates (even if the original KEK record is also retained).
+    let mut create_dup_kek = prev.clone();
+    create_dup_kek.epoch = 0;
+    create_dup_kek.swaps = 0;
+    create_dup_kek.end = 0;
+    create_dup_kek.runs.clear();
+    create_dup_kek.made = Made::Root;
+    create_dup_kek.inherited.clear();
+    let mut shadow_kek = create_dup_kek.keks[0].clone();
+    shadow_kek.wrapped.0[0] ^= 0x55;
+    create_dup_kek.keks.insert(0, shadow_kek.clone());
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&create_dup_kek))
+            .is_err(),
+        "head creation with duplicate KEK generation must be refused"
+    );
+    let mut update_dup_kek = next_base();
+    update_dup_kek.keks.insert(0, shadow_kek);
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&update_dup_kek),
+        )
+        .is_err(),
+        "head update prepending duplicate KEK generation must be refused"
+    );
+
+    // 10. Review 652 #4083: an unordered legacy head with DEK generations `[3, 1]` must reject
+    //     appending generation `3` or `2` and only allow generations strictly greater than `3`.
+    let mut unordered_prev = prev.clone();
+    unordered_prev.deks = vec![
+        Dek { generation: 3, kek: prev.keks[0].generation, wrapped: prev.deks[0].wrapped.clone() },
+        Dek { generation: 1, kek: prev.keks[0].generation, wrapped: prev.deks[0].wrapped.clone() },
+    ];
+    let unordered_prev_raw = encode(&unordered_prev);
+    let mut dup_max_dek = unordered_prev.clone();
+    dup_max_dek.epoch += 1;
+    dup_max_dek.swaps += 1;
+    dup_max_dek.holder = 99;
+    dup_max_dek.token += 1;
+    dup_max_dek.deks.push(Dek {
+        generation: 3,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&unordered_prev_raw),
+            &encode(&dup_max_dek),
+        )
+        .is_err(),
+        "appending generation 3 after [3, 1] must be refused"
+    );
+    let mut ok_after_unordered = unordered_prev.clone();
+    ok_after_unordered.epoch += 1;
+    ok_after_unordered.swaps += 1;
+    ok_after_unordered.holder = 99;
+    ok_after_unordered.token += 1;
+    ok_after_unordered.deks.push(Dek {
+        generation: 4,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&unordered_prev_raw),
+            &encode(&ok_after_unordered),
+        )
+        .is_ok(),
+        "appending generation 4 after [3, 1] must be allowed"
+    );
+
+    // 11. Board 16260 (review 652 #4082): refuse jumping straight to `u32::MAX` (or creating an
+    //     initial head at `u32::MAX`) and refuse adding another DEK/KEK once `u32::MAX` is stored.
+    let mut jump_max_dek = next_base();
+    jump_max_dek.deks.push(Dek {
+        generation: u32::MAX,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&jump_max_dek),
+        )
+        .is_err(),
+        "jumping DEK generation directly to u32::MAX must be refused"
+    );
+    let mut create_max_dek = prev.clone();
+    create_max_dek.epoch = 0;
+    create_max_dek.swaps = 0;
+    create_max_dek.end = 0;
+    create_max_dek.runs.clear();
+    create_max_dek.made = Made::Root;
+    create_max_dek.inherited.clear();
+    create_max_dek.deks[0].generation = u32::MAX;
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&create_max_dek),)
+            .is_err(),
+        "initial head creation with DEK generation u32::MAX must be refused"
+    );
+    let mut exhausted_prev = prev.clone();
+    exhausted_prev.deks.push(Dek {
+        generation: u32::MAX,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    let exhausted_prev_raw = encode(&exhausted_prev);
+    let mut after_exhausted = exhausted_prev.clone();
+    after_exhausted.swaps += 1;
+    after_exhausted.deks.push(Dek {
+        generation: u32::MAX,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&exhausted_prev_raw),
+            &encode(&after_exhausted),
+        )
+        .is_err(),
+        "adding any DEK after u32::MAX must be refused"
+    );
+
+    // 12. Review 678 #4266: new heads must start their own KEKs and DEKs at 1 and increment
+    //     sequentially (cannot start at `u32::MAX - 1` or skip from 1 to 3).
+    let mut near_max_create = create_max_dek.clone();
+    near_max_create.deks[0].generation = u32::MAX - 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            None,
+            &encode(&near_max_create),
+        )
+        .is_err(),
+        "initial head creation starting DEK at u32::MAX - 1 must be refused"
+    );
+    let mut near_max_kek_create = create_max_dek;
+    near_max_kek_create.keks[0].generation = u32::MAX - 1;
+    near_max_kek_create.deks[0].generation = 1;
+    near_max_kek_create.deks[0].kek = u32::MAX - 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            None,
+            &encode(&near_max_kek_create),
+        )
+        .is_err(),
+        "initial head creation starting KEK at u32::MAX - 1 must be refused"
+    );
+    let mut gap_create = prev.clone();
+    gap_create.epoch = 0;
+    gap_create.swaps = 0;
+    gap_create.end = 0;
+    gap_create.runs.clear();
+    gap_create.made = Made::Root;
+    gap_create.inherited.clear();
+    gap_create.deks.push(Dek {
+        generation: 3,
+        kek: gap_create.keks[0].generation,
+        wrapped: gap_create.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&gap_create))
+            .is_err(),
+        "initial head creation skipping DEK generation 1 -> 3 must be refused"
+    );
+}

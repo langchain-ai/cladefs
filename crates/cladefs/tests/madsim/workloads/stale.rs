@@ -46,7 +46,6 @@ pub(crate) struct Episodes {
 struct Episode {
     told: Arc<Told>,
     sim: Arc<madsim::net::NetSim>,
-    handle: madsim::runtime::Handle,
     manager: madsim::task::NodeId,
     /// The host, 0-based.
     host: usize,
@@ -63,18 +62,18 @@ impl Episode {
         node: madsim::task::NodeId,
         paused: bool,
     ) -> Self {
-        let (sim, handle) = (madsim::net::NetSim::current(), madsim::runtime::Handle::current());
+        let sim = madsim::net::NetSim::current();
         sim.clog_link(manager, node);
         if paused {
-            handle.pause(node);
+            node_local::pause(node);
         }
-        Self { told, sim, handle, manager, host, node, paused }
+        Self { told, sim, manager, host, node, paused }
     }
 
     /// Has the host run again, if it was paused: still cut off.
     fn thaw(&mut self) {
         if std::mem::take(&mut self.paused) {
-            self.handle.resume(self.node);
+            node_local::resume(self.node);
         }
     }
 }

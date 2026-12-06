@@ -41,10 +41,7 @@ jobs:
     env:
       CLADEFS_HOSTILE_CASES: 1920
     steps:
-      # With vendor/firecracker, whose seccompiler cladefs's tests build with (TASK-149.28).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:
@@ -111,8 +108,6 @@ jobs:
       CLADEFS_SOAK_SECS: 1800
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
         with:

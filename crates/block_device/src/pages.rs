@@ -390,7 +390,7 @@ impl Tree {
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        let _ = self.load_checked_with(device, places, false, || true).await?;
+        self.load_checked_with(device, places, false, || true).await?;
         Ok(())
     }
 
@@ -402,7 +402,7 @@ impl Tree {
         device: &dyn Device,
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
-        let _ = self.load_checked_with(device, places, true, || true).await?;
+        self.load_checked_with(device, places, true, || true).await?;
         Ok(())
     }
 
@@ -3080,7 +3080,7 @@ impl Pages {
             0 => None,
             height => match scratch.rebuilt_nodes.binary_search_by_key(&(height, 0), |&(p, _)| p) {
                 Ok(i) => scratch.rebuilt_nodes[i].1.map(node_ref),
-                Err(_) => self.tree.at((height, 0)),
+                Err(_) => self.tree.at((height, 0)), // Not rebuilt: the tree's own top.
             },
         };
         scratch.clear_and_trim();

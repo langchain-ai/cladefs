@@ -107,6 +107,9 @@ pub mod control;
 mod daemon;
 pub use cladefs_wire::device;
 pub mod disk;
+// cladefs: a disk cell's image opened as a block device, by each of its writers (VMs, FUSE).
+#[cfg(not(madsim))]
+mod disk_image;
 pub mod disks;
 pub mod doctor;
 pub mod drain;
@@ -115,6 +118,12 @@ pub mod drain;
 pub mod embedded;
 pub mod events;
 mod export;
+// cladefs: zero-copy in-process memory64 DAX backing for `unkernel_host` exports (board 16258).
+#[cfg(not(madsim))]
+mod export_dax;
+// cladefs: every disk cell as a file of a FUSE mount (board 16153), outside the simulation.
+#[cfg(not(madsim))]
+mod fuse;
 pub mod governor;
 mod grants;
 mod grpc;

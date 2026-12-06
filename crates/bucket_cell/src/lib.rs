@@ -583,6 +583,16 @@ pub enum Error {
     /// cladefs: every bucket number is given ([`identity::add`]).
     #[error("every bucket number is given")]
     NoNumbers,
+    /// cladefs: a bucket to add whose format gates are ahead of the root's ([`identity::add`],
+    /// board 16149): a daemon of a newer build booted on it before its addition, writing its own.
+    #[error(
+        "the bucket's format gates (storage {}, fxfs {}) are ahead of the root bucket's (storage \
+         {}, fxfs {}): a daemon of a newer build used it before its addition; raise the root's \
+         with `cladefsctl ratchet ROOT_URL` once every host runs that build, or add a bucket no \
+         daemon used",
+        ours.storage, ours.removed_fxfs, root.storage, root.removed_fxfs
+    )]
+    AheadOfRoot { ours: formats::Gates, root: formats::Gates },
     /// cladefs: no registry of buckets this host reads records the bucket of this number
     /// (TASK-633.3).
     #[error("no bucket {0} is recorded")]
@@ -800,6 +810,17 @@ pub struct Rules {
     /// next batch's durability covers.
     /// TLA+: `specs/fast-wal/mutations/WalSkipsUnacked.cfg`.
     pub wal_contiguous: bool,
+    /// cladefs: a host-shared fast WAL driver reclaims a rolled segment only once EVERY cell that
+    /// appended to it has cold-acknowledged (or moved off the stream): without it, reclaiming after
+    /// one cell acks wipes another cell's unacknowledged commits (board 16171).
+    /// TLA+: `specs/shared-fast-wal/mutations/ReclaimOnSingleCellAck.cfg`.
+    pub wal_shared_reclaim_all_cells: bool,
+    /// cladefs: after a host-shared fast WAL stream is fenced, surviving cells on that host degrade
+    /// to cold upload until their cold heads cover their old-stream commits and re-activate on the
+    /// new stream: without it, a surviving cell appends to the new stream while its cold head still
+    /// names the old stream, losing commits on takeover (board 16171).
+    /// TLA+: `specs/shared-fast-wal/mutations/NoDegradeOnFence.cfg`.
+    pub wal_shared_degrade_on_fence: bool,
 }
 
 impl Rules {
@@ -838,6 +859,8 @@ impl Rules {
         wal_sweep_tombstones: true,
         wal_rolled_tombstones: true,
         wal_contiguous: true,
+        wal_shared_reclaim_all_cells: true,
+        wal_shared_degrade_on_fence: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -880,6 +903,8 @@ impl Rules {
             "wal_sweep_tombstones" => rules.wal_sweep_tombstones = false,
             "wal_rolled_tombstones" => rules.wal_rolled_tombstones = false,
             "wal_contiguous" => rules.wal_contiguous = false,
+            "wal_shared_reclaim_all_cells" => rules.wal_shared_reclaim_all_cells = false,
+            "wal_shared_degrade_on_fence" => rules.wal_shared_degrade_on_fence = false,
             _ => return false,
         }
         true

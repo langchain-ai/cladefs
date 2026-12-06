@@ -122,7 +122,8 @@ pub(super) async fn boot_embedded(
         })
         .map_err(anyhow::Error::msg)?,
     );
-    let (reaped, pending_owned) = local_cell::upload::blocking(|| pool.reap_staging_with_pending());
+    let (reaped, pending_owned) =
+        local_cell::upload::blocking(|| pool.reap_staging_with_pending(daemon.host.local()));
     let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
     if reaped + retired > 0 {
         log::info!(
@@ -213,6 +214,18 @@ pub(super) async fn boot_embedded(
 
     crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
+    // cladefs: its disk cells' files (board 16153), its disks open, before VM processes connect;
+    // a daemon that can't mount them, asked to, refuses to start.
+    #[cfg(not(madsim))]
+    if let Some(mountpoint) = config.fuse.mountpoint.clone() {
+        let (mounting, fuse) = (Arc::clone(daemon), config.fuse.clone());
+        crate::cells::blocking(move || mounting.mount_fuse(&fuse))
+            .await
+            .with_context(|| format!("mounting disk cells' files on {}", mountpoint.display()))?;
+    }
+    #[cfg(madsim)]
+    anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
+
     // cladefs: under madsim, which has no Unix sockets, its guests connect in memory.
     #[cfg(madsim)]
     let socket: Option<std::path::PathBuf> = socket.and(None);
@@ -226,79 +239,94 @@ pub(super) async fn boot_embedded(
     Ok(())
 }
 
-/// Loads and validates the home bucket's `formats` ratchet (doc-28) and returns its `buckets`
-/// registry entry (if formatted and recorded) so boot can enforce its pinned KMS (board 15645).
+/// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
+/// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) so
+/// boot can enforce its pinned KMS (board 15645).
 async fn load_home_bucket_metadata(
     daemon: &Arc<Daemon>,
 ) -> anyhow::Result<Option<bucket_cell::identity::Entry>> {
     let home_bucket = crate::storage::daemon_bucket_on(daemon)
         .map_err(|errno| anyhow::anyhow!("opening home bucket for format gates: {errno}"))?;
-    let has_formats = match bucket_cell::gates::load_for_host(
+    let found = bucket_cell::gates::format_for_host(
         &*home_bucket.own(),
         daemon.host.bucket_host().ratchet(),
     )
     .await
-    {
-        Ok(Some(gates)) => {
-            // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
-            // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
-            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
-            if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
-                bucket_ratchet.load(gates)?;
-            }
-            if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
-                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
-            }
-            log::info!(
-                "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
-                gates.storage,
-                gates.removed_fxfs
-            );
-            true
-        }
-        Ok(None) => {
-            let gates = daemon.host.bucket_host().ratchet().snapshot();
-            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
-            if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
-                bucket_ratchet.load(gates)?;
-            }
-            if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
-                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
-            }
-            if gates.storage < formats::gates::CURRENT_STORAGE {
-                log::warn!(
-                    "cladefsd: home bucket has no `formats` object; pinning format gates to \
-                     pre-ratchet defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` \
-                     once all nodes are upgraded",
-                    gates.storage,
-                    gates.removed_fxfs
-                );
-            }
-            false
-        }
-        Err(err) => anyhow::bail!("loading home bucket format gates: {err}"),
-    };
+    .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))?;
+    let gates = daemon.host.bucket_host().ratchet().snapshot();
+    // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
+    // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
+    let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
+    if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
+        bucket_ratchet.load(gates)?;
+    }
+    if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
+        cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
+    }
+    if found.is_some() {
+        log::info!(
+            "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
+            gates.storage,
+            gates.removed_fxfs
+        );
+    } else {
+        log::warn!(
+            "cladefsd: home bucket has no `formats` object; pinning format gates to pre-ratchet \
+             defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` once all nodes are \
+             upgraded",
+            gates.storage,
+            gates.removed_fxfs
+        );
+    }
+    let has_formats = found.is_some();
 
     // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
     // review 424 #2634): once an identity object exists, require a matching registry entry (both
     // number and random ID) rather than silently treating incomplete metadata as unformatted.
+    // This build's formatting writes the registry before the identity (`identity::format`, board
+    // 16149), so neither a crash nor a host formatting beside this boot leaves a root's identity
+    // without its registry; a registry with no identity is a formatting's, under way or cut short,
+    // whose KMS pin this host holds to as it would the identity's entry.
     let identity = bucket_cell::identity::get(&*home_bucket.own())
         .await
         .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
-    let Some(identity) = identity else {
-        return Ok(None);
-    };
     let registry = bucket_cell::identity::registry(&*home_bucket.own())
         .await
-        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
-                 refusing to boot with incomplete cluster metadata",
-                identity.number,
-                identity.id
-            )
-        })?;
+        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
+    let identity = match (identity, &registry) {
+        (Some(identity), _) => identity,
+        (None, None) => return Ok(None),
+        (None, Some(found)) => match bucket_cell::identity::formatting(found) {
+            Some(entry) => return Ok(Some(entry.clone())),
+            // A registry of more buckets than the root, read after the identity was found missing:
+            // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
+            // again is verified against it below; still none is no bucket to boot on.
+            None => bucket_cell::identity::get(&*home_bucket.own())
+                .await
+                .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "home bucket has a buckets registry of {} buckets but no identity object: \
+                         refusing to boot with incomplete cluster metadata",
+                        found.buckets.len()
+                    )
+                })?,
+        },
+    };
+    let registry = registry.ok_or_else(|| {
+        // An older build's formatting, or an addition, cut short: its operator finishes it.
+        let finish = if identity.number == bucket_cell::identity::ROOT {
+            "run `cladefsctl format-bucket` to finish its formatting"
+        } else {
+            "run `cladefsctl add-bucket` from the root bucket again to finish its addition"
+        };
+        anyhow::anyhow!(
+            "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
+             refusing to boot with incomplete cluster metadata; {finish}",
+            identity.number,
+            identity.id
+        )
+    })?;
     let entry = registry.bucket(identity.number).ok_or_else(|| {
         anyhow::anyhow!(
             "home bucket {} has an identity object ({}) missing from its buckets registry: \
@@ -340,8 +368,11 @@ fn spawn_bucket_warm(daemon: &Arc<Daemon>) {
     drop(daemon.spawn(async move {
         let _work = work;
         let warm = async {
-            let (probed, ids) =
-                futures::future::join(bucket.probed(rand::random()), bucket.warm_objectid()).await;
+            let (probed, ids) = futures::future::join(
+                bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
+                bucket.warm_objectid(),
+            )
+            .await;
             if let Err(err) = probed {
                 log::debug!("cladefsd: background bucket probe deferred: {err}");
             }
@@ -402,10 +433,12 @@ fn serve_control(
         drop(tokio::spawn(async move {
             if let Err(err) = crate::control::serve_control_on(serving, address, tenants).await {
                 log::error!("cladefsd: serving the control API: {err}");
-                // As the process exits outside the simulation: its node dies, which the simulation
-                // starts again as a host's supervisor does (board 14567). Logging alone left a
-                // simulated daemon running on with no control API, every call to it refused.
-                panic!("{}: serving the control API: {err}", crate::EXITS);
+                // As the process exits outside the simulation: its node dies and its supervisor
+                // restarts it via `node_local::restart` after backoff (board 14567, board 16201,
+                // review 698 #4339). Logging alone left a simulated daemon running on with no
+                // control API, every call to it refused.
+                node_local::exit_and_restart();
+                std::future::pending::<()>().await;
             }
         }));
     }

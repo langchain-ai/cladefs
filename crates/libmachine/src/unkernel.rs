@@ -130,13 +130,13 @@ impl UnkernelRuntime {
         let unkernel_dir = match std::env::var_os("UNKERNEL_DIR") {
             Some(p) => PathBuf::from(p),
             None => {
-                let vendored = workspace_root.join("vendor/unkernel");
+                let vendored = workspace_root.join("gpl/unkernel");
                 if vendored.join("js/node.ts").exists() {
                     vendored
                 } else {
                     return Err(UnkernelError::InvalidConfig(
-                        "UNKERNEL_DIR is not set and vendor/unkernel/js/node.ts does not exist \
-                         (run `git submodule update --init vendor/unkernel`)"
+                        "UNKERNEL_DIR is not set and gpl/unkernel/js/node.ts does not exist \
+                         (run `git submodule update --init gpl/unkernel`)"
                             .into(),
                     ));
                 }

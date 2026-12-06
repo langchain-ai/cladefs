@@ -87,6 +87,14 @@ pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_s
 /// away); a sync of it; its close, once no restore forked it for a while.
 const VERSION_WAIT: std::time::Duration = std::time::Duration::MAX;
 
+/// cladefs: how long `SyncCell` waits for a going connection's close upload/checkpoint or another
+/// daemon operation to release the cell before syncing it (board 16200): waiting only
+/// [`CLOSING_WAIT`] returned `EBUSY` whenever a closing connection's checkpoint PUT and head swap
+/// took more than 10 s under a slow bucket or simulated zombie hold, even though nobody else held
+/// the cell. Active non-going writers are synced directly, mounted cells fail `EBUSY` immediately,
+/// and caller disconnects still abort the RPC promptly via `until_gone`.
+const SYNC_WAIT: std::time::Duration = std::time::Duration::MAX;
+
 /// The path that names the cell at `path` in the daemon's [`table`]: whichever way a request
 /// names it.
 pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
@@ -3130,7 +3138,20 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
     let cleanup = daemon.cleanup_work.track();
     let syncing = daemon.spawn(cladefs_core::caller::finish_to_end(async move {
         let _cleanup = cleanup;
-        let held = hold(&daemon_bg, &path).await?;
+        let held =
+            match daemon_bg.table.writer_or_hold_async(&cell_dir_key(&path), SYNC_WAIT).await? {
+                cladefs_core::cell_table::Holding::Writer(writer) => {
+                    let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
+                    let synced = uploaded(&open_cell).await;
+                    if let Err(err) = release_or_behind(&daemon_bg, open_cell).await {
+                        return Err(err);
+                    }
+                    return synced;
+                }
+                cladefs_core::cell_table::Holding::Held(hold) => {
+                    close_kept_for_caller(&daemon_bg, hold).await?
+                }
+            };
         // A cell its connection let go of may live on a while, its last reference dropped on a
         // blocking thread: synced as it is, under the hold, never opened a second time beside it,
         // which this process's claim on its directory refuses (TASK-648).
@@ -3140,6 +3161,11 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
             let closed = here.close_checked().await;
             return synced.and(closed);
         }
+        // If a prior writer dropped its hold while its last `Arc<OpenCell>` was already finishing
+        // `OpenCell::close` in the background (`Open::Closing`), wait until `on_close` releases
+        // the directory claim rather than racing `local_cell::closed_on`'s 10 s `CLOSING_WAIT`
+        // (board 16200).
+        held.wait_closed_async(SYNC_WAIT).await?;
         let here = Here::open(&daemon_bg, &path, held).await?;
         let synced = uploaded(here.held()).await;
         let closed = here.close_checked().await;

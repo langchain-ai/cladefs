@@ -324,12 +324,6 @@ impl Pack {
         self.verified_in_bucket.load(Ordering::Acquire).then(|| self.key(settings).into())
     }
 
-    /// Records that this recovered `.up` pack has been verified present in the bucket (via
-    /// manifest or `HEAD`; review 595 #3766).
-    pub(crate) fn mark_verified_in_bucket(&self) {
-        self.verified_in_bucket.store(true, Ordering::Release);
-    }
-
     /// Whether it is closed and not yet uploaded.
     pub(crate) fn waits_for_upload(&self) -> bool {
         self.kind == Kind::Own
@@ -1191,34 +1185,45 @@ impl Store {
         packs.sync_disk(&self.disk);
     }
 
+    /// Marks `pack` manifested and evictable in memory only (no disk I/O), so callers can perform
+    /// this transition atomically inside CAS metadata locks before releasing them (review 688
+    /// #4311). Must be followed by [`Store::rename_manifested`] outside the locks.
+    pub(crate) fn mark_manifested(&self, pack: &Arc<Pack>) {
+        let mut packs = self.packs.lock().unwrap();
+        pack.verified_in_bucket.store(true, Ordering::Release);
+        if pack.manifested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let admitted = pack.admitted();
+        if pack.in_bucket.swap(true, Ordering::AcqRel) {
+            let pinned = pack.pending_bytes.swap(0, Ordering::AcqRel);
+            packs.pending_manifest = packs.pending_manifest.saturating_sub(pinned);
+        } else {
+            packs.dirty = packs.dirty.saturating_sub(admitted);
+        }
+        if packs.by_id.contains_key(&pack.id) {
+            packs.evictable.push_back(pack.id);
+            packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
+        }
+        packs.sync_disk(&self.disk);
+    }
+
+    /// Renames an already-[`Store::mark_manifested`] pack file from `.pack` to `.up` on disk,
+    /// recording it in `misnamed` for retry on failure.
+    pub(crate) fn rename_manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
+        pack.rename(State::Uploaded).inspect_err(|_| {
+            self.packs.lock().unwrap().misnamed.push(Arc::clone(pack));
+        })
+    }
+
     /// A durable bucket index manifest now lists `pack`: releases its disk admission reservation
     /// (`pending_manifest` physical bytes if already uploaded, or `dirty` otherwise), marks it
     /// evictable as a cache (oldest first, whatever becomes of renaming; review 501 finding 3169),
     /// and renames `.pack` -> `.up`. A renaming that fails is retried by [`Store::rename_uploaded`]
     /// (board 15987, review 562 #3604, review 563 #3619).
     pub(crate) fn manifested(&self, pack: &Arc<Pack>) -> io::Result<()> {
-        {
-            let mut packs = self.packs.lock().unwrap();
-            pack.verified_in_bucket.store(true, Ordering::Release);
-            if pack.manifested.swap(true, Ordering::AcqRel) {
-                return Ok(());
-            }
-            let admitted = pack.admitted();
-            if pack.in_bucket.swap(true, Ordering::AcqRel) {
-                let pinned = pack.pending_bytes.swap(0, Ordering::AcqRel);
-                packs.pending_manifest = packs.pending_manifest.saturating_sub(pinned);
-            } else {
-                packs.dirty = packs.dirty.saturating_sub(admitted);
-            }
-            if packs.by_id.contains_key(&pack.id) {
-                packs.evictable.push_back(pack.id);
-                packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
-            }
-            packs.sync_disk(&self.disk);
-        }
-        pack.rename(State::Uploaded).inspect_err(|_| {
-            self.packs.lock().unwrap().misnamed.push(Arc::clone(pack));
-        })
+        self.mark_manifested(pack);
+        self.rename_manifested(pack)
     }
 
     /// Marks the specific `(sha, stored)` coordinate in pack `id` as proven-corrupt for local
@@ -1275,7 +1280,10 @@ impl Store {
             .unwrap()
             .by_id
             .values()
-            .filter(|pack| pack.durable.load(Ordering::Acquire))
+            .filter(|pack| {
+                pack.durable.load(Ordering::Acquire)
+                    && !(pack.is_uploaded_own() && !pack.is_manifested())
+            })
             .cloned()
             .collect();
         let mut own_hits = 0usize;

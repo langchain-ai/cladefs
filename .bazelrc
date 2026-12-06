@@ -15,6 +15,13 @@ build --workspace_status_command=scripts/bazel-status.sh
 build --@rules_rust//rust/settings:extra_rustc_flags=-Cforce-frame-pointers=yes
 build --copt=-fno-omit-frame-pointer
 
+# In-process V8 (board 16258): disable pointer compression so memory64 DAX backing stores can be
+# externally mmap'd up to 1 TiB, compile V8 optimized with -fno-exceptions (except torque).
+build --@v8//:v8_enable_pointer_compression=False
+build --per_file_copt=external/.*v8@-fno-exceptions,-Wno-error,-Wno-invalid-offsetof,-Wno-unused-function,-Wno-deprecated-declarations,-Wno-unneeded-internal-declaration
+build --per_file_copt=external/.*v8/src/torque@-fexceptions
+build --per_file_copt=external/.*v8/src@-O3
+
 # Use hermetic remote JDK 21 for TLA+ (TLC) model checking (zero host JDK needed).
 build --java_runtime_version=remotejdk_21
 build --incompatible_default_to_explicit_init_py

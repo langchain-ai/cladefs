@@ -2385,73 +2385,18 @@ impl Connection {
         if test_hooks::take_fail_dax_attach() {
             return Err(Errno::EIO);
         }
-        if let Some(kind) = open_cell.kind()
-            && kind != bucket_cell::cell::Kind::Disk
-        {
-            log::warn!(
-                "cladefsd: refusing F_DISK DAX attach for cell {} of kind {}",
-                open_cell.cell(),
-                kind.name()
-            );
-            return Err(Errno::EINVAL);
-        }
         let unit = cladefs_core::dax::map_unit();
-        let cell_cap = open_cell.info()?.capacity;
-        let initial_len = (cell_cap.min(window_len) / unit) * unit;
-        let read_only = self.is_read_only();
-        let opened =
-            cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None).and_then(|device| {
-            let blocks = if read_only {
-                block_device::BlockDevice::open_read_only(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )?
-            } else {
-                let blocks = block_device::BlockDevice::open(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )?;
-                blocks.set_sparse_denom(8);
-                blocks
-            };
-            let size = blocks.size()?;
-            if size == 0 {
-                if read_only {
-                    return Err(anyhow::Error::new(Errno::EROFS));
-                }
-                anyhow::ensure!(
-                    initial_len > 0,
-                    "disk cell capacity {cell_cap} / window {window_len} smaller than unit {unit}"
-                );
-                let target_cap =
-                    cladefs_core::memory::disk_cell_capacity(initial_len).max(cell_cap);
-                let _growth = open_cell.stage_capacity_growth(target_cap)?;
-                blocks.resize(initial_len)?;
-                blocks.flush_with_capacity(target_cap)?;
-            } else if !read_only {
-                // Validate persisted image size and alignment BEFORE mutating cell quota so a
-                // rejected attach never produces a durable commit (review 473 #2981).
-                if size <= window_len && size.is_multiple_of(unit) {
-                    let target_cap = cladefs_core::memory::disk_cell_capacity(size);
-                    if cell_cap < target_cap && !open_cell.is_public() {
-                        match open_cell.stage_capacity_growth(target_cap) {
-                            Ok(growth) => {
-                                let _growth = growth;
-                                blocks.flush_with_capacity(target_cap)?;
-                            }
-                            Err(Errno::EROFS | Errno::EACCES | Errno::EPERM) => {}
-                            Err(errno) => return Err(anyhow::Error::new(errno)),
-                        }
-                    }
-                }
-            }
-            Ok((blocks.size()?, blocks))
-        });
-        let (size, blocks) = match opened {
-            Ok((size, blocks)) if size > 0 && size <= window_len && size.is_multiple_of(unit) => {
-                (size, blocks)
-            }
-            Ok((size, _)) => {
+        let how = crate::disk_image::Opening {
+            read_only: self.is_read_only(),
+            window: window_len,
+            unit,
+            max_cached_nodes: None,
+        };
+        let opened = cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None)
+            .and_then(|device| crate::disk_image::open(open_cell, device, how));
+        let (blocks, size) = match opened {
+            Ok((blocks, size)) if how.fits(size) => (blocks, size),
+            Ok((_, size)) => {
                 log::warn!(
                     "cladefsd: a DAX disk's image of {size} bytes, not whole {unit}-byte units \
                      within its window's {window_len}"
@@ -2459,14 +2404,10 @@ impl Connection {
                 return Err(Errno::EINVAL);
             }
             Err(err) => {
-                if let Some(errno) = err.downcast_ref::<Errno>() {
-                    return Err(*errno);
-                }
-                log::error!(
-                    "cladefsd: opening cell {:?}'s image as a DAX disk: {err:#}",
-                    open_cell.cell()
-                );
-                return Err(Errno::EIO);
+                return Err(crate::disk_image::errno_of(
+                    &err,
+                    format_args!("cell {:?}", open_cell.cell()),
+                ));
             }
         };
         *guard = Some(DaxDisk {
@@ -2553,24 +2494,9 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     async fn pull_and_apply_dirty_disk(&self, disk: &mut DaxDisk) -> Result<(), Errno> {
-        let (units, file) = self.request_disk_dirty().await?;
+        let reply = self.request_disk_dirty().await;
         let unit = cladefs_core::dax::map_unit();
-        if units > 0 {
-            let Some(file) = file else {
-                return Err(Errno::EINVAL);
-            };
-            if units > disk.size / unit {
-                return Err(Errno::EINVAL);
-            }
-            if let Err(errno) = apply_dirty_disk_file(&disk.blocks, file, units, unit, disk.size) {
-                if errno == Errno::EIO {
-                    let _ = disk.blocks.abort_staged();
-                    disk.failed = true;
-                }
-                return Err(errno);
-            }
-        }
-        Ok(())
+        apply_disk_dirty_outcome(&disk.blocks, &mut disk.failed, disk.size, unit, reply)
     }
 
     #[cfg(target_os = "macos")]
@@ -3061,11 +2987,64 @@ fn dax_disk_overlay_discards(
     out
 }
 
+/// Consumes the VMM's `DISK_DIRTY` transfer once `units > 0`. Because the VMM has already
+/// transitioned those dirty units to clean before sending `file`, ANY failure validating or
+/// applying the transfer (missing fd, out-of-range unit count, malformed/truncated file, or I/O
+/// error) aborts staged writes and marks `*failed = true` so subsequent commits cannot silently
+/// succeed on stale disk data (board 16127).
+#[cfg(any(target_os = "macos", test))]
+fn apply_disk_dirty_outcome(
+    blocks: &block_device::BlockDevice,
+    failed: &mut bool,
+    disk_size: u64,
+    unit: u64,
+    reply: Result<(u64, Option<OwnedFd>), super::DiskDirtyError>,
+) -> Result<(), Errno> {
+    let (units, file) = match reply {
+        Ok(reply) => reply,
+        Err(super::DiskDirtyError::Retryable(errno)) => return Err(errno),
+        Err(super::DiskDirtyError::Fatal(errno)) => {
+            // Malformed `DISK_DIRTY_ACK` or lost VM connection leaves VMM dirty-bit state unknown:
+            // abort staged writes and latch `failed` so no later commit can succeed on stale dirty
+            // state (board 16156, review 630 #3988/#3989).
+            let _ = blocks.abort_staged();
+            *failed = true;
+            return Err(errno);
+        }
+    };
+    finish_dirty_disk_transfer(blocks, failed, disk_size, unit, units, file)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn finish_dirty_disk_transfer(
+    blocks: &block_device::BlockDevice,
+    failed: &mut bool,
+    disk_size: u64,
+    unit: u64,
+    units: u64,
+    file: Option<OwnedFd>,
+) -> Result<(), Errno> {
+    if units == 0 {
+        return Ok(());
+    }
+    let res = match file {
+        None => Err(Errno::EINVAL),
+        Some(_) if units > disk_size / unit => Err(Errno::EINVAL),
+        Some(file) => apply_dirty_disk_file(blocks, file, units, unit, disk_size),
+    };
+    if let Err(errno) = res {
+        let _ = blocks.abort_staged();
+        *failed = true;
+        return Err(errno);
+    }
+    Ok(())
+}
+
 /// Reads `units` `(offset: u64, data: [u8; unit])` records from `fd` (untrusted VM process file)
 /// and writes or discards each unit in `blocks`. Validates that `fd` is a regular file of exact
 /// expected size and that every record's offset is valid before mutating `blocks` (hotbed review
 /// 270 finding 1493).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn apply_dirty_disk_file(
     blocks: &block_device::BlockDevice,
@@ -3080,11 +3059,14 @@ fn apply_dirty_disk_file(
     let expected_len = units.checked_mul(record_len).ok_or(Errno::EINVAL)?;
     // outside the simulation: wraps the received SCM_RIGHTS descriptor from the VM process.
     let mut file = std::fs::File::from(fd);
-    let meta = file.metadata().map_err(|_| Errno::EINVAL)?;
+    let meta = file.metadata().map_err(|_| Errno::EIO)?;
     if !meta.is_file() || meta.len() != expected_len {
         return Err(Errno::EINVAL);
     }
     file.seek(SeekFrom::Start(0)).map_err(|_| Errno::EIO)?;
+    let read_errno = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof { Errno::EINVAL } else { Errno::EIO }
+    };
     // Pass 1: validate every record header and full readability before mutating `blocks`.
     let mut off_buf = [0u8; 8];
     let mut page_buf = vec![0u8; unit_len];
@@ -3092,8 +3074,8 @@ fn apply_dirty_disk_file(
         let mut reader = std::io::BufReader::with_capacity(64 << 10, &mut file);
         let mut checked = 0u64;
         while checked < units {
-            reader.read_exact(&mut off_buf).map_err(|_| Errno::EINVAL)?;
-            reader.read_exact(&mut page_buf).map_err(|_| Errno::EINVAL)?;
+            reader.read_exact(&mut off_buf).map_err(read_errno)?;
+            reader.read_exact(&mut page_buf).map_err(read_errno)?;
             let offset = u64::from_le_bytes(off_buf);
             let end = offset.checked_add(unit).ok_or(Errno::EINVAL)?;
             if !offset.is_multiple_of(unit) || end > disk_size {
@@ -3107,12 +3089,12 @@ fn apply_dirty_disk_file(
     let mut reader = std::io::BufReader::with_capacity(64 << 10, file);
     let mut done = 0u64;
     while done < units {
-        reader.read_exact(&mut off_buf).map_err(|_| Errno::EIO)?;
-        reader.read_exact(&mut page_buf).map_err(|_| Errno::EIO)?;
+        reader.read_exact(&mut off_buf).map_err(read_errno)?;
+        reader.read_exact(&mut page_buf).map_err(read_errno)?;
         let offset = u64::from_le_bytes(off_buf);
-        let end = offset.checked_add(unit).ok_or(Errno::EIO)?;
+        let end = offset.checked_add(unit).ok_or(Errno::EINVAL)?;
         if !offset.is_multiple_of(unit) || end > disk_size {
-            return Err(Errno::EIO);
+            return Err(Errno::EINVAL);
         }
         let res = if page_buf.iter().all(|&b| b == 0) {
             blocks.discard(offset, unit)
@@ -3123,7 +3105,7 @@ fn apply_dirty_disk_file(
             log::error!("cladefsd: writing dirty DAX disk unit at {offset:#x}: {err:#}");
             return Err(Errno::EIO);
         }
-        done = done.checked_add(1).ok_or(Errno::EIO)?;
+        done = done.checked_add(1).ok_or(Errno::EINVAL)?;
     }
     Ok(())
 }
@@ -3222,7 +3204,7 @@ mod dax_window_coordination_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod dax_disk_tests {
     use super::*;
     use std::io::Write as _;
@@ -3246,7 +3228,7 @@ mod dax_disk_tests {
         blocks.flush().unwrap();
 
         // 1. Non-regular fd (/dev/zero) must be refused with EINVAL without mutating `blocks`.
-        // outside the simulation: macOS unit test verifying untrusted non-regular fd refusal.
+        // outside the simulation: unit test verifying untrusted non-regular fd refusal.
         let dev_zero = std::fs::File::open("/dev/zero").unwrap();
         assert_eq!(
             apply_dirty_disk_file(&blocks, OwnedFd::from(dev_zero), 1, unit, disk_size),
@@ -3277,5 +3259,165 @@ mod dax_disk_tests {
         let mut readback = vec![0u8; unit as usize];
         assert_eq!(blocks.read(0, &mut readback).unwrap(), unit as usize);
         assert_eq!(readback, initial, "malformed dirty disk file mutated blocks");
+    }
+
+    /// Board 16127: once the VMM returns `units > 0`, any failure in `finish_dirty_disk_transfer`
+    /// (including `EINVAL` from missing fd, out-of-range units, truncated/malformed file, or
+    /// unreadable fd) must abort staged writes and mark `disk.failed = true` so retries cannot
+    /// silently succeed after the VMM already cleared its dirty bits.
+    #[test]
+    fn finish_dirty_disk_transfer_marks_disk_failed_on_any_error_after_units_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = cladefs_core::dax::map_unit();
+        let disk_size = 4 * unit;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let open_cell = rt
+            .block_on(cladefs_core::open_cell::OpenCell::create(
+                &dir.path().join("cell"),
+                disk_size,
+            ))
+            .unwrap();
+        let dev = storage_device::DeviceHolder::new(
+            cladefs_fs::OpenCellDevice::new(Arc::new(open_cell), None).unwrap(),
+        );
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.resize(disk_size).unwrap();
+        blocks.flush().unwrap();
+
+        // 0 units is a no-op and leaves `failed == false`.
+        let mut failed = false;
+        assert_eq!(
+            finish_dirty_disk_transfer(&blocks, &mut failed, disk_size, unit, 0, None),
+            Ok(())
+        );
+        assert!(!failed);
+
+        // Retryable negative `DISK_DIRTY_ACK` (e.g. transient EIO before dirty bits change) must
+        // return the errno WITHOUT latching `failed`, allowing a subsequent retry to succeed
+        // (review 630 #3989).
+        let mut failed = false;
+        assert_eq!(
+            apply_disk_dirty_outcome(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                Err(crate::server::DiskDirtyError::Retryable(Errno::EIO)),
+            ),
+            Err(Errno::EIO)
+        );
+        assert!(!failed, "retryable negative DISK_DIRTY_ACK must not poison disk.failed");
+        assert_eq!(
+            apply_disk_dirty_outcome(&blocks, &mut failed, disk_size, unit, Ok((0, None))),
+            Ok(())
+        );
+        assert!(!failed);
+
+        // Fatal `DISK_DIRTY_ACK` (malformed reply or lost connection) must abort staged writes and
+        // poison `failed` (board 16156, review 630 #3988).
+        blocks.write(0, &vec![0xABu8; unit as usize]).unwrap();
+        let mut failed = false;
+        assert_eq!(
+            apply_disk_dirty_outcome(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                Err(crate::server::DiskDirtyError::Fatal(Errno::EINVAL)),
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert!(failed, "fatal DISK_DIRTY_ACK error must poison disk.failed");
+        let mut readback = vec![0xFFu8; unit as usize];
+        blocks.read(0, &mut readback).unwrap();
+        assert!(readback.iter().all(|&b| b == 0), "staged writes must be aborted on fatal error");
+
+        // Missing fd with units > 0 -> EINVAL and failed == true.
+        let mut failed = false;
+        assert_eq!(
+            finish_dirty_disk_transfer(&blocks, &mut failed, disk_size, unit, 1, None),
+            Err(Errno::EINVAL)
+        );
+        assert!(failed, "missing transfer fd must poison disk.failed");
+
+        // Excess unit count -> EINVAL and failed == true.
+        let mut failed = false;
+        let dummy = tempfile::tempfile().unwrap();
+        assert_eq!(
+            finish_dirty_disk_transfer(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                5,
+                Some(OwnedFd::from(dummy)),
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert!(failed, "excess unit count must poison disk.failed");
+
+        // Truncated transfer file -> EINVAL and failed == true (and aborts staged writes).
+        let mut failed = false;
+        let mut trunc = tempfile::tempfile().unwrap();
+        trunc.write_all(&0u64.to_le_bytes()).unwrap();
+        blocks.write(0, &vec![0xAAu8; unit as usize]).unwrap();
+        assert_eq!(
+            finish_dirty_disk_transfer(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                1,
+                Some(OwnedFd::from(trunc)),
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert!(failed, "truncated transfer file (EINVAL) must poison disk.failed");
+        let mut check = vec![0xFFu8; unit as usize];
+        blocks.read(0, &mut check).unwrap();
+        assert!(check.iter().all(|&b| b == 0), "staged writes must be aborted on transfer failure");
+
+        // Write-only fd (EBADF on Pass 1 read) -> EIO and failed == true.
+        let wo_path = dir.path().join("write-only");
+        {
+            let mut f = std::fs::File::create(&wo_path).unwrap();
+            f.write_all(&0u64.to_le_bytes()).unwrap();
+            f.write_all(&vec![0x55u8; unit as usize]).unwrap();
+        }
+        let wo_fd = std::fs::OpenOptions::new().write(true).open(&wo_path).unwrap();
+        let mut failed = false;
+        assert_eq!(
+            finish_dirty_disk_transfer(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                1,
+                Some(OwnedFd::from(wo_fd)),
+            ),
+            Err(Errno::EIO)
+        );
+        assert!(failed, "Pass 1 read error must return EIO and poison disk.failed");
+
+        // Valid transfer succeeds and leaves `failed == false`.
+        let mut ok_file = tempfile::tempfile().unwrap();
+        ok_file.write_all(&0u64.to_le_bytes()).unwrap();
+        ok_file.write_all(&vec![0x7Eu8; unit as usize]).unwrap();
+        ok_file.flush().unwrap();
+        let mut failed = false;
+        assert_eq!(
+            finish_dirty_disk_transfer(
+                &blocks,
+                &mut failed,
+                disk_size,
+                unit,
+                1,
+                Some(OwnedFd::from(ok_file)),
+            ),
+            Ok(())
+        );
+        assert!(!failed);
+        blocks.read(0, &mut check).unwrap();
+        assert!(check.iter().all(|&b| b == 0x7E));
     }
 }

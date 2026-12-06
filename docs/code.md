@@ -80,23 +80,9 @@ board 10598).
   applies changesets (whiteouts, opaque directories), files keeping their
   owners, permissions, times and extended attributes. `cladefsctl import` makes
   a base cell of one, for VMs to boot forks of.
-- `crates/cladefs_fuse`, a crate of its own (board 14536), mounts a `Filesystem`
-  on the host with FUSE (TASK-222): a server of
-  the protocol, a request's bytes in and its reply's out, on every host, and on
-  Linux a mount through `/dev/fuse`, by mount(2) as root or `fusermount3`
-  otherwise. cladefsd, built with its `mount` feature (on unless a build says
-  otherwise; without it the daemon links none of the crate and refuses a mount
-  asked for, saying so) and with `CLADEFSD_MOUNT`
-  naming a MOUNTPOINT and `CLADEFSD_MOUNT_STORES` a DIR, is one mount for any
-  number of cells (TASK-302, TASK-475.2): its Mount service, on the daemon's
-  control socket (`proto/cladefs/mount/v1/mount.proto`; `cladefsctl mount
-  attach`, `create`, `detach`, `list`), takes a tenant's cell of the bucket
-  (TASK-364), its head with it, into `DIR/TENANT/CELL`, an Fxfs cell shown
-  at `MOUNTPOINT/TENANT/CELL` (doc-20), and
-  detaches the cell once the kernel lets go of it, written back; the daemon's
-  drain closes the mount. A cell is so held by one process, whether VMs or the
-  mount serve it. macOS has no open-source FUSE, so no mounts
-  there.
+- The host's FUSE mount of Fxfs cells (`crates/cladefs_fuse`, `CLADEFSD_MOUNT`,
+  its Mount service) went with Fxfs (`hotbed question 673`). Disk cells are
+  files of a FUSE mount now: `crates/cladefsd/src/fuse.rs` (board 16153).
 - `memory.rs` holds `VolatileSlice` and `VolatileSliceMut`, memory cladefs only
   copies into and out of, as a guest may change it concurrently.
 - `error.rs` holds `Errno`, Linux's errno values on every host, mapped from
@@ -156,7 +142,7 @@ Each crate's `Cargo.toml` says in its first lines what it is. cladefs's own, bes
 
 ## `vendor/firecracker`: the VMM
 
-The VMM is a submodule: branch `cladefs-v1.18.0-r8` of
+The VMM is a submodule: branch `cladefs-v1.18.0-r9` of
 [semistrict/firecracker](https://github.com/semistrict/firecracker),
 Firecracker's v1.18.0 release plus cladefs's changes as one
 linear series, each release of it a branch `cladefs-v1.18.0-rN` (rebased from
@@ -173,7 +159,7 @@ upstream's. Every
 cladefs VM, on x86-64 and aarch64 alike, runs its devices on virtio-PCI
 (`--enable-pci`): the extent device's DAX window is a BAR of its own, which
 upstream's MMIO transport has no way to describe, so a VM with the device on
-MMIO does not start (TASK-267, TASK-273). Every commit builds both ways
+MMIO does not start (TASK-267, TASK-273). Its tip builds both ways
 (`scripts/firecracker-series-check.sh`, CI's firecracker-series job). The series
 names no cladefs dependency and holds none of cladefs's in its Cargo.lock, so
 that it builds outside this checkout, as those who take it onto forks of their
@@ -189,13 +175,13 @@ change, `fxdax`, on Firecracker's main branch, where they began, r1's
 (`vendor/firecracker.rewrites`). cladefs ran on libkrun before; it left it for
 Firecracker, which the sandboxes it serves run (TASK-40).
 
-The workspace builds with it checked out (`git submodule update --init`): on
-Linux, cladefs's tests compile its production seccomp filters, upstream's
-(`resources/seccomp`) with the rules the `cladefs` feature adds before each
-thread's own (`resources/cladefs/seccomp`), with its seccompiler, which links
-libseccomp, and run the VM process's side of a DAX window under them, so that a
-system call cladefs makes and the filters refuse fails CI rather than a jailed VM
-(`crates/cladefs/tests/seccomp.rs`, TASK-149.28).
+Its production seccomp filters, upstream's (`resources/seccomp`) with the rules
+the `cladefs` feature adds before each thread's own (`resources/cladefs/seccomp`),
+are exercised where Firecracker runs for real: the guest suites boot their VMs
+in its jailer under them (Nightly's guest suites). The workspace test that ran
+the old host-memory copy-on-write DAX window under them
+(`crates/cladefs/tests/seccomp.rs`, TASK-149.28) went with that window
+(board 15204, board 16192).
 
 | Change | Why |
 |---|---|

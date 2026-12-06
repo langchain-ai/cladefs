@@ -6,7 +6,7 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefsd/src/server.rs
 +++ b/crates/cladefsd/src/server.rs
-@@ -2627,7 +2627,7 @@
+@@ -3530,7 +3530,7 @@
                      daemon,
                      forked,
                      capacity,
@@ -14,4 +14,4 @@
 +                    (path, None, named_cell),
                  )
                  .await?;
-                 let open_cell = open_cell_at(daemon, path, None, Some(arena)).await?;
+                 let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
