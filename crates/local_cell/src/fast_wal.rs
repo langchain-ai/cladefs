@@ -5791,7 +5791,8 @@ mod tests {
                     }
                 }
                 let crashed = dir.crash_corrupting(round << 16 | step);
-                let found = crate::wal::recover_read_only(&crashed, cell_id, None);
+                let keys = Opening::new(cell_id).keys;
+                let found = crate::wal::recover_read_only(&crashed, cell_id, None, &keys);
                 framed += found.is_ok_and(|found| !found.segments.is_empty()) as u64;
                 let opened = LocalCell::recover(crashed)
                     .and_then(|recovering| recovering.open(OPTIONS, Opening::new(cell_id)));
