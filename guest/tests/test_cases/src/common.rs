@@ -980,14 +980,7 @@ fn serve_memory(
     diff_files: &[PathBuf],
 ) -> anyhow::Result<()> {
     use cladefs::cladefsd::control::proto::ServeMemoryRequest;
-    let jailed = std::env::var_os("CLADEFS_FIRECRACKER_JAILER").is_some();
-    let id = |name: &str| -> anyhow::Result<Option<u32>> {
-        match jailed {
-            false => Ok(None),
-            true => Ok(Some(std::env::var(name).with_context(|| name.to_owned())?.parse()?)),
-        }
-    };
-    let (uid, gid) = (id("CLADEFS_JAIL_UID")?, id("CLADEFS_JAIL_GID")?);
+    let (uid, gid) = crate::vm::jail_user()?.unzip();
     let socket = socket.to_str().context("a memory socket's path is UTF-8")?.to_owned();
     let diff_files: Vec<String> = diff_files
         .iter()

@@ -27,8 +27,9 @@ pub struct TestExtentGuestBadConfig {
     pub refusal: &'static str,
 }
 
-/// The version the driver is told it speaks: the device's, this build's, and one more.
-const OTHER_VERSION: (u32, u32) = (9, 10);
+/// The device's protocol version, this build's, which the host tells the guest, as the guest has
+/// no cladefs of its own to ask (board 16395): the driver is told it speaks the next.
+const DEVICE_VERSION: &str = "CLADEFS_EXTENT_DEVICE_VERSION";
 
 #[host]
 mod host {
@@ -47,8 +48,10 @@ mod host {
             let mut vm = Vm::new(2, 512)?;
             vm.guest_kernel()?;
             vm.new_cell("extents", 64 << 20, 0)?;
-            let param = format!("virtio_extent.version={}", OTHER_VERSION.1);
+            let device = cladefs::extent_requests::protocol::VIRTIO_EXTENT_VERSION;
+            let param = format!("virtio_extent.version={}", device + 1);
             vm.module_param(&std::ffi::CString::new(param)?);
+            vm.env(&std::ffi::CString::new(format!("{DEVICE_VERSION}={device}"))?);
             vm.enter(&setup_rootfs(&test_setup)?, &test_setup.test_case)
         }
 
@@ -102,7 +105,8 @@ mod guest {
                 .filter(|name| name.starts_with("virtio"))
                 .collect();
             assert_eq!(bound, Vec::<String>::new(), "the driver took a device of another version");
-            let (device, driver) = OTHER_VERSION;
+            let device: u32 = std::env::var(DEVICE_VERSION).unwrap().parse().unwrap();
+            let driver = device + 1;
             let refused = format!(
                 "the device is of protocol version {device}, this driver of {driver}: refused, as \
                  a driver of another build is"
