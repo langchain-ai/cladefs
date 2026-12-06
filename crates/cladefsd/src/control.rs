@@ -1528,6 +1528,8 @@ impl Cladefsd for Control {
             target_tenant,
             persistent,
             warm,
+            token,
+            capacity,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
@@ -1541,6 +1543,21 @@ impl Cladefsd for Control {
         room_for_a_cell(&self.daemon)?;
         if version == 0 && is_ephemeral {
             return Err(status(Errno::EINVAL));
+        }
+        // cladefs: no placement but its host's holds an ephemeral cell (board 16305).
+        if is_ephemeral && token.is_some() {
+            return Err(saying(
+                Errno::ENOTSUP,
+                "an ephemeral cell takes no placement token: its host's alone holds it".to_owned(),
+            ));
+        }
+        // cladefs: sized in the same call: a persistent fork of a version's alone (board 16305).
+        let capacity = capacity.unwrap_or(0);
+        if capacity != 0 && (is_ephemeral || version == 0) {
+            return Err(saying(
+                Errno::EINVAL,
+                "a capacity is given a persistent fork of a version alone".to_owned(),
+            ));
         }
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
         let dest_tenant = explicit_tenant.unwrap_or(of.tenant);
@@ -1571,17 +1588,30 @@ impl Cladefsd for Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
+        if version != 0 {
+            // cladefs: made on the host, in its canonical directory, opened on the version's state
+            // as the host holds it, sized and placed as asked, its fork's protocol in the background
+            // (board 16305, doc-33 "Cells made off the bucket path"): the call writes nothing to the
+            // bucket.
+            let disk = pool.pick_disk().map_err(status)?;
+            let of_version = (of, version, explicit_tenant);
+            let into = (&disk, dest_tenant);
+            let forking = cells::fork_local(&self.daemon, of_version, into, (token, capacity));
+            // Boxed (board 16216): it holds a cell's opening.
+            let forked = Box::pin(forking).await;
+            let (forked, path) = match forked {
+                Ok(forked) => forked,
+                Err(err) => return Err(self.status_for_cell(of, err).await),
+            };
+            pool.register_cell(forked, path);
+            if warm == Some(true) {
+                let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+            }
+            return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
+        }
         let (disk, staging) = stage_for(&self.daemon, dest_tenant).await?;
-        let forked = match version {
-            0 => {
-                let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-                cells::fork(&self.daemon, from_path, staging.clone(), explicit_tenant).await
-            }
-            _ => {
-                cells::fork_of_version(&self.daemon, of, version, staging.clone(), explicit_tenant)
-                    .await
-            }
-        };
+        let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
+        let forked = cells::fork(&self.daemon, from_path, staging.clone(), explicit_tenant).await;
         let forked = match forked {
             Ok(forked) => forked,
             Err(err) => {
@@ -1589,9 +1619,11 @@ impl Cladefsd for Control {
                 return Err(self.status_for_cell(of, err).await);
             }
         };
-        let _ = commit_staged(&self.daemon, disk, forked, staging).await?;
-        if warm == Some(true) && version != 0 {
-            let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+        let path = commit_staged(&self.daemon, disk, forked, staging).await?;
+        // cladefs: placed as asked, in the same call: the fork and its PlaceCell one (board 16305),
+        // its first opening taking it at that token.
+        if let Some(token) = token {
+            cells::place(&self.daemon, path, token).await.map_err(cell_status)?;
         }
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
     }
@@ -2961,6 +2993,8 @@ mod tests {
             target_tenant: None,
             persistent: Some(true),
             warm: None,
+            token: None,
+            capacity: None,
         };
         let forked = tokio::time::timeout(
             std::time::Duration::from_secs(5),

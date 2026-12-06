@@ -1653,6 +1653,7 @@ mod imp {
                 persistent: Some(!ephemeral),
                 warm: Some(true),
                 token: None,
+                capacity: None,
             })
             .await
             .context("ForkCell(warm=true)")?

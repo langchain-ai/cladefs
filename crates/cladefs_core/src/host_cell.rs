@@ -1477,6 +1477,61 @@ pub async fn fork_on(
     .await
 }
 
+/// cladefs: forks the version the cell `local` is at, whose uploader is `uploader`, to `child`, made
+/// on this host (board 16305, doc-33 "Cells made off the bucket path", the spec's `"localFork"`):
+/// its directory made at `path` as [`fork_on`] makes it, `prepare` giving it what it inherits, placed
+/// at `token` if given, and opened at once on the version's state as this host holds it, kept as
+/// `keeping` says ([`upload::First::Fork`]): its fork's protocol in the background, nothing of it
+/// uploaded before its head is made. Returns its opening. Refused before anything is made as
+/// `fork_on` refuses; its directory removed if its opening fails, nothing of it in the bucket then.
+pub async fn fork_local_on(
+    host: &crate::Host,
+    local: &LocalCell<HostDir>,
+    uploader: &Uploader<HostDir>,
+    (path, child, token): (&Path, Child, Option<u64>),
+    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    keeping: upload::Options,
+) -> Result<Opened, Error> {
+    may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
+    let fork = uploader.local_fork(child).await?;
+    let created_inode =
+        upload::blocking(|| local_cell::create_cell_dir_inode(path)).map_err(|err| {
+            match err.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
+                }
+                _ => Error::new(
+                    anyhow::Error::new(err).context(format!("creating {}", path.display())),
+                ),
+            }
+        })?;
+    let cell = child.cell;
+    let opened = async {
+        upload::blocking(|| -> anyhow::Result<()> {
+            make_child_on(host, local, path, cell, prepare)
+                .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
+            if let Some(token) = token {
+                local_cell::place_host_on(host.local(), path, token, false)?;
+            }
+            Ok(())
+        })
+        .map_err(Error::new)?;
+        let recovering = upload::blocking(|| -> Result<_, Failure> {
+            Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+        })?;
+        let keeping = upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
+        let first = upload::First::Fork(Box::new(fork));
+        let opening = opened_with_head_and_holder_on(host, recovering, keeping, first, None);
+        // Boxed (board 16216): an opening's future is large.
+        Ok::<_, Error>(Box::pin(opening).await?)
+    }
+    .await;
+    if opened.is_err() {
+        upload::blocking(|| discard_created_on(host, path, created_inode, None, None));
+    }
+    opened
+}
+
 /// Shared bucket-fork and local child directory creation used by both at-version forks
 /// ([`fork_on`]) and direct version forks of writable cells ([`fork_through_on`]).
 async fn fork_with_on<F>(

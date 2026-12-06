@@ -208,6 +208,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             let undetached = crate::mounted::unmount_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
+            // cladefs: the cells made here, their heads made in the background (board 16305): a
+            // cell told made at the Ordered level is lost with its host alone, not a drain.
+            daemon.host.local().makings_settled().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             (uploaders.wait_for(|uploading| *uploading == 0).await.is_ok(), undetached)
         })
