@@ -26,6 +26,17 @@
 (*   by its GET) only once every commit it has is acknowledged cold: a     *)
 (*   state switching the stream earlier sends its taker to the new stream  *)
 (*   alone, the old one's commits lost (NoReactivateAfterCover).           *)
+(*                                                                         *)
+(* The same host's next opening (board 16392, `Reopens`): a cell closed    *)
+(* cleanly, its commits acknowledged cold, lets go of its registration (the *)
+(* host moving on to a new stream if it was the last cell of a written one)*)
+(* and keeps its taking; its host's next opening, the taking still its     *)
+(* (no takeover since), registers it again on the stream its head names,   *)
+(* fencing nothing. By sharedDegradeOnFence, which governs a registration  *)
+(* on a stream the host moved on from as it governs a fence's survivors,   *)
+(* it degrades to cold upload until ReactivateCell moves it to the host's  *)
+(* stream (NoDegradeOnReopen: registered on the host's new stream while    *)
+(* its head names the old, its commits there lost to a takeover).          *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -35,6 +46,7 @@ CONSTANTS
     MaxCommits,     \* max commits per cell
     MaxSegs,        \* shared segments 0..MaxSegs per stream epoch
     MaxStreams,     \* host stream epochs 1..MaxStreams
+    Reopens,        \* whether cells close and their hosts open them again (board 16392)
     Rules           \* enabled protocol rules
 
 AllRules == {
@@ -47,6 +59,7 @@ AllRules == {
 ASSUME Rules \subseteq AllRules
 ASSUME MaxSegs >= 1
 ASSUME MaxStreams >= 2
+ASSUME Reopens \in BOOLEAN
 
 R(rule) == rule \in Rules
 
@@ -83,9 +96,11 @@ VARIABLES
     cellNext,       \* [c \in Cells |-> next commit id 0..MaxCommits]
     multiBatched,   \* BOOLEAN: whether a multi-cell batch landed (for Reaches*)
     reclaimedMulti, \* BOOLEAN: whether a rolled multi-cell segment was reclaimed (for Reaches*)
-    reactivated     \* BOOLEAN: whether a cell degraded by a fence was activated again (Reaches*)
+    reactivated,    \* BOOLEAN: whether a cell degraded by a fence was activated again (Reaches*)
+    closed,         \* the cells closed on their owners, each its taking kept for the next opening
+    reopened        \* BOOLEAN: whether an opening went on from a kept taking on its stream (Reaches*)
 
-vars == <<head, sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
+vars == <<head, sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated, closed, reopened>>
 
 RECURSIVE AllSharedCommits(_, _, _, _)
 AllSharedCommits(h, st, seg, c) ==
@@ -120,16 +135,19 @@ Init ==
     /\ multiBatched = FALSE
     /\ reclaimedMulti = FALSE
     /\ reactivated = FALSE
+    /\ closed = {}
+    /\ reopened = FALSE
 
 \* Cell c commits locally into memory on its owning host.
 LocalCommit(c) ==
     LET h == head[c].owner IN
     /\ hostAlive[h]
+    /\ c \notin closed
     /\ cellNext[c] < MaxCommits
     /\ LET id == cellNext[c] + 1 IN
        /\ cellNext' = [cellNext EXCEPT ![c] = id]
        /\ cellLog' = [cellLog EXCEPT ![c] = Append(@, id)]
-    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, hostAlive, cellAcked, cellStream, multiBatched, reclaimedMulti, reactivated>>
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, hostAlive, cellAcked, cellStream, multiBatched, reclaimedMulti, reactivated, closed, reopened>>
 
 \* Host h multiplexes unacked commits from a non-empty subset S of cells it owns into ONE shared
 \* append on `sharedObj[h][hostStream[h]][hostSeg[h]]`.
@@ -154,7 +172,7 @@ SharedAppend(h) ==
                 IF head[c].owner = h /\ cellStream[c] = st THEN
                     IF R("sharedDegradeOnFence") THEN 0 ELSE st + 1
                 ELSE cellStream[c]]
-           /\ UNCHANGED <<head, sharedObj, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated>>
+           /\ UNCHANGED <<head, sharedObj, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated, closed, reopened>>
        ELSE
            \E S \in ((SUBSET ready) \ {{}}) :
                LET entries == [c \in S |->
@@ -167,7 +185,7 @@ SharedAppend(h) ==
                /\ cellAcked' = [c \in Cells |->
                     IF c \in S THEN cellAcked[c] \cup Range(entries[c]) ELSE cellAcked[c]]
                /\ multiBatched' = (multiBatched \/ Cardinality(S) >= 2)
-               /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, reclaimedMulti, reactivated>>
+               /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, reclaimedMulti, reactivated, closed, reopened>>
 
 \* Host h rolls its active shared segment `seg -> seg + 1`.
 SharedRoll(h) ==
@@ -182,7 +200,7 @@ SharedRoll(h) ==
     /\ ~IsFenced(obj)
     /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = Append(@, [kind |-> "rolled", entries |-> <<>>])]
     /\ hostSeg' = [hostSeg EXCEPT ![h] = seg + 1]
-    /\ UNCHANGED <<head, hostStream, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
+    /\ UNCHANGED <<head, hostStream, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated, closed, reopened>>
 
 \* Cold regional uploader acknowledges cell c's commits into `head[c].up`.
 ColdAck(c) ==
@@ -191,7 +209,7 @@ ColdAck(c) ==
     /\ Len(head[c].up) < Len(cellLog[c])
     /\ head' = [head EXCEPT ![c].up = cellLog[c]]
     /\ cellAcked' = [cellAcked EXCEPT ![c] = cellAcked[c] \cup Range(cellLog[c])]
-    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
+    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated, closed, reopened>>
 
 \* Host h reclaims a rolled shared segment `seg` by overwriting with `rolled_tombstone` (`CFTT`).
 \* Under `sharedReclaimAllCells`, EVERY cell with commits in `obj` must have `head[c].up` cover
@@ -212,13 +230,13 @@ ReclaimSharedRolled(h, seg) ==
     /\ canReclaim
     /\ sharedObj' = [sharedObj EXCEPT ![h][st][seg] = <<[kind |-> "rolled_tombstone", entries |-> <<>>]>>]
     /\ reclaimedMulti' = (reclaimedMulti \/ Cardinality(cellsInSeg) >= 2)
-    /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reactivated>>
+    /\ UNCHANGED <<head, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reactivated, closed, reopened>>
 
 \* Compute host h crashes (loses volatile memory for all cells it owned).
 CrashHost(h) ==
     /\ hostAlive[h]
     /\ hostAlive' = [hostAlive EXCEPT ![h] = FALSE]
-    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated>>
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated, closed, reopened>>
 
 \* Taker `t` independently takes over cell `c` from `oldH`, fences `oldH`'s active shared stream
 \* at its tip (`CFWX`), replays ONLY `c`'s commits past `head[c].up`, flushes to `head[c].up`, and
@@ -242,7 +260,9 @@ TakeoverCell(c, t) ==
     /\ head' = [head EXCEPT ![c] = [owner |-> t, up |-> newLog, activeHost |-> t, activeStream |-> hostStream[t]]]
     /\ cellLog' = [cellLog EXCEPT ![c] = newLog]
     /\ cellStream' = [cellStream EXCEPT ![c] = hostStream[t]]
-    /\ UNCHANGED <<hostStream, hostSeg, hostAlive, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated>>
+    \* A taking kept is gone with a takeover: the record no longer its.
+    /\ closed' = closed \ {c}
+    /\ UNCHANGED <<hostStream, hostSeg, hostAlive, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated, reopened>>
 
 \* Cell c, degraded to cold upload by a fence of its host's stream, is activated on the host's
 \* current stream: its state naming the stream, counted by its GET (doc-33). By
@@ -250,16 +270,56 @@ TakeoverCell(c, t) ==
 ReactivateCell(c) ==
     LET h == head[c].owner IN
     /\ hostAlive[h]
+    /\ c \notin closed
     /\ cellStream[c] = 0
     /\ head[c].activeHost = h
     /\ ~R("reactivateAfterCover") \/ Range(cellLog[c]) \subseteq Range(head[c].up)
     /\ head' = [head EXCEPT ![c].activeStream = hostStream[h]]
     /\ cellStream' = [cellStream EXCEPT ![c] = hostStream[h]]
     /\ reactivated' = TRUE
-    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti>>
+    /\ UNCHANGED <<sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti, closed, reopened>>
+
+\* Cell c closes cleanly on its owner h, every commit it has acknowledged cold, keeping its taking:
+\* its registration let go of, the host moving on to a new stream if c was the last cell registered
+\* on a written one (`SharedFastWalHub::unregister_cell`), as no future cell reuses a stream the
+\* collector may sweep.
+CloseCell(c) ==
+    LET h == head[c].owner
+        st == hostStream[h]
+        others == {d \in Cells \ closed : d # c /\ head[d].owner = h /\ cellStream[d] = st}
+        rotate == cellStream[c] = st /\ sharedObj[h][st][0] # <<>> /\ others = {} /\ st < MaxStreams
+    IN
+    /\ Reopens
+    /\ hostAlive[h]
+    /\ c \notin closed
+    /\ head[c].activeHost = h
+    /\ Range(cellLog[c]) \subseteq Range(head[c].up)
+    /\ closed' = closed \cup {c}
+    /\ hostStream' = IF rotate THEN [hostStream EXCEPT ![h] = st + 1] ELSE hostStream
+    /\ hostSeg' = IF rotate THEN [hostSeg EXCEPT ![h] = 0] ELSE hostSeg
+    /\ UNCHANGED <<head, sharedObj, hostAlive, cellLog, cellAcked, cellStream, cellNext, multiBatched, reclaimedMulti, reactivated, reopened>>
+
+\* Host h opens cell c again, going on from the taking it kept (no takeover since): registered on the
+\* stream its head names, fencing nothing. The host moved on from that stream, by
+\* sharedDegradeOnFence it degrades to cold upload, ReactivateCell moving it to the host's stream
+\* once its commits are covered; without, it appends to the host's stream at once.
+ReopenCell(c) ==
+    LET h == head[c].owner
+        st == head[c].activeStream
+    IN
+    /\ c \in closed
+    /\ hostAlive[h]
+    /\ closed' = closed \ {c}
+    /\ cellStream' = [cellStream EXCEPT ![c] =
+                         IF st = hostStream[h] THEN st
+                         ELSE IF R("sharedDegradeOnFence") THEN 0
+                         ELSE hostStream[h]]
+    /\ reopened' = (reopened \/ st = hostStream[h])
+    /\ UNCHANGED <<head, sharedObj, hostStream, hostSeg, hostAlive, cellLog, cellAcked, cellNext, multiBatched, reclaimedMulti, reactivated>>
 
 Next ==
     \/ \E c \in Cells : LocalCommit(c) \/ ColdAck(c) \/ ReactivateCell(c)
+    \/ \E c \in Cells : CloseCell(c) \/ ReopenCell(c)
     \/ \E h \in Hosts : SharedAppend(h) \/ SharedRoll(h) \/ CrashHost(h)
     \/ \E h \in Hosts, seg \in Segs : ReclaimSharedRolled(h, seg)
     \/ \E c \in Cells, t \in Hosts : TakeoverCell(c, t)
@@ -279,5 +339,9 @@ NoMultiCellBatchReclaimed == ~(multiBatched /\ reclaimedMulti)
 
 \* Reachability negation used by mutations/ReachesReactivated.cfg.
 NoReactivated == ~reactivated
+
+\* Reachability negation used by mutations/ReachesReopened.cfg: a cell opened again on its host
+\* went on from its kept taking on the stream its head names.
+NoReopened == ~reopened
 
 =============================================================================
