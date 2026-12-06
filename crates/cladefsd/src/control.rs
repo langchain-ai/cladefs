@@ -1402,6 +1402,20 @@ impl Cladefsd for Control {
             let _ = commit_staged(&self.daemon, disk, made, staging).await?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
+        if !ephemeral {
+            // cladefs: a new cell, its ID its bucket's allocator's, made in its canonical
+            // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
+            // the bucket path"): the call waits for no bucket at the Ordered level.
+            let disk = pool.pick_disk().map_err(status)?;
+            let (path, minted) =
+                cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
+            let asked = (token, kind, fast_wal, upload_interval);
+            let made =
+                cells::create_minted(&self.daemon, path.clone(), capacity, minted, asked).await;
+            let made = made.map_err(cell_status)?;
+            pool.register_cell(made, path);
+            return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
+        }
         let (disk, staging) = stage_for(&self.daemon, tenant).await?;
         let made = match cells::create(
             &self.daemon,

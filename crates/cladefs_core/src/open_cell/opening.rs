@@ -529,6 +529,30 @@ impl OpenCell {
         Ok(cell)
     }
 
+    /// cladefs: makes a new cell directory at `path` on `host` as [`OpenCell::create_placed_on`]
+    /// does, and returns its cell and its close, the cell marked closing already, so that its next
+    /// opening waits for it: a cell made here closes once its head is created and what it holds is
+    /// uploaded (board 16305), which its maker need not wait for.
+    pub async fn create_placed_closing_on(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Kind,
+        keeping: local_cell::upload::Options,
+    ) -> Result<(CellId, futures::future::BoxFuture<'static, ()>), Error> {
+        let opened = Self::made_placed_with_mode_on(
+            host,
+            path.as_ref(),
+            (capacity, of, token),
+            Some(kind),
+            keeping,
+            true,
+        )
+        .await?;
+        let cell = opened.local.description().cell;
+        Ok((cell, opened.closing()))
+    }
+
     /// Like [`OpenCell::create_placed_on`], keeping `UNMADE` (carrying `owned-holder:<hex>`) on
     /// disk when a newly minted bucket cell is staged prior to atomic publication rename so a
     /// crash or failed rename before publication retains its retirement identity for cleanup and

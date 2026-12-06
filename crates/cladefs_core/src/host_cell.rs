@@ -122,6 +122,10 @@ pub enum CellOf {
     /// already ([`new_cell_at`]), as the FUSE mount's are, or one a test chose, no allocator's, for
     /// tests that write extents of a cell they name, or take it again.
     Named(CellId),
+    /// cladefs: a new cell, its ID its bucket's allocator gave it just now ([`new_cell`]), so that
+    /// no head of it is anywhere: made as [`CellOf::New`] makes one, with no read of its head
+    /// (board 16305), as a daemon makes a cell in its canonical directory, named before it is made.
+    Minted(CellId),
 }
 
 /// What the name of the directory beside a cell's that is its own file bucket ends with, where no
@@ -754,6 +758,15 @@ impl Opened {
         drop((local, bucket));
         uploader.close().await;
     }
+
+    /// cladefs: its close ([`Opened::close`]), the cell marked closing now, so that an opening of
+    /// it after waits for it: for a caller that lets it close behind, as a cell made here closes
+    /// once its head is created (board 16305).
+    pub fn closing(self) -> futures::future::BoxFuture<'static, ()> {
+        use futures::FutureExt as _;
+        self.local.closing();
+        self.close().boxed()
+    }
 }
 
 /// The bucket the cell directory at `path` names on `host`, if its description is there.
@@ -900,7 +913,7 @@ pub async fn create_unmade_with_kind_on(
     };
     let made = async {
         match of {
-            CellOf::New(_) => {
+            CellOf::New(_) | CellOf::Minted(_) => {
                 created_dir_inode = create_dir()?;
                 created_dir = true;
             }
@@ -942,13 +955,23 @@ pub async fn create_unmade_with_kind_on(
         if let Some(kind) = expected_kind {
             check_disk_gate(kind)?;
         }
+        // cladefs: a new cell's head is made by its first opening, in its final form, taken
+        // (`upload::First::Root`, board 16305): no request of the bucket's before the cell opens
+        // but its ID's, which the host's allocator block gives.
+        let mut root = None;
         let (cell, kind, initial_head, owned_bucket_child) = match of {
             CellOf::New(tenant) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
                 let cell = new_cell(&bucket, tenant).await?;
-                let created_head = make_keys_on(host, &bucket, cell).await?;
-                (cell, kind, None, created_head)
+                root = Some(upload::First::Root { owner: rand::random() });
+                (cell, kind, None, true)
+            }
+            CellOf::Minted(cell) => {
+                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
+                check_disk_gate(kind)?;
+                root = Some(upload::First::Root { owner: rand::random() });
+                (cell, kind, None, true)
             }
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
@@ -1037,18 +1060,23 @@ pub async fn create_unmade_with_kind_on(
         // Taking an existing cell (`initial_head.is_some()`) remains cancellable until the cell
         // opens; a newly created cell (`initial_head.is_none()`) has already allocated its bucket
         // head/keys and runs to completion (board 5599, board 14867).
-        let mut opened = if initial_head.is_some() {
-            opened_with_head_and_holder_on(host, recovering, keeping, initial_head, intended_holder)
-                .await?
-        } else {
-            crate::caller::finish_to_end(opened_with_head_and_holder_on(
-                host,
-                recovering,
-                keeping,
-                None,
-                intended_holder,
-            ))
-            .await?
+        let mut opened = match (initial_head, root) {
+            (Some(read), _) => {
+                let first = upload::First::Read(Some(read));
+                opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder)
+                    .await?
+            }
+            (None, first) => {
+                let first = first.unwrap_or(upload::First::Read(None));
+                let opening = opened_with_head_and_holder_on(
+                    host,
+                    recovering,
+                    keeping,
+                    first,
+                    intended_holder,
+                );
+                crate::caller::finish_to_end(opening).await?
+            }
         };
         opened.owned_bucket_child = owned_bucket_child;
         opened.created_dir_inode = created_dir_inode;
@@ -1160,8 +1188,8 @@ pub async fn open_with_head_on(
                     )),
                 }
             })?;
-            opened_with_head_and_holder_on(host, recovering, keeping, initial_head, intended_holder)
-                .await
+            let first = upload::First::Read(initial_head);
+            opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder).await
         }
         Err(recover_err) => {
             // cladefs: for an active Fast WAL cell, local disk is cache-only (doc-29, Hotbed
@@ -1271,7 +1299,7 @@ async fn opened_on(
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    opened_with_head_and_holder_on(host, recovering, keeping, None, None).await
+    opened_with_head_and_holder_on(host, recovering, keeping, upload::First::Read(None), None).await
 }
 
 /// Like [`opened_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader.
@@ -1281,17 +1309,18 @@ async fn opened_with_head_on(
     keeping: upload::Options,
     initial_head: Option<bucket_cell::head::Read>,
 ) -> Result<Opened, Failure> {
-    opened_with_head_and_holder_on(host, recovering, keeping, initial_head, None).await
+    let first = upload::First::Read(initial_head);
+    opened_with_head_and_holder_on(host, recovering, keeping, first, None).await
 }
 
-/// Like [`opened_with_head_on`], using a caller-supplied non-zero `holder` when given (so newly
-/// created roots and forks persist their intended taking holder in `UNMADE` before `head::take`;
-/// review 444 #2812/#2813).
+/// Like [`opened_with_head_on`], its head found as `first` says (board 16305), using a
+/// caller-supplied non-zero `holder` when given (so newly created roots and forks persist their
+/// intended taking holder in `UNMADE` before `head::take`; review 444 #2812/#2813).
 async fn opened_with_head_and_holder_on(
     host: &crate::Host,
     recovering: Recovering<HostDir>,
     keeping: upload::Options,
-    initial_head: Option<bucket_cell::head::Read>,
+    first: upload::First,
     intended_holder: Option<u64>,
 ) -> Result<Opened, Failure> {
     let url = recovering.bucket().map(str::to_owned);
@@ -1303,13 +1332,13 @@ async fn opened_with_head_and_holder_on(
     let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;
     let holding = (holder, keeping);
-    let opening = upload::open_with_head_cancellable(
+    let opening = upload::open_first_cancellable(
         recovering,
         options(),
         bucket.clone(),
         holding,
         &runtime,
-        initial_head,
+        first,
         crate::caller::cancelled(),
     );
     let (local, uploader) = opening.await?;
@@ -3031,6 +3060,8 @@ mod tests {
         let ext = storage_device::ExtentId::new(fxfs_cell.id, 1);
         fxfs.local.write(ext, 0, &[0x5a; 4096]).await.unwrap();
         fxfs.local.commit(None).await.unwrap();
+        // Its head created behind its opening (board 16305).
+        fxfs.uploader.born().await.unwrap();
         let head_v2 = seed.get(&layout::head(fxfs_cell)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(head_v2.bytes[..4].try_into().unwrap()),
@@ -3097,11 +3128,13 @@ mod tests {
             "storage=3 must write v20 store: {store_v3}"
         );
         assert!(store_v3.contains("\nkind disk\n"), "v20 store must record kind disk: {store_v3}");
+        // Its head created behind its opening (board 16305).
+        disk.uploader.born().await.unwrap();
         let head_v3 = seed.get(&layout::head(disk_cell)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(head_v3.bytes[..4].try_into().unwrap()),
-            layout::FORMAT.current,
-            "storage=3 must write v37 bucket Head"
+            layout::format_for_storage(layout::STORAGE_DISK_KIND),
+            "storage=3 must write v37 bucket Head (layout 38 is storage 5's)"
         );
         assert_eq!(
             layout::Head::decode(disk_cell, &head_v3.bytes).unwrap().kind,
