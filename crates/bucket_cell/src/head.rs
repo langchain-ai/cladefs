@@ -149,6 +149,13 @@ impl Held {
         self
     }
 
+    /// cladefs: held, its writer opening it as `opening` says: a claim's going by a zonal made
+    /// record, made by a fork's protocol ([`crate::lifecycle::claim_made`]).
+    pub(crate) fn opening(mut self, opening: Opening) -> Self {
+        self.opening = Some(opening);
+        self
+    }
+
     /// The head as its write left it: what a later change of it starts from
     /// ([`crate::lifecycle::Start::Found`]), a read less.
     pub fn read(&self) -> Read {
@@ -405,6 +412,22 @@ pub fn check_takeable(
     for_promotion: bool,
 ) -> Result<Option<Kind>, Error> {
     head.writable()?;
+    check_claimable(cell, head, token, kind, for_promotion)
+}
+
+/// [`check_takeable`] but for its refusal of a fork's child being made ([`Head::writable`]): a
+/// claim going by a zonal made record makes the fork itself before its writer opens
+/// ([`crate::lifecycle::claim_made`]).
+fn check_claimable(
+    cell: CellId,
+    head: &Head,
+    token: u64,
+    kind: Option<Kind>,
+    for_promotion: bool,
+) -> Result<Option<Kind>, Error> {
+    if head.deleted() {
+        return Err(Error::Deleted);
+    }
     if head.shredded {
         return Err(crate::keys::shredded(cell));
     }
@@ -547,7 +570,8 @@ pub async fn take(
 /// but the taking; its writer then opens it from the maker's epoch, whose WAL is `wal`, fencing the
 /// maker and replaying that WAL as any take ([`crate::Writer::holding`]). None if a record is
 /// there, the maker's or another taker's, which a [`take`] then claims as any. The maker's own
-/// create, after, finds the key taken, and its writer is fenced.
+/// create, after, finds the key taken, and its writer is fenced. Refused for a fork's child being
+/// made, whose claim makes the fork too ([`crate::lifecycle::claim_made`]).
 pub async fn claim_made(
     bucket: &impl Bucket,
     cell: CellId,
@@ -555,6 +579,26 @@ pub async fn claim_made(
     taking: &Taking,
     wal: layout::ActiveWal,
 ) -> Result<Option<Held>, Error> {
+    made.writable()?;
+    let (next, opening) = made_claim(bucket, cell, made, taking, wal).await?;
+    match bucket::create(bucket, &layout::head(cell), Record::of(&next).encode()).await? {
+        Created::Created(version) => Ok(Some(Held { head: next, version, opening: Some(opening) })),
+        Created::Exists(_) => Ok(None),
+    }
+}
+
+/// cladefs: the record a claim going by `cell`'s zonal made record `made` creates ([`claim_made`]),
+/// and what its writer opens with: at the epoch after its maker's, holding all `made` holds but the
+/// taking's holder, token and kind, its fork still being made if `made` is a fork's child's.
+/// Refused below layout 39, for a record or WAL its maker never writes, and as [`check_takeable`]
+/// refuses but for a fork being made.
+pub(crate) async fn made_claim(
+    bucket: &impl Bucket,
+    cell: CellId,
+    made: Head,
+    taking: &Taking,
+    wal: layout::ActiveWal,
+) -> Result<(Head, Opening), Error> {
     let storage = bucket.storage_for(cell).await?;
     if storage < layout::STORAGE_EPOCH_STATES {
         return Err(Error::FormatGated {
@@ -570,7 +614,7 @@ pub async fn claim_made(
             made.opened, made.epoch
         )));
     }
-    let kind = check_takeable(cell, &made, taking.token, taking.kind, taking.for_promotion)?;
+    let kind = check_claimable(cell, &made, taking.token, taking.kind, taking.for_promotion)?;
     let epoch = made
         .epoch
         .checked_add(1)
@@ -579,17 +623,12 @@ pub async fn claim_made(
     let (holder, token) = (taking.holder, taking.token);
     let format = layout::FORMAT.current;
     let next = Head { format, epoch, holder, token, kind, swaps: 0, ..made };
-    match bucket::create(bucket, &layout::head(cell), Record::of(&next).encode()).await? {
-        Created::Created(version) => {
-            let opening = Opening {
-                fast_wal: taking.fast_wal,
-                fast_wal_allowed: taking.fast_wal_allowed.clone(),
-                made_wal: Some(wal),
-            };
-            Ok(Some(Held { head: next, version, opening: Some(opening) }))
-        }
-        Created::Exists(_) => Ok(None),
-    }
+    let opening = Opening {
+        fast_wal: taking.fast_wal,
+        fast_wal_allowed: taking.fast_wal_allowed.clone(),
+        made_wal: Some(wal),
+    };
+    Ok((next, opening))
 }
 
 /// Swaps `cell`'s head from `held`, as its holder last wrote it, to `next`: with the condition
