@@ -1029,8 +1029,12 @@ pub async fn inspect_cancellable<D: Dir>(
             ))
             .await?;
         // If `recover_under_from` restarted from a newer cold head, restart from that head so the
-        // cold state and active Fast WAL snapshot share a consistent head (review 724 #4456).
-        if recovered.head.as_ref() != Some(&found) {
+        // cold state and active Fast WAL snapshot share a consistent head (review 724 #4456). Of
+        // a record of 39, the head it recovered is the one read walked past its newest state's
+        // end, the same head still while its taking and newest state are (`head::unchanged`): never
+        // equal to the read whenever segments past that end are uploaded, which every stat of the
+        // closed cell then refused, `ESTALE` (board 16428).
+        if !head::unchanged(Some(&found), recovered.head.as_ref()) {
             continue;
         }
         let cold_uploaded = recovered.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
