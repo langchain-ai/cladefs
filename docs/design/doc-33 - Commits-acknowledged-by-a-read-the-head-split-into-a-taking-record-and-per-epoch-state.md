@@ -301,10 +301,14 @@ lands before the child uploads anything, so a pass that lists references after t
 what the child inherits (as today). A cell's zonal `<C>made` is deleted once its cold record exists;
 a sweep keeps it while no cold record exists and its host incarnation lives.
 
-**What has to be modelled** (specs/bucket, specs/fast-wal): a writer open before its record
-(Ordered: the record created later, `recordBeforeUpload`; crash before it loses the cell); a fork
-made locally, its protocol later, failing after its writer started; the Fast WAL create: the zonal
-record, a taker creating the cold record first and fencing the maker.
+**Modelled** (specs/bucket, specs/fast-wal): `MakeLocal` (a writer open at epoch 1 before its
+record, `"makeLocal"`), `CreateRecord` (its record in final form, create-if-absent, in the
+background), uploads waiting for a made record (`recordBeforeUpload`), a crash before it losing the
+cell; `"localFork"` (the child's writer open at the restore's start on the version's state, the
+fork's record created claimed, its protocol after, failing after the writer started: models
+BucketLocalMake, BucketLocalFork, NoForksReferFirstLocal); FastWal.tla's `MakeFast` (the zonal made
+record, `zmade`) and `ColdCreate`, a taker going by the zonal record and fencing the maker
+(`zonalMade`: FastWalMake, NoZonalMade, ReachesMakerFenced).
 
 ## Why we did not find this first
 
@@ -518,11 +522,17 @@ set of the cases each guards):
 | `contiguousPrefix` | NoContiguousPrefix, NothingNeededGone | ReachesPastEndWalked |
 | `droppedNamed` | NoDroppedNamed, DropsStay | ReachesDroppedPastEnd |
 | `collectorToStateEnd` | NoCollectorToStateEnd, NothingNeededGone | ReachesPastStateEnd |
+| `recordBeforeUpload` (cells made off the bucket path) | NoRecordBeforeUpload, NothingNeededGone | ReachesLocalMade, ReachesPassOverUnmade, ReachesLocalForkFailed |
 
 An acknowledgement's GET and its answer are one step but where a model names `"ackSplit"`, and a
 state lands and counts as it is written but where it names `"lateStates"`: the race models
 (NoPrefixBeforeGet, NoStatesTrusted, NoCollectorReread, the open-CAS probes, BucketLateStates)
 name them, the rest stay under ten minutes.
+
+`NamedEpochsStay` (closed runs only grow) holds for trusted readers: TLC found (BucketTakeovers)
+the runs shrink between two steps of a take mid-way, a superseded taker's state having named a late
+segment its successor's walk missed; nothing acts on states then, and the next trusted reader's
+runs extend the last's, so the property is checked across steps where both are trusted.
 
 States built one at a time on the one before (doc-33's "serialised") hold by construction: a
 session has one state in flight (`sput`); that is the code's lock, not a protocol rule.

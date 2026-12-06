@@ -322,12 +322,12 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "originsKept", "forksRecordFirst", "retirementsMarked",
              "versionsKept", "versionsCarried", "versionsAcked",
              "prefixBeforeGet", "statesTrusted", "collectorReread", "contiguousPrefix",
-             "droppedNamed", "collectorToStateEnd"}
+             "droppedNamed", "collectorToStateEnd", "recordBeforeUpload"}
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
            "deleteRoot", "landInOrder", "version", "dropVersion", "state", "ackSplit", "lateStates",
-           "slowClaim"}
+           "slowClaim", "makeLocal", "localFork"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -731,7 +731,7 @@ ClaimAs(h, b, rec) ==
                  runs |-> <<>>, chain |-> <<>>, hckpt |-> <<>>, seq |-> 0, next |-> <<0, 0>>,
                  up |-> {}, done |-> {}, open |-> {}, ckptThrough |-> -1, ckptPut |-> None,
                  durable |-> None, vers |-> {}, dropped |-> {}, pdrops |-> {}, get |-> None,
-                 sn |-> 0, sput |-> None, dirty |-> FALSE, rec |-> rec]
+                 sn |-> 0, sput |-> None, dirty |-> FALSE, rec |-> rec, unmade |-> FALSE]
        IN /\ head' = [head EXCEPT ![b] = [rec EXCEPT !.epoch = e, !.token = tok[h][b],
                                                    !.holder = gen + 1,
                                                    !.opened = IF fresh THEN e ELSE @]]
@@ -759,7 +759,8 @@ Claim(h, b) == "slowClaim" \notin Can /\ Claimable(h, b, head[b]) /\ ClaimAs(h, 
 ClaimRead(h, b) ==
     /\ "slowClaim" \in Can /\ takes < MaxTakes /\ Claimable(h, b, head[b])
     /\ ses' = [ses EXCEPT ![h][b] = [pc |-> "claiming", rec |-> head[b], gen |-> 0,
-                                     ckptPut |-> None, sput |-> None, get |-> None]]
+                                     ckptPut |-> None, sput |-> None, get |-> None,
+                                     unmade |-> FALSE]]
     /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
 
 \* Its write, conditional on the record it read (swapsInPlace): the record changed since, it stops.
@@ -772,6 +773,47 @@ ClaimWrite(h, b) ==
        THEN ClaimAs(h, b, s.rec)
        ELSE /\ Stopped(h, b)
             /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+
+\* A writer of b on h open before b's record is in the bucket (doc-33, cells made off the bucket
+\* path): epoch 1, the holder g, of h's placement's token, from the state st (Fresh, or a fork's
+\* origin's), its record to create rec, made later (unmade) or by its fork's protocol.
+LocalSession(h, b, origin, st, g, rec, unmade) ==
+    [gen |-> g, pc |-> "ready", epoch |-> 1, token |-> tok[h][b], origin |-> origin, from |-> 0,
+     st |-> st, at |-> 0, end |-> 0, runs |-> <<>>, chain |-> <<>>, hckpt |-> <<>>, seq |-> 0,
+     next |-> IF R("epochSequences") THEN Max2(st.next, <<1, 0>>) ELSE st.next,
+     up |-> {}, done |-> {}, open |-> {}, ckptThrough |-> -1, ckptPut |-> None, durable |-> {},
+     vers |-> {}, dropped |-> {}, pdrops |-> {}, get |-> None, sn |-> 0, sput |-> None,
+     dirty |-> FALSE, rec |-> rec, unmade |-> unmade]
+
+\* h makes the cell c on its own, at the Ordered level (doc-33): c's ID its allocator's, no cell's
+\* nor a removed one's; its writer open at once, holding the taking its record will say, the call
+\* answered, the record to be created later, in its final form (made, claimed: `opened` 1).
+MakeLocal(h, c) ==
+    /\ "makeLocal" \in Can /\ takes < MaxTakes
+    /\ c # Root /\ head[c] = None /\ c \notin gone /\ makers[c] = {}
+    /\ \A h2 \in Hosts : ses[h2][c] = None /\ IF proc[h2] = None THEN TRUE ELSE proc[h2].b # c
+    /\ LET g == gen + 1
+           r == [Record("root", <<>>, <<"made", c, h>>, 0)
+                   EXCEPT !.epoch = 1, !.token = tok[h][c], !.holder = g, !.opened = 1]
+       IN ses' = [ses EXCEPT ![h][c] = LocalSession(h, c, <<>>, Fresh, g, r, TRUE)]
+    /\ makers' = [makers EXCEPT ![c] = @ \cup {<<"made", c, h>>}]
+    /\ taken' = [taken EXCEPT ![c] = IF tok[h][c] > @ THEN tok[h][c] ELSE @]
+    /\ seen' = seen \cup {"localMade"}
+    /\ gen' = gen + 1 /\ takes' = takes + 1
+    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, passes, places, crashes, mints>>
+    /\ UNCHANGED <<commits, nextTag, acked, minted, twice, doomed, relocated, placed, errors>>
+
+\* The background create of a cell made on h alone: its record, in its final form, at a key no
+\* other cell's (create-if-absent). Found there, or the ID removed, the writer stops.
+CreateRecord(h, b) ==
+    LET s == ses[h][b] IN
+    /\ s # None /\ s.pc = "ready" /\ s.unmade
+    /\ IF head[b] = None /\ b \notin gone
+       THEN /\ head' = [head EXCEPT ![b] = s.rec]
+            /\ ses' = [ses EXCEPT ![h][b].unmade = FALSE]
+       ELSE Stopped(h, b) /\ UNCHANGED head
+    /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, wal,
+                   tok, proc, gc, truthVars, countVars>>
 
 \* The take freezes where F ends, once, in one read of the bucket (its GETs and LISTs one after
 \* another are this read: a write landing between them is one landing after): F's newest state,
@@ -1017,6 +1059,10 @@ Upload(h, b) ==
         I == {i \in DOMAIN ws : ws[i].s \notin s.up}
         w == ws[Min(I)]
     IN /\ Ready(h, b) /\ I # {}
+       \* Nothing of a cell reaches the bucket before its record, made (recordBeforeUpload): the
+       \* collector deletes the objects of a cell with no record, and a fork's not made yet may fail.
+       /\ R("recordBeforeUpload") =>
+             /\ ~s.unmade /\ head[b] # None /\ head[b].kind \in {"root", "fork"}
        /\ own' = IF w.o.own = None THEN own
                  ELSE own \cup {[b |-> b, e |-> w.o.epoch, s |-> w.s, x |-> w.o.own]}
        /\ inflight' = inflight \cup {[h |-> h, b |-> b, g |-> s.gen, s |-> w.s, o |-> w.o]}
@@ -1205,7 +1251,8 @@ StateCount(h, b) ==
 
 WriterNext ==
     \/ \E h \in Hosts, b \in Cells :
-          \/ Claim(h, b) \/ ClaimRead(h, b) \/ ClaimWrite(h, b) \/ Freeze(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenGet(h, b)
+          \/ Claim(h, b) \/ ClaimRead(h, b) \/ ClaimWrite(h, b) \/ Freeze(h, b)
+          \/ MakeLocal(h, b) \/ CreateRecord(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenGet(h, b)
           \/ Mint(h, b) \/ Commit(h, b) \/ Upload(h, b) \/ AckGet(h, b) \/ AckApply(h, b) \/ AckNow(h, b)
           \/ Checkpoint(h, b) \/ CheckpointLand(h, b) \/ WriteState(h, b) \/ StateCount(h, b)
           \/ DropVersion(h, b)
@@ -1278,7 +1325,11 @@ ForkRefs(q) == IF R("references") THEN {RefOf(q.og[1], q.og[2], q.b)} ELSE {}
 
 \* The record of the child of the restore q, being made (forksPending), of its version.
 Forking(q) == [Record(IF R("forksPending") THEN "forking" ELSE "fork", q.og, q.o, q.bs)
-                   EXCEPT !.ver = q.v]
+                   EXCEPT !.ver = q.v,
+                          \* A fork made on its host first (q.lg, its writer's holder): claimed in its
+                          \* record's create.
+                          !.epoch = IF q.lg > 0 THEN 1 ELSE 0, !.holder = q.lg,
+                          !.token = IF q.lg > 0 THEN q.tk ELSE 0, !.opened = IF q.lg > 0 THEN 1 ELSE 0]
 
 \* The restore q, to its child, begun on h: first the child's record, saying it is being made
 \* (forksPending), then its reference (forksRecordFirst), before it reads the head naming the
@@ -1294,8 +1345,19 @@ Restoring(h, q) ==
              /\ head' = [head EXCEPT ![q.b] = Forking(q)]
              /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = IF refers THEN "refer" ELSE "check"]]
              /\ UNCHANGED refs
-       /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, ses, wal,
-                      tok, gc, truthVars, countVars>>
+       \* A fork made on its host first ("localFork", doc-33): the child's writer open at once, its
+       \* state the version's, read from the host's copy; its protocol the steps after.
+       /\ IF q.lg = 0 THEN UNCHANGED <<ses, truthVars, countVars>>
+          ELSE /\ ses' = [ses EXCEPT ![h][q.b] =
+                             LocalSession(h, q.b, q.og, Inherit(StateAt(q.og[1], q.og[2]).st), q.lg,
+                                          Forking(q), FALSE)]
+               /\ gen' = gen + 1 /\ takes' = takes + 1
+               /\ taken' = [taken EXCEPT ![q.b] = IF q.tk > @ THEN q.tk ELSE @]
+               /\ seen' = seen \cup {"localFork"}
+               /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated,
+                              placed, errors, passes, places, crashes, mints>>
+       /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, wal,
+                      tok, gc>>
 
 \* A restore of a version of b to c (TASK-476): of b at the version's segment, its base the
 \* version's commit, a version b's states name as the restore begins, trusted (statesTrusted): no
@@ -1305,9 +1367,13 @@ StartRestore(h, c, b) ==
     /\ "restore" \in Can /\ proc[h] = None
     /\ head[c] = None /\ c \notin {Root, b} \cup gone
     /\ Trusted(b)
+    /\ \A h2 \in Hosts : ses[h2][c] = None
     /\ \E v \in ReaderVers(b) :
-         Restoring(h, [op |-> "restore", b |-> c, pc |-> "check", o |-> <<"restore", c, h>>,
-                       tk |-> tok[h][c], og |-> <<b, v.at>>, bs |-> v.id, v |-> <<b, v.id>>])
+         LET local == "localFork" \in Can IN
+         /\ local => takes < MaxTakes /\ StateAt(b, v.at).ok
+         /\ Restoring(h, [op |-> "restore", b |-> c, pc |-> "check", o |-> <<"restore", c, h>>,
+                          tk |-> tok[h][c], og |-> <<b, v.at>>, bs |-> v.id, v |-> <<b, v.id>>,
+                          lg |-> IF local THEN gen + 1 ELSE 0])
 
 Done(h) == proc' = [proc EXCEPT ![h] = None]
 \* A deletion of the cell proc[h] names, after a failed restore.
@@ -1365,9 +1431,10 @@ ProcStep(h) ==
                     ELSE UNCHANGED <<head, makers, relocated, refs>>
                  /\ Done(h)
        /\ doomed' = IF failed THEN doomed \cup {q.o} ELSE doomed
+       /\ seen' = IF failed /\ q.lg > 0 THEN seen \cup {"localForkFailed"} ELSE seen
        /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, ses, wal,
                       tok, gc, countVars>>
-       /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, relocated, taken, placed, errors>>
+       /\ UNCHANGED <<commits, nextTag, acked, minted, twice, relocated, taken, placed, errors>>
 
 HostNext ==
     \/ \E h \in Hosts : Crash(h) \/ ProcStep(h)
@@ -1432,8 +1499,12 @@ GcStart(c) ==
                                                         ELSE RefsUnder(c),
                                                !.stale = RefsUnder(c) \cap marked,
                                                !.rec0 = head[c]]]
+    /\ seen' = IF head[c] = None /\ \E h \in Hosts : ses[h][c] # None /\ ses[h][c].pc = "ready"
+               THEN seen \cup {"passOverUnmade"} ELSE seen
     /\ passes' = i
-    /\ UNCHANGED <<bucketVars, hostVars, truthVars, gen, takes, places, crashes, mints>>
+    /\ UNCHANGED <<bucketVars, hostVars, gen, takes, places, crashes, mints>>
+    /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken, placed,
+                   errors>>
 
 \* The cell's states read, its record read again (collectorReread, doc-33): changed since the pass
 \* read it, the pass gives up on the cell; without the rule, it goes on by the record it read
@@ -1709,6 +1780,9 @@ NoRereadChanged == "rereadChanged" \notin seen
 NoPastEndWalked == "pastEndWalked" \notin seen
 NoDroppedPastEnd == "droppedPastEnd" \notin seen
 NoPastStateEnd == "pastStateEnd" \notin seen
+NoLocalMade == "localMade" \notin seen
+NoLocalForkFailed == "localForkFailed" \notin seen
+NoPassOverUnmade == "passOverUnmade" \notin seen
 
 \* No extent ID is minted twice.
 NoIdTwice == ~twice
@@ -1767,13 +1841,16 @@ DeletedUntaken ==
     \A h \in Hosts, b \in Cells :
         (Ready(h, b) /\ Taking(ses[h][b], b)) => head[b] # None /\ ~Deleted(head[b])
 
-\* A closed run keeps its epochs while the record stands (TASK-449, board 6017; doc-33): a take's
-\* open adds the epoch it closed, a deletion keeps the runs, and nothing renames one; only a
-\* removal deletes a record, with its cell. So an origin keeps the epoch of its parent's segment,
+\* A closed run keeps its epochs, as trusted readers find them (TASK-449, board 6017; doc-33): from one
+\* step to the next where both may act on b's states (no take mid-way), the runs only grow. While a
+\* take is mid-way they may change (a superseded taker's state, landed, naming a late segment its
+\* successor's walk missed: TLC's BucketTakeovers trace of 2026-12-05), but nothing acts on them
+\* then; and a taker goes on from the newest state its claim found, so the runs the next trusted
+\* reader sees extend those the last one did. So an origin keeps the epoch of its parent's segment,
 \* and recovery reads the checkpoint there by its key, whenever after.
 NamedEpochsStay ==
     [][\A b \in Cells :
-          head[b] # None /\ head'[b] # None =>
+          head[b] # None /\ head'[b] # None /\ Trusted(b) /\ Trusted(b)' =>
               LET r == RunsFor(b, head[b])
                   r2 == RunsFor(b, head[b])'
               IN /\ Len(r) <= Len(r2)

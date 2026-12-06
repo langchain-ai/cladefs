@@ -65,6 +65,13 @@
 (*   (ClearWalOnTake: the claim writes the taker's state at once).         *)
 (* - activateAfterFlush: the take's first state and open come only after   *)
 (*   the old WAL's commits are flushed cold (ActivateBeforeFlush).         *)
+(* - zonalMade (doc-33, cells made off the bucket path): a cell made at the *)
+(*   Fast WAL level is told made once its zonal made record (`zmade`) is   *)
+(*   appended, before its cold record exists; a taker finding no cold      *)
+(*   record goes by the zonal one, creating the cold record at its own     *)
+(*   epoch and replaying the maker's WAL, which fences the maker           *)
+(*   (NoZonalMade: the taker takes the cell for a new one, losing the      *)
+(*   maker's commits).                                                     *)
 (* - frozenEnd: the replay deduplicates against F's end frozen before the  *)
 (*   fence, and the open closes F there; a cold segment of F landing after *)
 (*   is garbage (NoFrozenEnd: F closed at its end re-read at the open, the *)
@@ -118,10 +125,11 @@ AllRules == {
     "tombstoneOnSweep",
     "rolledTombstoneOnDelete",
     "walContiguous",
-    "frozenEnd"
+    "frozenEnd",
+    "zonalMade"
 }
 
-AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip"}
+AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -186,6 +194,9 @@ VARIABLES
     cold,       \* cold[ep]: the commits writer ep's cold segments landed, in order
     coldIF,     \* the cold PUTs in flight: [ep, ids], landing whenever, though their writer has gone
     lateCold,   \* whether a cold PUT landed after a later take claimed its cell (ReachesLateCold)
+    zmade,      \* the epoch of the cell's zonal made record (doc-33), 0 if none: the epoch whose
+                \* WAL it names, made on its host before any cold record
+    makerFenced,\* whether a taker created the cold record before its maker (ReachesMakerFenced)
     coldExt,    \* set of [ep, c] large extents present in the cold regional bucket
     walObj,     \* [ep \in Epochs |-> [seg \in Segs |-> Seq(Entry)]] in the fast zonal bucket
     inFlight,   \* set of in-flight append/roll requests to the fast zonal bucket
@@ -197,9 +208,9 @@ VARIABLES
     next,       \* commit ID counter
     crashes     \* compute host crashes so far
 
-vars == <<rec, states, cold, coldIF, lateCold, coldExt, walObj, inFlight, doneReqs, ses, told,
+vars == <<rec, states, cold, coldIF, lateCold, zmade, makerFenced, coldExt, walObj, inFlight, doneReqs, ses, told,
           large, pred, next, crashes>>
-coldVars == <<cold, coldIF, lateCold>>
+coldVars == <<cold, coldIF, lateCold, zmade, makerFenced>>
 
 RECURSIVE AllSegCommits(_, _)
 AllSegCommits(ep, s) ==
@@ -244,6 +255,8 @@ Init ==
     /\ cold = [ep \in Epochs |-> <<>>]
     /\ coldIF = {}
     /\ lateCold = FALSE
+    /\ zmade = 0
+    /\ makerFenced = FALSE
     /\ coldExt = {}
     /\ walObj = [ep \in Epochs |-> [s \in Segs |-> <<>>]]
     /\ inFlight = {}
@@ -264,8 +277,9 @@ Init ==
 \* own state lands (Activate); without, the claim writes a state of the taker's at once, naming its
 \* own WAL. A cell no take opened opens in the claim (its record's `opened`).
 Take(h) ==
-    LET e == rec.epoch + 1
-        F == OpenedEp
+    LET zonal == R("zonalMade") /\ rec.epoch = 0 /\ zmade > 0
+        e == IF zonal THEN zmade + 1 ELSE rec.epoch + 1
+        F == IF zonal THEN zmade ELSE OpenedEp
         fresh == F = 0
     IN
     /\ ses[h].st = "none"
@@ -285,7 +299,8 @@ Freeze(h) ==
     LET s == ses[h]
         F == s.from
         S == {x \in states : x.ep = F}
-        old == IF S = {} THEN 0 ELSE (CHOOSE x \in S : TRUE).wal
+        \* A cell made zonally, its maker's epoch F with no state: the zonal record names F's WAL.
+        old == IF S # {} THEN (CHOOSE x \in S : TRUE).wal ELSE IF F = zmade THEN zmade ELSE 0
         base == StateOfEp(F).closed \o ColdOf(F)
     IN
     /\ s.st = "freezing"
@@ -353,8 +368,8 @@ RecoverAndFlush(h) ==
                           ![h].log = rec2,
                           ![h].coldSent = Len(rec2),
                           ![h].coldLanded = Len(rec2)]
-    /\ UNCHANGED <<rec, states, coldIF, lateCold, walObj, inFlight, doneReqs, told, large, pred,
-                   next, crashes>>
+    /\ UNCHANGED <<rec, states, coldIF, lateCold, zmade, makerFenced, walObj, inFlight, doneReqs,
+                   told, large, pred, next, crashes>>
 
 \* Taker h writes its first state, naming its own WAL and the history closed: F's at the end it froze
 \* (frozenEnd; without, F's cold segments landed by now). Once it landed, a GET of the record finds
@@ -379,6 +394,32 @@ Activate(h) ==
               ELSE [ses EXCEPT ![h] = NoSes]
     /\ UNCHANGED <<rec, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next,
                    crashes>>
+
+\* h makes the cell at the Fast WAL level (doc-33): its zonal made record appended (one zonal
+\* append), naming epoch 1's WAL, and it serves at once, no cold record yet.
+MakeFast(h) ==
+    /\ "makeFast" \in Can
+    /\ rec.epoch = 0 /\ zmade = 0 /\ \A h2 \in Hosts : ses[h2] = NoSes
+    /\ zmade' = 1
+    /\ ses' = [ses EXCEPT ![h] = [NoSes EXCEPT !.st = "serving", !.ep = 1]]
+    /\ UNCHANGED <<rec, states, cold, coldIF, lateCold, makerFenced, coldExt, walObj, inFlight,
+                   doneReqs, told, large, pred, next, crashes>>
+
+\* The maker's cold record, created in the background, create-if-absent: its record and first state
+\* (its WAL, nothing closed). Found there, a taker's, the maker is fenced and stops.
+ColdCreate(h) ==
+    LET s == ses[h] IN
+    /\ s.st = "serving" /\ s.ep = zmade /\ zmade > 0
+    /\ ~\E x \in states : x.ep = s.ep
+    /\ IF rec.epoch = 0
+       THEN /\ rec' = [rec EXCEPT !.epoch = s.ep, !.opened = s.ep]
+            /\ states' = states \cup {[ep |-> s.ep, wal |-> s.ep, closed |-> <<>>]}
+            /\ UNCHANGED <<ses, makerFenced>>
+       ELSE /\ ses' = [ses EXCEPT ![h] = NoSes]
+            /\ makerFenced' = TRUE
+            /\ UNCHANGED <<rec, states>>
+    /\ UNCHANGED <<cold, coldIF, lateCold, zmade, coldExt, walObj, inFlight, doneReqs, told, large,
+                   pred, next, crashes>>
 
 (***************************************************************************)
 (* Serving writer: commits, large extents, adaptive batching, rolling      *)
@@ -518,14 +559,15 @@ ColdSend(h) ==
     LET s == ses[h] IN
     /\ "upload" \in Can
     /\ s.st = "serving"
+    /\ rec.epoch = s.ep
     /\ s.coldSent < Len(s.log)
     /\ \E toCold \in (s.coldSent + 1)..Len(s.log) :
         /\ \A id \in Range(SubSeq(s.log, s.coldSent + 1, toCold)) \cap large :
              [ep |-> s.ep, c |-> id] \in coldExt
         /\ coldIF' = coldIF \cup {[ep |-> s.ep, ids |-> SubSeq(s.log, Len(s.base) + 1, toCold)]}
         /\ ses' = [ses EXCEPT ![h].coldSent = toCold]
-    /\ UNCHANGED <<rec, states, cold, lateCold, coldExt, walObj, inFlight, doneReqs, told, large,
-                   pred, next, crashes>>
+    /\ UNCHANGED <<rec, states, cold, lateCold, zmade, makerFenced, coldExt, walObj, inFlight,
+                   doneReqs, told, large, pred, next, crashes>>
 
 \* A cold PUT lands, whenever, though its writer has gone: its epoch's segments extended; its
 \* writer, if it still is, told.
@@ -540,8 +582,8 @@ ColdDeliver(m) ==
                           IF Len(ses[h].base) + Len(m.ids) > @ THEN Len(ses[h].base) + Len(m.ids)
                           ELSE @]
                  ELSE ses[h]]
-    /\ UNCHANGED <<rec, states, coldExt, walObj, inFlight, doneReqs, told, large, pred, next,
-                   crashes>>
+    /\ UNCHANGED <<rec, states, zmade, makerFenced, coldExt, walObj, inFlight, doneReqs, told, large,
+                   pred, next, crashes>>
 
 \* A GET of the record after h's cold segments landed (doc-33): the record names h's epoch
 \* still, so they are acknowledged; releases any waiter via Uploaded too.
@@ -625,7 +667,7 @@ Next ==
     \/ \E h \in Hosts :
         \/ Take(h) \/ Freeze(h) \/ FenceStep(h) \/ RecoverAndFlush(h) \/ Activate(h)
         \/ Commit(h) \/ SendBatch(h) \/ SendRoll(h) \/ LearnFastWal(h)
-        \/ ColdSend(h) \/ ColdAck(h) \/ CrashHost(h)
+        \/ ColdSend(h) \/ ColdAck(h) \/ CrashHost(h) \/ MakeFast(h) \/ ColdCreate(h)
         \/ \E id \in Ids : PutLargeExtent(h, id)
         \/ \E seg \in Segs : DeleteWal(h, seg)
     \/ \E req \in inFlight : DeliverFastWal(req) \/ RejectFastWal(req)
@@ -679,5 +721,9 @@ FenceHasRoom ==
 
 \* Reachability (ReachesLateCold): a cold PUT lands after a later take claimed its cell.
 NoLateCold == ~lateCold
+
+\* Reachability (ReachesMakerFenced): a taker creates the cold record of a cell made zonally
+\* before its maker's background create.
+NoMakerFenced == ~makerFenced
 
 =============================================================================
