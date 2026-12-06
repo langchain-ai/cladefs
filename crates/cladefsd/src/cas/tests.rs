@@ -119,6 +119,12 @@ enum Act {
 struct Objects {
     inner: Arc<InMemory>,
     rules: Mutex<Vec<Rule>>,
+    /// Optional fixed ETag per key (simulating unversioned S3 content-hash ETags where restoring
+    /// identical bytes yields the exact same ETag; review 769 #4620).
+    pinned_etags: Mutex<HashMap<String, String>>,
+    /// Optional `x-amz-version-id` returned ONLY on `HEAD`/`GET` while omitted on `LIST`
+    /// (simulating versioned S3 `ListObjectsV2` vs `GET`/`HEAD`; review 769 #4618).
+    get_versions: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for Rule {
@@ -177,6 +183,21 @@ impl Objects {
     fn clear(&self) {
         self.rules.lock().unwrap().clear();
     }
+
+    fn pin_etag(&self, key: &str, etag: &str) {
+        self.pinned_etags.lock().unwrap().insert(key.to_owned(), etag.to_owned());
+    }
+
+    fn set_get_version(&self, key: &str, version: &str) {
+        self.get_versions.lock().unwrap().insert(key.to_owned(), version.to_owned());
+    }
+
+    fn rewrite_list_meta(&self, meta: &mut ObjectMeta) {
+        let key = meta.location.as_ref();
+        if let Some(etag) = self.pinned_etags.lock().unwrap().get(key) {
+            meta.e_tag = Some(etag.clone());
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -225,7 +246,7 @@ impl ObjectStore for Objects {
     async fn get_opts(
         &self,
         location: &ObjectPath,
-        options: GetOptions,
+        mut options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let op = if options.head { Op::Head } else { Op::Get };
         match self.act_get(op, location, &options.range) {
@@ -241,7 +262,25 @@ impl ObjectStore for Objects {
         if matches!(options.range, Some(GetRange::Suffix(0))) {
             return Err(Self::failure());
         }
-        self.inner.get_opts(location, options).await
+        let pinned_etag = self.pinned_etags.lock().unwrap().get(location.as_ref()).cloned();
+        let get_version = self.get_versions.lock().unwrap().get(location.as_ref()).cloned();
+        if let Some(ref etag) = pinned_etag
+            && let Some(want) = options.if_match.take()
+            && want != *etag
+        {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "pinned etag mismatch".into(),
+            });
+        }
+        let mut res = self.inner.get_opts(location, options).await?;
+        if let Some(etag) = pinned_etag {
+            res.meta.e_tag = Some(etag);
+        }
+        if let Some(ver) = get_version {
+            res.meta.version = Some(ver);
+        }
+        Ok(res)
     }
 
     fn delete_stream(
@@ -265,7 +304,18 @@ impl ObjectStore for Objects {
             }
             _ => {}
         }
-        self.inner.list(prefix)
+        let pinned = self.pinned_etags.lock().unwrap().clone();
+        self.inner
+            .list(prefix)
+            .map(move |item| {
+                item.map(|mut meta| {
+                    if let Some(etag) = pinned.get(meta.location.as_ref()) {
+                        meta.e_tag = Some(etag.clone());
+                    }
+                    meta
+                })
+            })
+            .boxed()
     }
 
     async fn list_with_delimiter(
@@ -282,7 +332,11 @@ impl ObjectStore for Objects {
             }
             _ => {}
         }
-        self.inner.list_with_delimiter(prefix).await
+        let mut res = self.inner.list_with_delimiter(prefix).await?;
+        for meta in &mut res.objects {
+            self.rewrite_list_meta(meta);
+        }
+        Ok(res)
     }
 
     async fn copy_opts(
@@ -553,7 +607,12 @@ impl Cluster {
     fn new() -> Self {
         let _ = crate::logging::to_stderr();
         let inner = Arc::new(InMemory::new());
-        let objects = Arc::new(Objects { inner: Arc::clone(&inner), rules: Mutex::default() });
+        let objects = Arc::new(Objects {
+            inner: Arc::clone(&inner),
+            rules: Mutex::default(),
+            pinned_etags: Mutex::default(),
+            get_versions: Mutex::default(),
+        });
         let bucket = Arc::new(ObjectBucket::new(Arc::clone(&objects) as _, ""));
         let raw = Arc::new(ObjectBucket::new(inner, ""));
         Self {
@@ -569,7 +628,12 @@ impl Cluster {
     fn new_opaque() -> Self {
         let _ = crate::logging::to_stderr();
         let inner = Arc::new(InMemory::new());
-        let objects = Arc::new(Objects { inner: Arc::clone(&inner), rules: Mutex::default() });
+        let objects = Arc::new(Objects {
+            inner: Arc::clone(&inner),
+            rules: Mutex::default(),
+            pinned_etags: Mutex::default(),
+            get_versions: Mutex::default(),
+        });
         let pages = Arc::new(OpaquePages {
             objects: Arc::clone(&objects),
             tokens: Mutex::default(),
@@ -7879,8 +7943,9 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     //    `retired_packs` intact and never indexing the missing pack.
     let key2: Arc<str> =
         Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004055.pack"));
-    cluster.raw.put(&key2, pack_a.into(), PutMode::Overwrite).await.unwrap();
+    cluster.raw.put(&key2, pack_a.clone().into(), PutMode::Overwrite).await.unwrap();
     let q_before_retire = node.cas.quarantine_gen();
+    cluster.raw.delete(&key2).await.unwrap();
     node.cas.retire_pack(&key2);
     assert!(node.cas.is_pack_retired(&key2));
     assert!(
@@ -7898,8 +7963,9 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     );
     let _ = rec_a;
 
-    // A fresh generation captured AFTER retirement (followed by a live bucket verification) can
-    // confirm `key2` once no newer quarantine/retirement intervenes.
+    // A fresh generation captured AFTER retirement (followed by restoring the pack and a live
+    // bucket verification) can confirm `key2` once no newer quarantine/retirement intervenes.
+    cluster.raw.put(&key2, pack_a.into(), PutMode::Overwrite).await.unwrap();
     let q_after_retire = node.cas.quarantine_gen();
     assert!(
         node.cas.confirm_reconciled_pack_if_current(&key2, &table_a, q_after_retire),
@@ -9738,16 +9804,111 @@ async fn read_unlisted_packs_does_not_certify_replacement_under_listed_version()
     );
     assert_eq!(reader.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 
-    // Review 765 Finding #1: `meta_version_hash` must ignore sub-second `modified` differences
-    // between S3 LIST (ms precision) and HEAD/GET (whole-second HTTP-date).
+    // Review 765 Finding #1 & review 769 #4618: `meta_version_hash` must ignore sub-second
+    // `modified` differences between S3 LIST (ms) and HEAD/GET (whole-second HTTP-date), and
+    // optional `x-amz-version-id` omitted by S3 ListObjectsV2 when ETag is present.
     let mut meta_list = meta_b.clone();
     meta_list.modified = 1_700_000_000_456;
+    meta_list.version.version = None;
     let mut meta_head = meta_b.clone();
     meta_head.modified = 1_700_000_000_000;
+    meta_head.version.version = Some("s3-version-id-1".to_owned());
     assert_eq!(
         remote::meta_version_hash(&meta_list),
         remote::meta_version_hash(&meta_head),
-        "review 765: LIST ms timestamp and HEAD whole-second timestamp must hash identically"
+        "review 765/769: LIST (ms, no versionId) and HEAD/GET (whole-s, with versionId) must hash identically"
+    );
+}
+
+/// Review 769 #4618: on versioned S3 (`ListObjectsV2` omits `version`, while `HEAD`/`GET` return
+/// `x-amz-version-id`), discovering an unchanged pack must certify it directly without taking the
+/// `VersionChanged` quarantine path, and subsequent polls must not re-read or re-quarantine it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn versioned_s3_list_without_version_id_does_not_quarantine_pack() {
+    let cluster = Cluster::new();
+    let blob = noise(7694618, 2048);
+    let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+    let mut pack = rec.encode();
+    let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+    let fp = remote::table_fingerprint(&table);
+    pack.extend_from_slice(&table.encode(pack.len() as u64));
+
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004618.pack"));
+    cluster.raw.put(&key, pack.into(), PutMode::Create).await.unwrap();
+    cluster.objects.set_get_version(&key, "s3-ver-4618");
+
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reader.cas.indexed().await;
+    assert_eq!(
+        reader.cas.quarantine_gen(),
+        0,
+        "review 769 #4618: unchanged versioned S3 pack must NOT trigger quarantine_pack"
+    );
+    let meta = cluster.raw.head(&key).await.unwrap();
+    let mh = remote::meta_version_hash(&meta).expect("ETag present");
+    assert!(
+        reader.cas.refresher.is_pack_certified_at(&key, fp, mh),
+        "review 769 #4618: unchanged versioned S3 pack must be certified"
+    );
+
+    // Subsequent poll must perform zero extra quarantines and keep the blob readable.
+    reader.cas.refresher.refresh_packs().await.unwrap();
+    assert_eq!(
+        reader.cas.quarantine_gen(),
+        0,
+        "review 769 #4618: subsequent poll of unchanged versioned S3 pack must not quarantine"
+    );
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+}
+
+/// Review 769 #4620: an indexed pack deleted from the bucket whose absence is observed by a
+/// payload GET (`404 NotFound` -> `retire_pack_and_coord_if_current`) and then restored with
+/// identical bytes (same size and exact same ETag) must be unretired and readable on the next
+/// pack poll rather than remaining permanently hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payload_404_then_same_etag_restore_becomes_readable_on_next_poll() {
+    let cluster = Cluster::new();
+    let blob = noise(7694620, 2048);
+    let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+    let mut pack = rec.encode();
+    let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+    pack.extend_from_slice(&table.encode(pack.len() as u64));
+
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004620.pack"));
+    cluster.objects.pin_etag(&key, "\"same-content-md5-4620\"");
+    cluster.raw.put(&key, pack.clone().into(), PutMode::Create).await.unwrap();
+
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reader.cas.indexed().await;
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+
+    // Delete `key` and let a payload GET observe `404 NotFound`, calling
+    // `retire_pack_and_coord_if_current` while `Known::packs` still holds `KnownPack::Listed`.
+    cluster.raw.delete(&key).await.unwrap();
+    assert_eq!(reader.get(&blob).await, Err(tonic::Code::NotFound));
+    assert!(reader.cas.is_pack_retired(&key), "404 payload GET must retire pack");
+
+    // Restore identical bytes at `key` (same size AND exact same pinned ETag) and poll again.
+    cluster.raw.put(&key, pack.into(), PutMode::Create).await.unwrap();
+    reader.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        !reader.cas.is_pack_retired(&key),
+        "review 769 #4620: same-ETag restored pack after payload 404 must be unretired"
+    );
+    assert_eq!(
+        reader.get(&blob).await.as_deref(),
+        Ok(&blob[..]),
+        "review 769 #4620: same-ETag restored pack blobs must be readable after next poll"
     );
 }
 

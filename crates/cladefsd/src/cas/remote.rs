@@ -1046,25 +1046,66 @@ async fn read_table_meta_within(
 
 /// The table of the pack at `key`, of `size` bytes, read from its suffix: checked. One too short
 /// for a trailer is none, read of nothing (review 509 finding 3229): a backend refuses a range of
-/// no bytes as it fails out of reach.
+/// no bytes as it fails out of reach. Retries on concurrent `VersionChanged` (including Azure's
+/// `HEAD`+bounded suffix fallback race; review 769 #4621) by re-reading live `HEAD` metadata
+/// within `deadline`.
 async fn read_table_within(
     cas: &Cas,
     key: &str,
     size: u64,
     deadline: Duration,
 ) -> Result<Table, Unread> {
-    match read_table_meta_within(cas, key, size, None, deadline).await {
-        Ok((table, _)) => Ok(table),
-        Err(ReadTableError::Corrupt(err)) => Err(Unread::Corrupt(err)),
-        Err(ReadTableError::NotFound) => {
-            Err(Unread::Unavailable(format!("reading the end of {key}: not found")))
+    const MAX_ATTEMPTS: usize = 3;
+    let started = Instant::now();
+    let mut cur_size = size;
+    let mut expected: Option<bucket_cell::bucket::Version> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let left = deadline.saturating_sub(started.elapsed());
+        match read_table_meta_within(cas, key, cur_size, expected.as_ref(), left).await {
+            Ok((table, _)) => return Ok(table),
+            Err(ReadTableError::Corrupt(err)) => return Err(Unread::Corrupt(err)),
+            Err(ReadTableError::NotFound) => {
+                return Err(Unread::Unavailable(format!("reading the end of {key}: not found")));
+            }
+            Err(ReadTableError::VersionChanged) => {
+                if attempt + 1 >= MAX_ATTEMPTS {
+                    return Err(Unread::Unavailable(format!(
+                        "reading the end of {key}: changed concurrently"
+                    )));
+                }
+                let head_left = deadline.saturating_sub(started.elapsed());
+                if head_left.is_zero() {
+                    return Err(Unread::TimedOut(format!(
+                        "reading the end of {key}: no answer within {deadline:?}"
+                    )));
+                }
+                match tokio::time::timeout(head_left, cas.bucket.head(key)).await {
+                    Ok(Ok(meta)) => {
+                        cur_size = meta.size;
+                        expected = Some(meta.version);
+                    }
+                    Ok(Err(Error::NotFound)) => {
+                        return Err(Unread::Unavailable(format!(
+                            "reading the end of {key}: not found"
+                        )));
+                    }
+                    Ok(Err(err)) => {
+                        return Err(Unread::Unavailable(format!(
+                            "reading the end of {key}: {err}"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(Unread::TimedOut(format!(
+                            "reading the end of {key}: no answer within {deadline:?}"
+                        )));
+                    }
+                }
+            }
+            Err(ReadTableError::Unavailable(err)) => return Err(Unread::Unavailable(err)),
+            Err(ReadTableError::TimedOut(err)) => return Err(Unread::TimedOut(err)),
         }
-        Err(ReadTableError::VersionChanged) => {
-            Err(Unread::Unavailable(format!("reading the end of {key}: changed concurrently")))
-        }
-        Err(ReadTableError::Unavailable(err)) => Err(Unread::Unavailable(err)),
-        Err(ReadTableError::TimedOut(err)) => Err(Unread::TimedOut(err)),
     }
+    Err(Unread::Unavailable(format!("reading the end of {key}: changed concurrently")))
 }
 
 /// The object at `key`, if any, read no further than one byte past `most`, whatever it is:
@@ -1209,31 +1250,25 @@ fn pack_day_prefix(pack_key: &str) -> Option<&str> {
     pack_key.rfind('/').map(|slash| &pack_key[..=slash])
 }
 
-/// Hashes the version fields that `LIST`, `HEAD`, and `GET` supply consistently across backends
-/// (`size`, `e_tag`, `version` — omitting `modified`, whose precision differs between S3 `LIST`
-/// milliseconds and `HEAD`/`GET` HTTP-date whole seconds; review 765).
+/// Hashes the version fields that `LIST`, `HEAD`, and `GET` supply consistently across backends:
+/// omits `modified` (whose precision differs between S3 `LIST` milliseconds and `HEAD`/`GET`
+/// HTTP-date whole seconds; review 765) and hashes `(size, e_tag)` whenever `e_tag` is present
+/// (falling back to `(size, version)` only on backends that omit `e_tag`), because S3
+/// `ListObjectsV2` omits `x-amz-version-id` while `HEAD`/`GET` on versioned buckets include it
+/// (review 769 #4618).
 pub(super) fn meta_version_hash(meta: &bucket_cell::bucket::Meta) -> Option<u64> {
     let e_tag = meta.version.e_tag.as_deref().filter(|s| !s.is_empty());
     let version = meta.version.version.as_deref().filter(|s| !s.is_empty());
-    if e_tag.is_none() && version.is_none() {
-        return None;
-    }
+    let (kind, validator) = match (e_tag, version) {
+        (Some(tag), _) => (1u8, tag),
+        (None, Some(ver)) => (2u8, ver),
+        (None, None) => return None,
+    };
     let mut hasher = sha2::Sha256::new();
     hasher.update(meta.size.to_le_bytes());
-    if let Some(tag) = e_tag {
-        hasher.update([1u8]);
-        hasher.update((tag.len() as u64).to_le_bytes());
-        hasher.update(tag.as_bytes());
-    } else {
-        hasher.update([0u8]);
-    }
-    if let Some(ver) = version {
-        hasher.update([1u8]);
-        hasher.update((ver.len() as u64).to_le_bytes());
-        hasher.update(ver.as_bytes());
-    } else {
-        hasher.update([0u8]);
-    }
+    hasher.update([kind]);
+    hasher.update((validator.len() as u64).to_le_bytes());
+    hasher.update(validator.as_bytes());
     let digest = hasher.finalize();
     Some(u64::from_le_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
@@ -1277,6 +1312,7 @@ struct Known {
     manifests_covered_day: Option<String>,
     packs_covered_day: Option<String>,
     bootstrap_done_through: Option<String>,
+    seen_not_found_retire_gen: u64,
 }
 
 impl Known {
@@ -1290,6 +1326,7 @@ impl Known {
             manifests_covered_day: None,
             packs_covered_day: None,
             bootstrap_done_through: None,
+            seen_not_found_retire_gen: 0,
         }
     }
 
@@ -1644,7 +1681,7 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
                     if let Some(day_prefix) = pack_day_prefix(&key) {
                         known.pack_day_digests.remove(day_prefix);
                     }
-                    known.packs.insert(key, KnownPack::Manifest(None));
+                    known.packs.insert(key, KnownPack::Absent);
                 } else {
                     first_err.get_or_insert_with(|| {
                         format!("retire of quarantined {key} superseded by newer quarantine")
@@ -1657,7 +1694,7 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
                     if let Some(day_prefix) = pack_day_prefix(&key) {
                         known.pack_day_digests.remove(day_prefix);
                     }
-                    known.packs.insert(key, KnownPack::Manifest(None));
+                    known.packs.insert(key, KnownPack::Absent);
                 } else {
                     first_err.get_or_insert_with(|| {
                         format!("retire of quarantined {key} superseded by newer quarantine")
@@ -1680,6 +1717,14 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
 /// [`DayDigest`] first so an unchanged high-volume day performs 0 suffix reads (review 595 #3769).
 async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
     let packs_root = cas.settings.packs();
+    let retire_gen = cas.not_found_retire_gen();
+    if retire_gen != known.seen_not_found_retire_gen {
+        // An out-of-band `404 NotFound` retirement (e.g. during a payload GET) invalidates cached
+        // day digests so a pack later restored with identical bytes and the same ETag is never
+        // skipped by a cached day fingerprint (review 769 #4620).
+        known.pack_day_digests.clear();
+        known.seen_not_found_retire_gen = retire_gen;
+    }
     if known.packs.evictions() > 0
         && let Some(&prev) = known.pack_day_digests.get(prefix)
         && let Some(current) =
@@ -1745,14 +1790,18 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                         Some(KnownPack::Absent) => {
                             unlisted.push((key, meta.size, meta.version, meta_hash, None, true));
                         }
-                        // Re-read any listed pack whose object version changed in place, or when
-                        // the backend cannot supply an ETag/version (board 16397, review 719
-                        // #4432).
+                        // Re-read any listed pack whose object version changed in place, when the
+                        // backend cannot supply an ETag/version, or when an out-of-band `404`
+                        // retired it and identical bytes (same size + ETag) were later restored
+                        // (board 16397, review 719 #4432, review 769 #4620).
                         Some(KnownPack::Listed { table_fp, meta_hash: prev })
-                            if prev.is_none() || meta_hash != prev =>
+                            if prev.is_none()
+                                || meta_hash != prev
+                                || cas.is_repaired_retired_pack(&key, meta_hash) =>
                         {
                             let version_changed =
-                                table_fp.is_none() && prev.is_some() && meta_hash != prev;
+                                (table_fp.is_none() && prev.is_some() && meta_hash != prev)
+                                    || cas.is_repaired_retired_pack(&key, meta_hash);
                             unlisted.push((
                                 key,
                                 meta.size,
@@ -2001,7 +2050,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     if let Some(err) = first_err {
         return Err(err);
     }
-    if !skipped_pending {
+    if !skipped_pending && cas.not_found_retire_gen() == retire_gen {
         match digest.finish() {
             Some(day_digest) => {
                 known.pack_day_digests.insert(prefix.to_owned(), day_digest);

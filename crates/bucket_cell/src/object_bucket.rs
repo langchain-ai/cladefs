@@ -2088,13 +2088,34 @@ impl ObjectBucket {
         get
     }
 
+    /// Whether every non-empty validator supplied in `expected` (`e_tag` and/or `version`) matches
+    /// `actual` (review 769 #4618): S3 `ListObjectsV2` supplies `e_tag` with `version: None`,
+    /// whereas `HEAD`/`GET` on a versioned bucket return both `e_tag` and `x-amz-version-id`.
+    fn version_matches_expected(actual: &Version, expected: &Version) -> bool {
+        if let Some(tag) = expected.e_tag.as_deref().filter(|s| !s.is_empty())
+            && actual.e_tag.as_deref() != Some(tag)
+        {
+            return false;
+        }
+        if let Some(ver) = expected.version.as_deref().filter(|s| !s.is_empty())
+            && actual.version.as_deref() != Some(ver)
+        {
+            return false;
+        }
+        true
+    }
+
     /// Reads `range` of `key` and returns both the bytes and the [`Meta`] (exact size and
-    /// ETag/version of the object version that supplied those bytes). When `if_match` carries an
-    /// ETag or version, binds the GET with `If-Match` / `version` (falling back to a plain GET +
-    /// local version check if the backend returns `NotSupported`, matching
-    /// [`Self::object_get_if_changed`]) so concurrent replacements or ABA rollbacks fail with
-    /// [`Error::Precondition`] instead of pairing bytes with another version (board 16455, review
-    /// 765).
+    /// ETag/version of the live object version that supplied those bytes). Always targets the
+    /// current live object (never setting `GetOptions.version`, which would fetch a historical
+    /// generation rather than asserting the live key's version; review 769 #4619). When
+    /// `if_match` carries an ETag or version, binds the GET with `If-Match` when an ETag is
+    /// present (falling back to a plain GET if the backend returns `NotSupported`, matching
+    /// [`Self::object_get_if_changed`]) and verifies all non-empty validators supplied in
+    /// `if_match` — plus exact suffix range bounds on suffix reads and their `HEAD`+bounded
+    /// fallback (review 769 #4618/#4621) — against the live response `Meta`, returning
+    /// [`Error::Precondition`] on any concurrent replacement or ABA mismatch (board 16455, review
+    /// 765, review 769).
     pub async fn get_range_meta(
         &self,
         key: &str,
@@ -2102,41 +2123,58 @@ impl ObjectBucket {
         if_match: Option<&Version>,
     ) -> Result<(Vec<u8>, Meta), Error> {
         let (backend, path) = (self.backend.clone(), self.path(key));
+        let suffix_len = match range {
+            ByteRange::Bounded(_) => None,
+            ByteRange::Suffix(n) => Some(n),
+        };
         let range = match range {
             ByteRange::Bounded(range) => GetRange::Bounded(range),
             ByteRange::Suffix(n) => GetRange::Suffix(n),
         };
-        let expected = if_match.filter(|v| {
+        let non_empty_version = |v: &Version| {
             v.e_tag.as_deref().is_some_and(|s| !s.is_empty())
                 || v.version.as_deref().is_some_and(|s| !s.is_empty())
-        });
+        };
+        let expected = if_match.filter(|v| non_empty_version(v));
         let make_opts = |range: GetRange, ver: Option<&Version>| GetOptions {
             range: Some(range),
-            if_match: ver.and_then(|v| v.e_tag.clone()),
-            version: ver.and_then(|v| v.version.clone()),
+            if_match: ver
+                .and_then(|v| v.e_tag.as_deref().filter(|s| !s.is_empty()).map(str::to_owned)),
             ..GetOptions::default()
         };
         let timed = self.counts.request(Request::GetRange, Some(&path));
         let got = async {
+            let mut suffix_fallback: Option<(u64, u64, Version)> = None;
             let result = match backend.get_opts(&path, make_opts(range.clone(), expected)).await {
                 Err(object_store::Error::NotSupported { .. }) => {
                     let eff_range = if let GetRange::Suffix(len) = range {
                         let _head = self.counts.request(Request::Head, Some(&path));
                         let head = GetOptions { head: true, ..GetOptions::default() };
-                        let head_meta = backend.get_opts(&path, head).await?.meta;
+                        let head_meta = self.meta(backend.get_opts(&path, head).await?.meta);
                         if let Some(exp) = expected
-                            && self.meta(head_meta.clone()).version != *exp
+                            && !Self::version_matches_expected(&head_meta.version, exp)
                         {
                             return Err(object_store::Error::Precondition {
                                 path: path.to_string(),
                                 source: "version changed before bounded suffix fallback".into(),
                             });
                         }
-                        GetRange::Bounded(head_meta.size.saturating_sub(len)..head_meta.size)
+                        let start = head_meta.size.saturating_sub(len);
+                        let end = head_meta.size;
+                        suffix_fallback = Some((start, end, head_meta.version));
+                        GetRange::Bounded(start..end)
                     } else {
                         range
                     };
-                    match backend.get_opts(&path, make_opts(eff_range.clone(), expected)).await {
+                    let fallback_expected = suffix_fallback
+                        .as_ref()
+                        .map(|(_, _, ver)| ver)
+                        .filter(|v| non_empty_version(v))
+                        .or(expected);
+                    match backend
+                        .get_opts(&path, make_opts(eff_range.clone(), fallback_expected))
+                        .await
+                    {
                         Err(object_store::Error::NotSupported { .. }) => {
                             backend
                                 .get_opts(
@@ -2152,12 +2190,31 @@ impl ObjectBucket {
             };
             let meta = self.meta(result.meta.clone());
             if let Some(exp) = expected
-                && meta.version != *exp
+                && !Self::version_matches_expected(&meta.version, exp)
             {
                 return Err(object_store::Error::Precondition {
                     path: path.to_string(),
                     source: "GET response version did not match expected version".into(),
                 });
+            }
+            if let Some((start, end, ref head_ver)) = suffix_fallback {
+                if result.range != (start..end)
+                    || meta.size != end
+                    || !Self::version_matches_expected(&meta.version, head_ver)
+                {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "object changed between HEAD and bounded suffix fallback".into(),
+                    });
+                }
+            } else if let Some(len) = suffix_len {
+                let want = meta.size.saturating_sub(len)..meta.size;
+                if result.range != want {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "suffix GET response range did not match live object tail".into(),
+                    });
+                }
             }
             let bytes = result.bytes().await?;
             self.counts.downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -6807,6 +6864,210 @@ pub(crate) mod tests {
                 assert_eq!(listed[0].key, "a#b");
                 assert_eq!(b.get("a#b").await.unwrap().bytes, label.as_bytes());
             }
+        });
+    }
+
+    /// Review 769 #4618, #4619, #4621: `ObjectBucket::get_range_meta` must:
+    /// 1. Match listing validators (`e_tag: Some, version: None`) against versioned GET responses
+    ///    (`e_tag: Some, version: Some`) without spurious `Precondition` errors (#4618);
+    /// 2. Never pass `GetOptions.version` (always reading the current live key rather than a
+    ///    historical generation), while rejecting live version changes via response `Meta` (#4619);
+    /// 3. In the Azure-style `NotSupported` suffix fallback (`HEAD` + bounded GET), bind the
+    ///    bounded GET to the `HEAD` metadata and reject interior bytes if the object size grew
+    ///    between `HEAD` and the bounded GET (#4621).
+    #[test]
+    fn get_range_meta_live_version_and_suffix_fallback() {
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        };
+        use std::fmt;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockStore {
+            inner: Arc<InMemory>,
+            live_etag: Mutex<String>,
+            live_version: Mutex<Option<String>>,
+            saw_options_version: AtomicBool,
+            reject_suffix: AtomicBool,
+            ignore_if_match: AtomicBool,
+            restore_on_head: Mutex<Option<Vec<u8>>>,
+        }
+
+        impl fmt::Debug for MockStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("MockStore")
+            }
+        }
+
+        impl fmt::Display for MockStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("MockStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for MockStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                mut options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                if options.version.is_some() {
+                    self.saw_options_version.store(true, Ordering::SeqCst);
+                }
+                if self.reject_suffix.load(Ordering::SeqCst)
+                    && matches!(options.range, Some(GetRange::Suffix(_)))
+                {
+                    return Err(object_store::Error::NotSupported {
+                        source: "suffix range not supported".into(),
+                    });
+                }
+                let etag = self.live_etag.lock().unwrap().clone();
+                if let Some(want) = options.if_match.take() {
+                    if self.ignore_if_match.load(Ordering::SeqCst) {
+                        return Err(object_store::Error::NotSupported {
+                            source: "if_match not supported".into(),
+                        });
+                    }
+                    if want != etag {
+                        return Err(object_store::Error::Precondition {
+                            path: location.to_string(),
+                            source: "etag mismatch".into(),
+                        });
+                    }
+                }
+                let is_head = options.head;
+                let mut res = self.inner.get_opts(location, options).await?;
+                res.meta.e_tag = Some(etag);
+                res.meta.version = self.live_version.lock().unwrap().clone();
+                let restored =
+                    if is_head { self.restore_on_head.lock().unwrap().take() } else { None };
+                if let Some(restored) = restored {
+                    // Simulate size growing from T back to S after HEAD observed T (#4621).
+                    self.inner
+                        .put_opts(location, PutPayload::from(restored), PutOptions::default())
+                        .await?;
+                }
+                Ok(res)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let inner = Arc::new(InMemory::new());
+            let mock = Arc::new(MockStore {
+                inner: Arc::clone(&inner),
+                live_etag: Mutex::new("\"etag-1\"".to_owned()),
+                live_version: Mutex::new(Some("ver-1".to_owned())),
+                saw_options_version: AtomicBool::new(false),
+                reject_suffix: AtomicBool::new(false),
+                ignore_if_match: AtomicBool::new(false),
+                restore_on_head: Mutex::new(None),
+            });
+            let bucket = ObjectBucket::new(mock.clone(), "");
+            bucket.put("pack", b"0123456789abcdef".as_slice().into(), PutMode::Create).await.unwrap();
+
+            // 1. Review 769 #4618: LIST supplies e_tag with version: None; GET returns both.
+            let list_ver = Version { e_tag: Some("\"etag-1\"".to_owned()), version: None };
+            let (bytes, meta) =
+                bucket.get_range_meta("pack", ByteRange::Suffix(6), Some(&list_ver)).await.unwrap();
+            assert_eq!(bytes, b"abcdef");
+            assert_eq!(meta.version.version.as_deref(), Some("ver-1"));
+
+            // 2. Review 769 #4619: supplying expected.version MUST NOT set GetOptions.version,
+            //    and a live version change (even with the same ETag) MUST fail with Precondition.
+            let head_ver = Version {
+                e_tag: Some("\"etag-1\"".to_owned()),
+                version: Some("ver-1".to_owned()),
+            };
+            let (bytes, _) =
+                bucket.get_range_meta("pack", ByteRange::Suffix(4), Some(&head_ver)).await.unwrap();
+            assert_eq!(bytes, b"cdef");
+            assert!(
+                !mock.saw_options_version.load(Ordering::SeqCst),
+                "review 769 #4619: get_range_meta must never send GetOptions.version"
+            );
+            *mock.live_version.lock().unwrap() = Some("ver-2".to_owned());
+            let err = bucket
+                .get_range_meta("pack", ByteRange::Suffix(4), Some(&head_ver))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Precondition),
+                "review 769 #4619: live version change with same ETag must fail with Precondition, got {err:?}"
+            );
+
+            // 3. Review 769 #4621: Azure suffix fallback (NotSupported -> HEAD -> Bounded) must
+            //    succeed when unchanged and reject interior bytes when size grows between HEAD
+            //    and bounded GET even if the backend cannot enforce If-Match.
+            mock.reject_suffix.store(true, Ordering::SeqCst);
+            let (bytes, meta) =
+                bucket.get_range_meta("pack", ByteRange::Suffix(6), None).await.unwrap();
+            assert_eq!(bytes, b"abcdef");
+            assert_eq!(meta.size, 16);
+
+            // Shrink object to T=10 so HEAD sees 10, then restore S=16 before the bounded GET.
+            mock.ignore_if_match.store(true, Ordering::SeqCst);
+            bucket
+                .put("pack", b"0123456789".as_slice().into(), PutMode::Overwrite)
+                .await
+                .unwrap();
+            *mock.restore_on_head.lock().unwrap() = Some(b"0123456789abcdef".to_vec());
+            let err = bucket.get_range_meta("pack", ByteRange::Suffix(6), None).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Precondition),
+                "review 769 #4621: interior bytes from shrunk-then-restored suffix fallback must fail with Precondition, got {err:?}"
+            );
         });
     }
 }

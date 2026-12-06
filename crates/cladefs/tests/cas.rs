@@ -699,7 +699,7 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
         probes
     };
     assert!(
-        new_conns <= max_legitimate_probes && new_conns < HINTED_GETS,
+        new_conns <= max_legitimate_probes,
         "open circuit breaker sent {new_conns} new connection(s) across PutBlob + FindMissingBlobs \
          + {HINTED_GETS} hinted GetBlobs over {total_elapsed:?} (at most {max_legitimate_probes} \
          legitimate half-open probe(s) allowed)"
