@@ -1396,21 +1396,22 @@ impl FileLen {
         }
     }
 
-    /// cladefs: truncated to `size` bytes, taking `allocated` bytes of its disk
-    /// ([`crate::File::truncate`], board 16208): updates both `size` and `len` so later growth is
-    /// charged from the shortened length and freed blocks are discharged.
-    pub(crate) fn shrink(&self, footprint: &Footprint, size: u64, allocated: u64) {
+    /// cladefs: truncated to `size` bytes ([`crate::File::truncate`], board 16208, review 702
+    /// #4356/#4357): lowers `size` and clamps `len` to the shortened logical length so sparse
+    /// interiors below `size` retain their staging reservation and later writes below EOF remain
+    /// accounted for without an extra `allocated()` stat that could fail post-truncate.
+    pub(crate) fn shrink(&self, footprint: &Footprint, size: u64) {
         let mut state = self.state.lock().unwrap();
-        state.size = host_disk::counted(size);
-        let len = host_disk::counted(allocated).min(state.size);
-        let was = std::mem::replace(&mut state.len, len);
-        if !state.counted() {
+        let size = host_disk::counted(size);
+        if size >= state.size {
             return;
         }
-        match len.cmp(&was) {
-            std::cmp::Ordering::Less => footprint.discharge(was - len, state.unframed()),
-            std::cmp::Ordering::Greater => footprint.charge(len - was, state.unframed()),
-            std::cmp::Ordering::Equal => {}
+        state.size = size;
+        if state.len > size {
+            let less = std::mem::replace(&mut state.len, size) - size;
+            if state.counted() {
+                footprint.discharge(less, state.unframed());
+            }
         }
     }
 

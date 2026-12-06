@@ -269,11 +269,20 @@ impl<F: File> File for MeteredFile<F> {
         Ok(())
     }
 
-    /// cladefs: truncated in place, updating both size and allocated footprint (board 16208).
+    /// cladefs: truncated in place, updating logical size and discharging only truncated tail
+    /// blocks while preserving sparse interior reservation (board 16208, review 702 #4356/#4357).
     fn truncate(&self, len: u64) -> io::Result<()> {
-        self.file.truncate(len)?;
-        self.len.shrink(&self.footprint, len, self.file.allocated()?);
-        Ok(())
+        let truncated = self.file.truncate(len);
+        match &truncated {
+            Ok(()) => self.len.shrink(&self.footprint, len),
+            // Failed: reconcile with whatever size the file holds now; the error is the caller's.
+            Err(_) => {
+                if let Ok(size) = self.file.size() {
+                    self.len.shrink(&self.footprint, size);
+                }
+            }
+        }
+        truncated
     }
 
     fn allocated(&self) -> io::Result<u64> {

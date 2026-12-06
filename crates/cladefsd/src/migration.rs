@@ -5073,6 +5073,50 @@ pub(super) mod target {
             let actual = std::fs::read(&raw_path).unwrap();
             assert_eq!(actual.len(), expected.len());
             assert_eq!(actual, expected, "acknowledged prefix 0..8192 must survive in-place trim");
+
+            // Review 702 #4356: trimming a sparse pre-extended staging file must preserve its
+            // logical footprint reservation so subsequent dense writes below EOF stay accounted
+            // for in `staging.footprint()`.
+            let sparse_len: u64 = 128 * 1024;
+            let sparse_name = "segments/1/sparse".to_owned();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: sparse_name.clone(),
+                    offset: 0,
+                    bytes: vec![0x11; 4096],
+                    len: sparse_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            let before_ext = staging.footprint().bytes();
+            let sparse_path = dir.path().join(&sparse_name);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&sparse_path)
+                .unwrap()
+                .set_len(sparse_len + 4096)
+                .unwrap();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: sparse_name,
+                    offset: 4096,
+                    bytes: vec![0x22; 4096],
+                    len: sparse_len,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            assert!(
+                staging.footprint().bytes() >= before_ext,
+                "sparse interior reservation must not drop after in-place trim ({} < {})",
+                staging.footprint().bytes(),
+                before_ext
+            );
         }
 
         /// Board 5376, board 11530: `prune_extra_files` removes staged files not listed in the

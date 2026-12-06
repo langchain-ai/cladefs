@@ -6957,6 +6957,92 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
         vec![digest(&blob_b)],
         "stale blob_b must be stripped by refresh_packs after known.packs eviction"
     );
+
+    // Review 702 #4359: after `known.packs` evicts `key` while `blob_c` stays indexed, a delayed
+    // stale superset manifest advertising `{blob_c (same offset), blob_d}` must NOT be trusted or
+    // suppress a repair `PutBlob(blob_d)`.
+    let blob_d = noise(0x1621_9d, 1024);
+    let rec_d = format::Record::of(format::sha256(&blob_d), &blob_d, 0);
+    let stale_superset_table = Table {
+        entries: vec![
+            (rec_c.sha, rec_c.stored_at(0)),
+            (rec_d.sha, rec_d.stored_at(rec_c.encode().len() as u64)),
+        ],
+    };
+    let m_evict3 = format!("_cas/index/{today}/0000000000000005-0000000000016219.idx");
+    let m_stale_superset = format!("_cas/index/{today}/0000000000000006-0000000000016219.idx");
+    let filler_listed3: Vec<format::Listed> = (2_200u64..3_300)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/f{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    cluster
+        .raw
+        .put(&m_evict3, format::encode_manifest(&filler_listed3).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    cluster
+        .raw
+        .put(
+            &m_stale_superset,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&key),
+                table: stale_superset_table,
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_d)], false).await.unwrap(),
+        vec![digest(&blob_d)],
+        "stale superset manifest must be reconciled against live pack so blob_d stays missing (#4359)"
+    );
+
+    // Review 702 #4360: a healthy pack containing duplicate records for the same digest at
+    // distinct non-overlapping offsets must NOT falsely conflict when a hint points at the first
+    // offset and `known.packs` has no fingerprint.
+    let dup_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004360.pack"));
+    let dup_blob = noise(0x4360, 512);
+    let dup_rec = format::Record::of(format::sha256(&dup_blob), &dup_blob, 0);
+    let dup_rec_bytes = dup_rec.encode();
+    let dup_stored0 = dup_rec.stored_at(0);
+    let dup_stored1 = dup_rec.stored_at(dup_rec_bytes.len() as u64);
+    let dup_table = Table { entries: vec![(dup_rec.sha, dup_stored0), (dup_rec.sha, dup_stored1)] };
+    node.cas.learn_hint(dup_rec.sha, Remote { key: Arc::clone(&dup_key), stored: dup_stored0 });
+    assert!(
+        !node.cas.pack_table_conflicts(&dup_key, remote::table_fingerprint(&dup_table), &dup_table),
+        "duplicate digest records at distinct offsets must not falsely conflict (#4360)"
+    );
+
+    // Review 702 #4363: after `known.packs` evicts `key` while `blob_c` stays indexed, corrupting
+    // `key` with a changed size and running `refresh_packs()` must retire `key` and strip stale
+    // `blob_c` rather than leaving stale coordinates live.
+    let m_evict4 = format!("_cas/index/{today}/0000000000000007-0000000000016219.idx");
+    let filler_listed4: Vec<format::Listed> = (3_300u64..4_400)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/f{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    cluster
+        .raw
+        .put(&m_evict4, format::encode_manifest(&filler_listed4).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    node.cas.refresher.refresh_manifests().await.unwrap();
+    cluster.raw.put(&key, b"corrupt-short-pack".to_vec().into(), PutMode::Overwrite).await.unwrap();
+    node.cas.refresher.refresh_packs().await.unwrap();
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_c)], false).await.unwrap(),
+        vec![digest(&blob_c)],
+        "corrupt unlisted pack after known.packs eviction must retire stale blob_c (#4363)"
+    );
 }
 
 /// Board 16235 (review 648 #4054) & board 16236 (review 648 #4055):

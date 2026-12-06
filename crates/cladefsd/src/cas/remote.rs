@@ -761,9 +761,13 @@ enum Unread {
 /// was replaced by a different same-length pack between reconciliation and manifest retry (board
 /// 16140, review 615 #3863).
 pub(super) fn table_fingerprint(table: &Table) -> [u8; 32] {
+    table_fingerprint_entries(&table.entries)
+}
+
+pub(super) fn table_fingerprint_entries(entries: &[(Sha, format::Stored)]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
-    hasher.update((table.entries.len() as u64).to_le_bytes());
-    for (sha, stored) in &table.entries {
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (sha, stored) in entries {
         hasher.update(sha);
         hasher.update(stored.offset.to_le_bytes());
         hasher.update(stored.len.to_le_bytes());
@@ -980,12 +984,11 @@ async fn read_bounded_within(
     Ok(Some(bytes))
 }
 
-/// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says.
-fn learn(cas: &Cas, key: &Arc<str>, table: Table) {
-    for (sha, stored) in table.entries {
-        let remote = Remote { key: Arc::clone(key), stored };
-        cas.learn_remote(sha, remote);
-    }
+/// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says,
+/// and atomically pins `fp` on `DigestIndex` for as long as any coordinate of `key` remains
+/// indexed (board 16219, review 702 #4359).
+fn learn(cas: &Cas, key: &Arc<str>, table: Table, fp: [u8; 32]) {
+    cas.learn_table(key, table, fp);
 }
 
 /// Floor and ceiling for [`Known`]'s bounded manifest and pack key caches (board 15953): scaled to
@@ -1226,10 +1229,11 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                             // If `known.packs` evicted `pack_key`'s fingerprint
                                             // (or `pack_key` was learned outside manifests) while
                                             // `cas.index` still holds coordinates for `pack_key`,
-                                            // check whether any indexed coordinate disagrees with
-                                            // `table` before accepting it (board 16219).
+                                            // check the pinned fingerprint or exact `(Sha, Stored)`
+                                            // tuples before accepting `table` (board 16219,
+                                            // review 702 #4359/#4360).
                                             Some(None) | None => {
-                                                cas.pack_table_conflicts(&pack_key, &table)
+                                                cas.pack_table_conflicts(&pack_key, fp, &table)
                                             }
                                         };
                                     if conflict {
@@ -1278,7 +1282,7 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                             }
                                         }
                                     } else {
-                                        learn(cas, &pack_key, table);
+                                        learn(cas, &pack_key, table, fp);
                                         known.packs.insert(pack_key, Some(fp));
                                     }
                                 }
@@ -1419,7 +1423,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                     Ok(table) => {
                         let fp = table_fingerprint(&table);
                         if cas.is_conflict_quarantined(&key)
-                            || cas.pack_table_conflicts(&key, &table)
+                            || cas.pack_table_conflicts(&key, fp, &table)
                         {
                             // A pack whose fingerprint was evicted from `known.packs` was replaced
                             // while stale coordinates remain indexed: quarantine and reconcile
@@ -1456,7 +1460,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 }
                             }
                         } else {
-                            learn(cas, &key, table);
+                            learn(cas, &key, table, fp);
                             known.packs.insert(key, Some(fp));
                             learned += 1;
                         }
@@ -1464,7 +1468,44 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                     Err(Unread::Corrupt(err)) => {
                         cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                         log::error!("cladefsd: CAS: {err}: its blobs not found through it");
-                        known.packs.insert(key, None);
+                        if cas.has_indexed_pack(&key) || cas.is_conflict_quarantined(&key) {
+                            // Previously indexed coordinates still reference this now-corrupt
+                            // object after `known.packs` eviction: quarantine, stably verify, and
+                            // retire/replace so repair `PutBlob` cannot deduplicate against stale
+                            // coordinates (review 702 #4363).
+                            let q_gen = cas.quarantine_pack(&key);
+                            match read_table_stable(cas, &key).await {
+                                Ok(StableTable::Present { table: actual, .. }) => {
+                                    let actual_fp = table_fingerprint(&actual);
+                                    if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                        known.packs.insert(key, Some(actual_fp));
+                                        learned += 1;
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "reconcile of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                    if cas.retire_pack_if_current(&key, q_gen) {
+                                        known.packs.insert(key, None);
+                                    } else {
+                                        first_err.get_or_insert_with(|| {
+                                            format!(
+                                                "retire of {key} superseded by newer quarantine"
+                                            )
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    first_err.get_or_insert(err);
+                                }
+                            }
+                        } else {
+                            known.packs.insert(key, None);
+                        }
                     }
                     // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
                     Err(Unread::Unavailable(err) | Unread::TimedOut(err)) => {

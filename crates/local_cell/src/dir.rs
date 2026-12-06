@@ -10,6 +10,7 @@ use host_fs::OpenOptionsExt as _;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A file of a cell.
@@ -424,7 +425,14 @@ impl DiskDir {
     /// file system refuses that (`InvalidInput`, [`bucket_cell::direct::bypass`]).
     fn file(&self, path: &str, file: host_fs::File) -> io::Result<DiskFile> {
         bucket_cell::direct::bypass(&file, &self.path.join(path))?;
-        Ok(DiskFile { file, tail: Mutex::default(), deferral: self.deferral.clone() })
+        let truncations = Arc::clone(&self.host.dirs.truncations);
+        let epoch = truncations.load(Ordering::Acquire);
+        Ok(DiskFile {
+            file,
+            tail: Mutex::new((epoch, bucket_cell::direct::Tail::default())),
+            truncations,
+            deferral: self.deferral.clone(),
+        })
     }
 }
 
@@ -676,6 +684,10 @@ pub(crate) struct Locks {
     /// recovery after reopen never punches a segment still held by an active reader or
     /// [`crate::LocatedParts`] (board 15828, review 477 #3012).
     punch_pins: Mutex<BTreeMap<DirId, std::sync::Weak<crate::cell::PunchPins>>>,
+    /// Monotonic counter incremented on every [`DiskFile::truncate`] so sibling raw handles on the
+    /// same host invalidate any cached direct-I/O tail block before their next unaligned write
+    /// (review 702 #4358).
+    truncations: Arc<AtomicU64>,
 }
 
 impl Locks {
@@ -687,6 +699,7 @@ impl Locks {
             unclaimed_event: event_listener::Event::new(),
             replacing: Mutex::new(BTreeMap::new()),
             punch_pins: Mutex::new(BTreeMap::new()),
+            truncations: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -889,7 +902,8 @@ type DirId = (u64, u64);
 /// held, so that an append, a log's, reads nothing back (`bucket_cell::direct`, TASK-433).
 pub struct DiskFile {
     file: host_fs::File,
-    tail: Mutex<bucket_cell::direct::Tail>,
+    tail: Mutex<(u64, bucket_cell::direct::Tail)>,
+    truncations: Arc<AtomicU64>,
     /// cladefs: its directory's durability's deferral, if its maker defers it
     /// ([`crate::defer_durability`]).
     deferral: Option<Arc<crate::deferral::Deferral>>,
@@ -910,7 +924,12 @@ impl File for DiskFile {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut tail = self.tail.lock().unwrap();
-        bucket_cell::direct::write_at(&self.file, &mut tail, buf, offset)
+        let epoch = self.truncations.load(Ordering::Acquire);
+        if tail.0 != epoch {
+            tail.1.clear();
+            tail.0 = epoch;
+        }
+        bucket_cell::direct::write_at(&self.file, &mut tail.1, buf, offset)
     }
 
     /// Taken as no write is in flight: a write of part of a block writes it whole, the file cut
@@ -941,12 +960,16 @@ impl File for DiskFile {
         host_fs::punch_hole(&self.file, offset, len)
     }
 
-    /// Held as no write is in flight, as [`DiskFile::size`] is: drops any cached tail block so a
-    /// subsequent unaligned write cannot merge stale bytes from past `len` (board 16208).
+    /// Held as no write is in flight, as [`DiskFile::size`] is: drops this handle's cached tail
+    /// block and advances the host-wide truncation generation so sibling raw handles cannot merge
+    /// stale bytes from past `len` (board 16208, review 702 #4358).
     fn truncate(&self, len: u64) -> io::Result<()> {
         let mut tail = self.tail.lock().unwrap();
-        tail.clear();
-        self.file.set_len(len)
+        tail.1.clear();
+        self.truncations.fetch_add(1, Ordering::AcqRel);
+        let res = self.file.set_len(len);
+        tail.0 = self.truncations.fetch_add(1, Ordering::AcqRel) + 1;
+        res
     }
 
     fn allocated(&self) -> io::Result<u64> {
@@ -1001,5 +1024,28 @@ mod tests {
                 "concurrent last-two drops left dead replacing entry on round {round}"
             );
         }
+    }
+
+    /// Review 702 #4358: truncating via one raw `DiskFile` handle must invalidate cached tail
+    /// blocks on sibling raw handles so a later write past the new EOF leaves the gap zeroed.
+    #[test]
+    fn sibling_raw_handle_does_not_resurrect_truncated_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::Host::new());
+        let disk = DiskDir::new_on(&host, dir.path()).unwrap();
+        let f1 = disk.create("raw", false).unwrap();
+        let f2 = disk.open("raw", false).unwrap();
+        f1.write_at(&vec![0xAA; 1000], 0).unwrap();
+        f2.truncate(100).unwrap();
+        f1.write_at(&[0xBB; 16], 200).unwrap();
+        let mut got = vec![0u8; 216];
+        f1.read_at(&mut got, 0).unwrap();
+        assert_eq!(&got[..100], &vec![0xAA; 100][..]);
+        assert_eq!(
+            &got[100..200],
+            &vec![0u8; 100][..],
+            "gap 100..200 must stay zero after truncate"
+        );
+        assert_eq!(&got[200..216], &[0xBB; 16][..]);
     }
 }

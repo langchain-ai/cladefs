@@ -330,6 +330,10 @@ impl<C: Writer + ?Sized, S, P> Entry<C, S, P> {
                 Some(writer) if !writer.going() => Refused::Busy(writer),
                 going => Refused::Wait(going, wanted.clone()),
             }),
+            // Preserve a closing writer's hurry callback while the daemon holds the entry waiting
+            // for `Open::Closing` to finish so a reconnecting guest can still cut a stalled close
+            // uploader short (review 702 #4355, TASK-216).
+            Entry::Daemon(Open::Closing(_, wanted)) => Some(Refused::Wait(None, wanted.clone())),
             Entry::Daemon(_) => Some(Refused::Wait(None, None)),
             Entry::Unheld(_) => None,
             Entry::Mounted => Some(Refused::Now),
@@ -2155,9 +2159,10 @@ mod tests {
         assert_eq!(table.hold(key, Some(wait)).err(), Some(Errno::EBUSY));
     }
 
-    /// Board 16200: async holds and close waits must track deadlines with Tokio's clock so
-    /// simulated time advances them deterministically and spurious wakes never reset the remaining
-    /// budget against real wall-clock time.
+    /// Board 16200, review 702 #4355/#4362: async holds and close waits must track deadlines with
+    /// Tokio's clock so simulated time advances them deterministically without resetting on
+    /// spurious wakes, and `Entry::Daemon(Open::Closing)` must preserve a closing writer's hurry
+    /// callback for reconnecting writers.
     #[cfg(not(madsim))]
     #[test]
     fn async_waits_follow_tokio_time_across_spurious_wakes() {
@@ -2173,6 +2178,7 @@ mod tests {
             let held =
                 table.hold_to_write(key, Arc::downgrade(&going), Duration::ZERO).await.unwrap();
             let wait = Duration::from_secs(10);
+            let start = tokio::time::Instant::now();
             let waiter_table = table.clone();
             let waiting = tokio::spawn(async move { waiter_table.hold_async(key, wait).await });
             tokio::task::yield_now().await;
@@ -2182,9 +2188,59 @@ mod tests {
             held.0.wake_waiters();
             tokio::task::yield_now().await;
             assert!(!waiting.is_finished(), "must still wait with 4s simulated budget left");
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::advance(Duration::from_secs(4) + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                waiting.is_finished(),
+                "must time out at 10s simulated time rather than resetting to 16s"
+            );
             assert_eq!(waiting.await.unwrap().err(), Some(Errno::EBUSY));
+            assert!(
+                start.elapsed() < Duration::from_secs(11),
+                "elapsed simulated time {:?} exceeded 10s deadline",
+                start.elapsed()
+            );
+
+            // Also verify `wait_closed_async` respects Tokio simulated time across spurious wakes
+            // AND preserves a closing writer's `wanted` hurry callback (review 702 #4355).
+            let cut_short = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cut_short_cb = Arc::clone(&cut_short);
+            let cell = Arc::new("closing");
+            held.0.open(&cell).unwrap();
+            held.0.when_wanted(Arc::new(move || {
+                cut_short_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
             drop(held);
+            let daemon_hold = table.hold_async(key, Duration::ZERO).await.unwrap();
+            let next = connection(false);
+            assert_eq!(
+                table.hold_to_write(key, Arc::downgrade(&next), Duration::from_millis(1)).await.err(),
+                Some(Errno::EBUSY)
+            );
+            assert!(
+                cut_short.load(std::sync::atomic::Ordering::SeqCst),
+                "waiting writer must invoke saved wanted callback even under Entry::Daemon(Open::Closing)"
+            );
+            let close_start = tokio::time::Instant::now();
+            let daemon_hold = Arc::new(daemon_hold);
+            let wait_hold = Arc::clone(&daemon_hold);
+            let wait_closed =
+                tokio::spawn(async move { wait_hold.wait_closed_async(wait).await });
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(6)).await;
+            daemon_hold.wake_waiters();
+            tokio::task::yield_now().await;
+            assert!(!wait_closed.is_finished());
+            tokio::time::advance(Duration::from_secs(4) + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                wait_closed.is_finished(),
+                "wait_closed_async must time out at 10s simulated time"
+            );
+            assert_eq!(wait_closed.await.unwrap(), Err(Errno::EBUSY));
+            assert!(close_start.elapsed() < Duration::from_secs(11));
+            drop(daemon_hold);
+            drop(cell);
         });
     }
 

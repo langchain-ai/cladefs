@@ -737,13 +737,22 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
     }
 }
 
+/// Per-pack reverse entry in [`DigestIndex`]: live `Sha`s referencing this pack key plus the
+/// exact table fingerprint recorded while those references survive, so `known.packs` LRU eviction
+/// cannot hide a conflicting or superset manifest (board 16219, review 702 #4359).
+#[derive(Default)]
+struct PackIndex {
+    shas: HashSet<Sha>,
+    fingerprint: Option<[u8; 32]>,
+}
+
 /// Bounded digest index paired with a reverse map from bucket pack key to the `Sha`s currently
 /// referencing that pack (via `remote` or `hinted`), kept in sync across updates, in-place edits,
-/// and LRU evictions so conflict detection after `known.packs` eviction (`board 16219`),
-/// quarantine stripping, and replacement invalidation run in O(|entries in pack|).
+/// and LRU evictions with amortized shrinking so backing capacity stays proportional to live
+/// membership (board 16219, review 702 #4359/#4361).
 struct DigestIndex {
     map: Bounded<Sha, Entry>,
-    pack_shas: HashMap<Arc<str>, HashSet<Sha>>,
+    pack_shas: HashMap<Arc<str>, PackIndex>,
 }
 
 impl DigestIndex {
@@ -763,28 +772,55 @@ impl DigestIndex {
         self.map.peek(key)
     }
 
-    fn pack_shas(&self, pack_key: &str) -> Option<&HashSet<Sha>> {
+    fn pack_entry(&self, pack_key: &str) -> Option<&PackIndex> {
         self.pack_shas.get(pack_key)
     }
 
-    fn shas_for_pack(&self, pack_key: &str) -> Vec<Sha> {
-        self.pack_shas.get(pack_key).map(|shas| shas.iter().copied().collect()).unwrap_or_default()
-    }
-
-    fn link_key(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: Sha, key: &Arc<str>) {
-        pack_shas.entry(Arc::clone(key)).or_default().insert(sha);
-    }
-
-    fn unlink_key(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: &Sha, key: &str) {
-        if let Some(shas) = pack_shas.get_mut(key) {
-            shas.remove(sha);
-            if shas.is_empty() {
-                pack_shas.remove(key);
-            }
+    fn set_pack_fingerprint(&mut self, pack_key: &str, fp: [u8; 32]) {
+        if let Some(pack) = self.pack_shas.get_mut(pack_key) {
+            pack.fingerprint = Some(fp);
         }
     }
 
-    fn link_entry(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: Sha, entry: &Entry) {
+    fn shas_for_pack(&self, pack_key: &str) -> Vec<Sha> {
+        self.pack_shas
+            .get(pack_key)
+            .map(|pack| pack.shas.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn link_key(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: Sha, key: &Arc<str>) {
+        pack_shas.entry(Arc::clone(key)).or_default().shas.insert(sha);
+    }
+
+    fn unlink_key(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: &Sha, key: &str) {
+        let removed_pack = if let Some(pack) = pack_shas.get_mut(key) {
+            pack.shas.remove(sha);
+            if pack.shas.is_empty() {
+                pack_shas.remove(key);
+                true
+            } else {
+                // Amortized shrink so sparse surviving sets cannot retain historical peak
+                // allocations past the digest budget (review 702 #4361).
+                if pack.shas.capacity() > 64
+                    && pack.shas.len().saturating_mul(4) < pack.shas.capacity()
+                {
+                    pack.shas.shrink_to(pack.shas.len().saturating_mul(2));
+                }
+                false
+            }
+        } else {
+            false
+        };
+        if removed_pack
+            && pack_shas.capacity() > 64
+            && pack_shas.len().saturating_mul(4) < pack_shas.capacity()
+        {
+            pack_shas.shrink_to(pack_shas.len().saturating_mul(2));
+        }
+    }
+
+    fn link_entry(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: Sha, entry: &Entry) {
         if let Some(remote) = &entry.remote {
             Self::link_key(pack_shas, sha, &remote.key);
         }
@@ -793,7 +829,7 @@ impl DigestIndex {
         }
     }
 
-    fn unlink_entry(pack_shas: &mut HashMap<Arc<str>, HashSet<Sha>>, sha: &Sha, entry: &Entry) {
+    fn unlink_entry(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: &Sha, entry: &Entry) {
         if let Some(remote) = &entry.remote {
             Self::unlink_key(pack_shas, sha, &remote.key);
         }
@@ -1603,7 +1639,9 @@ impl Cas {
         let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
         let remote = remote
             .filter(|key| retired_packs.peek(key).is_none() && !pending_reconcile.contains(key));
-        for (sha, stored) in pack.entries() {
+        let entries = pack.entries();
+        let mut any_remote = false;
+        for &(sha, stored) in &entries {
             // Respect per-coordinate payload-corruption retirements (`retired` / `entry.retired`)
             // while still learning `entry.local` (review 656 #4142).
             let entry_remote =
@@ -1625,8 +1663,12 @@ impl Cas {
                 }
             });
             if installed_remote {
+                any_remote = true;
                 self.refresher.note_bucket_digest(Digest { sha, size: stored.raw_len });
             }
+        }
+        if any_remote && let Some(key) = remote.as_ref() {
+            index.set_pack_fingerprint(key, remote::table_fingerprint_entries(&entries));
         }
     }
 
@@ -1709,30 +1751,102 @@ impl Cas {
         self.conflict_quarantined_packs.lock().unwrap().keys.keys().cloned().collect()
     }
 
-    /// Whether `self.index` currently holds any `remote` or `hinted` coordinate referencing
-    /// `pack_key` that is absent from `table` or carries a different [`Stored`] location — catching
-    /// a first manifest/pack conflict even after `known.packs` has evicted `pack_key`'s fingerprint
-    /// (board 16219).
-    pub(crate) fn pack_table_conflicts(&self, pack_key: &str, table: &format::Table) -> bool {
+    /// Atomically learns every accepted `(sha, stored)` entry of `table` for `pack_key` and pins
+    /// its exact table fingerprint `fp` on `DigestIndex` under the standard lock order so
+    /// concurrent quarantine/replacement/retirement cannot be overwritten by a stale fingerprint
+    /// (board 16219, review 702 #4359).
+    pub(crate) fn learn_table(&self, pack_key: &Arc<str>, table: format::Table, fp: [u8; 32]) {
+        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
+        {
+            let mut index = self.index.lock().unwrap();
+            let retired = self.retired.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            let replaced_packs = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if retired_packs.peek(pack_key).is_some()
+                || pending_reconcile.contains(pack_key)
+                || quarantined.keys.contains_key(pack_key.as_ref())
+            {
+                return;
+            }
+            let already_replaced = replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
+                || replaced_packs.is_reject_all(pack_key.as_ref());
+            for (sha, stored) in table.entries {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                if retired.peek(&(sha, remote.clone())).is_some()
+                    || replaced_packs.rejects(sha, &remote)
+                {
+                    continue;
+                }
+                let mut accepted = false;
+                index.update(sha, |entry| {
+                    if entry.is_retired_coord(&remote)
+                        || !entry.sized(remote.stored.raw_len, &retired_packs)
+                    {
+                        return;
+                    }
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                    accepted = true;
+                });
+                if accepted {
+                    discovered.push((Digest { sha, size: stored.raw_len }, remote));
+                }
+            }
+            if !already_replaced {
+                index.set_pack_fingerprint(pack_key, fp);
+            }
+        }
+        for (digest, remote) in discovered {
+            self.refresher.note_bucket_digest(digest);
+            self.refresher.capture_discovered(digest, &remote);
+        }
+    }
+
+    /// Whether `self.index` currently retains any `remote` or `hinted` coordinate referencing
+    /// `pack_key` (review 702 #4363).
+    pub(crate) fn has_indexed_pack(&self, pack_key: &str) -> bool {
+        self.index.lock().unwrap().pack_entry(pack_key).is_some_and(|p| !p.shas.is_empty())
+    }
+
+    /// Whether `self.index` currently holds a conflicting fingerprint or coordinate for `pack_key`
+    /// relative to `(fp, table)` — catching a first manifest/pack conflict (including delayed
+    /// stale superset manifests) even after `known.packs` has evicted `pack_key`'s fingerprint
+    /// (board 16219, review 702 #4359/#4360).
+    pub(crate) fn pack_table_conflicts(
+        &self,
+        pack_key: &str,
+        fp: [u8; 32],
+        table: &format::Table,
+    ) -> bool {
         let index = self.index.lock().unwrap();
-        let Some(shas) = index.pack_shas(pack_key) else {
+        let Some(pack) = index.pack_entry(pack_key) else {
             return false;
         };
-        if shas.is_empty() {
+        if pack.shas.is_empty() {
             return false;
         }
-        let expected: HashMap<Sha, Stored> = table.entries.iter().copied().collect();
-        for sha in shas {
+        if let Some(prev_fp) = pack.fingerprint {
+            return prev_fp != fp;
+        }
+        // Pack entries were learned only from individual hints/reads without a full table: check
+        // exact `(Sha, Stored)` membership so duplicate digest records at distinct non-overlapping
+        // offsets never falsely quarantine a healthy pack (review 702 #4360).
+        let expected: HashSet<(Sha, Stored)> = table.entries.iter().copied().collect();
+        for sha in &pack.shas {
             let Some(entry) = index.peek(sha) else { continue };
             if let Some(remote) = &entry.remote
                 && remote.key.as_ref() == pack_key
-                && expected.get(sha) != Some(&remote.stored)
+                && !expected.contains(&(*sha, remote.stored))
             {
                 return true;
             }
             if let Some(hinted) = &entry.hinted
                 && hinted.key.as_ref() == pack_key
-                && expected.get(sha) != Some(&hinted.stored)
+                && !expected.contains(&(*sha, hinted.stored))
             {
                 return true;
             }
@@ -1839,6 +1953,7 @@ impl Cas {
                         discovered.push((Digest { sha, size: stored.raw_len }, remote));
                     }
                 }
+                index.set_pack_fingerprint(pack_key, remote::table_fingerprint(table));
                 false
             }
         };
@@ -2129,6 +2244,7 @@ impl Cas {
                     self.uploads.confirm_output(&sha, &remote);
                 }
             }
+            index.set_pack_fingerprint(pack_key, remote::table_fingerprint(replacement));
         } else if live_pack_verified {
             // A generation-checked verified `RejectAll` table cannot populate `index` (keeping
             // unverified metadata blocked), but must clear earlier `RetireReason::Replaced`
@@ -2334,6 +2450,7 @@ impl Cas {
                 self.uploads.confirm_output(&sha, &remote);
                 discovered.push((Digest { sha, size: stored.raw_len }, remote));
             }
+            index.set_pack_fingerprint(pack_key, remote::table_fingerprint_entries(entries));
             if let Some(pack) = pack {
                 if manifested {
                     self.store.mark_manifested(pack);
