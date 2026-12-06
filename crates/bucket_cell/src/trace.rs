@@ -221,13 +221,15 @@ impl Span {
     /// cladefs: awaits `operation`, of which it is the span, its context current as each poll of it
     /// runs ([`Span::around`]), saying whether it failed ([`Span::result`]): [`Span::run`]'s async
     /// form (TASK-685.3).
-    pub async fn run_async<T, E: std::fmt::Display>(
-        &self,
-        operation: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
-        let result = self.around(operation).await;
-        self.result(&result);
-        result
+    ///
+    /// A combinator, no async fn (board 16360): an async fn would keep `operation` both as its
+    /// argument and in what it awaits, twice its size, which every future up its chain then holds.
+    pub fn run_async<'a, T, E: std::fmt::Display>(
+        &'a self,
+        operation: impl Future<Output = Result<T, E>> + 'a,
+    ) -> impl Future<Output = Result<T, E>> + 'a {
+        use futures::FutureExt as _;
+        self.around(operation).inspect(move |result| self.result(result))
     }
 
     /// Makes it the context current on this thread until the guard returned drops: the parent of

@@ -3413,7 +3413,24 @@ impl Connection {
 
     /// Opens the cell at `path`, which `hold` holds, as [`Connection::open`] does: the cell
     /// open there from now on.
-    async fn open_held(
+    ///
+    /// Its future boxed, made in a frame of its own (board 16360), as [`cells::open_cell_at`]'s
+    /// is: it holds an opening's, which inline would grow [`Connection::open`]'s, and
+    /// [`Connection::serve_open`]'s holding that, each copied into its poll's frame in a debug
+    /// build.
+    fn open_held<'a>(
+        &'a self,
+        path: &'a Path,
+        hold: &'a cells::Hold,
+        how: &'a codec::Opening,
+        named_cell: Option<cladefs_core::CellId>,
+        read_only: bool,
+    ) -> futures::future::BoxFuture<'a, Result<Arc<OpenCell>, Errno>> {
+        Box::pin(self.opening_held(path, hold, how, named_cell, read_only))
+    }
+
+    /// [`Connection::open_held`]'s opening, unboxed.
+    async fn opening_held(
         &self,
         path: &Path,
         hold: &cells::Hold,

@@ -254,9 +254,13 @@ impl<B: Bucket> Writer<B> {
         before: Option<Recovered>,
         keys: Arc<Ring>,
     ) -> Result<Self, Error> {
+        // Its take's steps boxed, the freeze, the recovery and the first state (board 16360): each
+        // holds a walk or a recovery of the cell's objects, which inline would make this future,
+        // and every future up an opening's chain holding it, as large, each copied two or three
+        // times into its poll's frame in a debug build: past a madsim test thread's stack.
         let opening = held.opening.take();
         if let Some(opening) = &opening {
-            let frozen = states::freeze(&*bucket, cell, &held.head, &keys).await?;
+            let frozen = Box::pin(states::freeze(&*bucket, cell, &held.head, &keys)).await?;
             let mut frozen = opening.apply(cell, frozen)?;
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
@@ -267,8 +271,10 @@ impl<B: Bucket> Writer<B> {
         let epoch = held.head.epoch;
         let (origin, named) = (held.head.origin(), Some(held.head.clone()));
         let recovered = match before {
-            None => recovery::recover_from(&*bucket, cell, origin, named, &keys).await,
-            Some(before) => recovery::recover_on(&*bucket, origin, before, named, &keys).await,
+            None => Box::pin(recovery::recover_from(&*bucket, cell, origin, named, &keys)).await,
+            Some(before) => {
+                Box::pin(recovery::recover_on(&*bucket, origin, before, named, &keys)).await
+            }
         };
         let Recovered { state, layer, freed: recovered_freed, .. } = recovered?;
         // Its sequences minted from its epoch's range, past every earlier writer's: what it
@@ -312,7 +318,7 @@ impl<B: Bucket> Writer<B> {
         };
         if opening.is_some() {
             // Its first state, then the GET: open, or taken over since, opened nothing.
-            writer.write_state(true, |head| head).await?;
+            Box::pin(writer.write_state(true, |head| head)).await?;
         }
         Ok(writer)
     }
