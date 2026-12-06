@@ -8084,6 +8084,246 @@ async fn manifest_reuploads_respect_at_once_concurrency_limit() {
     }
 }
 
+/// Review 691 #4321: when startup legacy `.up` reconciliation is delayed past an uploader tick,
+/// `uploads.manifests` must stay at `0` until startup reconciliation finishes enqueuing every
+/// `seq == 0` legacy `.up` pack and its manifest is durable so `Flush` never returns early.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_startup_up_reconciliation_does_not_let_flush_skip_legacy_manifest() {
+    let cluster = Cluster::new();
+    let blob = noise(0x4321_01, 2048);
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob]).await;
+    assert!(
+        eventually(|| writer1.cas.counts.packs_uploaded.load(Ordering::Relaxed) >= 1).await,
+        "initial pack must upload before restart"
+    );
+    let key: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+    drop(writer1);
+
+    // Rename `.pack` -> `.up` without writing any manifest, simulating an unmanifested legacy `.up`.
+    let mut renamed = false;
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            std::fs::rename(&path, path.with_extension("up")).unwrap();
+            renamed = true;
+        }
+    }
+    assert!(renamed, "expected one .pack file to convert to legacy .up");
+
+    // Hold startup `.up` HEAD verification past an uploader tick (`ACTIONS_EVERY = 1s`), and hold
+    // the legacy `.up` manifest PUT so we can verify `Flush` waits for it.
+    let head_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let head_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Head,
+        &key,
+        1,
+        Act::Hold(Arc::clone(&head_gate), Arc::clone(&head_held)),
+    );
+    let put_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let put_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/index/",
+        1,
+        Act::Hold(Arc::clone(&put_gate), Arc::clone(&put_held)),
+    );
+
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    tokio::time::timeout(Duration::from_secs(5), head_held.notified())
+        .await
+        .expect("startup .up reconciliation must reach HEAD(key)");
+
+    // Kick the uploader AND let at least one `ACTIONS_EVERY` (1s) tick run while startup
+    // reconciliation is still in progress (`up_reconciled == false`).
+    writer2.cas.uploads.kick();
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+
+    // Release startup HEAD so the `.up` pack is enqueued (`seq == 0`) and `mark_up_reconciled()`
+    // runs, while the `.up` manifest PUT remains held.
+    head_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), put_held.notified())
+        .await
+        .expect("legacy .up manifest PUT must start");
+
+    let mut flush = tokio::spawn({
+        let cas = Arc::clone(&writer2.cas);
+        async move { cas.flush().await }
+    });
+    tokio::select! {
+        res = &mut flush => {
+            panic!("Flush returned before legacy .up manifest was durable (#4321): {res:?}")
+        }
+        () = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+
+    put_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), flush)
+        .await
+        .expect("Flush must finish once legacy .up manifest PUT completes")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !cluster.keys("_cas/index/").await.is_empty(),
+        "legacy .up manifest must be durable before Flush returns"
+    );
+}
+
+/// Review 691 #4322: if a prior process published a manifest for `K -> [blob_a]` and exited before
+/// renaming its local `.pack` to `.up`, and `K` is replaced in the bucket by `[blob_b]`, restarting
+/// must publish a corrective manifest for `K -> [blob_b]` alongside repacking `blob_a` under a new
+/// key so cold readers discover both blobs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_pack_collision_publishes_corrective_manifest_for_replaced_key() {
+    let cluster = Cluster::new();
+    let blob_a = noise(0x4322_01, 2048);
+    let blob_b = noise(0x4322_02, 2048);
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.counts.packs_uploaded.load(Ordering::Relaxed) >= 1).await,
+        "initial pack must upload before crash"
+    );
+    let orig_key: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+    let orig_bytes = cluster.raw.get(&orig_key).await.unwrap().bytes;
+    let orig_table = Table::decode(&orig_bytes, orig_bytes.len() as u64).unwrap();
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    // Simulate a stale manifest published by the prior process right before crashing (local `.pack`
+    // remains on disk).
+    let stale_mkey = format!("_cas/index/{today}/0000000000000001-0000000000004322.idx");
+    let stale_mbytes = format::encode_manifest(&[format::Listed {
+        key: Arc::clone(&orig_key),
+        table: orig_table,
+    }]);
+    cluster.raw.put(&stale_mkey, stale_mbytes.into(), PutMode::Create).await.unwrap();
+    drop(writer1);
+
+    // Replace `orig_key` in the bucket with a valid pack holding `blob_b`.
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    cluster.raw.put(&orig_key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+
+    // Restart writer on the same directory and flush.
+    let writer2 = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    tokio::time::timeout(Duration::from_secs(5), writer2.cas.flush())
+        .await
+        .expect("restarted writer flush must finish")
+        .unwrap();
+
+    let cold = cluster.node(
+        "cold-reader",
+        Settings {
+            index_entries: 16,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    cold.cas.indexed().await;
+    assert!(
+        cold.cas.find_missing(&[digest(&blob_b), digest(&blob_a)], false).await.unwrap().is_empty(),
+        "cold reader must discover replacement blob_b and repacked blob_a after restart (#4322)"
+    );
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+}
+
+/// Review 691 #4323: a persistent key-specific read failure on a later pack's corrective manifest
+/// must not abort the manifest chunk or starve an earlier `Flush` whose packs are ready to publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failing_later_corrective_manifest_does_not_starve_earlier_flush() {
+    let cluster = Cluster::new();
+    let blob_1 = noise(0x4323_01, 2048);
+    let blob_2 = noise(0x4323_02, 2048);
+    let blob_b = noise(0x4323_03, 2048);
+    let writer = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: Duration::from_millis(50), ..settings() },
+        false,
+    );
+
+    // Put blob_1, hold pack 1's upload PUT, and start `flush1` (`packs == 1`).
+    writer.put(&[&blob_1]).await;
+    let p1_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let p1_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/packs/",
+        1,
+        Act::Hold(Arc::clone(&p1_gate), Arc::clone(&p1_held)),
+    );
+    let flush1 = tokio::spawn({
+        let cas = Arc::clone(&writer.cas);
+        async move { cas.flush().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), p1_held.notified())
+        .await
+        .expect("pack 1 upload must be in flight");
+
+    // Hold the first manifest PUT (which will be for pack 2), then seal pack 2 so it uploads and
+    // enters `write_manifests` while pack 1 is still held.
+    let m_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let m_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/index/",
+        1,
+        Act::Hold(Arc::clone(&m_gate), Arc::clone(&m_held)),
+    );
+    writer.put(&[&blob_2]).await;
+    writer.cas.writer.seal().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), m_held.notified())
+        .await
+        .expect("pack 2 must reach batched manifest PUT");
+    let key2: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+
+    // Replace `key2` while its manifest PUT is in flight AND inject persistent `HEAD(key2)`
+    // failures so the queued corrective manifest for `key2` (`seq == 2`) fails every read.
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    cluster.raw.put(&key2, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    let q_gen = writer.cas.quarantine_gen();
+    assert!(writer.cas.replace_pack_entries_if_current(&key2, &table_b, q_gen));
+    cluster.objects.rule(Op::Head, &key2, 100, Act::Fail);
+
+    // Release pack 2's manifest PUT (queuing failing `corrective_for(key2, seq=2)`), then release
+    // pack 1 (`seq=1`): `flush1` MUST complete promptly despite `HEAD(key2)` failing persistently.
+    m_gate.add_permits(1);
+    p1_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), flush1)
+        .await
+        .expect("earlier flush1 must not starve behind failing later corrective manifest (#4323)")
+        .unwrap()
+        .unwrap();
+}
+
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
 /// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
 /// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.

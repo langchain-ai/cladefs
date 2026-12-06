@@ -195,6 +195,10 @@ struct Progress {
     /// Whether an active `Flush` or startup reconciliation wants pending `listed` manifests
     /// written immediately rather than waiting for `manifest_every`.
     manifest_wanted: bool,
+    /// Whether startup reconciliation of recovered `.up` packs (`seq == 0`) has finished enqueuing
+    /// every unmanifested `.up` pack so `uploads.manifests` may advance past `0` (review 691
+    /// #4321).
+    up_reconciled: bool,
     /// Monotonic counter incremented on every [`Uploads::retire`], used to detect concurrent
     /// retirements between reading a queued action's outputs and claiming it for write (board
     /// 15996).
@@ -279,8 +283,12 @@ impl Progress {
     /// Computes the highest `1 + k` manifest completion level for which every startup `.up`
     /// manifest (`seq == 0`) and every uploaded pack `1..=k` has left `packs_left`,
     /// `reuploading_seqs`, and `listed` (including any corrective manifests), and clears
-    /// `manifest_wanted` once no manifests or reuploads remain pending (review 690 #4320).
+    /// `manifest_wanted` once no manifests or reuploads remain pending (review 690 #4320,
+    /// review 691 #4321).
     fn completed_manifest_level(&mut self) -> u64 {
+        if !self.up_reconciled {
+            return 0;
+        }
         let mut min_pending = self.packs_left.first().copied();
         if let Some(&first_reup) = self.reuploading_seqs.first() {
             min_pending = Some(min_pending.map_or(first_reup, |cur| cur.min(first_reup)));
@@ -358,7 +366,7 @@ impl Drop for PublishAdmission<'_> {
 
 /// What hands the uploader its work, and waits for it.
 pub(crate) struct Uploads {
-    handing: mpsc::UnboundedSender<(u64, Arc<Pack>)>,
+    handing: mpsc::UnboundedSender<(u64, Arc<Pack>, bool)>,
     progress: Mutex<Progress>,
     /// Maximum total weighted bytes of pending/waiting action results admitted outside the
     /// trimmable action LRU (board 15952).
@@ -373,7 +381,7 @@ pub(crate) struct Uploads {
 }
 
 /// What the uploader task reads its packs from.
-pub(crate) struct Uploading(mpsc::UnboundedReceiver<(u64, Arc<Pack>)>);
+pub(crate) struct Uploading(mpsc::UnboundedReceiver<(u64, Arc<Pack>, bool)>);
 
 /// The highest number of `left`'s kind all of whose numbers up to it are done, `handed` of them.
 fn done_through(handed: u64, left: &BTreeSet<u64>) -> u64 {
@@ -390,11 +398,11 @@ fn raise(mark: &watch::Sender<u64>, to: u64) {
 }
 
 impl Uploads {
-    pub(crate) fn new(max_action_bytes: u64) -> (Self, Uploading) {
+    pub(crate) fn new(max_action_bytes: u64, up_reconciled: bool) -> (Self, Uploading) {
         let (handing, handed) = mpsc::unbounded_channel();
         let uploads = Self {
             handing,
-            progress: Mutex::default(),
+            progress: Mutex::new(Progress { up_reconciled, ..Progress::default() }),
             max_action_bytes: AtomicU64::new(max_action_bytes),
             uploaded: watch::channel(0).0,
             published: watch::channel(0).0,
@@ -402,6 +410,14 @@ impl Uploads {
             kicked: Notify::new(),
         };
         (uploads, Uploading(handed))
+    }
+
+    /// Notes that startup legacy `.up` reconciliation has finished enqueuing every `seq == 0`
+    /// item and wakes the uploader loop to advance `manifests` once all `seq == 0` work is
+    /// durable (review 691 #4321).
+    pub(crate) fn mark_up_reconciled(&self) {
+        self.progress.lock().unwrap().up_reconciled = true;
+        self.kicked.notify_one();
     }
 
     #[cfg(test)]
@@ -429,12 +445,24 @@ impl Uploads {
 
     /// Hands it `pack`, closed, to upload.
     pub(crate) fn sealed(&self, pack: Arc<Pack>) {
+        self.hand_pack(pack, false);
+    }
+
+    /// Hands it a recovered `.pack` loaded from disk on startup: conservatively marks
+    /// `manifest_published = true` so if a prior process published a manifest for this key before
+    /// crashing and another valid pack now holds the key, the collision publishes a corrective
+    /// replacement manifest before discarding the old pack (review 691 #4322).
+    pub(crate) fn sealed_recovered(&self, pack: Arc<Pack>) {
+        self.hand_pack(pack, true);
+    }
+
+    fn hand_pack(&self, pack: Arc<Pack>, manifest_published: bool) {
         let mut progress = self.progress.lock().unwrap();
         progress.packs = progress.packs.saturating_add(1);
         let seq = progress.packs;
         progress.packs_left.insert(seq);
         // The uploader gone, the daemon is: the pack is uploaded as it starts again.
-        let _ = self.handing.send((seq, pack));
+        let _ = self.handing.send((seq, pack, manifest_published));
     }
 
     /// Registers a resolved [`ActionResult`] in `pending` and indexes its placed outputs under
@@ -975,12 +1003,12 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
         }
         tokio::select! {
             received = handed.recv(), if handed_open => match received {
-                Some((seq, pack)) => queue.push_back(UploadJob {
+                Some((seq, pack, manifest_published)) => queue.push_back(UploadJob {
                     seq,
                     pack,
                     force_repack: false,
                     is_reupload: false,
-                    manifest_published: false,
+                    manifest_published,
                     lost: None,
                 }),
                 None => handed_open = false,
@@ -1655,12 +1683,17 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
 /// manifest asked for before written. Those listed are put back to try again if the bucket fails,
 /// the manifests asked for with them (review 501 finding 3150).
 async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bool)>) {
-    let listed = {
+    let mut listed = {
         let mut progress = cas.uploads.progress.lock().unwrap();
         std::mem::take(&mut progress.listed)
     };
+    // Process lower `seq` values first so an earlier `Flush` is never blocked behind a later
+    // pack's failing corrective manifest read (review 691 #4323).
+    listed.sort_by_key(PendingManifest::seq);
     let mut left: VecDeque<PendingManifest> = listed.into();
     let mut requeue: Vec<(u64, Arc<Pack>, bool, bool)> = Vec::new();
+    let mut retry_listed: Vec<PendingManifest> = Vec::new();
+    let mut had_error = false;
     while !left.is_empty() {
         let mut chunk = Vec::new();
         let mut entries = 0u64;
@@ -1689,15 +1722,11 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
                             if !cas.retire_pack_if_current(&item.key, q_gen) {
                                 // A newer manifest conflict quarantine superseded this read: retry
-                                // rather than clearing the newer quarantine (review 645 #4048).
-                                let mut progress = cas.uploads.progress.lock().unwrap();
-                                let later = std::mem::take(&mut progress.listed);
-                                progress.listed.extend(published_items);
-                                progress.listed.push(item);
-                                progress.listed.extend(chunk_iter);
-                                progress.listed.extend(left);
-                                progress.listed.extend(later);
-                                return (false, requeue);
+                                // this item later without starving independent earlier items
+                                // (review 645 #4048, review 691 #4323).
+                                retry_listed.push(item);
+                                had_error = true;
+                                continue;
                             }
                             if let Some(pack) = &item.pack {
                                 local_cell::upload::blocking(|| {
@@ -1715,16 +1744,11 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                             if !cas.replace_pack_entries_if_current(&item.key, &replacement, q_gen)
                             {
                                 // A newer manifest conflict quarantine arrived while our read was
-                                // in flight: do not overwrite it with a stale observation
-                                // (review 645 #4048).
-                                let mut progress = cas.uploads.progress.lock().unwrap();
-                                let later = std::mem::take(&mut progress.listed);
-                                progress.listed.extend(published_items);
-                                progress.listed.push(item);
-                                progress.listed.extend(chunk_iter);
-                                progress.listed.extend(left);
-                                progress.listed.extend(later);
-                                return (false, requeue);
+                                // in flight: retry this item without starving independent earlier
+                                // items (review 645 #4048, review 691 #4323).
+                                retry_listed.push(item);
+                                had_error = true;
+                                continue;
                             }
                             if let Some(pack) = &item.pack {
                                 local_cell::upload::blocking(|| {
@@ -1759,14 +1783,11 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                  manifest write: {err}: tried again",
                                 item.key
                             );
-                            let mut progress = cas.uploads.progress.lock().unwrap();
-                            let later = std::mem::take(&mut progress.listed);
-                            progress.listed.extend(published_items);
-                            progress.listed.push(item);
-                            progress.listed.extend(chunk_iter);
-                            progress.listed.extend(left);
-                            progress.listed.extend(later);
-                            return (false, requeue);
+                            // Defer only this failing key so ready independent items in the chunk
+                            // can still publish their manifest (review 691 #4323).
+                            retry_listed.push(item);
+                            had_error = true;
+                            continue;
                         }
                     }
                 }
@@ -1819,6 +1840,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
             log::warn!("cladefsd: CAS: writing an index manifest: {err}: tried again");
             let mut progress = cas.uploads.progress.lock().unwrap();
             let later = std::mem::take(&mut progress.listed);
+            progress.listed.extend(retry_listed);
             progress.listed.extend(published_items.into_iter().map(|mut it| {
                 // `write_manifest` may have persisted the manifest before its response was lost
                 // (e.g. network drop/503): mark `manifest_published = true` so if the pack is
@@ -1902,22 +1924,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         {
                             *manifest_published = true;
                         }
-                        let mut progress = cas.uploads.progress.lock().unwrap();
-                        let later = std::mem::take(&mut progress.listed);
-                        progress.listed.push(item);
-                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
-                            |(mut it, _)| {
-                                if let PendingSource::ReconciledUp { manifest_published, .. } =
-                                    &mut it.source
-                                {
-                                    *manifest_published = true;
-                                }
-                                it
-                            },
-                        ));
-                        progress.listed.extend(left);
-                        progress.listed.extend(later);
-                        return (false, requeue);
+                        retry_listed.push(item);
+                        had_error = true;
+                        continue;
                     }
                     if let Some(pack) = &pack {
                         if corrupt_local {
@@ -1952,22 +1961,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         {
                             *manifest_published = true;
                         }
-                        let mut progress = cas.uploads.progress.lock().unwrap();
-                        let later = std::mem::take(&mut progress.listed);
-                        progress.listed.push(item);
-                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
-                            |(mut it, _)| {
-                                if let PendingSource::ReconciledUp { manifest_published, .. } =
-                                    &mut it.source
-                                {
-                                    *manifest_published = true;
-                                }
-                                it
-                            },
-                        ));
-                        progress.listed.extend(left);
-                        progress.listed.extend(later);
-                        return (false, requeue);
+                        retry_listed.push(item);
+                        had_error = true;
+                        continue;
                     }
                     if let Some(pack) = &pack {
                         local_cell::upload::blocking(|| {
@@ -1980,16 +1976,16 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                     // whose `known.packs` observed the earlier manifest still learn the
                     // replacement and invalidate stale entries. If this corrective PUT fails
                     // transiently, re-queue a lightweight `ReconciledUp` item with
-                    // `manifest_published: true` targeting `(rep_size, rep_fp)` and return `false`
-                    // so `Flush` waits until the replacement manifest is durable (board 16140,
-                    // review 622 #3920, review 623 #3927, board 16173 / review 626 #3956).
+                    // `manifest_published: true` targeting `(rep_size, rep_fp)` so `Flush` waits
+                    // until the replacement manifest is durable (board 16140, review 622 #3920,
+                    // review 623 #3927, board 16173 / review 626 #3956).
                     let follow_up = [Listed { key: Arc::clone(&key), table: replacement }];
                     if let Err(err) = super::remote::write_manifest(cas, &follow_up).await {
                         log::warn!(
                             "cladefsd: CAS: writing replacement index manifest for {key}: {err}: \
                              tried again"
                         );
-                        let retry_item = PendingManifest {
+                        retry_listed.push(PendingManifest {
                             key,
                             pack: None,
                             entry_count: rep_count,
@@ -2000,23 +1996,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 manifest_published: true,
                                 seq,
                             },
-                        };
-                        let mut progress = cas.uploads.progress.lock().unwrap();
-                        let later = std::mem::take(&mut progress.listed);
-                        progress.listed.push(retry_item);
-                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
-                            |(mut it, _)| {
-                                if let PendingSource::ReconciledUp { manifest_published, .. } =
-                                    &mut it.source
-                                {
-                                    *manifest_published = true;
-                                }
-                                it
-                            },
-                        ));
-                        progress.listed.extend(left);
-                        progress.listed.extend(later);
-                        return (false, requeue);
+                        });
+                        had_error = true;
+                        continue;
                     }
                 }
                 Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
@@ -2026,22 +2008,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         {
                             *manifest_published = true;
                         }
-                        let mut progress = cas.uploads.progress.lock().unwrap();
-                        let later = std::mem::take(&mut progress.listed);
-                        progress.listed.push(item);
-                        progress.listed.extend(reconciled_to_confirm.into_iter().map(
-                            |(mut it, _)| {
-                                if let PendingSource::ReconciledUp { manifest_published, .. } =
-                                    &mut it.source
-                                {
-                                    *manifest_published = true;
-                                }
-                                it
-                            },
-                        ));
-                        progress.listed.extend(left);
-                        progress.listed.extend(later);
-                        return (false, requeue);
+                        retry_listed.push(item);
+                        had_error = true;
+                        continue;
                     }
                     if let Some(pack) = &pack {
                         local_cell::upload::blocking(|| {
@@ -2060,20 +2029,9 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                     {
                         *manifest_published = true;
                     }
-                    let mut progress = cas.uploads.progress.lock().unwrap();
-                    let later = std::mem::take(&mut progress.listed);
-                    progress.listed.push(item);
-                    progress.listed.extend(reconciled_to_confirm.into_iter().map(|(mut it, _)| {
-                        if let PendingSource::ReconciledUp { manifest_published, .. } =
-                            &mut it.source
-                        {
-                            *manifest_published = true;
-                        }
-                        it
-                    }));
-                    progress.listed.extend(left);
-                    progress.listed.extend(later);
-                    return (false, requeue);
+                    retry_listed.push(item);
+                    had_error = true;
+                    continue;
                 }
             }
         }
@@ -2082,8 +2040,13 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
         cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
     }
     let still_pending = {
-        let progress = cas.uploads.progress.lock().unwrap();
+        let mut progress = cas.uploads.progress.lock().unwrap();
+        if !retry_listed.is_empty() {
+            let later = std::mem::take(&mut progress.listed);
+            progress.listed.extend(retry_listed);
+            progress.listed.extend(later);
+        }
         !requeue.is_empty() || !progress.reuploading_seqs.is_empty() || !progress.listed.is_empty()
     };
-    (!still_pending, requeue)
+    (!had_error && !still_pending, requeue)
 }

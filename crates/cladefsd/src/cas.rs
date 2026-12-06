@@ -1304,7 +1304,6 @@ impl Cas {
             &settings.prefix,
         )?;
         let (writer, writing) = store::Writer::with_limit(writer_queue_bytes);
-        let (uploads, uploading) = upload::Uploads::new(max_pending_action_bytes);
         let index_entries = settings.index_entries;
         let memory_bytes = settings.memory_bytes;
         let cache_fill_limit_kib = bytes_to_kib(cache_fill_bytes);
@@ -1317,6 +1316,8 @@ impl Cas {
         }
         let pending_reconcile_packs: HashSet<Arc<str>> = unverified_up.keys().cloned().collect();
         let reconciled_initially = unverified_up.is_empty();
+        let (uploads, uploading) =
+            upload::Uploads::new(max_pending_action_bytes, reconciled_initially);
         let cas = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             mesh,
@@ -1365,7 +1366,7 @@ impl Cas {
                 cas.learn_pack(&pack);
             }
             if pack.waits_for_upload() {
-                cas.uploads.sealed(pack);
+                cas.uploads.sealed_recovered(pack);
             }
         }
         log::info!(
@@ -2659,7 +2660,7 @@ impl Cas {
                 self.evict_soon(self.settings.disk_bytes);
             }
             if now_empty {
-                self.up_reconciled.send_replace(true);
+                self.mark_up_reconciled();
             }
         }
     }
@@ -2728,8 +2729,10 @@ impl Cas {
     }
 
     /// Marks startup legacy `.up` reconciliation complete once `unverified_up` is empty,
-    /// unblocking `Flush` (board 16051, review 595 #3768).
+    /// unblocking `Flush` and allowing `uploads.manifests` to advance past `0` (board 16051,
+    /// review 595 #3768, review 691 #4321).
     pub(crate) fn mark_up_reconciled(&self) {
+        self.uploads.mark_up_reconciled();
         self.up_reconciled.send_replace(true);
     }
 
