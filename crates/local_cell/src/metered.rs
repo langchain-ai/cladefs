@@ -221,6 +221,12 @@ impl<F: File> MeteredFile<F> {
     pub fn under(&self) -> &F {
         &self.file
     }
+
+    /// Disk bytes that writing `[offset, offset + len)` and extending the file to at least
+    /// `target_len` could newly charge (review 705 #4377).
+    pub fn write_charge(&self, offset: u64, len: u64, target_len: u64) -> u64 {
+        self.len.write_charge(offset, len, target_len)
+    }
 }
 
 impl<F: File> File for MeteredFile<F> {
@@ -229,16 +235,19 @@ impl<F: File> File for MeteredFile<F> {
     }
 
     /// Counted as far as it went: one failing may have grown the file part way, as a partial
-    /// write does, which its size says.
+    /// write does, which its size and allocated blocks say.
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let written = self.file.write_at(buf, offset);
         if !buf.is_empty() {
             match &written {
-                Ok(()) => self.len.grow(&self.footprint, offset + buf.len() as u64),
-                // Failed: its length what the file holds now; the error is the caller's.
+                Ok(()) => self.len.grow_range(&self.footprint, offset, buf.len() as u64),
+                // Failed: its length/blocks what the file holds now; the error is the caller's.
                 Err(_) => {
                     if let Ok(size) = self.file.size() {
                         self.len.grow(&self.footprint, size);
+                    }
+                    if let Ok(allocated) = self.file.allocated() {
+                        self.len.settle_up(&self.footprint, allocated);
                     }
                 }
             }

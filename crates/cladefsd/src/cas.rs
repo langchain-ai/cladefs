@@ -782,6 +782,47 @@ impl DigestIndex {
         }
     }
 
+    fn pack_fingerprint(&self, pack_key: &str) -> Option<[u8; 32]> {
+        self.pack_shas.get(pack_key).and_then(|pack| pack.fingerprint)
+    }
+
+    fn pack_table_conflicts_locked(
+        &self,
+        pack_key: &str,
+        fp: [u8; 32],
+        table: &format::Table,
+    ) -> bool {
+        let Some(pack) = self.pack_entry(pack_key) else {
+            return false;
+        };
+        if pack.shas.is_empty() {
+            return false;
+        }
+        if let Some(prev_fp) = pack.fingerprint {
+            return prev_fp != fp;
+        }
+        // Pack entries were learned only from individual hints/reads without a full table: check
+        // exact `(Sha, Stored)` membership so duplicate digest records at distinct non-overlapping
+        // offsets never falsely quarantine a healthy pack (review 702 #4360).
+        let expected: HashSet<(Sha, Stored)> = table.entries.iter().copied().collect();
+        for sha in &pack.shas {
+            let Some(entry) = self.peek(sha) else { continue };
+            if let Some(remote) = &entry.remote
+                && remote.key.as_ref() == pack_key
+                && !expected.contains(&(*sha, remote.stored))
+            {
+                return true;
+            }
+            if let Some(hinted) = &entry.hinted
+                && hinted.key.as_ref() == pack_key
+                && !expected.contains(&(*sha, hinted.stored))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn shas_for_pack(&self, pack_key: &str) -> Vec<Sha> {
         self.pack_shas
             .get(pack_key)
@@ -820,12 +861,38 @@ impl DigestIndex {
         }
     }
 
-    fn link_entry(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: Sha, entry: &Entry) {
-        if let Some(remote) = &entry.remote {
-            Self::link_key(pack_shas, sha, &remote.key);
+    fn entry_keys(entry: &Entry) -> [Option<Arc<str>>; 2] {
+        [
+            entry.remote.as_ref().map(|r| Arc::clone(&r.key)),
+            entry.hinted.as_ref().map(|h| Arc::clone(&h.key)),
+        ]
+    }
+
+    /// Reconciles `pack_shas` reverse links for `sha` by set difference: links newly added keys
+    /// first and only unlinks keys no longer referenced by `entry`, preserving any retained
+    /// pack's `PackIndex` and pinned `fingerprint` even for a single-record pack (review 705
+    /// #4375).
+    fn sync_entry_links(
+        pack_shas: &mut HashMap<Arc<str>, PackIndex>,
+        sha: Sha,
+        old_keys: &[Option<Arc<str>>; 2],
+        entry: &Entry,
+    ) {
+        let new_keys = [
+            entry.remote.as_ref().map(|r| r.key.as_ref()),
+            entry.hinted.as_ref().map(|h| h.key.as_ref()),
+        ];
+        for key in [&entry.remote, &entry.hinted].into_iter().flatten() {
+            let was_present = old_keys.iter().flatten().any(|old| old.as_ref() == key.key.as_ref());
+            if !was_present {
+                Self::link_key(pack_shas, sha, &key.key);
+            }
         }
-        if let Some(hinted) = &entry.hinted {
-            Self::link_key(pack_shas, sha, &hinted.key);
+        for old in old_keys.iter().flatten() {
+            let still_present = new_keys.iter().flatten().any(|new| *new == old.as_ref());
+            if !still_present {
+                Self::unlink_key(pack_shas, &sha, old.as_ref());
+            }
         }
     }
 
@@ -839,15 +906,10 @@ impl DigestIndex {
     }
 
     fn update(&mut self, sha: Sha, change: impl FnOnce(&mut Entry)) {
-        let mut entry = match self.map.remove(&sha) {
-            Some(old) => {
-                Self::unlink_entry(&mut self.pack_shas, &sha, &old);
-                old
-            }
-            None => Entry::default(),
-        };
+        let mut entry = self.map.remove(&sha).unwrap_or_default();
+        let old_keys = Self::entry_keys(&entry);
         change(&mut entry);
-        Self::link_entry(&mut self.pack_shas, sha, &entry);
+        Self::sync_entry_links(&mut self.pack_shas, sha, &old_keys, &entry);
         let pack_shas = &mut self.pack_shas;
         self.map.insert_with_evicted(sha, entry, |ev_sha, ev_entry| {
             Self::unlink_entry(pack_shas, ev_sha, &ev_entry);
@@ -856,25 +918,9 @@ impl DigestIndex {
 
     fn edit(&mut self, sha: &Sha, change: impl FnOnce(&mut Entry)) {
         let Some(entry) = self.map.peek_mut(sha) else { return };
-        let old_remote = entry.remote.as_ref().map(|r| Arc::clone(&r.key));
-        let old_hinted = entry.hinted.as_ref().map(|h| Arc::clone(&h.key));
+        let old_keys = Self::entry_keys(entry);
         change(entry);
-        let new_remote = entry.remote.as_ref().map(|r| Arc::clone(&r.key));
-        let new_hinted = entry.hinted.as_ref().map(|h| Arc::clone(&h.key));
-        if old_remote != new_remote || old_hinted != new_hinted {
-            if let Some(key) = old_remote {
-                Self::unlink_key(&mut self.pack_shas, sha, &key);
-            }
-            if let Some(key) = old_hinted {
-                Self::unlink_key(&mut self.pack_shas, sha, &key);
-            }
-            if let Some(key) = new_remote {
-                Self::link_key(&mut self.pack_shas, *sha, &key);
-            }
-            if let Some(key) = new_hinted {
-                Self::link_key(&mut self.pack_shas, *sha, &key);
-            }
-        }
+        Self::sync_entry_links(&mut self.pack_shas, *sha, &old_keys, entry);
     }
 }
 
@@ -1130,6 +1176,17 @@ impl ConflictQuarantine {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UploadFence {
     started_gen: u64,
+}
+
+/// Outcome of [`Cas::learn_table`] atomically validating a manifest or pack table against live
+/// index/quarantine/replacement state (review 705 #4376).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LearnOutcome {
+    /// Table entries learned (or pack already retired / awaiting `.up` reconciliation).
+    Applied,
+    /// Pack is conflict-quarantined, already replaced differently, or conflicts with the pinned
+    /// fingerprint/coordinates in `DigestIndex`; caller must reconcile against the live bucket pack.
+    Conflict,
 }
 
 /// Result of attempting to atomically publish or manifest an uploaded pack under [`UploadFence`]
@@ -1751,107 +1808,118 @@ impl Cas {
         self.conflict_quarantined_packs.lock().unwrap().keys.keys().cloned().collect()
     }
 
-    /// Atomically learns every accepted `(sha, stored)` entry of `table` for `pack_key` and pins
-    /// its exact table fingerprint `fp` on `DigestIndex` under the standard lock order so
-    /// concurrent quarantine/replacement/retirement cannot be overwritten by a stale fingerprint
-    /// (board 16219, review 702 #4359).
-    pub(crate) fn learn_table(&self, pack_key: &Arc<str>, table: format::Table, fp: [u8; 32]) {
-        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
-        {
-            let mut index = self.index.lock().unwrap();
-            let retired = self.retired.lock().unwrap();
+    /// Atomically validates `pack_key`'s live fingerprint/quarantine/replacement state under the
+    /// standard lock order and learns every accepted `(sha, stored)` entry of `table` in bounded
+    /// batches (`LEARN_BATCH`), pinning `fp` on `DigestIndex` without buffering a full second copy
+    /// of large tables under global locks (board 16219, review 702 #4359, review 705 #4376/#4380).
+    pub(crate) fn learn_table(
+        &self,
+        pack_key: &Arc<str>,
+        table: format::Table,
+        fp: [u8; 32],
+    ) -> LearnOutcome {
+        const LEARN_BATCH: usize = 512;
+        if table.entries.is_empty() {
+            let index = self.index.lock().unwrap();
+            let _retired = self.retired.lock().unwrap();
             let retired_packs = self.retired_packs.lock().unwrap();
             let replaced_packs = self.replaced_packs.lock().unwrap();
             let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
             let quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            if retired_packs.peek(pack_key).is_some()
-                || pending_reconcile.contains(pack_key)
-                || quarantined.keys.contains_key(pack_key.as_ref())
+            if quarantined.keys.contains_key(pack_key.as_ref()) {
+                return LearnOutcome::Conflict;
+            }
+            if retired_packs.peek(pack_key).is_some() || pending_reconcile.contains(pack_key) {
+                return LearnOutcome::Applied;
+            }
+            if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
+                || replaced_packs.is_reject_all(pack_key.as_ref())
+                || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
             {
-                return;
+                return LearnOutcome::Conflict;
             }
-            let already_replaced = replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
-                || replaced_packs.is_reject_all(pack_key.as_ref());
-            for (sha, stored) in table.entries {
-                let remote = Remote { key: Arc::clone(pack_key), stored };
-                if retired.peek(&(sha, remote.clone())).is_some()
-                    || replaced_packs.rejects(sha, &remote)
-                {
-                    continue;
+            return LearnOutcome::Applied;
+        }
+        let mut batch: Vec<(Digest, Remote)> =
+            Vec::with_capacity(table.entries.len().min(LEARN_BATCH));
+        let mut start_pack_gen: Option<u64> = None;
+        for chunk in table.entries.chunks(LEARN_BATCH) {
+            {
+                let mut index = self.index.lock().unwrap();
+                let retired = self.retired.lock().unwrap();
+                let retired_packs = self.retired_packs.lock().unwrap();
+                let replaced_packs = self.replaced_packs.lock().unwrap();
+                let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+                let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+                if quarantined.keys.contains_key(pack_key.as_ref()) {
+                    return LearnOutcome::Conflict;
                 }
-                let mut accepted = false;
-                index.update(sha, |entry| {
-                    if entry.is_retired_coord(&remote)
-                        || !entry.sized(remote.stored.raw_len, &retired_packs)
+                if retired_packs.peek(pack_key).is_some() || pending_reconcile.contains(pack_key) {
+                    return LearnOutcome::Applied;
+                }
+                match start_pack_gen {
+                    None => {
+                        if replaced_packs.differs_from_exact(pack_key.as_ref(), &table)
+                            || replaced_packs.is_reject_all(pack_key.as_ref())
+                            || index.pack_table_conflicts_locked(pack_key.as_ref(), fp, &table)
+                        {
+                            return LearnOutcome::Conflict;
+                        }
+                        start_pack_gen = Some(quarantined.pack_gen(pack_key.as_ref()));
+                    }
+                    Some(seen_gen) => {
+                        if quarantined.pack_gen(pack_key.as_ref()) != seen_gen
+                            || index.pack_fingerprint(pack_key.as_ref()).is_some_and(|p| p != fp)
+                        {
+                            return LearnOutcome::Conflict;
+                        }
+                    }
+                }
+                for &(sha, stored) in chunk {
+                    let remote = Remote { key: Arc::clone(pack_key), stored };
+                    if retired.peek(&(sha, remote.clone())).is_some()
+                        || replaced_packs.rejects(sha, &remote)
                     {
-                        return;
+                        continue;
                     }
-                    if entry.hinted.as_ref() == Some(&remote) {
-                        entry.hinted = None;
+                    let mut accepted = false;
+                    index.update(sha, |entry| {
+                        if entry.is_retired_coord(&remote)
+                            || !entry.sized(remote.stored.raw_len, &retired_packs)
+                        {
+                            return;
+                        }
+                        if entry.hinted.as_ref() == Some(&remote) {
+                            entry.hinted = None;
+                        }
+                        entry.remote = Some(remote.clone());
+                        accepted = true;
+                    });
+                    if accepted {
+                        batch.push((Digest { sha, size: stored.raw_len }, remote));
                     }
-                    entry.remote = Some(remote.clone());
-                    accepted = true;
-                });
-                if accepted {
-                    discovered.push((Digest { sha, size: stored.raw_len }, remote));
                 }
-            }
-            if !already_replaced {
                 index.set_pack_fingerprint(pack_key, fp);
             }
+            for (digest, remote) in batch.drain(..) {
+                self.refresher.note_bucket_digest(digest);
+                self.refresher.capture_discovered(digest, &remote);
+            }
         }
-        for (digest, remote) in discovered {
-            self.refresher.note_bucket_digest(digest);
-            self.refresher.capture_discovered(digest, &remote);
-        }
-    }
-
-    /// Whether `self.index` currently retains any `remote` or `hinted` coordinate referencing
-    /// `pack_key` (review 702 #4363).
-    pub(crate) fn has_indexed_pack(&self, pack_key: &str) -> bool {
-        self.index.lock().unwrap().pack_entry(pack_key).is_some_and(|p| !p.shas.is_empty())
+        LearnOutcome::Applied
     }
 
     /// Whether `self.index` currently holds a conflicting fingerprint or coordinate for `pack_key`
     /// relative to `(fp, table)` — catching a first manifest/pack conflict (including delayed
     /// stale superset manifests) even after `known.packs` has evicted `pack_key`'s fingerprint
-    /// (board 16219, review 702 #4359/#4360).
+    /// (board 16219, review 702 #4359/#4360, review 705 #4381).
     pub(crate) fn pack_table_conflicts(
         &self,
         pack_key: &str,
         fp: [u8; 32],
         table: &format::Table,
     ) -> bool {
-        let index = self.index.lock().unwrap();
-        let Some(pack) = index.pack_entry(pack_key) else {
-            return false;
-        };
-        if pack.shas.is_empty() {
-            return false;
-        }
-        if let Some(prev_fp) = pack.fingerprint {
-            return prev_fp != fp;
-        }
-        // Pack entries were learned only from individual hints/reads without a full table: check
-        // exact `(Sha, Stored)` membership so duplicate digest records at distinct non-overlapping
-        // offsets never falsely quarantine a healthy pack (review 702 #4360).
-        let expected: HashSet<(Sha, Stored)> = table.entries.iter().copied().collect();
-        for sha in &pack.shas {
-            let Some(entry) = index.peek(sha) else { continue };
-            if let Some(remote) = &entry.remote
-                && remote.key.as_ref() == pack_key
-                && !expected.contains(&(*sha, remote.stored))
-            {
-                return true;
-            }
-            if let Some(hinted) = &entry.hinted
-                && hinted.key.as_ref() == pack_key
-                && !expected.contains(&(*sha, hinted.stored))
-            {
-                return true;
-            }
-        }
-        false
+        self.index.lock().unwrap().pack_table_conflicts_locked(pack_key, fp, table)
     }
 
     /// Atomically clears `pack_key` from `pending_reconcile_packs` and confirms all verified
@@ -2412,7 +2480,6 @@ impl Cas {
         fence: UploadFence,
         manifested: bool,
     ) -> ConfirmUpload {
-        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
         let confirmed_gen = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
@@ -2433,7 +2500,6 @@ impl Cas {
             }
             retired_packs.remove(pack_key);
             let confirmed_gen = quarantined.bump_pack(pack_key);
-            discovered.reserve(entries.len());
             for &(sha, stored) in entries {
                 let remote = Remote { key: Arc::clone(pack_key), stored };
                 retired.remove(&(sha, remote.clone()));
@@ -2448,7 +2514,6 @@ impl Cas {
                     entry.remote = Some(remote.clone());
                 });
                 self.uploads.confirm_output(&sha, &remote);
-                discovered.push((Digest { sha, size: stored.raw_len }, remote));
             }
             index.set_pack_fingerprint(pack_key, remote::table_fingerprint_entries(entries));
             if let Some(pack) = pack {
@@ -2460,7 +2525,9 @@ impl Cas {
             }
             confirmed_gen
         };
-        for (digest, remote) in discovered {
+        for &(sha, stored) in entries {
+            let digest = Digest { sha, size: stored.raw_len };
+            let remote = Remote { key: Arc::clone(pack_key), stored };
             self.refresher.note_bucket_digest(digest);
             self.refresher.capture_discovered(digest, &remote);
         }

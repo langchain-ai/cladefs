@@ -985,10 +985,10 @@ async fn read_bounded_within(
 }
 
 /// Notes in `cas`'s index where in the bucket each blob of the pack at `key` is, as `table` says,
-/// and atomically pins `fp` on `DigestIndex` for as long as any coordinate of `key` remains
-/// indexed (board 16219, review 702 #4359).
-fn learn(cas: &Cas, key: &Arc<str>, table: Table, fp: [u8; 32]) {
-    cas.learn_table(key, table, fp);
+/// atomically checking for fingerprint/quarantine/replacement conflicts and pinning `fp` on
+/// `DigestIndex` (board 16219, review 702 #4359, review 705 #4376).
+fn learn(cas: &Cas, key: &Arc<str>, table: Table, fp: [u8; 32]) -> super::LearnOutcome {
+    cas.learn_table(key, table, fp)
 }
 
 /// Floor and ceiling for [`Known`]'s bounded manifest and pack key caches (board 15953): scaled to
@@ -1223,19 +1223,18 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                 for Listed { key: pack_key, table } in listed {
                                     let fp = table_fingerprint(&table);
                                     cas.mark_up_manifested(&pack_key, &table);
-                                    let conflict = cas.is_conflict_quarantined(&pack_key)
-                                        || match known.packs.peek(&pack_key) {
-                                            Some(Some(prev)) => *prev != fp,
-                                            // If `known.packs` evicted `pack_key`'s fingerprint
-                                            // (or `pack_key` was learned outside manifests) while
-                                            // `cas.index` still holds coordinates for `pack_key`,
-                                            // check the pinned fingerprint or exact `(Sha, Stored)`
-                                            // tuples before accepting `table` (board 16219,
-                                            // review 702 #4359/#4360).
-                                            Some(None) | None => {
-                                                cas.pack_table_conflicts(&pack_key, fp, &table)
-                                            }
-                                        };
+                                    let known_conflict = cas.is_conflict_quarantined(&pack_key)
+                                        || matches!(
+                                            known.packs.peek(&pack_key),
+                                            Some(Some(prev)) if *prev != fp
+                                        );
+                                    // Always validate against the live `DigestIndex` fingerprint
+                                    // atomically with table installation (review 705 #4376).
+                                    let conflict = known_conflict
+                                        || matches!(
+                                            learn(cas, &pack_key, table, fp),
+                                            super::LearnOutcome::Conflict
+                                        );
                                     if conflict {
                                         // Two manifests disagree on `pack_key`'s table (e.g. a
                                         // retried older manifest GET arriving after a newer
@@ -1282,7 +1281,6 @@ async fn read_manifests(cas: &Cas, prefix: &str, known: &mut Known) -> Result<us
                                             }
                                         }
                                     } else {
-                                        learn(cas, &pack_key, table, fp);
                                         known.packs.insert(pack_key, Some(fp));
                                     }
                                 }
@@ -1422,13 +1420,12 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                 match table {
                     Ok(table) => {
                         let fp = table_fingerprint(&table);
-                        if cas.is_conflict_quarantined(&key)
-                            || cas.pack_table_conflicts(&key, fp, &table)
-                        {
+                        if matches!(learn(cas, &key, table, fp), super::LearnOutcome::Conflict) {
                             // A pack whose fingerprint was evicted from `known.packs` was replaced
-                            // while stale coordinates remain indexed: quarantine and reconcile
-                            // against the live bucket pack instead of leaving stale digests
-                            // indexed (board 16219).
+                            // while stale coordinates remain indexed (or a concurrent upload
+                            // pinned a different fingerprint): quarantine and reconcile against the
+                            // live bucket pack instead of leaving stale digests indexed (board
+                            // 16219, review 705 #4376).
                             let q_gen = cas.quarantine_pack(&key);
                             match read_table_stable(cas, &key).await {
                                 Ok(StableTable::Present { table: actual, .. }) => {
@@ -1460,7 +1457,6 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                                 }
                             }
                         } else {
-                            learn(cas, &key, table, fp);
                             known.packs.insert(key, Some(fp));
                             learned += 1;
                         }
@@ -1468,43 +1464,35 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
                     Err(Unread::Corrupt(err)) => {
                         cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
                         log::error!("cladefsd: CAS: {err}: its blobs not found through it");
-                        if cas.has_indexed_pack(&key) || cas.is_conflict_quarantined(&key) {
-                            // Previously indexed coordinates still reference this now-corrupt
-                            // object after `known.packs` eviction: quarantine, stably verify, and
-                            // retire/replace so repair `PutBlob` cannot deduplicate against stale
-                            // coordinates (review 702 #4363).
-                            let q_gen = cas.quarantine_pack(&key);
-                            match read_table_stable(cas, &key).await {
-                                Ok(StableTable::Present { table: actual, .. }) => {
-                                    let actual_fp = table_fingerprint(&actual);
-                                    if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
-                                        known.packs.insert(key, Some(actual_fp));
-                                        learned += 1;
-                                    } else {
-                                        first_err.get_or_insert_with(|| {
-                                            format!(
-                                                "reconcile of {key} superseded by newer quarantine"
-                                            )
-                                        });
-                                    }
-                                }
-                                Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
-                                    if cas.retire_pack_if_current(&key, q_gen) {
-                                        known.packs.insert(key, None);
-                                    } else {
-                                        first_err.get_or_insert_with(|| {
-                                            format!(
-                                                "retire of {key} superseded by newer quarantine"
-                                            )
-                                        });
-                                    }
-                                }
-                                Err(err) => {
-                                    first_err.get_or_insert(err);
+                        // Unconditionally quarantine, stably verify, and retire/replace corrupt
+                        // packs even when `DigestIndex` has already evicted all SHAs for `key`, so
+                        // queued/in-flight action outputs holding coordinates in `key` are also
+                        // invalidated (review 702 #4363, review 705 #4379).
+                        let q_gen = cas.quarantine_pack(&key);
+                        match read_table_stable(cas, &key).await {
+                            Ok(StableTable::Present { table: actual, .. }) => {
+                                let actual_fp = table_fingerprint(&actual);
+                                if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                                    known.packs.insert(key, Some(actual_fp));
+                                    learned += 1;
+                                } else {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("reconcile of {key} superseded by newer quarantine")
+                                    });
                                 }
                             }
-                        } else {
-                            known.packs.insert(key, None);
+                            Ok(StableTable::NotFound | StableTable::Corrupt(_)) => {
+                                if cas.retire_pack_if_current(&key, q_gen) {
+                                    known.packs.insert(key, None);
+                                } else {
+                                    first_err.get_or_insert_with(|| {
+                                        format!("retire of {key} superseded by newer quarantine")
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                first_err.get_or_insert(err);
+                            }
                         }
                     }
                     // Not known: read again as bootstrap or the next scan retries (review 501 finding 3167).
@@ -2132,6 +2120,10 @@ async fn lookup_evicted_inner(
     let mut p2_io_err = false;
     let mut first_err: Option<String> = None;
     let mut seen_packs: HashSet<Arc<str>> = HashSet::new();
+    // Fingerprints observed per pack across Phase 1 manifests (`None` = conflicting manifests
+    // seen for that pack, so leave it out of `seen_packs` for Phase 2 live suffix verification;
+    // review 705 #4381).
+    let mut manifest_fps: HashMap<Arc<str>, Option<[u8; 32]>> = HashMap::new();
 
     // Lists one delimited page under `prefix`, respecting total scan deadline and page budget.
     #[allow(clippy::too_many_arguments)]
@@ -2440,6 +2432,46 @@ async fn lookup_evicted_inner(
                                     match format::decode_manifest(&bytes, &cas.settings.packs()) {
                                         Ok(entries) => {
                                             for Listed { key: pack_key, table } in entries {
+                                                // Verify manifest table against live `DigestIndex`
+                                                // fingerprint, conflict quarantine, and earlier
+                                                // manifests in this scan; on any conflict, strip
+                                                // stale hits and leave `pack_key` out of
+                                                // `seen_packs` so Phase 2 reads its live pack
+                                                // suffix directly (review 705 #4381).
+                                                let fp = table_fingerprint(&table);
+                                                let conflicts = cas
+                                                    .is_conflict_quarantined(&pack_key)
+                                                    || cas.pack_table_conflicts(
+                                                        &pack_key, fp, &table,
+                                                    );
+                                                let manifest_mismatch = if conflicts {
+                                                    true
+                                                } else if let Some(prev) =
+                                                    manifest_fps.get(&pack_key)
+                                                {
+                                                    *prev != Some(fp)
+                                                } else {
+                                                    if manifest_fps.len() < budget.max_seen_packs {
+                                                        manifest_fps.insert(
+                                                            Arc::clone(&pack_key),
+                                                            Some(fp),
+                                                        );
+                                                    }
+                                                    false
+                                                };
+                                                if manifest_mismatch {
+                                                    if manifest_fps.len() < budget.max_seen_packs
+                                                        || manifest_fps.contains_key(&pack_key)
+                                                    {
+                                                        manifest_fps
+                                                            .insert(Arc::clone(&pack_key), None);
+                                                    }
+                                                    seen_packs.remove(&pack_key);
+                                                    found.retain(|_, (remote, _)| {
+                                                        remote.key.as_ref() != pack_key.as_ref()
+                                                    });
+                                                    continue;
+                                                }
                                                 // Leave large `RejectAll` replacement packs out of
                                                 // `seen_packs` so Phase 2 scans their live suffix
                                                 // table directly instead of trusting manifests

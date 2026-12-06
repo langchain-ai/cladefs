@@ -1366,6 +1366,41 @@ impl LenState {
 }
 
 impl FileLen {
+    /// Computes `(new_size, delta_charge)` for a write over `[offset, offset + len)`, accounting
+    /// for both extending past `state.size` and filling uncharged interior blocks when
+    /// `state.len < state.size` (reopened or hole-punched sparse files, review 705 #4377). Dense
+    /// files (`state.len == state.size`) have zero interior charge.
+    fn delta_for_write(state: &LenState, offset: u64, len: u64) -> (u64, u64) {
+        if len == 0 {
+            return (state.size, 0);
+        }
+        let end = offset.saturating_add(len);
+        let end_counted = host_disk::counted(end);
+        let new_size = state.size.max(end_counted);
+        let tail = new_size - state.size;
+        let uncharged_interior = state.size.saturating_sub(state.len);
+        let interior = if uncharged_interior == 0 {
+            0
+        } else {
+            let block = host_disk::counted(1);
+            let first = (offset / block) * block;
+            let span = end_counted.saturating_sub(first);
+            span.saturating_sub(tail).min(uncharged_interior)
+        };
+        (new_size, tail.saturating_add(interior))
+    }
+
+    /// Disk bytes that writing `[offset, offset + len)` and extending the file to at least
+    /// `target_len` could newly charge (used for pre-write admission on sparse/reopened files,
+    /// review 705 #4377).
+    pub(crate) fn write_charge(&self, offset: u64, len: u64, target_len: u64) -> u64 {
+        let state = self.state.lock().unwrap();
+        let (write_size, write_delta) = Self::delta_for_write(&state, offset, len);
+        let final_size = write_size.max(host_disk::counted(target_len));
+        let extra_tail = final_size.saturating_sub(write_size);
+        write_delta.saturating_add(extra_tail)
+    }
+
     /// It goes as far as `end` at least: counted, if it has a name, as far as that.
     pub(crate) fn grow(&self, footprint: &Footprint, end: u64) {
         let mut state = self.state.lock().unwrap();
@@ -1375,6 +1410,40 @@ impl FileLen {
         }
         let more = size - std::mem::replace(&mut state.size, size);
         state.len += more;
+        if state.counted() {
+            footprint.charge(more, state.unframed());
+        }
+    }
+
+    /// Charges a write over `[offset, offset + len)`, extending `state.size` and charging newly
+    /// written interior blocks on reopened or hole-punched sparse files where
+    /// `state.len < state.size` (review 705 #4377).
+    pub(crate) fn grow_range(&self, footprint: &Footprint, offset: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let (new_size, more) = Self::delta_for_write(&state, offset, len);
+        if new_size == state.size && more == 0 {
+            return;
+        }
+        state.size = new_size;
+        let next_len = state.len.saturating_add(more).min(new_size);
+        let charged = next_len - std::mem::replace(&mut state.len, next_len);
+        if charged > 0 && state.counted() {
+            footprint.charge(charged, state.unframed());
+        }
+    }
+
+    /// Raises `state.len` to at least `counted(allocated).min(state.size)` after a failed/partial
+    /// interior write without ever lowering an existing reservation (review 705 #4377).
+    pub(crate) fn settle_up(&self, footprint: &Footprint, allocated: u64) {
+        let mut state = self.state.lock().unwrap();
+        let target = host_disk::counted(allocated).min(state.size);
+        if target <= state.len {
+            return;
+        }
+        let more = target - std::mem::replace(&mut state.len, target);
         if state.counted() {
             footprint.charge(more, state.unframed());
         }

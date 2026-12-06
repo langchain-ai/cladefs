@@ -3258,14 +3258,17 @@ pub(super) mod target {
         // block, or a delayed EOF piece from a timed-out send extended the file past the retry's
         // length): truncate in place rather than unlinking so any already-acknowledged prefix
         // `0..offset` of the active retry stays intact (board 16186, board 16208).
-        let size = match (file.as_ref(), size > len) {
-            (Some(existing), true) => {
-                existing.truncate(len).map_err(failed)?;
-                len
-            }
-            _ => size,
+        if let Some(existing) = file.as_ref()
+            && size > len
+        {
+            existing.truncate(len).map_err(failed)?;
+        }
+        // Account for both tail growth past `size` and newly written interior blocks in reopened
+        // or hole-punched sparse segments whose `FileLen::len < FileLen::size` (review 705 #4377).
+        let grows = match file.as_ref() {
+            Some(existing) => existing.write_charge(offset, bytes.len() as u64, len),
+            None => len,
         };
-        let grows = len.saturating_sub(size);
         if staging
             .footprint()
             .bytes()
@@ -5116,6 +5119,46 @@ pub(super) mod target {
                 "sparse interior reservation must not drop after in-place trim ({} < {})",
                 staging.footprint().bytes(),
                 before_ext
+            );
+
+            // Review 705 #4377: reopening a staging directory (or punching holes) counts a sparse
+            // segment by its allocated blocks (`state.len < state.size`). Trimming it to 64 KiB
+            // and filling its interior without holes must charge the newly written dense blocks
+            // under footprint and admission.
+            let reopened_name = "segments/1/reopened-sparse".to_owned();
+            write(
+                &staging,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: reopened_name.clone(),
+                    offset: 0,
+                    bytes: vec![0x33; 4096],
+                    len: 128 * 1024,
+                    holes: vec![Range { offset: 4096, len: 120 * 1024 }],
+                },
+            )
+            .unwrap();
+            drop(staging);
+            let reopened = local_cell::HostDir::new(dir.path()).unwrap();
+            let before_fill = reopened.footprint().bytes();
+            // Trim 128 KiB -> 64 KiB and fill 56 KiB of its interior densely (4 KiB..60 KiB).
+            write(
+                &reopened,
+                MigrateFileRequest {
+                    migration: 1,
+                    path: reopened_name,
+                    offset: 4096,
+                    bytes: vec![0x44; 56 * 1024],
+                    len: 64 * 1024,
+                    holes: Vec::new(),
+                },
+            )
+            .unwrap();
+            let after_fill = reopened.footprint().bytes();
+            assert!(
+                after_fill >= before_fill + 48 * 1024,
+                "filling interior of trimmed reopened sparse segment must increase footprint \
+                 (before={before_fill}, after={after_fill})"
             );
         }
 

@@ -6813,13 +6813,22 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
     let cluster = Cluster::new();
     let blob_a = noise(0x1621_9a, 2048);
     let blob_b = noise(0x1621_9b, 2048);
+    let blob_b_unread = noise(0x1621_9e, 1536);
     let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
     let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let rec_b_unread = format::Record::of(format::sha256(&blob_b_unread), &blob_b_unread, 0);
     let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
-    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let rec_b_bytes = rec_b.encode();
+    let table_b = Table {
+        entries: vec![
+            (rec_b.sha, rec_b.stored_at(0)),
+            (rec_b_unread.sha, rec_b_unread.stored_at(rec_b_bytes.len() as u64)),
+        ],
+    };
     let mut pack_a = rec_a.encode();
     pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
-    let mut pack_b = rec_b.encode();
+    let mut pack_b = rec_b_bytes;
+    pack_b.extend_from_slice(&rec_b_unread.encode());
     pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
 
     let today = format::date(cluster.raw.now());
@@ -6932,9 +6941,18 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
     // Also verify the unlisted-pack (`refresh_packs`) path when `pack_key` is replaced with a
     // different-sized pack without a manifest after `known.packs` evicts its fingerprint.
     let blob_c = noise(0x1621_9c, 4096);
+    let blob_c_unread = noise(0x1621_9f, 1536);
     let rec_c = format::Record::of(format::sha256(&blob_c), &blob_c, 0);
-    let table_c = Table { entries: vec![(rec_c.sha, rec_c.stored_at(0))] };
-    let mut pack_c = rec_c.encode();
+    let rec_c_unread = format::Record::of(format::sha256(&blob_c_unread), &blob_c_unread, 0);
+    let rec_c_bytes = rec_c.encode();
+    let table_c = Table {
+        entries: vec![
+            (rec_c.sha, rec_c.stored_at(0)),
+            (rec_c_unread.sha, rec_c_unread.stored_at(rec_c_bytes.len() as u64)),
+        ],
+    };
+    let mut pack_c = rec_c_bytes;
+    pack_c.extend_from_slice(&rec_c_unread.encode());
     pack_c.extend_from_slice(&table_c.encode(pack_c.len() as u64));
     let m_evict2 = format!("_cas/index/{today}/0000000000000004-0000000000016219.idx");
     let filler_listed2: Vec<format::Listed> = (1_100u64..2_200)
@@ -6952,10 +6970,14 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
     cluster.raw.put(&key, pack_c.into(), PutMode::Overwrite).await.unwrap();
     node.cas.refresher.refresh_packs().await.unwrap();
     assert_eq!(node.get(&blob_c).await.as_deref(), Ok(&blob_c[..]));
+    assert!(
+        node.cas.index.lock().unwrap().peek(&rec_b.sha).and_then(|e| e.remote.as_ref()).is_none(),
+        "stale remote coordinate for blob_b must be stripped by refresh_packs"
+    );
     assert_eq!(
-        node.cas.find_missing(&[digest(&blob_b)], false).await.unwrap(),
-        vec![digest(&blob_b)],
-        "stale blob_b must be stripped by refresh_packs after known.packs eviction"
+        node.cas.find_missing(&[digest(&blob_b_unread)], false).await.unwrap(),
+        vec![digest(&blob_b_unread)],
+        "stale unread blob_b_unread must be stripped by refresh_packs after known.packs eviction"
     );
 
     // Review 702 #4359: after `known.packs` evicts `key` while `blob_c` stays indexed, a delayed
@@ -6966,7 +6988,11 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
     let stale_superset_table = Table {
         entries: vec![
             (rec_c.sha, rec_c.stored_at(0)),
-            (rec_d.sha, rec_d.stored_at(rec_c.encode().len() as u64)),
+            (rec_c_unread.sha, rec_c_unread.stored_at(rec_c.encode().len() as u64)),
+            (
+                rec_d.sha,
+                rec_d.stored_at((rec_c.encode().len() + rec_c_unread.encode().len()) as u64),
+            ),
         ],
     };
     let m_evict3 = format!("_cas/index/{today}/0000000000000005-0000000000016219.idx");
@@ -7038,10 +7064,200 @@ async fn first_manifest_conflict_is_detected_after_known_packs_fingerprint_evict
     node.cas.refresher.refresh_manifests().await.unwrap();
     cluster.raw.put(&key, b"corrupt-short-pack".to_vec().into(), PutMode::Overwrite).await.unwrap();
     node.cas.refresher.refresh_packs().await.unwrap();
+    assert!(
+        node.cas.index.lock().unwrap().peek(&rec_c.sha).and_then(|e| e.remote.as_ref()).is_none(),
+        "corrupt unlisted pack after known.packs eviction must strip stale remote blob_c (#4363)"
+    );
     assert_eq!(
-        node.cas.find_missing(&[digest(&blob_c)], false).await.unwrap(),
-        vec![digest(&blob_c)],
-        "corrupt unlisted pack after known.packs eviction must retire stale blob_c (#4363)"
+        node.cas.find_missing(&[digest(&blob_c_unread)], false).await.unwrap(),
+        vec![digest(&blob_c_unread)],
+        "corrupt unlisted pack after known.packs eviction must retire stale blob_c_unread (#4363)"
+    );
+
+    // Review 705 #4375 & #4381: on a single-record pack with NO prior replacement, reading the
+    // blob calls `confirm_remote_if_current` (`DigestIndex::update`) on the same remote key. The
+    // pinned table fingerprint MUST survive that update so that after `known.packs` eviction:
+    // (1) a first conflicting stale superset manifest is rejected & reconciled (#4375), and
+    // (2) targeted `lookup_evicted` manifest scans also refuse the conflicting superset (#4381).
+    let single_cluster = Cluster::new();
+    let single_node = single_cluster.node(
+        "single",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    let single_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004375.pack"));
+    let blob_s = noise(0x4375_01, 2048);
+    let blob_ghost = noise(0x4375_02, 1024);
+    let rec_s = format::Record::of(format::sha256(&blob_s), &blob_s, 0);
+    let rec_ghost = format::Record::of(format::sha256(&blob_ghost), &blob_ghost, 0);
+    let table_s = Table { entries: vec![(rec_s.sha, rec_s.stored_at(0))] };
+    let mut pack_s = rec_s.encode();
+    pack_s.extend_from_slice(&table_s.encode(pack_s.len() as u64));
+    single_cluster.raw.put(&single_key, pack_s.into(), PutMode::Overwrite).await.unwrap();
+    let m_single = format!("_cas/index/{today}/0000000000000001-0000000000004375.idx");
+    single_cluster
+        .raw
+        .put(
+            &m_single,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&single_key),
+                table: table_s.clone(),
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    single_node.cas.refresher.refresh_manifests().await.unwrap();
+    // Read `blob_s` to exercise `confirm_remote_if_current` -> `DigestIndex::update` on a 1-SHA pack.
+    assert_eq!(single_node.get(&blob_s).await.as_deref(), Ok(&blob_s[..]));
+    // Evict `single_key` from `known.packs` without touching `single_key` in `index`.
+    let m_single_evict = format!("_cas/index/{today}/0000000000000002-0000000000004375.idx");
+    let single_fillers: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| format::Listed {
+            key: Arc::from(format!("_cas/packs/{today}/e{i:031x}.pack")),
+            table: Table { entries: vec![filler_entry] },
+        })
+        .collect();
+    single_cluster
+        .raw
+        .put(&m_single_evict, format::encode_manifest(&single_fillers).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    single_node.cas.refresher.refresh_manifests().await.unwrap();
+    // Publish a stale superset manifest `{blob_s, blob_ghost}` for `single_key`.
+    let m_single_superset = format!("_cas/index/{today}/0000000000000003-0000000000004375.idx");
+    let superset_table = Table {
+        entries: vec![
+            (rec_s.sha, rec_s.stored_at(0)),
+            (rec_ghost.sha, rec_ghost.stored_at(rec_s.encode().len() as u64)),
+        ],
+    };
+    single_cluster
+        .raw
+        .put(
+            &m_single_superset,
+            format::encode_manifest(&[format::Listed {
+                key: Arc::clone(&single_key),
+                table: superset_table,
+            }])
+            .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    // First test targeted `lookup_evicted` (#4381) BEFORE regular refresh reconciles it:
+    let (targeted, _) = remote::lookup_evicted(
+        &single_node.cas,
+        &HashSet::from([digest(&blob_ghost)]),
+        &HashSet::new(),
+    )
+    .await;
+    assert!(
+        targeted.is_empty(),
+        "targeted manifest scan must reject stale superset against pinned fingerprint (#4381)"
+    );
+    // Now run regular `refresh_manifests()` (#4375): first conflict with no prior replacement must
+    // still detect the fingerprint mismatch and keep `blob_ghost` missing.
+    single_node.cas.refresher.refresh_manifests().await.unwrap();
+    assert_eq!(
+        single_node.cas.find_missing(&[digest(&blob_ghost)], false).await.unwrap(),
+        vec![digest(&blob_ghost)],
+        "first superset conflict after single-SHA update must keep blob_ghost missing (#4375)"
+    );
+
+    // Review 705 #4379: a waiting action holding a coordinate in a pack whose indexed SHAs and
+    // `known.packs` entry have BOTH been evicted must still have that coordinate stripped when
+    // `refresh_packs()` discovers the pack is corrupt.
+    let q_cluster = Cluster::new();
+    let q_node = q_cluster.node(
+        "queued",
+        Settings {
+            flush: NEVER,
+            manifest_every: NEVER,
+            memory_bytes: 0,
+            index_entries: 4,
+            action_patience: Duration::from_millis(200),
+            ..settings()
+        },
+        false,
+    );
+    let q_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004379.pack"));
+    let blob_q1 = noise(0x4379_01, 2048);
+    let blob_q2 = noise(0x4379_02, 1024);
+    let rec_q1 = format::Record::of(format::sha256(&blob_q1), &blob_q1, 0);
+    let table_q1 = Table { entries: vec![(rec_q1.sha, rec_q1.stored_at(0))] };
+    let mut pack_q1 = rec_q1.encode();
+    pack_q1.extend_from_slice(&table_q1.encode(pack_q1.len() as u64));
+    q_cluster.raw.put(&q_key, pack_q1.into(), PutMode::Overwrite).await.unwrap();
+    let m_q1 = format!("_cas/index/{today}/0000000000000001-0000000000004379.idx");
+    q_cluster
+        .raw
+        .put(
+            &m_q1,
+            format::encode_manifest(&[format::Listed { key: Arc::clone(&q_key), table: table_q1 }])
+                .into(),
+            PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+    q_node.cas.refresher.refresh_manifests().await.unwrap();
+    // Buffer `blob_q2` in the un-sealed local pack (`flush: NEVER`) and queue an action referencing
+    // `blob_q1` (already known in `q_key`) + `blob_q2` (not yet uploaded, so action waits in
+    // `cas.uploads.progress.waiting`).
+    q_node.put(&[&blob_q2]).await;
+    let q_action = format::sha256(b"action-4379");
+    q_node
+        .cas
+        .put_action(q_action, b"res-4379".to_vec(), &[digest(&blob_q1), digest(&blob_q2)])
+        .await
+        .unwrap();
+    // Evict BOTH `blob_q1` from `DigestIndex` (cap 4) and `q_key` from `known.packs` (cap 1024).
+    let q_fillers: Vec<format::Listed> = (0u64..1_100)
+        .map(|i| {
+            let b = noise(0x4379_1000 + i, 64);
+            let r = format::Record::of(format::sha256(&b), &b, 0);
+            format::Listed {
+                key: Arc::from(format!("_cas/packs/{today}/d{i:031x}.pack")),
+                table: Table { entries: vec![(r.sha, r.stored_at(0))] },
+            }
+        })
+        .collect();
+    let m_q_evict = format!("_cas/index/{today}/0000000000000002-0000000000004379.idx");
+    q_cluster
+        .raw
+        .put(&m_q_evict, format::encode_manifest(&q_fillers).into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    q_node.cas.refresher.refresh_manifests().await.unwrap();
+    assert!(
+        q_node.cas.index.lock().unwrap().peek(&rec_q1.sha).is_none(),
+        "blob_q1 must be evicted from DigestIndex before refresh_packs (#4379)"
+    );
+    // Corrupt `q_key` (different size) and discover via `refresh_packs()`.
+    q_cluster
+        .raw
+        .put(&q_key, b"corrupt-queued-pack".to_vec().into(), PutMode::Overwrite)
+        .await
+        .unwrap();
+    q_node.cas.refresher.refresh_packs().await.unwrap();
+    // Now flush (`blob_q2` uploads to the bucket): the waiting action MUST NOT be published
+    // pointing at corrupt `q_key` because `retire_pack` stripped `q_key`'s coordinate from the
+    // waiting action, so `flush()` gives up on the incomplete action and returns an error.
+    assert!(
+        q_node.cas.flush().await.is_err(),
+        "flush must report given-up action after corrupt pack coordinate is stripped (#4379)"
+    );
+    let fresh_q = q_cluster.node(
+        "fresh-q",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    assert!(
+        fresh_q.cas.get_action(q_action).await.unwrap().is_none(),
+        "action must not publish with coordinates in a corrupt pack evicted from DigestIndex (#4379)"
     );
 }
 
@@ -7355,11 +7571,14 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     let table_temp = Table { entries: vec![(rec_temp.sha, rec_temp.stored_at(0))] };
     let mut pack_orig = rec_orig.encode();
     pack_orig.extend_from_slice(&table_orig.encode(pack_orig.len() as u64));
-    cluster.raw.put(&rest_key, pack_orig.into(), PutMode::Overwrite).await.unwrap();
+    let mut pack_temp = rec_temp.encode();
+    pack_temp.extend_from_slice(&table_temp.encode(pack_temp.len() as u64));
+    cluster.raw.put(&rest_key, pack_orig.clone().into(), PutMode::Overwrite).await.unwrap();
     node.cas.learn_remote(
         rec_orig.sha,
         Remote { key: Arc::clone(&rest_key), stored: rec_orig.stored_at(0) },
     );
+    cluster.raw.put(&rest_key, pack_temp.into(), PutMode::Overwrite).await.unwrap();
     let q_temp = node.cas.quarantine_gen();
     assert!(node.cas.replace_pack_entries_if_current(&rest_key, &table_temp, q_temp));
     assert_eq!(
@@ -7367,6 +7586,7 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
         vec![digest(&blob_orig)],
         "replaced blob_orig must be missing while pack holds temp"
     );
+    cluster.raw.put(&rest_key, pack_orig.into(), PutMode::Overwrite).await.unwrap();
     let q_rest = node.cas.quarantine_gen();
     assert!(node.cas.confirm_reconciled_pack_if_current(&rest_key, &table_orig, q_rest));
     assert!(
