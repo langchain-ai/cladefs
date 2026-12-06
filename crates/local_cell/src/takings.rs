@@ -10,7 +10,9 @@
 //! next opening here writes nothing:
 //!
 //! - **Its taking** ([`Takings::keep`]): the head as its writer last wrote it, which the next
-//!   opening goes on from with no take, if the head is still that object ([`head::Read::left_by`]).
+//!   opening goes on from with no take, if the head is still that object ([`head::Read::left_by`]);
+//!   of a cell at the Fast WAL level, with where its writer left its epoch's WAL, which the next
+//!   opening's goes on with at the same epoch, fencing nothing (board 16392, [`Kept`]).
 //! - **Its unborn cell** ([`Unborn`]): a cell made here, a root or a local fork, whose head its
 //!   making creates in the background, closed before the making was done. Its close waits for
 //!   nothing: what the next opening here opens on (its state, keys and planned head) and the making
@@ -19,11 +21,12 @@
 //!   taking; its commits left behind, the host's daemon is told to upload them
 //!   ([`Takings::on_unuploaded`]).
 
+use crate::fast_wal::WalLeft;
 use crate::upload::Failure;
 use bucket_cell::State;
 use bucket_cell::head;
 use bucket_cell::keys::Ring;
-use bucket_cell::layout::{CellId, Head};
+use bucket_cell::layout::{self, CellId, Head};
 use futures::future::{BoxFuture, Shared};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -77,10 +80,53 @@ impl Unborn {
     }
 }
 
+/// A taking an opening's writer left its host's next opening of the cell to go on from
+/// ([`Takings::keep`]).
+pub(crate) struct Kept {
+    /// The head as the writer last wrote it, held.
+    pub(crate) held: head::Held,
+    /// Where it left the fast WAL its head names active at its own epoch, which it ended cleanly,
+    /// every commit it held acknowledged cold (specs/fast-wal's `Close`): none for a head naming
+    /// none.
+    pub(crate) wal: Option<WalLeft>,
+}
+
+impl Kept {
+    /// What a writer left with no fast WAL, its head naming none, or a cell made here whose
+    /// making is done ([`Takings::settle`]): a fast WAL its head names is taken again, as no
+    /// writer of it said where it left it.
+    pub(crate) fn of(held: head::Held) -> Self {
+        Self { held, wal: None }
+    }
+
+    /// Whether an opening wanting a fast WAL if `want_fast_wal` goes on from it, the cell's head,
+    /// of epoch `epoch`, naming `active` the WAL active (board 16392): with no fast WAL, as its
+    /// writer left none; or with the WAL of the head's own epoch, as its writer left it, of the
+    /// kind it left. Never with a WAL of an epoch before, which a take fences.
+    pub(crate) fn continues(
+        &self,
+        epoch: u64,
+        active: Option<&layout::ActiveWal>,
+        want_fast_wal: bool,
+    ) -> bool {
+        match (active, &self.wal) {
+            (None, None) => !want_fast_wal,
+            (Some(active), Some(wal)) => {
+                let kind = matches!(
+                    (wal, &active.shared),
+                    (WalLeft::Cell { .. }, None) | (WalLeft::Stream, Some(_))
+                );
+                want_fast_wal && active.epoch == epoch && kind
+            }
+            (None, Some(_)) | (Some(_), None) => false,
+        }
+    }
+}
+
 /// What an opening left of a cell ([`Takings`]).
 enum Left {
     /// Its taking, with the placement token it was taken with.
-    Taken(u64, head::Held),
+    Taken(u64, Kept),
     /// Its cell, unborn.
     Unborn(Arc<Unborn>),
 }
@@ -124,27 +170,22 @@ impl Takings {
     /// thousands. Unborn cells are never let go of: their commits are in no other's hands.
     const MOST: usize = 4096;
 
-    /// Keeps `held`, the head of `cell`, of the bucket `bucket` names, as its writer, taken with
+    /// Keeps `kept`, the taking of `cell`, of the bucket `bucket` names, as its writer, taken with
     /// `token`, left it.
-    pub(crate) fn keep(
-        &self,
-        (cell, bucket): (CellId, Option<&str>),
-        token: u64,
-        held: head::Held,
-    ) {
+    pub(crate) fn keep(&self, (cell, bucket): (CellId, Option<&str>), token: u64, kept: Kept) {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !matches!(left.get(&key), Some(Left::Unborn(_))) {
-            Self::kept(&mut left, key, token, held);
+            Self::kept(&mut left, key, token, kept);
         }
     }
 
-    /// `left` keeping `held`, `key`'s cell's taking with `token`, in place of what it kept of it:
+    /// `left` keeping `kept`, `key`'s cell's taking with `token`, in place of what it kept of it:
     /// another taking let go of to make room, if it keeps [`Takings::MOST`] already, so that the
     /// takings kept stay bounded however many cells this host's openings closed, a settled unborn
     /// cell's among them (hotbed review 701 #4351). Unborn cells are let go of never.
-    fn kept(left: &mut HashMap<Key, Left>, key: Key, token: u64, held: head::Held) {
-        left.insert(key.clone(), Left::Taken(token, held));
+    fn kept(left: &mut HashMap<Key, Left>, key: Key, token: u64, kept: Kept) {
+        left.insert(key.clone(), Left::Taken(token, kept));
         while left.len() > Self::MOST {
             let taken = |(other, left): (&Key, &Left)| {
                 (*other != key && matches!(left, Left::Taken(..))).then(|| other.clone())
@@ -162,12 +203,12 @@ impl Takings {
         (cell, bucket): (CellId, Option<&str>),
         token: u64,
         read: &head::Read,
-    ) -> Option<head::Held> {
+    ) -> Option<Kept> {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(Left::Taken(..)) = left.get(&key) else { return None };
-        let Some(Left::Taken(kept_token, held)) = left.remove(&key) else { return None };
-        (kept_token == token && read.left_by(&held)).then_some(held)
+        let Some(Left::Taken(kept_token, kept)) = left.remove(&key) else { return None };
+        (kept_token == token && read.left_by(&kept.held)).then_some(kept)
     }
 
     /// `cell`, of the bucket `bucket` names, unborn, as an opening here left it, for the opening
@@ -234,7 +275,7 @@ impl Takings {
         match made {
             Ok(held) => {
                 let token = held.head.token;
-                Self::kept(&mut left, key, token, held);
+                Self::kept(&mut left, key, token, Kept::of(held));
             }
             // Failed: said to its opening, if any (`unborn_failed`), and nothing left to adopt; its
             // plan made again never (board 16429).

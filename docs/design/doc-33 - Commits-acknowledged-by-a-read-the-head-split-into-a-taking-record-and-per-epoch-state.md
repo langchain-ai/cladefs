@@ -356,8 +356,8 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
   (`Opening::made_wal`). A format-39 cell's per-cell WAL is at `<C>e/<E>/wal/<seg>` (Layout: Keys;
   `layout::epoch_wal`, `Writer::wal_keys`), a format-38 epoch's at `<C>wal/<E>/<seg>`; sweeps list
   both `/`-ended prefixes, relying on no order. The rest of Keys (states, segments, checkpoints and
-  extents under `<C>e/<E>/`) is layout 39's own work (board 16319). Not built: ForkCell's zonal make, the sweep of `<C>made` (board 16393),
-  and ServeMemory's going on from the making's taking at this level (board 16392).
+  extents under `<C>e/<E>/`) is layout 39's own work (board 16319). Not built: ForkCell's zonal make and the sweep of `<C>made` (board 16393).
+  ServeMemory goes on from the making's taking at this level too (board 16392, below).
 - **ForkCell of a version.** The child is made as above, its writer recovering the parent's state
   at the version from the host's copy of the parent's versions (no request). The fork's protocol
   (the child's record, being made; its reference under the parent; the version read again after
@@ -374,6 +374,20 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
   its next open (none). **StatCell** reads (record, newest state): it writes nothing. **DeleteCell**
   is one CAS (`FINAL`), or for a cell with no record yet, a local delete and no request.
 - **ServeMemory** of a cell made with a token opens it with no take: it was claimed in its create.
+  At the Fast WAL level too (board 16392): the opening that closed it here keeps its taking with
+  where its writer left the WAL of its epoch, and the next opening here goes on with that WAL at
+  the same epoch, with no claim, fence or state. A clean close ends the WAL's open segment with
+  `Rolled` (`rollOnClose`), so that a later taker's walk passes all it wrote, and keeps the taking
+  only once every commit it holds is acknowledged cold (`keepAfterAck`), as the next opening reads
+  no WAL. Its writer of a per-cell WAL begins at the segment after the closer's
+  (`fast_wal::WalLeft::Cell`), or, the host having a shared stream for the cell's bucket (a cell
+  made here is on epoch 1's per-cell WAL), moves the cell to it by a state, a create, as a take
+  would put it there; a cell on the host-shared stream registers on the stream its state names
+  again, or, the host having moved on from it (the last cell of a written stream let go of it),
+  degrades to cold upload until a state moves it to the host's stream (`sharedDegradeOnFence`,
+  `reactivateAfterCover`). As at Ordered, a taking is kept only by an opening that uploaded nothing
+  (`upload.rs`'s close): no recovery of the same epoch reads the segments it acknowledged past its
+  state's `end`.
 
 **What each request path costs:**
 
@@ -399,7 +413,11 @@ cell; `"localFork"` (the child's writer open at the restore's start on the versi
 fork's record created claimed, its protocol after, failing after the writer started: models
 BucketLocalMake, BucketLocalFork, NoForksReferFirstLocal); FastWal.tla's `MakeFast` (the zonal made
 record, `zmade`) and `ColdCreate`, a taker going by the zonal record and fencing the maker
-(`zonalMade`: FastWalMake, NoZonalMade, ReachesMakerFenced).
+(`zonalMade`: FastWalMake, NoZonalMade, ReachesMakerFenced); its `Close` and `Resume`, a clean
+close keeping its taking and its host's next opening going on with the WAL at the same epoch
+(`rollOnClose`, `keepAfterAck`: FastWalKeep, FastWalKeepMake, NoRollOnClose, NoKeepAfterAck,
+ReachesContinued); and SharedFastWal.tla's `CloseCell` and `ReopenCell` on the host-shared stream
+(`sharedDegradeOnFence` on a reopen: SharedFastWalReopen, NoDegradeOnReopen, ReachesReopened).
 
 ## Why we did not find this first
 

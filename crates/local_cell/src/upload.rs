@@ -53,7 +53,8 @@ mod tests;
 
 pub use crate::fast_wal::{FastWalConfig, FastWalOpener, FastWalStatus};
 
-use crate::takings::{Plan, Unborn};
+use crate::fast_wal::WalLeft;
+use crate::takings::{Kept, Plan, Unborn};
 use crate::{Dir, DirHold, File, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::any_bucket::AnyBucket;
 use bucket_cell::cache::Cache;
@@ -1354,8 +1355,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// cladefs: active Fast WAL sink for a fast-WAL cell (doc-29), set once, as its writer takes the
     /// cell: no lock a panic could poison for its other users (board 9412).
     fast_wal_sink: std::sync::OnceLock<Arc<crate::fast_wal::FastWalSink>>,
-    /// cladefs: completion signal for the background Fast WAL writer task, awaited in `wind_up`.
-    fast_wal_done: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    /// cladefs: completion signal for the background Fast WAL writer task, awaited in `wind_up`:
+    /// where it left the WAL, if it ended cleanly, for the next opening here (board 16392).
+    fast_wal_done: Mutex<Option<futures::channel::oneshot::Receiver<Option<WalLeft>>>>,
     /// Shared teardown token held by the main uploader task and any independent child tasks
     /// (relocation worker, Fast WAL writer) so `host.uploaders` and `Stopped` only fire once every
     /// task holding the cell has dropped (board 14867, hotbed review 266 #1456).
@@ -2872,16 +2874,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         // which follows a checkpoint), its taking is the next opening's here to go
                         // on from (board 16305): nothing of this one's reached the bucket past
                         // what its head names, which minted no sequence a writer of the same
-                        // epoch would mint again.
+                        // epoch would mint again. Every commit it holds is acknowledged cold, so
+                        // the next opening reads no WAL (specs/fast-wal's `keepAfterAck`); of a
+                        // cell at the Fast WAL level, with where its writer left its WAL, ended
+                        // (board 16392).
                         if segments == 0
                             && checkpointed == 0
                             && !checkpointing
                             && let Some(host) = &self.host
                             && let Some(&token) = self.token.get()
-                            && writer.head().await.fast_wal.is_none()
+                            && let Some(wal) = self.wal_left(&writer).await
                         {
                             let of = (writer.cell(), self.cell().bucket());
-                            host.takings.keep(of, token, writer.held().await);
+                            let held = writer.held().await;
+                            host.takings.keep(of, token, Kept { held, wal });
                         }
                         return self.fail(&writer, Failure::msg("the uploader stopped"));
                     }
@@ -3334,18 +3340,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let taking = self.taking(holder, placement, recovering.kind());
         // cladefs: this host's own taking of the cell, which its last opening here left, the
         // head's still, its object unwritten since: gone on from with no take, which would wait out
-        // the head's last write on GCS (board 16305). Not a fast WAL cell's, whose taker fences the
-        // WAL of the epoch before; nor of another placement's token.
-        let kept = (!want_fast_wal_pre && old_active_pre.is_none())
-            .then(|| {
-                self.host.as_ref()?.takings.take((cell, recovering.bucket()), placement, &read)
-            })
-            .flatten();
-        let (held, cell_keys) = match kept {
-            Some(held) => {
+        // the head's last write on GCS (board 16305). Of a fast WAL cell's, only with the WAL of
+        // its own epoch its writer left ended, which this opening's goes on with, fencing nothing
+        // (board 16392); never with a WAL to fence, an epoch's before. Nor of another placement's
+        // token.
+        let kept = (self.host.as_ref())
+            .and_then(|host| host.takings.take((cell, recovering.bucket()), placement, &read))
+            .filter(|kept| kept.continues(found.epoch, old_active_pre.as_ref(), want_fast_wal_pre));
+        let (held, cell_keys, wal_left) = match kept {
+            Some(Kept { held, wal }) => {
                 self.holders.lock().unwrap().0 = held.head.holder;
                 let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
-                (held, cell_keys)
+                (held, cell_keys, wal)
             }
             None => {
                 // Keep pre-write KMS/key preparation inside `keys::taking_cancellable` cancellable
@@ -3355,7 +3361,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 cancel.check()?;
                 let taking =
                     keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take());
-                taking.await?.ok_or(Failure::Cancelled)?
+                let (held, cell_keys) = taking.await?.ok_or(Failure::Cancelled)?;
+                (held, cell_keys, None)
             }
         };
         // cladefs: its zonal made record's WAL, the epoch it opens from having no state yet.
@@ -3379,8 +3386,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             false => bucket_cell::writer::Open::Eager,
         };
         let writer = Writer::holding(bucket.clone(), cell, held, before, keys, open).await?;
+        let opening = (lazy, wal_left);
         let opened =
-            Box::pin(self.opened(writer, recovering, options, (bucket, placement), lazy)).await?;
+            Box::pin(self.opened(writer, recovering, options, (bucket, placement), opening))
+                .await?;
         if let Some((_, zonal)) = made {
             self.forget_made(cell, zonal);
         }
@@ -3410,7 +3419,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             bucket_cell::writer::Open::Eager,
         ))
         .await?;
-        Box::pin(self.opened(writer, recovering, options, (bucket, placement), false)).await
+        Box::pin(self.opened(writer, recovering, options, (bucket, placement), (false, None))).await
     }
 
     /// cladefs: a taking by `holder` at the placement `token`, of the cell of `kind`: with the fast
@@ -3500,7 +3509,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 bucket_cell::writer::Open::Eager,
             )
             .await?;
-            let opened = self.opened(writer, recovering, options, (bucket, placement), false);
+            let opened =
+                self.opened(writer, recovering, options, (bucket, placement), (false, None));
             return Box::pin(opened).await.map(Some).map(Started::Writer);
         }
         let made = head.fast_wal.is_some();
@@ -3833,7 +3843,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Some(sink) = self.fast_wal_sink.get().cloned() {
             Box::pin(writer.write_first_state()).await?;
             self.forget_made(cell, self.fast_wal_config()?.bucket.clone());
-            self.run_fast_wal(&writer, sink);
+            self.run_fast_wal(&writer, sink, None);
         }
         let head = writer.head().await;
         self.took(&writer, placement, &head);
@@ -3929,11 +3939,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// cladefs: runs `writer`'s per-cell fast WAL writer of `sink`'s commits, in the host's zonal
-    /// bucket, until the uploader stops (doc-29).
+    /// bucket, until the uploader stops (doc-29): from its epoch's first segment, or, `resumed`,
+    /// where the last opening here left it, its next segment and its segments rolled not reclaimed
+    /// ([`WalLeft::Cell`], board 16392).
     fn run_fast_wal(
         self: &Arc<Self>,
         writer: &Arc<Writer<B>>,
         sink: Arc<crate::fast_wal::FastWalSink>,
+        resumed: Option<(u64, VecDeque<(u64, u64)>)>,
     ) {
         let cfg = self.options.fast_wal_config.as_ref().expect("fast WAL config checked");
         let fw_writer = crate::fast_wal::FastWalWriter::new(
@@ -3944,20 +3957,46 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             cfg.max_segment_bytes,
             self.clock.clone(),
         );
+        let fw_writer = match resumed {
+            Some((next_segment, rolled)) => fw_writer.resumed(next_segment, rolled),
+            None => fw_writer,
+        };
         let (done_tx, done_rx) = futures::channel::oneshot::channel();
         *self.fast_wal_done.lock().unwrap() = Some(done_rx);
         let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
         (self.spawn)(
             ChildGuard {
                 future: async move {
-                    fw_writer.run().await;
-                    drop(done_tx);
+                    let left = fw_writer.run().await;
+                    // Nobody waits for it, the uploader gone: what it left goes with it.
+                    let _ = done_tx.send(left);
                 }
                 .boxed(),
                 _running: child_token,
             }
             .boxed(),
         );
+    }
+
+    /// cladefs: where `writer`, stopping cleanly, left the fast WAL its head names, for the next
+    /// opening here to go on with at its epoch (board 16392, specs/fast-wal's `Close`): `Some(None)`
+    /// if its head names no fast WAL; else its WAL's writer stopped and waited for, its open segment
+    /// ended (`rollOnClose`), and where it left the WAL. None, the next opening taking the cell, if
+    /// its head names a fast WAL with none active, or another epoch's WAL, or its WAL's writer ended
+    /// otherwise than cleanly.
+    async fn wal_left(&self, writer: &Writer<B>) -> Option<Option<WalLeft>> {
+        let head = writer.head().await;
+        let Some(fast_wal) = &head.fast_wal else { return Some(None) };
+        let active = fast_wal.active.as_ref()?;
+        if active.epoch != writer.epoch() {
+            return None;
+        }
+        let sink = self.fast_wal_sink.get()?;
+        sink.stop();
+        let done = self.fast_wal_done.lock();
+        let done = done.unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+        // Dropped unsent, its task gone with nothing said: ended not cleanly.
+        done.await.ok().flatten().map(Some)
     }
 
     /// cladefs: the writer of `unborn`, an opening's cell made here, once its head's making is done
@@ -4017,14 +4056,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// with the fencing token `placement`: its fast WAL fenced and recovered, or activated, as the
     /// head and the uploader's options say (doc-29), then the cell opened as the writer found it;
     /// `lazy`, its writer opened lazily ([`bucket_cell::writer::Open::Lazy`]), its first state
-    /// counted in the background (doc-33 Take steps 3-5). Returns the writer.
+    /// counted in the background (doc-33 Take steps 3-5); `wal_left`, its WAL, the head's own,
+    /// gone on with where the last opening here left it (board 16392). Returns the writer.
     async fn opened(
         self: &Arc<Self>,
         writer: Writer<B>,
         mut recovering: Recovering<D>,
         mut options: crate::Options,
         (bucket, placement): (&Arc<B>, u64),
-        lazy: bool,
+        (lazy, wal_left): (bool, Option<WalLeft>),
     ) -> Result<Arc<Writer<B>>, Failure> {
         let cell = recovering.cell();
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
@@ -4082,9 +4122,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         {
             hub.advance_past_fenced(prev_shared.stream_epoch);
         }
-        // Its own WAL, it made the cell with, stays the cell's: no write to switch it.
+        // Its own WAL, it made the cell with, stays the cell's: no write to switch it. Gone on with
+        // from the last opening here (board 16392), a per-cell WAL moves to the host's shared
+        // stream, where a take would put the cell, by a state (a create, never spaced): every
+        // commit its closer held acknowledged cold (`keepAfterAck`), the per-cell WAL holds none a
+        // taker needs (specs/shared-fast-wal's `reactivateAfterCover`).
+        let per_cell = (taken_head.fast_wal.as_ref())
+            .and_then(|fw| fw.active.as_ref())
+            .is_some_and(|active| active.shared.is_none());
+        let streams = (self.options.fast_wal_config.as_ref())
+            .is_some_and(|cfg| cfg.shared_for(writer.storage()).is_some());
+        let to_stream = wal_left.is_some() && per_cell && streams;
         let target_fast_wal = match want_fast_wal {
-            Some(_) if own => taken_head.fast_wal.clone(),
+            Some(_) if own && !to_stream => taken_head.fast_wal.clone(),
             Some(fsync) => {
                 Some(self.fast_wal_of(fsync, writer.epoch(), writer.storage(), writer.keys())?)
             }
@@ -4133,7 +4183,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 );
             }
         } else if taken_head.fast_wal != target_fast_wal {
-            if target_fast_wal.is_some() && recovering.has_wal() {
+            // Newly enabled: not a cell moving from its own WAL to the shared stream, whose local
+            // log is the WAL's cache.
+            let enabling = taken_head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none();
+            if enabling && target_fast_wal.is_some() && recovering.has_wal() {
                 return Err(Failure::msg(
                     "cell has unuploaded local commits; sync to the cold bucket before enabling \
                      fast WAL",
@@ -4221,7 +4274,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 listener.await;
                             }
                             drop(reg);
-                            drop(done_tx);
+                            // Its stream left, its registration gone, if nothing failed it.
+                            let left = sink.failed().is_none().then_some(WalLeft::Stream);
+                            // Nobody waits for it, the uploader gone: what it left goes with it.
+                            let _ = done_tx.send(left);
                         }
                         .boxed(),
                         _running: child_token,
@@ -4231,7 +4287,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             } else {
                 drop((urge_cold, hot_budget));
                 let sink = self.fast_wal_sink(initial_epoch);
-                self.run_fast_wal(&writer, sink);
+                let resumed = match wal_left {
+                    Some(WalLeft::Cell { next_segment, rolled }) => Some((next_segment, rolled)),
+                    Some(WalLeft::Stream) | None => None,
+                };
+                self.run_fast_wal(&writer, sink, resumed);
             }
         }
         Ok(writer)
