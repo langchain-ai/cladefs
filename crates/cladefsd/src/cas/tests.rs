@@ -10047,6 +10047,26 @@ async fn historical_404_probes_are_bounded_and_prioritize_requested_digest() {
     let delta = cluster.objects.head_count.load(Ordering::Relaxed) - heads_before;
     assert!(delta <= 33, "expected bounded HEAD probes plus verification HEAD, got {delta}");
     assert!(!reader.cas.is_pack_retired(&target_key));
+
+    // 5. Review 799 #4757: `FindMissingBlobs` over 33 digests from distinct 404-retired historical
+    //    packs (> 32 single-pass probe budget) must make forward progress across passes and report
+    //    all 33 missing cleanly instead of looping on `UNAVAILABLE`.
+    let mut thirty_three_digests = Vec::with_capacity(33);
+    for i in 0u64..33 {
+        let b = noise(1655150 + i, 512);
+        let d = digest(&b);
+        let key: Arc<str> =
+            Arc::from(format!("_cas/packs/{three_days_ago}/{:032x}.pack", 1000 + i));
+        let rec = format::Record::of(d.sha, &b, 0);
+        // Install an indexed coordinate pointing at the historical pack key, then retire it.
+        reader.cas.learn_remote(d.sha, Remote { key: Arc::clone(&key), stored: rec.stored_at(0) });
+        reader.cas.retire_pack(&key);
+        thirty_three_digests.push(d);
+    }
+    let missing = reader.cas.find_missing(&thirty_three_digests, false).await.expect(
+        "review 799 #4757: FindMissingBlobs over 33 retired historical packs must complete",
+    );
+    assert_eq!(missing.len(), 33);
 }
 
 /// Board 16481: when a blob exists in two packs (one corrupt, one intact) and `entry.remote`
@@ -10167,15 +10187,32 @@ async fn corrupt_pack_coordinate_failover_resumes_after_transient_discovery_erro
         Some(Arc::clone(&intact_key))
     );
 
-    // Review 790 #4715: quarantining `corrupt_key` (which strips `entry.remote` before replacement
-    // enumerates `pack_shas`) must also preserve alternate-pack recovery eligibility with zero
-    // index evictions.
-    fresh
-        .cas
-        .learn_remote(rec.sha, Remote { key: Arc::clone(&corrupt_key), stored: rec.stored_at(0) });
-    let q_gen = fresh.cas.quarantine_pack(&corrupt_key);
+    // Review 790 #4715 & Review 799 #4758: quarantining a distinct valid pack (which actually
+    // strips `entry.remote` before replacement enumerates `pack_shas`), followed by a mixed `get`
+    // where this blob hits the RAM cache while another misses to the bucket, must NOT clear
+    // `pending_alternate_lookup` and must still recover `blob` from `intact_key` once RAM cache
+    // is absent, with zero index evictions.
+    let quarantined_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/eeeeeeeeeeeeeeeeeeeeeeeeeee4689c.pack"));
+    let mut quarantined_pack = rec.encode();
+    quarantined_pack.extend_from_slice(&table.encode(quarantined_pack.len() as u64));
+    cluster.raw.put(&quarantined_key, quarantined_pack.into(), PutMode::Create).await.unwrap();
+    fresh.cas.learn_remote(
+        rec.sha,
+        Remote { key: Arc::clone(&quarantined_key), stored: rec.stored_at(0) },
+    );
+    assert_eq!(
+        fresh.entry(&blob).and_then(|e| e.remote.map(|r| r.key)),
+        Some(Arc::clone(&quarantined_key)),
+        "precondition: fresh valid pack must be installed before quarantine"
+    );
+    let q_gen = fresh.cas.quarantine_pack(&quarantined_key);
+    assert!(
+        fresh.entry(&blob).and_then(|e| e.remote).is_none(),
+        "precondition: quarantine_pack must strip entry.remote"
+    );
     assert!(fresh.cas.replace_pack_entries_if_current(
-        &corrupt_key,
+        &quarantined_key,
         &Table { entries: Vec::new() },
         q_gen
     ));

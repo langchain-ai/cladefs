@@ -381,9 +381,9 @@ pub(crate) struct Uploads {
     /// Single-flight guard for detached manifest-pack verification spawned from `check_actions` so
     /// slow manifest packs never stall the uploader loop (board 16446, review 790 #4717).
     verifying_manifests: std::sync::atomic::AtomicBool,
-    /// Round-robin continuation cursor across unverified manifest pack keys for background
-    /// `check_actions` verification (review 790 #4717).
-    manifest_verify_after: Mutex<Option<Arc<str>>>,
+    /// Round-robin continuation cursor and error backoff for background `check_actions` manifest
+    /// verification (review 790 #4717, review 799 #4759/#4760).
+    manifest_verify: Mutex<(Option<Arc<str>>, Option<Instant>)>,
 }
 
 /// What the uploader task reads its packs from.
@@ -415,7 +415,7 @@ impl Uploads {
             manifests: watch::channel(0).0,
             kicked: Notify::new(),
             verifying_manifests: std::sync::atomic::AtomicBool::new(false),
-            manifest_verify_after: Mutex::default(),
+            manifest_verify: Mutex::default(),
         };
         (uploads, Uploading(handed))
     }
@@ -1612,18 +1612,28 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             .collect();
         if !unknown.is_empty() {
             // Dispatch live verification of unverified manifest-only pack coordinates onto a
-            // bounded single-flight detached task so stalled manifest packs never block unrelated
-            // pack uploads, `Flush`, or manifest writes on the uploader loop (board 16446, review
-            // 787 #4690, review 790 #4717).
+            // bounded single-flight detached task — capped to ONE concurrency wave
+            // (`READS_AT_ONCE = 16`) so every selected key starts concurrently and the cursor never
+            // skips unstarted healthy keys (review 799 #4759), and rate-limiting failed batches on
+            // `ACTIONS_EVERY` without spinning `kicked` on fast bucket errors (review 799 #4760).
             let mut unverified_keys = cas.unverified_manifest_pack_keys_for(&unknown);
+            let verify_ready = cas
+                .uploads
+                .manifest_verify
+                .lock()
+                .unwrap()
+                .1
+                .is_none_or(|retry_at| now >= retry_at);
             if !unverified_keys.is_empty()
+                && verify_ready
                 && !cas.uploads.verifying_manifests.swap(true, Ordering::AcqRel)
             {
-                const VERIFY_BATCH: usize = 32;
+                const VERIFY_BATCH: usize = super::remote::READS_AT_ONCE;
                 unverified_keys.sort_unstable();
+                let has_more_waves = unverified_keys.len() > VERIFY_BATCH;
                 let batch: Vec<Arc<str>> = {
-                    let mut cursor = cas.uploads.manifest_verify_after.lock().unwrap();
-                    let start = match cursor.as_ref() {
+                    let mut state = cas.uploads.manifest_verify.lock().unwrap();
+                    let start = match state.0.as_ref() {
                         Some(after) => unverified_keys.partition_point(|k| k <= after),
                         None => 0,
                     };
@@ -1647,7 +1657,7 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
                             selected.push(Arc::clone(key));
                         }
                     }
-                    *cursor = if !wrapped && last_key.as_ref() == unverified_keys.last() {
+                    state.0 = if !wrapped && last_key.as_ref() == unverified_keys.last() {
                         None
                     } else {
                         last_key
@@ -1660,18 +1670,26 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
                     impl Drop for VerifyGuard<'_> {
                         fn drop(&mut self) {
                             self.0.uploads.verifying_manifests.store(false, Ordering::Release);
-                            self.0.uploads.kicked.notify_one();
                         }
                     }
-                    let _guard = VerifyGuard(&verifying);
-                    if let Err(err) = super::remote::verify_manifest_packs_within(
+                    let guard = VerifyGuard(&verifying);
+                    let (progressed, err) = super::remote::verify_manifest_packs_within(
                         &verifying,
                         batch,
                         super::remote::REFRESH_WAIT,
                     )
-                    .await
-                    {
+                    .await;
+                    if let Some(err) = &err {
                         log::warn!("cladefsd: CAS: verifying manifest-only waiting outputs: {err}");
+                    }
+                    if progressed > 0 || (err.is_none() && has_more_waves) {
+                        verifying.uploads.manifest_verify.lock().unwrap().1 = None;
+                        drop(guard);
+                        verifying.uploads.kicked.notify_one();
+                    } else if err.is_some() {
+                        let backoff = ACTIONS_EVERY.max(Duration::from_millis(500));
+                        verifying.uploads.manifest_verify.lock().unwrap().1 =
+                            Some(Instant::now() + backoff);
                     }
                 });
             }

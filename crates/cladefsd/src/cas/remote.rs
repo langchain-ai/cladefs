@@ -34,7 +34,7 @@ use tonic::Status;
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// How many packs' tables are read at once.
-const READS_AT_ONCE: usize = 16;
+pub(super) const READS_AT_ONCE: usize = 16;
 
 /// How many index manifests (each up to [`format::MAX_MANIFEST_BYTES`], 10 MiB) are downloaded in
 /// flight at once so streaming discovery bounds peak memory (review 517 finding 3311).
@@ -428,15 +428,20 @@ pub(crate) struct Refresher {
     /// its bounded per-refresh budget (board 16551, review 781 #4657). Leaf lock.
     prioritized_retired_probes: Mutex<std::collections::VecDeque<Arc<str>>>,
     /// Last transient probe/verification/budget error per historical `404 NotFound`-retired pack
-    /// key so callers requesting digests from that pack receive `UNAVAILABLE` instead of false
-    /// `NOT_FOUND`, without failing unrelated coalesced `refresh_packs` callers (board 16551,
-    /// review 787 #4686). Leaf lock.
-    retired_probe_errors: Mutex<super::Bounded<Arc<str>, String>>,
+    /// key (`(message, budget_deferred)`) so callers requesting digests from that pack receive
+    /// `UNAVAILABLE` instead of false `NOT_FOUND`, while multi-pass callers distinguish budget
+    /// deferral from real I/O failures (board 16551, review 787 #4686, review 799 #4757). Leaf
+    /// lock.
+    retired_probe_errors: Mutex<super::Bounded<Arc<str>, (String, bool)>>,
     /// Monotonic counter incremented on every `reconcile_not_found_retired_packs` pass, paired
     /// with `retired_probe_absent_gen` so callers require a conclusive post-request absence proof
     /// before reporting `NOT_FOUND` (even if the priority queue overflowed; review 790 #4713).
     retired_probe_pass: AtomicU64,
     retired_probe_absent_gen: Mutex<super::Bounded<Arc<str>, u64>>,
+    /// Per-digest baseline pass carried across bounded retries of large multi-pack batches whose
+    /// retired historical packs exceeded a single RPC's probe budget (review 799 #4757). Leaf
+    /// lock.
+    retired_scan_baseline: Mutex<super::Bounded<Digest, (u64, Instant)>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -464,6 +469,7 @@ impl Refresher {
                 EVICTED_PROGRESS_LIMIT,
                 |_| 1,
             )),
+            retired_scan_baseline: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -525,7 +531,11 @@ impl Refresher {
     }
 
     pub(crate) fn record_retired_probe_error(&self, key: &Arc<str>, err: String) {
-        self.retired_probe_errors.lock().unwrap().insert(Arc::clone(key), err);
+        self.retired_probe_errors.lock().unwrap().insert(Arc::clone(key), (err, false));
+    }
+
+    pub(crate) fn record_retired_probe_deferred(&self, key: &Arc<str>, err: String) {
+        self.retired_probe_errors.lock().unwrap().insert(Arc::clone(key), (err, true));
     }
 
     pub(crate) fn clear_retired_probe_error(&self, key: &str) {
@@ -533,6 +543,14 @@ impl Refresher {
     }
 
     pub(crate) fn retired_probe_error(&self, key: &str) -> Option<String> {
+        self.retired_probe_errors
+            .lock()
+            .unwrap()
+            .peek(&Arc::<str>::from(key))
+            .map(|(err, _)| err.clone())
+    }
+
+    pub(crate) fn retired_probe_error_info(&self, key: &str) -> Option<(String, bool)> {
         self.retired_probe_errors.lock().unwrap().peek(&Arc::<str>::from(key)).cloned()
     }
 
@@ -554,6 +572,24 @@ impl Refresher {
             .unwrap()
             .peek(&Arc::<str>::from(key))
             .is_some_and(|&pass| pass > since_pass)
+    }
+
+    pub(crate) fn retired_baseline(&self, digest: &Digest, fallback: u64) -> u64 {
+        const TTL: Duration = Duration::from_secs(30);
+        self.retired_scan_baseline
+            .lock()
+            .unwrap()
+            .peek(digest)
+            .filter(|(_, at)| at.elapsed() < TTL)
+            .map_or(fallback, |&(pass, _)| pass)
+    }
+
+    pub(crate) fn save_retired_baseline(&self, digest: Digest, pass: u64) {
+        self.retired_scan_baseline.lock().unwrap().insert(digest, (pass, Instant::now()));
+    }
+
+    pub(crate) fn clear_retired_baseline(&self, digest: &Digest) {
+        self.retired_scan_baseline.lock().unwrap().remove(digest);
     }
 
     /// Whether `digest` still has unfinished resumable `lookup_evicted` progress so a subsequent
@@ -716,9 +752,13 @@ impl Refresher {
             Some(why) => Err(why.clone()),
             None => Ok(()),
         };
+        // Skip the empty-scan cooldown while prioritized retired historical packs remain queued so
+        // multi-pass batches (> 24 retired packs) advance immediately (review 799 #4757).
+        let has_more_prio = !self.prioritized_retired_probes.lock().unwrap().is_empty();
+        let effective_cooldown = if has_more_prio { Duration::ZERO } else { cooldown };
         let tx = {
             let mut state = self.state.lock().unwrap();
-            state.packs.finish(learned, err, cooldown)
+            state.packs.finish(learned, err, effective_cooldown)
         };
         if let Some(tx) = tx {
             tx.send_replace(Some(result));
@@ -1063,14 +1103,14 @@ async fn read_table_stable_until(
 
 /// Live-verifies manifest-only pack keys against their live bucket objects within `budget` before
 /// trusting them for confirmed action admission or action publication (board 16446, review 787
-/// #4690, review 790 #4717).
+/// #4690, review 790 #4717, review 799 #4760). Returns `(progress_count, first_err)`.
 pub(super) async fn verify_manifest_packs_within(
     cas: &Cas,
     keys: Vec<Arc<str>>,
     budget: Duration,
-) -> Result<(), String> {
+) -> (usize, Option<String>) {
     if keys.is_empty() {
-        return Ok(());
+        return (0, None);
     }
     let stop_at = Instant::now() + budget;
     let mut checks = futures::stream::iter(keys)
@@ -1080,6 +1120,7 @@ pub(super) async fn verify_manifest_packs_within(
             (key, q_gen, res)
         })
         .buffer_unordered(READS_AT_ONCE);
+    let mut progressed = 0usize;
     let mut first_err: Option<String> = None;
     while let Some((key, q_gen, res)) = checks.next().await {
         match res {
@@ -1087,6 +1128,7 @@ pub(super) async fn verify_manifest_packs_within(
                 let fp = table_fingerprint(&table);
                 if cas.confirm_reconciled_pack_if_current(&key, &table, q_gen) {
                     cas.refresher.certify_pack(&key, fp, meta_hash);
+                    progressed = progressed.saturating_add(1);
                 } else {
                     first_err.get_or_insert_with(|| {
                         format!("verification of manifest pack {key} superseded by newer state")
@@ -1096,6 +1138,7 @@ pub(super) async fn verify_manifest_packs_within(
             Ok(StableTable::NotFound) => {
                 if cas.retire_pack_if_current(&key, q_gen) {
                     cas.refresher.uncertify_pack(&key);
+                    progressed = progressed.saturating_add(1);
                 } else {
                     first_err.get_or_insert_with(|| {
                         format!("retire of missing manifest pack {key} superseded by newer state")
@@ -1105,6 +1148,7 @@ pub(super) async fn verify_manifest_packs_within(
             Ok(StableTable::Corrupt { meta_hash, .. }) => {
                 if cas.retire_corrupt_pack_if_current(&key, q_gen, meta_hash) {
                     cas.refresher.uncertify_pack(&key);
+                    progressed = progressed.saturating_add(1);
                 } else {
                     first_err.get_or_insert_with(|| {
                         format!("retire of corrupt manifest pack {key} superseded by newer state")
@@ -1116,10 +1160,7 @@ pub(super) async fn verify_manifest_packs_within(
             }
         }
     }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    (progressed, first_err)
 }
 
 /// Fetches and re-verifies a remote suffix table on demand when `upload::write_manifests` encodes
@@ -2683,7 +2724,7 @@ async fn reconcile_not_found_retired_packs(
         }
     }
     for deferred in cas.refresher.remaining_prioritized_active(&active_set) {
-        cas.refresher.record_retired_probe_error(
+        cas.refresher.record_retired_probe_deferred(
             &deferred,
             format!("checking retired pack {deferred}: deferred by foreground probe budget"),
         );
@@ -2759,7 +2800,7 @@ async fn reconcile_not_found_retired_packs(
             }
             ProbeOutcome::SkippedBudget => {
                 if item.is_prio {
-                    cas.refresher.record_retired_probe_error(
+                    cas.refresher.record_retired_probe_deferred(
                         &item.key,
                         format!(
                             "checking retired pack {}: skipped by foreground probe deadline",
@@ -2796,7 +2837,7 @@ async fn reconcile_not_found_retired_packs(
     let mut requeue_failed: Vec<Arc<str>> = Vec::new();
     while let Some((key, is_prio, q_gen, res)) = verifications.next().await {
         let Some(res) = res else {
-            cas.refresher.record_retired_probe_error(
+            cas.refresher.record_retired_probe_deferred(
                 &key,
                 format!(
                     "reconciling restored retired pack {key}: exceeded foreground verification \
