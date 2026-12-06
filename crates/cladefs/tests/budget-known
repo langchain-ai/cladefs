@@ -23,12 +23,16 @@ board 16305 daemon fast-wal ResizeCell
 board 16305 daemon fast-wal StatCell
 board 16305 daemon fast-wal CreateCell
 board 16305 daemon fast-wal ServeMemory
-# The same in the madsim world, in simulated time (it serves no VM's memory: no ServeMemory).
+# The same in the madsim world, in simulated time (it serves no VM's memory: no ServeMemory); and
+# DeleteCell, within 100 ms (14-23 ms) but waiting out the spacing once, the fork's head written
+# within the second before (doc-33: no control RPC waits on it at all).
 board 16305 madsim ordered ForkCell
 board 16305 madsim ordered ResizeCell
 board 16305 madsim ordered StatCell
 board 16305 madsim ordered CreateCell
+board 16305 madsim ordered DeleteCell
 board 16305 madsim fast-wal ForkCell
 board 16305 madsim fast-wal ResizeCell
 board 16305 madsim fast-wal StatCell
 board 16305 madsim fast-wal CreateCell
+board 16305 madsim fast-wal DeleteCell

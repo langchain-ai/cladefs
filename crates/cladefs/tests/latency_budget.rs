@@ -5,8 +5,8 @@
 //! cladefs: board 16307: the control RPCs of a VM's boot, each within its latency budget
 //! (`common/budgets.rs`: 100 ms), at the Ordered and the Fast WAL levels, against a daemon whose
 //! file bucket spaces its writes of one key a second apart, as GCS takes them
-//! (`CLADEFS_BUCKET_REWRITE_EVERY`, through the spacing GCS buckets use). No test paid GCS's spacing
-//! before, so none found a boot's RPCs waiting it out, 6.6 s of 8.4 s on GCS (board 16305).
+//! (`CLADEFS_BUCKET_REWRITE_EVERY`, through the spacing GCS buckets use). No test paid GCS's
+//! spacing before, so none found a boot's RPCs waiting it out, 6.6 s of 8.4 s on GCS (board 16305).
 //!
 //! A boot as a VM manager makes one: a fork of a shared version (ForkCell), sized (ResizeCell) and
 //! placed at the boot's token (PlaceCell), stated (StatCell), a memory cell made at the token
@@ -37,9 +37,6 @@ const SPACING: Duration = Duration::from_secs(1);
 
 /// The boot's placement token, past the daemon's own (`CLADEFSD_TOKEN`).
 const TOKEN: u64 = 2;
-
-/// The control service's name, as the daemon's metrics label its calls.
-const CONTROL: &str = "cladefs.cladefsd.v1.Cladefsd";
 
 #[test]
 fn a_boots_control_rpcs_meet_their_budgets_at_ordered() {
@@ -136,23 +133,10 @@ fn boot_within_budgets(level: Level) {
     timings.time("DeleteCell", || daemon.delete(fork).unwrap());
 
     // What the RPCs waited for the bucket, each's own (board 16307): every head write asks the
-    // spacing whether it may go, the memory cell's making's among them.
+    // spacing whether it may go, the memory cell's making's among them; none may wait it out.
     let after = daemon.inner.metrics();
-    for rpc in budgets::RPCS {
-        let (waited, count) = (waits(&after, rpc, "sum"), waits(&after, rpc, "count"));
-        eprintln!("{rpc}: waited {waited:.3} s for the bucket in all, {count} waits");
-    }
-    let made = waits(&after, "CreateCell", "count") - waits(&before, "CreateCell", "count");
+    let made = Timings::charged(&after, "CreateCell") - Timings::charged(&before, "CreateCell");
     assert!(made > 0.0, "the memory cell's making was charged no wait");
+    timings.spaced_between(&before, &after);
     timings.judge(&[]);
-}
-
-/// The value of the series `what` (`sum`, `count`) of what calls of the control API's `rpc`
-/// waited for the bucket, as `metrics`, the daemon's, say.
-fn waits(metrics: &str, rpc: &str, what: &str) -> f64 {
-    let series = format!(
-        "cladefsd_bucket_rewritable_wait_seconds_{what}{{service=\"{CONTROL}\",method=\"{rpc}\"}} "
-    );
-    let value = metrics.lines().find_map(|line| line.strip_prefix(series.as_str()));
-    value.unwrap_or_else(|| panic!("no {series}in the daemon's metrics")).parse().unwrap()
 }

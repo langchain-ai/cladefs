@@ -637,7 +637,16 @@ async fn boot_within_budgets(level: budgets::Level) {
     let objects = Arc::new(object_store::memory::InMemory::new());
     let (bucket, _seeded) = seeded_bucket(objects, Odds::NONE, GCS_REWRITE_EVERY);
     let fast = (level == budgets::Level::FastWal).then(|| fast_buckets_failing(Odds::NONE));
-    let (_nodes, _roots) = hosts_keeping(1, &bucket, Kept::NONE, fast);
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::NONE, fast);
+    let host = nodes[0].clone();
+    // The host's daemon's metrics, as of now: what its calls waited for the bucket (board 16307).
+    let metrics = move || {
+        let host = host.clone();
+        async move {
+            let reading = async { current_daemon().expect("host 1's daemon").metrics() };
+            host.spawn(reading).await.unwrap()
+        }
+    };
     let booting = async move {
         let mut daemon = connect(1).await;
         let (fast_wal, fsync) = match level {
@@ -662,6 +671,7 @@ async fn boot_within_budgets(level: budgets::Level) {
         daemon.share_version(sharing).await.unwrap();
         madsim::time::sleep(GCS_REWRITE_EVERY + GCS_REWRITE_EVERY / 10).await;
 
+        let before = metrics().await;
         let mut timings = budgets::Timings::new(budgets::World::Madsim, level);
         macro_rules! timed {
             ($rpc:literal, $call:expr) => {{
@@ -681,6 +691,7 @@ async fn boot_within_budgets(level: budgets::Level) {
         assert_eq!((stat.capacity, stat.placement_token), (2 * CAPACITY, TOKEN));
         timed!("CreateCell", daemon.create_cell(making(CellKind::Memory, Some(TOKEN))));
         timed!("DeleteCell", daemon.delete_cell(DeleteCellRequest { tenant, cell }));
+        timings.spaced_between(&before, &metrics().await);
         timings.judge(&["ServeMemory"]);
     };
     manager().spawn(booting).await.unwrap();
