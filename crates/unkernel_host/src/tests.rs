@@ -184,6 +184,11 @@ fn boot_real_unkernel_exec_and_dax_roundtrip() {
     drop(snap);
 
     vm.stop(true).expect("clean VM stop");
+    assert!(
+        vm.stop(true).is_err(),
+        "requesting a DAX commit after the VM has already stopped must return Err"
+    );
+    assert!(vm.stop(false).is_ok(), "idempotent stop(false) after stop must remain Ok");
     drop(vm);
     assert!(
         dropped.load(std::sync::atomic::Ordering::Acquire),

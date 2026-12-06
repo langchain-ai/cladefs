@@ -348,13 +348,25 @@ impl UnkernelVm {
 
     fn stop_inner(&self, commit_dax: bool) -> Result<Option<ExitResult>> {
         let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            if commit_dax {
+                bail!("cannot commit DAX: unkernel VM is already stopped");
+            }
             return Ok(self.exit_result());
         };
         let (tx, rx) = mpsc::channel();
         self.wake.push(VmCommand::Stop { commit_dax, reply: tx });
         let res = match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(r) => r,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(self.exit_result()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if commit_dax {
+                    Err(anyhow!(
+                        "unkernel VM exited before completing requested DAX commit ({:?})",
+                        self.exit_result()
+                    ))
+                } else {
+                    Ok(self.exit_result())
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Guest is stuck in a tight Wasm loop without yielding: force-terminate V8.
                 self.terminate.terminate();
@@ -462,6 +474,7 @@ fn run_vm_thread(
     // Main VM event loop.
     let mut cmds = Vec::new();
     let mut stop_reply: Option<(bool, mpsc::Sender<Result<Option<ExitResult>>>)> = None;
+    let mut stop_commit_denied: Option<anyhow::Error> = None;
 
     loop {
         // 1. Drain incoming host commands.
@@ -497,14 +510,33 @@ fn run_vm_thread(
                 }
                 VmCommand::Stop { commit_dax, reply } => {
                     let mut st = state_rc.borrow_mut();
+                    let prior_exit = st.exit_result.clone();
                     st.record_exit(ExitResult {
                         code: 0,
                         kind: ExitKind::Stopped,
                         reason: "stopped by host".into(),
                     });
-                    stop_reply = Some((commit_dax, reply));
+                    if let Some(ex) = prior_exit {
+                        if commit_dax {
+                            stop_commit_denied = Some(anyhow!(
+                                "refusing DAX commit: guest exited before stop ({:?}: {})",
+                                ex.kind,
+                                ex.reason
+                            ));
+                        }
+                        stop_reply = Some((false, reply));
+                    } else {
+                        stop_reply = Some((commit_dax, reply));
+                    }
                 }
             }
+        }
+
+        if stop_reply.is_some() {
+            // Unwind suspended JSPI stacks cleanly without spawning new work or running timers.
+            let iso = state_rc.borrow().iso.clone();
+            iso.pump();
+            break;
         }
 
         // 2. Spawn queued `ret_from_fork(prev, next)` stacks from `wasm_switch_to`.
@@ -613,7 +645,9 @@ fn run_vm_thread(
     // Teardown: mark queue closed so any concurrent caller returns immediately, then close DAX
     // with the requested commit policy BEFORE dropping `inst` and `mem`.
     wake.close();
-    let commit_on_close = stop_reply.as_ref().is_some_and(|(c, _)| *c);
+    let commit_on_close = stop_commit_denied.is_none()
+        && stop_reply.as_ref().is_some_and(|(c, _)| *c)
+        && state_rc.borrow().exit_result.as_ref().is_some_and(|ex| ex.kind == ExitKind::Stopped);
     let close_res = {
         let mut guard = state_rc.borrow_mut();
         let st = &mut *guard;
@@ -624,7 +658,12 @@ fn run_vm_thread(
     drop(state_rc);
 
     if let Some((_, reply)) = stop_reply {
-        let _ = reply.send(close_res.map(|()| final_exit));
+        let outcome = if let Some(denied) = stop_commit_denied {
+            Err(denied)
+        } else {
+            close_res.map(|()| final_exit)
+        };
+        let _ = reply.send(outcome);
     }
 }
 

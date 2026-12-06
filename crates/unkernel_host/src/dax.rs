@@ -342,7 +342,11 @@ impl DaxHost {
         if self.entries.is_empty() {
             return Ok(());
         }
-        let ram_limit = self.entries.iter().map(|e| e.phys_base).min().unwrap_or(ram_bytes);
+        // Keep V8's fast-path `ram_limit` strictly bounded by `ram_bytes` (the mapped RW RAM
+        // prefix), NOT `phys_base`, so any guest access into a `PROT_NONE` hole `[ram_bytes,
+        // phys_base)` enters the DAX fault path and traps cleanly instead of SIGSEGVing the host.
+        let min_phys_base = self.entries.iter().map(|e| e.phys_base).min().unwrap_or(ram_bytes);
+        let ram_limit = ram_bytes.min(min_phys_base);
         let total_bytes =
             self.entries.iter().map(|e| e.phys_base + e.window_len).max().unwrap_or(ram_bytes);
         for e in &mut self.entries {
@@ -426,6 +430,12 @@ impl DaxHost {
         };
         if e.device.read_only() {
             return -EROFS;
+        }
+        if len == 0 {
+            return 0;
+        }
+        if !off.is_multiple_of(DAX_PAGE_SIZE) || !len.is_multiple_of(DAX_PAGE_SIZE) {
+            return -EINVAL;
         }
         let Some(end) = off.checked_add(len) else {
             return -EINVAL;

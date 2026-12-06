@@ -464,10 +464,14 @@ impl DaxDevice for InProcessDaxDisk {
         };
 
         // SAFETY: Ownership of `base` (`total` bytes) transfers to V8 with `munmap_deleter`.
+        // Expose only the mapped RW RAM prefix (`ram`) as `byte_length` (while `max_byte_length =
+        // total` reserves the full DAX address space) so both V8's RAM fast path and host
+        // `RamSlice` views are strictly confined to `[0, ram)` and can never fault on the
+        // `PROT_NONE` hole `[ram, phys_base)`.
         let mem = unsafe {
             iso.new_external_memory64(
                 base,
-                total,
+                ram,
                 total,
                 shared,
                 Some(munmap_deleter),
@@ -489,8 +493,21 @@ impl DaxDevice for InProcessDaxDisk {
         }
         let span = mem.span();
         ensure!(
-            !span.data.is_null() && (span.byte_length as u64) >= layout.total_bytes,
-            "DAX backing span too small"
+            !span.data.is_null()
+                && (span.byte_length as u64) >= layout.ram_bytes
+                && (span.byte_capacity as u64) >= layout.total_bytes,
+            "DAX backing span too small (byte_length={}, byte_capacity={}, ram_bytes={}, total_bytes={})",
+            span.byte_length,
+            span.byte_capacity,
+            layout.ram_bytes,
+            layout.total_bytes
+        );
+        ensure!(
+            layout.ram_limit == layout.ram_bytes && layout.ram_limit <= span.byte_length as u64,
+            "DAX ram_limit ({:#x}) must equal mapped RAM prefix ({:#x}) and stay within byte_length ({:#x})",
+            layout.ram_limit,
+            layout.ram_bytes,
+            span.byte_length
         );
         let dax_bytes =
             layout.total_bytes.checked_sub(layout.ram_limit).context("total_bytes < ram_limit")?;
@@ -549,42 +566,31 @@ impl DaxDevice for InProcessDaxDisk {
         }
 
         let _guard = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let cap = state.dirty_cap as usize;
+        let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
+        let cap = (state.dirty_cap as usize).max(max_unique_dirty);
         let mut pfns = vec![0u32; cap];
         let total = mem.begin_dax_commit(&mut pfns);
+        if total > pfns.len() {
+            mem.end_dax_commit();
+            let msg = format!(
+                "DAX commit dirty count ({total}) exceeded buffer capacity ({})",
+                pfns.len()
+            );
+            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+            if fatal.is_none() {
+                *fatal = Some(msg.clone());
+            }
+            bail!("{msg}");
+        }
 
-        let mut dirty_disk_pages: Vec<u64> = Vec::new();
-        if total <= pfns.len() {
-            pfns.truncate(total);
-            for pfn in pfns {
-                let lin = state.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
-                if lin >= state.phys_base {
-                    let disk_off = lin - state.phys_base;
-                    if disk_off < disk_size {
-                        dirty_disk_pages.push(disk_off);
-                    }
-                }
-            }
-        } else {
-            // Dirty list overflowed: scan full state_table for any remaining dirty pages (state 2).
-            for (pfn, slot) in state.state_table.iter().enumerate() {
-                if slot.compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    let lin = state.ram_limit + (pfn as u64) * DAX_PAGE_SIZE;
-                    if lin >= state.phys_base {
-                        let disk_off = lin - state.phys_base;
-                        if disk_off < disk_size {
-                            dirty_disk_pages.push(disk_off);
-                        }
-                    }
-                }
-            }
-            for pfn in pfns {
-                let lin = state.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
-                if lin >= state.phys_base {
-                    let disk_off = lin - state.phys_base;
-                    if disk_off < disk_size {
-                        dirty_disk_pages.push(disk_off);
-                    }
+        let mut dirty_disk_pages: Vec<u64> = Vec::with_capacity(total);
+        pfns.truncate(total);
+        for pfn in pfns {
+            let lin = state.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
+            if lin >= state.phys_base {
+                let disk_off = lin - state.phys_base;
+                if disk_off < disk_size {
+                    dirty_disk_pages.push(disk_off);
                 }
             }
         }
@@ -635,12 +641,23 @@ impl DaxDevice for InProcessDaxDisk {
         mem.end_dax_commit();
         write_res?;
 
-        state.blocks.flush().context("flushing BlockDevice during DAX commit")?;
+        if let Err(err) = state.blocks.flush().context("flushing BlockDevice during DAX commit") {
+            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+            if fatal.is_none() {
+                *fatal = Some(format!("{err:#}"));
+            }
+            return Err(err);
+        }
         let embedded = self.embedded.as_ref().context("DAX disk already closed")?;
         // Real host in-process unkernel DAX commit runs on the VM thread, outside the simulation.
-        self.daemon
-            .block_on(embedded.open_cell().commit(None))
-            .map_err(|errno| anyhow::anyhow!("sealing OpenCell during DAX commit: {errno}"))?;
+        if let Err(errno) = self.daemon.block_on(embedded.open_cell().commit(None)) {
+            let err = anyhow::anyhow!("sealing OpenCell during DAX commit: {errno}");
+            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+            if fatal.is_none() {
+                *fatal = Some(format!("{err:#}"));
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -648,18 +665,28 @@ impl DaxDevice for InProcessDaxDisk {
         if self.read_only {
             return Err(anyhow::Error::new(Errno::EROFS));
         }
+        if len == 0 {
+            return Ok(());
+        }
+        ensure!(
+            offset.is_multiple_of(DAX_PAGE_SIZE) && len.is_multiple_of(DAX_PAGE_SIZE),
+            "unmap range @{offset:#x}+{len:#x} must be {DAX_PAGE_SIZE}-byte aligned"
+        );
         let Some(state) = &self.state else {
             return Ok(());
         };
+        let end = offset
+            .checked_add(len)
+            .filter(|&e| e <= state.disk_size)
+            .ok_or_else(|| anyhow::Error::new(Errno::EINVAL))?;
         let _guard = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         state
             .blocks
             .discard(offset, len)
             .with_context(|| format!("blocks.discard({offset:#x}, {len})"))?;
 
-        let end = offset.saturating_add(len).min(state.disk_size);
-        let first_4k = (offset / DAX_PAGE_SIZE) * DAX_PAGE_SIZE;
-        let last_4k = unkernel_host::dax::align_up(end, DAX_PAGE_SIZE).min(state.disk_size);
+        let first_4k = offset;
+        let last_4k = end;
 
         let host_ps = state.host_ps;
         let full_start = unkernel_host::dax::align_up(first_4k, host_ps);

@@ -1143,6 +1143,10 @@ V8wInstance* v8w_instance_instantiate(V8wIsolate* iso,
 
   v8::Local<v8::Promise> promise = res.As<v8::Promise>();
   while (promise->State() == v8::Promise::kPending) {
+    if (iso->isolate->IsExecutionTerminating()) {
+      WriteErr(err_buf, err_cap, "execution terminated during instantiate", 39);
+      return nullptr;
+    }
     while (v8::platform::PumpMessageLoop(
         g_platform, iso->isolate,
         v8::platform::MessageLoopBehavior::kDoNotWait)) {

@@ -628,4 +628,166 @@ mod v8_tests {
 
         let _ = pool.free_slot(3);
     }
+
+    #[test]
+    fn dax_prot_none_hole_traps_cleanly_without_segfault() {
+        const PAGE: usize = 4096;
+        const RAM_LIMIT: usize = 64 * 1024;
+        const HOLE_LEN: usize = 64 * 1024;
+        const PHYS_BASE: usize = RAM_LIMIT + HOLE_LEN;
+        const DAX_LEN: usize = 64 * 1024;
+        const TOTAL: usize = PHYS_BASE + DAX_LEN;
+        const STATE_PAGES: usize = (TOTAL - RAM_LIMIT) / PAGE;
+
+        let iso = Isolate::new().expect("Isolate::new");
+
+        // SAFETY: Reserve `TOTAL` bytes `PROT_NONE`, then make ONLY `[0, RAM_LIMIT)` RW.
+        // `[RAM_LIMIT, PHYS_BASE)` remains `PROT_NONE` (the hole).
+        let base = unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                TOTAL,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+            assert_eq!(
+                libc::mprotect(ptr, RAM_LIMIT, libc::PROT_READ | libc::PROT_WRITE),
+                0,
+                "mprotect RAM prefix failed"
+            );
+            ptr
+        };
+
+        unsafe extern "C" fn munmap_deleter(
+            data: *mut c_void,
+            length: usize,
+            deleter_data: *mut c_void,
+        ) {
+            let total = if !deleter_data.is_null() { deleter_data as usize } else { length };
+            if !data.is_null() && total > 0 {
+                // SAFETY: `data`/`total` came from our `mmap` reservation above.
+                unsafe {
+                    libc::munmap(data, total);
+                }
+            }
+        }
+
+        // SAFETY: Expose only `RAM_LIMIT` as `byte_length`, with `TOTAL` as `max_byte_length`.
+        let mem = unsafe {
+            iso.new_external_memory64(
+                base,
+                RAM_LIMIT,
+                TOTAL,
+                false,
+                Some(munmap_deleter),
+                TOTAL as *mut c_void,
+            )
+            .expect("new_external_memory64")
+        };
+
+        let span = mem.span();
+        assert_eq!(span.byte_length, RAM_LIMIT);
+        assert_eq!(span.byte_capacity, TOTAL);
+
+        let mut state_table = vec![0u8; STATE_PAGES];
+        let mut dirty_list = vec![0u32; 64];
+        let mut dirty_count = 0u32;
+
+        struct HoleCtx {
+            base: *mut u8,
+            state_table: *mut u8,
+            hole_faults: AtomicU32,
+            dax_faults: AtomicU32,
+        }
+        let ctx = Box::new(HoleCtx {
+            base: base.cast::<u8>(),
+            state_table: state_table.as_mut_ptr(),
+            hole_faults: AtomicU32::new(0),
+            dax_faults: AtomicU32::new(0),
+        });
+
+        unsafe extern "C" fn hole_fault_cb(
+            raw: *mut c_void,
+            dax_offset: u64,
+            _access_size: u32,
+            _is_write: bool,
+        ) {
+            // SAFETY: `raw` is `&HoleCtx`, valid until `mem.detach_dax()`.
+            let c = unsafe { &*raw.cast::<HoleCtx>() };
+            let lin = RAM_LIMIT as u64 + dax_offset;
+            if lin < PHYS_BASE as u64 {
+                // Leave state_table[pfn] == 0 so V8 traps cleanly with OOB instead of touching PROT_NONE.
+                c.hole_faults.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            c.dax_faults.fetch_add(1, Ordering::Relaxed);
+            let pfn = (dax_offset as usize) / PAGE;
+            let page_off = lin as usize & !(PAGE - 1);
+            // SAFETY: Map the real DAX page RW and mark state_table clean (1).
+            unsafe {
+                let rc = libc::mprotect(
+                    c.base.add(page_off).cast::<c_void>(),
+                    PAGE,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+                assert_eq!(rc, 0, "mprotect DAX page failed");
+                std::ptr::write_bytes(c.base.add(page_off), 0xAB, PAGE);
+                std::ptr::write_volatile(c.state_table.add(pfn), 1);
+            }
+        }
+
+        let opts = DaxOptions {
+            ram_limit: RAM_LIMIT as u64,
+            dax_total_size: TOTAL as u64,
+            state_table: state_table.as_mut_ptr(),
+            state_table_len: state_table.len(),
+            dirty_list: dirty_list.as_mut_ptr(),
+            dirty_count: &raw mut dirty_count,
+            dirty_cap: dirty_list.len() as u32,
+            fault_cb: Some(hole_fault_cb),
+            fault_ctx: (&raw const *ctx).cast_mut().cast::<c_void>(),
+            fast_wp_dirty_list: true,
+            read_only: false,
+        };
+
+        let module = iso
+            .compile_module(&build_mem64_dax_module((RAM_LIMIT / 65536) as u64))
+            .expect("compile dax module");
+        let mut imports = iso.new_imports().expect("new_imports");
+        imports.add_memory("env", "memory", &mem).expect("add_memory");
+        let inst = iso.instantiate(&module, &imports).expect("instantiate");
+
+        // SAFETY: Backing tables and `ctx` stay alive until `mem.detach_dax()`.
+        unsafe {
+            mem.attach_dax(&opts).expect("attach_dax");
+        }
+
+        // 1. RAM fast path works.
+        inst.call_sync("store32", &[WasmVal::I64(0), WasmVal::I32(0x1234)]).expect("RAM store32");
+        assert_eq!(
+            inst.call_sync("load32", &[WasmVal::I64(0)]).expect("RAM load32").as_i32(),
+            0x1234
+        );
+
+        // 2. Accessing the PROT_NONE hole `[RAM_LIMIT, PHYS_BASE)` MUST trap cleanly (no SIGSEGV).
+        assert!(
+            inst.call_sync("load32", &[WasmVal::I64(RAM_LIMIT as i64)]).is_err(),
+            "read into PROT_NONE hole must trap cleanly"
+        );
+        assert!(
+            inst.call_sync("store32", &[WasmVal::I64(RAM_LIMIT as i64), WasmVal::I32(1)]).is_err(),
+            "write into PROT_NONE hole must trap cleanly"
+        );
+        assert!(ctx.hole_faults.load(Ordering::Relaxed) >= 2);
+
+        // 3. Real DAX window `[PHYS_BASE, TOTAL)` faults in cleanly.
+        let v = inst.call_sync("load32", &[WasmVal::I64(PHYS_BASE as i64)]).expect("DAX load32");
+        assert_eq!(v.as_u32(), 0xABAB_ABAB);
+        assert_eq!(ctx.dax_faults.load(Ordering::Relaxed), 1);
+
+        mem.detach_dax();
+    }
 }
