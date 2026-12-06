@@ -378,6 +378,12 @@ pub(crate) struct Uploads {
     /// Every manifest asked for up to this is written.
     manifests: watch::Sender<u64>,
     kicked: Notify,
+    /// Single-flight guard for detached manifest-pack verification spawned from `check_actions` so
+    /// slow manifest packs never stall the uploader loop (board 16446, review 790 #4717).
+    verifying_manifests: std::sync::atomic::AtomicBool,
+    /// Round-robin continuation cursor across unverified manifest pack keys for background
+    /// `check_actions` verification (review 790 #4717).
+    manifest_verify_after: Mutex<Option<Arc<str>>>,
 }
 
 /// What the uploader task reads its packs from.
@@ -408,6 +414,8 @@ impl Uploads {
             published: watch::channel(0).0,
             manifests: watch::channel(0).0,
             kicked: Notify::new(),
+            verifying_manifests: std::sync::atomic::AtomicBool::new(false),
+            manifest_verify_after: Mutex::default(),
         };
         (uploads, Uploading(handed))
     }
@@ -1603,33 +1611,84 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
             .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
             .collect();
         if !unknown.is_empty() {
-            // Live-verify any unverified manifest-only pack coordinates already indexed for
-            // waiting outputs before publishing or consulting peers/evicted scans (board 16446,
-            // review 787 #4690).
-            if let Err(err) = cas.verify_unverified_manifest_packs(&unknown).await {
-                log::warn!("cladefsd: CAS: verifying manifest-only waiting outputs: {err}");
-            }
-            let still_unknown: Vec<Digest> = waiting
-                .iter()
-                .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
-                .collect();
-            if !still_unknown.is_empty() {
-                // What their owners say is noted in the index as hints (`Cas::locate`), then read.
-                cas.locate(still_unknown.iter().map(|digest| digest.sha).collect()).await;
-                cas.check_hints(&still_unknown).await;
-                if cas.index_has_evictions() {
-                    let still_unknown: HashSet<Digest> = waiting
-                        .iter()
-                        .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
-                        .collect();
-                    if !still_unknown.is_empty() {
-                        let empty_exclude = HashSet::new();
-                        let (recovered, _) =
-                            super::remote::lookup_evicted(cas, &still_unknown, &empty_exclude)
-                                .await;
-                        for (digest, remote) in recovered {
-                            cas.attach_waiting_output(digest.sha, remote);
+            // Dispatch live verification of unverified manifest-only pack coordinates onto a
+            // bounded single-flight detached task so stalled manifest packs never block unrelated
+            // pack uploads, `Flush`, or manifest writes on the uploader loop (board 16446, review
+            // 787 #4690, review 790 #4717).
+            let mut unverified_keys = cas.unverified_manifest_pack_keys_for(&unknown);
+            if !unverified_keys.is_empty()
+                && !cas.uploads.verifying_manifests.swap(true, Ordering::AcqRel)
+            {
+                const VERIFY_BATCH: usize = 32;
+                unverified_keys.sort_unstable();
+                let batch: Vec<Arc<str>> = {
+                    let mut cursor = cas.uploads.manifest_verify_after.lock().unwrap();
+                    let start = match cursor.as_ref() {
+                        Some(after) => unverified_keys.partition_point(|k| k <= after),
+                        None => 0,
+                    };
+                    let mut selected = Vec::with_capacity(VERIFY_BATCH.min(unverified_keys.len()));
+                    let mut last_key: Option<Arc<str>> = None;
+                    let mut wrapped = false;
+                    for key in unverified_keys.iter().skip(start) {
+                        if selected.len() >= VERIFY_BATCH {
+                            break;
                         }
+                        last_key = Some(Arc::clone(key));
+                        selected.push(Arc::clone(key));
+                    }
+                    if selected.len() < VERIFY_BATCH && start > 0 {
+                        wrapped = true;
+                        for key in unverified_keys.iter().take(start) {
+                            if selected.len() >= VERIFY_BATCH {
+                                break;
+                            }
+                            last_key = Some(Arc::clone(key));
+                            selected.push(Arc::clone(key));
+                        }
+                    }
+                    *cursor = if !wrapped && last_key.as_ref() == unverified_keys.last() {
+                        None
+                    } else {
+                        last_key
+                    };
+                    selected
+                };
+                let verifying = Arc::clone(cas);
+                cas.spawn(async move {
+                    struct VerifyGuard<'a>(&'a Cas);
+                    impl Drop for VerifyGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.uploads.verifying_manifests.store(false, Ordering::Release);
+                            self.0.uploads.kicked.notify_one();
+                        }
+                    }
+                    let _guard = VerifyGuard(&verifying);
+                    if let Err(err) = super::remote::verify_manifest_packs_within(
+                        &verifying,
+                        batch,
+                        super::remote::REFRESH_WAIT,
+                    )
+                    .await
+                    {
+                        log::warn!("cladefsd: CAS: verifying manifest-only waiting outputs: {err}");
+                    }
+                });
+            }
+            // What their owners say is noted in the index as hints (`Cas::locate`), then read.
+            cas.locate(unknown.iter().map(|digest| digest.sha).collect()).await;
+            cas.check_hints(&unknown).await;
+            if cas.index_has_evictions() {
+                let still_unknown: HashSet<Digest> = waiting
+                    .iter()
+                    .flat_map(|(_, _, _, kept, _)| unplaced(&cas.outputs_known(&kept.outputs)))
+                    .collect();
+                if !still_unknown.is_empty() {
+                    let empty_exclude = HashSet::new();
+                    let (recovered, _) =
+                        super::remote::lookup_evicted(cas, &still_unknown, &empty_exclude).await;
+                    for (digest, remote) in recovered {
+                        cas.attach_waiting_output(digest.sha, remote);
                     }
                 }
             }

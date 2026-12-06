@@ -10149,6 +10149,12 @@ async fn corrupt_pack_coordinate_failover_resumes_after_transient_discovery_erro
     );
     assert!(!fresh.cas.index_has_evictions());
 
+    // Review 790 #4716: a wrong-size lookup for the same SHA (rejected by Bloom) must NOT clear
+    // the real digest's `pending_alternate_lookup` marker.
+    let wrong_size = Digest { sha: rec.sha, size: blob.len() as u64 + 1 };
+    let wrong_res = fresh.cas.get(&[wrong_size], "").await;
+    assert_eq!(wrong_res[0].as_ref().unwrap_err().code(), tonic::Code::NotFound);
+
     // Request 2 starts with no live coordinate and zero index evictions, yet must still resume
     // `lookup_evicted` and recover `blob` from `intact_key`.
     assert_eq!(
@@ -10159,6 +10165,25 @@ async fn corrupt_pack_coordinate_failover_resumes_after_transient_discovery_erro
     assert_eq!(
         fresh.entry(&blob).and_then(|e| e.remote.map(|r| r.key)),
         Some(Arc::clone(&intact_key))
+    );
+
+    // Review 790 #4715: quarantining `corrupt_key` (which strips `entry.remote` before replacement
+    // enumerates `pack_shas`) must also preserve alternate-pack recovery eligibility with zero
+    // index evictions.
+    fresh
+        .cas
+        .learn_remote(rec.sha, Remote { key: Arc::clone(&corrupt_key), stored: rec.stored_at(0) });
+    let q_gen = fresh.cas.quarantine_pack(&corrupt_key);
+    assert!(fresh.cas.replace_pack_entries_if_current(
+        &corrupt_key,
+        &Table { entries: Vec::new() },
+        q_gen
+    ));
+    assert!(!fresh.cas.index_has_evictions());
+    assert_eq!(
+        fresh.get(&blob).await.as_deref(),
+        Ok(&blob[..]),
+        "review 790 #4715: quarantine_pack + replacement lacking blob must still fail over to intact duplicate pack"
     );
 }
 

@@ -52,7 +52,7 @@ const PACK_EMPTY_COOLDOWN: Duration = Duration::from_millis(250);
 
 /// Maximum time a caller waits for a coalesced on-demand R2 refresh before failing `UNAVAILABLE`
 /// (review 517 finding 3312).
-const REFRESH_WAIT: Duration = Duration::from_secs(10);
+pub(super) const REFRESH_WAIT: Duration = Duration::from_secs(10);
 
 /// Per-generation completion channel so each waiter reads the exact outcome of its own scan
 /// without reacquiring [`Refresher::state`] while holding a `watch::Ref` (eliminating AB-BA lock
@@ -432,6 +432,11 @@ pub(crate) struct Refresher {
     /// `NOT_FOUND`, without failing unrelated coalesced `refresh_packs` callers (board 16551,
     /// review 787 #4686). Leaf lock.
     retired_probe_errors: Mutex<super::Bounded<Arc<str>, String>>,
+    /// Monotonic counter incremented on every `reconcile_not_found_retired_packs` pass, paired
+    /// with `retired_probe_absent_gen` so callers require a conclusive post-request absence proof
+    /// before reporting `NOT_FOUND` (even if the priority queue overflowed; review 790 #4713).
+    retired_probe_pass: AtomicU64,
+    retired_probe_absent_gen: Mutex<super::Bounded<Arc<str>, u64>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -454,6 +459,11 @@ impl Refresher {
             certified_packs: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             prioritized_retired_probes: Mutex::default(),
             retired_probe_errors: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
+            retired_probe_pass: AtomicU64::new(0),
+            retired_probe_absent_gen: Mutex::new(super::Bounded::new(
+                EVICTED_PROGRESS_LIMIT,
+                |_| 1,
+            )),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -524,6 +534,26 @@ impl Refresher {
 
     pub(crate) fn retired_probe_error(&self, key: &str) -> Option<String> {
         self.retired_probe_errors.lock().unwrap().peek(&Arc::<str>::from(key)).cloned()
+    }
+
+    pub(crate) fn retired_probe_pass(&self) -> u64 {
+        self.retired_probe_pass.load(Ordering::Acquire)
+    }
+
+    fn next_retired_probe_pass(&self) -> u64 {
+        self.retired_probe_pass.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+    }
+
+    fn record_retired_probe_absent(&self, key: &Arc<str>, pass: u64) {
+        self.retired_probe_absent_gen.lock().unwrap().insert(Arc::clone(key), pass);
+    }
+
+    pub(crate) fn was_retired_pack_proved_absent_since(&self, key: &str, since_pass: u64) -> bool {
+        self.retired_probe_absent_gen
+            .lock()
+            .unwrap()
+            .peek(&Arc::<str>::from(key))
+            .is_some_and(|&pass| pass > since_pass)
     }
 
     /// Whether `digest` still has unfinished resumable `lookup_evicted` progress so a subsequent
@@ -1031,16 +1061,22 @@ async fn read_table_stable_until(
     Err(format!("reconciled {key} did not stabilize across {MAX_ATTEMPTS} attempts"))
 }
 
-/// Live-verifies manifest-only pack keys against their live bucket objects before trusting them
-/// for confirmed action admission or action publication (board 16446, review 787 #4690).
-pub(super) async fn verify_manifest_packs(cas: &Cas, keys: Vec<Arc<str>>) -> Result<(), String> {
+/// Live-verifies manifest-only pack keys against their live bucket objects within `budget` before
+/// trusting them for confirmed action admission or action publication (board 16446, review 787
+/// #4690, review 790 #4717).
+pub(super) async fn verify_manifest_packs_within(
+    cas: &Cas,
+    keys: Vec<Arc<str>>,
+    budget: Duration,
+) -> Result<(), String> {
     if keys.is_empty() {
         return Ok(());
     }
+    let stop_at = Instant::now() + budget;
     let mut checks = futures::stream::iter(keys)
         .map(|key| async move {
             let q_gen = cas.quarantine_gen();
-            let res = read_table_stable(cas, &key).await;
+            let res = read_table_stable_until(cas, &key, Some(stop_at)).await;
             (key, q_gen, res)
         })
         .buffer_unordered(READS_AT_ONCE);
@@ -2564,14 +2600,20 @@ async fn reconcile_not_found_retired_packs(
         SkippedBudget,
     }
 
-    let mut all_keys: Vec<Arc<str>> = cas
-        .not_found_retired_pack_keys()
-        .into_iter()
-        .filter(|key| {
-            pack_day_prefix(key)
-                .is_none_or(|prefix| !skip_prefixes.iter().any(|polled| polled == prefix))
-        })
-        .collect();
+    let pass_gen = cas.refresher.next_retired_probe_pass();
+    let mut all_keys: Vec<Arc<str>> = Vec::new();
+    for key in cas.not_found_retired_pack_keys() {
+        if pack_day_prefix(&key)
+            .is_some_and(|prefix| skip_prefixes.iter().any(|polled| polled == prefix))
+        {
+            // `read_unlisted_packs` just listed this pack's day prefix cleanly and did not observe
+            // `key`, establishing conclusive absence for this pass (review 790 #4713).
+            cas.refresher.clear_retired_probe_error(&key);
+            cas.refresher.record_retired_probe_absent(&key, pass_gen);
+        } else {
+            all_keys.push(key);
+        }
+    }
     if all_keys.is_empty() {
         known.retired_probe_after = None;
         known.retired_rr_first = false;
@@ -2707,7 +2749,10 @@ async fn reconcile_not_found_retired_packs(
         }
         match outcome {
             ProbeOutcome::Present => present.push((item.key, item.is_prio)),
-            ProbeOutcome::Absent => cas.refresher.clear_retired_probe_error(&item.key),
+            ProbeOutcome::Absent => {
+                cas.refresher.clear_retired_probe_error(&item.key);
+                cas.refresher.record_retired_probe_absent(&item.key, pass_gen);
+            }
             ProbeOutcome::Failed(err) => {
                 log::warn!("cladefsd: CAS: {err}: will retry");
                 cas.refresher.record_retired_probe_error(&item.key, err);
@@ -2731,9 +2776,26 @@ async fn reconcile_not_found_retired_packs(
     } else if rr_scheduled > 0 && rr_attempted == 0 {
         known.retired_rr_first = true;
     }
+    // Verify all positive `present` probes concurrently under one shared `total_deadline`
+    // (`.buffer_unordered(READS_AT_ONCE)`) so one stalled suffix never starves healthy restored
+    // packs in the same pass, and re-enqueue skipped keys ahead of attempted failures (review 790
+    // #4714). `key` is already masked in `retired_packs`, so capture `quarantine_gen()` directly
+    // without calling `quarantine_pack` (review 787 #4685).
+    let mut verifications = futures::stream::iter(present)
+        .map(|(key, is_prio)| async move {
+            if Instant::now() >= total_deadline {
+                return (key, is_prio, 0u64, None);
+            }
+            let q_gen = cas.quarantine_gen();
+            let res = read_table_stable_until(cas, &key, Some(total_deadline)).await;
+            (key, is_prio, q_gen, Some(res))
+        })
+        .buffer_unordered(READS_AT_ONCE);
     let mut learned = 0usize;
-    for (key, is_prio) in present {
-        if Instant::now() >= total_deadline {
+    let mut requeue_skipped: Vec<Arc<str>> = Vec::new();
+    let mut requeue_failed: Vec<Arc<str>> = Vec::new();
+    while let Some((key, is_prio, q_gen, res)) = verifications.next().await {
+        let Some(res) = res else {
             cas.refresher.record_retired_probe_error(
                 &key,
                 format!(
@@ -2741,14 +2803,10 @@ async fn reconcile_not_found_retired_packs(
                      budget"
                 ),
             );
-            requeue_prio.push(key);
+            requeue_skipped.push(key);
             continue;
-        }
-        // `key` is already masked in `retired_packs`, so capture `quarantine_gen()` directly
-        // without calling `quarantine_pack`: a verification timeout leaves `key` safely retired
-        // without stranding it in `conflict_quarantined_packs` (review 787 #4685).
-        let q_gen = cas.quarantine_gen();
-        match read_table_stable_until(cas, &key, Some(total_deadline)).await {
+        };
+        match res {
             Ok(StableTable::Present { table: actual, meta_hash: actual_meta_hash, .. }) => {
                 let actual_fp = table_fingerprint(&actual);
                 if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
@@ -2778,6 +2836,7 @@ async fn reconcile_not_found_retired_packs(
             Ok(StableTable::NotFound) => {
                 if cas.retire_pack_if_current(&key, q_gen) {
                     cas.refresher.clear_retired_probe_error(&key);
+                    cas.refresher.record_retired_probe_absent(&key, pass_gen);
                     cas.refresher.uncertify_pack(&key);
                     if let Some(day_prefix) = pack_day_prefix(&key) {
                         known.pack_day_digests.remove(day_prefix);
@@ -2814,11 +2873,15 @@ async fn reconcile_not_found_retired_packs(
                 );
                 cas.refresher.record_retired_probe_error(&key, err);
                 if is_prio {
-                    requeue_prio.push(key);
+                    requeue_failed.push(key);
                 }
             }
         }
     }
+    // Requeue skipped/unstarted keys before attempted-and-failed keys so a persistently slow
+    // pack cannot starve healthy keys across passes (review 790 #4714).
+    requeue_prio.extend(requeue_skipped);
+    requeue_prio.extend(requeue_failed);
     if !requeue_prio.is_empty() {
         cas.refresher.prioritize_retired_probes(requeue_prio);
     }
