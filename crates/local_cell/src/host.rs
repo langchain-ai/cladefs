@@ -938,6 +938,14 @@ pub async fn delete_host(
 /// [`DESCRIPTION`]'s, `.deleted` after it.
 pub(crate) const DELETED: &str = "store.deleted";
 
+/// Removes a directory (such as a staging directory that may have been opened as a [`HostDir`])
+/// and forgets its footprint and durability deferral on `host` so subsequent inode reuse never
+/// inherits a stale footprint entry (board 16199).
+pub fn remove_dir_all_on(host: &Host, path: &Path) -> std::io::Result<()> {
+    crate::deferral::forget_on(host, path);
+    crate::footprint::removing_io_on(host, path, || host_fs::remove_dir_all(path))
+}
+
 /// Removes the directory of the cell at `cell_dir` on `host`, unless it went already: whole, or so
 /// that removing it again finishes it (TASK-79.77, TASK-539.3).
 pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {

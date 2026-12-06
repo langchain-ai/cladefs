@@ -2150,17 +2150,20 @@ pub async fn add_generation(
     cell: CellId,
 ) -> Result<u32, Error> {
     let found = head::get(bucket, cell).await?.ok_or(Error::NoCell)?;
-    let mut generation = next_generation(&found.deks);
+    let mut generation = next_generation(cell, &found.deks)?;
     let mut dek = keys.new_dek(generation).await?;
     loop {
         let added = lifecycle::change(bucket, cell, Start::Read, |found| match found {
             None => Err(Error::NoCell),
-            Some(found) if next_generation(&found.deks) != generation => {
-                Ok(Step::Stop(Some(next_generation(&found.deks))))
-            }
-            Some(mut found) => {
-                found.deks.push(dek.clone());
-                Ok(Step::Write(found, None))
+            Some(found) => {
+                let expected = next_generation(cell, &found.deks)?;
+                if expected != generation {
+                    Ok(Step::Stop(Some(expected)))
+                } else {
+                    let mut found = found;
+                    found.deks.push(dek.clone());
+                    Ok(Step::Write(found, None))
+                }
             }
         })
         .await?;
@@ -2171,9 +2174,15 @@ pub async fn add_generation(
     }
 }
 
-/// The generation after the newest of `deks`.
-fn next_generation(deks: &[Dek]) -> u32 {
-    deks.iter().map(|dek| dek.generation + 1).max().unwrap_or(FIRST)
+/// The generation after the newest of `deks`, or a generation-exhausted error if `u32::MAX` has
+/// already been reached (board 16260, review 652 #4082).
+fn next_generation(cell: CellId, deks: &[Dek]) -> Result<u32, Error> {
+    match deks.iter().map(|dek| dek.generation).max() {
+        None => Ok(FIRST),
+        Some(max) => max.checked_add(1).ok_or_else(|| {
+            Error::Corrupt(format!("cell {cell}'s DEK generations exhausted at {max}"))
+        }),
+    }
 }
 
 /// Rotates `cell`'s KEK: a new generation of it, wrapped by its tenant's KEK, added to its head,
@@ -2190,7 +2199,9 @@ pub async fn rotate(
     let Some(newest) = old.newest() else {
         return Err(Error::Corrupt(format!("cell {cell} keeps no KEK, which a taken cell does")));
     };
-    let generation = newest + 1;
+    let generation = newest.checked_add(1).ok_or_else(|| {
+        Error::Corrupt(format!("cell {cell}'s KEK generations exhausted at {newest}"))
+    })?;
     let secret = Secret::random();
     // Every generation of the cell's KEK its DEKs may be under, unwrapped first: the update's
     // step, which may run again on what it finds, unwraps nothing.
@@ -4253,5 +4264,47 @@ mod tests {
             assert!(matches!(takings.entries.get(&(child, 1)), Some(TakingEntry::Done { .. })));
         }
         drop(child_secret);
+    }
+
+    /// Board 16260 (review 652 #4082): `add_generation` and `rotate` must return a defined
+    /// generation-exhausted error instead of overflowing when the cell head already holds
+    /// generation `u32::MAX`.
+    #[test]
+    fn dek_and_kek_rotation_return_exhausted_error_at_u32_max() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let kms = CachingKms::new(Arc::new(local));
+        let bucket = Direct(SimBucket::new());
+
+        block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
+        let (held, keys) = taken(&bucket, &kms, TEST_CELL, 5, None);
+        let max_dek = block_on(keys.new_dek(u32::MAX)).unwrap();
+        block_on(lifecycle::change(&bucket, TEST_CELL, Start::Read, |found| {
+            let mut found = found.ok_or(Error::NoCell)?;
+            found.deks.push(max_dek.clone());
+            Ok(Step::Write(found, ()))
+        }))
+        .unwrap();
+
+        let dek_err = block_on(add_generation(&bucket, &keys, TEST_CELL)).unwrap_err();
+        assert!(
+            matches!(dek_err, Error::Corrupt(ref msg) if msg.contains("DEK generations exhausted")),
+            "expected DEK exhaustion error, got {dek_err:?}"
+        );
+
+        let max_kek = Kek { generation: u32::MAX, wrapped: held.head.keks[0].wrapped.clone() };
+        block_on(lifecycle::change(&bucket, TEST_CELL, Start::Read, |found| {
+            let mut found = found.ok_or(Error::NoCell)?;
+            found.keks.push(max_kek.clone());
+            Ok(Step::Write(found, ()))
+        }))
+        .unwrap();
+
+        let kek_err = block_on(rotate(&bucket, &kms, TEST_CELL)).unwrap_err();
+        assert!(
+            matches!(kek_err, Error::Corrupt(ref msg) if msg.contains("KEK generations exhausted")),
+            "expected KEK exhaustion error, got {kek_err:?}"
+        );
     }
 }

@@ -602,14 +602,18 @@ pub(crate) async fn read(
         return Ok(stored.unpack(&digest.sha, &[]).ok().map(Arc::from));
     }
     let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
+    // Capture the CAS quarantine/replacement/retirement epoch BEFORE issuing the bucket read so
+    // delayed GET/HEAD responses cannot overwrite newer pack state while already-verified payload
+    // bytes can still be returned to the caller (board 16259, review 652 #4081).
+    let seen_gen = cas.quarantine_gen();
     let range = ByteRange::Bounded(stored.offset..end);
     let read = tokio::time::timeout(DEADLINE, cas.bucket.get_range(&remote.key, range)).await;
     let bytes = match read {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => {
             log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
-            cas.retire_pack(&remote.key);
-            cas.retire(&digest.sha, remote);
+            let _ =
+                cas.retire_pack_and_coord_if_current(&remote.key, &digest.sha, remote, seen_gen);
             return Ok(None);
         }
         Ok(Err(err)) => {
@@ -622,8 +626,12 @@ pub(crate) async fn read(
                         "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
                         remote.key
                     );
-                    cas.retire_pack(&remote.key);
-                    cas.retire(&digest.sha, remote);
+                    let _ = cas.retire_pack_and_coord_if_current(
+                        &remote.key,
+                        &digest.sha,
+                        remote,
+                        seen_gen,
+                    );
                     return Ok(None);
                 }
                 Ok(Ok(meta)) if end > meta.size => {
@@ -634,7 +642,7 @@ pub(crate) async fn read(
                         end,
                         meta.size
                     );
-                    cas.retire(&digest.sha, remote);
+                    let _ = cas.retire_if_current(&digest.sha, remote, seen_gen);
                     return Ok(None);
                 }
                 _ => {
@@ -657,7 +665,7 @@ pub(crate) async fn read(
         Ok(blob) => {
             bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
-            cas.confirm_remote(digest.sha, remote.clone());
+            let _ = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
             Ok(Some(blob.into()))
         }
         Err(err) => {
@@ -668,7 +676,7 @@ pub(crate) async fn read(
                 format::hex(&digest.sha),
                 remote.key
             );
-            cas.retire(&digest.sha, remote);
+            let _ = cas.retire_if_current(&digest.sha, remote, seen_gen);
             Ok(None)
         }
     }

@@ -7115,6 +7115,219 @@ async fn conflicting_manifest_resolved_quarantine_and_concurrent_retire_are_fenc
     assert_eq!(node.get(&blob_orig).await.as_deref(), Ok(&blob_orig[..]));
 }
 
+/// Board 16272 (review 669 #4204): when a verified `RejectAll` replacement pack restores a blob
+/// previously marked `RetireReason::Replaced` (e.g., after an intermediate `Exact` replacement
+/// omitted it), both `replace_pack_entries_if_current` and `confirm_reconciled_pack_if_current`
+/// must clear `RetireReason::Replaced` so `lookup_evicted` Phase 2 (`is_retired_pack_direct`) can
+/// read the restored blob, while keeping `RetireReason::PayloadCorrupt` retired and keeping
+/// unverified metadata blocked under `RejectAll`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reject_all_verified_restore_clears_replaced_not_payload_corrupt() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "reject-all-restore",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    node.cas.indexed().await;
+    let today = format::date(cluster.raw.now());
+
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004204.pack"));
+    let blob_a = noise(0x4204, 256);
+    let blob_c = noise(0x4205, 256);
+    let blob_b = noise(0x4206, 256);
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let rec_c = format::Record::of(format::sha256(&blob_c), &blob_c, 0);
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let enc_a = rec_a.encode();
+    let enc_c = rec_c.encode();
+    let stored_a = rec_a.stored_at(0);
+    let stored_c = rec_c.stored_at(enc_a.len() as u64);
+    let remote_a = Remote { key: Arc::clone(&key), stored: stored_a };
+    let remote_c = Remote { key: Arc::clone(&key), stored: stored_c };
+
+    // 1. Index A and C at `key`, retire C for payload corruption, then install an `Exact`
+    //    replacement holding only B so A gets `RetireReason::Replaced`.
+    node.cas.learn_remote(rec_a.sha, remote_a.clone());
+    node.cas.learn_remote(rec_c.sha, remote_c.clone());
+    node.cas.retire(&rec_c.sha, &remote_c);
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let q_b = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key, &table_b, q_b));
+    assert!(
+        node.cas.is_retired_pack_direct(&rec_a.sha, &remote_a),
+        "Exact replacement omitting A must mark A as Replaced"
+    );
+    assert!(
+        node.cas.is_retired_pack_direct(&rec_c.sha, &remote_c),
+        "PayloadCorrupt C must remain retired"
+    );
+
+    // 2. Restore a verified >RETIRED_LIMIT (`RejectAll`) live pack containing A and C at their
+    //    original coordinates plus 65,535 non-overlapping filler entries.
+    let base_off = (enc_a.len() + enc_c.len()) as u64;
+    let stride = format::HEADER + 1;
+    let mut entries = Vec::with_capacity(65_537);
+    entries.push((rec_a.sha, stored_a));
+    entries.push((rec_c.sha, stored_c));
+    for i in 0u64..65_535 {
+        let mut sha = [0u8; 32];
+        sha[..8].copy_from_slice(&i.to_le_bytes());
+        sha[8] = 0x7a;
+        entries.push((
+            sha,
+            format::Stored {
+                offset: base_off + i * stride + format::HEADER,
+                len: 1,
+                raw_len: 1,
+                encoding: format::Encoding::Raw,
+                crc: 0,
+            },
+        ));
+    }
+    let huge_table = Table { entries };
+    let mut pack_bytes = Vec::with_capacity((base_off + 65_535 * stride) as usize + 4_000_000);
+    pack_bytes.extend_from_slice(&enc_a);
+    pack_bytes.extend_from_slice(&enc_c);
+    pack_bytes.resize((base_off + 65_535 * stride) as usize, 0);
+    let table_off = pack_bytes.len() as u64;
+    pack_bytes.extend_from_slice(&huge_table.encode(table_off));
+    cluster.raw.put(&key, pack_bytes.into(), PutMode::Overwrite).await.unwrap();
+
+    let q_huge = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key, &huge_table, q_huge));
+    assert!(
+        !node.cas.is_retired_pack_direct(&rec_a.sha, &remote_a),
+        "verified RejectAll restore must clear RetireReason::Replaced for A"
+    );
+    assert!(
+        node.cas.is_retired_pack_direct(&rec_c.sha, &remote_c),
+        "verified RejectAll restore must preserve RetireReason::PayloadCorrupt for C"
+    );
+    assert!(
+        node.cas.is_retired(&rec_a.sha, &remote_a),
+        "RejectAll must still block unverified metadata for A"
+    );
+    assert_eq!(
+        node.get(&blob_a).await.as_deref(),
+        Ok(&blob_a[..]),
+        "GetBlob must recover restored A via live suffix lookup under RejectAll"
+    );
+
+    // 3. Also verify `confirm_reconciled_pack_if_current` on an already-`RejectAll` pack clears
+    //    `Replaced` retirements while preserving `PayloadCorrupt`.
+    let q_small = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key, &table_b, q_small));
+    // Re-index A under an Exact table first so replacing with B marks A `Replaced` again, then
+    // transition to RejectAll via an unverified manifest replacement (which keeps `Replaced`), and
+    // finally confirm the live table via `confirm_reconciled_pack_if_current`.
+    let q_restore_small = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(
+        &key,
+        &Table { entries: vec![(rec_a.sha, stored_a)] },
+        q_restore_small,
+    ));
+    let q_omit = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key, &table_b, q_omit));
+    assert!(node.cas.is_retired_pack_direct(&rec_a.sha, &remote_a));
+    // Unverified (`live_pack_verified = false`) huge replacement installs RejectAll without
+    // clearing A's `Replaced` retirement.
+    node.cas.replace_pack_entries(&key, &huge_table);
+    assert!(
+        node.cas.is_retired_pack_direct(&rec_a.sha, &remote_a),
+        "unverified RejectAll replacement must NOT clear Replaced retirement"
+    );
+    let q_confirm = node.cas.quarantine_gen();
+    assert!(node.cas.confirm_reconciled_pack_if_current(&key, &huge_table, q_confirm));
+    assert!(
+        !node.cas.is_retired_pack_direct(&rec_a.sha, &remote_a),
+        "confirm_reconciled_pack_if_current on RejectAll must clear Replaced retirement"
+    );
+    assert!(
+        node.cas.is_retired_pack_direct(&rec_c.sha, &remote_c),
+        "confirm_reconciled_pack_if_current on RejectAll must preserve PayloadCorrupt"
+    );
+}
+
+/// Board 16259 (review 652 #4081): ordinary range GET metadata updates (`confirm_remote_if_current`,
+/// `retire_pack_and_coord_if_current`, `retire_if_current`) are generation-fenced so delayed GETs
+/// cannot clear a newer pack retirement or retire a newer verified replacement, and a single-blob
+/// GET never unmasks a whole-pack retirement in `retired_packs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_bucket_reads_are_generation_fenced() {
+    let cluster = Cluster::new();
+    let node = cluster.node(
+        "range-get-fenced",
+        Settings { flush: NEVER, manifest_every: NEVER, memory_bytes: 0, ..settings() },
+        false,
+    );
+    node.cas.indexed().await;
+    let today = format::date(cluster.raw.now());
+
+    // 1. Delayed successful GET after pack retirement must NOT clear `retired_packs` or re-index.
+    let key1: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004081.pack"));
+    let blob1 = noise(0x4081, 256);
+    let rec1 = format::Record::of(format::sha256(&blob1), &blob1, 0);
+    let remote1 = Remote { key: Arc::clone(&key1), stored: rec1.stored_at(0) };
+    node.cas.learn_remote(rec1.sha, remote1.clone());
+
+    let gen_before_retire = node.cas.quarantine_gen();
+    node.cas.retire_pack(&key1);
+    assert!(
+        !node.cas.confirm_remote_if_current(rec1.sha, remote1.clone(), gen_before_retire),
+        "delayed GET from before pack retirement must not clear retired_packs"
+    );
+    // Even a fresh single-blob GET must NOT clear a whole-pack retirement (which masks siblings).
+    let gen_after_retire = node.cas.quarantine_gen();
+    assert!(
+        !node.cas.confirm_remote_if_current(rec1.sha, remote1.clone(), gen_after_retire),
+        "single-blob GET must never unmask a whole-pack retirement in retired_packs"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob1)], false).await.unwrap(),
+        vec![digest(&blob1)],
+        "retired pack blob must stay missing after fenced confirm_remote_if_current"
+    );
+
+    // 2. Delayed 404 or corrupt GET from before a verified replacement must NOT retire the new
+    //    replacement pack or mark its coordinate PayloadCorrupt.
+    let key2: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004082.pack"));
+    let blob2 = noise(0x4082, 256);
+    let rec2 = format::Record::of(format::sha256(&blob2), &blob2, 0);
+    let remote2 = Remote { key: Arc::clone(&key2), stored: rec2.stored_at(0) };
+    let table2 = Table { entries: vec![(rec2.sha, rec2.stored_at(0))] };
+
+    let gen_before_replace = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key2, &table2, gen_before_replace));
+    assert!(
+        !node.cas.retire_pack_and_coord_if_current(&key2, &rec2.sha, &remote2, gen_before_replace),
+        "delayed 404 must not retire a replacement pack verified after the GET started"
+    );
+    assert!(
+        !node.cas.retire_if_current(&rec2.sha, &remote2, gen_before_replace),
+        "delayed corrupt read must not retire a coordinate verified after the GET started"
+    );
+    assert!(
+        node.cas.find_missing(&[digest(&blob2)], false).await.unwrap().is_empty(),
+        "replacement blob must stay indexed after stale 404/corrupt retirements are rejected"
+    );
+
+    // 3. Current-generation retirements succeed and advance the epoch so earlier GETs are fenced.
+    let gen_current = node.cas.quarantine_gen();
+    assert!(node.cas.retire_if_current(&rec2.sha, &remote2, gen_current));
+    assert!(
+        !node.cas.confirm_remote_if_current(rec2.sha, remote2.clone(), gen_current),
+        "confirm_remote_if_current from before retire_if_current must be rejected"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob2)], false).await.unwrap(),
+        vec![digest(&blob2)],
+    );
+}
+
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
 /// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
 /// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.

@@ -100,6 +100,7 @@ impl Footprint {
                 reserve: Reserve::BUCKET,
                 unflushed: 0,
                 checkpoint: 0,
+                forgotten: false,
             }),
             opened: Mutex::default(),
             replacing: Mutex::new(()),
@@ -248,9 +249,17 @@ impl Footprint {
         self.counting(|tally| tally.reframe(bytes, unframed));
     }
 
+    /// Whether any opening of this footprint's directory is currently alive.
+    fn has_openings(&self) -> bool {
+        self.opened.lock().unwrap().openings > 0
+    }
+
     /// Counts it in `allotment`'s, in place of the one it was in.
     fn allot(&self, allotment: &Arc<Allotment>) {
         let mut charging = self.charging.lock().unwrap();
+        if charging.forgotten {
+            return;
+        }
         if let Some(was) = charging.allotment.take() {
             moved(&self.tally, &was.tally, false);
             moved(&self.tally, &was.total.tally, false);
@@ -514,6 +523,7 @@ impl Footprint {
         // the allotment and global total before detaching `charging.allotment`, so a Pledge
         // outliving `forget()` can never permanently leak tenant or global quota (board 15063).
         let mut charging = self.charging.lock().unwrap();
+        charging.forgotten = true;
         charging.unflushed = 0;
         charging.checkpoint = 0;
         self.counted(&charging, |_| {});
@@ -709,6 +719,9 @@ struct Charging {
     /// What an ephemeral cell's next local checkpoint rewrite may add transiently while both old
     /// and new `local-checkpoint` files exist on disk ([`Footprint::set_checkpoint`], board 14993).
     checkpoint: u64,
+    /// Set by [`Footprint::forget`] under `charging` so concurrent [`Footprint::allot`] calls
+    /// never attach a forgotten footprint back onto an allotment (board 16199).
+    forgotten: bool,
 }
 
 /// What a cell's own work, never refused, may still add to its directory for what its guest wrote
@@ -998,13 +1011,15 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
             continue;
         }
         let id = dir_id(&path)?;
+        let canonical = host_fs::canonicalize(&path)?;
         let counted = host
             .footprints
             .ledger
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|ledger| ledger.contains_key(&id));
+            .and_then(|ledger| ledger.get(&id))
+            .is_some_and(|fp| fp.path() == Some(canonical.as_path()) || fp.has_openings());
         if !counted {
             drop(crate::HostDir::new_on(host, &path)?);
         }
@@ -1411,12 +1426,23 @@ pub(crate) fn of_host_on(
     disk: &Arc<HostDisk>,
 ) -> io::Result<Arc<Footprint>> {
     let id = dir_id(path)?;
+    let canonical = host_fs::canonicalize(path)?;
     let mut ledger = host.footprints.ledger.lock().unwrap();
     let footprints = ledger.get_or_insert_with(HashMap::new);
-    if let Some(footprint) = footprints.get(&id) {
-        return Ok(footprint.clone());
+    if let Some(existing) = footprints.get(&id) {
+        // Reuse the ledger entry only if it matches this canonical path or still has live openings
+        // (an open `DiskDir` holds a directory fd preventing POSIX inode reuse). If a closed
+        // directory was removed around `removing_on` and its `(dev, ino)` was reused at another
+        // path (or it was renamed while closed), forget the stale entry so the new directory
+        // starts clean and is allotted under its own path (board 16199).
+        if existing.path() == Some(canonical.as_path()) || existing.has_openings() {
+            return Ok(existing.clone());
+        }
+        if let Some(stale) = footprints.remove(&id) {
+            stale.forget();
+        }
     }
-    let footprint = Footprint::new(Some(host_fs::canonicalize(path)?), Some(disk.clone()));
+    let footprint = Footprint::new(Some(canonical), Some(disk.clone()));
     // An ephemeral cell, closed, counted before any opening says its rule, as a daemon starting
     // counts the cells of a tenant's directory: as its description says it is, of the options'
     // default flushes (board 14868). One with no description yet, being made, or unreadable,
@@ -1430,6 +1456,29 @@ pub(crate) fn of_host_on(
     drop(ledger);
     allot_nearest_on(host, &footprint);
     Ok(footprint)
+}
+
+/// [`removing_on`] for `io::Result`-returning directory removals (such as
+/// [`crate::remove_dir_all_on`], board 16199).
+pub(crate) fn removing_io_on<T>(
+    host: &crate::Host,
+    path: &Path,
+    forgotten: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let id = match dir_id(path) {
+        Ok(id) => Some(id),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let removed = forgotten();
+    if removed.is_ok() {
+        let mut ledger = host.footprints.ledger.lock().unwrap();
+        let footprint = id.and_then(|id| ledger.as_mut().and_then(|ledger| ledger.remove(&id)));
+        if let Some(footprint) = footprint {
+            footprint.forget();
+        }
+    }
+    removed
 }
 
 /// Forgets the footprint of the cell whose directory is at `path` on `host`, if it was counted:
@@ -2215,5 +2264,82 @@ mod tests {
         taken_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         taker.join().unwrap();
         assert_eq!(fp.bytes(), 3 * GRANULE);
+    }
+
+    /// Board 16199: `remove_dir_all_on` forgets a removed directory's footprint from `Host`'s
+    /// ledger, and `of_host_on` / `allotment_on` discard stale closed ledger entries when a
+    /// removed directory's `(dev, ino)` is reused at a new path so the new directory starts empty.
+    #[test]
+    fn reused_directory_inode_starts_with_empty_footprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = Arc::new(crate::Host::new());
+        let tenant_a = temp.path().join("tenant-a");
+        let tenant_b = temp.path().join("tenant-b");
+        let staged = tenant_a.join(".staging-old");
+        let cell_new = tenant_b.join("cell-new");
+        host_fs::create_dir_all(&staged).unwrap();
+        host_fs::create_dir_all(&tenant_b).unwrap();
+
+        let allot_a = allotment_on(&host, &tenant_a).unwrap();
+        let allot_b = allotment_on(&host, &tenant_b).unwrap();
+
+        // 1. Removing a HostDir directory via `remove_dir_all_on` forgets its footprint and
+        //    discharges both the allotment and disk totals.
+        {
+            let dir = HostDir::new_on(&host, &staged).unwrap();
+            let f = dir.create("payload", false).unwrap();
+            f.write_at(&vec![0xAB; 2 * GRANULE as usize], 0).unwrap();
+            assert_eq!(dir.footprint().bytes(), 2 * GRANULE);
+            assert_eq!(allot_a.bytes(), 2 * GRANULE);
+        }
+        crate::remove_dir_all_on(&host, &staged).unwrap();
+        assert_eq!(allot_a.bytes(), 0, "remove_dir_all_on must discharge allotment bytes");
+
+        // 2. Simulate an out-of-band removal (bypassing `removing_on`) followed by OS inode reuse
+        //    at a brand-new cell directory path: seed `host.footprints.ledger` with a closed
+        //    stale footprint under `cell_new`'s `(dev, ino)` pointing at the dead path.
+        host_fs::create_dir_all(&cell_new).unwrap();
+        let reused_id = dir_id(&cell_new).unwrap();
+        let dead_path = tenant_a.join(".staging-dead");
+        host_fs::create_dir_all(&dead_path).unwrap();
+        let stale_fp = {
+            let dir = HostDir::new_on(&host, &dead_path).unwrap();
+            let f = dir.create("store", false).unwrap();
+            f.write_at(&vec![0xCD; 3 * GRANULE as usize], 0).unwrap();
+            assert_eq!(allot_a.bytes(), 3 * GRANULE);
+            dir.footprint().clone()
+        };
+        // Remove `dead_path` bypassing `removing_on`, and re-key its stale ledger entry under
+        // `reused_id` to simulate deterministic kernel inode reuse at `cell_new`.
+        let dead_id = dir_id(&dead_path).unwrap();
+        host_fs::remove_dir_all(&dead_path).unwrap();
+        {
+            let mut ledger = host.footprints.ledger.lock().unwrap();
+            let map = ledger.as_mut().unwrap();
+            let entry = map.remove(&dead_id).unwrap();
+            assert!(Arc::ptr_eq(&entry, &stale_fp));
+            map.insert(reused_id, entry);
+        }
+
+        // Opening `cell_new` must discard the stale footprint (discharging `allot_a`) and give
+        // `cell_new` a fresh empty footprint allotted to `allot_b`.
+        let new_dir = HostDir::new_on(&host, &cell_new).unwrap();
+        assert_eq!(
+            stale_fp.bytes(),
+            0,
+            "stale footprint must be forgotten when inode is reused at a new path"
+        );
+        assert_eq!(allot_a.bytes(), 0, "old allotment must be discharged on inode reuse");
+        assert_eq!(new_dir.footprint().bytes(), 0, "new cell directory footprint must start empty");
+        assert_eq!(
+            new_dir.footprint().path(),
+            Some(host_fs::canonicalize(&cell_new).unwrap().as_path())
+        );
+        // Naming the same file as the old directory must not trip `named twice`.
+        let f = new_dir.create("store", false).unwrap();
+        f.write_at(&vec![0xEF; GRANULE as usize], 0).unwrap();
+        assert_eq!(new_dir.footprint().bytes(), GRANULE);
+        assert_eq!(allot_b.bytes(), GRANULE);
+        assert_eq!(allot_a.bytes(), 0);
     }
 }

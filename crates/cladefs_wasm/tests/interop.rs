@@ -1113,4 +1113,60 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         .is_ok(),
         "appending generation 4 after [3, 1] must be allowed"
     );
+
+    // 11. Board 16260 (review 652 #4082): refuse jumping straight to `u32::MAX` (or creating an
+    //     initial head at `u32::MAX`) and refuse adding another DEK/KEK once `u32::MAX` is stored.
+    let mut jump_max_dek = next_base();
+    jump_max_dek.deks.push(Dek {
+        generation: u32::MAX,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&prev_raw),
+            &encode(&jump_max_dek),
+        )
+        .is_err(),
+        "jumping DEK generation directly to u32::MAX must be refused"
+    );
+    let mut create_max_dek = prev.clone();
+    create_max_dek.epoch = 0;
+    create_max_dek.swaps = 0;
+    create_max_dek.end = 0;
+    create_max_dek.runs.clear();
+    create_max_dek.made = Made::Root;
+    create_max_dek.inherited.clear();
+    create_max_dek.deks[0].generation = u32::MAX;
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&create_max_dek),)
+            .is_err(),
+        "initial head creation with DEK generation u32::MAX must be refused"
+    );
+    let mut exhausted_prev = prev.clone();
+    exhausted_prev.deks.push(Dek {
+        generation: u32::MAX,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    let exhausted_prev_raw = encode(&exhausted_prev);
+    let mut after_exhausted = exhausted_prev.clone();
+    after_exhausted.swaps += 1;
+    after_exhausted.deks.push(Dek {
+        generation: u32::MAX,
+        kek: prev.keks[0].generation,
+        wrapped: prev.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            Some(&exhausted_prev_raw),
+            &encode(&after_exhausted),
+        )
+        .is_err(),
+        "adding any DEK after u32::MAX must be refused"
+    );
 }

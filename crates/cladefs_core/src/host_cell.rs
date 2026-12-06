@@ -3100,7 +3100,7 @@ mod tests {
         let head_v3 = seed.get(&layout::head(disk_cell)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(head_v3.bytes[..4].try_into().unwrap()),
-            layout::FORMAT.current,
+            layout::FORMAT_STORAGE_V3,
             "storage=3 must write v37 bucket Head"
         );
         assert_eq!(
@@ -3333,9 +3333,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let host = crate::Host::new();
         crate::bucket::set_kms_on(&host, Arc::new(extent_keys::testing::KnownKms)).unwrap();
-        // Host home ratchet remains at CURRENT_STORAGE (4) throughout the test so we prove foreign
+        // Host home ratchet remains at CURRENT_STORAGE throughout the test so we prove foreign
         // storage-3 buckets never inherit the host's home ratchet (#2884).
-        assert_eq!(host.bucket_host().ratchet().storage(), STORAGE_BLOCK_DEVICE_JOURNAL);
+        assert_eq!(host.bucket_host().ratchet().storage(), formats::gates::CURRENT_STORAGE);
         let keeping = keeping_on(&host).unwrap();
 
         let v3_gates = formats::Gates {
@@ -3362,11 +3362,11 @@ mod tests {
             .create_ephemeral_kind(&eph_path, MIB, 7, cell::Kind::Disk)
             .await
             .unwrap();
-        assert_eq!(host.bucket_host().ratchet().storage(), STORAGE_BLOCK_DEVICE_JOURNAL);
+        assert_eq!(host.bucket_host().ratchet().storage(), formats::gates::CURRENT_STORAGE);
         assert_eq!(
             eph_cell.storage_version(),
             STORAGE_DISK_KIND,
-            "new ephemeral disk in storage-3 bucket must report storage 3, not host home 4"
+            "new ephemeral disk in storage-3 bucket must report storage 3, not host home ratchet"
         );
         eph_cell.close().await;
 

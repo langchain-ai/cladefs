@@ -720,16 +720,22 @@ pub fn validate_head_transition(
                     ));
                 }
             };
-            // Enforce unique KEK and DEK generations and valid KEK references on head creation
-            // (board 16167, review 652 #4078/#4083).
+            // Enforce unique, non-zero, non-exhausted KEK and DEK generations and valid KEK
+            // references on head creation (board 16167, board 16260, review 652 #4078/#4082/#4083).
             let mut seen_kek_gens = BTreeSet::new();
             for kek in &next.keks {
+                if kek.generation == 0 || kek.generation == u32::MAX {
+                    return Err(Error::Corrupt("initial cell KEK generation out of range".into()));
+                }
                 if !seen_kek_gens.insert(kek.generation) {
                     return Err(Error::Corrupt("duplicate cell KEK generation in head".into()));
                 }
             }
             let mut seen_dek_gens = BTreeSet::new();
             for dek in &next.deks {
+                if dek.generation == 0 || dek.generation == u32::MAX {
+                    return Err(Error::Corrupt("initial cell DEK generation out of range".into()));
+                }
                 if !seen_dek_gens.insert(dek.generation) {
                     return Err(Error::Corrupt("duplicate cell DEK generation in head".into()));
                 }
@@ -881,8 +887,10 @@ pub fn validate_head_transition(
             let prev_keks: BTreeSet<&[u8]> =
                 prev.keks.iter().map(|k| k.wrapped.0.as_slice()).collect();
             if !next.shredded {
-                // Require unique KEK generations so a prepended/appended duplicate generation can
-                // never shadow an existing generation-to-KEK mapping (review 652 #4078).
+                // Require unique KEK generations and sequential increments for newly added KEKs
+                // so a prepended/appended duplicate generation can never shadow an existing
+                // mapping and a client cannot jump to `u32::MAX` to exhaust rotation (review 652
+                // #4078, board 16260 / #4082).
                 let mut seen_kek_gens = BTreeSet::new();
                 for nk in &next.keks {
                     if !seen_kek_gens.insert(nk.generation) {
@@ -896,6 +904,22 @@ pub fn validate_head_transition(
                         ));
                     }
                 }
+                let mut max_kek_gen = prev.keks.iter().map(|k| k.generation).max().unwrap_or(0);
+                for nk in &next.keks {
+                    if prev.keks.iter().any(|pk| pk == nk) {
+                        continue;
+                    }
+                    let expected = max_kek_gen
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Corrupt("cell KEK generations exhausted".into()))?;
+                    if nk.generation != expected {
+                        return Err(Error::Corrupt(
+                            "added cell KEK generation must be the next sequential generation"
+                                .into(),
+                        ));
+                    }
+                    max_kek_gen = nk.generation;
+                }
             }
             if !next.shredded && !is_fork_abandon {
                 if !next.deks.starts_with(&prev.deks) {
@@ -904,12 +928,18 @@ pub fn validate_head_transition(
                     ));
                 }
                 // Compare against the maximum across ALL previously stored DEKs (not only `.last()`)
-                // so unordered legacy heads cannot accept duplicate generations (review 652 #4083).
+                // and require sequential `max + 1` increments so unordered legacy heads cannot
+                // accept duplicates and a client cannot jump to `u32::MAX` to exhaust native
+                // rotation (review 652 #4083, board 16260 / #4082).
                 let mut max_dek_gen = prev.deks.iter().map(|d| d.generation).max().unwrap_or(0);
                 for dek in &next.deks[prev.deks.len()..] {
-                    if dek.generation <= max_dek_gen {
+                    let expected = max_dek_gen
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Corrupt("cell DEK generations exhausted".into()))?;
+                    if dek.generation != expected {
                         return Err(Error::Corrupt(
-                            "added cell DEK generation must strictly increase".into(),
+                            "added cell DEK generation must be the next sequential generation"
+                                .into(),
                         ));
                     }
                     if !next.keks.iter().any(|k| k.generation == dek.kek) {

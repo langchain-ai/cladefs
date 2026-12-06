@@ -1571,6 +1571,12 @@ impl Cas {
                 )
             } else if replaced_reject_all {
                 pending.remove(pack_key.as_ref());
+                Self::clear_replaced_retirements_locked(
+                    pack_key,
+                    &table.entries,
+                    &mut index,
+                    &mut retired,
+                );
                 true
             } else {
                 pending.remove(pack_key.as_ref());
@@ -1909,8 +1915,41 @@ impl Cas {
                     self.uploads.confirm_output(&sha, &remote);
                 }
             }
+        } else if live_pack_verified {
+            // A generation-checked verified `RejectAll` table cannot populate `index` (keeping
+            // unverified metadata blocked), but must clear earlier `RetireReason::Replaced`
+            // entries for coordinates restored in the live pack so `lookup_evicted` Phase 2
+            // (`is_retired_pack_direct`) can recover them while preserving `PayloadCorrupt`
+            // (board 16272, review 669 #4204).
+            Self::clear_replaced_retirements_locked(pack_key, &replacement.entries, index, retired);
         }
         installed_exact
+    }
+
+    /// Clears `RetireReason::Replaced` markers in `retired` and `index` for coordinates verified
+    /// present in a live `RejectAll` pack table, while never clearing `RetireReason::PayloadCorrupt`
+    /// or indexing coordinates into `entry.remote` (board 16272, review 669 #4204).
+    fn clear_replaced_retirements_locked(
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        index: &mut Bounded<Sha, Entry>,
+        retired: &mut Bounded<(Sha, Remote), RetireReason>,
+    ) {
+        for &(sha, stored) in entries {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::PayloadCorrupt) {
+                continue;
+            }
+            if let Some(entry) = index.map.peek_mut(&sha) {
+                if entry.is_retired_corrupt(&remote) {
+                    continue;
+                }
+                entry.clear_replaced_retirement(&remote);
+            }
+            if retired.peek(&(sha, remote.clone())) == Some(&RetireReason::Replaced) {
+                retired.remove(&(sha, remote));
+            }
+        }
     }
 
     pub(crate) fn forget_local_pack(&self, pack: &Arc<store::Pack>) {
@@ -2037,9 +2076,127 @@ impl Cas {
         });
     }
 
+    /// Generation-checked variant of [`Self::confirm_remote`] for ordinary bucket range GETs
+    /// (board 16259, review 652 #4081): refuses to mutate metadata if `remote.key` is currently
+    /// conflict-quarantined, if any quarantine/replacement/retirement advanced
+    /// `conflict_quarantined_packs.next_gen` past `seen_gen`, or if `remote.key` is already
+    /// whole-pack retired in `retired_packs` (a single-blob GET must never unmask stale sibling
+    /// entries). Returns whether metadata was updated; callers may still return already-verified
+    /// payload bytes to the requesting reader.
+    pub(crate) fn confirm_remote_if_current(
+        &self,
+        sha: Sha,
+        remote: Remote,
+        seen_gen: u64,
+    ) -> bool {
+        let digest = Digest { sha, size: remote.stored.raw_len };
+        let committed = {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if quarantined.keys.contains_key(remote.key.as_ref())
+                || quarantined.next_gen > seen_gen
+                || retired_packs.peek(&remote.key).is_some()
+                || replaced.rejects(sha, &remote)
+                || pending_reconcile.contains(&remote.key)
+            {
+                false
+            } else {
+                retired.remove(&(sha, remote.clone()));
+                index.update(sha, |entry| {
+                    if entry.is_retired_coord(&remote) {
+                        entry.retired = None;
+                    }
+                    entry.size = remote.stored.raw_len;
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                });
+                self.uploads.confirm_output(&sha, &remote);
+                true
+            }
+        };
+        if committed {
+            self.refresher.note_bucket_digest(digest);
+            self.refresher.capture_discovered(digest, &remote);
+        }
+        committed
+    }
+
+    /// Generation-checked whole-pack + coordinate retirement for ordinary bucket range GET 404s
+    /// (board 16259, review 652 #4081): refuses to retire a newer replacement or actively
+    /// quarantined pack if `conflict_quarantined_packs.next_gen` advanced past `seen_gen`, and
+    /// advances `next_gen` on commit so older in-flight GETs cannot undo the retirement.
+    pub(crate) fn retire_pack_and_coord_if_current(
+        &self,
+        pack_key: &Arc<str>,
+        sha: &Sha,
+        remote: &Remote,
+        seen_gen: u64,
+    ) -> bool {
+        bucket_cell::buggify::probe("cas_retire_pack");
+        let mut index = self.index.lock().unwrap();
+        let mut retired = self.retired.lock().unwrap();
+        let mut retired_packs = self.retired_packs.lock().unwrap();
+        let mut replaced_packs = self.replaced_packs.lock().unwrap();
+        let mut pending = self.pending_reconcile_packs.lock().unwrap();
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.keys.contains_key(pack_key.as_ref()) || quarantined.next_gen > seen_gen {
+            return false;
+        }
+        if let Some(entry) = index.map.peek_mut(sha) {
+            if entry.remote.as_ref() == Some(remote) {
+                entry.remote = None;
+            }
+            if entry.hinted.as_ref() == Some(remote) {
+                entry.hinted = None;
+            }
+            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
+        }
+        retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
+        retired_packs.insert(Arc::clone(pack_key), ());
+        replaced_packs.remove(pack_key);
+        pending.remove(pack_key.as_ref());
+        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        self.uploads.retire_pack(pack_key);
+        self.uploads.retire(sha, remote);
+        true
+    }
+
+    /// Generation-checked per-coordinate payload retirement for ordinary bucket range GET 416 /
+    /// corruption failures (board 16259, review 652 #4081): refuses to mark a coordinate corrupt
+    /// if `remote.key` is quarantined or superseded after `seen_gen`, and advances `next_gen` on
+    /// commit so delayed earlier GETs cannot resurrect the retired coordinate.
+    pub(crate) fn retire_if_current(&self, sha: &Sha, remote: &Remote, seen_gen: u64) -> bool {
+        let mut index = self.index.lock().unwrap();
+        let mut retired = self.retired.lock().unwrap();
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        if quarantined.keys.contains_key(remote.key.as_ref()) || quarantined.next_gen > seen_gen {
+            return false;
+        }
+        if let Some(entry) = index.map.peek_mut(sha) {
+            if entry.remote.as_ref() == Some(remote) {
+                entry.remote = None;
+            }
+            if entry.hinted.as_ref() == Some(remote) {
+                entry.hinted = None;
+            }
+            entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
+        }
+        retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
+        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        self.uploads.retire(sha, remote);
+        true
+    }
+
     /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
     /// (review 501 finding 3162); noted so in both `index` and `retired` so that eviction cannot
     /// resurrect it from old manifests (review 509 finding 3224, review 562 #3607).
+    #[cfg(test)]
     pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
         let mut index = self.index.lock().unwrap();
         if let Some(entry) = index.map.peek_mut(sha) {
@@ -2052,9 +2209,12 @@ impl Cas {
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
         }
         self.retired.lock().unwrap().insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
+        let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
         // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
         // waiting / in-flight action admissions happen atomically under strict
-        // `index` -> `retired` -> `progress` lock order (review 527 finding 3395, board 15996).
+        // `index` -> `retired` -> `conflict_quarantined_packs` -> `progress` lock order (review
+        // 527 finding 3395, board 15996, board 16259).
         self.uploads.retire(sha, remote);
     }
 

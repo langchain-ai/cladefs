@@ -122,7 +122,8 @@ pub(super) async fn boot_embedded(
         })
         .map_err(anyhow::Error::msg)?,
     );
-    let (reaped, pending_owned) = local_cell::upload::blocking(|| pool.reap_staging_with_pending());
+    let (reaped, pending_owned) =
+        local_cell::upload::blocking(|| pool.reap_staging_with_pending(daemon.host.local()));
     let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
     if reaped + retired > 0 {
         log::info!(

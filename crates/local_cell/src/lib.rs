@@ -253,9 +253,10 @@ pub use host::{
     left_unmade_with_ownership_on, local_removed_despite_error, made_host_on,
     mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, mark_unmade_owned_on,
     place, place_host_on, preserve_created_unmade_with_store_on, promote_host_dir_on,
-    read_promote_prepared_token_on, remove_cell_dir_on, remove_empty_cell_dir_on,
-    remove_local_checkpoint_host, remove_unmade_local_only_force_on, remove_unmade_local_only_on,
-    remove_verified_unmade_dir_on, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
+    read_promote_prepared_token_on, remove_cell_dir_on, remove_dir_all_on,
+    remove_empty_cell_dir_on, remove_local_checkpoint_host, remove_unmade_local_only_force_on,
+    remove_unmade_local_only_on, remove_verified_unmade_dir_on, unmade_host_on,
+    unmade_marked_host_on, unmade_ownership_host,
 };
 #[cfg(not(madsim))]
 pub use host::{

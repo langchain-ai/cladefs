@@ -508,7 +508,7 @@ impl Host {
             local_cell::upload::blocking(|| {
                 let dropped = match host_fs::exists(&staged) {
                     Ok(false) => Ok(()),
-                    Ok(true) => host_fs::remove_dir_all(&staged),
+                    Ok(true) => local_cell::remove_dir_all_on(&self.local, &staged),
                     Err(err) => Err(err),
                 };
                 if let Err(err) = dropped {
