@@ -3533,6 +3533,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             opened: Some(1),
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
+        let planned = head::as_made(planned, storage);
         let kms = &self.keys.kms;
         let (head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
@@ -3675,6 +3676,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             opened: Some(1),
             ..Head::of(bucket_cell::record::Made::Forking { origin, version }, child.owner)
         };
+        let planned = head::as_made(planned, storage);
         let (head, cell_keys) = inheriting.taken(planned)?;
         let head = match fast {
             Some(fsync) => self.made_at(head, fsync)?,
