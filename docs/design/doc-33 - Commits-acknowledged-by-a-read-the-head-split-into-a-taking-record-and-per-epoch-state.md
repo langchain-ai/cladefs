@@ -354,18 +354,33 @@ set of the cases each guards):
 | `droppedNamed` | NoDroppedNamed, DropsStay | ReachesDroppedPastEnd |
 | `collectorToStateEnd` | NoCollectorToStateEnd, NothingNeededGone | ReachesPastStateEnd |
 
+An acknowledgement's GET and its answer are one step but where a model names `"ackSplit"`, and a
+state lands and counts as it is written but where it names `"lateStates"`: the race models
+(NoPrefixBeforeGet, NoStatesTrusted, NoCollectorReread, the open-CAS probes, BucketLateStates)
+name them, the rest stay under ten minutes.
+
 States built one at a time on the one before (doc-33's "serialised") hold by construction: a
 session has one state in flight (`sput`); that is the code's lock, not a protocol rule.
 
 **`openCas` may not be needed.** With readers taking the cell's epoch from the newest state landed
 (no open CAS: the take opens once its first state lands and a GET finds the claim its own),
-NoOpenCas finds no violation in its model (3 takes, a pass, checkpoints); a larger one
-(NoOpenCasVersions: versions, drops, a crash) is being checked. The counterexample above needs a reader to trust a
+NoOpenCas finds no violation in its model (3 takes, a pass, checkpoints, late states), nor does
+NoOpenCasVersions (a version, its drop, a pass, 3 takes, late states). The counterexample above needs a reader to trust a
 state of an epoch the record has moved past, which `statesTrusted` already forbids: a state is
 trusted only when the record's epoch is the newest state's, so a crashed taker's late state, of a
 lower epoch than the claim, is never trusted, and a taker going on from it carries only what was
 acknowledged. If it holds, the open CAS, and with it the second write of the record per take (and
 its ~1 s GCS spacing), can go. Not decided: the user's.
+
+**Results (2026-12-05, hotbed, ubu1):** every specs/bucket model holds, every mutation finds
+its violation and every reachability model reaches its case, but NoOpenCas and NoOpenCasVersions
+(above). Largest: BucketRelocationsForks 7.1M states, 591 s; BucketVersions 5.5M, 267 s;
+BucketLateStates 4.9M, 256 s. doc-33's multi-step takes and states pushed five models past ten
+minutes; each was cut to the case it is for, its config saying what and why: BucketCompaction one
+cell (no fork makes a second), BucketRelocationsForks and BucketVersions one pass, BucketStrays 4
+segments and 2 commits (its 6 were for fences gone with TASK-407), BucketTakeovers 3 takings and 4
+segments, BucketVersionsTakeovers and BucketLateStates no checkpoints (checkpoints with a pass
+were the blow-up; BucketVersions, NoStatesTrusted and NoCollectorReread keep them).
 
 specs/fast-wal (FastWal.tla): the cold head becomes `rec` (`epoch`, `opened`, `closed`) and
 `states` (each epoch's active WAL); cold segments land whenever (`coldIF`); a cold acknowledgement

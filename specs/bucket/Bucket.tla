@@ -283,6 +283,13 @@
 (* deletes only there, but for the reference it retires, whose key its     *)
 (* record gives. Listings are atomic, as before.                           *)
 (*                                                                         *)
+(* An acknowledgement's GET and its answer are one step but with "ackSplit" *)
+(* in Can, and a state lands and counts as it is written but with          *)
+(* "lateStates": the models naming them check what lands between (states   *)
+(* and segments of writers taken over), the others are kept to a size TLC  *)
+(* exhausts (doc-33's steps multiply interleavings: BucketCompaction ran   *)
+(* past 20M states unbounded).                                             *)
+(*                                                                         *)
 (* Can bounds what happens: each kind of step needs its name in it, so     *)
 (* that a model checks some at a time and a mutation only what it needs.   *)
 (* A commit spans three segments at most, two going on with it, each a     *)
@@ -321,7 +328,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
-           "deleteRoot", "landInOrder", "version", "dropVersion", "state"}
+           "deleteRoot", "landInOrder", "version", "dropVersion", "state", "ackSplit", "lateStates"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -862,10 +869,16 @@ StateOf(s, ck) ==
 OpenState(h, b) ==
     LET s == ses[h][b] IN
     /\ s # None /\ s.pc = "state"
-    /\ sinflight' = sinflight \cup {[h |-> h, b |-> b, g |-> s.gen, o |-> StateOf(s, s.hckpt)]}
-    /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "opening", !.sn = 1,
-                                             !.sput = [n |-> 0, landed |-> FALSE, drops |-> {}]]]
-    /\ UNCHANGED <<seg, own, ckpt, head, states, inflight, refs, marked, retired, written, gone,
+    /\ LET o == StateOf(s, s.hckpt)
+           late == "lateStates" \in Can
+       IN /\ IF late THEN /\ sinflight' = sinflight \cup {[h |-> h, b |-> b, g |-> s.gen, o |-> o]}
+                           /\ UNCHANGED <<states, written>>
+             ELSE /\ states' = [states EXCEPT ![b] = @ \cup {o}]
+                  /\ written' = written \cup {<<StateKeyOf(o, b), o>>}
+                  /\ UNCHANGED sinflight
+          /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "opening", !.sn = 1,
+                                                   !.sput = [n |-> 0, landed |-> ~late, drops |-> {}]]]
+    /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
                    wal, tok, proc, gc, truthVars, countVars>>
 
 \* The take's open, once its first state landed: the record swapped, with the condition that it is
@@ -1032,6 +1045,7 @@ AckPrefix(h, b) ==
 \* swaps the record on a commit.
 AckGet(h, b) ==
     LET s == ses[h][b] IN
+    /\ "ackSplit" \in Can
     /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0
     /\ ses' = [ses EXCEPT ![h][b].get = [n |-> AckPrefix(h, b), ok |-> Counts(s, b)]]
     /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
@@ -1040,10 +1054,10 @@ AckGet(h, b) ==
 \* the versions its segments cut its (versionsAcked), for its next state to name; else the writer
 \* stops, taken over. The prefix the one fixed as the GET was sent (prefixBeforeGet); without the
 \* rule, the one landed by the answer, a segment landing after the GET among it.
-AckApply(h, b) ==
+AckApplyWith(h, b, g) ==
     LET s == ses[h][b]
         ws == wal[h][b]
-        n == IF R("prefixBeforeGet") THEN s.get.n ELSE AckPrefix(h, b)
+        n == IF R("prefixBeforeGet") THEN g.n ELSE AckPrefix(h, b)
         P == SubSeq(ws, 1, n)
         V == IF R("versionsAcked")
              THEN {[id |-> P[i].o.ver, at |-> P[i].s] :
@@ -1055,15 +1069,25 @@ AckApply(h, b) ==
                         !.vers = @ \cup V,
                         !.dirty = @ \/ V # {},
                         !.get = None]
-    IN /\ Ready(h, b) /\ s.get # None
-       /\ IF ~s.get.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, acked>>
+    IN /\ Ready(h, b)
+       /\ IF ~g.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, acked>>
           ELSE /\ wal' = [wal EXCEPT ![h][b] = SubSeq(ws, n + 1, Len(ws))]
                /\ ses' = [ses EXCEPT ![h][b] = s2]
                /\ acked' = [acked EXCEPT ![b] = @ \cup CommitsOf(P)]
-       /\ seen' = seen \cup (IF ~s.get.ok THEN {"ackRefused"} ELSE {})
-                       \cup (IF AckPrefix(h, b) > s.get.n THEN {"landedAfterGet"} ELSE {})
+       /\ seen' = seen \cup (IF ~g.ok THEN {"ackRefused"} ELSE {})
+                       \cup (IF AckPrefix(h, b) > g.n THEN {"landedAfterGet"} ELSE {})
        /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
        /\ UNCHANGED <<commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed, errors>>
+
+AckApply(h, b) == ses[h][b] # None /\ ses[h][b].get # None /\ AckApplyWith(h, b, ses[h][b].get)
+
+\* Without "ackSplit", the GET and its answer in one step: what lands between them is the models'
+\* that name it (NoPrefixBeforeGet, ReachesLandedAfterGet), the others kept to a size TLC exhausts.
+AckNow(h, b) ==
+    LET s == ses[h][b] IN
+    /\ "ackSplit" \notin Can
+    /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0
+    /\ AckApplyWith(h, b, [n |-> AckPrefix(h, b), ok |-> Counts(s, b)])
 
 \* The writer drops a version (Writer::drop_versions), acknowledged or cut by a segment of its WAL
 \* yet to be: named no more by its next state, which says it dropped it (droppedNamed), nor by the
@@ -1112,15 +1136,32 @@ WriteState(h, b) ==
     LET s == ses[h][b]
         named == s.ckptPut # None /\ s.ckptPut.landed
         ck == IF named THEN <<s.ckptPut.q, s.epoch>> ELSE s.hckpt
+        s2 == [s EXCEPT !.sn = @ + 1, !.hckpt = ck, !.dirty = FALSE, !.pdrops = {},
+                        !.ckptPut = IF named THEN None ELSE @]
+        o == StateOf(s, ck)
     IN /\ Ready(h, b) /\ s.sput = None /\ s.sn <= Segs
        /\ s.dirty \/ named \/ "state" \in Can
-       /\ sinflight' = sinflight \cup {[h |-> h, b |-> b, g |-> s.gen, o |-> StateOf(s, ck)]}
-       /\ ses' = [ses EXCEPT ![h][b] =
-                    [s EXCEPT !.sn = @ + 1, !.hckpt = ck, !.dirty = FALSE, !.pdrops = {},
-                              !.ckptPut = IF named THEN None ELSE @,
-                              !.sput = [n |-> s.sn, landed |-> FALSE, drops |-> s.pdrops]]]
-       /\ UNCHANGED <<seg, own, ckpt, head, states, inflight, refs, marked, retired, written, gone,
-                      wal, tok, proc, gc, truthVars, countVars>>
+       /\ IF "lateStates" \in Can THEN
+             /\ sinflight' = sinflight \cup {[h |-> h, b |-> b, g |-> s.gen, o |-> o]}
+             /\ ses' = [ses EXCEPT ![h][b] =
+                          [s2 EXCEPT !.sput = [n |-> s.sn, landed |-> FALSE, drops |-> s.pdrops]]]
+             /\ UNCHANGED <<states, written, truthVars>>
+          ELSE
+             /\ UNCHANGED sinflight
+             \* Without "lateStates", the state lands and counts in one step: states landing late
+             \* are the models' that name it, the others kept to a size TLC exhausts.
+             /\ states' = [states EXCEPT ![b] = @ \cup {o}]
+             /\ written' = written \cup {<<StateKeyOf(o, b), o>>}
+             /\ IF Counts(s, b)
+                THEN /\ ses' = [ses EXCEPT ![h][b] = s2]
+                     /\ commits' = [t \in DOMAIN commits |->
+                                      IF t \in s.pdrops THEN [commits[t] EXCEPT !.dropped = TRUE]
+                                      ELSE commits[t]]
+                ELSE Stopped(h, b) /\ UNCHANGED commits
+             /\ UNCHANGED <<seen, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
+                            placed, errors>>
+       /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
+                      wal, tok, proc, gc, countVars>>
 
 \* A state's PUT lands, whenever, though its writer has gone: at its key, its writer's alone; its
 \* writer, if it still is, told.
@@ -1154,7 +1195,7 @@ StateCount(h, b) ==
 WriterNext ==
     \/ \E h \in Hosts, b \in Cells :
           \/ Claim(h, b) \/ Freeze(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenCas(h, b)
-          \/ Mint(h, b) \/ Commit(h, b) \/ Upload(h, b) \/ AckGet(h, b) \/ AckApply(h, b)
+          \/ Mint(h, b) \/ Commit(h, b) \/ Upload(h, b) \/ AckGet(h, b) \/ AckApply(h, b) \/ AckNow(h, b)
           \/ Checkpoint(h, b) \/ CheckpointLand(h, b) \/ WriteState(h, b) \/ StateCount(h, b)
           \/ DropVersion(h, b)
     \/ \E m \in sinflight : StateLand(m)
