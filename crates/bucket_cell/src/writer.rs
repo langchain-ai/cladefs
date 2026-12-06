@@ -271,10 +271,7 @@ impl<B: Bucket> Writer<B> {
             Some(before) => recovery::recover_on(&*bucket, origin, before, named, &keys).await,
         };
         let Recovered { state, layer, freed: recovered_freed, .. } = recovered?;
-        // Its sequences minted from its epoch's range, past every earlier writer's: what it
-        // recovered is what the head it took names, no later writer's segment among it.
-        let floor = if rules().epoch_sequences { epoch << EPOCH_SHIFT } else { 0 };
-        let chain = Chain::new(cell, epoch, held.head.end, state.next_sequence.max(floor));
+        let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
         let storage = bucket.storage_for(cell).await?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
@@ -757,6 +754,13 @@ impl<B: Bucket> Writer<B> {
             (true, Some(through)) => head.holding(self.epoch, through.saturating_add(1)),
             _ => head,
         }
+    }
+
+    /// cladefs: the head as it last swapped it, or took it, with its object's version: what a
+    /// later opening of the cell on this host goes on from without taking it again, if the head is
+    /// still that ([`head::Read::left_by`], board 16305).
+    pub async fn held(&self) -> Held {
+        self.held.lock().await.clone()
     }
 
     /// Acknowledges the segments uploaded with every one before them, by swapping the cell's head
@@ -1323,6 +1327,25 @@ impl<B: Bucket> Writer<B> {
 /// Whether `err` is a transient local host resource shortage (`EMFILE`, `ENFILE`, `ENOMEM`,
 /// `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) that should be retried
 /// when reading an admitted upload [`Body`] (board 15186).
+/// The chain of the writer of epoch `epoch` of `cell`, whose head names `end` segments and whose
+/// recovered state is `state`: its sequences minted from its epoch's range, past every earlier
+/// writer's, as what it recovered is what the head it took names, no later writer's segment among
+/// it.
+fn chain_of(cell: CellId, epoch: u64, end: u64, state: &State) -> Chain {
+    let floor = if rules().epoch_sequences { epoch << EPOCH_SHIFT } else { 0 };
+    Chain::new(cell, epoch, end, state.next_sequence.max(floor))
+}
+
+/// cladefs: the state and chain the writer of a new root cell's first taking, of epoch `epoch`,
+/// opens on: what [`Writer::holding`] recovers of a head naming nothing, with no request, so that a
+/// cell made on its host opens before its head is created (board 16305, doc-33 "Cells made off the
+/// bucket path").
+pub fn newborn(cell: CellId, epoch: u64) -> (State, Chain) {
+    let state = State::new(cell);
+    let chain = chain_of(cell, epoch, 0, &state);
+    (state, chain)
+}
+
 fn transient_local_resource(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
     matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)

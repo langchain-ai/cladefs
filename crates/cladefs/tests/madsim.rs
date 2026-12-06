@@ -574,6 +574,99 @@ async fn two_daemons_boot_as_hosts_and_one_takes_the_others_cell() {
         .unwrap();
 }
 
+/// Board 16305 (doc-33, "Cells made off the bucket path"; the spec's `recordBeforeUpload`): a cell
+/// made on its host, through its control API or by a VM's opening, opens before its head is
+/// created, in its final form, in the background, which its uploads wait for. Its host killed at
+/// any moment, before its head lands, as it uploads or after, the collector passing over the
+/// bucket meanwhile: the bucket holds nothing of the cell, or its head with whatever else, never
+/// its segments without it; and a cell whose head landed another host takes, its recovery finding
+/// nothing lost. A cell its host lost before its head is lost (Ordered allows it).
+#[madsim::test]
+async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
+    use madsim::rand::Rng as _;
+    let (bucket, _) = world();
+    let (nodes, _roots) = hosts(2, &bucket);
+    let handle = madsim::runtime::Handle::current();
+    let collector = collector(&bucket);
+    let passes = {
+        let bucket = bucket.clone();
+        collector.spawn(async move {
+            for holder in 1..=u64::MAX {
+                let after = madsim::rand::thread_rng().gen_range(50..500);
+                madsim::time::sleep(Duration::from_millis(after)).await;
+                collect_pass(&bucket, None, holder).await;
+            }
+        })
+    };
+    let manager = manager();
+    for round in 0..6u64 {
+        let host = handle.get_node(nodes[0].id()).unwrap();
+        // Made through the control API, or by a VM's opening, as the seed says.
+        let by_control = madsim::rand::thread_rng().gen_bool(0.5);
+        let (made, making) = futures::channel::oneshot::channel();
+        let writing = host.spawn(async move {
+            let guest = guest().await;
+            let cell = if by_control {
+                let mut daemon = connect(1).await;
+                let request = CreateCellRequest {
+                    capacity: 64 << 20,
+                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
+                    ..CreateCellRequest::default()
+                };
+                let Ok(made) = daemon.create_cell(request).await else { return };
+                let cell = made.into_inner().cell;
+                if guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.is_err() {
+                    return;
+                }
+                cell
+            } else {
+                let Ok(cell) = guest.open_new(0, 64 << 20).await else { return };
+                cell
+            };
+            let _ = made.send(cell);
+            for sequence in 1..=4 {
+                let extent = cladefs::ExtentId { cell, sequence };
+                if guest.write(extent, 0, &block_of(round, sequence)).await.is_err() {
+                    return;
+                }
+                let level = match sequence % 2 {
+                    0 => cladefs::Commit::Uploaded,
+                    _ => cladefs::Commit::Ordered,
+                };
+                if guest.commit(level).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let Ok(cell) = making.await else {
+            restart_host(nodes[0].id()).await;
+            continue;
+        };
+        // Killed before its head lands (a BUGGIFY site holds its making), as it uploads, or after.
+        let after = madsim::rand::thread_rng().gen_range(0..3000);
+        madsim::time::sleep(Duration::from_millis(after)).await;
+        restart_host(nodes[0].id()).await;
+        drop(writing);
+        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+        let objects = bucket_cell::bucket::list(&*bucket, &id.prefix()).await.unwrap();
+        let head = bucket_cell::layout::head(id);
+        let headless: Vec<_> = objects.iter().filter(|meta| meta.key != head).collect();
+        if !objects.iter().any(|meta| meta.key == head) {
+            assert!(
+                headless.is_empty(),
+                "round {round}: cell {cell}'s objects {headless:?} are in the bucket, its head not"
+            );
+            continue;
+        }
+        let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
+        if let Err(lost) = taken {
+            panic!("round {round}: cell {cell}, its head made: {lost}");
+        }
+    }
+    passes.abort();
+}
+
 /// TASK-685.6: a simulated guest of host 1's writes a block and commits it, uploaded; once it is
 /// gone and host 2 has taken its cell, a guest of host 2's reads the block as written: through the
 /// daemons' own handling of a VM process's requests, its connection in memory.

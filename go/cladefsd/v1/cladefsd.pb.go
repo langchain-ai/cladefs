@@ -3378,7 +3378,11 @@ type ForkCellRequest struct {
 	// hydration of `(tenant, cell, version)` into this host's PartCache immediately (subject to
 	// disk-pressure and capacity guardrails; board 15656). Ignored when `version == 0` or no
 	// PartCache is configured.
-	Warm          *bool `protobuf:"varint,12,opt,name=warm,proto3,oneof" json:"warm,omitempty"`
+	Warm *bool `protobuf:"varint,12,opt,name=warm,proto3,oneof" json:"warm,omitempty"`
+	// Optional fencing token of the placement the new cell is placed at (board 16305): the fork and
+	// its PlaceCell in one call, its first opening taking it at that token. A persistent cell's
+	// alone (NOT_SUPPORTED for an ephemeral one, which no placement but its host's holds).
+	Token         *uint64 `protobuf:"varint,13,opt,name=token,proto3,oneof" json:"token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3461,6 +3465,13 @@ func (x *ForkCellRequest) GetWarm() bool {
 		return *x.Warm
 	}
 	return false
+}
+
+func (x *ForkCellRequest) GetToken() uint64 {
+	if x != nil && x.Token != nil {
+		return *x.Token
+	}
+	return 0
 }
 
 // Schedules best-effort background Stage 2 hydration of a version into this host's PartCache
@@ -8330,7 +8341,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x14ImportMemoryResponse\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x04R\aversion\"\xa9\x02\n" +
+	"\aversion\x18\x03 \x01(\x04R\aversion\"\xce\x02\n" +
 	"\x0fForkCellRequest\x12\x18\n" +
 	"\aversion\x18\x06 \x01(\x04R\aversion\x12\x16\n" +
 	"\x06tenant\x18\a \x01(\x04R\x06tenant\x12\x12\n" +
@@ -8341,10 +8352,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\n" +
 	"persistent\x18\v \x01(\bH\x01R\n" +
 	"persistent\x88\x01\x01\x12\x17\n" +
-	"\x04warm\x18\f \x01(\bH\x02R\x04warm\x88\x01\x01B\x10\n" +
+	"\x04warm\x18\f \x01(\bH\x02R\x04warm\x88\x01\x01\x12\x19\n" +
+	"\x05token\x18\r \x01(\x04H\x03R\x05token\x88\x01\x01B\x10\n" +
 	"\x0e_target_tenantB\r\n" +
 	"\v_persistentB\a\n" +
-	"\x05_warmJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06\"\x96\x01\n" +
+	"\x05_warmB\b\n" +
+	"\x06_tokenJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06\"\x96\x01\n" +
 	"\x12WarmVersionRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +

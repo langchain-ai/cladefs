@@ -1380,8 +1380,10 @@ pub(super) async fn open_cell_at(
                 OpenCell::create_ephemeral_kind_with(path, capacity, (tenant, kind), opening).await
             }
             Some(New { capacity, kind, tenant, cell, ephemeral: false }) if !there => {
+                // cladefs: a cell named here is one its bucket's allocator just gave
+                // ([`new_managed_cell`]): no head of it anywhere (board 16305).
                 let of = match cell {
-                    Some(named) => CellOf::Named(named),
+                    Some(minted) => CellOf::Minted(minted),
                     None => CellOf::New(tenant),
                 };
                 OpenCell::create_kind_with(path, capacity, (of, kind), opening).await
@@ -1667,6 +1669,57 @@ pub(super) async fn create(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(cell_dir_key(&path), interval);
     }
+    Ok(made)
+}
+
+/// cladefs: makes `minted`, a new cell whose ID its bucket's allocator just gave
+/// ([`new_managed_cell`]), in its canonical directory `path` on `daemon`, which must not exist
+/// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, in the Fast WAL mode and
+/// with the upload interval asked for (board 16305, doc-33 "Cells made off the bucket path"): made
+/// on the host, its head created by its opening, in the background at the Ordered level, and
+/// closed behind, the daemon's drain waiting for it, so that making it waits for no bucket. Its
+/// next opening here waits for that close, and goes on from its taking with no take.
+pub(super) async fn create_minted(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    capacity: u64,
+    minted: CellId,
+    (token, kind, fast_wal, upload_interval): (
+        Option<u64>,
+        Kind,
+        Option<Option<bucket_cell::layout::Fsync>>,
+        Option<std::time::Duration>,
+    ),
+) -> Result<CellId, CellError> {
+    let _held = hold(daemon, &path).await?;
+    let checked = path.clone();
+    blocking(move || if exists(&checked)? { Err(Errno::EEXIST) } else { Ok(()) }).await?;
+    let (made, closing) = attached_detailed(daemon, &path, async |keeping| {
+        let interval = upload_interval.unwrap_or(keeping.interval);
+        let keeping = local_cell::upload::Options { fast_wal, interval, ..keeping };
+        let of = CellOf::Minted(minted);
+        OpenCell::create_placed_closing_on(
+            &daemon.host,
+            &path,
+            (capacity, of, token),
+            kind,
+            keeping,
+        )
+        .await
+    })
+    .await?;
+    if let Some(interval) = upload_interval {
+        daemon
+            .upload_intervals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cell_dir_key(&path), interval);
+    }
+    let cleanup = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _cleanup = cleanup;
+        closing.await;
+    }));
     Ok(made)
 }
 

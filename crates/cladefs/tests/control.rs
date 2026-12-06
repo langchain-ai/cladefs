@@ -21,6 +21,85 @@ use common::pattern;
 use std::time::Duration;
 use tonic::Code;
 
+/// The most a control call making or changing a cell may take (board 16305): a VM's boot makes
+/// several in a row.
+const BUDGET: Duration = Duration::from_millis(100);
+
+/// What `call` returns, failing if it took longer than [`BUDGET`], saying `what` it was.
+fn within_budget<T>(what: &str, call: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let answer = call();
+    let took = started.elapsed();
+    eprintln!("{what} took {took:?}");
+    assert!(took < BUDGET, "{what} took {took:?}, over its budget of {BUDGET:?}");
+    answer
+}
+
+/// Board 16305: on a bucket that takes a key's writes a second apart, as GCS takes a head's, cells
+/// are made, placed, opened and looked at well within a VM boot's budget, none waiting out a
+/// head's last write: a cell is made on its host, its head created behind in its final form,
+/// taken, and its next opening here goes on from that taking. Before, making a cell wrote its head
+/// twice, and its opening a third time, each a second after the last.
+#[test]
+fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = dir.path().join("faults");
+    std::fs::write(&faults, "rewrite-every-ms=1000").unwrap();
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+        std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let mut daemon = Daemon::new(&dir.path().join("daemon"));
+    // The bucket's first use, its probe and its allocator's block, off the budget.
+    let warm = daemon.create(NEW, None).unwrap();
+    for _ in 0..3 {
+        let cell = within_budget("CreateCell", || daemon.create(NEW, Some(7)).unwrap());
+        within_budget("PlaceCell", || daemon.place(cell, 7).unwrap());
+        let stat = within_budget("StatCell", || daemon.stat(cell).unwrap());
+        assert_eq!((stat.taken_token, stat.taken_epoch), (7, 1), "{stat:?}");
+        let vm = within_budget("a VM's opening", || daemon.open(cell));
+        write(&vm, &pattern(2), b"made");
+        drop(vm);
+        // Its VM went on from its making's taking; the stat of it closed, which uploaded a
+        // commit, takes it.
+        let stat = daemon.wait_closed(cell);
+        assert_eq!(stat.taken_epoch, 2, "{stat:?}");
+    }
+    // The bucket does space a head's writes: a commit uploaded right after its cell was made
+    // waits out the second since its head was created.
+    let cell = daemon.create(NEW, None).unwrap();
+    let started = std::time::Instant::now();
+    let vm = daemon.open(cell);
+    write(&vm, &pattern(3), b"spaced");
+    drop(vm);
+    daemon.wait_closed(cell);
+    daemon.sync(cell).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "a head written twice within {:?}: the bucket spaces no writes",
+        started.elapsed()
+    );
+    // A fork of a version placed as asked, in the same call: no PlaceCell after.
+    let version = daemon.version(cell).unwrap();
+    let request = ForkCellRequest {
+        version: version.version,
+        tenant: version.tenant,
+        cell: version.cell,
+        token: Some(9),
+        ..Default::default()
+    };
+    let forked = daemon.runtime.block_on(daemon.client.fork_cell(request)).unwrap().into_inner();
+    let forked = CellId { tenant: forked.tenant, id: forked.cell };
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.placement_token, stat.taken_token), (9, 9), "{stat:?}");
+    daemon.delete(warm).unwrap();
+}
+
 /// A cell made, written by a VM, grown, forked, made a public base, synced to object storage,
 /// dropped locally and taken back from object storage, placed, and deleted, through the API.
 #[test]
@@ -57,10 +136,11 @@ fn cells_through_the_control_api() {
             inherited_extents: 0,
             committed: 1,
             // Closed, the stat opens it, as the daemon opens any cell, taking its cell's head
-            // after its making's and its VM's (TASK-165.9): what it committed, uploaded.
+            // (TASK-165.9): what it committed, uploaded. Its VM's opening went on from its
+            // making's taking, which uploaded nothing (board 16305): the stat's is the second.
             uploading: true,
             taken_token: 1,
-            taken_epoch: 3,
+            taken_epoch: 2,
             taken_unix_ms: stat.taken_unix_ms,
             uploaded: 1,
             pending_upload_bytes: 0,

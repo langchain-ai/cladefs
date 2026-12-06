@@ -1998,6 +1998,32 @@ pub async fn make(
     made
 }
 
+/// cladefs: `taken`, the head of `cell`, a new root, in its final form, already taken by its first
+/// writer (its epoch, holder, token, kind and fast WAL set by the caller), given its keys on the
+/// host alone (board 16305, doc-33 "Cells made off the bucket path"): its KEK from `kms`'s pool,
+/// the host's, with no KMS request while the pool holds one ([`new_cell_kek`]), and its first DEK,
+/// drawn here and wrapped under it. Writes nothing: [`lifecycle::create_taken`] creates it, once,
+/// a create of a new key, which no bucket spaces. Returns the head and its keys for that taking,
+/// whose KEK the KMS holds from now on, as a taking's that wrote it would.
+pub async fn root_taken(
+    kms: &Arc<CachingKms>,
+    cell: CellId,
+    taken: Head,
+) -> Result<(Head, CellKeys), Error> {
+    if !taken.keks.is_empty() || !taken.deks.is_empty() || !taken.inherited.is_empty() {
+        return Err(Error::Corrupt(format!(
+            "cell {cell}: a new root's head is given its keys here"
+        )));
+    }
+    let (secret, kek, tenancy, epoch) = take_cell_kek(kms, cell).await?;
+    let dek = wrap_dek((&secret, kek.generation), cell, FIRST, &Secret::random());
+    let head = Head { keks: vec![kek.clone()], deks: vec![dek], ..taken };
+    let keys = CellKeys::of(cell, &head, kms.clone());
+    keys.hold(secret.clone());
+    kms.made(cell, Some((head.epoch, head.holder)), &kek, secret, (tenancy, epoch));
+    Ok((head, keys))
+}
+
 /// Takes `cell` as `taking` says ([`head::take`]), from `read`, what a read of its head found,
 /// giving it what keys it lacks in the same write ([`head::Given`]): a KEK from `kms`'s pool if it
 /// has none, a new cell's, never taken; its first DEK, and those it inherits from ancestors of

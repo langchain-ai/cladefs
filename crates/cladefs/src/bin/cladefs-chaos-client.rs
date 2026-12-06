@@ -1320,6 +1320,7 @@ mod linux_main {
             target_tenant,
             persistent: Some(!ephemeral),
             warm,
+            token: None,
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.fork_cell(grpc_req)).await {
             Ok(Ok(resp)) => {
@@ -5095,6 +5096,7 @@ mod linux_main {
                     target_tenant: None,
                     persistent: Some(version == 0),
                     warm: Some(true),
+                    token: None,
                 };
                 tokio::select! {
                     r = client.fork_cell(freq) => Some(r.map(|_| ())),
