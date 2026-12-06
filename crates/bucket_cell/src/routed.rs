@@ -793,6 +793,13 @@ mod tests {
             Self { objects: Direct(SimBucket::new()), failing: failing.to_owned(), fails, requests }
         }
 
+        /// One whose hosts are gated at `storage`, whatever `CLADEFS_TEST_STORAGE` says: of tests
+        /// of a home and a member bucket gated apart (board 16382, review 706).
+        fn gated(storage: u32) -> Self {
+            let objects = SimBucket::new().with_ratchet(crate::testing::ratchet_at(storage));
+            Self { objects: Direct(objects), ..Self::new("") }
+        }
+
         /// What a read of `key` fails with, if it does: counted either way.
         fn fails(&self, key: &str) -> Option<Error> {
             self.requests.fetch_add(1, Ordering::Relaxed);
@@ -1555,8 +1562,8 @@ mod tests {
     /// member's `storage_for(parent)` gate rather than `home.ratchet()`.
     #[test]
     fn cross_bucket_refer_retire_and_evidence_respect_member_storage_gate() {
-        let home = Arc::new(Scripted::new(""));
-        let member = Arc::new(Scripted::new(""));
+        let home = Arc::new(Scripted::gated(formats::gates::CURRENT_STORAGE));
+        let member = Arc::new(Scripted::gated(1));
         let child_in_1 = layout::CellId { tenant: 1, id: (1u64 << 48) | 7 };
         block_on(async {
             crate::identity::format(&home.objects, &Default::default()).await.unwrap();
@@ -1647,8 +1654,8 @@ mod tests {
     /// and checkpoints into the storage-1 member bucket.
     #[test]
     fn routed_writer_respects_member_storage_gate() {
-        let home = Arc::new(Scripted::new(""));
-        let member = Arc::new(Scripted::new(""));
+        let home = Arc::new(Scripted::gated(formats::gates::CURRENT_STORAGE));
+        let member = Arc::new(Scripted::gated(1));
         block_on(async {
             crate::identity::format(&home.objects, &Default::default()).await.unwrap();
             let v1_gates =

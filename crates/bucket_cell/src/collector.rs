@@ -6897,6 +6897,13 @@ mod tests {
 
         const CELL: CellId = layout::test_cell(1);
 
+        /// A bucket over `objects` ratcheted to layout 39 (storage 6), whatever
+        /// `CLADEFS_TEST_STORAGE` says: these are tests of its states (board 16382).
+        fn ratcheted(objects: Arc<InMemory>) -> Arc<ObjectBucket> {
+            let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            Arc::new(ObjectBucket::new(objects, "").with_ratchet(ratchet))
+        }
+
         /// What `run` gives under `rules`, every rule back on after.
         fn under<T>(rules: Rules, run: impl FnOnce() -> T) -> T {
             crate::set_rules(rules);
@@ -6940,7 +6947,7 @@ mod tests {
             at: u64,
             extent: ExtentId,
         ) -> Result<Vec<u8>, Error> {
-            let reader = Arc::new(ObjectBucket::new(objects, ""));
+            let reader = ratcheted(objects);
             sweep(&*reader).await?;
             let checkpoints = Checkpoints::new(&*reader, 0);
             let (state, _) = recovery::recover_at(&checkpoints, CELL, at).await?;
@@ -6953,7 +6960,7 @@ mod tests {
         /// dropped it since, its state landed, never counted: the taker carries the version.
         async fn read_past_a_late_drop() -> Result<Vec<u8>, Error> {
             let objects = Arc::new(InMemory::new());
-            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            let bucket = ratcheted(objects.clone());
             let (writer, at, extent) = versioned(&bucket).await;
             claim(&bucket, 11).await;
             let dropped = writer.drop_versions(&BTreeSet::from([0xa])).await;
@@ -6977,7 +6984,7 @@ mod tests {
         /// after it.
         async fn read_past_a_take_as_a_pass_reads() -> Result<Vec<u8>, Error> {
             let objects = Arc::new(InMemory::new());
-            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            let bucket = ratcheted(objects.clone());
             let (writer, at, extent) = versioned(&bucket).await;
             let (late, raced, once) = (Arc::new(writer), bucket.clone(), AtomicBool::new(false));
             fail::cfg_callback("states::record_read", move || {
@@ -7018,7 +7025,7 @@ mod tests {
         /// a commit and begins the next, which never ends, so that no take counts it.
         async fn read_past_a_relocation_never_counted() -> Result<Vec<u8>, Error> {
             let objects = Arc::new(InMemory::new());
-            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            let bucket = ratcheted(objects.clone());
             lifecycle::create(&*bucket, CELL, 0).await.unwrap();
             let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
             let extent = ExtentId::new(1, writer.chain().next_sequence());
@@ -7031,7 +7038,7 @@ mod tests {
             relocating.footer.contents.continued = Some(Continued { commit: 3, extents: vec![] });
             let segment = writer.add_segment(relocating.frame(writer.keys().encrypting())).unwrap();
             writer.upload(segment).await.unwrap();
-            let reader = Arc::new(ObjectBucket::new(objects, ""));
+            let reader = ratcheted(objects);
             sweep(&*reader).await?;
             let recovered = recovery::recover(&*reader, CELL, None).await?;
             let location = recovered.state.extents.get(&extent).cloned();
@@ -7056,7 +7063,7 @@ mod tests {
         /// WAL, a second claim superseding it before its open, whose replay of epoch 1's WAL reads
         /// the extent.
         async fn kept_past_a_superseded_taker() -> bool {
-            let bucket = memory_bucket();
+            let bucket = ratcheted(Arc::new(InMemory::new()));
             lifecycle::create(&*bucket, CELL, 0).await.unwrap();
             let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
             commit(&writer, Commit { tag: 1, ..Commit::default() }).await;
@@ -7097,8 +7104,8 @@ mod tests {
         fn dead_cells_fast_wals_are_found_by_every_state() {
             use crate::any_bucket::AnyBucket;
             block_on(async {
-                let cold = memory_bucket();
-                let zone = Arc::new(AnyBucket::new(memory_bucket()));
+                let cold = ratcheted(Arc::new(InMemory::new()));
+                let zone = Arc::new(AnyBucket::new(ratcheted(Arc::new(InMemory::new()))));
                 lifecycle::create(&*cold, CELL, 0).await.unwrap();
                 let writer = Writer::open(cold.clone(), CELL, 10, 0).await.unwrap();
                 let active = ActiveWal { epoch: 1, bucket: "fast://zone".to_owned(), shared: None };

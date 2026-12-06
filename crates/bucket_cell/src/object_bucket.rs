@@ -4790,8 +4790,10 @@ pub(crate) mod tests {
                 read.push(gets() - before);
             }
             // cladefs: the head's, one object (doc-27 step 4); of layout 39, the record's and its
-            // newest state's (doc-33), a GET more.
-            assert_eq!(read, [3, 2], "the head's and the checkpoint's GETs, by recovery");
+            // newest state's (doc-33), a GET more (board 16382: the bucket's gate says which).
+            let head =
+                if bucket.ratchet().storage() >= layout::STORAGE_EPOCH_STATES { 2 } else { 1 };
+            assert_eq!(read, [head + 1, head], "the head's and the checkpoint's GETs, by recovery");
             assert_eq!(states[0], states[1]);
             assert_eq!(states[0].extents.keys().copied().collect::<Vec<_>>(), [extent]);
         });

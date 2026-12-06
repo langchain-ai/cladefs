@@ -1374,6 +1374,9 @@ mod tests {
     use crate::object_bucket::{ObjectBucket, Request};
     use object_store::memory::InMemory;
 
+    /// A bucket of memory at the tests' storage gate: this build's current, or what
+    /// `CLADEFS_TEST_STORAGE` names ([`crate::object_bucket::default_ratchet`]), so that what is
+    /// of every layout runs at each.
     fn memory() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
     }
@@ -1382,6 +1385,14 @@ mod tests {
     /// swap: what the tests of swaps are of (`epoch_states` has 39's).
     fn swapped() -> Arc<ObjectBucket> {
         let ratchet = crate::testing::ratchet_at(layout::STORAGE_SHARED_FAST_WAL);
+        Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet))
+    }
+
+    /// A bucket of memory ratcheted to layout 39 (storage 6), whatever `CLADEFS_TEST_STORAGE`
+    /// says, whose writers state their progress and count it by GETs of the record: what the
+    /// tests of states are of (`epoch_states`; board 16382).
+    fn ratcheted() -> Arc<ObjectBucket> {
+        let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet))
     }
 
@@ -1616,7 +1627,7 @@ mod tests {
     #[test]
     fn checkpoints_read_nothing() {
         // cladefs: of layout 39 (doc-33), but the GET of the record counting the state naming it.
-        for (bucket, counted) in [(swapped(), 0), (memory(), 1)] {
+        for (bucket, counted) in [(swapped(), 0), (ratcheted(), 1)] {
             checkpoints_read_nothing_but(bucket, counted);
         }
     }
@@ -2283,7 +2294,7 @@ mod tests {
         #[test]
         fn acknowledgements_are_gets_of_the_record() {
             futures::executor::block_on(async {
-                let bucket = memory();
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 let found = record(&bucket).await;
@@ -2314,7 +2325,7 @@ mod tests {
         #[test]
         fn takes_freeze_recover_and_open_with_their_first_state() {
             futures::executor::block_on(async {
-                let bucket = memory();
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 cutting(&first, 1, 0xa).await;
@@ -2378,7 +2389,7 @@ mod tests {
             let acks = |rules: Rules| {
                 crate::set_rules(rules);
                 let told = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Arc::new(Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap());
                     let a = uploaded(&writer, 1).await;
@@ -2425,7 +2436,7 @@ mod tests {
             let reads = |rules: Rules| {
                 crate::set_rules(rules);
                 let read = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     cutting(&writer, 1, 0xa).await;
@@ -2453,7 +2464,7 @@ mod tests {
                 crate::set_rules(rules);
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 let read = runtime.unwrap().block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Arc::new(Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap());
                     cutting(&writer, 1, 0xa).await;
@@ -2495,7 +2506,7 @@ mod tests {
         #[test]
         fn takes_landing_between_a_reads_record_and_states_are_read_again() {
             futures::executor::block_on(async {
-                let bucket = at(&Arc::new(InMemory::new()), layout::STORAGE_EPOCH_STATES);
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 let a = cutting(&first, 1, 0xa).await;
@@ -2535,7 +2546,7 @@ mod tests {
         #[test]
         fn states_past_a_record_no_take_changed_are_corrupt() {
             futures::executor::block_on(async {
-                let bucket = at(&Arc::new(InMemory::new()), layout::STORAGE_EPOCH_STATES);
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 assert_eq!(first.epoch(), 1);
@@ -2554,7 +2565,7 @@ mod tests {
         #[test]
         fn takers_taken_over_before_they_freeze_are_fenced() {
             futures::executor::block_on(async {
-                let bucket = at(&Arc::new(InMemory::new()), layout::STORAGE_EPOCH_STATES);
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 cutting(&first, 1, 0xa).await;
@@ -2581,7 +2592,7 @@ mod tests {
             let opens = |rules: Rules| {
                 crate::set_rules(rules);
                 let opened = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     let a = uploaded(&writer, 1).await;
@@ -2607,7 +2618,7 @@ mod tests {
             let carries = |rules: Rules| {
                 crate::set_rules(rules);
                 let carried = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     cutting(&writer, 1, 0xa).await;
@@ -2630,7 +2641,7 @@ mod tests {
             let ends = |rules: Rules| {
                 crate::set_rules(rules);
                 let end = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     cutting(&writer, 1, 0xa).await;

@@ -909,7 +909,9 @@ pub async fn versioned_by<B: Bucket + 'static>(
     use crate::batch::{Commit, SegmentBuilder};
     let cut = layout::NewVersion { id, keep_last: None };
     let batch = SegmentBuilder::from(Commit { tag: id, extents, ..Commit::default() });
-    let framed = batch.cut(cut, &mut writer.chain()).frame(writer.keys().encrypting());
+    // Framed at the format its bucket's gate writes, as a writer's own segments are (review 706).
+    let cutting = batch.cut(cut, &mut writer.chain());
+    let framed = cutting.frame_as(writer.keys().encrypting(), writer.bucket_format());
     let at = writer.add_segment(framed).unwrap();
     writer.upload(at).await.unwrap();
     writer.acknowledge().await.unwrap();

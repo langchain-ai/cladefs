@@ -1815,8 +1815,16 @@ mod tests {
         assert_eq!((ended.epoch, ended.made, ended.owner), (Head::FINAL, Made::Root, 0x33));
         assert!(matches!(take(&bucket, test_cell(3), 3), Err(Error::Deleted)));
         block_on(delete(&bucket, test_cell(4), 2, 0)).unwrap();
-        let deleted =
-            Head { epoch: Head::FINAL, holder: 2, token: u64::MAX, ..Head::of(Made::Own, 2) };
+        // Of the format its bucket's gate writes: a record of 39 once ratcheted, 38 before
+        // (board 16382).
+        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let deleted = Head {
+            format,
+            epoch: Head::FINAL,
+            holder: 2,
+            token: u64::MAX,
+            ..Head::of(Made::Own, 2)
+        };
         assert_eq!(read(&bucket, test_cell(4)), Some(deleted));
         let taking = head::Taking { holder: 5, token: 7, ..head::Taking::default() };
         block_on(create(&bucket, test_cell(5), 0x55)).unwrap();
