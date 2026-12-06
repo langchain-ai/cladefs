@@ -459,8 +459,8 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
     );
 
     // Kill host 2 and lose its disk BEFORE healing cold storage!
+    assert!(node_local::kill(nodes[1].id()).await);
     host_fs::lose(nodes[1].id());
-    node_local::kill(nodes[1].id()).await;
     seeded.set(Odds::NONE);
 
     // Host 1 takes over: MUST recover all v4 per-cell WAL commits AND activate on a v5 shared
@@ -511,8 +511,8 @@ async fn shared_fast_wal_v4_to_v5_upgrade_survives_takeovers_and_outages() {
         missing_in_cold(cid, all_seqs).await > 0,
         "v5 phase must leave acknowledged shared-WAL commits absent from cold before host 2 dies"
     );
+    assert!(node_local::kill(nodes[1].id()).await);
     host_fs::lose(nodes[1].id());
-    node_local::kill(nodes[1].id()).await;
     seeded.set(Odds::NONE);
 
     manager
@@ -627,8 +627,8 @@ async fn shared_fast_wal_reclaim_needs_all_cells_acked() {
 
     // Kill host 2 (losing disk) before cell B's periodic cold upload runs, then take over cell B
     // on host 1: MUST observe lost blocks (proving `wal_shared_reclaim_all_cells` is needed)!
+    assert!(node_local::kill(nodes[1].id()).await);
     host_fs::lose(nodes[1].id());
-    node_local::kill(nodes[1].id()).await;
     drop(keep_guests);
     manager
         .spawn(async move { crate::try_take(1, cell_b, crate::token_of(1)).await })
@@ -744,8 +744,8 @@ async fn shared_fast_wal_fence_needs_degrade_before_new_stream() {
     // Kill host 2 (losing disk) while cold bucket is still paused, then heal cold bucket and take
     // over cell B on host 1: host 1 reads stream 1 and misses the stream-2 commits, proving
     // `wal_shared_degrade_on_fence` is needed!
+    assert!(node_local::kill(nodes[1].id()).await);
     host_fs::lose(nodes[1].id());
-    node_local::kill(nodes[1].id()).await;
     faults.set(Odds::NONE);
     manager
         .spawn(async move { crate::try_take(1, cell_b, crate::token_of(2)).await })
