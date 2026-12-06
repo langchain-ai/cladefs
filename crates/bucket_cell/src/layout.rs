@@ -2050,6 +2050,17 @@ pub struct Version {
 /// oldest.
 pub const MAX_VERSIONS: usize = 256;
 
+/// cladefs: what a record and the newest state read after it make ([`Head::joined`], doc-33).
+#[derive(Debug)]
+pub enum Joined {
+    /// The cell's head.
+    Head(Head),
+    /// The state is of an epoch past the record's: a take landed between the two reads, its claim
+    /// and its taker's state. A race, never corruption: each reader says what it does then, as it
+    /// read the record (board 16361).
+    Behind,
+}
+
 impl Head {
     pub const FINAL: u64 = u64::MAX;
 
@@ -2209,21 +2220,30 @@ impl Head {
     }
 
     /// cladefs: `cell`'s head as a reader finds it of `record` and its newest state, `state`, if it
-    /// has one (doc-33): the record's taking, and the progress of the state, else of the 38 head
-    /// it converted ([`Record::legacy`]), else none. A deleted cell's versions are gone with it.
+    /// has one, read after it (doc-33): the record's taking, and the progress of the state, else
+    /// of the 38 head it converted ([`Record::legacy`]), else none. A deleted cell's versions are
+    /// gone with it. [`Joined::Behind`] if the state is of an epoch past the record's: a claim
+    /// that landed after the record was read, and its taker's state, which no record read after
+    /// them is ever behind (the spec's `OpenedFor`, whose read is one step, never sees it). A
+    /// state of an epoch a converted 38 head's progress covers is corrupt: no state of it was
+    /// ever written.
     pub fn joined(
         cell: CellId,
         record: Record,
         state: Option<EpochState>,
-    ) -> Result<Self, crate::Error> {
-        if let Some(state) = &state
-            && (state.epoch > record.epoch
-                || record.legacy.as_ref().is_some_and(|legacy| state.epoch <= legacy.epoch))
-        {
-            return Err(crate::Error::Corrupt(format!(
-                "{cell}: a state of epoch {} beside a record of {}",
-                state.epoch, record.epoch
-            )));
+    ) -> Result<Joined, crate::Error> {
+        if let Some(state) = &state {
+            if state.epoch > record.epoch {
+                return Ok(Joined::Behind);
+            }
+            if let Some(legacy) =
+                record.legacy.as_ref().filter(|legacy| state.epoch <= legacy.epoch)
+            {
+                return Err(crate::Error::Corrupt(format!(
+                    "{cell}: a state of epoch {} beside a record converting a head of epoch {}",
+                    state.epoch, legacy.epoch
+                )));
+            }
         }
         let (progress, from) = match state {
             Some(state) => {
@@ -2234,7 +2254,7 @@ impl Head {
         };
         let progress = progress.unwrap_or_default();
         let deleted = record.deleted();
-        Ok(Self {
+        Ok(Joined::Head(Self {
             format: record.format,
             owner: record.owner,
             made: record.made,
@@ -2258,7 +2278,7 @@ impl Head {
             dropped: progress.dropped,
             legacy: record.legacy,
             state: from,
-        })
+        }))
     }
 
     /// cladefs: whether the head is a record of format 39 or later, its progress in states

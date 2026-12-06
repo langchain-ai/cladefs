@@ -2482,6 +2482,92 @@ mod tests {
             assert_eq!(reads(once), (true, false), "a drop never counted, trusted");
         }
 
+        /// board 16361: a take landing between a read's GET of the record and its listing of the
+        /// states, its claim and its taker's first state, leaves a state of an epoch past the
+        /// record read. A race, not corruption: the read reads the record again, and the take it
+        /// was for goes on from the take that landed.
+        #[test]
+        fn takes_landing_between_a_reads_record_and_states_are_read_again() {
+            futures::executor::block_on(async {
+                let bucket = at(&Arc::new(InMemory::new()), layout::STORAGE_EPOCH_STATES);
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                let a = cutting(&first, 1, 0xa).await;
+                first.acknowledge().await.unwrap();
+                let (bucket2, once) = (bucket.clone(), AtomicBool::new(false));
+                // The failpoint is the process's: this test's read alone, on this thread, lands
+                // the take, never another test's running beside it.
+                let reader = std::thread::current().id();
+                fail::cfg_callback("head::record_read", move || {
+                    if std::thread::current().id() != reader || once.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let bucket = bucket2.clone();
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            let landed = Writer::open(bucket, CELL, 11, 0).await.unwrap();
+                            assert_eq!(landed.epoch(), 2);
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let opened = Writer::open(bucket.clone(), CELL, 12, 0).await;
+                fail::remove("head::record_read");
+                let opened = opened.unwrap();
+                let taken = &opened.taken().head;
+                assert_eq!((opened.epoch(), taken.end, ids(taken)), (3, a + 1, vec![0xa]));
+                let newest = states(&bucket).await.pop().unwrap();
+                assert_eq!((newest.epoch, newest.n, newest.closed_end), (3, 0, a + 1));
+            });
+        }
+
+        /// board 16361 (review 700): a state of an epoch past its record, the record read again
+        /// unchanged, is no take's that landed between the reads, as no record before the claim
+        /// of a state's epoch stands after it: corrupt, never read again without end.
+        #[test]
+        fn states_past_a_record_no_take_changed_are_corrupt() {
+            futures::executor::block_on(async {
+                let bucket = at(&Arc::new(InMemory::new()), layout::STORAGE_EPOCH_STATES);
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                assert_eq!(first.epoch(), 1);
+                let past = EpochState { epoch: 9, n: 0, ..EpochState::default() };
+                states::create(&*bucket, CELL, &past).await.unwrap();
+                let read = head::get(&*bucket, CELL).await;
+                assert!(matches!(read, Err(Error::Corrupt(_))), "head::get: {read:?}");
+                let trusted = states::trusted(&*bucket, CELL).await;
+                assert!(matches!(trusted, Err(Error::Corrupt(_))), "states::trusted: {trusted:?}");
+            });
+        }
+
+        /// board 16361: a taker whose claim another's take followed, that taker opening with its
+        /// first state before this one freezes, finds a state of an epoch past its claim's: it was
+        /// taken over ([`Error::Fenced`]), its cell not corrupt, and writes no state.
+        #[test]
+        fn takers_taken_over_before_they_freeze_are_fenced() {
+            futures::executor::block_on(async {
+                let bucket = at(&Arc::new(InMemory::new()), layout::STORAGE_EPOCH_STATES);
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&first, 1, 0xa).await;
+                first.acknowledge().await.unwrap();
+                let kms = crate::keys::testing::host_kms();
+                let read = head::read(&*bucket, CELL).await.unwrap();
+                let taking = head::Taking { holder: 11, ..head::Taking::default() };
+                let (held, keys) =
+                    crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
+                let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await;
+                let after = Writer::open(bucket.clone(), CELL, 12, 0).await.unwrap();
+                assert_eq!(after.epoch(), 3);
+                let late = Writer::holding(bucket.clone(), CELL, held, None, ring.unwrap()).await;
+                assert_eq!(late.map(drop), Err(Error::Fenced));
+                let epochs: Vec<_> = states(&bucket).await.iter().map(|s| s.epoch).collect();
+                assert_eq!(epochs, [1, 3], "the late taker wrote no state");
+            });
+        }
+
         /// Rule `contiguous_prefix`: a take's walk stops at the first segment missing. Without it,
         /// it counts a segment past a gap, never acknowledged, and its recovery finds the gap.
         #[test]

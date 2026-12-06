@@ -38,7 +38,7 @@
 use crate::bucket::{self, Bucket, Created, PutMode, Version};
 use crate::cell::Kind;
 use crate::keys::{Dek, InheritedDek, Kek};
-use crate::layout::{self, CellId, Head, Record};
+use crate::layout::{self, CellId, Head, Joined, Record};
 use crate::lifecycle::{Start, Step};
 use crate::{Error, rules};
 use bytes::Bytes;
@@ -129,29 +129,6 @@ impl Read {
         Self { version: None, head: Ok(None) }
     }
 
-    /// What `object`, the head's if found, says of `cell`'s head: of a record of 39, joined with
-    /// its newest state, read now ([`Head::joined`]).
-    async fn of(
-        bucket: &impl Bucket,
-        cell: CellId,
-        object: Option<bucket::Object>,
-    ) -> Result<Self, bucket::Refused> {
-        let Some(object) = object else { return Ok(Self::none()) };
-        let version = Some(object.meta.version.clone());
-        let head = match crate::states::format_of(&object.bytes) {
-            Some(format) if format >= 39 => match Record::decode(cell, &object.bytes) {
-                Err(error) => Err(error),
-                Ok(record) => match crate::states::newest(bucket, cell).await {
-                    Ok(state) => Head::joined(cell, record, state).map(Some),
-                    Err(Error::Refused(refused)) => return Err(refused),
-                    Err(error) => Err(error),
-                },
-            },
-            _ => Head::decode(cell, &object.bytes).map(Some),
-        };
-        Ok(Self { version, head })
-    }
-
     /// The head read, if there was one: [`Error::Format`] if it is of another format than this
     /// one.
     pub fn head(&self) -> Result<Option<Head>, Error> {
@@ -159,10 +136,70 @@ impl Read {
     }
 }
 
+/// cladefs: how many times a read of a record of 39 reads it again, a take having landed between
+/// its read of the record and its listing of the states ([`Joined::Behind`]), before it gives up,
+/// [`Error::Raced`]: each time, another take landed in that window, the record changed.
+const BEHIND_REREADS: u32 = 8;
+
+/// cladefs: the longest BUGGIFY holds a read's listing of the states back after its read of the
+/// record ([`read`]): past a take's claim, freeze, recovery and first state.
+#[cfg(feature = "full")]
+const BEHIND_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reads `cell`'s head, one GET, for a taking of it after ([`take`]), as with other reads a taking
-/// needs, at once (TASK-165.11). cladefs: refused, [`bucket::Refused`] (board 5861).
+/// needs, at once (TASK-165.11). cladefs: refused, [`bucket::Refused`] (board 5861). Of a record of
+/// 39, joined with its newest state, read after it (doc-33): the record read again while a take
+/// landing between the two leaves a state past it ([`Joined::Behind`], board 16361). A state past
+/// a record read again unchanged is no take's: corrupt, as no record before the claim of a state's
+/// epoch stands after it.
 pub async fn read(bucket: &impl Bucket, cell: CellId) -> Result<Read, bucket::Refused> {
-    Read::of(bucket, cell, bucket::get(bucket, &layout::head(cell)).await?).await
+    // The version of the record last found behind its states, and how many times it was.
+    let (mut behind, mut rereads) = (None, 0);
+    loop {
+        let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
+            return Ok(Read::none());
+        };
+        let version = object.meta.version;
+        let head = match of_object(bucket, cell, &object.bytes).await {
+            Ok(Joined::Head(head)) => Ok(Some(head)),
+            Ok(Joined::Behind) if behind.as_ref() == Some(&version) => Err(Error::Corrupt(
+                format!("{cell}: a state of an epoch past its record, which no take changed"),
+            )),
+            Ok(Joined::Behind) if rereads < BEHIND_REREADS => {
+                // Read again at once: the state found landed after its claim, which a read of the
+                // record now finds. Behind again, another take landed between: paused first.
+                if rereads > 0 {
+                    bucket.pause(rereads).await;
+                }
+                (behind, rereads) = (Some(version), rereads + 1);
+                continue;
+            }
+            Ok(Joined::Behind) => Err(Error::Raced),
+            Err(Error::Refused(refused)) => return Err(refused),
+            Err(error) => Err(error),
+        };
+        return Ok(Read { version: Some(version), head });
+    }
+}
+
+/// What `bytes`, `cell`'s head object's, say of its head: of a record of 39, joined with its newest
+/// state, read now ([`Head::joined`]).
+async fn of_object(bucket: &impl Bucket, cell: CellId, bytes: &[u8]) -> Result<Joined, Error> {
+    match crate::states::format_of(bytes) {
+        Some(format) if format >= 39 => {
+            let record = Record::decode(cell, bytes)?;
+            failpoint!("head::record_read");
+            // cladefs: BUGGIFY (board 16361, doc-24): the states listed long after the record was
+            // read, as a slow network or a paused process lists them, so that a take, its claim
+            // and its taker's first state, lands between ([`Joined::Behind`]).
+            #[cfg(feature = "full")]
+            if crate::buggify!(0.3) {
+                crate::buggify::hold(BEHIND_HOLD).await;
+            }
+            Head::joined(cell, record, crate::states::newest(bucket, cell).await?)
+        }
+        _ => Head::decode(cell, bytes).map(Joined::Head),
+    }
 }
 
 /// `cell`'s head, if it has one: [`Error::Format`] if it is of another format than this one,

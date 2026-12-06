@@ -529,9 +529,12 @@ pub enum Error {
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]
     OtherKind(&'static str),
-    /// cladefs: a taking found the head's keys changed from those it made what it gives for
-    /// ([`head::Given`]): another's taking gave them first. Its keys are made anew.
-    #[error("another taking gave the cell its keys first")]
+    /// cladefs: another's taking raced this: it found the head's keys changed from those it made
+    /// what it gives for ([`head::Given`]), another's taking giving them first, and its keys are
+    /// made anew; a trusted read found its cell's take mid-way still ([`states::trusted_waiting`]);
+    /// or a read of the head found takes landing between its reads of the record and its states,
+    /// time after time ([`head::read`], board 16361).
+    #[error("another's taking of the cell raced this")]
     Raced,
     /// cladefs: a fork of a version to a cell of another tenant's than the version's cell's, which
     /// its head doesn't say is shared ([`layout::Version::shared`], TASK-395.7), nor is the default

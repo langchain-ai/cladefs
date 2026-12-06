@@ -17,14 +17,16 @@
 //! first missing. What that writer wrote before the claim all returned before it, and the walk
 //! finds it; anything after was never counted.
 //!
-//! Readers take the epoch opened last from the newest state. One acting on states (a fork
+//! Readers take the epoch opened last from the newest state, read after the record: a state of an
+//! epoch past the record's is a take landed between the two, never corruption ([`Joined::Behind`]),
+//! and the record is read again (board 16361). One acting on states (a fork
 //! authorising a child, a pass deleting, a version given up as gone) reads them trusted
 //! ([`trusted`]): the record, the newest state, the record again, and acts only when the record's
 //! epoch is the newest state's and nothing changed between.
 
 use crate::bucket::{self, Bucket, Created};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, EpochState, Head, Kind, Record};
+use crate::layout::{self, CellId, EpochState, Head, Joined, Kind, Record};
 use crate::{Error, rules};
 
 /// How many times a trusted read waits out a take mid-way ([`trusted_waiting`]) before it gives
@@ -163,13 +165,25 @@ pub(crate) async fn trusted_after(
 ) -> Result<Option<Head>, Error> {
     failpoint!("states::record_read");
     let state = newest(bucket, cell).await?;
-    if rules().collector_reread {
+    let reread = rules().collector_reread;
+    if reread {
         let again = bucket::get(bucket, &layout::head(cell)).await?;
         if again.is_none_or(|again| again.meta.version != *version) {
             return Ok(None);
         }
     }
-    let head = Head::joined(cell, record, state)?;
+    let head = match Head::joined(cell, record, state)? {
+        Joined::Head(head) => head,
+        // The record read again unchanged across the states: a state past it is no take's, as no
+        // record before the claim of a state's epoch stands after it.
+        Joined::Behind if reread => {
+            return Err(Error::Corrupt(format!(
+                "{cell}: a state of an epoch past its record, which no take changed"
+            )));
+        }
+        // The record read once (rule `collector_reread` off): a take may have landed between.
+        Joined::Behind => return Ok(None),
+    };
     if !rules().collector_to_state_end {
         return past_state_end(bucket, cell, head).await.map(Some);
     }
@@ -284,14 +298,18 @@ pub async fn walked(
 /// (doc-33, Take step 2): `claimed`, the head as the take's claim left it, with the progress of
 /// F's newest state, read now, walked past its end ([`walked`]). F is the newest epoch with a
 /// state; else that of the 38 head the claim converted, with no walk; else the epoch the cell's
-/// first claim opened, from its first segment.
+/// first claim opened, from its first segment. [`Error::Fenced`] if a state of an epoch past the
+/// claim's stands: another's take since, whose taker opened with it (board 16361).
 pub async fn freeze(
     bucket: &impl Bucket,
     cell: CellId,
     claimed: &Head,
     keys: &Ring,
 ) -> Result<Head, Error> {
-    let base = Head::joined(cell, Record::of(claimed), newest(bucket, cell).await?)?;
+    let newest = newest(bucket, cell).await?;
+    let Joined::Head(base) = Head::joined(cell, Record::of(claimed), newest)? else {
+        return Err(Error::Fenced);
+    };
     walked(bucket, cell, base, keys).await
 }
 
