@@ -253,7 +253,7 @@ fn checked(
     };
     let digest = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
     futures::stream::unfold(Some((all, 0u64, digest)), move |state| {
-        let path = path.clone();
+        let (path, crc) = (path.clone(), crc.clone());
         async move {
             let (mut all, seen, mut digest) = state?;
             match all.next().await {
@@ -323,7 +323,7 @@ async fn read_object(
     let bytes = verified(first.checksummed_data, path)?;
     let (stall, at) = (gcs.inner.stall, path.clone());
     let rest = futures::stream::unfold(Some(messages), move |messages| {
-        let at = at.clone();
+        let (at, said) = (at.clone(), said.clone());
         async move {
             let mut messages = messages?;
             let next = match tokio::time::timeout(stall, messages.message()).await {
