@@ -1575,8 +1575,10 @@ fn stalled(pending: u64, max: u64, commits: u64, oldest: Option<Duration>) -> St
 /// What a wait on the uploader waits for ([`Shared::ask`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Awaited {
-    /// The commits up to an epoch uploaded and acknowledged: a commit's durability, which uploading
-    /// failing later takes nothing from.
+    /// The commits up to an epoch uploaded and acknowledged by the bucket: a commit's durability,
+    /// which uploading failing later takes nothing from, the record of that acknowledgement on the
+    /// cell's disk among it (board 16616: the user's decision, 2026-12-06). That record, two fsyncs
+    /// on a host's disk, follows: before, a waiter waited for it too, seconds on a loaded disk.
     Uploaded,
     /// The lag within its bounds (`Options::max_lag`, `Options::max_lag_bytes`), for a commit made
     /// since: refused once uploading failed, as no commit made since is its cell's (TASK-550).
@@ -1592,9 +1594,11 @@ enum Waiting {
 
 #[derive(Default)]
 struct Progress {
-    /// The last epoch uploaded and acknowledged locally.
-    uploaded: u64,
-    /// The last epoch durably acknowledged in the cold bucket head (`>= uploaded`, board 15110).
+    /// The last epoch whose acknowledgement the cell recorded on its disk, its write-ahead log let
+    /// go of up to it: what the oldest commit waiting goes by, and the lag's bytes.
+    recorded: u64,
+    /// The last epoch the bucket acknowledged (`>= recorded`, board 15110): what a commit's
+    /// upload waits for ([`Awaited::Uploaded`], board 16616), and the lag's commits.
     head_acknowledged: u64,
     /// Why uploading stopped, if it did.
     failed: Option<Failure>,
@@ -1642,7 +1646,8 @@ pub struct Taking {
 pub struct UploadStatus {
     /// Its writer's taking of its cell's head, once taken.
     pub taking: Option<Taking>,
-    /// The epoch of the cell's latest commit uploaded.
+    /// The epoch of the cell's latest commit uploaded, its acknowledgement recorded on the cell's
+    /// disk.
     pub uploaded: u64,
     /// The bytes of its write-ahead log not yet acknowledged.
     pub pending_bytes: u64,
@@ -1659,11 +1664,11 @@ impl Progress {
         self.head_acknowledged = self.head_acknowledged.max(epoch);
     }
 
-    /// Notes the cell's commits through `epoch` uploaded.
-    fn uploaded_through(&mut self, epoch: u64) {
+    /// Notes the cell's commits through `epoch` acknowledged, and the acknowledgement recorded.
+    fn recorded_through(&mut self, epoch: u64) {
         self.head_acknowledged_through(epoch);
-        self.uploaded = self.uploaded.max(epoch);
-        while self.seen.front().is_some_and(|(seen, _)| *seen <= self.uploaded) {
+        self.recorded = self.recorded.max(epoch);
+        while self.seen.front().is_some_and(|(seen, _)| *seen <= self.recorded) {
             self.seen.pop_front();
         }
     }
@@ -1675,8 +1680,9 @@ impl<D: Dir> Uploader<D> {
         self.shared.cell()
     }
 
-    /// Returns once the commits up to `epoch` are uploaded and acknowledged: a future, which holds
-    /// no thread while it waits, as for a sync that object storage keeps waiting (TASK-43.6).
+    /// Returns once the commits up to `epoch` are uploaded and acknowledged by the bucket
+    /// ([`Awaited::Uploaded`]): a future, which holds no thread while it waits, as for a sync that
+    /// object storage keeps waiting (TASK-43.6).
     pub fn uploaded(
         &self,
         epoch: u64,
@@ -1714,10 +1720,32 @@ impl<D: Dir> Uploader<D> {
         }
     }
 
-    /// The epoch of the cell's latest commit uploaded and acknowledged, as the uploader says,
-    /// whether or not it stopped.
+    /// The epoch of the cell's latest commit uploaded and acknowledged, the acknowledgement recorded
+    /// on the cell's disk, as the uploader says, whether or not it stopped: behind what
+    /// [`Uploader::uploaded`] tells its waiters, the bucket's acknowledgement (board 16616).
     pub fn last_uploaded(&self) -> u64 {
         self.shared.last_uploaded()
+    }
+
+    /// cladefs: returns once the cell recorded the acknowledgement of the commits up to `epoch`
+    /// ([`Uploader::last_uploaded`]), or the uploader failed: what a test reading where the cell
+    /// holds their extents waits for, behind [`Uploader::uploaded`] (board 16616).
+    #[cfg(test)]
+    pub(crate) async fn recorded(&self, epoch: u64) -> Result<(), Failure> {
+        let shared = &self.shared;
+        loop {
+            let changed = shared.changed.listen();
+            {
+                let progress = shared.progress();
+                if progress.recorded >= epoch {
+                    return Ok(());
+                }
+                if let Some(failed) = progress.failed.clone() {
+                    return Err(failed);
+                }
+            }
+            changed.await;
+        }
     }
 
     /// What the uploader has done, and has left to do.
@@ -1728,7 +1756,7 @@ impl<D: Dir> Uploader<D> {
         let progress = shared.progress();
         Ok(UploadStatus {
             taking: progress.taking,
-            uploaded: progress.uploaded,
+            uploaded: progress.recorded,
             pending_bytes,
             oldest_pending: progress.seen.front().map(|(_, seen)| *seen),
             stalls: progress.stalls,
@@ -2330,9 +2358,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         })
     }
 
-    /// The epoch of the cell's latest commit uploaded and acknowledged.
+    /// The epoch of the cell's latest commit uploaded and acknowledged, the acknowledgement
+    /// recorded on the cell's disk.
     pub(crate) fn last_uploaded(&self) -> u64 {
-        self.progress().uploaded
+        self.progress().recorded
     }
 
     /// The epoch of the cell's latest commit acknowledged in the bucket head.
@@ -2385,7 +2414,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let epoch = self.cell().last_commit()?;
         let mut progress = self.progress();
         let newer = progress.seen.back().is_none_or(|(seen, _)| *seen < epoch);
-        if epoch > progress.uploaded && newer {
+        if epoch > progress.recorded && newer {
             progress.seen.push_back((epoch, SystemTime::now()));
         }
         Ok(())
@@ -2403,7 +2432,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if awaited == Awaited::Lag {
             progress.stalls += 1;
             let pending = self.cell().wal_bytes()?;
-            let commits = epoch.saturating_sub(progress.uploaded);
+            let commits = epoch.saturating_sub(progress.head_acknowledged);
             // A clock gone back: no age to say.
             let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
             let max = self.options.max_lag_bytes;
@@ -2415,9 +2444,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// What waiting for `awaited` up to `epoch` finds in `progress`: done, or failed, or, if
-    /// nothing yet, `None`. The commits up to `epoch` uploaded are done, whether or not uploading
-    /// failed since; the lag, which a commit made since waits for, is never done once it failed,
-    /// that commit its cell's no more (TASK-550).
+    /// nothing yet, `None`. The commits up to `epoch` the bucket acknowledged are done, whether or
+    /// not uploading failed since, its record of that acknowledgement among it (board 16616); the
+    /// lag, which a commit made since waits for, is never done once it failed, that commit its
+    /// cell's no more (TASK-550).
     fn reached(
         &self,
         progress: &Progress,
@@ -2426,22 +2456,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) -> Option<Result<(), Failure>> {
         let failed = || progress.failed.clone().map(Err);
         match awaited {
-            Awaited::Lag => failed().or_else(|| match self.within_lag(progress.uploaded, epoch) {
-                Ok(true) => Some(Ok(())),
-                Ok(false) => None,
-                Err(err) => Some(Err(err)),
-            }),
-            Awaited::Uploaded if progress.uploaded >= epoch => Some(Ok(())),
+            Awaited::Lag => {
+                failed().or_else(|| match self.within_lag(progress.head_acknowledged, epoch) {
+                    Ok(true) => Some(Ok(())),
+                    Ok(false) => None,
+                    Err(err) => Some(Err(err)),
+                })
+            }
+            Awaited::Uploaded if progress.head_acknowledged >= epoch => Some(Ok(())),
             Awaited::Uploaded => failed(),
         }
     }
 
-    /// Whether, `uploaded` up to, the commits up to `epoch` are, and the bytes of the write-ahead
-    /// log within `Options::max_lag_bytes`: bytes only bound how far commits go ahead, not when one
-    /// is durable.
-    fn within_lag(&self, uploaded: u64, epoch: u64) -> Result<bool, Failure> {
+    /// Whether, `acknowledged` up to, the commits up to `epoch` are, and the bytes of the
+    /// write-ahead log within `Options::max_lag_bytes`: bytes only bound how far commits go ahead,
+    /// not when one is durable. The commits go by the bucket's acknowledgement, as their upload's
+    /// waiters do (board 16616): by the record of it
+    /// on the cell's disk, a commit waited for that record behind its upload's waiter told; the
+    /// bytes, the cell's disk's, go by that record.
+    fn within_lag(&self, acknowledged: u64, epoch: u64) -> Result<bool, Failure> {
         let max_bytes = self.options.max_lag_bytes;
-        Ok(uploaded >= epoch && self.cell().wal_bytes()? <= max_bytes)
+        Ok(acknowledged >= epoch && self.cell().wal_bytes()? <= max_bytes)
     }
 
     /// cladefs: what `waiting` finds in `progress`: done, or failed, or, if nothing yet, `None`
@@ -3299,7 +3334,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
             self.hold_ring(&keys);
             let mut progress = self.progress();
-            progress.uploaded_through(u64::MAX);
+            progress.recorded_through(u64::MAX);
             return Ok(Started::Writer(None));
         }
         // cladefs: a cell made here, its head's making not done as its last opening here closed:
@@ -4020,7 +4055,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return;
         }
         if let Some(last) = recovered {
-            self.progress().uploaded_through(epoch_of(last));
+            self.progress().recorded_through(epoch_of(last));
         }
         self.changed.notify(usize::MAX);
     }
@@ -4255,9 +4290,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let acked = in_flight.acknowledged(through);
         // Record cold-head acknowledgement immediately once the cold head CAS succeeds so local
         // version reporting matches the bucket head even if local WAL acknowledgement later fails
-        // (board 15110).
+        // (board 15110). The commits' upload waiters are told now too, not after the record on the
+        // cell's disk below, which a loaded host's disk held for seconds (board 16616).
         if let Some(last_epoch) = acked.last().map(|segment| segment.epoch()) {
             self.progress().head_acknowledged_through(last_epoch);
+            self.changed.notify(usize::MAX);
         }
         in_flight.acknowledging.extend(acked);
         if retry_waiting {
@@ -4322,7 +4359,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let still_waiting = !in_flight.acknowledging.is_empty();
         if let Some(epoch) = epoch {
             failing!("upload::released");
-            self.progress().uploaded_through(epoch);
+            self.progress().recorded_through(epoch);
             self.changed.notify(usize::MAX);
         }
         Ok(if !still_waiting {

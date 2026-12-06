@@ -925,8 +925,9 @@ impl World {
                 if let Some(writer) = uploader.writer() {
                     self.stamps.insert((cell, writer.epoch()), lineage);
                 }
-                // Its guest is told of what was uploaded, its own commits.
-                let uploaded = uploader.last_uploaded();
+                // Its guest is told of what was uploaded, its own commits: as the bucket acknowledged
+                // them, as a wait on their upload is told (board 16616).
+                let uploaded = uploader.head_acknowledged();
                 let commits = &self.commits;
                 let acked: Vec<u64> = (self.lineages[&lineage].range(..=uploaded))
                     .map(|(_, &tag)| tag)

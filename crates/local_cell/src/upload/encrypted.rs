@@ -231,7 +231,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Writes `data` to `extent`, commits and waits for its upload.
+/// Writes `data` to `extent`, commits and waits for its upload ([`recorded`]).
 async fn written(
     cell: &LocalCell<MemDir>,
     uploader: &Uploader<MemDir>,
@@ -240,7 +240,15 @@ async fn written(
 ) {
     cell.write(extent, 0, data).await.unwrap();
     cell.commit(None).await.unwrap();
-    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    recorded(cell, uploader).await;
+}
+
+/// Waits for the cell's commits uploaded, and their acknowledgement recorded, which a wait on
+/// their upload comes before (board 16616): the cell then holds their extents in the bucket.
+async fn recorded(cell: &LocalCell<MemDir>, uploader: &Uploader<MemDir>) {
+    let last = cell.last_commit().unwrap();
+    uploader.uploaded(last).await.unwrap();
+    uploader.recorded(last).await.unwrap();
 }
 
 /// The data of `extent`, `len` bytes, as `cell` reads it: through `host`'s fetchers, if its data
@@ -533,7 +541,7 @@ async fn own_extents_copied_to_another_key_are_refused() {
     cell.write(one, 0, &noise(1, large)).await.unwrap();
     cell.write(other, 0, &noise(2, large)).await.unwrap();
     cell.commit(None).await.unwrap();
-    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    recorded(&cell, &uploader).await;
     let (at_one, at_other) = (location(&cell, one), location(&cell, other));
     assert!(matches!(layout::kind(&at_one.key), layout::Kind::Extent { .. }), "{}", at_one.key);
     assert_eq!(read(&world, &host, &cell, other, large).await, Ok(noise(2, large)));
@@ -1157,7 +1165,7 @@ async fn encrypted_cells_frame_in_place_writing_what_clear_cells_write() {
             open_cell.read(extent, 0, &mut buf).unwrap();
             assert!(buf == data, "{extent:?} read back");
         }
-        uploader.uploaded(open_cell.last_commit().unwrap()).await.unwrap();
+        recorded(&open_cell, &uploader).await;
         {
             assert_eq!(clear_files(&dir, &all), Vec::<String>::new());
             assert_eq!(in_the_clear(world.objects().await, &all), Vec::<String>::new());
@@ -1551,7 +1559,7 @@ async fn shredded_cells_at(storage: u32) {
         written(&open_cell, &uploader, kept, &noise(cell.id, 4096)).await;
         open_cell.free(freed).unwrap();
         open_cell.commit(None).await.unwrap();
-        uploader.uploaded(open_cell.last_commit().unwrap()).await.unwrap();
+        recorded(&open_cell, &uploader).await;
         let location = location(&open_cell, kept);
         let _held = reader.memory.keys().hold(open_cell.keys().clone());
         assert_eq!(fetched_by(&fetcher, kept, &location, 4096).await, Ok(noise(cell.id, 4096)));

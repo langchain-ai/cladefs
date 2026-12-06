@@ -444,7 +444,16 @@ async fn fetches_of_extents_relocated_meanwhile_read_where_they_went() {
     let (cell, _dir) = cell(1 << 20).await;
     let extent = id(&cell, 1);
     write(&cell, extent, 0, &pattern(6, BLOCK)).await.unwrap();
-    cell.commit(None).await.unwrap();
+    // A commit returns at the bucket's acknowledgement, its segment leaving the cell, which then
+    // reads the extent there, once the cell recorded it after (board 16616).
+    let committed = async || {
+        cell.commit(None).await.unwrap();
+        let (last, uploader) = (cell.local.last_commit().unwrap(), cell.uploader().unwrap());
+        while uploader.last_uploaded() < last {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    committed().await;
     let in_bucket = || match cell.local.place(extent).unwrap() {
         Some(local_cell::Place::Bucket(at)) => at,
         place => panic!("{extent:?} at {place:?}"),
@@ -453,7 +462,7 @@ async fn fetches_of_extents_relocated_meanwhile_read_where_they_went() {
     let relocating =
         local_cell::Relocating { extent, from: from.clone(), data: pattern(6, BLOCK).into() };
     assert_eq!(cell.local.relocate(vec![relocating]).await.unwrap().bytes, BLOCK as u64);
-    cell.commit(None).await.unwrap();
+    committed().await;
     let to = in_bucket();
     assert_ne!(to.key, from.key);
     cell.bucket().delete(&from.key).await.unwrap();

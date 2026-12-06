@@ -67,9 +67,12 @@
 (* hold such runs until that one; writers acknowledge, and so heads name,  *)
 (* only between commits. An upload creates its extent of its own, then     *)
 (* puts its segment in flight; an acknowledgement swaps the head to name   *)
-(* the WAL's prefix landed. A host crashes keeping its WALs, to their last *)
-(* durable commits with "cut" (local recovery keeping commits whole), or   *)
-(* losing them. Placements give hosts fencing tokens. Cells are deleted by *)
+(* the WAL's prefix landed; with "unrecorded", its record on the host's    *)
+(* disk, which trims the WAL, may fail after its commits are told uploaded *)
+(* (board 16616): the writer stops, its WAL whole. A host crashes keeping  *)
+(* its WALs, to their last durable commits with "cut" (local recovery      *)
+(* keeping commits whole), or losing them. Placements give hosts fencing   *)
+(* tokens. Cells are deleted by                                            *)
 (* their placements (the head swapped to the final epoch, then the record  *)
 (* marked deleted: lifecycle::delete), and forks of versions failing by    *)
 (* their restores.                                                         *)
@@ -335,7 +338,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
            "deleteRoot", "version", "dropVersion", "state", "ackSplit", "lateStates",
-           "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit"}
+           "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit", "unrecorded"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -1171,7 +1174,9 @@ AckGet(h, b) ==
 \* Its answer: the record the writer's taking, the prefix acknowledged, its commits told uploaded,
 \* the versions its segments cut its (versionsAcked), for its next state to name; else the writer
 \* stops, taken over. The prefix the one fixed as the GET was sent (prefixBeforeGet); without the
-\* rule, the one landed by the answer, a segment landing after the GET among it.
+\* rule, the one landed by the answer, a segment landing after the GET among it. Told uploaded
+\* before the WAL's record of it on the host's disk trims it (board 16616): with "unrecorded",
+\* that record may fail, and the writer stops, its WAL whole, as a crash before it leaves it too.
 AckApplyWith(h, b, g) ==
     LET s == ses[h][b]
         ws == wal[h][b]
@@ -1193,8 +1198,12 @@ AckApplyWith(h, b, g) ==
                         !.sput = IF first THEN None ELSE @]
     IN /\ Ready(h, b)
        /\ IF ~g.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, acked>>
-          ELSE /\ wal' = [wal EXCEPT ![h][b] = SubSeq(ws, n + 1, Len(ws))]
-               /\ ses' = [ses EXCEPT ![h][b] = s2]
+          ELSE /\ \E recorded \in IF "unrecorded" \in Can THEN BOOLEAN ELSE {TRUE} :
+                    IF recorded
+                    THEN /\ wal' = [wal EXCEPT ![h][b] = SubSeq(ws, n + 1, Len(ws))]
+                         /\ ses' = [ses EXCEPT ![h][b] = s2]
+                    ELSE /\ ses' = [ses EXCEPT ![h][b] = [s2 EXCEPT !.pc = "stopped"]]
+                         /\ UNCHANGED wal
                /\ acked' = [acked EXCEPT ![b] = @ \cup CommitsOf(P)]
                \* A lazy first state counted with it: the drops it names told done.
                /\ commits' = IF first
@@ -1205,6 +1214,7 @@ AckApplyWith(h, b, g) ==
        /\ seen' = seen \cup (IF ~g.ok THEN {"ackRefused"} ELSE {})
                        \cup (IF AckPrefix(h, b) > g.n THEN {"landedAfterGet"} ELSE {})
                        \cup (IF g.ok /\ first THEN {"ackOpened"} ELSE {})
+                       \cup (IF g.ok /\ ses'[h][b].pc = "stopped" THEN {"ackUnrecorded"} ELSE {})
        /\ ~g.ok => UNCHANGED commits
        /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
        /\ UNCHANGED <<nextTag, minted, twice, makers, relocated, doomed, taken, placed, errors>>
@@ -1896,6 +1906,7 @@ NoUploadBeforeState == "uploadBeforeState" \notin seen
 NoAckOpened == "ackOpened" \notin seen
 NoLazyLateState == "lazyLateState" \notin seen
 NoEagerReturn == "eagerReturn" \notin seen
+NoAckUnrecorded == "ackUnrecorded" \notin seen
 NoPastEndWalked == "pastEndWalked" \notin seen
 NoDroppedPastEnd == "droppedPastEnd" \notin seen
 NoPastStateEnd == "pastStateEnd" \notin seen

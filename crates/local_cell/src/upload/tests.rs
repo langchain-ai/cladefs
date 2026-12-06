@@ -170,7 +170,15 @@ impl Doc27 {
             self.cell.free(Self::extent(sequence)).unwrap();
         }
         self.cell.commit(None).await.unwrap();
-        self.uploader.uploaded(self.cell.last_commit().unwrap()).await.unwrap();
+        self.recorded().await;
+    }
+
+    /// Waits for the cell's commits uploaded, and their acknowledgement recorded, which a wait
+    /// on their upload comes before (board 16616): the cell holds their extents in the bucket.
+    async fn recorded(&self) {
+        let last = self.cell.last_commit().unwrap();
+        self.uploader.uploaded(last).await.unwrap();
+        self.uploader.recorded(last).await.unwrap();
     }
 
     /// Waits until `holds` holds of the cell.
@@ -296,7 +304,7 @@ async fn rounds_relocate_out_of_sparse_segments_no_kept_state_reads() {
     assert_eq!(round(block).await, block, "a block allowed");
     assert_eq!(round(u64::MAX).await, block, "the rest");
     assert_eq!(round(u64::MAX).await, 0, "nothing sparse");
-    cell.uploader.uploaded(cell.cell.last_commit().unwrap()).await.unwrap();
+    cell.recorded().await;
     for sequence in [6, 7] {
         let key = cell.in_bucket(sequence).expect("in the bucket");
         assert!(
@@ -459,7 +467,7 @@ async fn rounds_waiting_for_writes_hold_no_upload_back() {
         [6, 7].iter().all(|&at| cell.in_bucket(at).as_deref() != Some(first.as_str()))
     })
     .await;
-    cell.uploader.uploaded(cell.cell.last_commit().unwrap()).await.unwrap();
+    cell.recorded().await;
     assert_eq!(cell.cell.sparse(|_| false).unwrap(), []);
     for sequence in [6, 7] {
         assert_ne!(cell.in_bucket(sequence), Some(first.clone()), "{sequence}");
@@ -627,14 +635,21 @@ async fn acknowledgements_a_full_disk_refuses_wait_for_room() {
     cell.write(ExtentId::new(CELL.id, 2), 0, &[2; 4096]).await.unwrap();
     cell.commit(None).await.unwrap();
     fail::remove("wal::start");
-    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    let last = cell.last_commit().unwrap();
+    uploader.uploaded(last).await.unwrap();
+    // Its waiter told at the bucket's acknowledgement, the record on the cell's disk after it
+    // (board 16616).
+    uploader.recorded(last).await.unwrap();
     assert_eq!(cell.closed(usize::MAX).await.unwrap().len(), 0, "its segments left in it");
     scenario.teardown();
 }
 
 /// board 5359: the cell's disk failing the record of an acknowledgement otherwise than a full
-/// disk does (EIO) fails the uploader with it, and a wait on the upload returns that failure:
-/// before, the record was tried again for ever, as a full disk's is, and the wait never ended.
+/// disk does (EIO) fails the uploader with it, which stops, and a wait on a later upload returns
+/// that failure: before, the record was tried again for ever, as a full disk's is, and the wait
+/// never ended. board 16616 (the user's decision, 2026-12-06): the wait on the commit the bucket
+/// acknowledged is told `Ok` at that acknowledgement, which the record failing after takes
+/// nothing from.
 #[tokio::test(flavor = "multi_thread")]
 async fn acknowledgements_a_failing_disk_refuses_fail_the_uploader() {
     let scenario = fail::FailScenario::setup();
@@ -656,13 +671,22 @@ async fn acknowledgements_a_failing_disk_refuses_fail_the_uploader() {
             .await
             .unwrap();
     cell.made().unwrap();
+    let mut running = uploaders();
+    assert_eq!(*running.borrow(), 1);
     fail::cfg("wal::start", "return(eio)").unwrap();
     cell.write(ExtentId::new(CELL.id, 1), 0, &[1; 4096]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    let acknowledged = cell.last_commit().unwrap();
+    uploader.uploaded(acknowledged).await.unwrap();
+    // The uploader stops by itself, failed: nothing closed it.
+    running.wait_for(|running| *running == 0).await.unwrap();
+    cell.write(ExtentId::new(CELL.id, 2), 0, &[2; 4096]).await.unwrap();
     cell.commit(None).await.unwrap();
     let waited = uploader.uploaded(cell.last_commit().unwrap()).await;
     let failure = format!("{:#}", waited.unwrap_err());
     assert!(failure.contains("writing the WAL's start"), "{failure}");
     assert_eq!(uploader.failed().map(|failed| format!("{failed:#}")), Some(failure));
+    assert!(uploader.last_uploaded() < acknowledged, "recorded on a failing disk");
     fail::remove("wal::start");
     scenario.teardown();
 }
