@@ -995,7 +995,7 @@ pub async fn promote_take_writer(
     let (held, cell_keys) = keys::taking(&*bucket, &runtime.keys.kms, cell, read, taking).await?;
     let ring = keys::ring(&*bucket, &cell_keys, cell, &held.head, true).await?;
     let ring_hold = runtime.keys.ring.hold(ring.clone());
-    let writer = Writer::holding(bucket, cell, held, None, ring)
+    let writer = Writer::holding(bucket, cell, held, None, ring, bucket_cell::writer::Open::Eager)
         .await?
         .uploading_within(runtime.uploads.clone());
     Ok((writer, ring_hold))
@@ -1099,6 +1099,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// and what says it went, the cell it held with it, which [`Shared::run`] waits for.
     relocation:
         Mutex<Option<(futures::future::AbortHandle, futures::channel::oneshot::Receiver<()>)>>,
+    /// cladefs: what aborts the task counting a lazy open's first state, as the uploader winds up:
+    /// nothing of a writer cut short asks the bucket after its close returned (review 741).
+    settling: Mutex<Option<futures::future::AbortHandle>>,
     /// cladefs: active Fast WAL sink for a fast-WAL cell (doc-29), set once, as its writer takes the
     /// cell: no lock a panic could poison for its other users (board 9412).
     fast_wal_sink: std::sync::OnceLock<Arc<crate::fast_wal::FastWalSink>>,
@@ -1987,6 +1990,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys,
             held: Mutex::default(),
             relocation: Mutex::default(),
+            settling: Mutex::default(),
             fast_wal_sink: std::sync::OnceLock::new(),
             fast_wal_done: Mutex::default(),
             stop_token: std::sync::OnceLock::new(),
@@ -2232,6 +2236,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     async fn wind_up(&self) {
         if let Some(sink) = self.fast_wal_sink.get() {
             sink.stop();
+        }
+        // Counted already on a clean stop ([`Shared::settled_unless_cut`]); cut short, given up.
+        let settling =
+            self.settling.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(abort) = settling {
+            abort.abort();
         }
         let fast_wal_done =
             self.fast_wal_done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -2489,6 +2499,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         && !ack_wanted
                         && relocating.is_none()
                     {
+                        // A lazy open's first state counted before it stops, so that a cell opened
+                        // only to be read is not left mid-take (doc-33 Take step 5, review 738);
+                        // given up if cut short meanwhile, a writer opening it again here waiting
+                        // for it (review 740).
+                        if self.settled_unless_cut(&writer).await.is_err() {
+                            return self
+                                .fail(&writer, Failure::msg("the uploader stopped, cut short"));
+                        }
                         // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
                         // `checkpoint_min_on_close` once the cell already has a checkpoint and the
                         // head's checkpoint covers every segment that freed extents and every named
@@ -2945,8 +2963,41 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // of its cells into new cells take, filled off this path (TASK-411.4).
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
-        let writer = Writer::holding(bucket.clone(), cell, held, before, keys).await?;
+        // cladefs: open lazily (doc-33 Take steps 3-5, board 16161), its first state counted in the
+        // background, only if this host's WAL holds nothing of the cell (rule
+        // `wal_acks_after_state`: its open acknowledges and trims that WAL's prefix the cell holds)
+        // and no fast WAL is active or about to be (FastWal.tla's `stateFirst`).
+        let lazy = !(recovering.has_wal() && bucket_cell::rules().wal_acks_after_state)
+            && !want_fast_wal_pre
+            && old_active_pre.is_none();
+        let open = match lazy {
+            true => bucket_cell::writer::Open::Lazy,
+            false => bucket_cell::writer::Open::Eager,
+        };
+        let writer = Writer::holding(bucket.clone(), cell, held, before, keys, open).await?;
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
+        if lazy {
+            // Its first state counted now, with nothing to commit, so that a cell opened only to
+            // be read is not left mid-take; a commit's acknowledgement counts it sooner. What it
+            // recovered is told uploaded only then ([`Shared::took`]); a writer taken over before
+            // fails its uploader, which admits nothing after (review 738).
+            let (settling, shared) = (writer.clone(), Arc::downgrade(self));
+            // What it recovered: what counting its first state tells uploaded, never a commit
+            // acknowledged since, which waits for its WAL's record (review 739).
+            let recovered = writer.state().last_commit;
+            let (abort, registration) = futures::future::AbortHandle::new_pair();
+            *self.settling.lock().unwrap() = Some(abort);
+            let counting = async move {
+                let settled = settling.settle().await;
+                let Some(shared) = shared.upgrade() else { return };
+                match settled {
+                    Ok(()) => shared.counted(&settling, recovered),
+                    Err(err) => shared.fail(&settling, err.into()),
+                }
+            };
+            let counting = futures::future::Abortable::new(counting, registration);
+            (self.spawn)(counting.map(|_| ()).boxed());
+        }
         let keys = writer.keys().clone();
         let mut recovering = recovering;
         // Propagate the target cell's owning bucket storage gate into `LocalCell` framing and WAL
@@ -3176,10 +3227,46 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let taking = Taking { token, epoch: writer.epoch(), taken: SystemTime::now(), fast_wal };
         let mut progress = self.progress();
         (progress.next_sequence, progress.taking) = (writer.chain().next_sequence(), Some(taking));
-        if let Some(last) = writer.state().last_commit {
-            progress.uploaded_through(epoch_of(last));
-        }
         drop(progress);
+        self.counted(writer, writer.state().last_commit);
+    }
+
+    /// cladefs: `writer`'s lazy open's first state counted ([`Writer::settle`]), unless the
+    /// uploader is cut short first ([`Uploader::cut_short`]): `Err` then. A failure to count it
+    /// is logged; its writer stopped.
+    async fn settled_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
+        let mut settling = std::pin::pin!(writer.settle());
+        fail::fail_point!("upload::settling");
+        loop {
+            let mut woken = std::pin::pin!(self.wake.notified());
+            woken.as_mut().enable();
+            if self.progress().cut {
+                return Err(());
+            }
+            match futures::future::select(settling.as_mut(), woken).await {
+                futures::future::Either::Left((settled, _)) => {
+                    if let Err(err) = settled {
+                        log::warn!("cladefs: counting the first state of {}: {err}", writer.cell());
+                    }
+                    return Ok(());
+                }
+                futures::future::Either::Right(((), _)) => continue,
+            }
+        }
+    }
+
+    /// cladefs: what `writer` recovered, `recovered`, its last commit, told uploaded, once its
+    /// taking counts: at once, but for a
+    /// lazy open whose first state no GET counted yet (doc-33 Take step 5, review 738): the
+    /// segments its take walked past the newest state's end may yet be lost to a take going on
+    /// from a late state, until then.
+    fn counted(&self, writer: &Writer<B>, recovered: Option<u64>) {
+        if !writer.counted() {
+            return;
+        }
+        if let Some(last) = recovered {
+            self.progress().uploaded_through(epoch_of(last));
+        }
         self.changed.notify(usize::MAX);
     }
 

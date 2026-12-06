@@ -2465,3 +2465,178 @@ fn bucket_runtime_threads_scale_with_cpus_and_override() {
     assert_eq!(super::bucket_runtime_threads_for(32, Some("0")), 20);
     assert_eq!(super::bucket_runtime_threads_for(32, Some("not-a-number")), 20);
 }
+
+/// board 16161 (doc-33 Take step 5, rule `wal_acks_after_state`): a host back with a WAL holding
+/// some of the cell opens it eagerly, its first state counted before it serves, as its open
+/// acknowledges and trims that WAL's prefix the cell holds; another host, holding none of it, the
+/// migration, opens lazily, its first state counted after.
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_open_lazily_only_on_hosts_holding_no_wal_of_the_cell() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let scenario = fail::FailScenario::setup();
+    let lazy = Arc::new(AtomicU64::new(0));
+    let opened_lazily = lazy.clone();
+    fail::cfg_callback("writer::first_state", move || {
+        opened_lazily.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    // Nothing uploaded but what a test waits for.
+    let options = Options { interval: Duration::from_secs(3600), ..Options::default() };
+    let doc = Doc27::open(options.clone()).await;
+    doc.segment(1..2, &[]).await;
+    doc.cell.write(Doc27::extent(2), 0, &[2; BLOCK]).await.unwrap();
+    doc.cell.commit(None).await.unwrap();
+    let Doc27 { host, bucket, dir, cell, uploader } = doc;
+    uploader.cut_short()();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+
+    let recovering = LocalCell::recover(dir.clone()).unwrap();
+    assert!(recovering.has_wal(), "its WAL holds the commit not uploaded");
+    let opening = (2, Options { token: 6, ..options.clone() });
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), opening, &host).await.unwrap();
+    assert_eq!(lazy.load(Ordering::SeqCst), 0, "opened eagerly: its WAL held some of the cell");
+    let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
+    assert_eq!(head.state.map(|(epoch, _)| epoch), Some(head.epoch), "its first state counted");
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+
+    let elsewhere = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&elsewhere, description, Some("memory:///doc-27"), None).unwrap();
+    let recovering = LocalCell::recover_unmade(elsewhere).unwrap();
+    assert!(!recovering.has_wal());
+    let opening = (3, Options { token: 7, ..options });
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), opening, &host).await.unwrap();
+    cell.made().unwrap();
+    assert_eq!(lazy.load(Ordering::SeqCst), 1, "opened lazily: its WAL holds nothing of it");
+    let writer = uploader.shared.writer().unwrap();
+    writer.settle().await.unwrap();
+    let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
+    assert_eq!(head.state.map(|(epoch, _)| epoch), Some(head.epoch), "its first state counted");
+    for sequence in 1..3 {
+        assert!(writer.location(Doc27::extent(sequence)).is_some(), "{sequence}, carried");
+    }
+    uploader.close().await;
+    cell.close().await.unwrap();
+    scenario.teardown();
+}
+
+/// Review 738 (doc-33 Take step 5): a lazy open tells nothing it recovered uploaded before its
+/// first state counts, the segments its take walked being lost otherwise to a take going on from a
+/// late state; and its first state's GET finding the cell taken over fails its uploader, which then
+/// admits nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_opens_tell_nothing_uploaded_before_their_first_state_counts() {
+    let scenario = fail::FailScenario::setup();
+    // The first state's PUT held while `held` says so.
+    let held = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
+    let holding = held.clone();
+    fail::cfg_callback("writer::first_state", move || {
+        let (lock, released) = &*holding;
+        let mut on = lock.lock().unwrap();
+        while *on {
+            on = released.wait(on).unwrap();
+        }
+    })
+    .unwrap();
+    let release = |held: &Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>, on: bool| {
+        *held.0.lock().unwrap() = on;
+        held.1.notify_all();
+    };
+    let options = Options { interval: Duration::from_secs(3600), ..Options::default() };
+    let doc = Doc27::open(options.clone()).await;
+    doc.segment(1..3, &[]).await;
+    let tip = doc.cell.last_commit().unwrap();
+    let Doc27 { host, bucket, cell, uploader, .. } = doc;
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+    let elsewhere = |holder: u64, token: u64| {
+        let (bucket, host, options) = (bucket.clone(), host.clone(), options.clone());
+        async move {
+            let dir = MemDir::new();
+            let description =
+                Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+            LocalCell::make(&dir, description, Some("memory:///doc-27"), None).unwrap();
+            let recovering = LocalCell::recover_unmade(dir).unwrap();
+            let opening = (holder, Options { token, ..options });
+            let (cell, uploader) =
+                open(recovering, crate::Options::default(), bucket, opening, &host).await.unwrap();
+            cell.made().unwrap();
+            (cell, uploader)
+        }
+    };
+
+    let (cell, uploader) = elsewhere(3, 7).await;
+    assert_eq!(cell.last_commit().unwrap(), tip, "recovered");
+    assert!(uploader.last_uploaded() < epoch_of(tip), "told uploaded before its state counts");
+    release(&held, false);
+    uploader.uploaded(tip).await.unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+
+    release(&held, true);
+    let (cell, uploader) = elsewhere(4, 8).await;
+    let taken = bucket_cell::testing::take(&*bucket, CELL, 0x55, 9).await;
+    assert!(taken.is_ok(), "taken over while its first state's PUT is held");
+    release(&held, false);
+    let waited = uploader.uploaded(tip).await;
+    assert!(waited.is_err(), "its first state's GET found the cell taken: {waited:?}");
+    assert!(uploader.failed().is_some(), "its uploader failed, admitting nothing more");
+    uploader.close().await;
+    let _ = cell.close().await;
+    scenario.teardown();
+}
+
+/// Review 740: a clean close waiting on a lazy open's first state gives it up once cut short,
+/// so that a writer opening the cell again here waits for nothing the bucket holds up.
+#[tokio::test(flavor = "multi_thread")]
+async fn clean_closes_cut_short_give_up_counting_a_first_state() {
+    let scenario = fail::FailScenario::setup();
+    let held = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
+    let holding = held.clone();
+    fail::cfg_callback("writer::first_state", move || {
+        let (lock, released) = &*holding;
+        let mut on = lock.lock().unwrap();
+        while *on {
+            on = released.wait(on).unwrap();
+        }
+    })
+    .unwrap();
+    let options = Options { interval: Duration::from_secs(3600), ..Options::default() };
+    let doc = Doc27::open(options.clone()).await;
+    doc.segment(1..2, &[]).await;
+    let Doc27 { host, bucket, cell, uploader, .. } = doc;
+    uploader.close().await;
+    cell.close().await.unwrap();
+    drop(cell);
+    let dir = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///doc-27"), None).unwrap();
+    let recovering = LocalCell::recover_unmade(dir).unwrap();
+    let opening = (3, Options { token: 7, ..options });
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), opening, &host).await.unwrap();
+    cell.made().unwrap();
+    // Cut short once its close waits on the first state, not before.
+    let settling = Arc::new(tokio::sync::Notify::new());
+    let waiting = settling.clone();
+    fail::cfg_callback("upload::settling", move || waiting.notify_one()).unwrap();
+    let cut_short = uploader.cut_short();
+    let closing = tokio::spawn(async move { uploader.close().await });
+    settling.notified().await;
+    cut_short();
+    closing.await.unwrap();
+    assert!(!bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().trusted(), "mid-take");
+    *held.0.lock().unwrap() = false;
+    held.1.notify_all();
+    let _ = cell.close().await;
+    scenario.teardown();
+}

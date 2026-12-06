@@ -1215,7 +1215,10 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
         .await
         .unwrap();
         let ring = keys::ring(&*cold, &k, cell, &held.head, true).await.unwrap();
-        let writer = Writer::holding(cold.clone(), cell, held, None, ring).await.unwrap();
+        let writer =
+            Writer::holding(cold.clone(), cell, held, None, ring, bucket_cell::writer::Open::Eager)
+                .await
+                .unwrap();
         writer
             .activate_fast_wal(Some(layout::FastWal {
                 fsync: layout::Fsync::FastWal,

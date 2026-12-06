@@ -6226,9 +6226,16 @@ mod tests {
                 .await
                 .unwrap();
                 let ring = crate::keys::ring(&*cold, &keys, cell, &held.head, true).await.unwrap();
-                let writer = crate::writer::Writer::holding(cold.clone(), cell, held, None, ring)
-                    .await
-                    .unwrap();
+                let writer = crate::writer::Writer::holding(
+                    cold.clone(),
+                    cell,
+                    held,
+                    None,
+                    ring,
+                    crate::writer::Open::Eager,
+                )
+                .await
+                .unwrap();
                 writer
                     .activate_fast_wal(Some(layout::FastWal {
                         fsync: layout::Fsync::FastWal,
@@ -6377,8 +6384,16 @@ mod tests {
             .await
             .unwrap();
             let ring = crate::keys::ring(&*cold, &keys, cell, &held.head, true).await.unwrap();
-            let writer =
-                crate::writer::Writer::holding(cold.clone(), cell, held, None, ring).await.unwrap();
+            let writer = crate::writer::Writer::holding(
+                cold.clone(),
+                cell,
+                held,
+                None,
+                ring,
+                crate::writer::Open::Eager,
+            )
+            .await
+            .unwrap();
             writer
                 .activate_fast_wal(Some(layout::FastWal {
                     fsync: layout::Fsync::FastWal,
@@ -6830,10 +6845,16 @@ mod tests {
             .unwrap();
             let ring_b2 =
                 crate::keys::ring(&*root_b, &keys_b2, cell_a2, &held_b2.head, true).await.unwrap();
-            let writer_b2 =
-                crate::writer::Writer::holding(root_b.clone(), cell_a2, held_b2, None, ring_b2)
-                    .await
-                    .unwrap();
+            let writer_b2 = crate::writer::Writer::holding(
+                root_b.clone(),
+                cell_a2,
+                held_b2,
+                None,
+                ring_b2,
+                crate::writer::Open::Eager,
+            )
+            .await
+            .unwrap();
             writer_b2
                 .activate_fast_wal(Some(layout::FastWal {
                     fsync: layout::Fsync::FastWal,

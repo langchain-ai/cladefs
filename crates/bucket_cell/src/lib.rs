@@ -854,6 +854,19 @@ pub struct Rules {
     /// their own by this rule alone where that one is off (FastWal.tla's `GcCold`).
     /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
     pub trusted_cleanup: bool,
+    /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
+    /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
+    /// with the prefix ([`writer::Open::Lazy`], doc-33 Take step 5): without it, a lazy writer
+    /// acknowledges with no state of its epoch, and a taker after it goes on from the epoch before,
+    /// past the end this one froze and built on.
+    /// TLA+: `specs/bucket/mutations/NoStateBeforeAck.cfg`.
+    pub state_before_ack: bool,
+    /// cladefs: only a taker whose host's WAL holds nothing of the cell opens lazily; one holding
+    /// some (it wrote the cell before) opens eagerly, as its open acknowledges and trims that WAL's
+    /// prefix the cell holds (doc-33 Take step 5): without it, a late state of the epoch before is
+    /// the newest, and a taker going on from it lacks those commits, told uploaded.
+    /// TLA+: `specs/bucket/mutations/NoWalAcksAfterState.cfg`.
+    pub wal_acks_after_state: bool,
 }
 
 impl Rules {
@@ -900,6 +913,8 @@ impl Rules {
         collector_to_state_end: true,
         record_before_upload: true,
         trusted_cleanup: true,
+        state_before_ack: true,
+        wal_acks_after_state: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -950,6 +965,8 @@ impl Rules {
             "collector_to_state_end" => rules.collector_to_state_end = false,
             "record_before_upload" => rules.record_before_upload = false,
             "trusted_cleanup" => rules.trusted_cleanup = false,
+            "state_before_ack" => rules.state_before_ack = false,
+            "wal_acks_after_state" => rules.wal_acks_after_state = false,
             _ => return false,
         }
         true
