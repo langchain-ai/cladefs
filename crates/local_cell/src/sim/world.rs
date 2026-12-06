@@ -2236,6 +2236,9 @@ impl World {
                 })
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
+            // cladefs: which passes left their cells mid-take, the bucket can't tell either
+            // (doc-33).
+            taking: reported.taking,
         };
         match report {
             Some(Ok(report)) if report == expected(&report) => {}

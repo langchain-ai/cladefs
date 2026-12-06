@@ -604,6 +604,11 @@ pub enum Left {
     /// Another pass over the cell ended since the pass's sweep began.
     #[error("went over it since this sweep began")]
     Swept,
+    /// cladefs: the cell's record changed between the pass's reads of it, before and after its
+    /// states (doc-33, rule `collector_reread`): a take, a deletion or a shred landed meanwhile,
+    /// and what the pass read of its states may be a late state of a writer taken over.
+    #[error("reads it once its record holds still")]
+    Reread,
 }
 
 impl From<extent_frame::Corrupt> for Error {
@@ -840,7 +845,9 @@ pub struct Rules {
     /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
     /// past the newest state's (doc-33, `statesTrusted` for the zonal sweep and the cold GC): a
     /// superseded taker's state, landed, may be the newest then, naming its own WAL and extents it
-    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`).
+    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`). The
+    /// collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents of
+    /// their own by this rule alone where that one is off (FastWal.tla's `GcCold`).
     /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
     pub trusted_cleanup: bool,
 }

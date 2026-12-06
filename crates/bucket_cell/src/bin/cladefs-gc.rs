@@ -1023,12 +1023,16 @@ fn did(report: &Report) -> String {
 /// What a sweep says of `swept`: what its passes did, and the requests it made; then how long it
 /// took, and its slowest passes.
 fn swept_lines(swept: &Swept) -> (String, String) {
-    let Swept { visited, held, swept: since, failed, report, requests, slowest, took, .. } = swept;
+    let Swept {
+        visited, held, swept: since, reread, failed, report, requests, slowest, took, ..
+    } = swept;
     let did = did(report);
     let did = format!(
-        "cladefs-gc: {did}, over {visited} cells ({} unchanged), {held} held by other passes, \
-         {since} swept by them since, {failed} failed; requests: {}",
+        "cladefs-gc: {did}, over {visited} cells ({} unchanged, {} mid-take), {held} held by other \
+         passes, {since} swept by them since, {reread} changing as read, {failed} failed; \
+         requests: {}",
         report.skipped,
+        report.taking,
         requests_text(requests)
     );
     let slowest: Vec<String> = (slowest.iter())
@@ -1132,6 +1136,8 @@ fn metrics(
         ("failed", swept.failed),
         ("held", swept.held),
         ("swept", swept.swept),
+        ("taking", swept.report.taking),
+        ("reread", swept.reread),
     ];
     let labelled = |label: &str, samples: &[(&str, String)]| -> Vec<(String, String)> {
         (samples.iter())
@@ -1779,6 +1785,8 @@ cladefs_gc_sweep_cells{outcome=\"skipped\"} 0
 cladefs_gc_sweep_cells{outcome=\"failed\"} 1
 cladefs_gc_sweep_cells{outcome=\"held\"} 1
 cladefs_gc_sweep_cells{outcome=\"swept\"} 0
+cladefs_gc_sweep_cells{outcome=\"taking\"} 0
+cladefs_gc_sweep_cells{outcome=\"reread\"} 0
 # HELP cladefs_gc_sweep_stopped Why its last sweep stopped before it went over every cell, if it did: 1 for the reason.
 # TYPE cladefs_gc_sweep_stopped gauge
 cladefs_gc_sweep_stopped{reason=\"unlisted\"} 0

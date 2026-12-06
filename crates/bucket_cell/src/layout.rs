@@ -2298,11 +2298,18 @@ impl Head {
     /// carries. A head of format 38 or older is one object, always so; a terminal cell's (deleted,
     /// shredded) is no take mid-way.
     pub fn trusted(&self) -> bool {
-        !self.of_states()
-            || !crate::rules().states_trusted
-            || self.deleted()
-            || self.shredded
-            || self.opened_epoch().is_none_or(|opened| opened == self.epoch)
+        !crate::rules().states_trusted || !self.mid_take()
+    }
+
+    /// cladefs: whether a take of the cell is mid-way (doc-33): a record of 39, live, whose epoch
+    /// is past the one opened, its taker's first state yet to land. A head of format 38 or older is
+    /// one object, never so; nor is a terminal cell's (deleted, shredded), which no epoch opens
+    /// after.
+    pub fn mid_take(&self) -> bool {
+        self.of_states()
+            && !self.deleted()
+            && !self.shredded
+            && self.opened_epoch().is_some_and(|opened| opened != self.epoch)
     }
 
     /// The epoch of the writer of segment `segment`, if the head names it.

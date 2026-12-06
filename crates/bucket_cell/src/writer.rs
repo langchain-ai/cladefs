@@ -1246,6 +1246,18 @@ impl<B: Bucket> Writer<B> {
     /// yet name ([`crate::Rules::collector_epochs`]), so that naming it late loses nothing.
     /// cladefs: in a span of its own, `upload.checkpoint`, its bucket's requests children of it
     /// (`crate::trace`, TASK-258).
+    /// cladefs: writes the writer's next state now, naming all it acknowledged (layout 39, doc-33),
+    /// as it does lazily every [`STATE_EVERY`] segments, unless it would name nothing new: so that a test's collector, which goes by
+    /// a cell's newest state alone, finds them named, as a head of 38 named each one acknowledged.
+    /// A writer of 38 swaps its head as it acknowledges: nothing to do.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn state_now(&self) -> Result<(), Error> {
+        match self.states {
+            true => self.write_state(false, |head| head).await,
+            false => Ok(()),
+        }
+    }
+
     pub async fn checkpoint(&self) -> Result<Option<u64>, Error> {
         let span = trace::Span::start("upload.checkpoint");
         span.set_cell(self.cell);

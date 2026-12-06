@@ -141,22 +141,39 @@ pub async fn trusted(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>,
             return Head::decode(cell, &first.bytes).map(Some);
         }
         let record = Record::decode(cell, &first.bytes)?;
-        failpoint!("states::record_read");
-        let state = newest(bucket, cell).await?;
-        if rules().collector_reread {
-            let again = bucket::get(bucket, &layout::head(cell)).await?;
-            if again.is_none_or(|again| again.meta.version != first.meta.version) {
+        match trusted_after(bucket, cell, (&first.meta.version, record)).await? {
+            Some(head) => return Ok(Some(head)),
+            None => {
                 changed += 1;
                 bucket.pause(changed).await;
-                continue;
             }
         }
-        let head = Head::joined(cell, record, state)?;
-        if !rules().collector_to_state_end {
-            return past_state_end(bucket, cell, head).await.map(Some);
-        }
-        return Ok(Some(head));
     }
+}
+
+/// `cell`'s head, its record `record` read first, at its object's `version`, as one trusted read
+/// finds it (doc-33, Trusting a state): the newest state, then the record again, a live GET (rule
+/// `collector_reread`); none if the record changed between, which a reader then reads anew, or,
+/// the collector's pass, gives up on ([`crate::Left::Reread`]). Its progress reaches the newest
+/// state's end alone (rule `collector_to_state_end`).
+pub(crate) async fn trusted_after(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, Record),
+) -> Result<Option<Head>, Error> {
+    failpoint!("states::record_read");
+    let state = newest(bucket, cell).await?;
+    if rules().collector_reread {
+        let again = bucket::get(bucket, &layout::head(cell)).await?;
+        if again.is_none_or(|again| again.meta.version != *version) {
+            return Ok(None);
+        }
+    }
+    let head = Head::joined(cell, record, state)?;
+    if !rules().collector_to_state_end {
+        return past_state_end(bucket, cell, head).await.map(Some);
+    }
+    Ok(Some(head))
 }
 
 /// [`trusted`], waiting out a take mid-way, a few times: a version is not gone while its cell is
@@ -217,10 +234,23 @@ pub async fn view_to(
     keys: &Ring,
 ) -> Result<Option<Head>, Error> {
     match crate::head::get(bucket, cell).await? {
-        Some(head) if head.of_states() && at >= head.end => {
-            walked(bucket, cell, head, keys).await.map(Some)
-        }
-        head => Ok(head),
+        Some(head) => walked_to(bucket, cell, head, at, keys).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// `head`, read before, as a reader of its segment `at` finds it ([`view_to`]): walked only if it
+/// is a record of 39 and `at` is past its newest state's end.
+pub(crate) async fn walked_to(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Head,
+    at: u64,
+    keys: &Ring,
+) -> Result<Head, Error> {
+    match head.of_states() && at >= head.end {
+        true => walked(bucket, cell, head, keys).await,
+        false => Ok(head),
     }
 }
 

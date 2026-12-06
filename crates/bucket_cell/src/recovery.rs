@@ -1925,8 +1925,14 @@ impl RecoveredKeys {
         self.head.as_ref().and_then(|head| head.checkpoint)
     }
 
+    /// The epoch whose segments past its end the cell may yet name: its head's; cladefs: of a
+    /// record of 39, the one opened, its newest state's (doc-33, the spec's `CollectView`), the
+    /// record's own but where a take is mid-way, which a pass acts on only by a rule turned off.
     pub fn epoch(&self) -> u64 {
-        self.head.as_ref().map_or(0, |head| head.epoch)
+        self.head.as_ref().map_or(0, |head| match head.of_states() {
+            true => head.opened_epoch().unwrap_or(head.epoch),
+            false => head.epoch,
+        })
     }
 }
 
@@ -2265,11 +2271,24 @@ async fn checkpoint_live_keys(
 /// finds what its head names gone and its head changed; reading its base checkpoint's tail alone,
 /// and its parts, a ranged read each, only if a segment since frees or seals again an extent it
 /// names ([`checkpoint_live_keys`]).
+///
+/// cladefs: of a record of 39, from `view` alone, the head the pass read trusted (doc-33, the
+/// spec's `CollectView`): to its newest state's end, as the pass decided to act on it. Something
+/// it names gone, and the cell's head changed since, the pass gives up on the cell
+/// ([`crate::Left::Reread`]) rather than read it anew, untrusted.
 pub(crate) async fn recover_keys<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     origin: Option<Origin>,
+    view: Option<&Head>,
 ) -> Result<RecoveredKeys, Error> {
+    if let Some(view) = view {
+        return match attempt_keys(checkpoints, cell, origin, Some(view.clone())).await {
+            Ok(recovered) => Ok(recovered),
+            Err(Attempt::Restart) => Err(Error::Left(crate::Left::Reread)),
+            Err(Attempt::Failed(error)) => Err(error),
+        };
+    }
     for _ in 0..RESTARTS {
         let head = head::get(checkpoints.bucket, cell).await?;
         match attempt_keys(checkpoints, cell, origin, head).await {
@@ -2381,28 +2400,42 @@ async fn attempt_keys<B: Bucket>(
 /// its head names, a pass keeps (its versions', the origins its references name): the keys of the
 /// objects holding the extents any of them names, read in one walk where they share a checkpoint,
 /// and what reading them read, as [`recover_at`] has each. [`Error::Lost`] if any is.
+///
+/// cladefs: of a record of 39, by `view`, the head the pass read trusted (doc-33), never one read
+/// anew, which may be a late state of a writer taken over since, its runs another taker's.
 pub(crate) async fn keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     ats: &BTreeSet<u64>,
+    view: Option<&Head>,
 ) -> Result<(FxHashSet<String>, BTreeSet<String>), Error> {
     retry_recovery!(
-        |touched| attempt_keys_at(checkpoints, cell, ats, touched),
+        |touched| attempt_keys_at(checkpoints, cell, (ats, view), touched),
         format!("cell {cell} at {ats:x?}: what its recovery starts from keeps going")
     )
 }
 
 /// [`keys_at`]'s attempt: the checkpoint at each of `ats`, by its exact key, its tail alone; the
-/// rest walked from the newest checkpoint up to them ([`walk_keys`]).
+/// rest walked from the newest checkpoint up to them ([`walk_keys`]). By `view`, if given, walked
+/// past its newest state's end only for an origin there ([`crate::states::walked_to`]).
 async fn attempt_keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
-    ats: &BTreeSet<u64>,
+    (ats, view): (&BTreeSet<u64>, Option<&Head>),
     touched: &mut BTreeSet<String>,
 ) -> Result<FxHashSet<String>, Attempt> {
     let bucket = checkpoints.bucket;
     let mut named = FxHashSet::default();
-    let Some(head) = head::get(bucket, cell).await? else {
+    let head = match (view, ats.last()) {
+        (Some(view), Some(&last)) => {
+            let walked =
+                crate::states::walked_to(bucket, cell, view.clone(), last, checkpoints.keys);
+            Some(walked.await?)
+        }
+        (Some(view), None) => Some(view.clone()),
+        (None, _) => head::get(bucket, cell).await?,
+    };
+    let Some(head) = head else {
         return Err(Attempt::Failed(Error::Lost(layout::head(cell))));
     };
 
@@ -3673,7 +3706,7 @@ mod tests {
             .unwrap();
 
             let checkpoints = Checkpoints::new(&bucket, 1);
-            let res = recover_keys(&checkpoints, cell, None).await;
+            let res = recover_keys(&checkpoints, cell, None, None).await;
             assert!(
                 matches!(res, Err(Error::Corrupt(_))),
                 "recover_keys must reject an untrusted checkpoint with through == Some(u64::MAX) \
@@ -3720,7 +3753,7 @@ mod tests {
                     matches!(direct, Err(Attempt::Failed(Error::Corrupt(_)))),
                     "state_of_origin must reject self-origin without recursing"
                 );
-                let recovered = recover_keys(&checkpoints, cell, None).await;
+                let recovered = recover_keys(&checkpoints, cell, None, None).await;
                 assert!(
                     matches!(recovered, Err(Error::Corrupt(_))),
                     "recover_keys must reject self-origin head as Corrupt (got {:?})",

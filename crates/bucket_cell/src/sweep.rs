@@ -327,6 +327,9 @@ pub struct Swept {
     pub held: usize,
     /// The cells it left to passes that went over them since it began.
     pub swept: usize,
+    /// cladefs: the cells it left to the next sweep, their records changing as their passes read
+    /// them (doc-33, [`Left::Reread`]): their passes deleted nothing.
+    pub reread: usize,
     /// The passes that failed.
     pub failed: usize,
     /// cladefs: the passes that left what they would delete to a later sweep, past its bounds
@@ -367,6 +370,10 @@ impl Swept {
             }
             Outcome::Left(Left::Swept) => {
                 self.swept += 1;
+                false
+            }
+            Outcome::Left(Left::Reread) => {
+                self.reread += 1;
                 false
             }
             Outcome::Failed(_) => {
@@ -1334,6 +1341,7 @@ mod tests {
             deleted_bytes: gone.iter().map(|(_, size)| **size).sum(),
             skipped: 0,
             removed: 0,
+            taking: 0,
         };
         assert_eq!(swept.report, expected);
         // Of each cell: the segment holding what the next freed, and that one.

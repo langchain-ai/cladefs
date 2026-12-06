@@ -1081,6 +1081,23 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
     let mut versions: BTreeSet<(CellId, u64)> = BTreeSet::new();
     let mut retirable = BTreeSet::new();
     for (&cell, record) in &records {
+        // cladefs: its per-epoch states (doc-33): those from the newest on, a live cell's, or a
+        // deleted one's while it is not dead, its references' origins reading it; every one of a
+        // shredded cell's, until it is deleted.
+        needed.extend(
+            keys.iter()
+                .filter(|key| match layout::kind(key) {
+                    Kind::State { cell: of, epoch, n } if of == cell => {
+                        let newest = record.state.is_none_or(|newest| (epoch, n) >= newest);
+                        match record.deleted() {
+                            true => !dead(cell) && newest,
+                            false => record.shredded || newest,
+                        }
+                    }
+                    _ => false,
+                })
+                .cloned(),
+        );
         // Every cell's head stays, a deleted one's final, which fences its writers (TASK-174,
         // TASK-407): but that of a cell that goes whole (TASK-455).
         let head = layout::head(cell);

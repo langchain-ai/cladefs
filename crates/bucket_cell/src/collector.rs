@@ -97,7 +97,7 @@ use crate::layout::{self, CellId, Kind, Origin};
 use crate::passed::{self, CollectorLease, LeaseTaking, Listed, Passed, Usage};
 use crate::record::Made;
 use crate::recovery::{self, Checkpoints};
-use crate::{Error, lifecycle, rules};
+use crate::{Error, Left, lifecycle, rules};
 use futures::StreamExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -141,6 +141,11 @@ pub struct Report {
     pub skipped: usize,
     /// cladefs: the cells it removed whole, dead, their objects counted in `deleted` (TASK-455).
     pub removed: usize,
+    /// cladefs: the cells it left as a take of them was mid-way, the record's epoch past the newest
+    /// state's (doc-33, rule `states_trusted`), deleting nothing of them: a late state of the writer
+    /// taken over may be newer than what its taker carries. Their listings recorded, a pass skips
+    /// them until they change: the taker's first state lands, or another take.
+    pub taking: usize,
 }
 
 impl std::ops::AddAssign for Report {
@@ -150,6 +155,7 @@ impl std::ops::AddAssign for Report {
         self.deleted_bytes += other.deleted_bytes;
         self.skipped += other.skipped;
         self.removed += other.removed;
+        self.taking += other.taking;
     }
 }
 
@@ -483,25 +489,27 @@ impl Collector {
         failed.map_or(Ok(report), Err)
     }
 
-    /// Gathers `<cell>wal/` deletion candidates in configured fast buckets (plus `active_url`, if
-    /// named by the dead cell's head and openable via `self.fast_wal_opener`) without deleting
-    /// anything (board 14460, review 483 #3041, #3043, #3044).
+    /// Gathers `<cell>wal/` deletion candidates in configured fast buckets (plus each of
+    /// `active_urls`, named by the dead cell's head, cladefs: or its states (doc-33), and
+    /// openable via `self.fast_wal_opener`) without deleting anything (board 14460, review 483
+    /// #3041, #3043, #3044).
     #[cfg(feature = "full")]
     async fn gather_cell_fast_wal(
         &self,
         cell: CellId,
-        active_url: Option<&str>,
+        active_urls: &BTreeSet<String>,
     ) -> Result<FastWalCandidates, Error> {
         let mut active_reachable = true;
-        let mut extra: Option<(String, Arc<crate::any_bucket::AnyBucket>)> = None;
-        if let Some(url) = active_url
-            && !self.fast_buckets.iter().any(|(known, _)| known == url)
-        {
+        let mut extra: Vec<(String, Arc<crate::any_bucket::AnyBucket>)> = Vec::new();
+        for url in active_urls {
+            if self.fast_buckets.iter().any(|(known, _)| known == url) {
+                continue;
+            }
             if let Some(opener) = &self.fast_wal_opener {
                 let opened = opener(url)
                     .await
                     .map_err(|err| Error::Read(format!("opening fast WAL bucket {url}: {err}")))?;
-                extra = Some((url.to_owned(), opened));
+                extra.push((url.clone(), opened));
             } else {
                 active_reachable = false;
                 log::warn!(
@@ -636,19 +644,21 @@ impl Collector {
     /// bucket is retained. When `self.exclusive_fast_buckets` is set and an absent head authorizes
     /// deletion, fast WAL objects are listed FIRST and the authoritative cold head is rechecked
     /// AFTER listing (review 485 #3064).
+    ///
+    /// cladefs: by `pass`'s cell's head and every state of it the pass listed ([`Pass::left_wals`],
+    /// doc-33), read before any of them goes.
     #[cfg(feature = "full")]
     async fn gather_pass_fast_wal<B: Bucket>(
         &self,
         cold: &B,
         cell: CellId,
-        record: Option<&Head>,
-        treat_live_as_dead: bool,
+        pass: &Pass,
     ) -> Result<FastWalCandidates, Error> {
+        let Some(active_urls) = pass.left_wals() else {
+            return Ok(FastWalCandidates::default());
+        };
         if !self.exclusive_fast_buckets {
-            let has_active = record
-                .filter(|head| treat_live_as_dead || head.deleted())
-                .and_then(|head| head.fast_wal.as_ref())
-                .is_some_and(|fast_wal| fast_wal.active.is_some());
+            let has_active = !active_urls.is_empty();
             if has_active {
                 log::warn!(
                     "collector: cell {cell} names an active fast WAL bucket, but \
@@ -657,22 +667,16 @@ impl Collector {
             }
             return Ok(FastWalCandidates { buckets: Vec::new(), active_reachable: !has_active });
         }
-        match record {
-            Some(record) if treat_live_as_dead || record.deleted() => {
-                let active_url = record
-                    .fast_wal
-                    .as_ref()
-                    .and_then(|fast_wal| fast_wal.active.as_ref())
-                    .map(|active| active.bucket.as_str());
-                if active_url.is_some() || !self.fast_buckets.is_empty() {
-                    self.gather_cell_fast_wal(cell, active_url).await
+        match pass.record {
+            Some(_) => {
+                if !active_urls.is_empty() || !self.fast_buckets.is_empty() {
+                    self.gather_cell_fast_wal(cell, &active_urls).await
                 } else {
                     Ok(FastWalCandidates::default())
                 }
             }
-            Some(_) => Ok(FastWalCandidates::default()),
             None => {
-                if self.fast_buckets.is_empty() {
+                if self.fast_buckets.is_empty() && active_urls.is_empty() {
                     return Ok(FastWalCandidates::default());
                 }
                 let own_number = Self::fast_sweep_own_number(cold, false, None).await?;
@@ -682,7 +686,7 @@ impl Collector {
                 // List fast WAL candidates FIRST, then recheck the authoritative cold head so a
                 // cell created and committed concurrently after the first cold listing is never
                 // deleted (review 485 #3064).
-                let mut candidates = self.gather_cell_fast_wal(cell, None).await?;
+                let mut candidates = self.gather_cell_fast_wal(cell, &active_urls).await?;
                 if !candidates.buckets.is_empty()
                     && crate::head::get(cold, cell).await?.is_some_and(|head| !head.deleted())
                 {
@@ -1308,11 +1312,18 @@ impl Collector {
         if pass.is_mirrored_copy() {
             return Ok((Report { skipped: 1, ..Report::default() }, None));
         }
+        // cladefs: a take of the cell mid-way (doc-33): nothing deleted, its listing recorded, which
+        // a pass decides by as this one did while it holds.
+        if pass.taking() {
+            let Recording { digest, usage, .. } = &pass.recording;
+            let passed = Passed { listing: *digest, usage: usage.clone() };
+            return Ok((Report { taking: 1, ..Report::default() }, Some(passed)));
+        }
         let mut report = Report::default();
         if !self.renew(bucket, cell, taken).await? {
             return Ok((report, None));
         }
-        let doomed = pass.fates(bucket, &self.shredded)?;
+        let mut doomed = pass.fates(bucket, &self.shredded)?;
         let retired_ephemeral =
             self.retired_ephemeral(bucket, cell, &pass.objects, prechecked.as_ref()).await?;
         // cladefs: gather dead-cell fast WAL candidates before fencing check and before the
@@ -1322,16 +1333,11 @@ impl Collector {
         // requires authoritative ownership for headless prefixes (board 14460, review 483 #3041,
         // #3043, review 484 #3051, #3052).
         #[cfg(feature = "full")]
-        let fast_wal = self.gather_pass_fast_wal(bucket, cell, pass.record.as_ref(), false).await?;
+        let fast_wal = self.gather_pass_fast_wal(bucket, cell, &pass).await?;
         #[cfg(feature = "full")]
         let active_reachable = fast_wal.active_reachable;
         #[cfg(not(feature = "full"))]
-        let active_reachable = !pass
-            .record
-            .as_ref()
-            .filter(|record| record.deleted())
-            .and_then(|record| record.fast_wal.as_ref())
-            .is_some_and(|fast_wal| fast_wal.active.is_some());
+        let active_reachable = pass.left_wals().is_none_or(|wals| wals.is_empty());
         // A pass a later one took the lease from stops.
         if !self.holds(bucket, cell, taken).await? {
             return Ok((report, None));
@@ -1340,6 +1346,7 @@ impl Collector {
         let mut removal = pass.removal(&doomed);
         if !active_reachable {
             removal = None;
+            withhold_states(&mut doomed);
         }
         #[cfg(feature = "full")]
         let (fast_wal_objects, fast_wal_bytes): (usize, u64) = (
@@ -1364,10 +1371,14 @@ impl Collector {
             return Ok((report, None));
         }
         // Many at once, in batches where the backend deletes so, in any order: none of it is what a
-        // live cell needs, whatever else goes (TASK-395.5).
-        let keys: Vec<&str> = doomed.iter().map(|meta| meta.key.as_str()).collect();
+        // live cell needs, whatever else goes (TASK-395.5). cladefs: a dead cell's states last,
+        // after the fast WAL objects they may alone name, so that a pass stopping between leaves
+        // the next one them to find the WALs by (doc-33).
+        let late = |meta: &&Meta| pass.left_wals().is_some() && is_state(meta);
+        let (states, first): (Vec<&Meta>, Vec<&Meta>) = doomed.iter().copied().partition(late);
+        let keys: Vec<&str> = first.iter().map(|meta| meta.key.as_str()).collect();
         bucket::delete_all(bucket, &keys).await?;
-        report.deleted += keys.len();
+        report.deleted += doomed.len();
         report.deleted_bytes += doomed.iter().map(|meta| meta.size).sum::<u64>();
         // Retired for good, marked first, once: its cell, dead, changes no more, and its next
         // passes skip it (TASK-395.14); a clone's made unmarked, its one writer done with it
@@ -1410,6 +1421,8 @@ impl Collector {
             report.deleted += keys.len();
             report.deleted_bytes += wal.iter().map(|meta| meta.size).sum::<u64>();
         }
+        let keys: Vec<&str> = states.iter().map(|meta| meta.key.as_str()).collect();
+        bucket::delete_all(bucket, &keys).await?;
         // cladefs: a dead cell nothing will need again goes whole, its retirements made: its head,
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
@@ -1559,26 +1572,26 @@ impl Collector {
         let mut remembered = Remembered::default();
         let shredded_cell =
             cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant);
-        let Some(pass) =
-            remembered.survey(bucket, cell, epoch, Writes::None, listed, shredded_cell).await?
-        else {
-            return Ok(DryRun { fenced: true, ..DryRun::default() });
+        let surveyed = remembered.survey(bucket, cell, epoch, Writes::None, listed, shredded_cell);
+        let pass = match surveyed.await {
+            Ok(Some(pass)) => pass,
+            Ok(None) => return Ok(DryRun { fenced: true, ..DryRun::default() }),
+            // cladefs: the record changing as it read it (doc-33): a pass would delete nothing.
+            Err(Error::Left(Left::Reread)) => return Ok(DryRun::default()),
+            Err(error) => return Err(error),
         };
-        if pass.is_mirrored_copy() {
+        // cladefs: nor of a cell whose take is mid-way.
+        if pass.is_mirrored_copy() || pass.taking() {
             return Ok(DryRun::default());
         }
+        // cladefs: a shredded tenant's cell the survey read as deleted, as a pass deletes it
+        // first ([`Collector::collect_cell`]).
         #[cfg(feature = "full")]
-        let candidates =
-            self.gather_pass_fast_wal(bucket, cell, pass.record.as_ref(), shredded_cell).await?;
+        let candidates = self.gather_pass_fast_wal(bucket, cell, &pass).await?;
         #[cfg(feature = "full")]
         let active_reachable = candidates.active_reachable;
         #[cfg(not(feature = "full"))]
-        let active_reachable = !pass
-            .record
-            .as_ref()
-            .filter(|record| shredded_cell || record.deleted())
-            .and_then(|record| record.fast_wal.as_ref())
-            .is_some_and(|fast_wal| fast_wal.active.is_some());
+        let active_reachable = pass.left_wals().is_none_or(|wals| wals.is_empty());
         let doomed_refs = pass.doomed(bucket, &self.shredded, active_reachable)?;
         self.observe_pass(bucket, cell, None, &pass, &doomed_refs, &[], None);
         let doomed = doomed_refs.into_iter().cloned().collect();
@@ -1704,13 +1717,16 @@ impl Remembered {
         let mut live = Live::default();
         let read = self.read(bucket, &checkpoints, cell, &mut record, &mut live, writes);
         let read = match read.await {
+            // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
+            Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
             Ok(()) => {
                 let referenced = match listed_first {
                     Some(listed) => listed,
                     None => referenced(bucket, cell).await?,
                 };
                 let by = KeptBy::Referred;
-                keep_origins(bucket, &checkpoints, &mut live, &referenced, by)
+                let view = record.as_ref().filter(|record| record.of_states());
+                keep_origins(bucket, (&checkpoints, view), &mut live, &referenced, by)
                     .await
                     .map(|()| referenced)
             }
@@ -1742,9 +1758,15 @@ impl Remembered {
             None => passed::list(bucket, cell).await?,
         };
         let Listed { objects, digest, usage, stale, references } = listed;
+        // cladefs: a dead cell's fast WALs, as every state of it listed names them (doc-33), read
+        // before any of them goes.
+        let state_wals = match record.as_ref().is_none_or(Head::deleted) {
+            true => state_wals(bucket, cell, &objects).await?,
+            false => BTreeSet::new(),
+        };
         let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
         let found = (objects, record, live, referenced, recording);
-        Ok(Some(Pass::new(cell, found)))
+        Ok(Some(Pass::new(cell, found, state_wals)))
     }
 
     /// Reads the state of `cell`, its head `record`, live, into `live`, and those of its versions.
@@ -1761,9 +1783,21 @@ impl Remembered {
         if rules().collector_abandons {
             abandon(bucket, cell, record, writes).await?;
         }
+        // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
+        // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
+        // before: a staged promotion given up on is a terminal cell's. Without the rule, the pass
+        // goes on by the newest state, keeping the cell's extents of their own alone, by rule
+        // `trusted_cleanup`.
+        if record.as_ref().is_some_and(Head::mid_take) {
+            live.mid_take = true;
+            if rules().states_trusted {
+                return Ok(());
+            }
+        }
         let origins =
             recover_live(bucket, checkpoints, cell, record.as_ref(), live, writes).await?;
-        keep_origins(bucket, checkpoints, live, &origins, KeptBy::Version).await
+        let view = record.as_ref().filter(|record| record.of_states());
+        keep_origins(bucket, (checkpoints, view), live, &origins, KeptBy::Version).await
     }
 
     /// `cell`'s record, if it has one, read: as the pass's listing of the whole cell, `listed`,
@@ -1798,7 +1832,13 @@ impl Remembered {
                     }
                 }
             }
-            None => crate::head::get(bucket, cell).await?,
+            None => match bucket::get(bucket, &layout::head(cell)).await? {
+                None => None,
+                Some(object) if crate::states::format_of(&object.bytes) >= Some(39) => {
+                    Some(trusted_record(bucket, cell, object).await?)
+                }
+                Some(object) => Some(Head::decode(cell, &object.bytes)?),
+            },
         };
         Ok(read)
     }
@@ -1812,7 +1852,11 @@ impl Remembered {
 async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
     // cladefs: its head, which a cell has from its making on, until its removal: a GET.
     if let Some(object) = bucket::get(bucket, &layout::head(cell)).await? {
-        Head::decode(cell, &object.bytes)?;
+        // cladefs: a taking record of 39 (doc-33), or a head of an older format.
+        match crate::states::format_of(&object.bytes) >= Some(39) {
+            true => drop(crate::layout::Record::decode(cell, &object.bytes)?),
+            false => drop(Head::decode(cell, &object.bytes)?),
+        }
         return Ok(true);
     }
     let listing = bucket::list_delimited(bucket, &cell.prefix()).await?;
@@ -2117,7 +2161,8 @@ fn forked_from(record: &Head) -> Option<CellId> {
 /// The record of `cell` at the key of `meta`, which a listing gave, if there is one, and the
 /// version read: as `known` has it, if it read it at the version listed; or read now, unless it is
 /// of another format ([`Error::Format`]), which stops the pass: what that cell needs, it can't
-/// read.
+/// read. cladefs: a record of 39 is read trusted ([`trusted_record`]), and never kept: its states
+/// change with no write of it.
 async fn read_record(
     bucket: &impl Bucket,
     known: Option<&(String, Head)>,
@@ -2131,7 +2176,34 @@ async fn read_record(
         return Ok(Some((Some(version.clone()), record.clone())));
     }
     let Some(object) = bucket::get(bucket, &meta.key).await? else { return Ok(None) };
+    if crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
+        return Ok(Some((None, trusted_record(bucket, cell, object).await?)));
+    }
     Ok(Some((object.meta.version.e_tag, Head::decode(cell, &object.bytes)?)))
+}
+
+/// cladefs: `cell`'s head as a pass acts on it, its record of 39 read as `object` (doc-33,
+/// Collector; the spec's `GcStart` and `GcRecover`): its newest state, then the record read again,
+/// a live GET, never one of [`Remembered`]'s, the pass giving up on the cell if it changed
+/// ([`Left::Reread`], rule `collector_reread`): a take landing between, then a late state of the
+/// writer taken over, would read as the cell's. Its progress the newest state's, to its end (rule
+/// `collector_to_state_end`).
+async fn trusted_record(
+    bucket: &impl Bucket,
+    cell: CellId,
+    object: bucket::Object,
+) -> Result<Head, Error> {
+    let record = crate::layout::Record::decode(cell, &object.bytes)?;
+    let read = crate::states::trusted_after(bucket, cell, (&object.meta.version, record));
+    read.await?.ok_or(Error::Left(Left::Reread))
+}
+
+/// cladefs: whether `head` is a terminal cell's, as a pass treats it (doc-33, Collector): deleted;
+/// or, of a record of 39, shredded, its writers fenced and no epoch opening after, so that nothing
+/// of it is live but what references' origins read. A shredded head of 38 is recovered as live,
+/// as before.
+fn terminal(head: &Head) -> bool {
+    head.deleted() || (head.of_states() && head.shredded)
 }
 
 /// cladefs: whether `child`'s cell holds any reference of its own under [`layout::references`]
@@ -2186,9 +2258,12 @@ enum KeptBy {
 /// cells are read there. A cell's are recovered in one walk where they share a checkpoint, each
 /// footer read once for them all (`recovery::keys_at`, TASK-476): a cell's versions are up to 256
 /// states of one history. A walk finding one lost, each is recovered alone, to tell which.
+///
+/// cladefs: every origin a pass keeps is of its cell; of a record of 39, read by `view`, the head
+/// the pass read trusted (doc-33), as the cell's own recovery is ([`recover_live`]).
 async fn keep_origins(
     bucket: &impl Bucket,
-    checkpoints: &Checkpoints<'_, impl Bucket>,
+    (checkpoints, view): (&Checkpoints<'_, impl Bucket>, Option<&Head>),
     live: &mut Live,
     origins: &BTreeSet<(CellId, u64)>,
     by: KeptBy,
@@ -2199,7 +2274,7 @@ async fn keep_origins(
     }
     let walks = futures::stream::iter(unkept)
         .map(|(parent, ats)| async move {
-            let walked = recovery::keys_at(checkpoints, parent, &ats).await;
+            let walked = recovery::keys_at(checkpoints, parent, &ats, view).await;
             (parent, ats, walked)
         })
         .buffer_unordered(RECOVERIES_AT_ONCE)
@@ -2210,7 +2285,7 @@ async fn keep_origins(
             Ok((named, touched)) => live.keep(named, touched),
             Err(Error::Lost(_)) if by == KeptBy::Referred => {
                 for at in ats {
-                    keep_referred(bucket, checkpoints, live, (parent, at)).await?;
+                    keep_referred(bucket, (checkpoints, view), live, (parent, at)).await?;
                 }
             }
             Err(error) => return Err(error),
@@ -2224,12 +2299,12 @@ async fn keep_origins(
 /// was lost, the children deleted, being made of a version deleted, claims, or having no record.
 async fn keep_referred(
     bucket: &impl Bucket,
-    checkpoints: &Checkpoints<'_, impl Bucket>,
+    (checkpoints, view): (&Checkpoints<'_, impl Bucket>, Option<&Head>),
     live: &mut Live,
     (parent, at): (CellId, u64),
 ) -> Result<(), Error> {
     let ats = BTreeSet::from([at]);
-    match recovery::keys_at(checkpoints, parent, &ats).await {
+    match recovery::keys_at(checkpoints, parent, &ats, view).await {
         Ok((named, touched)) => live.keep(named, touched),
         Err(Error::Lost(_)) => {
             let Some(child) = needing(bucket, (parent, at)).await? else {
@@ -2244,7 +2319,7 @@ async fn keep_referred(
             // takeover's dropped, the takeover's writer forking the child there since, after
             // the first read the head (TASK-462): references name an origin by its segment
             // number alone.
-            match recovery::keys_at(checkpoints, parent, &ats).await {
+            match recovery::keys_at(checkpoints, parent, &ats, view).await {
                 Ok((named, touched)) => live.keep(named, touched),
                 Err(Error::Lost(lost)) => {
                     return Err(Error::Lost(format!("{lost}, which {child} lives on")));
@@ -2292,19 +2367,25 @@ async fn recover_live(
     writes: Writes,
 ) -> Result<BTreeSet<(CellId, u64)>, Error> {
     let mut origins = BTreeSet::new();
-    let Some(record) = record.filter(|record| !record.deleted()) else { return Ok(origins) };
+    let Some(record) = record.filter(|record| !terminal(record)) else { return Ok(origins) };
     // Recovered from its head, read after the listing: what its writer may name ([`behind`]), and
-    // what it may yet name ([`Ended::ahead`]).
-    let recovered = match recovery::recover_keys(checkpoints, cell, record.origin()).await {
+    // what it may yet name ([`Ended::ahead`]). cladefs: of a record of 39, from the head the pass
+    // read trusted, to its newest state's end (doc-33, `collectorToStateEnd`).
+    let view = record.of_states().then_some(record);
+    let recovered = match recovery::recover_keys(checkpoints, cell, record.origin(), view).await {
         Ok(recovered) => recovered,
-        Err(Error::Lost(lost)) => match lost_is_ok(bucket, cell, record, writes).await? {
-            // Decided by what it read again, a version's record in another cell among it.
-            true => {
-                live.unsettled = true;
-                return Ok(origins);
+        // cladefs: or, of a record of 39, what its view names gone and its head changed since: as
+        // lost, if its record says nothing was ([`crate::Left::Reread`] else).
+        Err(error @ (Error::Lost(_) | Error::Left(Left::Reread))) => {
+            match lost_is_ok(bucket, cell, record, writes).await? {
+                // Decided by what it read again, a version's record in another cell among it.
+                true => {
+                    live.unsettled = true;
+                    return Ok(origins);
+                }
+                false => return Err(error),
             }
-            false => return Err(Error::Lost(lost)),
-        },
+        }
         Err(error) => return Err(error),
     };
     if rules().versions_kept
@@ -2379,6 +2460,10 @@ struct Live {
     /// nothing of the cell's changing: a recovery that found what it needs lost, and then nothing
     /// lost; a origin found lost, its children's records read (TASK-395.6).
     unsettled: bool,
+    /// cladefs: whether the cell's take is mid-way, which a pass goes over only without rule
+    /// `states_trusted` ([`Remembered::read`]): its extents of their own then stay, by rule
+    /// `trusted_cleanup`.
+    mid_take: bool,
 }
 
 /// What deciding what goes needs of a live cell's state, its extents but: its head, as its
@@ -2491,6 +2576,12 @@ struct Pass {
     referenced: BTreeSet<(CellId, u64)>,
     /// cladefs: what it records of its listing (TASK-395.6, TASK-395.8).
     recording: Recording,
+    /// cladefs: whether its cell's take is mid-way ([`Live::mid_take`]).
+    mid_take: bool,
+    /// cladefs: the buckets of the active fast WALs every state it listed of a cell deleted, or of
+    /// no record, names (doc-33): a late state, never counted, may have switched or cleared the
+    /// newest's ([`state_wals`]).
+    state_wals: BTreeSet<String>,
 }
 
 /// cladefs: what a pass records of its listing of its cell, as it ends ([`Passed`]).
@@ -2509,13 +2600,48 @@ struct Recording {
 impl Pass {
     /// The pass over `cell`, which listed `objects`, and found its head `record`, what the live cells and
     /// the origins need (`live`), the origins `referenced`, and what it records as it ends.
+    /// cladefs: and the buckets of the fast WALs its states name, `state_wals`.
     fn new(
         cell: CellId,
         found: (BTreeMap<String, Meta>, Option<Head>, Live, BTreeSet<(CellId, u64)>, Recording),
+        state_wals: BTreeSet<String>,
     ) -> Self {
         let (objects, record, live, referenced, recording) = found;
-        let Live { cells, touched, named, .. } = live;
-        Self { cell, objects, record, cells, touched, named, referenced, recording }
+        let Live { cells, touched, named, mid_take, .. } = live;
+        Self {
+            cell,
+            objects,
+            record,
+            cells,
+            touched,
+            named,
+            referenced,
+            recording,
+            mid_take,
+            state_wals,
+        }
+    }
+
+    /// cladefs: whether it leaves its cell whole, a take of it mid-way (doc-33, rule
+    /// `states_trusted`): it read nothing of it past its record and newest state, and deletes
+    /// nothing of it.
+    fn taking(&self) -> bool {
+        self.mid_take && rules().states_trusted
+    }
+
+    /// cladefs: the buckets of the fast WALs the cell may have left, if it is dead to its writers
+    /// (deleted, or of no record), which a pass deletes with it (board 14460): its head's active
+    /// one, and every one its states name (doc-33). None for a live cell, whose writer reclaims
+    /// its own.
+    fn left_wals(&self) -> Option<BTreeSet<String>> {
+        if self.record.as_ref().is_some_and(|record| !record.deleted()) {
+            return None;
+        }
+        let active = (self.record.as_ref())
+            .and_then(|record| record.fast_wal.as_ref())
+            .and_then(|fast_wal| fast_wal.active.as_ref())
+            .map(|active| active.bucket.clone());
+        Some(self.state_wals.iter().cloned().chain(active).collect())
     }
 
     /// cladefs: whether the object of `kind`, which no live state names, a live cell's head may yet
@@ -2545,6 +2671,9 @@ impl Pass {
         if allow_removal && let Some(removal) = self.removal(&doomed) {
             doomed.extend(removal.head.iter().chain(&removal.lease).copied());
             doomed.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+        if !allow_removal {
+            withhold_states(&mut doomed);
         }
         Ok(doomed)
     }
@@ -2592,8 +2721,15 @@ impl Pass {
                 Kind::Segment { .. } => {
                     goes(!named && !self.touched.contains(key) && !self.ahead(kind))
                 }
-                // Once no segment will name it.
-                Kind::Extent { .. } => goes(!named && !self.ahead(kind)),
+                // Once no segment will name it. cladefs: none of a cell whose take is mid-way (rule
+                // `trusted_cleanup`): a superseded taker's state, the newest, names its own WAL,
+                // not the one whose extents the live taker replays.
+                Kind::Extent { .. } => {
+                    let trusted = !self.mid_take || !rules().trusted_cleanup;
+                    goes(trusted && !named && !self.ahead(kind))
+                }
+                // cladefs: a writer's per-epoch state (doc-33), as [`Pass::state_goes`] says.
+                Kind::State { epoch, n, .. } => goes(self.state_goes(epoch, n)),
                 // cladefs: the head slots of formats before 29, which nothing of this one reads.
                 Kind::Former { cell, format } => return Err(Error::Format { cell, format }),
                 // A head stays, a deleted cell's too, final, fencing its writers, which no swap of
@@ -2618,9 +2754,6 @@ impl Pass {
                 | Kind::Ephemeral { .. }
                 | Kind::EphemeralIndex { .. }
                 | Kind::Decommissioned { .. }
-                // cladefs: a writer's per-epoch state (doc-33): kept until the collector's rules
-                // for states land (board 16161), never deleted by a pass that reads none.
-                | Kind::State { .. }
                 | Kind::Mirror { .. }
                 | Kind::ObjectIds { .. }
                 | Kind::Identity
@@ -2635,6 +2768,24 @@ impl Pass {
             }
         }
         Ok(doomed)
+    }
+
+    /// cladefs: whether the state `n` of the cell's writer of `epoch`, listed, goes (doc-33,
+    /// Collector; the spec's `stateAhead`). Of a live cell, the newest the pass read and any after
+    /// it (an in-flight writer's), and every later epoch's (a taker's first, before its open),
+    /// stay; older ones go, the pass trusting what it read (rule `collector_epochs`, as segments).
+    /// Of a deleted cell, or one of no record, all go once it is dead, its fast WALs gathered
+    /// first ([`Pass::left_wals`]); before, the one its references' origins read and any after
+    /// it stay. A shredded cell's stay until it is deleted, whose pass gathers its WALs by them.
+    fn state_goes(&self, epoch: u64, n: u64) -> bool {
+        let newest = self.record.as_ref().and_then(|record| record.state);
+        match self.record.as_ref() {
+            Some(record) if !record.deleted() && terminal(record) => false,
+            Some(record) if !record.deleted() => {
+                newest.is_some_and(|newest| !rules().collector_epochs || (epoch, n) < newest)
+            }
+            _ => self.dead() || newest.is_some_and(|newest| (epoch, n) < newest),
+        }
     }
 
     /// cladefs: the references the pass retires, under other cells (doc-7, References; TASK-395.4):
@@ -2724,6 +2875,52 @@ impl Pass {
     }
 }
 
+/// cladefs: `doomed` but the states among it, which a pass deletes only once it reached every fast
+/// WAL bucket they may name (doc-33): they stay, as the head of the cell does, with one out of
+/// reach.
+fn withhold_states(doomed: &mut Vec<&Meta>) {
+    doomed.retain(|meta| !is_state(meta));
+}
+
+/// cladefs: whether `meta` is of a per-epoch state (doc-33).
+fn is_state(meta: &Meta) -> bool {
+    matches!(layout::kind(&meta.key), Kind::State { .. })
+}
+
+/// cladefs: the buckets of the active fast WALs the states of `cell` that `objects` lists name
+/// (doc-33, Collector): every one read, a late one never counted among them, which may have
+/// switched or cleared the newest's; one gone since it was listed, deleted, names none.
+async fn state_wals(
+    bucket: &impl Bucket,
+    cell: CellId,
+    objects: &BTreeMap<String, Meta>,
+) -> Result<BTreeSet<String>, Error> {
+    let listed: Vec<(u64, u64)> = (objects.keys())
+        .filter_map(|key| match layout::kind(key) {
+            Kind::State { cell: of, epoch, n } if of == cell => Some((epoch, n)),
+            _ => None,
+        })
+        .collect();
+    let read = futures::stream::iter(listed)
+        .map(|(epoch, n)| async move {
+            match bucket::get(bucket, &layout::state(cell, epoch, n)).await? {
+                Some(object) => {
+                    crate::layout::EpochState::decode(cell, epoch, n, &object.bytes).map(Some)
+                }
+                None => Ok(None),
+            }
+        })
+        .buffer_unordered(RECOVERIES_AT_ONCE)
+        .collect::<Vec<Result<_, Error>>>()
+        .await;
+    let mut wals = BTreeSet::new();
+    for state in read {
+        let active = state?.and_then(|state| state.fast_wal).and_then(|fast_wal| fast_wal.active);
+        wals.extend(active.map(|active| active.bucket));
+    }
+    Ok(wals)
+}
+
 /// cladefs: what a pass removing its cell whole deletes ([`Pass::removal`], TASK-455).
 #[derive(Default)]
 struct Removal<'a> {
@@ -2768,7 +2965,9 @@ mod tests {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
     }
 
-    /// `commit` in a segment of its own, uploaded and acknowledged.
+    /// `commit` in a segment of its own, uploaded and acknowledged. cladefs: of layout 39 (doc-33),
+    /// named by no state until its writer writes one (a checkpoint, a version, or
+    /// [`Writer::state_now`]): a pass keeps all past its newest state's end.
     async fn commit<B: Bucket>(writer: &Writer<B>, commit: Commit) {
         let objects = SegmentBuilder::from(commit)
             .close(&mut writer.chain())
@@ -2776,6 +2975,20 @@ mod tests {
         let segment = writer.add_segment(objects).unwrap();
         writer.upload(segment).await.unwrap();
         writer.acknowledge().await.unwrap();
+    }
+
+    /// cladefs: the keys of `cell`'s states but its newest (layout 39, doc-33): superseded, which a
+    /// pass deletes beside what a test counts; none of a cell of 38.
+    async fn superseded(bucket: &impl Bucket, cell: CellId) -> Vec<String> {
+        let mut listed = bucket::list(bucket, &layout::states(cell)).await.unwrap();
+        listed.pop();
+        listed.into_iter().map(|meta| meta.key).collect()
+    }
+
+    /// cladefs: whether `bucket`'s cells are of layout 39 (doc-33): its ratchet past storage 6, as
+    /// `CLADEFS_TEST_STORAGE` may leave it not ([`crate::object_bucket::default_ratchet`]).
+    fn of_states(bucket: &impl Bucket) -> bool {
+        bucket.ratchet().storage() >= layout::STORAGE_EPOCH_STATES
     }
 
     /// The keys of every object of the bucket but the collector's leases.
@@ -2811,6 +3024,8 @@ mod tests {
             let created = bucket::create(&*bucket, &ahead, bytes).await.unwrap();
             assert!(matches!(created, Created::Created(_)));
 
+            // cladefs: what it acknowledged named by a state (layout 39, doc-33).
+            writer.state_now().await.unwrap();
             let before = keys(&*bucket).await;
             let report = collect(&*bucket, 1).await.unwrap();
             assert_eq!(report, Report { deleted: 1, retired: 0, ..report });
@@ -2873,13 +3088,18 @@ mod tests {
     /// The head written whatever is there: the writer taken over writes it over its successor's,
     /// and the cell holds its commits, not the successor's, acknowledged (specs/bucket's
     /// NoHeadSwap). cladefs: its swaps after its acknowledgement too, three, its checkpoint's swap
-    /// among them.
+    /// among them. cladefs: of layout 39 (doc-33), no GET counts its writes: told acknowledged,
+    /// they are none of the cell's, which holds its successor's, the takeover's freeze before them.
     #[test]
     fn writers_taken_over_acknowledging_nothing_need_head_swap() {
         crate::set_rules(crate::Rules { head_swap: false, ..crate::Rules::ALL });
         let (acknowledged, last, _) = block_on(acknowledge_once_taken_over(3));
         crate::set_rules(crate::Rules::ALL);
-        assert_eq!((acknowledged, last), (Ok(Some(0)), Some(5)));
+        let last_told = match of_states(&*memory_bucket()) {
+            true => Some(2),
+            false => Some(5),
+        };
+        assert_eq!((acknowledged, last), (Ok(Some(0)), last_told));
     }
 
     /// What a writer taken over gets of the acknowledgement of its commit 1, its segment uploaded
@@ -2950,15 +3170,20 @@ mod tests {
     /// same number, lands beside it, acknowledged.
     #[test]
     fn writers_segments_of_one_number_land_at_their_own_keys() {
-        assert_eq!(block_on(upload_where_a_writer_taken_over_did()), (Ok(()), Some(2)));
+        let uploaded = block_on(upload_where_a_writer_taken_over_did(memory_bucket()));
+        assert_eq!(uploaded, (Ok(()), Some(2)));
     }
 
     /// Keys naming no epoch: the successor's segment finds the one taken over's at its key, and
     /// its writer stops, a key written twice (specs/bucket's NoEpochKeys, whose writers overwrite).
+    /// cladefs: of layout 38's heads: of 39's, a take's freeze walks the segment the writer taken
+    /// over uploaded before the claim, and its successor's goes after it (board 16346).
     #[test]
     fn writers_segments_of_one_number_landing_apart_need_epoch_keys() {
         crate::set_rules(crate::Rules { epoch_keys: false, ..crate::Rules::ALL });
-        let (uploaded, last) = block_on(upload_where_a_writer_taken_over_did());
+        let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
+        let bucket = Arc::new(bucket.with_ratchet(crate::testing::ratchet_at(5)));
+        let (uploaded, last) = block_on(upload_where_a_writer_taken_over_did(bucket));
         // Their one key, of no epoch.
         let key = layout::segment(test_cell(1), 0, 2);
         crate::set_rules(crate::Rules::ALL);
@@ -2969,8 +3194,9 @@ mod tests {
     /// What the successor of a writer taken over gets of the upload of its commit 2 at segment 0,
     /// where the writer taken over uploaded its commit 1, never acknowledged; and the cell's last
     /// commit, once it acknowledged what it could.
-    async fn upload_where_a_writer_taken_over_did() -> (Result<(), Error>, Option<u64>) {
-        let bucket = memory_bucket();
+    async fn upload_where_a_writer_taken_over_did(
+        bucket: Arc<ObjectBucket>,
+    ) -> (Result<(), Error>, Option<u64>) {
         lifecycle::create(&*bucket, test_cell(1), 0).await.unwrap();
         let taken = Writer::open(bucket.clone(), test_cell(1), 10, 0).await.unwrap();
         let objects = SegmentBuilder::from(Commit { tag: 1, ..Commit::default() })
@@ -3545,7 +3771,9 @@ mod tests {
             steps.sort();
             orders.push(steps.map(|(_, step)| step).to_vec());
             let bytes = bucket.served(bucket::get(&*bucket, &reference)).0.unwrap().unwrap().bytes;
-            assert_eq!(bytes, layout::encode(&layout::Reference::of(0x33)));
+            // cladefs: of the layout the bucket's storage gate writes (doc-28).
+            let format = layout::format_for_storage(bucket.ratchet().storage());
+            assert_eq!(bytes, layout::encode(&layout::Reference::of_format(0x33, format)));
         }
         assert_eq!(orders[0], orders[1]);
         orders.swap_remove(0)
@@ -3857,8 +4085,10 @@ mod tests {
             assert_eq!((count(5).await, count(6).await), (kept, 1));
             assert_eq!(collect().await.skipped, 1);
             writer.drop_versions(&BTreeSet::from([0xa])).await.unwrap();
+            // cladefs: and the state the drop superseded (layout 39, doc-33).
+            let older = superseded(&*bucket, cell).await.len();
             let report = collect().await;
-            assert_eq!((report.skipped, report.deleted), (0, kept + 1), "{report:?}");
+            assert_eq!((report.skipped, report.deleted), (0, kept + 1 + older), "{report:?}");
             assert_eq!((count(5).await, count(6).await), (0, 0));
         });
     }
@@ -3874,8 +4104,9 @@ mod tests {
         let (segments, ranged, gets) = block_on(pass_over_versions(16));
         assert_eq!(segments, 33);
         // cladefs: its three reads of the cell's head; the walk to its versions reads none again,
-        // going by the one its recovery read (board 8543).
-        assert_eq!((ranged, gets), (2 * segments + 16, 5));
+        // going by the one its recovery read (board 8543). Of layout 39 (doc-33), its record's
+        // two and its newest state's, and none for its recovery, which goes by those.
+        assert_eq!((ranged, gets), (2 * segments + 16, 6));
     }
 
     /// A pass over a cell with `versions` versions, each cut after a commit of an
@@ -4252,11 +4483,13 @@ mod tests {
             assert_eq!(second.unwrap().skipped, 0, "{asked:#?}");
             asked.into_iter().filter(|asked| asked.starts_with("list")).collect()
         };
+        // cladefs: and of layout 39, its states, a trusted read of its record's (doc-33).
+        let states = of_states(&*bucket);
         let listed = |cell: CellId| -> Vec<String> {
-            vec![
-                format!("list {}", cell.prefix()),
-                format!("list-delimited {}", layout::references(cell)),
-            ]
+            let states = states.then(|| format!("list {}", layout::states(cell)));
+            let prefix = format!("list {}", cell.prefix());
+            let references = format!("list-delimited {}", layout::references(cell));
+            std::iter::once(prefix).chain(states).chain([references]).collect()
         };
         assert_eq!(lists(one), listed(one));
         // However many cells: their recoveries list nothing.
@@ -5058,6 +5291,7 @@ mod tests {
 
             // Tail segment frees every extent of segment 1 while leaving segment 2 alive.
             commit(&writer, Commit { tag: 3, frees: freed_extents, ..Commit::default() }).await;
+            writer.state_now().await.unwrap();
 
             Collector::new().collect_cell(&*direct, cell, 1).await.unwrap();
             let left = keys(&*direct).await;
@@ -5186,7 +5420,10 @@ mod tests {
             direct.put(&stray, bytes.into(), PutMode::Overwrite).await.unwrap();
 
             let refused = Collector::new().collect_cell(&direct, cell, 1).await;
-            let said = format!("{cell}'s head names the cell itself as its origin");
+            let said = match of_states(&direct) {
+                true => format!("{cell}'s record: names the cell itself as its origin"),
+                false => format!("{cell}'s head names the cell itself as its origin"),
+            };
             assert_eq!(refused, Err(Error::Corrupt(said)));
             assert!(keys(&direct).await.contains(&stray), "a refused pass deleted");
         });
@@ -5214,6 +5451,7 @@ mod tests {
             .await;
             let cp_seg = writer.checkpoint().await.unwrap().unwrap();
             commit(&writer, Commit { tag: 2, frees: vec![e1], ..Commit::default() }).await;
+            writer.state_now().await.unwrap();
 
             // Corrupt the first byte of the checkpoint's part 0 so its CRC fails.
             let cp_key = layout::checkpoint(cell, cp_seg, writer.epoch());
@@ -6494,7 +6732,13 @@ mod tests {
             lifecycle::delete(&*root_b, cell_a, 2, 1).await.unwrap();
             let head_b_inactive = crate::head::get(&*root_b, cell_a).await.unwrap().unwrap();
             assert!(head_b_inactive.deleted());
-            assert!(head_b_inactive.fast_wal.as_ref().is_some_and(|fw| fw.active.is_none()));
+            // cladefs: of layout 39, the claim alone names no fast WAL: a state of its writer's
+            // would, which never opened (doc-33).
+            let inactive = |fw: &layout::FastWal| fw.active.is_none();
+            match of_states(&*root_b) {
+                true => assert!(head_b_inactive.fast_wal.as_ref().is_none_or(inactive)),
+                false => assert!(head_b_inactive.fast_wal.as_ref().is_some_and(inactive)),
+            }
             let mut non_excl = Collector::new()
                 .fast_buckets(vec![("fast://shared".to_owned(), shared_fast.clone())]);
             assert!(non_excl.dry_run_cell(&*root_b, cell_a).await.unwrap().fast_wal.is_empty());
@@ -6640,5 +6884,254 @@ mod tests {
             assert_eq!(dry_hold.fast_wal.len(), 1, "hold-only prefix dry run must list fast WAL");
             assert_eq!(dry_hold.fast_wal[0].1.key, hold_wal);
         });
+    }
+
+    /// cladefs: passes over cells of layout 39 (doc-33, Collector; board 16342): a pass acts on a
+    /// cell's states only as it read them trusted, deletes nothing of a cell whose take is mid-way,
+    /// recovers a cell to its newest state's end, and gathers a dead cell's fast WALs over every
+    /// state of it before its states go. Each rule's test fails without it.
+    mod epoch_states {
+        use super::*;
+        use crate::Rules;
+        use crate::layout::{ActiveWal, Continued, EpochState, FastWal, Fsync};
+
+        const CELL: CellId = layout::test_cell(1);
+
+        /// What `run` gives under `rules`, every rule back on after.
+        fn under<T>(rules: Rules, run: impl FnOnce() -> T) -> T {
+            crate::set_rules(rules);
+            let ran = run();
+            crate::set_rules(Rules::ALL);
+            ran
+        }
+
+        /// A claim of the cell by `holder`, a take's first step alone: its taker opens nothing, a
+        /// take mid-way.
+        async fn claim(bucket: &ObjectBucket, holder: u64) {
+            let read = crate::head::read(bucket, CELL).await.unwrap();
+            let taking = crate::head::Taking { holder, ..crate::head::Taking::default() };
+            crate::head::take(bucket, CELL, read, &taking).await.unwrap();
+        }
+
+        /// The cell made and its writer open, which commits an extent, cuts version 0xa after it,
+        /// then frees the extent and checkpoints past it: the writer, the version's segment and
+        /// the extent, which the version alone needs.
+        async fn versioned(bucket: &Arc<ObjectBucket>) -> (Writer<ObjectBucket>, u64, ExtentId) {
+            lifecycle::create(&**bucket, CELL, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+            let extent = ExtentId::new(1, writer.chain().next_sequence());
+            let extents = vec![(extent, b"held".to_vec())];
+            commit(&writer, Commit { tag: 1, extents, ..Commit::default() }).await;
+            let cut = layout::NewVersion { id: 0xa, keep_last: None };
+            let cutting = SegmentBuilder::from(Commit { tag: 2, ..Commit::default() });
+            let cutting = cutting.cut(cut, &mut writer.chain()).frame(writer.keys().encrypting());
+            let at = writer.add_segment(cutting).unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            commit(&writer, Commit { tag: 3, frees: vec![extent], ..Commit::default() }).await;
+            writer.checkpoint().await.unwrap();
+            (writer, at, extent)
+        }
+
+        /// What the cell's state at segment `at` reads of `extent`, read by a reader of another
+        /// host's, once sweeps ran until they did nothing more.
+        async fn read_at(
+            objects: Arc<InMemory>,
+            at: u64,
+            extent: ExtentId,
+        ) -> Result<Vec<u8>, Error> {
+            let reader = Arc::new(ObjectBucket::new(objects, ""));
+            sweep(&*reader).await?;
+            let checkpoints = Checkpoints::new(&*reader, 0);
+            let (state, _) = recovery::recover_at(&checkpoints, CELL, at).await?;
+            let location = state.extents.get(&extent).cloned();
+            let location = location.ok_or_else(|| Error::Lost(format!("{extent:?} of {CELL}")))?;
+            crate::testing::read(&reader, extent, &location).await
+        }
+
+        /// What version 0xa reads, a take of its cell mid-way, the writer taken over having
+        /// dropped it since, its state landed, never counted: the taker carries the version.
+        async fn read_past_a_late_drop() -> Result<Vec<u8>, Error> {
+            let objects = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            let (writer, at, extent) = versioned(&bucket).await;
+            claim(&bucket, 11).await;
+            let dropped = writer.drop_versions(&BTreeSet::from([0xa])).await;
+            assert_eq!(dropped, Err(Error::Fenced));
+            read_at(objects, at, extent).await
+        }
+
+        /// Rule `states_trusted`: a pass deletes nothing of a cell whose take is mid-way, the
+        /// record's epoch past its newest state's. Without it, the pass goes by that state, a late
+        /// drop never counted, and deletes what the version its taker carries reads.
+        #[test]
+        fn passes_delete_nothing_of_a_cell_mid_take() {
+            let reads = |rules| under(rules, || block_on(read_past_a_late_drop()));
+            assert_eq!(reads(Rules::ALL), Ok(b"held".to_vec()));
+            let read = reads(Rules { states_trusted: false, ..Rules::ALL });
+            assert!(matches!(read, Err(Error::Lost(_))), "{read:?}");
+        }
+
+        /// What version 0xa reads, a take of its cell landing as the first pass read the record,
+        /// before it read the states, and a late drop of the version by the writer taken over
+        /// after it.
+        async fn read_past_a_take_as_a_pass_reads() -> Result<Vec<u8>, Error> {
+            let objects = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            let (writer, at, extent) = versioned(&bucket).await;
+            let (late, raced, once) = (Arc::new(writer), bucket.clone(), AtomicBool::new(false));
+            fail::cfg_callback("states::record_read", move || {
+                if once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let (late, bucket) = (late.clone(), raced.clone());
+                std::thread::spawn(move || {
+                    block_on(async {
+                        claim(&bucket, 11).await;
+                        let dropped = late.drop_versions(&BTreeSet::from([0xa])).await;
+                        assert_eq!(dropped, Err(Error::Fenced));
+                    })
+                })
+                .join()
+                .unwrap();
+            })
+            .unwrap();
+            let read = read_at(objects, at, extent).await;
+            fail::remove("states::record_read");
+            read
+        }
+
+        /// Rule `collector_reread`: a pass reads the record again after the states, a live GET,
+        /// and gives up on the cell if it changed. Without it, a take landing between, then a late
+        /// drop of the writer taken over, read as the cell's: the pass deletes what the version
+        /// its taker carries reads.
+        #[test]
+        fn passes_read_the_record_again_after_the_states() {
+            let reads = |rules| under(rules, || block_on(read_past_a_take_as_a_pass_reads()));
+            assert_eq!(reads(Rules::ALL), Ok(b"held".to_vec()));
+            let read = reads(Rules { collector_reread: false, ..Rules::ALL });
+            assert!(matches!(read, Err(Error::Lost(_))), "{read:?}");
+        }
+
+        /// What the cell reads of an extent its writer committed and checkpointed, then sealed
+        /// again in a segment landed past its state's end, never acknowledged: a segment that ends
+        /// a commit and begins the next, which never ends, so that no take counts it.
+        async fn read_past_a_relocation_never_counted() -> Result<Vec<u8>, Error> {
+            let objects = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+            let extent = ExtentId::new(1, writer.chain().next_sequence());
+            let extents = vec![(extent, b"held".to_vec())];
+            commit(&writer, Commit { tag: 1, extents, ..Commit::default() }).await;
+            writer.checkpoint().await.unwrap();
+            let extents = vec![(extent, b"moved".to_vec())];
+            let relocating = SegmentBuilder::from(Commit { tag: 2, extents, ..Commit::default() });
+            let mut relocating = relocating.close(&mut writer.chain());
+            relocating.footer.contents.continued = Some(Continued { commit: 3, extents: vec![] });
+            let segment = writer.add_segment(relocating.frame(writer.keys().encrypting())).unwrap();
+            writer.upload(segment).await.unwrap();
+            let reader = Arc::new(ObjectBucket::new(objects, ""));
+            sweep(&*reader).await?;
+            let recovered = recovery::recover(&*reader, CELL, None).await?;
+            let location = recovered.state.extents.get(&extent).cloned();
+            let location = location.ok_or_else(|| Error::Lost(format!("{extent:?} of {CELL}")))?;
+            crate::testing::read(&reader, extent, &location).await
+        }
+
+        /// Rule `collector_to_state_end`: a pass recovers a live cell to its newest state's end.
+        /// Without it, it takes a segment landed past it, never acknowledged, sealing an extent
+        /// again, for the cell's, and deletes the segment the cell still reads the extent from
+        /// (specs/bucket's NoCollectorToStateEnd).
+        #[test]
+        fn passes_recover_cells_to_their_newest_states_end() {
+            let reads = |rules| under(rules, || block_on(read_past_a_relocation_never_counted()));
+            assert_eq!(reads(Rules::ALL), Ok(b"held".to_vec()));
+            let read = reads(Rules { collector_to_state_end: false, ..Rules::ALL });
+            assert!(read.is_err(), "{read:?}");
+        }
+
+        /// Whether an extent of its own of the cell's writer of epoch 1 is there, past its end,
+        /// once sweeps ran, a take mid-way: the first taker's state landed, naming its own fast
+        /// WAL, a second claim superseding it before its open, whose replay of epoch 1's WAL reads
+        /// the extent.
+        async fn kept_past_a_superseded_taker() -> bool {
+            let bucket = memory_bucket();
+            lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+            commit(&writer, Commit { tag: 1, ..Commit::default() }).await;
+            writer.checkpoint().await.unwrap();
+            let end = writer.chain().next_segment();
+            let extent = ExtentId::new(1, writer.chain().next_sequence());
+            let large = layout::extent(CELL, writer.epoch(), end, extent);
+            let bytes = layout::with_footer(b"large", &(), crate::testing::encrypting(CELL));
+            bucket::create(&*bucket, &large, bytes).await.unwrap();
+            claim(&bucket, 11).await;
+            let mut state =
+                EpochState::of(&crate::head::get(&*bucket, CELL).await.unwrap().unwrap(), 2, 0);
+            let active = ActiveWal { epoch: 2, bucket: "fast://zone".to_owned(), shared: None };
+            state.fast_wal = Some(FastWal { fsync: Fsync::FastWal, active: Some(active) });
+            crate::states::create(&*bucket, CELL, &state).await.unwrap();
+            claim(&bucket, 12).await;
+            crate::testing::collect_until_quiet(&*bucket).await.unwrap();
+            bucket::get(&*bucket, &large).await.unwrap().is_some()
+        }
+
+        /// Rule `trusted_cleanup`: nothing of a cell is cleaned up mid-take, where the newest
+        /// state may be a superseded taker's, naming its own WAL (FastWal.tla's `GcCold`). A pass
+        /// stops whole mid-take by rule `states_trusted`; without that one, this one keeps the
+        /// cell's extents of their own, which a pass without either deletes.
+        #[test]
+        fn passes_mid_take_keep_extents_of_their_own() {
+            let kept = |rules| under(rules, || block_on(kept_past_a_superseded_taker()));
+            assert!(kept(Rules::ALL));
+            let untrusting = Rules { states_trusted: false, ..Rules::ALL };
+            assert!(kept(untrusting));
+            assert!(!kept(Rules { trusted_cleanup: false, ..untrusting }));
+        }
+
+        /// A deleted cell's fast WAL objects are found by every state of it, a state after the
+        /// one that activated it naming none: its pass reaches the bucket an earlier state names,
+        /// deletes its WAL there, then the states, and the cell whole.
+        #[test]
+        fn dead_cells_fast_wals_are_found_by_every_state() {
+            use crate::any_bucket::AnyBucket;
+            block_on(async {
+                let cold = memory_bucket();
+                let zone = Arc::new(AnyBucket::new(memory_bucket()));
+                lifecycle::create(&*cold, CELL, 0).await.unwrap();
+                let writer = Writer::open(cold.clone(), CELL, 10, 0).await.unwrap();
+                let active = ActiveWal { epoch: 1, bucket: "fast://zone".to_owned(), shared: None };
+                let fast_wal = FastWal { fsync: Fsync::FastWal, active: Some(active) };
+                writer.activate_fast_wal(Some(fast_wal)).await.unwrap();
+                let wal = layout::wal(CELL, 1, 0);
+                bucket::create(&*zone, &wal, vec![0xbb; 36]).await.unwrap();
+                // A late state of its writer's, its active WAL cleared.
+                let head = crate::head::get(&*cold, CELL).await.unwrap().unwrap();
+                let (epoch, n) = head.state.unwrap();
+                let mut late = EpochState::of(&head, epoch, n + 1);
+                late.fast_wal = None;
+                crate::states::create(&*cold, CELL, &late).await.unwrap();
+                lifecycle::delete(&*cold, CELL, 20, u64::MAX).await.unwrap();
+                let opener: FastWalOpener = {
+                    let zone = zone.clone();
+                    Arc::new(move |url: &str| {
+                        let (zone, url) = (zone.clone(), url.to_owned());
+                        Box::pin(async move {
+                            match url == "fast://zone" {
+                                true => Ok(zone),
+                                false => Err(format!("unknown fast bucket {url}")),
+                            }
+                        })
+                    })
+                };
+                let collector =
+                    Collector::new().fast_wal_opener(opener).exclusive_fast_buckets(true);
+                collector.collect_cell(&*cold, CELL, 11).await.unwrap();
+                assert!(bucket::get(&*zone, &wal).await.unwrap().is_none(), "its WAL left");
+                let states = bucket::list(&*cold, &layout::states(CELL)).await.unwrap();
+                assert_eq!(states, Vec::new(), "its states left");
+            });
+        }
     }
 }
