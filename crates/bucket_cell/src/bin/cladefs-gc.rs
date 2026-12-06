@@ -1604,6 +1604,15 @@ fn main() -> Result<(), String> {
                     let opened = resolve
                         .open_url(&fast_url)
                         .map_err(|err| format!("opening fast WAL bucket {fast_url}: {err}"))?;
+                    // Destructive sweeps may fence unreferenced open shared WAL streams via
+                    // offset-checked appends; verify the endpoint enforces write offsets before
+                    // issuing any retirement write (review 668 `#4215`).
+                    if !matches!(mode, Mode::DryRun) {
+                        opened
+                            .probed_append(rand::random())
+                            .await
+                            .map_err(|err| format!("probing fast WAL bucket {fast_url}: {err}"))?;
+                    }
                     fast_buckets.push((
                         fast_url,
                         Arc::new(bucket_cell::any_bucket::AnyBucket::new(Arc::new(opened))),

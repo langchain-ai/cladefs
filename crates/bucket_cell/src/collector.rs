@@ -1437,6 +1437,7 @@ impl Collector {
     /// `CFWX`/`CFTX`, re-validates authoritative coverage & cold heads AFTER fencing (`#4057`,
     /// `#4145`), and reclaims those still unreferenced.
     #[cfg(feature = "full")]
+    #[allow(clippy::too_many_arguments)]
     async fn process_shared_wal_sweep_batch<B: Bucket, F: Bucket>(
         &self,
         cold: &B,
@@ -1444,6 +1445,7 @@ impl Collector {
         own_number: Option<u16>,
         fast: &F,
         batch: Vec<SharedStreamCandidate>,
+        append_probed: &mut bool,
         halted: &mut impl FnMut(usize) -> bool,
         refused_in_a_row: &mut usize,
     ) -> Result<(usize, u64, bool), Error> {
@@ -1478,10 +1480,20 @@ impl Collector {
             return Ok((total_deleted, total_bytes, keep_going));
         }
 
+        // Verify that `fast` actually enforces offset-checked appends before issuing any
+        // provisional retirement fence (review 668 `#4214`, `#4215`).
+        if !*append_probed {
+            bucket::probe_append(fast, fast.random_u64())
+                .await
+                .map_err(|why| Error::Read(format!("probing fast WAL append semantics: {why}")))?;
+            *append_probed = true;
+        }
+
         // Two-phase non-destructive retirement for crash-then-delete unfenced streams (`#4147`):
-        // append an offset-checked fence (`CFWX` at `tail_meta.size` for Open, or `CFTX` at
-        // `max_seg + 1` offset 0 for Rolled), then re-verify authoritative coverage & cold heads
-        // AFTER the fence lands before reclaiming a single byte (`#4057`, `#4145`).
+        // verify complete outer framing & unchanged version for Open candidates (`#4216`), append
+        // an offset-checked fence (`CFWX` at `tail_meta.size` for Open, or `CFTX` at `max_seg + 1`
+        // offset 0 for Rolled) via retrying `bucket::append` (`#4214`), then re-verify
+        // authoritative coverage & cold heads AFTER the fence lands (`#4057`, `#4145`).
         let mut newly_fenced = Vec::new();
         for stream in unfenced {
             if halted(*refused_in_a_row) {
@@ -1490,16 +1502,40 @@ impl Collector {
             }
             match stream.tail {
                 SharedWalTail::Open => {
-                    let cfwx = encode_gc_shared_fence();
-                    match fast
-                        .append(
-                            &stream.tail_meta.key,
-                            stream.tail_meta.size,
-                            crate::Bytes::from(cfwx.to_vec()),
-                        )
-                        .await
+                    // Validate full outer framing (bounded 64 KiB window) & version BEFORE fencing
+                    // so a truncated or malformed tail is never fenced or deleted (`#4216`).
+                    let walked = walk_shared_wal_framing(
+                        fast,
+                        &stream.tail_meta.key,
+                        stream.tail_meta.size,
+                        stream.host_incarnation,
+                        stream.stream_epoch,
+                        stream.max_seg,
+                    )
+                    .await?;
+                    if walked != SharedWalTail::Open {
+                        continue;
+                    }
+                    let Some(before) = bucket::head(fast, &stream.tail_meta.key).await? else {
+                        continue;
+                    };
+                    if before.version != stream.tail_meta.version
+                        || before.size != stream.tail_meta.size
                     {
-                        Ok(new_len) if new_len == stream.tail_meta.size.saturating_add(48) => {
+                        continue;
+                    }
+                    let cfwx = encode_gc_shared_fence();
+                    match bucket::append(
+                        fast,
+                        &stream.tail_meta.key,
+                        stream.tail_meta.size,
+                        crate::Bytes::from(cfwx.to_vec()),
+                    )
+                    .await?
+                    {
+                        bucket::Appended::Appended(new_len)
+                            if new_len == stream.tail_meta.size.saturating_add(48) =>
+                        {
                             if let Some(fenced_meta) =
                                 bucket::head(fast, &stream.tail_meta.key).await?
                                 && fenced_meta.size == new_len
@@ -1511,16 +1547,7 @@ impl Collector {
                                 });
                             }
                         }
-                        Ok(_)
-                        | Err(
-                            bucket::Error::Precondition
-                            | bucket::Error::AlreadyExists
-                            | bucket::Error::NotFound,
-                        ) => {}
-                        Err(bucket::Error::Refused(r)) => {
-                            return Err(bucket::Refused::of(&stream.tail_meta.key, r).into());
-                        }
-                        Err(_) => {}
+                        bucket::Appended::Appended(_) | bucket::Appended::Precondition => {}
                     }
                 }
                 SharedWalTail::Rolled => {
@@ -1528,8 +1555,10 @@ impl Collector {
                     let next_key =
                         layout::shared_wal(stream.host_incarnation, stream.stream_epoch, next_seg);
                     let cftx = encode_shared_empty_fence(stream.host_incarnation, 1);
-                    match fast.append(&next_key, 0, crate::Bytes::from(cftx.to_vec())).await {
-                        Ok(24) => {
+                    match bucket::append(fast, &next_key, 0, crate::Bytes::from(cftx.to_vec()))
+                        .await?
+                    {
+                        bucket::Appended::Appended(24) => {
                             if let Some(fenced_meta) = bucket::head(fast, &next_key).await?
                                 && fenced_meta.size == 24
                             {
@@ -1542,12 +1571,7 @@ impl Collector {
                                 });
                             }
                         }
-                        Ok(_) | Err(bucket::Error::Precondition | bucket::Error::AlreadyExists) => {
-                        }
-                        Err(bucket::Error::Refused(r)) => {
-                            return Err(bucket::Refused::of(&next_key, r).into());
-                        }
-                        Err(_) => {}
+                        bucket::Appended::Appended(_) | bucket::Appended::Precondition => {}
                     }
                 }
                 _ => {}
@@ -1598,6 +1622,7 @@ impl Collector {
 
         let mut total_deleted = 0usize;
         let mut total_bytes = 0u64;
+        let mut append_probed = false;
         let mut batch: Vec<SharedStreamCandidate> = Vec::new();
         let mut host_after: Option<String> = None;
 
@@ -1703,6 +1728,7 @@ impl Collector {
                                     own_number,
                                     fast,
                                     std::mem::take(&mut batch),
+                                    &mut append_probed,
                                     halted,
                                     refused_in_a_row,
                                 )
@@ -1734,6 +1760,7 @@ impl Collector {
                     own_number,
                     fast,
                     batch,
+                    &mut append_probed,
                     halted,
                     refused_in_a_row,
                 )
@@ -1809,6 +1836,20 @@ impl Collector {
         ) -> Result<Result<(), E>, Error> {
             const PAGE_SIZE: usize = 256;
             for stream in dead {
+                if stream.tail == SharedWalTail::Open {
+                    let walked = walk_shared_wal_framing(
+                        fast,
+                        &stream.tail_meta.key,
+                        stream.tail_meta.size,
+                        stream.host_incarnation,
+                        stream.stream_epoch,
+                        stream.max_seg,
+                    )
+                    .await?;
+                    if walked != SharedWalTail::Open {
+                        continue;
+                    }
+                }
                 let (delete_up_to_inclusive, compact_tail) = match stream.tail {
                     SharedWalTail::EmptyFence => (stream.max_seg.checked_sub(1), false),
                     SharedWalTail::FencedData { .. } | SharedWalTail::Open => {
@@ -8016,6 +8057,59 @@ mod tests {
                 "multi-bucket registry must skip shared WAL sweep without full-registry scan"
             );
             assert!(bucket::head(&*fast_raw, &multi_seg0).await.unwrap().is_some());
+
+            // 7. Truncated/malformed `CFWB` batch with a valid 40-byte `CFWAL002` header must NOT
+            // be fenced or deleted (`#4216`), while a valid open orphan IS retired through the
+            // production `Sweep::run_limited` (`Counted<AnyBucket>`) entry point (`#4214`, `#4215`).
+            let trunc_seg0 = layout::shared_wal(11, 1, 0);
+            let trunc_seg1 = layout::shared_wal(11, 1, 1);
+            let mut truncated = make_v2_segment(11, 1, 1, None);
+            truncated.truncate(truncated.len() - 5); // cuts inside the AEAD tag of the batch
+            bucket::create(&*fast_raw, &trunc_seg0, make_v2_segment(11, 1, 0, None)).await.unwrap();
+            bucket::create(&*fast_raw, &trunc_seg1, truncated.clone()).await.unwrap();
+
+            let prod_open_seg0 = layout::shared_wal(12, 1, 0);
+            let prod_open_seg1 = layout::shared_wal(12, 1, 1);
+            bucket::create(&*fast_raw, &prod_open_seg0, make_v2_segment(12, 1, 0, None))
+                .await
+                .unwrap();
+            bucket::create(&*fast_raw, &prod_open_seg1, make_v2_segment(12, 1, 1, None))
+                .await
+                .unwrap();
+
+            let limits = crate::sweep::Limits {
+                fast_buckets: vec![("fast://zone0".into(), fast.clone())],
+                exclusive_fast_buckets: true,
+                ..crate::sweep::Limits::default()
+            };
+            let swept = crate::sweep::Sweep {
+                mode: crate::sweep::Mode::Delete,
+                at_once: 2,
+                lease: 0,
+                slowest: 0,
+                spawned: false,
+            }
+            .run_limited(&cold, Some(&cold), None, &limits, |_| {})
+            .await;
+            assert!(swept.complete(), "production Sweep must succeed: {swept:?}");
+            // Truncated stream 11 must remain untouched (`#4216`).
+            assert!(
+                bucket::head(&*fast_raw, &trunc_seg0).await.unwrap().is_some(),
+                "earlier segment of truncated stream must not be deleted (`#4216`)"
+            );
+            let trunc_after = bucket::get(&*fast_raw, &trunc_seg1).await.unwrap().unwrap();
+            assert_eq!(
+                trunc_after.bytes, truncated,
+                "truncated tail must not be fenced or overwritten (`#4216`)"
+            );
+            // Valid open stream 12 must be retired via production `Sweep` (`Counted::append`, `#4214`).
+            assert!(
+                bucket::head(&*fast_raw, &prod_open_seg0).await.unwrap().is_none(),
+                "production Sweep must delete earlier segment of valid open orphan (`#4214`)"
+            );
+            let prod_tail = bucket::get(&*fast_raw, &prod_open_seg1).await.unwrap().unwrap();
+            assert_eq!(prod_tail.bytes.len(), 24);
+            assert_eq!(&prod_tail.bytes[..4], b"CFTX");
         });
     }
 }

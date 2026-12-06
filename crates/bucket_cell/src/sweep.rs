@@ -857,6 +857,19 @@ impl<B: Bucket> Bucket for Counted<B> {
         }
     }
 
+    fn append(
+        &self,
+        key: &str,
+        offset: u64,
+        bytes: bytes::Bytes,
+    ) -> impl Future<Output = Result<u64, BucketError>> + Send {
+        self.count(Request::Append);
+        async move {
+            self.turn().await;
+            self.bucket.append(key, offset, bytes).await
+        }
+    }
+
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), BucketError>> + Send {
         self.count(Request::Delete);
         async move {
