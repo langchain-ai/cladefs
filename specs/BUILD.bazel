@@ -13,6 +13,7 @@ filegroup(
 
 # Deep models (tagged `\* deep` in their .cfg) run only via dedicated *_deep_tla_test targets.
 _DEEP_CFGS = [
+    "bucket/BucketRelocationsForks.cfg",
     "ephemeral/EphemeralDeep.cfg",
     "fast-wal/FastWalDeep.cfg",
     "part-slabs/PartSlabsWide.cfg",
