@@ -96,11 +96,11 @@ struct First {
     named: Vec<layout::Version>,
 }
 
-/// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names, its
-/// number, the versions it names that its writer cut, and whether it crosses the fast WAL switch.
+/// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names, the
+/// versions it names that its writer cut, and whether it crosses the fast WAL switch; numbered
+/// once it is to be written ([`Writer::numbered`]).
 struct Prepared {
     next: layout::Head,
-    n: u64,
     named: BTreeSet<u64>,
     switched: bool,
 }
@@ -206,7 +206,8 @@ struct Inner {
     /// (doc-29); [`Writer::upload_segment`] awaits any matching entry so the fast WAL writer and
     /// cold uploader never race to PUT the same large extent concurrently.
     preuploading_own: BTreeMap<String, Arc<tokio::sync::Notify>>,
-    /// cladefs (layout 39): what its next state, the one after the newest counted, is numbered.
+    /// cladefs (layout 39): what its next state is numbered: past every number it handed out
+    /// ([`Writer::numbered`]), whether or not that state landed or counted.
     next_state: u64,
     /// cladefs (layout 39): the versions cut by segments acknowledged, each with its segment,
     /// that no state counted names yet.
@@ -411,7 +412,8 @@ impl<B: Bucket> Writer<B> {
     async fn first_state(&self, named: Vec<layout::Version>) -> Result<First, Error> {
         let mut held = self.held.lock().await;
         let prepared = self.prepare_state(&held, |head| head)?;
-        let state = layout::EpochState::of(&prepared.next, self.epoch, prepared.n);
+        let n = self.numbered();
+        let state = layout::EpochState::of(&prepared.next, self.epoch, n);
         let (bucket, cell) = (self.bucket.clone(), self.cell);
         let put = async move {
             failpoint!("writer::first_state");
@@ -419,7 +421,7 @@ impl<B: Bucket> Writer<B> {
         };
         let put =
             futures::FutureExt::shared(Box::pin(put) as futures::future::BoxFuture<'static, _>);
-        self.landed_state(&mut held, prepared)?;
+        self.landed_state(&mut held, prepared, n)?;
         Ok(First { put, counted: std::sync::atomic::AtomicBool::new(false), named })
     }
 
@@ -1112,7 +1114,8 @@ impl<B: Bucket> Writer<B> {
         if !force && prepared.next == held.head {
             return Ok(());
         }
-        let state = layout::EpochState::of(&prepared.next, self.epoch, prepared.n);
+        let n = self.numbered();
+        let state = layout::EpochState::of(&prepared.next, self.epoch, n);
         failpoint!("writer::state");
         let written = async {
             states::create(&*self.bucket, self.cell, &state).await?;
@@ -1121,7 +1124,7 @@ impl<B: Bucket> Writer<B> {
         if let Err(error) = written.await {
             return Err(self.stop(error));
         }
-        self.landed_state(&mut held, prepared)
+        self.landed_state(&mut held, prepared, n)
     }
 
     /// cladefs: the writer's next state ([`Writer::write_state`]), what `change` makes of `held`'s
@@ -1133,7 +1136,7 @@ impl<B: Bucket> Writer<B> {
         held: &Held,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<Prepared, Error> {
-        let (mut next, n, named, switched) = {
+        let (mut next, named, switched) = {
             let inner = self.inner();
             if let Some(error) = &inner.stopped {
                 return Err(error.clone());
@@ -1159,7 +1162,7 @@ impl<B: Bucket> Writer<B> {
             if let Some(fast_wal) = &switched {
                 next.fast_wal = fast_wal.clone();
             }
-            (next, inner.next_state, named, switched.is_some())
+            (next, named, switched.is_some())
         };
         next = change(next);
         let end = next.end;
@@ -1173,23 +1176,38 @@ impl<B: Bucket> Writer<B> {
             false => Vec::new(),
         };
         next.state = held.head.state;
-        Ok(Prepared { next, n, named, switched })
+        Ok(Prepared { next, named, switched })
     }
 
-    /// cladefs: `prepared`, written, the writer's newest state: `held`'s head, its next state
-    /// numbered after it, what it named let go of. None once the writer stopped, its error then:
+    /// cladefs: the number of the state about to be written, `next_state`'s, never handed out
+    /// again, whatever comes of its writing: its create, once begun, may land though the call
+    /// writing it is dropped mid-way (its caller's future dropped, as a VM's stop or a host's
+    /// crash drops it) before its state is taken as landed ([`Writer::landed_state`]), and a later
+    /// state numbered the same would find it at its key, other bytes, corrupt
+    /// ([`states::create`]): the writer stopped for good (found by the simulation, board 16567).
+    /// A number whose state never landed is a gap no reader minds: the newest state of an epoch is
+    /// its highest numbered ([`states::newest_of`]). Under `held`, as states are written one at a
+    /// time.
+    fn numbered(&self) -> u64 {
+        let mut inner = self.inner();
+        let n = inner.next_state;
+        inner.next_state = n.saturating_add(1);
+        n
+    }
+
+    /// cladefs: `prepared`, written as its `n`-th state, the writer's newest: `held`'s head, what
+    /// it named let go of. None once the writer stopped, its error then:
     /// a state counted by a GET answered after another GET found it taken over names nothing
     /// done (review 740; specs/bucket's `Ready` where a GET's answer applies).
-    fn landed_state(&self, held: &mut Held, prepared: Prepared) -> Result<(), Error> {
+    fn landed_state(&self, held: &mut Held, prepared: Prepared, n: u64) -> Result<(), Error> {
         let mut inner = self.inner();
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
         }
-        let Prepared { mut next, n, named, switched } = prepared;
+        let Prepared { mut next, named, switched } = prepared;
         let end = next.end;
         next.state = Some((self.epoch, n));
         held.head = next;
-        inner.next_state = n.saturating_add(1);
         inner.cuts.retain(|(_, cut)| !named.contains(&cut.id));
         inner.since_state = 0;
         if switched {
@@ -1724,7 +1742,7 @@ mod tests {
 
     /// Adds a segment of an empty commit tagged `tag` to `writer`, closed on its chain, the version
     /// `cut` cut at its end: returns its number.
-    fn cut(writer: &Writer<ObjectBucket>, tag: u64, cut: NewVersion) -> Result<u64, Error> {
+    fn cut<B: Bucket>(writer: &Writer<B>, tag: u64, cut: NewVersion) -> Result<u64, Error> {
         let commit = Commit { tag, ..Commit::default() };
         writer.add_segment(
             SegmentBuilder::from(commit)
@@ -2807,6 +2825,44 @@ mod tests {
                 let head = head::get(&*bucket, CELL).await.unwrap().unwrap();
                 assert_eq!((head.end, ids(&head)), (b + 1, vec![0xa]));
             });
+        }
+
+        /// Board 16567: a writer's state whose write was dropped once its create landed, before
+        /// the writer took it as landed (its caller's future dropped, as a VM's stop or a host's
+        /// crash drops it), keeps its number: the writer's next state is numbered past it, rather
+        /// than written at its key, found there holding other bytes, and the writer stopped,
+        /// corrupt. Found by the simulation: a crashed host's checkpoint going on to write a state.
+        #[test]
+        fn states_whose_writes_were_dropped_keep_their_numbers() {
+            use crate::testing::{Fault, SimBucket};
+            use std::task::Context;
+            let storage = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = SimBucket::new().with_ratchet(storage);
+            let (writer, _) = bucket.served(async {
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap()
+            });
+            let a = cut(&writer, 1, version(0xa, None)).unwrap();
+            bucket.served(writer.upload(a)).0.unwrap();
+            // Its acknowledgement's state created, then the acknowledgement dropped, its GET
+            // counting the state not yet answered.
+            {
+                let mut acknowledging = std::pin::pin!(writer.acknowledge());
+                let mut context = Context::from_waker(futures::task::noop_waker_ref());
+                let created = |journal: Vec<String>| {
+                    journal.last().is_some_and(|done| done.contains("/state/0000000000000"))
+                };
+                while !created(bucket.journal()) {
+                    assert!(acknowledging.as_mut().poll(&mut context).is_pending());
+                    bucket.complete(0, Fault::None);
+                }
+            }
+            let b = cut(&writer, 2, version(0xb, None)).unwrap();
+            bucket.served(writer.upload(b)).0.unwrap();
+            assert_eq!(bucket.served(writer.acknowledge()).0, Ok(Some(b)));
+            let head = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_eq!(head.state, Some((1, 1)), "numbered past the state dropped");
+            assert_eq!(ids(&head), vec![0xa, 0xb]);
         }
 
         /// A cell of `CELL` whose first writer, holder 10, cut version 0xa, acknowledged and named
