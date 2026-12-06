@@ -226,12 +226,22 @@ pub async fn import_disk_keeping_on(
             ));
         }
         // Fail fast on missing/unreadable or invalid source before probing external tools or
-        // allocating a cell directory or ID (board 16213).
+        // allocating a cell directory or ID (board 16213, review 688 #4314).
         if options.fs == DiskFs::Raw {
-            validate_raw_image_source(source, reference, disk_size)?;
+            let source_check = source.to_owned();
+            let ref_check = reference.map(str::to_owned);
+            local_cell::upload::blocking(|| {
+                validate_raw_image_source(&source_check, ref_check.as_deref(), disk_size)
+            })?;
         } else {
             #[cfg(target_os = "linux")]
-            validate_fs_image_source(source, reference)?;
+            {
+                let source_check = source.to_owned();
+                let ref_check = reference.map(str::to_owned);
+                local_cell::upload::blocking(|| {
+                    validate_fs_image_source(&source_check, ref_check.as_deref())
+                })?;
+            }
         }
         // And on an `mke2fs` that can't read the tar an ext4 import streams it (board 16112).
         #[cfg(target_os = "linux")]

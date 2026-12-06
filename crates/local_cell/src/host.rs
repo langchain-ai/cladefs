@@ -1003,64 +1003,7 @@ pub fn remove_verified_unmade_dir_on(
 ) -> Result<(), Error> {
     #[cfg(all(unix, not(madsim)))]
     {
-        use std::os::fd::AsRawFd as _;
-
-        let Some(expected_inode) = expected_inode else {
-            return Ok(());
-        };
-        let Some(dir_fd) = open_dir_fd(cell_dir)? else {
-            return Ok(());
-        };
-        let (dev, ino, _) = fstat_dev_ino_nlink(dir_fd.as_raw_fd())?;
-        if (dev, ino) != expected_inode {
-            return Ok(());
-        }
-        if let Some(want) = expected_cell
-            && let Some(text) = read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir)?
-            && let Ok(desc) = CellFile::parse(&text)
-            && desc.cell != want
-        {
-            return Ok(());
-        }
-        if fstatat_exists(dir_fd.as_raw_fd(), c"store.deleted")? {
-            anyhow::bail!("{} already carries a deletion tombstone", cell_dir.display());
-        }
-
-        let mut local_removed = false;
-        let removed: Result<(), Error> = (|| {
-            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
-            // SAFETY: `dir_fd` is a valid open directory descriptor.
-            if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
-            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
-            let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
-                if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
-                    return Ok(false);
-                }
-                let removed = unlinkat_rmdir(parent_fd, name)?;
-                if removed {
-                    crate::deferral::forget_on(host, cell_dir);
-                    host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
-                }
-                Ok(removed)
-            })?;
-            local_removed = unlinked;
-            if unlinked {
-                sync_parent_after_rmdir(parent(cell_dir))
-                    .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
-            }
-            Ok(())
-        })();
-        // Discharge the pinned `expected_inode` footprint only when we actually unlinked it, while
-        // `dir_fd` still keeps that inode pinned against reuse so a skipped unlink can never
-        // discharge a live replacement directory (review 680 #4291, board 16304).
-        if local_removed {
-            crate::footprint::forget_pinned_id_on(host, expected_inode);
-        }
-        drop(dir_fd);
-        removed
+        remove_verified_unmade_dir_unix(host, cell_dir, expected_inode, expected_cell, || {})
     }
     #[cfg(not(all(unix, not(madsim))))]
     {
@@ -1073,6 +1016,88 @@ pub fn remove_verified_unmade_dir_on(
         }
         remove_unmade_local_only_force_on(host, cell_dir)
     }
+}
+
+/// Test hook running `after_pin` immediately after the initial descriptor `fstat` and `store`
+/// verification, before unlinking or touching the footprint ledger (review 688 #4315).
+#[cfg(all(test, unix, not(madsim)))]
+pub(crate) fn remove_verified_unmade_dir_after_pin_on(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+    after_pin: impl FnOnce(),
+) -> Result<(), Error> {
+    remove_verified_unmade_dir_unix(host, cell_dir, expected_inode, expected_cell, after_pin)
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn remove_verified_unmade_dir_unix(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+    after_pin: impl FnOnce(),
+) -> Result<(), Error> {
+    use std::os::fd::AsRawFd as _;
+
+    let Some(expected_inode) = expected_inode else {
+        return Ok(());
+    };
+    let Some(dir_fd) = open_dir_fd(cell_dir)? else {
+        return Ok(());
+    };
+    let (dev, ino, _) = fstat_dev_ino_nlink(dir_fd.as_raw_fd())?;
+    if (dev, ino) != expected_inode {
+        return Ok(());
+    }
+    if let Some(want) = expected_cell
+        && let Some(text) = read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir)?
+        && let Ok(desc) = CellFile::parse(&text)
+        && desc.cell != want
+    {
+        return Ok(());
+    }
+    if fstatat_exists(dir_fd.as_raw_fd(), c"store.deleted")? {
+        anyhow::bail!("{} already carries a deletion tombstone", cell_dir.display());
+    }
+    after_pin();
+
+    let mut local_removed = false;
+    let removed: Result<(), Error> = (|| {
+        unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
+        // SAFETY: `dir_fd` is a valid open directory descriptor.
+        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
+        unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
+        let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+            if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
+                return Ok(false);
+            }
+            let removed = unlinkat_rmdir(parent_fd, name)?;
+            if removed {
+                crate::deferral::forget_on(host, cell_dir);
+                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+            }
+            Ok(removed)
+        })?;
+        local_removed = unlinked;
+        if unlinked {
+            sync_parent_after_rmdir(parent(cell_dir))
+                .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
+        }
+        Ok(())
+    })();
+    // Discharge the pinned `expected_inode` footprint only when we actually unlinked it, while
+    // `dir_fd` still keeps that inode pinned against reuse so a skipped unlink can never
+    // discharge a live replacement directory (review 680 #4291, board 16304).
+    if local_removed {
+        crate::footprint::forget_pinned_id_on(host, expected_inode);
+    }
+    drop(dir_fd);
+    removed
 }
 
 /// Descriptor-bound cleanup for a cell directory created by this operation whose setup failed
@@ -1095,114 +1120,14 @@ pub fn discard_created_unmade_dir_on(
 ) {
     #[cfg(all(unix, not(madsim)))]
     {
-        use std::os::fd::AsRawFd as _;
-
-        let Some(expected_inode) = expected_inode else {
-            return;
-        };
-        let Some(dir_fd) = (match open_dir_fd(cell_dir) {
-            Ok(fd) => fd,
-            Err(err) => {
-                log::warn!(
-                    "cladefs: opening {} for created-dir cleanup: {err}",
-                    cell_dir.display()
-                );
-                return;
-            }
-        }) else {
-            return;
-        };
-        let (dev, ino, _) = match fstat_dev_ino_nlink(dir_fd.as_raw_fd()) {
-            Ok(st) => st,
-            Err(err) => {
-                log::warn!(
-                    "cladefs: statting {} for created-dir cleanup: {err}",
-                    cell_dir.display()
-                );
-                return;
-            }
-        };
-        if (dev, ino) != expected_inode {
-            return;
-        }
-        if let Some(want) = expected_cell {
-            match read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir) {
-                Ok(Some(text)) => {
-                    if let Ok(desc) = CellFile::parse(&text)
-                        && desc.cell != want
-                    {
-                        return;
-                    }
-                }
-                Ok(None) => {}
-                // Fail-safe: refuse to remove when `store` cannot be read to verify cell identity.
-                Err(err) => {
-                    log::warn!("cladefs: verifying {} before cleanup: {err:#}", cell_dir.display());
-                    return;
-                }
-            }
-        }
-        // Fail-safe: only proceed when `store.deleted` is confirmed absent.
-        if !matches!(fstatat_exists(dir_fd.as_raw_fd(), c"store.deleted"), Ok(false)) {
-            return;
-        }
-
-        let mut local_removed = false;
-        let removed: Result<(), Error> = (|| {
-            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
-            // SAFETY: `dir_fd` is a valid open directory descriptor.
-            if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
-            unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
-            let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
-                if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
-                    return Ok(false);
-                }
-                let removed = unlinkat_rmdir(parent_fd, name)?;
-                if removed {
-                    crate::deferral::forget_on(host, cell_dir);
-                    host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
-                }
-                Ok(removed)
-            })?;
-            local_removed = unlinked;
-            if unlinked {
-                sync_parent_after_rmdir(parent(cell_dir))
-                    .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
-            }
-            Ok(())
-        })();
-        // Discharge the pinned `expected_inode` footprint only when we actually unlinked it, while
-        // `dir_fd` still keeps that inode pinned against reuse so a skipped unlink can never
-        // discharge a live replacement directory (review 680 #4291, board 16304).
-        if local_removed {
-            crate::footprint::forget_pinned_id_on(host, expected_inode);
-        }
-        if let Err(err) = removed {
-            log::warn!("cladefs: removing {}, which a making left: {err:#}", cell_dir.display());
-            if !local_removed_despite_error(&err) {
-                // Write fallback `UNMADE` directly through our pinned `dir_fd` (never by pathname)
-                // and only register `left_unmade` if `cell_dir` still resolves to `expected_inode`.
-                if let Err(mark_err) = write_unmade_marker_at(dir_fd.as_raw_fd(), owned_head) {
-                    log::warn!(
-                        "cladefs: marking {} unmade via descriptor: {mark_err}",
-                        cell_dir.display()
-                    );
-                }
-                let still_ours = with_parent_dir_lock(cell_dir, |parent_fd, name| {
-                    Ok(fstatat_dev_ino(parent_fd, name)? == Some(expected_inode))
-                })
-                .unwrap_or(false);
-                if still_ours {
-                    host.left_unmade
-                        .lock()
-                        .unwrap()
-                        .insert(crate::deferral::key(cell_dir), Some(expected_inode));
-                }
-            }
-        }
+        discard_created_unmade_dir_unix(
+            host,
+            cell_dir,
+            expected_inode,
+            expected_cell,
+            owned_head,
+            || {},
+        );
     }
     #[cfg(not(all(unix, not(madsim))))]
     {
@@ -1217,6 +1142,141 @@ pub fn discard_created_unmade_dir_on(
             log::warn!("cladefs: removing {}, which a making left: {err:#}", cell_dir.display());
             if !local_removed_despite_error(&err) {
                 left_unmade_with_ownership_on(host, cell_dir, owned_head);
+            }
+        }
+    }
+}
+
+/// Test hook running `after_pin` immediately after the initial descriptor `fstat` and `store`
+/// verification, before unlinking or touching the footprint ledger (review 688 #4315).
+#[cfg(all(test, unix, not(madsim)))]
+pub(crate) fn discard_created_unmade_dir_after_pin_on(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
+    after_pin: impl FnOnce(),
+) {
+    discard_created_unmade_dir_unix(
+        host,
+        cell_dir,
+        expected_inode,
+        expected_cell,
+        owned_head,
+        after_pin,
+    );
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn discard_created_unmade_dir_unix(
+    host: &Host,
+    cell_dir: &Path,
+    expected_inode: Option<(u64, u64)>,
+    expected_cell: Option<CellId>,
+    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
+    after_pin: impl FnOnce(),
+) {
+    use std::os::fd::AsRawFd as _;
+
+    let Some(expected_inode) = expected_inode else {
+        return;
+    };
+    let Some(dir_fd) = (match open_dir_fd(cell_dir) {
+        Ok(fd) => fd,
+        Err(err) => {
+            log::warn!("cladefs: opening {} for created-dir cleanup: {err}", cell_dir.display());
+            return;
+        }
+    }) else {
+        return;
+    };
+    let (dev, ino, _) = match fstat_dev_ino_nlink(dir_fd.as_raw_fd()) {
+        Ok(st) => st,
+        Err(err) => {
+            log::warn!("cladefs: statting {} for created-dir cleanup: {err}", cell_dir.display());
+            return;
+        }
+    };
+    if (dev, ino) != expected_inode {
+        return;
+    }
+    if let Some(want) = expected_cell {
+        match read_bounded_description_at(dir_fd.as_raw_fd(), c"store", cell_dir) {
+            Ok(Some(text)) => {
+                if let Ok(desc) = CellFile::parse(&text)
+                    && desc.cell != want
+                {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            // Fail-safe: refuse to remove when `store` cannot be read to verify cell identity.
+            Err(err) => {
+                log::warn!("cladefs: verifying {} before cleanup: {err:#}", cell_dir.display());
+                return;
+            }
+        }
+    }
+    // Fail-safe: only proceed when `store.deleted` is confirmed absent.
+    if !matches!(fstatat_exists(dir_fd.as_raw_fd(), c"store.deleted"), Ok(false)) {
+        return;
+    }
+    after_pin();
+
+    let mut local_removed = false;
+    let removed: Result<(), Error> = (|| {
+        unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
+        // SAFETY: `dir_fd` is a valid open directory descriptor.
+        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
+        unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
+        let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+            if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
+                return Ok(false);
+            }
+            let removed = unlinkat_rmdir(parent_fd, name)?;
+            if removed {
+                crate::deferral::forget_on(host, cell_dir);
+                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+            }
+            Ok(removed)
+        })?;
+        local_removed = unlinked;
+        if unlinked {
+            sync_parent_after_rmdir(parent(cell_dir))
+                .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
+        }
+        Ok(())
+    })();
+    // Discharge the pinned `expected_inode` footprint only when we actually unlinked it, while
+    // `dir_fd` still keeps that inode pinned against reuse so a skipped unlink can never
+    // discharge a live replacement directory (review 680 #4291, board 16304).
+    if local_removed {
+        crate::footprint::forget_pinned_id_on(host, expected_inode);
+    }
+    if let Err(err) = removed {
+        log::warn!("cladefs: removing {}, which a making left: {err:#}", cell_dir.display());
+        if !local_removed_despite_error(&err) {
+            // Write fallback `UNMADE` directly through our pinned `dir_fd` (never by pathname)
+            // and only register `left_unmade` if `cell_dir` still resolves to `expected_inode`.
+            if let Err(mark_err) = write_unmade_marker_at(dir_fd.as_raw_fd(), owned_head) {
+                log::warn!(
+                    "cladefs: marking {} unmade via descriptor: {mark_err}",
+                    cell_dir.display()
+                );
+            }
+            let still_ours = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+                Ok(fstatat_dev_ino(parent_fd, name)? == Some(expected_inode))
+            })
+            .unwrap_or(false);
+            if still_ours {
+                host.left_unmade
+                    .lock()
+                    .unwrap()
+                    .insert(crate::deferral::key(cell_dir), Some(expected_inode));
             }
         }
     }

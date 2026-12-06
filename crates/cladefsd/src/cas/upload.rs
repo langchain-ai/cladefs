@@ -102,8 +102,10 @@ struct Flushing {
 /// Where a [`PendingManifest`]'s table comes from at manifest-write time (board 16140, review 615
 /// #3863).
 enum PendingSource {
-    /// Fresh pack uploaded by this daemon in the current lifetime.
-    LocalUpload,
+    /// Fresh pack uploaded by this daemon in the current lifetime, fenced by the `confirmed_gen`
+    /// returned by `try_confirm_uploaded_pack` so a post-confirm 404/replacement before batched
+    /// manifest completion cannot mark the remaining local copy evictable (review 688 #4311).
+    LocalUpload { confirmed_gen: u64 },
     /// Legacy `.up` pack reconciled at startup: bound to the `(size, table_fp)` verified during
     /// reconciliation so `write_manifests` detects if the bucket object changed during an index
     /// outage before publishing or confirming coordinates. `manifest_published` tracks whether a
@@ -139,6 +141,10 @@ struct Progress {
     /// whenever it began, as no flush may have been waiting as they were (review 527 finding 3393).
     unreported: Lost,
     listed: Vec<PendingManifest>,
+    /// Count of retired/replaced `LocalUpload` packs currently being re-uploaded from
+    /// `write_manifests` so `manifests` is never raised while a re-upload is in flight (review
+    /// 688 #4311).
+    reuploading: usize,
     manifests_asked: u64,
     /// Monotonic counter incremented on every [`Uploads::retire`], used to detect concurrent
     /// retirements between reading a queued action's outputs and claiming it for write (board
@@ -671,6 +677,16 @@ impl Uploads {
         self.kicked.notify_one();
     }
 
+    /// Records permanently lost damaged blobs from a pack re-upload (`seq == None`) so `Flush`
+    /// still returns `DATA_LOSS` (review 688 #4311/#4312).
+    fn record_lost(&self, count: u64, why: &str) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.unreported.add(count, why);
+        for flushing in &mut progress.flushing {
+            flushing.blobs.add(count, why);
+        }
+    }
+
     /// Pack `seq` is in the bucket, or no blob of it is left to be, as [`Progress::pack_done`]
     /// says.
     fn pack_done(&self, seq: u64, lost: Option<(u64, &str)>) {
@@ -861,7 +877,7 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
         while uploading.len() < AT_ONCE
             && let Some((seq, pack)) = queue.pop_front()
         {
-            uploading.push(upload(Arc::clone(&cas), seq, pack, false));
+            uploading.push(upload(Arc::clone(&cas), Some(seq), pack, false, None));
         }
         tokio::select! {
             received = handed.recv(), if handed_open => match received {
@@ -869,8 +885,8 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                 None => handed_open = false,
             },
             Some(done) = uploading.next(), if !uploading.is_empty() => {
-                if let Some((seq, pack, force_repack)) = uploaded(&cas, done) {
-                    uploading.push(upload(Arc::clone(&cas), seq, pack, force_repack));
+                if let Some((seq, pack, force_repack, lost)) = uploaded(&cas, done) {
+                    uploading.push(upload(Arc::clone(&cas), seq, pack, force_repack, lost));
                 } else {
                     check_actions(&cas, false).await;
                 }
@@ -883,7 +899,15 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                         || manifest_pressure(&cas, &progress.listed)
                 };
                 if needs_manifest || manifest_due.is_some_and(|due| Instant::now() >= due) {
-                    manifest_due = match write_manifests(&cas).await {
+                    let (ok, requeue) = write_manifests(&cas).await;
+                    if !requeue.is_empty() {
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        progress.reuploading = progress.reuploading.saturating_add(requeue.len());
+                    }
+                    for (pack, force_repack) in requeue {
+                        uploading.push(upload(Arc::clone(&cas), None, pack, force_repack, None));
+                    }
+                    manifest_due = match ok {
                         true => Instant::now().checked_add(cas.settings.manifest_every),
                         false => Instant::now().checked_add(ACTIONS_EVERY),
                     };
@@ -901,7 +925,15 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                         || manifest_pressure(&cas, &progress.listed)
                 };
                 if needs_manifest {
-                    manifest_due = match write_manifests(&cas).await {
+                    let (ok, requeue) = write_manifests(&cas).await;
+                    if !requeue.is_empty() {
+                        let mut progress = cas.uploads.progress.lock().unwrap();
+                        progress.reuploading = progress.reuploading.saturating_add(requeue.len());
+                    }
+                    for (pack, force_repack) in requeue {
+                        uploading.push(upload(Arc::clone(&cas), None, pack, force_repack, None));
+                    }
+                    manifest_due = match ok {
                         true => Instant::now().checked_add(cas.settings.manifest_every),
                         false => Instant::now().checked_add(ACTIONS_EVERY),
                     };
@@ -1035,7 +1067,7 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
 
 /// What became of a pack's upload.
 struct Uploaded {
-    seq: u64,
+    seq: Option<u64>,
     /// The pack uploaded: another made of its blobs if it couldn't be as it was; none if none of
     /// its blobs was whole.
     pack: Option<Arc<Pack>>,
@@ -1050,9 +1082,17 @@ struct Uploaded {
     lost: Option<(u64, String)>,
 }
 
-/// Uploads pack `seq`, tried again until the bucket has it: the pack uploaded, which is another
-/// made of its blobs if it couldn't be as it was, or none if none of its blobs was whole.
-async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>, mut force_repack: bool) -> Uploaded {
+/// Uploads pack `seq` (or re-uploads a retired `LocalUpload` pack when `seq` is `None`), tried
+/// again until the bucket has it: the pack uploaded, which is another made of its blobs if it
+/// couldn't be as it was, or none if none of its blobs was whole. Preserves any prior `lost`
+/// damage accumulator across confirmation retries (review 688 #4312).
+async fn upload(
+    cas: Arc<Cas>,
+    seq: Option<u64>,
+    mut pack: Arc<Pack>,
+    mut force_repack: bool,
+    mut lost: Option<(u64, String)>,
+) -> Uploaded {
     let mut failures = 0u32;
     let mut failed = |why: String, key: &str| {
         failures = failures.saturating_add(1);
@@ -1061,7 +1101,6 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>, mut force_repack: 
         }
         failures
     };
-    let mut lost: Option<(u64, String)> = None;
     loop {
         let key = pack.key(&cas.settings);
         let checked = local_cell::upload::blocking(|| check(&cas, &pack));
@@ -1071,7 +1110,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>, mut force_repack: 
                 if force_repack {
                     (whole_records(&bytes, &table), None)
                 } else {
-                    let fence = cas.pack_upload_fence(&key, &table.entries);
+                    let fence = cas.pack_upload_fence();
                     let bytes = bucket_cell::Bytes::from(bytes);
                     match put_pack(&cas, &key, &bytes).await {
                         Put::Uploaded => {
@@ -1096,8 +1135,8 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>, mut force_repack: 
                                 cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
                                 manifested = true;
                             }
-                            match cas.check_upload_fence(&key, &table.entries, &fence) {
-                                super::ConfirmUpload::Confirmed => {
+                            match cas.check_upload_fence(&key, &table.entries, fence) {
+                                super::ConfirmUpload::Confirmed(_) => {
                                     return Uploaded {
                                         seq,
                                         pack: Some(pack),
@@ -1212,31 +1251,40 @@ fn manifest_pressure(cas: &Cas, listed: &[PendingManifest]) -> bool {
 /// until `write_manifests` durably publishes its batched manifest so a crash before manifest
 /// publication re-publishes it on recovery (board 15987).
 ///
-/// Returns `Some((seq, pack, force_repack))` if a concurrent 404/retirement/replacement intervened
-/// between `put_pack` and confirmation, leaving the local `.pack` intact and non-evictable so the
-/// uploader retries or repacks before confirming outputs (review 685 #4304, board 16309).
-fn uploaded(cas: &Arc<Cas>, done: Uploaded) -> Option<(u64, Arc<Pack>, bool)> {
+/// Returns `Some((seq, pack, force_repack, lost))` if a concurrent 404/retirement/replacement
+/// intervened between `put_pack` and confirmation, leaving the local `.pack` intact and
+/// non-evictable and preserving any accumulated `lost` damage count so the uploader retries or
+/// repacks before confirming outputs (review 685 #4304, review 688 #4311/#4312, board 16309).
+fn uploaded(
+    cas: &Arc<Cas>,
+    done: Uploaded,
+) -> Option<(Option<u64>, Arc<Pack>, bool, Option<(u64, String)>)> {
     let Uploaded { seq, pack, manifested, fence, lost } = done;
     let mut should_evict = false;
     if let Some(pack) = pack {
         let key: Arc<str> = pack.key(&cas.settings).into();
         let table = pack.table();
-        if let Some(fence) = fence {
-            match cas.try_confirm_uploaded_pack(&key, &table.entries, &fence) {
-                super::ConfirmUpload::Confirmed => {}
-                super::ConfirmUpload::Retry => return Some((seq, pack, false)),
-                super::ConfirmUpload::Repack => return Some((seq, pack, true)),
-            }
-        }
+        let confirmed_gen = match fence {
+            Some(fence) => match cas.try_confirm_uploaded_pack(
+                &key,
+                Some(&pack),
+                &table.entries,
+                fence,
+                manifested,
+            ) {
+                super::ConfirmUpload::Confirmed(confirmed_gen) => confirmed_gen,
+                super::ConfirmUpload::Retry => return Some((seq, pack, false, lost)),
+                super::ConfirmUpload::Repack => return Some((seq, pack, true, lost)),
+            },
+            None => 0,
+        };
         if manifested {
-            if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
+            if let Err(err) = local_cell::upload::blocking(|| cas.store.rename_manifested(&pack)) {
                 log::warn!(
                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: tried again"
                 );
             }
             should_evict = true;
-        } else {
-            cas.store.in_bucket(&pack);
         }
         bucket_cell::buggify::probe("cas_pack_uploaded");
         cas.counts.packs_uploaded.fetch_add(1, Ordering::Relaxed);
@@ -1257,22 +1305,42 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) -> Option<(u64, Arc<Pack>, bool)> {
                 progress.listed.push(PendingManifest {
                     key,
                     pack,
-                    source: PendingSource::LocalUpload,
+                    source: PendingSource::LocalUpload { confirmed_gen },
                     entry_count,
                 });
-                manifest_pressure(cas, &progress.listed)
+                if seq.is_none() {
+                    progress.reuploading = progress.reuploading.saturating_sub(1);
+                }
+                seq.is_none() || manifest_pressure(cas, &progress.listed)
             };
             if kick {
                 bucket_cell::buggify::probe("cas_manifest_pressure");
                 cas.uploads.kicked.notify_one();
             }
+        } else if seq.is_none() {
+            let mut progress = cas.uploads.progress.lock().unwrap();
+            progress.reuploading = progress.reuploading.saturating_sub(1);
+            cas.uploads.kicked.notify_one();
         }
         if !told.is_empty() {
             let telling = Arc::clone(cas);
             cas.spawn(async move { telling.announce(told).await });
         }
+    } else if seq.is_none() {
+        let mut progress = cas.uploads.progress.lock().unwrap();
+        progress.reuploading = progress.reuploading.saturating_sub(1);
+        cas.uploads.kicked.notify_one();
     }
-    cas.uploads.pack_done(seq, lost.as_ref().map(|(count, why)| (*count, why.as_str())));
+    match seq {
+        Some(seq) => {
+            cas.uploads.pack_done(seq, lost.as_ref().map(|(count, why)| (*count, why.as_str())));
+        }
+        None => {
+            if let Some((count, why)) = lost {
+                cas.uploads.record_lost(count, &why);
+            }
+        }
+    }
     if should_evict {
         cas.evict_soon(cas.settings.disk_bytes);
     }
@@ -1436,12 +1504,13 @@ async fn check_actions(cas: &Arc<Cas>, ask: bool) {
 /// pack in each durable manifest chunk `.up` and evictable on disk (board 15987), and notes every
 /// manifest asked for before written. Those listed are put back to try again if the bucket fails,
 /// the manifests asked for with them (review 501 finding 3150).
-async fn write_manifests(cas: &Arc<Cas>) -> bool {
+async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(Arc<Pack>, bool)>) {
     let (asked, listed) = {
         let mut progress = cas.uploads.progress.lock().unwrap();
         (progress.manifests_asked, std::mem::take(&mut progress.listed))
     };
     let mut left: VecDeque<PendingManifest> = listed.into();
+    let mut requeue: Vec<(Arc<Pack>, bool)> = Vec::new();
     while !left.is_empty() {
         let mut chunk = Vec::new();
         let mut entries = 0u64;
@@ -1478,7 +1547,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                                 progress.listed.extend(chunk_iter);
                                 progress.listed.extend(left);
                                 progress.listed.extend(later);
-                                return false;
+                                return (false, requeue);
                             }
                             local_cell::upload::blocking(|| {
                                 let _unlink = cas.unlink_lock.lock().unwrap();
@@ -1503,7 +1572,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                                 progress.listed.extend(chunk_iter);
                                 progress.listed.extend(left);
                                 progress.listed.extend(later);
-                                return false;
+                                return (false, requeue);
                             }
                             local_cell::upload::blocking(|| {
                                 let _unlink = cas.unlink_lock.lock().unwrap();
@@ -1540,11 +1609,24 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                             progress.listed.extend(chunk_iter);
                             progress.listed.extend(left);
                             progress.listed.extend(later);
-                            return false;
+                            return (false, requeue);
                         }
                     }
                 }
-                PendingSource::LocalUpload => item.pack.table(),
+                PendingSource::LocalUpload { confirmed_gen } => {
+                    let table = item.pack.table();
+                    match cas.check_local_upload_current(&item.key, &table.entries, confirmed_gen) {
+                        super::ConfirmUpload::Confirmed(_) => table,
+                        super::ConfirmUpload::Retry => {
+                            requeue.push((item.pack, false));
+                            continue;
+                        }
+                        super::ConfirmUpload::Repack => {
+                            requeue.push((item.pack, true));
+                            continue;
+                        }
+                    }
+                }
             };
             let actual = table.entries.len() as u64;
             // Enforce the manifest entry limit against the actual decoded tables (board 16140,
@@ -1585,24 +1667,42 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
             }));
             progress.listed.extend(left);
             progress.listed.extend(later);
-            return false;
+            return (false, requeue);
         }
-        // Process `LocalUpload` items first so their local packs are marked manifested immediately;
-        // then post-verify every `ReconciledUp` item against the bucket AFTER the manifest PUT
-        // succeeded so an overwrite that landed while `write_manifest` was in flight can never
-        // confirm stale coordinates or leave cold readers unaware of the replacement (board 16140,
-        // review 622 #3920/#3924).
+        // Process `LocalUpload` items first, gating local eviction on `try_manifest_uploaded_pack`
+        // so a 404/retirement/replacement that arrived after upload confirmation never marks the
+        // remaining local copy evictable (review 688 #4311); then post-verify every `ReconciledUp`
+        // item against the bucket AFTER the manifest PUT succeeded so an overwrite that landed
+        // while `write_manifest` was in flight can never confirm stale coordinates or leave cold
+        // readers unaware of the replacement (board 16140, review 622 #3920/#3924).
         let mut reconciled_to_confirm: VecDeque<(PendingManifest, Listed)> = VecDeque::new();
         for (item, listed) in published_items.into_iter().zip(manifest_entries.into_iter()) {
             match item.source {
-                PendingSource::LocalUpload => {
+                PendingSource::LocalUpload { confirmed_gen } => {
                     let pack = Arc::clone(&item.pack);
                     let key = Arc::clone(&item.key);
-                    if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
-                        log::warn!(
-                            "cladefsd: CAS: renaming {key} uploaded on the host's disk: {err}: \
-                             tried again"
-                        );
+                    match cas.try_manifest_uploaded_pack(
+                        &key,
+                        &pack,
+                        &listed.table.entries,
+                        confirmed_gen,
+                    ) {
+                        super::ConfirmUpload::Confirmed(_) => {
+                            if let Err(err) =
+                                local_cell::upload::blocking(|| cas.store.rename_manifested(&pack))
+                            {
+                                log::warn!(
+                                    "cladefsd: CAS: renaming {key} uploaded on the host's disk: \
+                                     {err}: tried again"
+                                );
+                            }
+                        }
+                        super::ConfirmUpload::Retry => {
+                            requeue.push((pack, false));
+                        }
+                        super::ConfirmUpload::Repack => {
+                            requeue.push((pack, true));
+                        }
                     }
                 }
                 PendingSource::ReconciledUp { .. } => {
@@ -1645,7 +1745,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                         ));
                         progress.listed.extend(left);
                         progress.listed.extend(later);
-                        return false;
+                        return (false, requeue);
                     }
                     if corrupt_local {
                         local_cell::upload::blocking(|| {
@@ -1693,7 +1793,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                         ));
                         progress.listed.extend(left);
                         progress.listed.extend(later);
-                        return false;
+                        return (false, requeue);
                     }
                     local_cell::upload::blocking(|| {
                         let _unlink = cas.unlink_lock.lock().unwrap();
@@ -1739,7 +1839,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                         ));
                         progress.listed.extend(left);
                         progress.listed.extend(later);
-                        return false;
+                        return (false, requeue);
                     }
                 }
                 Ok(super::remote::ReconciledTable::GoneOrCorrupt) => {
@@ -1764,7 +1864,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                         ));
                         progress.listed.extend(left);
                         progress.listed.extend(later);
-                        return false;
+                        return (false, requeue);
                     }
                     local_cell::upload::blocking(|| {
                         let _unlink = cas.unlink_lock.lock().unwrap();
@@ -1794,7 +1894,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
                     }));
                     progress.listed.extend(left);
                     progress.listed.extend(later);
-                    return false;
+                    return (false, requeue);
                 }
             }
         }
@@ -1802,6 +1902,16 @@ async fn write_manifests(cas: &Arc<Cas>) -> bool {
         bucket_cell::buggify::probe("cas_manifest_written");
         cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
     }
+    if !requeue.is_empty() {
+        return (false, requeue);
+    }
+    let still_reuploading = {
+        let progress = cas.uploads.progress.lock().unwrap();
+        progress.reuploading > 0
+    };
+    if still_reuploading {
+        return (false, Vec::new());
+    }
     raise(&cas.uploads.manifests, asked);
-    true
+    (true, Vec::new())
 }

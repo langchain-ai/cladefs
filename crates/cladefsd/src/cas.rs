@@ -993,19 +993,23 @@ impl ConflictQuarantine {
     }
 }
 
-/// Generation snapshot captured before `put_pack` so a concurrent 404, corruption retirement,
-/// quarantine, or replacement during upload or inline manifest publication is detected before
-/// confirming outputs or allowing local eviction (review 685 #4304, board 16309).
+/// Global mutation generation captured before `put_pack` so a concurrent 404, corruption
+/// retirement, quarantine, or replacement during upload or inline manifest publication is detected
+/// before confirming outputs or allowing local eviction, without unrelated uploads evicting older
+/// entries causing false retries (review 685 #4304, review 688 #4313, board 16309).
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct UploadFence {
-    pack_gen: u64,
-    coord_gens: Vec<u64>,
+    started_gen: u64,
 }
 
-/// Result of attempting to atomically publish an uploaded pack's coordinates under [`UploadFence`].
+/// Result of attempting to atomically publish or manifest an uploaded pack under [`UploadFence`]
+/// or a `confirmed_gen`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmUpload {
-    /// No conflicting retirement/replacement intervened; all entries are now confirmed.
-    Confirmed,
+    /// No conflicting retirement/replacement intervened; carries the pack generation at which the
+    /// upload was confirmed so batched manifest publication can fence local eviction against later
+    /// 404s (review 688 #4311).
+    Confirmed(u64),
     /// A concurrent 404, coordinate retirement, quarantine, or reconciliation intervened; caller
     /// must re-validate/re-upload without confirming outputs or allowing local eviction.
     Retry,
@@ -2110,25 +2114,12 @@ impl Cas {
         }
     }
 
-    /// Captures the pack and per-coordinate mutation generations BEFORE `put_pack` begins so a
-    /// concurrent post-PUT 404, corruption retirement, quarantine, or replacement cannot be
-    /// silently erased by delayed upload confirmation (review 685 #4304, board 16309).
-    pub(crate) fn pack_upload_fence(
-        &self,
-        pack_key: &str,
-        entries: &[(Sha, format::Stored)],
-    ) -> UploadFence {
-        let key: Arc<str> = Arc::from(pack_key);
-        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        let pack_gen = quarantined.pack_gen(pack_key);
-        let coord_gens = entries
-            .iter()
-            .map(|&(sha, stored)| {
-                let remote = Remote { key: Arc::clone(&key), stored };
-                quarantined.coord_gen(sha, &remote)
-            })
-            .collect();
-        UploadFence { pack_gen, coord_gens }
+    /// Captures the global mutation generation BEFORE `put_pack` begins so a concurrent post-PUT
+    /// 404, corruption retirement, quarantine, or replacement cannot be silently erased by delayed
+    /// upload confirmation, while unrelated uploads evicting older map entries (`<= started_gen`)
+    /// never trigger spurious retries (review 685 #4304, review 688 #4313, board 16309).
+    pub(crate) fn pack_upload_fence(&self) -> UploadFence {
+        UploadFence { started_gen: self.quarantine_gen() }
     }
 
     /// Read-only pre-check of [`UploadFence`] used inside `upload()` after `put_pack` (and any
@@ -2138,7 +2129,7 @@ impl Cas {
         &self,
         pack_key: &str,
         entries: &[(Sha, format::Stored)],
-        fence: &UploadFence,
+        fence: UploadFence,
     ) -> ConfirmUpload {
         let key: Arc<str> = Arc::from(pack_key);
         let replaced = self.replaced_packs.lock().unwrap();
@@ -2153,7 +2144,7 @@ impl Cas {
         quarantined: &ConflictQuarantine,
         pack_key: &Arc<str>,
         entries: &[(Sha, format::Stored)],
-        fence: &UploadFence,
+        fence: UploadFence,
     ) -> ConfirmUpload {
         if replaced.is_reject_all(pack_key)
             || entries.iter().any(|&(sha, stored)| {
@@ -2165,34 +2156,35 @@ impl Cas {
         }
         if pending_reconcile.contains(pack_key.as_ref())
             || quarantined.keys.contains_key(pack_key.as_ref())
-            || quarantined.pack_gen(pack_key) != fence.pack_gen
-            || fence.coord_gens.len() != entries.len()
+            || quarantined.pack_gen(pack_key) > fence.started_gen
         {
             return ConfirmUpload::Retry;
         }
-        for (&(sha, stored), &expected_coord_gen) in entries.iter().zip(fence.coord_gens.iter()) {
+        for &(sha, stored) in entries {
             let remote = Remote { key: Arc::clone(pack_key), stored };
-            if quarantined.coord_gen(sha, &remote) != expected_coord_gen {
+            if quarantined.coord_gen(sha, &remote) > fence.started_gen {
                 return ConfirmUpload::Retry;
             }
         }
-        ConfirmUpload::Confirmed
+        ConfirmUpload::Confirmed(fence.started_gen)
     }
 
     /// Atomically publishes every entry of a pack this host just uploaded to the bucket under one
     /// lock acquisition and a single pack-epoch bump (`quarantined.bump_pack`), fenced against
-    /// `fence` captured before `put_pack` so pre-upload 404s are cleared while any concurrent
-    /// post-upload 404, corruption failure, quarantine, or replacement rejects publication and
-    /// forces revalidation/re-upload before confirming outputs or allowing local eviction (review
-    /// 680 #4290, review 683 #4302, review 685 #4304, board 16309).
+    /// `fence` captured before `put_pack`, and performs the in-memory `store.mark_manifested` (for
+    /// inline-manifested packs) or `store.in_bucket` transition BEFORE releasing the metadata locks
+    /// so no post-confirm 404 can race between confirmation and marking the pack evictable (review
+    /// 680 #4290, review 683 #4302, review 685 #4304, review 688 #4311/#4313, board 16309).
     pub(crate) fn try_confirm_uploaded_pack(
         &self,
         pack_key: &Arc<str>,
+        pack: Option<&Arc<store::Pack>>,
         entries: &[(Sha, format::Stored)],
-        fence: &UploadFence,
+        fence: UploadFence,
+        manifested: bool,
     ) -> ConfirmUpload {
         let mut discovered: Vec<(Digest, Remote)> = Vec::new();
-        {
+        let confirmed_gen = {
             let mut index = self.index.lock().unwrap();
             let mut retired = self.retired.lock().unwrap();
             let mut retired_packs = self.retired_packs.lock().unwrap();
@@ -2207,11 +2199,11 @@ impl Cas {
                 entries,
                 fence,
             );
-            if status != ConfirmUpload::Confirmed {
+            if !matches!(status, ConfirmUpload::Confirmed(_)) {
                 return status;
             }
             retired_packs.remove(pack_key);
-            quarantined.bump_pack(pack_key);
+            let confirmed_gen = quarantined.bump_pack(pack_key);
             discovered.reserve(entries.len());
             for &(sha, stored) in entries {
                 let remote = Remote { key: Arc::clone(pack_key), stored };
@@ -2229,12 +2221,106 @@ impl Cas {
                 self.uploads.confirm_output(&sha, &remote);
                 discovered.push((Digest { sha, size: stored.raw_len }, remote));
             }
-        }
+            if let Some(pack) = pack {
+                if manifested {
+                    self.store.mark_manifested(pack);
+                } else {
+                    self.store.in_bucket(pack);
+                }
+            }
+            confirmed_gen
+        };
         for (digest, remote) in discovered {
             self.refresher.note_bucket_digest(digest);
             self.refresher.capture_discovered(digest, &remote);
         }
-        ConfirmUpload::Confirmed
+        ConfirmUpload::Confirmed(confirmed_gen)
+    }
+
+    /// Checks whether a previously confirmed `LocalUpload` pack is still unretired and unreplaced
+    /// at `confirmed_gen` before listing it in a batched manifest (review 688 #4311).
+    pub(crate) fn check_local_upload_current(
+        &self,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        confirmed_gen: u64,
+    ) -> ConfirmUpload {
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        Self::local_upload_manifest_status(
+            &retired_packs,
+            &replaced,
+            &pending_reconcile,
+            &quarantined,
+            pack_key,
+            entries,
+            confirmed_gen,
+        )
+    }
+
+    /// Atomically marks a batched-manifested `LocalUpload` pack evictable in memory under the CAS
+    /// metadata locks ONLY if no 404, corruption retirement, quarantine, or replacement occurred
+    /// since `confirmed_gen` (review 688 #4311). If a conflict occurred, leaves the local `.pack`
+    /// file non-evictable so the caller re-uploads or repacks it.
+    pub(crate) fn try_manifest_uploaded_pack(
+        &self,
+        pack_key: &Arc<str>,
+        pack: &Arc<store::Pack>,
+        entries: &[(Sha, format::Stored)],
+        confirmed_gen: u64,
+    ) -> ConfirmUpload {
+        let retired_packs = self.retired_packs.lock().unwrap();
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        let status = Self::local_upload_manifest_status(
+            &retired_packs,
+            &replaced,
+            &pending_reconcile,
+            &quarantined,
+            pack_key,
+            entries,
+            confirmed_gen,
+        );
+        if matches!(status, ConfirmUpload::Confirmed(_)) {
+            self.store.mark_manifested(pack);
+        }
+        status
+    }
+
+    fn local_upload_manifest_status(
+        retired_packs: &Bounded<Arc<str>, ()>,
+        replaced: &ReplacedPacks,
+        pending_reconcile: &HashSet<Arc<str>>,
+        quarantined: &ConflictQuarantine,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        confirmed_gen: u64,
+    ) -> ConfirmUpload {
+        if replaced.is_reject_all(pack_key)
+            || entries.iter().any(|&(sha, stored)| {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                replaced.rejects(sha, &remote)
+            })
+        {
+            return ConfirmUpload::Repack;
+        }
+        if retired_packs.peek(pack_key).is_some()
+            || pending_reconcile.contains(pack_key.as_ref())
+            || quarantined.keys.contains_key(pack_key.as_ref())
+            || quarantined.pack_gen(pack_key) > confirmed_gen
+        {
+            return ConfirmUpload::Retry;
+        }
+        for &(sha, stored) in entries {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            if quarantined.coord_gen(sha, &remote) > confirmed_gen {
+                return ConfirmUpload::Retry;
+            }
+        }
+        ConfirmUpload::Confirmed(confirmed_gen)
     }
 
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
