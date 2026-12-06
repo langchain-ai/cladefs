@@ -858,8 +858,14 @@ impl World {
             }
             Event::Collected { id, result } => {
                 self.collectors.remove(&id);
-                if let Err(error) = result {
-                    self.violation(format!("collector: {error}"));
+                match result {
+                    // cladefs: a pass over one cell that read its record changed across its states
+                    // gives the cell up to a later pass, having deleted nothing (doc-33, Collector:
+                    // "gives up on the cell if it changed", rule `collector_reread`), as a sweep
+                    // passes on from it. The sim's passes hold their cells for no time, so a pass
+                    // never leaves one for another's lease ([`bucket_cell::Left::Held`], `Swept`).
+                    Ok(_) | Err(Error::Left(bucket_cell::Left::Reread)) => {}
+                    Err(error) => self.violation(format!("collector: {error}")),
                 }
             }
             Event::Restored { child, result } => {
@@ -957,8 +963,12 @@ impl World {
                 self.cells.insert(child, found);
                 self.spawn_mirror(restore.host, child, Some(restore.origin));
             }
-            // The version went, or the fork was given up on: its host deletes it.
-            Err(Error::Deleted) => self.fail_restore(child, restore),
+            // The version went, or the fork was given up on: its host deletes it. cladefs: or its
+            // cell's take stayed mid-way through the fork's trusted reads of it, waited out a few
+            // times, then given up on (doc-33, Trusting a state: "waits out a take mid-way", bounded,
+            // then `Raced`; `states::trusted_waiting`), as a taker that crashed before its first
+            // state leaves it until the next take: the fork, abandoned, made nothing.
+            Err(Error::Deleted | Error::Raced) => self.fail_restore(child, restore),
             Err(error) => {
                 self.violation(format!("forking version {}: {error}", Short(restore.version)))
             }
