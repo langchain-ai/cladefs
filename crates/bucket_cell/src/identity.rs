@@ -251,8 +251,9 @@ async fn registry_versioned(
 /// daemon's boot refuses (review 424 #2634). A bucket holding a formatting's registry and no
 /// identity ([`formatting`]) is unformatted to every reader but for its KMS pin, which a booting
 /// host holds to as it would the identity's entry; the next formatting finishes it, taking the
-/// identity's random ID from the registry and keeping the pin it records, or recording `details`'
-/// if it records none (a formatting with a pin finishing one without, review 427 #2655).
+/// identity's random ID from the registry and keeping its details, KMS pin or none, whatever
+/// `details` say: hosts may have booted under them already. (`cladefsctl format-bucket` refuses to
+/// finish one with no pin where it requires one, review 427 #2655.)
 ///
 /// The identity is the bucket's for good, and its registry follows it: a root's identity without a
 /// registry (an older build's formatting cut short) is given one with `details`, and a
@@ -305,7 +306,7 @@ enum Recorded {
 }
 
 /// The registry of a formatting of `bucket`, found with no identity: the one there, or one made
-/// with `details`, as [`format`] says, and the root ID it records. A registry of more than a root
+/// with `details`, and the root ID it records. A registry of more than a root
 /// alone is another's (a root's after an addition, or a copy of one): the bucket's identity is
 /// read again, as it may have landed since, and the registry refused if it did not, as an
 /// identity of that root's ID would make the bucket pass for it.
@@ -316,8 +317,8 @@ async fn recorded(
     write_format: u32,
 ) -> Result<Recorded, Error> {
     loop {
-        let (registry, version) = match registry_versioned(bucket).await? {
-            Some(found) => found,
+        let registry = match registry_versioned(bucket).await? {
+            Some((found, _)) => found,
             None => {
                 let id = bucket.random_u64();
                 let entry = Entry { number: ROOT, id, details: details.clone() };
@@ -329,34 +330,18 @@ async fn recorded(
                 }
             }
         };
-        let Some(entry) = formatting(&registry) else {
-            return match get(bucket).await? {
-                Some(found) => Ok(Recorded::Identified(found)),
-                None => Err(Error::Corrupt(format!(
-                    "{}: a registry of {} buckets in a bucket with no {}",
-                    layout::BUCKETS,
-                    registry.buckets.len(),
-                    layout::IDENTITY
-                ))),
-            };
-        };
-        if pinned(&entry.details) || !pinned(details) {
+        if let Some(entry) = formatting(&registry) {
             return Ok(Recorded::Formatting(entry.id));
         }
-        // A formatting with a KMS pin finishing one that recorded none: its pin recorded first.
-        let mut changed = registry.clone();
-        changed.format = write_format;
-        changed.version = changed.version.checked_add(1).ok_or_else(|| {
-            Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
-        })?;
-        let id = entry.id;
-        for entry in &mut changed.buckets {
-            entry.details = details.clone().or(&entry.details);
-        }
-        match bucket::update(bucket, layout::BUCKETS, layout::encode(&changed), &version).await? {
-            Updated::Updated(_) => return Ok(Recorded::Formatting(id)),
-            Updated::Changed => {}
-        }
+        return match get(bucket).await? {
+            Some(found) => Ok(Recorded::Identified(found)),
+            None => Err(Error::Corrupt(format!(
+                "{}: a registry of {} buckets in a bucket with no {}",
+                layout::BUCKETS,
+                registry.buckets.len(),
+                layout::IDENTITY
+            ))),
+        };
     }
 }
 
@@ -417,12 +402,6 @@ pub fn formatting(registry: &Registry) -> Option<&Entry> {
         [entry] if entry.number == ROOT => Some(entry),
         _ => None,
     }
-}
-
-/// Whether `details` pin a KMS: name one, or a master key of the bucket KMS.
-#[cfg(feature = "full")]
-fn pinned(details: &Details) -> bool {
-    details.kms.is_some() || details.master_key_id.is_some()
 }
 
 /// How many decommissioned-host tombstones [`copy_tombstones`] writes into a newly added bucket at
@@ -752,10 +731,10 @@ mod tests {
         });
     }
 
-    /// A formatting with a KMS pin finishing one cut short that recorded none records its pin;
-    /// one without a pin keeps the pin the registry records (review 427 #2655, board 16149).
+    /// A formatting finishing one cut short keeps the details its registry records, a KMS pin or
+    /// none, whatever its own: hosts may have booted under them already (review 675 #4247).
     #[test]
-    fn formattings_finished_keep_or_record_a_pin() {
+    fn formattings_finished_keep_their_registrys_details() {
         futures::executor::block_on(async {
             let bucket = memory();
             crate::gates::ensure_formatted(&bucket).await.unwrap();
@@ -766,8 +745,7 @@ mod tests {
             let pinned = Details { kms: Some("kms://pinned".into()), ..Details::default() };
             let made = format(&bucket, &pinned).await.unwrap();
             assert_eq!((made.number, made.id), (ROOT, 0x62));
-            let recorded = registry(&bucket).await.unwrap().unwrap();
-            assert_eq!(recorded.bucket(ROOT).unwrap().details.kms.as_deref(), Some("kms://pinned"));
+            assert_eq!(registry(&bucket).await, Ok(Some(left)));
         });
     }
 

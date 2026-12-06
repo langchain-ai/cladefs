@@ -293,8 +293,25 @@ async fn load_home_bucket_metadata(
     let registry = bucket_cell::identity::registry(&*home_bucket.own())
         .await
         .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
-    let Some(identity) = identity else {
-        return Ok(registry.as_ref().and_then(bucket_cell::identity::formatting).cloned());
+    let identity = match (identity, &registry) {
+        (Some(identity), _) => identity,
+        (None, None) => return Ok(None),
+        (None, Some(found)) => match bucket_cell::identity::formatting(found) {
+            Some(entry) => return Ok(Some(entry.clone())),
+            // A registry of more buckets than the root, read after the identity was found missing:
+            // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
+            // again is verified against it below; still none is no bucket to boot on.
+            None => bucket_cell::identity::get(&*home_bucket.own())
+                .await
+                .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "home bucket has a buckets registry of {} buckets but no identity object: \
+                         refusing to boot with incomplete cluster metadata",
+                        found.buckets.len()
+                    )
+                })?,
+        },
     };
     let registry = registry.ok_or_else(|| {
         // An older build's formatting, or an addition, cut short: its operator finishes it.

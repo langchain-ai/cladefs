@@ -470,6 +470,13 @@ async fn shred_buckets_inner(
         Ok(reg) => registries.push(reg),
         Err(err) => shredded.failed.push((identity::ROOT, format!("the registry: {err}"))),
     }
+    // A root whose formatting was cut short before its identity (`identity::format` writes the
+    // registry first, board 16149): the root its registry records, under the KMS it pins, as a
+    // booting host takes it (review 675 #4252).
+    let own = own.or_else(|| {
+        let home_registry = registries.first().and_then(Option::as_ref)?;
+        identity::formatting(home_registry).map(|entry| entry.number)
+    });
     if own.is_some_and(|n| n != identity::ROOT) {
         match home.numbered(identity::ROOT).await {
             Ok(root) => match identity::registry_once(&*root).await {
@@ -506,7 +513,13 @@ async fn shred_buckets_inner(
     match own_selected {
         Err(why) => shredded.failed.push((own_num, why)),
         Ok(Some(url)) => shredded.named.push((own_num, url)),
-        Ok(None) => shredded.destroying(own_num, destroy(&*home.own(), tenant).await),
+        // Its `formats` first, as this build writes it before any other object of a bucket
+        // (board 16149, review 675 #4253): a tombstone alone in a new bucket would make it pass
+        // for pre-ratchet to its first daemon.
+        Ok(None) => match crate::gates::ensure_formatted(&*home.own()).await {
+            Ok(_) => shredded.destroying(own_num, destroy(&*home.own(), tenant).await),
+            Err(err) => shredded.failed.push((own_num, format!("its format gates: {err}"))),
+        },
     }
 
     let mut numbers = BTreeSet::new();

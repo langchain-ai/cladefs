@@ -172,6 +172,45 @@ fn resolve_kms_pin(
     Ok(())
 }
 
+/// cladefs: whether the KMS choice of the bucket at `url`, `bucket`, is settled, as
+/// `format-bucket` and `add-bucket` (its root) take it: formatted to the end (a member's identity,
+/// or a root's and its registry's entry), or begun by a formatting that recorded its pin before it
+/// was cut short (this build writes the registry first, board 16149), whose pin
+/// `bucket_cell::identity::format` keeps. Only then do they skip the KMS-pin requirement (review
+/// 427 #2654/#2655): any other formatting cut short (an older build's, before its registry) is
+/// finished under `require_pin`, so that a retry never publishes an unpinned root. One begun with
+/// no pin is refused where a pin is required (`EINVAL`): hosts may have booted under it already,
+/// and an extent daemon's next cell finishes it as it began (review 675 #4247, #4248).
+#[cfg(not(madsim))]
+fn pin_settled(
+    bucket: &impl bucket_cell::Bucket,
+    url: &str,
+    what: &str,
+    require_pin: bool,
+) -> Result<bool, crate::Error> {
+    use bucket_cell::identity::{self, ROOT};
+    let found = on_buckets(identity::get(bucket))?;
+    let registry = on_buckets(identity::registry(bucket))?;
+    let has_root_entry = registry.as_ref().is_some_and(|r| r.bucket(ROOT).is_some());
+    if found.is_some_and(|id| id.number != ROOT) || (found.is_some() && has_root_entry) {
+        return Ok(true);
+    }
+    let Some(begun) = registry.as_ref().and_then(identity::formatting).filter(|_| found.is_none())
+    else {
+        return Ok(false);
+    };
+    let pinned = begun.details.kms.is_some() || begun.details.master_key_id.is_some();
+    if require_pin && !pinned {
+        let refused = anyhow::anyhow!(
+            "{what}: {url}'s formatting began with no KMS pin (an extent daemon's first cell) and \
+             was cut short, and hosts may have booted under it: refusing to pin it now; an extent \
+             daemon's next cell finishes it as it began"
+        );
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
+    Ok(pinned)
+}
+
 /// cladefs: formats the bucket at `url` (`cladefsctl format-bucket`; `bucket_cell::identity`,
 /// TASK-633.9): unless it was formatted or added, the root of buckets of its own, number 1, its
 /// registry recording it, with `details`. Its identity either way.
@@ -194,23 +233,13 @@ pub fn format_bucket_on(
         .kms_vars()
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
-    // Only skip the KMS-pin requirement when the bucket is already completely formatted: either a
-    // non-root member identity already exists, or a root identity and its registry entry do. A
-    // formatting cut short, before its identity (this build's, which writes the registry first,
-    // board 16149) or before its registry (an older build's), is finished under `require_pin`, so
-    // that a retry never publishes an unpinned root (review 427 #2655); `identity::format`
-    // records the pin given if the registry there records none.
-    let existing_id = on_buckets(bucket_cell::identity::get(&*bucket))?;
-    let has_root_entry = on_buckets(bucket_cell::identity::registry(&*bucket))?
-        .is_some_and(|r| r.bucket(bucket_cell::identity::ROOT).is_some());
-    let already_complete = existing_id.is_some_and(|id| id.number != bucket_cell::identity::ROOT)
-        || (existing_id.is_some() && has_root_entry);
+    let settled = pin_settled(&*bucket, url, "format-bucket", require_pin)?;
     resolve_kms_pin(
         &mut details,
         &vars,
         bucket_cell::identity::ROOT,
         "format-bucket",
-        require_pin && !already_complete,
+        require_pin && !settled,
     )?;
     let details = located(url, details)?;
     on_buckets(bucket_cell::identity::format(&*bucket, &details))
@@ -276,11 +305,10 @@ pub fn add_bucket_on(
     };
     let root = open(root_url, ROOT)?;
     let found = on_buckets(identity::registry(&*root))?;
-    let root_has_entry = found.as_ref().is_some_and(|r| r.bucket(ROOT).is_some());
     let mut root_details = located(root_url, Details::default())?;
-    // Only resolve/require a root KMS pin when `add-bucket` is creating or finishing the root
-    // registry entry; never touch an already-pinned root entry's KMS choice (review 427 #2654/#2655).
-    if !root_has_entry {
+    // Only resolve/require a root KMS pin when `add-bucket` is creating or finishing the root's
+    // formatting; never touch a formatted root entry's KMS choice (review 427 #2654/#2655).
+    if !pin_settled(&*root, root_url, "add-bucket (root)", require_pin)? {
         resolve_kms_pin(&mut root_details, &vars, ROOT, "add-bucket (root)", require_pin)?;
     }
     let number = identity::number_for(found.as_ref(), url).map_err(Failure::from)?;
