@@ -560,6 +560,14 @@ is a GET; a take is `Take` (claim), `Freeze`, fence, `RecoverAndFlush`, `Activat
 the replay) keep their mutations, recast; new rule `frozenEnd` (NoFrozenEnd: HistoryIsPrefix, a
 replayed commit held twice; ReachesLateCold).
 
+**The code's takeover order** (board 16319): the taker's first state lands right after the freeze,
+still naming F's WAL and closing F at the frozen end, confirmed by a GET; the fence, replay and
+flush follow; a second state switches to the taker's own WAL. specs/fast-wal models it as
+`"stateFirst"` (FastWal*StateFirst models, all holding). In that order the first state already names
+the taker's flushed cold segments, so `trustedCleanup`'s case cannot arise (its mutation fails only
+in the first-written order), while `protectWalEpoch` and `sweepOnlySuperseded` guard the mid-take
+sweep and GC as before.
+
 specs/shared-fast-wal (SharedFastWal.tla): new rule `reactivateAfterCover`
 (NoReactivateAfterCover: DurableSurvives; ReachesReactivated). Its takeover is still one atomic
 step (review 624 #3945: phases, stale-owner appends, same-host reopen, NoSharedFenceBeforeRecover),

@@ -135,7 +135,7 @@ AllRules == {
     "trustedCleanup"
 }
 
-AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast"}
+AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast", "stateFirst"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -194,7 +194,7 @@ NoSes == [
 VARIABLES
     rec,        \* the taking record in the cold regional bucket (doc-33): [epoch, opened]: opened
                 \* set by a cell's first claim alone (no open swap: the user's decision, 2026-12-05)
-    states,     \* the epochs' states landed: [ep, wal, closed], each epoch's first, naming its
+    states,     \* the epochs' states landed: [ep, n, wal, closed], the n-th of epoch ep, naming its
                 \* active WAL and the history of the epochs closed before it, each [c, x]: a
                 \* commit, and the epoch whose cold key holds its large extent, if it has one
     cold,       \* cold[ep]: the commits writer ep's cold segments landed, in order
@@ -237,7 +237,10 @@ ColdOf(F) == IF F = 0 THEN <<>> ELSE [i \in 1..Len(cold[F]) |-> [c |-> cold[F][i
 OpenedEp == IF states = {} THEN rec.opened
             ELSE (CHOOSE x \in states : \A y \in states : x.ep >= y.ep).ep
 StateOfEp(e) == LET S == {x \in states : x.ep = e} IN
-                IF S = {} THEN [ep |-> e, wal |-> 0, closed |-> <<>>] ELSE CHOOSE x \in S : TRUE
+                IF S = {} THEN [ep |-> e, n |-> 0, wal |-> 0, closed |-> <<>>]
+                ELSE CHOOSE x \in S : \A y \in S : x.n >= y.n
+\* The number epoch e's next state takes.
+NextN(e) == Cardinality({x \in states : x.ep = e})
 
 \* The cell as a reader finds it: the epochs its newest state closed, then the opened epoch's cold
 \* segments landed; the opened epoch's active WAL, as its state names it (0: none).
@@ -292,32 +295,38 @@ Take(h) ==
     /\ e <= MaxTakes
     /\ rec' = [rec EXCEPT !.epoch = e, !.opened = IF fresh THEN e ELSE @]
     /\ states' = IF fresh \/ R("keepOldWalInHead") THEN states
-                 ELSE states \cup {[ep |-> e, wal |-> e, closed |-> StateOfEp(F).closed]}
+                 ELSE states \cup {[ep |-> e, n |-> 0, wal |-> e, closed |-> StateOfEp(F).closed]}
     /\ ses' = [ses EXCEPT ![h] =
         IF fresh THEN [NoSes EXCEPT !.st = "activating", !.ep = e]
         ELSE [NoSes EXCEPT !.st = "freezing", !.ep = e, !.from = F]]
     /\ UNCHANGED <<coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next, crashes>>
 
 \* The take freezes where F ends, once (frozenEnd, review 625): the history closed, then F's cold
-\* segments landed; and F's active WAL, as F's state names it. Then it fences that WAL. By
-\* activateAfterFlush it opens only after replaying it; without, at once.
+\* segments landed; and F's active WAL, as F's state names it. With "stateFirst", as the code does
+\* (board 16319): its first state lands at once, still naming F's WAL and closing F at the frozen
+\* end, and a GET finds the claim its own (else it stops); without, as doc-33 first had it, its only
+\* state lands after the replay (Activate). Then it fences that WAL and replays it. By
+\* activateAfterFlush it switches to its own WAL only after the replay; without, at once.
 Freeze(h) ==
     LET s == ses[h]
         F == s.from
         S == {x \in states : x.ep = F}
         \* A cell made zonally, its maker's epoch F with no state: the zonal record names F's WAL.
-        old == IF S # {} THEN (CHOOSE x \in S : TRUE).wal ELSE IF F = zmade THEN zmade ELSE 0
+        old == IF S # {} THEN StateOfEp(F).wal ELSE IF F = zmade THEN zmade ELSE 0
         base == StateOfEp(F).closed \o ColdOf(F)
     IN
     /\ s.st = "freezing"
+    /\ states' = IF "stateFirst" \notin Can \/ \E x \in states : x.ep = s.ep THEN states
+                 ELSE states \cup {[ep |-> s.ep, n |-> 0, wal |-> old, closed |-> base]}
     /\ ses' = [ses EXCEPT ![h] =
-        IF ~R("activateAfterFlush")
+        IF "stateFirst" \in Can /\ rec.epoch # s.ep THEN NoSes
+        ELSE IF ~R("activateAfterFlush")
         THEN [s EXCEPT !.st = "activating", !.base = base, !.log = IdsOf(base),
                        !.coldSent = Len(base), !.coldLanded = Len(base)]
         ELSE IF old = 0 THEN [s EXCEPT !.st = "recovering", !.base = base, !.oldWal = 0]
         ELSE [s EXCEPT !.st = "fencing", !.base = base, !.oldWal = old,
                        !.curSeg = HighestExisting(old)]]
-    /\ UNCHANGED <<rec, states, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred,
+    /\ UNCHANGED <<rec, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred,
                    next, crashes>>
 
 \* Taker h fences the active fast-WAL object `curSeg` of `oldWal`.
@@ -388,7 +397,7 @@ Activate(h) ==
                   ELSE StateOfEp(s.from).closed \o ColdOf(s.from)
     IN
     /\ s.st = "activating"
-    /\ states' = states \cup {[ep |-> s.ep, wal |-> s.ep, closed |-> closed]}
+    /\ states' = states \cup {[ep |-> s.ep, n |-> NextN(s.ep), wal |-> s.ep, closed |-> closed]}
     /\ ses' = IF rec.epoch = s.ep
               THEN [ses EXCEPT ![h].st = "serving",
                                ![h].oldWal = 0,
@@ -419,7 +428,7 @@ ColdCreate(h) ==
     /\ ~\E x \in states : x.ep = s.ep
     /\ IF rec.epoch = 0
        THEN /\ rec' = [rec EXCEPT !.epoch = s.ep, !.opened = s.ep]
-            /\ states' = states \cup {[ep |-> s.ep, wal |-> s.ep, closed |-> <<>>]}
+            /\ states' = states \cup {[ep |-> s.ep, n |-> 0, wal |-> s.ep, closed |-> <<>>]}
             /\ UNCHANGED <<ses, makerFenced>>
        ELSE /\ ses' = [ses EXCEPT ![h] = NoSes]
             /\ makerFenced' = TRUE
