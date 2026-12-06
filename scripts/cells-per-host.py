@@ -7,7 +7,8 @@
 results directory, as each case says them on its log (guest/tests/test_cases/src/test_cells_per_host.rs):
 each step's `cells-per-host: step=... vms=...` line, and how it ended,
 `cells-per-host: held=N limit=LIMIT`. Writes a Markdown summary to standard output: each case's VMs
-held, the limit that stopped it, and its last held step's memory per VM and probes' p99; then each
+held, the limit that stopped it, and its last held step's memory per VM, boots' and their cell work's
+(board 16307) and probes' p99; then each
 case's steps. With --json, the same as JSON.
 
 It fails if a case said no end, as one that failed doesn't, or held fewer VMs than its floor:
@@ -43,7 +44,7 @@ FIELD = re.compile(r"(\w+)=(\S+)")
 
 # The columns of a step, in the order the summary says them.
 COLUMNS = ("step", "vms", "added", "room_mib", "per_vm_mib", "ready_s", "boot_p99_ms",
-           "tick_p99_ms", "echo_p99_ms", "cat_p99_ms", "fsync_p99_ms", "past")
+           "cell_p99_ms", "tick_p99_ms", "echo_p99_ms", "cat_p99_ms", "fsync_p99_ms", "past")
 
 # Where a VM's memory goes, as a step says it, each the mean of its VMs, in MiB (board 5649): the
 # guest's (its RAM its kernel never had, not available, slab, stacks, page tables, page cache, its
@@ -95,14 +96,15 @@ def summary(steps, end):
 
 def markdown(cases):
     """The summary of `cases`, each by name its (summary, steps), as Markdown."""
-    out = ["| case | VMs held | limit | MiB per VM | boot p99 ms | tick p99 ms | echo p99 ms "
-           "| cat p99 ms | fsync p99 ms |", "|" + " --- |" * 9]
+    out = ["| case | VMs held | limit | MiB per VM | boot p99 ms | cell p99 ms | tick p99 ms "
+           "| echo p99 ms | cat p99 ms | fsync p99 ms |", "|" + " --- |" * 10]
     for case, (found, _) in cases.items():
         if found is None:
-            out.append(f"| {case} | — | no end said | | | | | | |")
+            out.append(f"| {case} | — | no end said | | | | | | | |")
             continue
-        cells = [found.get(name, "") for name in ("per_vm_mib", "boot_p99_ms", "tick_p99_ms",
-                                                  "echo_p99_ms", "cat_p99_ms", "fsync_p99_ms")]
+        cells = [found.get(name, "") for name in ("per_vm_mib", "boot_p99_ms", "cell_p99_ms",
+                                                  "tick_p99_ms", "echo_p99_ms", "cat_p99_ms",
+                                                  "fsync_p99_ms")]
         out.append(f"| {case} | {found['held']} | {found['limit']} | "
                    + " | ".join(str(cell) for cell in cells) + " |")
     for case, (_, steps) in cases.items():

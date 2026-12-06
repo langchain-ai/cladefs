@@ -28,7 +28,9 @@
 # A run's numbers are cladefs's on the workspace's filesystem, ZFS on the fleet's hosts, its cells
 # and its extent daemon's part cache in the command's temporary directory (scripts/test-e2e-job.sh),
 # its bucket test-e2e.sh's own, a file bucket in memory, on tmpfs, whose distance
-# CLADEFS_BUCKET_LATENCY_MS stands for, unless CLADEFSD_BUCKET names one.
+# CLADEFS_BUCKET_LATENCY_MS stands for, unless CLADEFSD_BUCKET names one; its writes of one key
+# spaced a second apart, as GCS's are, unless CLADEFS_BUCKET_REWRITE_EVERY says otherwise (0 for
+# none: test-e2e.sh, board 16307).
 #
 # Each run's results go to RESULTS/CASE/round-K: test-e2e.sh's logs (e2e, copied there as the run
 # ends, without the cells and the guests' root filesystems), and the fs bench's report as JSON

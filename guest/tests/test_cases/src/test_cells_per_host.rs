@@ -24,14 +24,15 @@
 //! The host adds VMs in steps of up to half the remaining governor room (clamped to
 //! `1..=CLADEFS_CELLS_STEP`, default 16; step 1 starts at 1 VM). Once all of a step's VMs report
 //! ready, the host observes a `CLADEFS_CELLS_WINDOW_SECS` (default 10) window and compares every
-//! probe's p99 across all VMs and the step's boot/restore p99 against their budgets (`PROBES`,
-//! `BOOT_BUDGET_MS`). One window past budget triggers a re-check window with no VMs added; two in a
-//! row stop the ramp at the previous step's count.
+//! probe's p99 across all VMs, the step's boot/restore p99, and the p99 of its boots' cell work
+//! against their budgets (`PROBES`, `BOOT_BUDGET_MS`, `CELL_BUDGET_MS`). One window past budget
+//! triggers a re-check window with no VMs added; two in a row stop the ramp at the previous step's
+//! count.
 //!
 //! Limits:
 //! - **memory**: governor room left holds less than one more VM;
 //! - **full**: the extent daemon refused a fork with `ENOMEM`;
-//! - **latency:<probe|boot>**: p99 past budget two windows in a row;
+//! - **latency:<probe|boot|cell>**: p99 past budget two windows in a row;
 //! - **max**: `CLADEFS_CELLS_MAX` (default 1000) VMs held.
 //!
 //! A VM exiting unexpectedly, hanging up, going silent for [`SILENT_SECS`], failing to become ready
@@ -62,6 +63,13 @@ const PROBES: [(&str, u64); 4] = [("tick", 100), ("echo", 100), ("cat", 100), ("
 /// Boot (or zygote restore + guest thaw/ready) p99 budget in milliseconds.
 #[cfg_attr(feature = "guest", allow(dead_code))]
 const BOOT_BUDGET_MS: u64 = 10_000;
+
+/// The p99 budget of a boot's cell work, in milliseconds (board 16307): the control calls that give
+/// a VM its cells, the root's fork (or, restoring, the memory cell's fork and its serving). A boot's
+/// cell work is held under 100 ms of its time (doc-33, "Cells made off the bucket path"), as no
+/// budget held it before, a boot giving it ten seconds (board 16305).
+#[cfg_attr(feature = "guest", allow(dead_code))]
+const CELL_BUDGET_MS: u64 = 100;
 
 /// How long a ready guest may stay silent before the case fails it as hung.
 #[cfg_attr(feature = "guest", allow(dead_code))]
@@ -195,7 +203,8 @@ mod host {
         Memory,
         /// The extent daemon refused a fork with `ENOMEM` (board 5662).
         Full,
-        /// A probe's p99 or boot/restore p99 exceeded its budget two windows in a row.
+        /// A probe's p99, the boot/restore p99 or the cell work's p99 exceeded its budget two
+        /// windows in a row.
         Latency(&'static str),
         /// Reached `CLADEFS_CELLS_MAX`.
         Max,
@@ -302,6 +311,7 @@ mod host {
         samples: &[[u64; PROBES.len()]],
         missing_vms: bool,
         boots: &[u64],
+        cell_work: &[u64],
     ) -> (Option<&'static str>, Vec<(u64, u64)>) {
         let mut past = (samples.is_empty() || missing_vms).then_some("samples");
         let mut judged = Vec::new();
@@ -317,6 +327,10 @@ mod host {
         let boot = percentile(&mut boots.to_vec(), 99);
         if boot > BOOT_BUDGET_MS && past.is_none() {
             past = Some("boot");
+        }
+        let cell = percentile(&mut cell_work.to_vec(), 99);
+        if cell > CELL_BUDGET_MS && past.is_none() {
+            past = Some("cell");
         }
         (past, judged)
     }
@@ -569,6 +583,8 @@ mod host {
         firecracker: Firecracker,
         listening: Listening,
         restore_started: Option<Instant>,
+        /// How long its cell work took, in milliseconds ([`CELL_BUDGET_MS`]).
+        cell_ms: u64,
     }
 
     /// Owns the spawned `cladefsd` child process and ensures it is killed and reaped on any early
@@ -642,6 +658,7 @@ mod host {
         }
 
         fn boot(&self, name: String) -> anyhow::Result<Option<Started>> {
+            let forking = Instant::now();
             let fork = match control(&self.socket)?
                 .call(async |client| {
                     client
@@ -661,6 +678,7 @@ mod host {
                 }
                 forked => forked.with_context(|| format!("forking the base for {name}"))?,
             };
+            let cell_ms = forking.elapsed().as_millis() as u64;
             let listening = Listening::new(&name)?;
             let mut machine = Vm::new(self.settings.vcpus, self.settings.vm_mib)?;
             machine.guest_kernel()?;
@@ -672,13 +690,14 @@ mod host {
             let firecracker = machine
                 .spawn_api(&self.root, &self.test_setup.test_case, &name, &Vm::api_socket(&name))
                 .with_context(|| format!("booting {name}"))?;
-            Ok(Some(Started { name, firecracker, listening, restore_started: None }))
+            Ok(Some(Started { name, firecracker, listening, restore_started: None, cell_ms }))
         }
 
         fn restore(&self, name: String, zygote: &Zygote) -> anyhow::Result<Option<Started>> {
             let listening = Listening::new(&name)?;
             let api = Vm::api_socket(&name);
             let mem_socket = crate::common::memory_socket(&name);
+            let serving = Instant::now();
             let fork_mem = match crate::common::serve_forked_memory(
                 &self.socket,
                 zygote.memory,
@@ -696,6 +715,7 @@ mod host {
                     return Err(err.context(format!("serving forked memory for {name}")));
                 }
             };
+            let cell_ms = serving.elapsed().as_millis() as u64;
             let mut firecracker = Firecracker::spawn(self.vm_dir()?, &name, &api, None, &[])?;
             firecracker.memory = Some(fork_mem);
             let load = serde_json::json!({
@@ -723,6 +743,7 @@ mod host {
                 firecracker,
                 listening,
                 restore_started: Some(restore_started),
+                cell_ms,
             }))
         }
 
@@ -964,6 +985,7 @@ mod host {
             let mut ramp = Ramp::new(settings, host.room()?);
             let (mut step, mut last, mut full) = (0, None, false);
             let mut pending_boots: Vec<u64> = Vec::new();
+            let mut pending_cell_work: Vec<u64> = Vec::new();
             let limit = loop {
                 if full {
                     break Limit::Full;
@@ -979,6 +1001,7 @@ mod host {
                 let within = Duration::from_secs(settings.ready_secs);
                 let mut began = Vec::new();
                 let mut restore_started = Vec::new();
+                let mut cell_work = Vec::new();
                 let spawned = Instant::now();
                 for vm in first..first + added {
                     let started_at = Instant::now();
@@ -988,6 +1011,7 @@ mod host {
                             firecracker,
                             listening,
                             restore_started: restored,
+                            cell_ms,
                         }) => {
                             let (tx, rx) = mpsc::sync_channel(1);
                             let cancel = cells.cancel.clone();
@@ -1005,6 +1029,7 @@ mod host {
                             });
                             began.push(started_at);
                             restore_started.push(restored);
+                            cell_work.push(cell_ms);
                         }
                         None => {
                             full = true;
@@ -1066,6 +1091,13 @@ mod host {
                     pending_boots = boots.clone();
                     boots
                 };
+                // Its cell work, alike (board 16307).
+                let judged_cell_work = if cell_work.is_empty() {
+                    pending_cell_work.clone()
+                } else {
+                    pending_cell_work = cell_work.clone();
+                    cell_work
+                };
                 let readied_secs = spawned.elapsed().as_secs_f64();
                 {
                     let mut h = heard.lock().unwrap();
@@ -1080,16 +1112,18 @@ mod host {
                 check(step, &mut cells, &heard, host, measured)?;
                 let running = cells.list.len();
                 let missing_vms = sampled_vms.len() < running;
-                let (past, judged) = past_budget(&samples, missing_vms, &judged_boots);
+                let (past, judged) =
+                    past_budget(&samples, missing_vms, &judged_boots, &judged_cell_work);
                 let room = host.room()?;
                 let per_vm = ramp.room_before.saturating_sub(room) / running.max(1) as u64;
                 let mut line = format!(
                     "cells-per-host: step={step} vms={running} added={started_count} room_mib={} \
                      per_vm_mib={:.1} spawn_s={spawn_secs:.1} ready_s={readied_secs:.1} \
-                     boot_p99_ms={} samples={}",
+                     boot_p99_ms={} cell_p99_ms={} samples={}",
                     room / MIB,
                     per_vm as f64 / MIB as f64,
                     percentile(&mut judged_boots.clone(), 99),
+                    percentile(&mut judged_cell_work.clone(), 99),
                     samples.len(),
                 );
                 for ((name, _), (p99, worst)) in PROBES.iter().zip(&judged) {
@@ -1102,7 +1136,7 @@ mod host {
                 eprintln!("{line}");
                 host.memory.say(running, &format!("step-{step}"), None, "")?;
                 match ramp.judged(running, past) {
-                    Verdict::Held => last = Some((per_vm, judged_boots, judged)),
+                    Verdict::Held => last = Some((per_vm, judged_boots, judged_cell_work, judged)),
                     Verdict::Again => {}
                     Verdict::Stop(limit) => break limit,
                 }
@@ -1113,9 +1147,10 @@ mod host {
             self.stop(&mut cells, measured)?;
             eprintln!("cells-per-host: held={} limit={limit}", ramp.held);
             measured.higher("cells.held", "VMs", ramp.held as f64);
-            if let Some((per_vm, mut boots, judged)) = last {
+            if let Some((per_vm, mut boots, mut cell_work, judged)) = last {
                 measured.lower("cells.per_vm", "MiB", per_vm as f64 / MIB as f64);
                 measured.lower("cells.boot_p99", "ms", percentile(&mut boots, 99) as f64);
+                measured.lower("cells.cell_p99", "ms", percentile(&mut cell_work, 99) as f64);
                 for ((name, _), (p99, _)) in PROBES.iter().zip(judged) {
                     measured.lower(format!("cells.{name}_p99"), "ms", p99 as f64);
                 }
@@ -1290,14 +1325,19 @@ mod host {
         }
 
         #[test]
-        fn past_budget_picks_first_exceeded_probe_or_boot() {
+        fn past_budget_picks_first_exceeded_probe_boot_or_cell_work() {
             let ok = [[1000, 2000, 3000, 4000]];
-            assert_eq!(past_budget(&ok, false, &[500]).0, None);
-            assert_eq!(past_budget(&[], false, &[500]).0, Some("samples"));
-            assert_eq!(past_budget(&ok, true, &[500]).0, Some("samples"));
+            assert_eq!(past_budget(&ok, false, &[500], &[20]).0, None);
+            assert_eq!(past_budget(&[], false, &[500], &[20]).0, Some("samples"));
+            assert_eq!(past_budget(&ok, true, &[500], &[20]).0, Some("samples"));
             let slow_fsync = [[1000, 2000, 3000, 300_000]];
-            assert_eq!(past_budget(&slow_fsync, false, &[500]).0, Some("fsync"));
-            assert_eq!(past_budget(&ok, false, &[BOOT_BUDGET_MS + 1]).0, Some("boot"));
+            assert_eq!(past_budget(&slow_fsync, false, &[500], &[20]).0, Some("fsync"));
+            assert_eq!(past_budget(&ok, false, &[BOOT_BUDGET_MS + 1], &[20]).0, Some("boot"));
+            let cell = [CELL_BUDGET_MS];
+            assert_eq!(past_budget(&ok, false, &[500], &cell).0, None);
+            let over = [CELL_BUDGET_MS + 1];
+            assert_eq!(past_budget(&ok, false, &[500], &over).0, Some("cell"));
+            assert_eq!(past_budget(&ok, false, &[BOOT_BUDGET_MS + 1], &over).0, Some("boot"));
         }
 
         #[test]
