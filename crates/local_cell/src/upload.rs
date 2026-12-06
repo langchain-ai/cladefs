@@ -55,10 +55,11 @@ pub use crate::fast_wal::{FastWalConfig, FastWalOpener, FastWalStatus};
 
 use crate::takings::{Plan, Unborn};
 use crate::{Dir, DirHold, File, HeldParts, LocalCell, Opening, Recovering, relocations};
+use bucket_cell::any_bucket::AnyBucket;
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::Budget;
 use bucket_cell::keys::{self, CellKeys, Ring, RingHold};
-use bucket_cell::layout::{CellId, Chain, Child, Head, Origin, epoch_of};
+use bucket_cell::layout::{self, CellId, Chain, Child, Head, Origin, epoch_of};
 use bucket_cell::mirror::Mirrored;
 #[cfg(test)]
 use bucket_cell::object_bucket::ObjectBucket;
@@ -712,8 +713,9 @@ pub enum First {
     Read(Option<head::Read>),
     /// In no bucket yet: a new root cell this host made, of `owner`'s, its ID its bucket's
     /// allocator's, which the opening opens on its head as planned, in its final form, taken at
-    /// epoch 1, and creates (doc-33, "Cells made off the bucket path"): at the Ordered level in the
-    /// background, before anything of the cell is uploaded; at the Fast WAL level before it opens.
+    /// epoch 1, and creates (doc-33, "Cells made off the bucket path"): in the background, before
+    /// anything of the cell is uploaded; at the Fast WAL level, its zonal made record created
+    /// before it opens (below layout 39, its head).
     Root { owner: u64 },
     /// In no bucket yet: the child of a fork of a version this host holds open, which the opening
     /// opens on the version's state as the host holds it, its head as planned, being made and
@@ -2523,7 +2525,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         first: First,
         cancel: Cancel,
     ) {
-        self.upload(recovering, options, bucket, holder, started, first, cancel).await;
+        // Boxed, as each opening's large futures are (board 16216): a head of 39 naming a stream's
+        // key, held across its awaits, overflowed the stack of what spawns it.
+        let upload = self.upload(recovering, options, bucket, holder, started, first, cancel);
+        Box::pin(upload).await;
         self.wind_up().await;
     }
 
@@ -2608,8 +2613,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.holders.lock().unwrap().0 = holder;
         // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
-        let started_as = match self.start(recovering, options, &bucket, holder, first, cancel).await
-        {
+        let start = self.start(recovering, options, &bucket, holder, first, cancel);
+        let started_as = match Box::pin(start).await {
             Ok(started_as) => {
                 // cladefs: urged by its disk as it comes under pressure (doc-22, TASK-539.9).
                 if let Some(disk) = crate::dir::Dir::disk(self.cell().dir()) {
@@ -3192,7 +3197,35 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let adopted = self.start_adopted(recovering, options, bucket, (host, unborn));
             return Box::pin(adopted).await;
         }
-        let read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
+        let mut read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
+        // cladefs: a cell made at the Fast WAL level, its cold record not created yet, or naming no
+        // WAL yet: its zonal made record names its maker's (doc-33, board 16305). With no cold
+        // record, this taker creates it at its own epoch, as the zonal record says.
+        let mut made = None;
+        // Boxed, as each opening's large futures are (board 16216).
+        if recovering.version().is_none()
+            && read.head()?.as_ref().is_none_or(names_no_wal)
+            && let Some((record, wal, zonal)) = Box::pin(cancel.run(self.zonal_made(cell))).await?
+        {
+            if read.head()?.is_none() {
+                let taking = self.taking(holder, placement, recovering.kind());
+                cancel.check()?;
+                let claimed = head::claim_made(&**bucket, cell, record, &taking, wal.clone());
+                if let Some(held) = Box::pin(claimed).await? {
+                    let opened = self.open_made(held, recovering, options, (bucket, placement));
+                    let writer = Box::pin(opened).await?;
+                    self.forget_made(cell, zonal);
+                    return Ok(Started::Writer(Some(writer)));
+                }
+                // Its maker's record, or another taker's, landed first: taken as any.
+                read = cancel.run(first_read(&**bucket, cell, None)).await?;
+            }
+            made = Some((wal, zonal));
+        } else if recovering.version().is_none() && read.head()?.is_none() {
+            // cladefs: no zonal made record, and no cold record when read: its maker deletes the
+            // one only once the other is there, so a cell made since is read again (review 716).
+            read = cancel.run(first_read(&**bucket, cell, None)).await?;
+        }
         // A cell with no head is none: its maker makes it before its cell first opens.
         let Some(found) = read.head()? else {
             return Err(match recovering.version() {
@@ -3228,12 +3261,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Some(None) => false,
             None => found.fast_wal.is_some(),
         };
-        let old_active_pre = found.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+        let old_active_pre = found.fast_wal.as_ref().and_then(|fw| fw.active.clone());
+        let old_active_pre = old_active_pre.or_else(|| made.as_ref().map(|(wal, _)| wal.clone()));
         if want_fast_wal_pre || old_active_pre.is_some() {
-            let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
-            })?;
-            if let Some(active) = old_active_pre
+            let cfg = self.fast_wal_config()?;
+            if let Some(active) = &old_active_pre
                 && cfg.bucket_url != active.bucket
             {
                 cfg.opener.is_allowed(&active.bucket).map_err(Failure::msg)?;
@@ -3281,26 +3313,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // it is of another (`OtherKind`, doc-20). Not a version's, which no writer
         // takes, and any number of hosts open at once. A cell with no head is no cell: its maker
         // makes it, before its cell opens (`lifecycle::create`), and no taking does.
-        let fast_wal_allowed: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>> = {
-            let cfg = self.options.fast_wal_config.clone();
-            Some(Arc::new(move |url: &str| match &cfg {
-                Some(cfg) if cfg.bucket_url == url => Ok(()),
-                Some(cfg) => cfg.opener.is_allowed(url),
-                None => {
-                    Err("cell has an active fast WAL, but [fast_wal].bucket is not configured"
-                        .into())
-                }
-            }))
-        };
-        let taking = head::Taking {
-            holder,
-            token: placement,
-            kind: recovering.kind(),
-            keys: None,
-            fast_wal: self.options.fast_wal,
-            fast_wal_allowed,
-            for_promotion: false,
-        };
+        let taking = self.taking(holder, placement, recovering.kind());
         // cladefs: this host's own taking of the cell, which its last opening here left, the
         // head's still, its object unwritten since: gone on from with no take, which would wait out
         // the head's last write on GCS (board 16305). Not a fast WAL cell's, whose taker fences the
@@ -3327,25 +3340,87 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 taking.await?.ok_or(Failure::Cancelled)?
             }
         };
+        // cladefs: its zonal made record's WAL, the epoch it opens from having no state yet.
+        let held = match &made {
+            Some((wal, _)) => held.made_at(wal.clone()),
+            None => held,
+        };
         // cladefs: the host serves a cell of the tenant's: its pool of new cell KEKs, which forks
         // of its cells into new cells take, filled off this path (TASK-411.4).
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
         let writer = Writer::holding(bucket.clone(), cell, held, before, keys).await?;
-        let opened = Box::pin(self.opened(writer, recovering, options, (bucket, placement))).await;
-        opened.map(Some).map(Started::Writer)
+        let opened =
+            Box::pin(self.opened(writer, recovering, options, (bucket, placement))).await?;
+        if let Some((_, zonal)) = made {
+            self.forget_made(cell, zonal);
+        }
+        Ok(Started::Writer(Some(opened)))
+    }
+
+    /// cladefs: opens the cell this taker claimed going by its zonal made record, `held` (doc-33,
+    /// [`head::claim_made`]): its keys from the record, its writer opening from the maker's epoch,
+    /// fencing and replaying its WAL.
+    async fn open_made(
+        self: &Arc<Self>,
+        held: head::Held,
+        recovering: Recovering<D>,
+        options: crate::Options,
+        (bucket, placement): (&Arc<B>, u64),
+    ) -> Result<Arc<Writer<B>>, Failure> {
+        let (cell, kms) = (recovering.cell(), &self.keys.kms);
+        let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
+        kms.refill(cell);
+        let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
+        let writer = Box::pin(Writer::holding(bucket.clone(), cell, held, None, keys)).await?;
+        Box::pin(self.opened(writer, recovering, options, (bucket, placement))).await
+    }
+
+    /// cladefs: a taking by `holder` at the placement `token`, of the cell of `kind`: with the fast
+    /// WAL the uploader's options ask for, and the check of a WAL's bucket against the host's
+    /// allowlist (doc-29).
+    fn taking(
+        &self,
+        holder: u64,
+        token: u64,
+        kind: Option<bucket_cell::cell::Kind>,
+    ) -> head::Taking {
+        let fast_wal_allowed: Option<head::WalAllowed> = {
+            let cfg = self.options.fast_wal_config.clone();
+            Some(Arc::new(move |url: &str| match &cfg {
+                Some(cfg) if cfg.bucket_url == url => Ok(()),
+                Some(cfg) => cfg.opener.is_allowed(url),
+                None => {
+                    Err("cell has an active fast WAL, but [fast_wal].bucket is not configured"
+                        .into())
+                }
+            }))
+        };
+        head::Taking {
+            holder,
+            token,
+            kind,
+            keys: None,
+            fast_wal: self.options.fast_wal,
+            fast_wal_allowed,
+            for_promotion: false,
+        }
     }
 
     /// cladefs: opens a new root cell this host made, whose head no bucket holds yet (board 16305,
     /// doc-33 "Cells made off the bucket path"): its head planned in its final form, taken at epoch
     /// 1 by `holder`, of `owner`'s, at the cell's placement, with its kind and fast WAL, its keys
-    /// given here ([`keys::root_taken`]: no request while the host's KEK pool holds one). At the
-    /// Ordered level the cell opens at once, as its writer will find it, and its head is created
-    /// in the background ([`Started::Making`]): uploading waits for it, so that nothing of the
-    /// cell reaches the bucket before its head (the spec's `recordBeforeUpload`); a host lost
-    /// before it loses the cell, as Ordered allows. A Fast WAL cell's head is created before it
-    /// opens, so that a cell told made outlives its host: doc-33's zonal made record would make
-    /// it as local as an Ordered cell's, but is a format of its own, not made yet.
+    /// given here ([`keys::root_taken`]: no request while the host's KEK pool holds one). The cell
+    /// opens at once, as its writer will find it, and its head is created in the background
+    /// ([`Started::Making`]): uploading waits for it, so that nothing of the cell reaches the bucket
+    /// before its head (the spec's `recordBeforeUpload`).
+    ///
+    /// At the Ordered level a host lost before the head lands loses the cell, as Ordered allows. At
+    /// the Fast WAL level, its bucket ratcheted to layout 39, the cell's zonal made record is
+    /// created first, in the host's zonal bucket ([`layout::made`]): a cell told made outlives its
+    /// host, a taker finding no cold record going by it ([`head::claim_made`]); its commits go to
+    /// the per-cell WAL of epoch 1 there, once its writer holds the head ([`Shared::born`]). Below
+    /// layout 39, whose record has no zonal made record, its head is created before it opens.
     async fn start_root(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -3356,27 +3431,35 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cell = recovering.cell();
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let fast_wal = match self.options.fast_wal {
-            Some(Some(fsync)) => Some(self.fast_wal_of(fsync, 1, storage)?),
-            Some(None) | None => None,
-        };
+        // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
+        // that a taker going on from it walks what its maker uploaded before any state of its.
         let planned = Head {
             epoch: 1,
             holder,
             token: placement,
             kind: recovering.kind(),
-            fast_wal: fast_wal.clone(),
+            opened: Some(1),
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
         let kms = &self.keys.kms;
-        let (head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
+        let (mut head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
-        if fast_wal.is_some() {
+        let zonal = storage >= layout::STORAGE_EPOCH_STATES;
+        head.fast_wal = match self.options.fast_wal {
+            Some(Some(fsync)) if zonal => Some(self.made_fast_wal(fsync)?),
+            Some(Some(fsync)) => Some(self.fast_wal_of(fsync, 1, storage, &keys)?),
+            Some(None) | None => None,
+        };
+        if head.fast_wal.is_some() && !zonal {
             let held = lifecycle::create_taken(&**bucket, cell, head).await?;
             kms.refill(cell);
             let writer = Writer::holding(bucket.clone(), cell, held, None, keys).await?;
             let opened = self.opened(writer, recovering, options, (bucket, placement));
             return Box::pin(opened).await.map(Some).map(Started::Writer);
+        }
+        let made = head.fast_wal.is_some();
+        if made {
+            Box::pin(self.make_zonal(cell, &head)).await?;
         }
         let (state, _) = bucket_cell::writer::newborn(cell, head.epoch);
         let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
@@ -3385,20 +3468,51 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             async move {
                 // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as
                 // a slow bucket makes it, so that its commits, its close and the collector's passes
-                // race it.
+                // race it; of a Fast WAL cell's, a taker going by its zonal made record.
                 if bucket_cell::buggify!(0.2) {
                     bucket_cell::buggify::hold(Duration::from_secs(2)).await;
                 }
                 let head = Head { token: token.load(std::sync::atomic::Ordering::Acquire), ..head };
-                Ok(lifecycle::create_taken(&*bucket, cell, head).await?)
+                match lifecycle::create_taken(&*bucket, cell, head).await {
+                    // A taker created it, going by the zonal made record: its maker is fenced, as
+                    // by any take (doc-33).
+                    Err(bucket_cell::Error::IdTaken(_)) if made => {
+                        Err(bucket_cell::Error::Fenced.into())
+                    }
+                    created => Ok(created?),
+                }
             }
         };
         let bucket_url = recovering.bucket().map(str::to_owned);
         let planned = Plan { cell, bucket: bucket_url, head, keys, state, layer: None, token };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
+        let mut options = options;
+        if made {
+            options.large_extent = options.large_extent.min(self.options.fast_wal_large_extent);
+        }
         self.open_unborn(recovering, options, storage, &unborn, placement)?;
+        if made {
+            // Its commits staged for its WAL from the first, durable once its writer appends them
+            // ([`Shared::born`]).
+            self.fast_wal_sink(0);
+        }
         begin();
         Ok(Started::Making(unborn))
+    }
+
+    /// cladefs: creates `cell`'s zonal made record of `head`, as it is made here at the Fast WAL
+    /// level (doc-33, board 16305): one create in the host's zonal bucket, of the bytes its cold
+    /// record will hold, before the making returns. Refused if one is there, another's.
+    async fn make_zonal(&self, cell: CellId, head: &Head) -> Result<(), Failure> {
+        let cfg = self.fast_wal_config()?;
+        let made = layout::made(cell);
+        let bytes = head::born_record(head);
+        match bucket_cell::bucket::create(&*cfg.bucket, &made, bytes).await? {
+            bucket_cell::bucket::Created::Created(_) => Ok(()),
+            bucket_cell::bucket::Created::Exists(_) => {
+                Err(bucket_cell::Error::IdTaken(cell).into())
+            }
+        }
     }
 
     /// cladefs: opens the child of a local fork, `fork`, its first writer `holder` (board 16305,
@@ -3432,11 +3546,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
+        // Claimed in its create, as a root made here is ([`Shared::start_root`]).
         let planned = Head {
             epoch: 1,
             holder,
             token: placement,
             kind: recovering.kind(),
+            opened: Some(1),
             ..Head::of(bucket_cell::record::Made::Forking { origin, version }, child.owner)
         };
         let (head, cell_keys) = inheriting.taken(planned)?;
@@ -3624,7 +3740,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             progress.next_sequence = chain.next_sequence();
             let taken = SystemTime::now();
             let epoch = unborn.head.epoch;
-            progress.taking = Some(Taking { token: placement, epoch, taken, fast_wal: None });
+            let fast_wal = unborn.head.fast_wal.as_ref().map(|fw| fw.fsync);
+            progress.taking = Some(Taking { token: placement, epoch, taken, fast_wal });
         }
         self.changed.notify(usize::MAX);
         Ok(())
@@ -3656,9 +3773,132 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let keys = unborn.keys.clone();
         let writer = Writer::holding(bucket.clone(), cell, held, Some(before), keys).await?;
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
+        // cladefs: a cell made at the Fast WAL level (doc-33): its first state names its WAL,
+        // counted by a GET of the record, which a take since fails; then its zonal made record
+        // goes, and its WAL's writer starts on the commits staged since it opened.
+        if let Some(sink) = self.fast_wal_sink.get().cloned() {
+            Box::pin(writer.write_first_state()).await?;
+            self.forget_made(cell, self.fast_wal_config()?.bucket.clone());
+            self.run_fast_wal(&writer, sink);
+        }
         let head = writer.head().await;
         self.took(&writer, placement, &head);
         Ok(writer)
+    }
+
+    /// cladefs: the fast WAL configuration, refused if the host has none (doc-29).
+    fn fast_wal_config(&self) -> Result<&crate::fast_wal::FastWalConfig, Failure> {
+        self.options.fast_wal_config.as_ref().ok_or_else(|| {
+            Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
+        })
+    }
+
+    /// cladefs: the fast WAL of a cell made here at the Fast WAL level, its zonal made record
+    /// beside it (doc-33): epoch 1's per-cell WAL in the host's zonal bucket, which the record
+    /// names by where it is.
+    fn made_fast_wal(
+        &self,
+        fsync: bucket_cell::layout::Fsync,
+    ) -> Result<bucket_cell::layout::FastWal, Failure> {
+        let bucket = self.fast_wal_config()?.bucket_url.clone();
+        let active = bucket_cell::layout::ActiveWal { epoch: 1, bucket, shared: None };
+        Ok(bucket_cell::layout::FastWal { fsync, active: Some(active) })
+    }
+
+    /// cladefs: `cell`'s zonal made record, if one is in the host's zonal bucket or another it
+    /// allows (doc-33, board 16305): the record it holds, its epoch's WAL, the per-cell one of the
+    /// bucket it is in, and that bucket.
+    async fn zonal_made(
+        &self,
+        cell: CellId,
+    ) -> Result<Option<(Head, bucket_cell::layout::ActiveWal, Arc<AnyBucket>)>, Failure> {
+        let Some(cfg) = self.options.fast_wal_config.as_ref() else { return Ok(None) };
+        let others = cfg.opener.allowed().into_iter().filter(|url| *url != cfg.bucket_url);
+        for url in std::iter::once(cfg.bucket_url.clone()).chain(others) {
+            let zonal = match url == cfg.bucket_url {
+                true => cfg.bucket.clone(),
+                false => cfg.opener.open(&url).await.map_err(Failure::msg)?,
+            };
+            let Some(found) = bucket_cell::bucket::get(&*zonal, &layout::made(cell)).await? else {
+                continue;
+            };
+            let record = layout::Record::decode(cell, &found.bytes)?;
+            let made = Head::joined(cell, record, None)?;
+            let wal =
+                bucket_cell::layout::ActiveWal { epoch: made.epoch, bucket: url, shared: None };
+            return Ok(Some((made, wal, zonal)));
+        }
+        Ok(None)
+    }
+
+    /// cladefs: deletes `cell`'s zonal made record from `zonal`, in the background, its cold record
+    /// now naming its WAL (doc-33). One left, as a failed delete leaves it, is garbage a sweep
+    /// removes, never read again: a taker reads it only for a record naming no WAL.
+    fn forget_made(&self, cell: CellId, zonal: Arc<AnyBucket>) {
+        (self.spawn)(
+            async move {
+                if let Err(err) = bucket_cell::Bucket::delete(&*zonal, &layout::made(cell)).await {
+                    log::warn!("cladefs: deleting {cell}'s zonal made record: {err}");
+                }
+            }
+            .boxed(),
+        );
+    }
+
+    /// cladefs: a new sink of the cell's commits for its fast WAL, of commits from `initial_epoch`
+    /// on, attached to its cell (doc-29).
+    fn fast_wal_sink(self: &Arc<Self>, initial_epoch: u64) -> Arc<crate::fast_wal::FastWalSink> {
+        let cfg = self.options.fast_wal_config.as_ref().expect("fast WAL config checked");
+        let shared_weak = Arc::downgrade(self);
+        let urge_cold: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(shared) = shared_weak.upgrade() {
+                shared.progress().wanted = true;
+                shared.wake.notify_one();
+            }
+        });
+        let hot_budget = self.host.as_ref().map(|h| Arc::clone(&h.hot_budget));
+        let sink = crate::fast_wal::FastWalSink::new(
+            cfg.bucket_url.clone(),
+            initial_epoch,
+            self.changed.clone(),
+            urge_cold,
+            hot_budget,
+        );
+        self.cell().fast_wal_to(sink.clone());
+        assert!(self.fast_wal_sink.set(sink.clone()).is_ok(), "an uploader opens its cell once");
+        sink
+    }
+
+    /// cladefs: runs `writer`'s per-cell fast WAL writer of `sink`'s commits, in the host's zonal
+    /// bucket, until the uploader stops (doc-29).
+    fn run_fast_wal(
+        self: &Arc<Self>,
+        writer: &Arc<Writer<B>>,
+        sink: Arc<crate::fast_wal::FastWalSink>,
+    ) {
+        let cfg = self.options.fast_wal_config.as_ref().expect("fast WAL config checked");
+        let fw_writer = crate::fast_wal::FastWalWriter::new(
+            writer.clone(),
+            cfg.bucket.clone(),
+            sink,
+            cfg.max_writer_appends,
+            cfg.max_segment_bytes,
+            self.clock.clone(),
+        );
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        *self.fast_wal_done.lock().unwrap() = Some(done_rx);
+        let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
+        (self.spawn)(
+            ChildGuard {
+                future: async move {
+                    fw_writer.run().await;
+                    drop(done_tx);
+                }
+                .boxed(),
+                _running: child_token,
+            }
+            .boxed(),
+        );
     }
 
     /// cladefs: the writer of `unborn`, an opening's cell made here, once its head's making is done
@@ -3678,8 +3918,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     Err(err) => Err(err),
                 });
             }
+            // cladefs: not a cell made at the Fast WAL level, whose commits are staged for its WAL,
+            // none in its local log: its close waits for its writer (doc-33).
             if self.progress().stop
                 && let Some(host) = &self.host
+                && self.fast_wal_sink.get().is_none()
             {
                 // A log that can't be read: its commits taken as not uploaded.
                 let unuploaded = self.cell().wal_bytes().map_or(true, |bytes| bytes > 0);
@@ -3694,19 +3937,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// cladefs: the fast WAL a cell's writer of epoch `epoch` activates at `fsync`, on the host's
     /// zonal bucket (and its host-shared stream, if the cell's bucket's storage, `storage`, has
-    /// them): refused if the host has no fast WAL bucket (doc-29).
+    /// them, of the format that storage writes, its key wrapped under `keys`' DEK): refused if the
+    /// host has no fast WAL bucket (doc-29).
     fn fast_wal_of(
         &self,
         fsync: bucket_cell::layout::Fsync,
         epoch: u64,
         storage: u32,
+        keys: &Ring,
     ) -> Result<bucket_cell::layout::FastWal, Failure> {
-        let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-            Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
-        })?;
-        let shared = (storage >= bucket_cell::layout::STORAGE_SHARED_FAST_WAL)
-            .then(|| cfg.shared.as_ref().map(|hub| hub.current_stream()))
-            .flatten();
+        let cfg = self.fast_wal_config()?;
+        // cladefs: of a stream of `fast wal` v3, its key wrapped under the cell's DEK (doc-33).
+        let shared = cfg.shared_for(storage).map(|hub| hub.current_stream(keys)).transpose()?;
         let active =
             bucket_cell::layout::ActiveWal { epoch, bucket: cfg.bucket_url.clone(), shared };
         Ok(bucket_cell::layout::FastWal { fsync, active: Some(active) })
@@ -3737,9 +3979,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // made here, its head created with its WAL active (`start_root`, board 16305). Fenced at
         // the epoch it was written in, it left the next taker a fence tombstone of its own epoch,
         // which that taker refused as corrupt (the madsim world's fast WAL boot).
-        let old_active = (taken_head.fast_wal.as_ref())
-            .and_then(|fw| fw.active.clone())
-            .filter(|active| active.epoch != writer.epoch());
+        let own = taken_head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
+        let own = own.is_some_and(|active| active.epoch == writer.epoch());
+        let old_active =
+            (taken_head.fast_wal.as_ref()).and_then(|fw| fw.active.clone()).filter(|_| !own);
         let want_fast_wal = match self.options.fast_wal {
             Some(Some(fsync)) => Some(fsync),
             Some(None) => None,
@@ -3752,13 +3995,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Some(active) = old_active.as_ref()
             && let Some(prev_shared) = active.shared
             && let Some(cfg) = self.options.fast_wal_config.as_ref()
-            && let Some(hub) = cfg.shared.as_ref()
-            && prev_shared.host_incarnation == hub.host_incarnation()
+            && let Some(hub) = cfg.shared_of(prev_shared.host_incarnation)
         {
             hub.advance_past_fenced(prev_shared.stream_epoch);
         }
+        // Its own WAL, it made the cell with, stays the cell's: no write to switch it.
         let target_fast_wal = match want_fast_wal {
-            Some(fsync) => Some(self.fast_wal_of(fsync, writer.epoch(), writer.storage())?),
+            Some(_) if own => taken_head.fast_wal.clone(),
+            Some(fsync) => {
+                Some(self.fast_wal_of(fsync, writer.epoch(), writer.storage(), writer.keys())?)
+            }
             None => None,
         };
         if let Some(active) = old_active.as_ref() {
@@ -3780,6 +4026,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .await?;
             if active.shared.is_none() {
                 let sweep_bucket = old_bucket.clone();
+                let sweep_cold = bucket.clone();
                 let sweep_keys = writer.keys().clone();
                 let head_epoch = writer.epoch();
                 let active_wal_epoch =
@@ -3788,6 +4035,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     async move {
                         if let Err(err) = crate::fast_wal::sweep_superseded(
                             &sweep_bucket,
+                            &*sweep_cold,
                             cell,
                             head_epoch,
                             active_wal_epoch,
@@ -3846,7 +4094,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             });
             let hot_budget = self.host.as_ref().map(|h| Arc::clone(&h.hot_budget));
             if let Some(shared_coords) = fw.active.as_ref().and_then(|a| a.shared)
-                && let Some(hub) = cfg.shared.as_ref()
+                && let Some(hub) = cfg.shared_of(shared_coords.host_incarnation)
             {
                 let sink = crate::fast_wal::FastWalSink::new_with_wake(
                     cfg.bucket_url.clone(),
@@ -3898,40 +4146,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     .boxed(),
                 );
             } else {
-                let sink = crate::fast_wal::FastWalSink::new(
-                    cfg.bucket_url.clone(),
-                    initial_epoch,
-                    self.changed.clone(),
-                    urge_cold,
-                    hot_budget,
-                );
-                self.cell().fast_wal_to(sink.clone());
-                assert!(
-                    self.fast_wal_sink.set(sink.clone()).is_ok(),
-                    "an uploader opens its cell once"
-                );
-                let fw_writer = crate::fast_wal::FastWalWriter::new(
-                    writer.clone(),
-                    cfg.bucket.clone(),
-                    sink,
-                    cfg.max_writer_appends,
-                    cfg.max_segment_bytes,
-                    self.clock.clone(),
-                );
-                let (done_tx, done_rx) = futures::channel::oneshot::channel();
-                *self.fast_wal_done.lock().unwrap() = Some(done_rx);
-                let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
-                (self.spawn)(
-                    ChildGuard {
-                        future: async move {
-                            fw_writer.run().await;
-                            drop(done_tx);
-                        }
-                        .boxed(),
-                        _running: child_token,
-                    }
-                    .boxed(),
-                );
+                drop((urge_cold, hot_budget));
+                let sink = self.fast_wal_sink(initial_epoch);
+                self.run_fast_wal(&writer, sink);
             }
         }
         Ok(writer)
@@ -4330,6 +4547,18 @@ enum AckOutcome {
 /// the taking goes on from and its recovery starts from. A fork of a version whose restore never
 /// finished (still `Forking`, not deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]):
 /// its caller retries with a fresh child ID instead of resuming in place.
+/// cladefs: whether `head` is a record of a cell made claimed, epoch 1 opened at its making, with
+/// no state since (doc-33): its maker's epoch named no WAL in the cold bucket, nor did any taker's
+/// since, each lost before its first state; a cell made at the Fast WAL level, so, has its WAL
+/// named by its zonal made record alone, whatever the record's epoch now (review 716).
+fn names_no_wal(head: &Head) -> bool {
+    head.of_states()
+        && !head.deleted()
+        && head.opened == Some(1)
+        && head.state.is_none()
+        && head.legacy.is_none()
+}
+
 async fn first_read<B: bucket_cell::Bucket>(
     bucket: &B,
     cell: CellId,

@@ -48,6 +48,78 @@ fn a_boots_control_rpcs_meet_their_budgets_at_fast_wal() {
     boot_within_budgets(Level::FastWal);
 }
 
+/// How long each request of the test's buckets waits, as a GCS bucket's from a host in its
+/// region does: a CreateCell at the Fast WAL level making one request (its zonal made record,
+/// doc-33) fits its budget; one waiting for its cold record, its first state and their GET (three)
+/// cannot.
+const GCS_LATENCY_MS: u64 = 40;
+
+/// cladefs: board 16305 (doc-33, "Cells made off the bucket path"): a CreateCell at the Fast WAL
+/// level, every request of its buckets waiting [`GCS_LATENCY_MS`], is made within its budget,
+/// 100 ms: its zonal made record created before it returns, its cold record and first state behind.
+/// The cell, made, is then the bucket's in its final form, and the zonal record gone.
+#[test]
+fn a_fast_wal_create_cell_is_made_within_budget_at_gcs_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    let fast = dir.path().join("fast-wal");
+    std::fs::create_dir(&fast).unwrap();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+        std::env::set_var("CLADEFS_BUCKET_LATENCY_MS", GCS_LATENCY_MS.to_string());
+    }
+    let mut daemon = Daemon::new(dir.path());
+    let config = cladefs::config::FastWalSectionConfig {
+        bucket: Some(format!("file://{}", fast.display())),
+        large_extent_bytes: None,
+        allowed_buckets: Vec::new(),
+    };
+    daemon.runtime.block_on(daemon.inner.open_fast_wal(&config)).unwrap();
+    let making = |kind: CellKind| CreateCellRequest {
+        capacity: CAPACITY,
+        kind: kind.into(),
+        token: Some(TOKEN),
+        fast_wal: Some(true),
+        fsync: FsyncLevel::FastWal.into(),
+        ..CreateCellRequest::default()
+    };
+    // The host's first, which takes a block of IDs and its tenant's KEK: not a making's own cost.
+    let first = daemon.client.create_cell(making(CellKind::Disk));
+    daemon.runtime.block_on(first).unwrap();
+    for kind in [CellKind::Memory, CellKind::Disk] {
+        let began = std::time::Instant::now();
+        let made = daemon.runtime.block_on(daemon.client.create_cell(making(kind))).unwrap();
+        let took = began.elapsed();
+        let made = made.into_inner();
+        println!("CreateCell of a {kind:?} cell at the Fast WAL level: {took:?}");
+        assert!(
+            took < budgets::BUDGET,
+            "CreateCell of a {kind:?} cell at the Fast WAL level took {took:?}, over {:?}",
+            budgets::BUDGET
+        );
+        // Made: its record in the bucket, its first state naming its WAL, the zonal record gone.
+        let cell = CellId { tenant: made.tenant, id: made.cell };
+        let stat = daemon.stat(cell).unwrap();
+        assert_eq!(stat.placement_token, TOKEN);
+        let made_key = bucket_cell::layout::made(bucket_cell::layout::CellId {
+            tenant: cell.tenant,
+            id: cell.id,
+        });
+        let zonal = fast.join(&made_key);
+        for _ in 0..500 {
+            if !zonal.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!zonal.exists(), "cell {cell:?}'s zonal made record left at {}", zonal.display());
+    }
+}
+
 /// A boot's RPCs at `level`, each timed and judged against its budget.
 fn boot_within_budgets(level: Level) {
     let dir = tempfile::tempdir().unwrap();

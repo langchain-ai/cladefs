@@ -3168,7 +3168,7 @@ pub(crate) mod tests {
 
     /// cladefs: what [`put_head`] writes: the head's key and bytes.
     fn head_over(cell: layout::CellId, head: &layout::Head) -> (String, Vec<u8>) {
-        (layout::head(cell), layout::encode(head))
+        (layout::head(cell), layout::encode_head(head))
     }
 
     impl Two {
@@ -4932,8 +4932,9 @@ pub(crate) mod tests {
                 states.push(recovery::recover(&*bucket, test_cell(1), None).await.unwrap().state);
                 read.push(gets() - before);
             }
-            // cladefs: the head's, one object (doc-27 step 4).
-            assert_eq!(read, [2, 1], "the head's and the checkpoint's GETs, by recovery");
+            // cladefs: the head's, one object (doc-27 step 4); of layout 39, the record's and its
+            // newest state's (doc-33), a GET more.
+            assert_eq!(read, [3, 2], "the head's and the checkpoint's GETs, by recovery");
             assert_eq!(states[0], states[1]);
             assert_eq!(states[0].extents.keys().copied().collect::<Vec<_>>(), [extent]);
         });

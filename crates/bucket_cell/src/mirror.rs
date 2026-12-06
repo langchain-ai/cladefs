@@ -66,7 +66,7 @@
 use crate::bucket::{self, Bucket, Created, Meta, Refused, Updated, Version};
 use crate::layout::{self, CellId, Kind, Mirror, Reference};
 use crate::recovery::{self, Checkpoints};
-use crate::{Error, head, lifecycle};
+use crate::{Error, lifecycle};
 use futures::future::BoxFuture;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -611,7 +611,7 @@ async fn copy(
     at: u64,
     copies: Option<&MirrorLimiter>,
 ) -> Result<Copied, Error> {
-    let head = head::get(bucket, parent).await?;
+    let head = crate::states::trusted_waiting(bucket, parent).await?;
     let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| {
         head.versions.iter().any(|version| version.at == at).then(|| head.epoch_of(at)).flatten()
     });
@@ -754,7 +754,7 @@ async fn refer_here(
     if moved.is_empty() {
         return Ok((0, 0));
     }
-    let head = head::get(bucket, parent).await?;
+    let head = crate::states::trusted_waiting(bucket, parent).await?;
     let named = head.as_ref().filter(|head| !head.deleted());
     if named.is_some_and(|head| head.versions.iter().any(|version| version.at == at)) {
         let keys: Vec<&str> = moved.iter().map(String::as_str).collect();
@@ -768,6 +768,7 @@ async fn refer_here(
 mod tests {
     use super::*;
     use crate::bucket::PutMode;
+    use crate::head;
     use crate::testing::{Direct, Fault, SimBucket};
     use futures::executor::block_on;
     use std::future::Future;

@@ -264,9 +264,19 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
 - **Fast WAL.** As Ordered, and the record's bytes are appended to the fast WAL as the cell's first
   commit (one zonal append, ~2-3 ms) before the call returns: a cell told made survives the host.
   A taker of a cell with no cold record finds it in the zonal record (`<C>made`, create-only, in the
-  allowed fast bucket), then creates the cold record itself, at its own epoch, create-if-absent,
+  allowed fast bucket; its format, the taking record's bytes unchanged, approved by the user in conversation, 2026-12-06), then creates the cold record itself, at its own epoch, create-if-absent,
   and goes on as any take, fencing and replaying epoch 1's WAL. The maker's background create then
   finds the key taken, and its writer is fenced as by any take (its GETs see the taker's epoch).
+  *Built* (board 16189's branch, `upload::Shared::start_root`, `head::claim_made`): as the record's
+  bytes name no WAL, epoch 1's is the per-cell WAL of the zonal bucket holding `<C>made`; the cold
+  record then its first state naming it are written behind, before the WAL's writer starts, so
+  that no commit is appended before a record exists (`recordBeforeUpload`), a fsync waiting for
+  them; a taker finding a record of epoch 1 with no state goes by `<C>made` too
+  (`Opening::made_wal`). A format-39 cell's per-cell WAL is at `<C>e/<E>/wal/<seg>` (Layout: Keys;
+  `layout::epoch_wal`, `Writer::wal_keys`), a format-38 epoch's at `<C>wal/<E>/<seg>`; sweeps list
+  both `/`-ended prefixes, relying on no order. The rest of Keys (states, segments, checkpoints and
+  extents under `<C>e/<E>/`) is layout 39's own work (board 16319). Not built: ForkCell's zonal make, the sweep of `<C>made` (board 16393),
+  and ServeMemory's going on from the making's taking at this level (board 16392).
 - **ForkCell of a version.** The child is made as above, its writer recovering the parent's state
   at the version from the host's copy of the parent's versions (no request). The fork's protocol
   (the child's record, being made; its reference under the parent; the version read again after
@@ -450,7 +460,7 @@ they already list.
 
 ## Fast WAL v3: an authenticated host-shared stream (board 16189)
 
-Folded into storage 6 (the user's decision, 2026-12-05); **its format awaits the user's approval.**
+Folded into storage 6 (the user's decision, 2026-12-05); **its format approved by the user in conversation, 2026-12-06.**
 Review 624 (#3932, #3933) on the host-shared stream (fast WAL v2, `CFWAL002`): recovery filters a
 batch's entries by `(tenant, cell, cell_epoch)` read in the clear before it verifies anything, so a
 flipped bit skips a durable commit silently; the rolled marker `CFWS` carries no authenticator, the
@@ -493,6 +503,23 @@ AEAD binding the same coordinates.
 **Gating.** v3 is written only once the bucket's storage gate is 6; a host writes v2 below it. Every
 v2 and v1 object stays readable (`fast_wal_shared::wire` keeps its v2 decoder; recovery dispatches on
 the header's magic). A stream's key never outlives its stream epoch: a new epoch draws a new K.
+
+**Built** (board 16189, `local_cell::fast_wal_shared::v3`, `fast wal` 3, corpus `formats/fast-wal/3`),
+as written, with what the table leaves to the code:
+
+- `SharedWal::key` is an `Option` in 39's encoding: none names a v2 stream, as a 39 state carrying
+  what a 38 head named (its first state since the ratchet) does. A key named means v3: a v2 segment
+  is refused for it, and a v3 one for a stream named without (`StreamCodec`).
+- A host runs a hub of each format, each its own `host_incarnation`'s streams: v2 for cells of
+  buckets at storage 5, v3 for those at 6 (`FastWalConfig::shared_for`).
+- A batch's directory entry is `tenant, cell, cell epoch, offset, length (u32), tag`, 52 bytes; an
+  entry, at its offset, is its DEK's generation, its salt and its ciphertext (`length` all of it),
+  the entries contiguous after the directory's MAC. Its AEAD is v2's with a v3 domain string and
+  the entry's offset.
+- `K_mac` is `HKDF-SHA-256(K, 32 zero bytes, "cladefs fast-wal v3 mac")` (RFC 5869: no salt is a
+  hash's length of zeros); every MAC's input is `"cladefs fast-wal v3 record"`, the magic,
+  incarnation, stream epoch, segment and offset, then the record's bytes before its MAC (a
+  tombstone's offset 0, its segment its key's).
 
 ## The spec
 

@@ -357,14 +357,30 @@ _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first. A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225), and counts how well each boot was predicted (TASK-702.3). One read of no recordings is not kept: the next fork reads it again (board 5337).
 
 **Head**:
-A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell.
+A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**.
+
+**Taking record**:
+A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; written only by a take's claim, a deletion, a shred, a key rotation and a promotion's cutover, conditional on the version last seen.
+_Avoid_: head (for the object alone, from 39 on), lease
+
+**State** (of an epoch):
+What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions, versions dropped and fast WAL (`layout::EpochState`, `<C>state/<epoch>.<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
+_Avoid_: snapshot, checkpoint (recovery's)
+
+**Zonal made record**:
+A cell's taking record as its maker made it, created once in the maker's zonal fast WAL bucket (`<C>made`, `layout::made`, doc-33) before a Fast WAL CreateCell returns, ahead of its cold record: the bytes its cold record holds, naming by where it is the per-cell WAL of its first epoch there. A taker finding no cold record goes by it, creating the cold record at its own epoch; deleted once the cold record and a state naming that WAL exist.
+_Avoid_: made marker, zonal head
+
+**Stream key**:
+The 32 random bytes K a host draws for each `(host_incarnation, stream_epoch)` of its shared fast WAL stream (`fast wal` v3, doc-33), every record of the stream MAC'd under a key derived from it; each cell on the stream names it wrapped under its own DEK (`SharedWal::key`), so that the cell's taker unwraps it.
+_Avoid_: stream secret, WAL key
 
 **Writer**:
 The one holder of a cell's head, which alone commits to it and makes and drops its versions.
 _Avoid_: owner, leader, primary
 
 **Take**:
-To become a cell's writer by swapping its head to the next epoch; that swap is the writer's **taking**.
+To become a cell's writer by swapping its head to the next epoch; that swap is the writer's **taking**. From layout 39 (doc-33), the swap is the **claim**; the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the record (the open), acknowledging nothing before.
 _Avoid_: lease, acquire
 
 **Unborn cell**:
@@ -415,7 +431,7 @@ A 1 MiB unit of an object, compressed, encrypted and fetched on its own.
 Putting a write-ahead log's segment into the bucket.
 
 **Acknowledged**:
-Of a segment: named by the head's swap, so the bucket has it and it may leave the cell directory.
+Of a segment: named by the head's swap, so the bucket has it and it may leave the cell directory. From layout 39 (doc-33): counted by a GET of the taking record, sent after the segment and every one before it returned, finding the writer's taking still.
 _Avoid_: acknowledged for a VM process's taking in window changes (say **confirmed**)
 
 **Lag bound**:

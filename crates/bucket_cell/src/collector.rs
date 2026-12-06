@@ -831,14 +831,9 @@ impl Collector {
                 );
             }
         }
-        let prefix = layout::wal_prefix(cell);
         let mut buckets = Vec::new();
         for (url, fast) in self.fast_buckets.iter().cloned().chain(extra) {
-            let listed = bucket::list(&*fast, &prefix).await?;
-            let wal: Vec<Meta> = listed
-                .into_iter()
-                .filter(|meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell))
-                .collect();
+            let wal = Self::list_cell_wal_in(&*fast, cell).await?;
             if !wal.is_empty() {
                 buckets.push((url, fast, wal));
             }
@@ -846,17 +841,18 @@ impl Collector {
         Ok(FastWalCandidates { buckets, active_reachable })
     }
 
-    /// Lists `Kind::Wal` objects of `cell` in `fast` (board 14460).
+    /// Lists `Kind::Wal` objects of `cell` in `fast` (board 14460), at either format's keys
+    /// ([`layout::wal_prefixes`], doc-33).
     #[cfg(feature = "full")]
     async fn list_cell_wal_in(fast: &impl Bucket, cell: CellId) -> Result<Vec<Meta>, Error> {
-        let prefix = layout::wal_prefix(cell);
-        let listed = bucket::list(fast, &prefix).await?;
-        Ok(listed
-            .into_iter()
-            .filter(
+        let mut wal = Vec::new();
+        for prefix in layout::wal_prefixes(cell) {
+            let listed = bucket::list(fast, &prefix).await?;
+            wal.extend(listed.into_iter().filter(
                 |meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell),
-            )
-            .collect())
+            ));
+        }
+        Ok(wal)
     }
 
     /// Deletes a pre-listed set `wal` of `Kind::Wal` objects in `fast`, respecting `self.budget`
@@ -3283,8 +3279,13 @@ async fn abandon(
 
 /// cladefs: whether the version `id` of the cell `origin` names, at the segment it names, is gone:
 /// that cell's head names it no more, dropped by its writer or ended by a deletion (TASK-476).
+/// cladefs: read trusted (doc-33, rule `states_trusted`): a version is not gone while its cell is
+/// mid-take, a late state of the writer taken over perhaps dropping one its taker carries.
 async fn version_gone(bucket: &impl Bucket, origin: Origin, id: u64) -> Result<bool, Error> {
-    let head = crate::head::get(bucket, origin.parent).await?;
+    let head = crate::states::trusted(bucket, origin.parent).await?;
+    if head.as_ref().is_some_and(|head| !head.trusted()) {
+        return Ok(false);
+    }
     let named = head.as_ref().and_then(|head| head.version(id));
     Ok(named.is_none_or(|version| version.at != origin.at))
 }
@@ -3799,6 +3800,9 @@ impl Pass {
                 | Kind::Ephemeral { .. }
                 | Kind::EphemeralIndex { .. }
                 | Kind::Decommissioned { .. }
+                // cladefs: a writer's per-epoch state (doc-33): kept until the collector's rules
+                // for states land (board 16161), never deleted by a pass that reads none.
+                | Kind::State { .. }
                 | Kind::Mirror { .. }
                 | Kind::ObjectIds { .. }
                 | Kind::Identity
@@ -3806,6 +3810,9 @@ impl Pass {
                 | Kind::Kek { .. }
                 | Kind::Wal { .. }
                 | Kind::SharedWal { .. }
+                // cladefs: a zonal made record (doc-33): in a zonal bucket, its maker's or its
+                // taker's to delete once the cell's cold record names its WAL.
+                | Kind::Made { .. }
                 | Kind::Unknown => Fate::Stays,
                 Kind::Evidence { .. } => goes(evidence.contains(key)),
             };
@@ -4456,7 +4463,7 @@ mod tests {
                 // cladefs: as a deletion writes it.
                 let record = Head { epoch: Head::FINAL, ..Head::of(Made::Own, 0) };
                 let key = layout::head(self.child);
-                let bytes = layout::encode(&record);
+                let bytes = layout::encode_head(&record);
                 self.bucket
                     .put(&key, bytes.into(), PutMode::Overwrite)
                     .now_or_never()
@@ -4711,7 +4718,7 @@ mod tests {
             ..Head::of(Made::Root, 1)
         };
         let key = layout::head(origin.parent);
-        bucket.served(bucket::create(&*bucket, &key, layout::encode(&head))).0.unwrap();
+        bucket.served(bucket::create(&*bucket, &key, layout::encode_head(&head))).0.unwrap();
         let mut orders = Vec::new();
         for clone in [test_cell(4), test_cell(3)] {
             let (_, asked) = bucket.served(fork_version(&*bucket, clone, VERSION, origin, 0x33));
@@ -6768,7 +6775,7 @@ mod tests {
             block_on(Direct(at.clone()).put(key, bytes.into(), PutMode::Create)).unwrap();
         };
         // The parent, live in its own bucket, 2; its version at 3 mirrored here, in bucket 1.
-        put(&sim.at(2), &layout::head(PARENT), layout::encode(&Head::of(Made::Root, 4)));
+        put(&sim.at(2), &layout::head(PARENT), layout::encode_head(&Head::of(Made::Root, 4)));
         put(&own, &layout::mirror(PARENT, 3), layout::encode(&Mirror::NOW));
         put(&own, &layout::segment(PARENT, 1, 1), b"copied".to_vec());
         let origin = Origin { parent: PARENT, at: 3, epoch: 1 };
@@ -6776,7 +6783,7 @@ mod tests {
             let child = CellId { tenant: 1, id: 1 << 48 | (0x100 + n) };
             put(&own, &layout::reference(PARENT, 3, child), b"ref".to_vec());
             let head = Head::of(Made::Clone(origin), 4);
-            put(&sim.at(1), &layout::head(child), layout::encode(&head));
+            put(&sim.at(1), &layout::head(child), layout::encode_head(&head));
         }
         let collector = Collector::new();
         let pass = || collector.collect_copy(&*bucket, &*own, 1, PARENT);

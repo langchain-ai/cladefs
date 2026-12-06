@@ -561,6 +561,10 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
         Self::zone(url).map(drop)
     }
 
+    fn allowed(&self) -> Vec<String> {
+        (0..FAST_ZONES).map(Self::url).collect()
+    }
+
     fn open(
         &self,
         url: &str,
