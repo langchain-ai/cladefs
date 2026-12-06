@@ -45,6 +45,11 @@ pub(crate) enum Step<T, R> {
 pub enum Start<F = Option<Object>> {
     /// What a read finds.
     Read,
+    /// cladefs: of a cell's head, what a read of its object alone finds: of a taking record of 39,
+    /// the record with no state read (doc-33, [`head::read_record`]), for a change the record alone
+    /// decides and writes, a deletion's CAS ("DeleteCell is one CAS"). Of any other object, as
+    /// [`Start::Read`].
+    ReadRecord,
     /// Nothing, as a create expects: one that finds something there reads it from its answer.
     Create,
     /// What a read before found: a write after it finds the object changed, if another's write
@@ -80,7 +85,7 @@ pub(crate) async fn transition_leaving<T: Serialize, R>(
     mut step: impl FnMut(Option<T>) -> Result<Step<T, R>, Error>,
 ) -> Result<(R, Option<Object>), Error> {
     let mut found = match start {
-        Start::Read => bucket::get(bucket, key).await?,
+        Start::Read | Start::ReadRecord => bucket::get(bucket, key).await?,
         Start::Create => None,
         Start::Found(found) => found,
     };
@@ -1890,7 +1895,9 @@ async fn delete_if(
     none: Head,
     ours: impl Fn(&Head) -> bool,
 ) -> Result<bool, Error> {
-    let deleted = change(bucket, cell, Start::Read, |found| match found {
+    // The record alone read: what decides, and what the CAS writes (doc-33, Cells made off the
+    // bucket path: "DeleteCell is one CAS"), a closed cell's deletion two round trips.
+    let deleted = change(bucket, cell, Start::ReadRecord, |found| match found {
         None => Ok(Step::Write(none.clone(), true)),
         Some(found) if found.deleted() => Ok(Step::Stop(true)),
         Some(found) if !ours(&found) => Ok(Step::Stop(false)),

@@ -301,6 +301,9 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
+            // The disk's cell, which ListCells tells from the memory's by its capacity: the
+            // disk's, with its copy-on-write headroom (board 15833, board 16478).
+            let disk_capacity = cladefs::memory::disk_cell_capacity(INITIAL);
 
             let bucket_dir = dir.join("shared-bucket");
             std::fs::create_dir_all(&bucket_dir)?;
@@ -358,7 +361,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 .call(async |c| c.list_cells(ListCellsRequest {}).await)?
                 .stores
                 .into_iter()
-                .filter(|c| c.stat.as_ref().is_some_and(|s| s.capacity == INITIAL))
+                .filter(|c| c.stat.as_ref().is_some_and(|s| s.capacity == disk_capacity))
                 .collect();
             ensure!(boot_cells.len() == 1, "expected 1 boot disk cell, got {}", boot_cells.len());
             let boot_disk = (boot_cells[0].tenant, boot_cells[0].cell);
@@ -417,7 +420,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 .into_iter()
                 .find(|c| {
                     !src_before.contains(&(c.tenant, c.cell))
-                        && c.stat.as_ref().is_some_and(|s| s.capacity == INITIAL)
+                        && c.stat.as_ref().is_some_and(|s| s.capacity == disk_capacity)
                 })
                 .map(|c| (c.tenant, c.cell))
                 .context("finding restored src disk cell")?;

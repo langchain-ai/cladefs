@@ -3333,6 +3333,9 @@ mod tests {
         Key(String),
         /// cladefs: the writes of the cell's head.
         Head(crate::CellId),
+        /// cladefs: the writes naming the cell's progress, its versions among it: its head's swaps
+        /// of layout 38, its states of 39 (doc-33, Per-epoch state).
+        Progress(crate::CellId),
         /// The first write of the cell's head, those after it while it waits going on: a
         /// takeover's, its writer's swaps of it meanwhile not (TASK-407).
         FirstOfHead(crate::CellId),
@@ -3356,6 +3359,10 @@ mod tests {
                 Hold::Head(cell) | Hold::FirstOfHead(cell) => {
                     matches!(kind(key), Kind::Head { cell: of, .. } if of == *cell)
                 }
+                Hold::Progress(cell) => matches!(
+                    kind(key),
+                    Kind::Head { cell: of, .. } | Kind::State { cell: of, .. } if of == *cell
+                ),
             }
         }
     }
@@ -4065,12 +4072,31 @@ mod tests {
     /// The head say it needs: the create of the segment its commit closes, then the swap of the
     /// cell's head that names it, which acknowledges it (TASK-407: before, the create alone, the
     /// fencing; TASK-371: before that, a read of the head after it); nothing else, as no
-    /// checkpoint is due and no fork made. On GCS each request is a round trip.
+    /// checkpoint is due and no fork made. On GCS each request is a round trip. Of layout 38
+    /// (storage 5), whose heads are swapped.
     #[tokio::test(flavor = "multi_thread")]
     async fn durable_commits_cost_a_create_and_a_head_swap() {
+        let asked = durable_commit_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
+        assert_eq!(asked, requests(&[("create", 1), ("update", 1)]));
+    }
+
+    /// doc-33 (Acknowledge; Costs: "Uploaded commit, S3 | PUT, GET"): of layout 39 (storage 6), a
+    /// durable commit costs the create of its segment, then a GET of the cell's record, which
+    /// finds it this writer's taking still and so acknowledges it; nothing writes the record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn durable_commits_cost_a_create_and_a_get_of_the_record() {
+        let asked = durable_commit_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+        assert_eq!(asked, requests(&[("create", 1), ("get", 1)]));
+    }
+
+    /// What a durable commit of a cell, its second, asks of a bucket whose hosts are gated at
+    /// `storage`, by request ([`requests`]).
+    async fn durable_commit_costs(storage: u32) -> Vec<(&'static str, u64)> {
         use bucket_cell::object_bucket::Request;
         let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
+        let ratchet = bucket_cell::testing::ratchet_at(storage);
+        let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet);
+        let bucket = Arc::new(bucket.unrouted());
         let open_cell = kept_in(dir.path().join("store"), (1 << 30, None), &bucket.clone(), idle())
             .await
             .unwrap();
@@ -4080,34 +4106,62 @@ mod tests {
         write(&open_cell, 2, &pattern(2, BLOCK)).await;
         open_cell.commit(None).await.unwrap();
         let after = bucket.stats();
-        let asked: Vec<_> = (Request::ALL.iter())
+        (Request::ALL.iter())
             .map(|&request| (request.name(), after.requests(request) - before.requests(request)))
-            .collect();
-        assert_eq!(
-            asked,
-            [
-                ("get", 0),
-                ("get-range", 0),
-                ("head", 0),
-                ("list", 0),
-                ("create", 1),
-                ("update", 1),
-                ("overwrite", 0),
-                ("delete", 0),
-                ("list-delimited", 0),
-                ("delete-batch", 0),
-                ("append", 0),
-            ]
-        );
+            .collect()
     }
 
+    /// Every request a bucket counts, by name, as many as `asked` says, else none.
+    fn requests(asked: &[(&str, u64)]) -> Vec<(&'static str, u64)> {
+        use bucket_cell::object_bucket::Request;
+        let of = |name: &str| asked.iter().find(|(asked, _)| *asked == name).map_or(0, |(_, n)| *n);
+        Request::ALL.iter().map(|request| (request.name(), of(request.name()))).collect()
+    }
+
+    /// A take of a cell its host lost reads its head once, the recovery starting from it, then
+    /// swaps it to take it (TASK-449, TASK-515), and reads the tails of the segments it names, all
+    /// at once, each once: no listing (TASK-407). Of layout 38 (storage 5), whose heads name every
+    /// segment acknowledged.
     #[tokio::test(flavor = "multi_thread")]
     async fn takes_recover_their_cells_once_by_their_segments_tails() {
+        let taken = take_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
+        let asked = requests(&[("get", 1), ("get-range", 4), ("update", 1)]);
+        assert_eq!((taken.asked, taken.downloaded), (asked, taken.tails + taken.head));
+    }
+
+    /// What [`take_costs`] measured.
+    struct Taken {
+        /// The take's requests, by name ([`requests`]).
+        asked: Vec<(&'static str, u64)>,
+        /// The bytes it downloaded.
+        downloaded: u64,
+        /// The bytes of the tails of the cell's segments.
+        tails: u64,
+        /// The bytes of the cell's head object, before the take.
+        head: u64,
+    }
+
+    /// A cell of four segments, uploaded, no checkpoint, its host lost, in a bucket whose hosts
+    /// are gated at `storage`; then taken on another host: what the take asked of the bucket, to
+    /// its taking counted (of 39, its first state's), as what it recovered is told uploaded then.
+    /// The cell read once taken.
+    async fn take_costs(storage: u32) -> Taken {
         use bucket_cell::layout;
         use bucket_cell::object_bucket::Request;
         let dir = tempfile::tempdir().unwrap();
-        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
-        // Formatted, as a host's bucket is.
+        let objects = Arc::new(InMemory::new());
+        let ratchet = bucket_cell::testing::ratchet_at(storage);
+        let bucket = ObjectBucket::new(objects, "").with_ratchet(ratchet);
+        let bucket = Arc::new(bucket.unrouted());
+        // Formatted, as a host's bucket is, its gates at `storage`.
+        let gates = formats::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+        let put = bucket_cell::Bucket::put(
+            &*bucket,
+            layout::FORMATS,
+            gates.encode().into(),
+            bucket_cell::bucket::PutMode::Create,
+        );
+        put.await.unwrap();
         bucket_cell::identity::format(&*bucket.own(), &Default::default()).await.unwrap();
         let lost = kept_in(dir.path().join("lost"), (1 << 30, None), &bucket.clone(), idle())
             .await
@@ -4134,6 +4188,7 @@ mod tests {
             kept_in(dir.path().join("taken"), (1 << 30, Some(cell)), &bucket.clone(), idle())
                 .await
                 .unwrap();
+        taken.wait_uploaded().await.unwrap();
         let after = bucket.stats();
         let asked: Vec<_> = (Request::ALL.iter())
             .map(|&request| (request.name(), after.requests(request) - before.requests(request)))
@@ -4144,38 +4199,21 @@ mod tests {
                 .into_iter()
                 .map(|meta| (meta.key, meta.size))
                 .collect();
+        let paths = match storage >= layout::STORAGE_EPOCH_STATES {
+            true => layout::Paths::NEW,
+            false => layout::Paths::FLAT,
+        };
         let tails: u64 = (0..4)
             .map(|segment| {
-                let key = layout::Keys::segment(bucket_cell::testing::paths(), cell, segment, 1);
+                let key = layout::Keys::segment(paths, cell, segment, 1);
                 sizes[&key].min(bucket_cell::object::TAIL)
             })
             .sum();
-        // Its head, read once, the recovery starting from it, then
-        // swapped to take it (TASK-449, TASK-515). The segments' tails it names, all at once: no
-        // listing (TASK-407).
-        assert_eq!(
-            (asked, after.downloaded - before.downloaded),
-            (
-                vec![
-                    ("get", 1),
-                    ("get-range", 4),
-                    ("head", 0),
-                    ("list", 0),
-                    ("create", 0),
-                    ("update", 1),
-                    ("overwrite", 0),
-                    ("delete", 0),
-                    ("list-delimited", 0),
-                    ("delete-batch", 0),
-                    ("append", 0),
-                ],
-                tails + head
-            )
-        );
         let mut data = vec![0; 1 << 20];
         let extent = ExtentId { cell: cell.id, sequence: 4 };
         taken.read(extent, 0, &mut [crate::VolatileSliceMut::from(&mut data[..])]).await.unwrap();
         assert_eq!(data, noise(4, 1 << 20));
+        Taken { asked, downloaded: after.downloaded - before.downloaded, tails, head }
     }
 
     /// As `cells_survive_their_hosts_loss`, in the bucket CLADEFS_S3_URL names: RustFS's
@@ -5267,9 +5305,9 @@ mod tests {
     }
 
     /// A parent attached to the bucket through `gated`, in `dir`, holding an extent and a root,
-    /// and its fork to a child whose handle is `path`, waiting in a thread of its own for the swap
-    /// of the parent's head that names the fork's segment, which `gated` holds: the parent's
-    /// cell and the child.
+    /// and its fork to a child whose handle is `path`, waiting in a thread of its own for the write
+    /// that names the fork's segment, which `gated` holds: the swap of the parent's head of layout
+    /// 38, its state of 39 (doc-33, Operations: Versions): the parent's cell and the child.
     async fn forking_held(
         dir: &std::path::Path,
         gated: &Arc<Gated>,
@@ -5288,7 +5326,7 @@ mod tests {
         let cell = parent.cell();
         write(&parent, 1, &pattern(1, BLOCK)).await;
         parent.commit(Some(b"root")).await.unwrap();
-        gated.hold.send_replace(Hold::Head(cell));
+        gated.hold.send_replace(Hold::Progress(cell));
         let child = crate::host_cell::fork_child(cell);
         let fork = {
             let path = path.to_owned();

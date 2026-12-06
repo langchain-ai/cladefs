@@ -252,6 +252,18 @@ const BEHIND_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 /// a record read again unchanged is no take's: corrupt, as no record before the claim of a state's
 /// epoch stands after it.
 pub async fn read(bucket: &impl Bucket, cell: CellId) -> Result<Read, bucket::Refused> {
+    read_unless(bucket, cell, |_| Ok(())).await
+}
+
+/// [`read`], refused at once as `refused` says of what the head object alone holds: of a record of
+/// 39, its taking, no state read (doc-33); a head of 38 or older whole. Its refusal is the read's
+/// head ([`Read::head`]), after one GET: a take refused for what its record says (stale, deleted,
+/// shredded, a fork not made, of another kind) reads none of the cell's states (board 14867).
+pub async fn read_unless(
+    bucket: &impl Bucket,
+    cell: CellId,
+    refused: impl Fn(&Head) -> Result<(), Error>,
+) -> Result<Read, bucket::Refused> {
     // The version of the record last found behind its states, and how many times it was.
     let (mut behind, mut rereads) = (None, 0);
     loop {
@@ -259,7 +271,7 @@ pub async fn read(bucket: &impl Bucket, cell: CellId) -> Result<Read, bucket::Re
             return Ok(Read::none());
         };
         let version = object.meta.version.clone();
-        let head = match of_object(bucket, cell, &object).await {
+        let head = match of_object(bucket, cell, &object, &refused).await {
             Ok(Joined::Head(head)) => Ok(Some(head)),
             Ok(Joined::Behind) if behind.as_ref() == Some(&version) => Err(Error::Corrupt(
                 format!("{cell}: a state of an epoch past its record, which no take changed"),
@@ -282,16 +294,20 @@ pub async fn read(bucket: &impl Bucket, cell: CellId) -> Result<Read, bucket::Re
 }
 
 /// What `bytes`, `cell`'s head object's, say of its head: of a record of 39, joined with its newest
-/// state, read now ([`Head::joined`]).
+/// state, read now ([`Head::joined`]); unless `refused` refuses what the object alone holds.
 async fn of_object(
     bucket: &impl Bucket,
     cell: CellId,
     object: &bucket::Object,
+    refused: impl Fn(&Head) -> Result<(), Error>,
 ) -> Result<Joined, Error> {
     let bytes = &object.bytes;
     match crate::states::format_of(bytes) {
         Some(format) if format >= 39 => {
             let record = Record::decode(cell, bytes)?;
+            if let Joined::Head(taking) = Head::joined(cell, record.clone(), None)? {
+                refused(&taking)?;
+            }
             failpoint!("head::record_read");
             // cladefs: BUGGIFY (board 16361, doc-24): the states listed long after the record was
             // read, as a slow network or a paused process lists them, so that a take, its claim
@@ -306,7 +322,11 @@ async fn of_object(
                 crate::states::Newest::Taken => Ok(Joined::Behind),
             }
         }
-        _ => Head::decode(cell, bytes).map(Joined::Head),
+        _ => {
+            let head = Head::decode(cell, bytes)?;
+            refused(&head)?;
+            Ok(Joined::Head(head))
+        }
     }
 }
 
@@ -326,16 +346,28 @@ pub async fn live(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Er
 /// with no progress of a record of 39's, whose states it reads none of (doc-33): one GET a cell,
 /// for a look over many (`cladefs-gc --cells`, the Worker's `liveCell`). A head of 38 whole.
 pub async fn live_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
-    let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else { return Ok(None) };
-    let head = match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
-        false => Head::decode(cell, &object.bytes)?,
-        true => match Head::joined(cell, Record::decode(cell, &object.bytes)?, None)? {
-            Joined::Head(head) => head,
-            // No state read: none past the record.
-            Joined::Behind => return Err(Error::Corrupt(format!("{cell}: a record behind none"))),
-        },
+    Ok(read_record(bucket, cell).await?.head()?.filter(|head| !head.deleted()))
+}
+
+/// cladefs: `cell`'s head as its object alone says it, one GET: of a taking record of 39, the
+/// record, joined with no state, its progress none (doc-33); a head of 38 or older whole. What a
+/// change the record alone decides and writes reads ([`Start::ReadRecord`]), and a look at a
+/// cell's taking ([`live_record`]).
+pub(crate) async fn read_record(bucket: &impl Bucket, cell: CellId) -> Result<Read, Error> {
+    let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
+        return Ok(Read::none());
     };
-    Ok(Some(head).filter(|head| !head.deleted()))
+    let head = match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
+        false => Head::decode(cell, &object.bytes),
+        true => Record::decode(cell, &object.bytes).and_then(|record| {
+            match Head::joined(cell, record, None)? {
+                Joined::Head(head) => Ok(head),
+                // No state read: none past the record.
+                Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+            }
+        }),
+    };
+    Ok(Read { version: Some(object.meta.version), head: head.map(Some) })
 }
 
 /// cladefs: whether `now`, a head read now, is still `was` as a recovery from `was` needs it: the
@@ -849,8 +881,10 @@ pub(crate) async fn change_leaving<R>(
     start: Start<Read>,
     mut step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
 ) -> Result<(R, Read), Error> {
+    let record_only = matches!(start, Start::ReadRecord);
     let mut found = match start {
         Start::Read => read(bucket, cell).await?,
+        Start::ReadRecord => read_record(bucket, cell).await?,
         Start::Create => Read::none(),
         Start::Found(found) => found,
     };
@@ -866,6 +900,7 @@ pub(crate) async fn change_leaving<R>(
         };
         match written {
             Ok(held) => return Ok((result, held.read())),
+            Err(Unwritten::Changed) if record_only => found = read_record(bucket, cell).await?,
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),

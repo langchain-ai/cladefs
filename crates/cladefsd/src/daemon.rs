@@ -732,7 +732,9 @@ impl Daemon {
         let pending: Vec<tokio::sync::watch::Receiver<bool>> = {
             let mut slot = self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(Some(state)) = slot.active.take() {
-                if let Some(hub) = state.config.shared {
+                // Every hub's: their drivers run as one, done once all are (`open_fast_wal`), so a
+                // hub left running, v3's beside v2's, would never let this stop end (board 16428).
+                for hub in state.config.hubs() {
                     hub.stop();
                 }
                 if let Some(done) = state.driver_done {
@@ -779,9 +781,10 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         if let Some(Some(state)) =
             self.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner).active.take()
-            && let Some(hub) = state.config.shared
         {
-            hub.stop();
+            for hub in state.config.hubs() {
+                hub.stop();
+            }
         }
         // Shut down the consolidated runtime without blocking if the last `Arc<Daemon>` drops
         // inside another Tokio runtime (e.g. an embedded async caller or `#[tokio::test]`, board

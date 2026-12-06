@@ -375,10 +375,6 @@ impl Vm {
         cache: DiskCache,
         io: LoopIo,
     ) -> anyhow::Result<String> {
-        ensure!(
-            std::env::var_os("CLADEFS_FIRECRACKER_JAILER").is_none(),
-            "a jailed Firecracker sees no loop device"
-        );
         let device = LoopDevice::attach(image, io)?;
         eprintln!(
             "cladefs: disk {id} on {} over {} on {}, direct I/O {}, cache_type {}",
@@ -513,7 +509,7 @@ impl Vm {
         let mut args = vec!["--no-api".into(), "--config-file".into(), config_path.into()];
         args.extend(log_args(&dir.join("firecracker.log")));
         let console_path = dir.join("console.txt");
-        let mut child = spawn(&args, &console_path, &cpus, &written_by(&config))?;
+        let (mut child, jail_devices) = spawn(&args, &console_path, &cpus, &written_by(&config))?;
         let code = match kill_on {
             Some(line) => {
                 kill_on_line(&mut child, &console_path, &line, kill_instead)?.map_or(0, exit_code)
@@ -521,7 +517,8 @@ impl Vm {
             None => exit_code(child.wait()?),
         };
         split_console(std::fs::File::open(&console_path)?)?;
-        // Firecracker's done with them: they clear themselves.
+        // Firecracker's done with them: they clear themselves, the jail's nodes first.
+        drop(jail_devices);
         drop(loops);
         match stops_with {
             Some(expected) if code == expected => std::process::exit(0),
@@ -868,6 +865,8 @@ pub struct Firecracker {
     /// Held until after `remove_owned_api_socket` completes in `wait`/`kill`/`Drop`.
     api_guard: Option<ApiSocketGuard>,
     console: PathBuf,
+    /// cladefs: its jail's nodes of the block devices it writes, removed before `loops` go.
+    jail_devices: JailDevices,
     /// cladefs: the loop devices its disks are on, held as long as it is ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
     /// cladefs: the memory cell its memory backend serves, if it boots on one
@@ -902,13 +901,14 @@ impl Firecracker {
         }
         args.extend(log_args(&dir.join(format!("{name}.log"))));
         let console = Self::console_path(dir, name);
-        let child = spawn(&args, &console, cpus, &written)?;
+        let (child, jail_devices) = spawn(&args, &console, cpus, &written)?;
         let mut this = Self {
             child,
             api: api.to_owned(),
             api_inode: None,
             api_guard: Some(api_guard),
             console,
+            jail_devices,
             loops: Vec::new(),
             memory: None,
         };
@@ -1342,13 +1342,14 @@ fn written_by(config: &serde_json::Value) -> Vec<PathBuf> {
 /// Starts cladefs's Firecracker with `args`, its console, its serial port, going to `console`, on
 /// the host's CPUs `cpus`, or any if none; in a jail, as production runs it, with
 /// CLADEFS_FIRECRACKER_JAILER set ([`Jail`]), which gives its user the files of the test's it
-/// writes, `written` ([`written_by`]).
+/// writes, `written` ([`written_by`]), and makes its jail the nodes of those that are block
+/// devices, which go with what it returns besides the process ([`JailDevices`]).
 fn spawn(
     args: &[std::ffi::OsString],
     console: &Path,
     cpus: &[usize],
     written: &[PathBuf],
-) -> anyhow::Result<std::process::Child> {
+) -> anyhow::Result<(std::process::Child, JailDevices)> {
     let firecracker =
         std::env::var_os("CLADEFS_FIRECRACKER").context("CLADEFS_FIRECRACKER not set")?;
     let mut jail = Jail::from_env()?;
@@ -1371,12 +1372,35 @@ fn spawn(
         // A file, not a pipe: Firecracker drops what its serial port says when its standard
         // output would block.
         .stdout(std::fs::File::create(console)?);
-    confine(&mut command, cpus, jail.map(|jail| jail.binds).unwrap_or_default())?;
+    let (binds, devices) = jail.map(|jail| (jail.binds, jail.devices)).unwrap_or_default();
+    confine(&mut command, cpus, binds)?;
     // cladefs: in a cgroup of its own, as a production host runs each VM process, whose memory the
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
     crate::cgroups::Cgroup::new("vm", None)?.enter_on_exec(&mut command);
-    command.spawn().with_context(|| format!("executing {}", PathBuf::from(&firecracker).display()))
+    let child = command
+        .spawn()
+        .with_context(|| format!("executing {}", PathBuf::from(&firecracker).display()))?;
+    Ok((child, devices))
+}
+
+/// cladefs: the nodes of block devices made in a Firecracker's jail ([`Jail::command`]), removed
+/// once it's done with them: left, a node would reach, as the jail's user, whatever image its
+/// device is attached to next (review 818).
+#[derive(Default)]
+struct JailDevices(Vec<PathBuf>);
+
+impl Drop for JailDevices {
+    fn drop(&mut self) {
+        for node in &self.0 {
+            match std::fs::remove_file(node) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    eprintln!("cladefs: removing the jail's {}: {err}", node.display())
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Has the VMM `command` starts go when this process does, as when the runner times the test out
@@ -1431,6 +1455,27 @@ fn confine(
     Ok(())
 }
 
+/// cladefs: names Firecracker's jailer, which jails each VM's Firecracker if set ([`Jail`]).
+const JAILER: &str = "CLADEFS_FIRECRACKER_JAILER";
+
+/// cladefs: the user and group a jailed Firecracker runs as, CLADEFS_JAIL_UID's and
+/// CLADEFS_JAIL_GID's; none if it runs unjailed, as root. What it opens itself, the memory
+/// backend's socket, a tap, must be theirs.
+pub fn jail_user() -> anyhow::Result<Option<(u32, u32)>> {
+    match std::env::var_os(JAILER) {
+        Some(_) => jail_ids().map(Some),
+        None => Ok(None),
+    }
+}
+
+fn jail_ids() -> anyhow::Result<(u32, u32)> {
+    let id = |name: &str| -> anyhow::Result<u32> {
+        let value = std::env::var(name).with_context(|| format!("{name} not set"))?;
+        value.parse().with_context(|| format!("{name} is not a number"))
+    };
+    Ok((id("CLADEFS_JAIL_UID")?, id("CLADEFS_JAIL_GID")?))
+}
+
 /// cladefs: a jail for Firecracker, as production runs it (TASK-50.1, TASK-50.4): Firecracker's
 /// jailer, which CLADEFS_FIRECRACKER_JAILER names, chroots it, makes its /dev/kvm and
 /// /dev/userfaultfd, owned by the user it runs it as, CLADEFS_JAIL_UID and CLADEFS_JAIL_GID, and
@@ -1438,25 +1483,24 @@ fn confine(
 /// kernel's, the extent daemon's socket's and the temporary one, are bound into the jail at their
 /// own paths, in a mount namespace of its own, so that its configuration's paths, and those its API
 /// is told, are the same in it, and go with it; the test's directory, and the images Firecracker
-/// writes, are given to its user (board 5588).
+/// writes, are given to its user (board 5588), but for the block devices it writes, whose nodes
+/// are made in the jail, its user's (board 16478).
 struct Jail {
     jailer: std::ffi::OsString,
     uid: u32,
     gid: u32,
     /// The directories bound into the jail, from where, to where.
     binds: Vec<(CString, CString)>,
+    /// The block devices' nodes made in the jail, removed with it if it never runs.
+    devices: JailDevices,
 }
 
 impl Jail {
     fn from_env() -> anyhow::Result<Option<Self>> {
-        let Some(jailer) = std::env::var_os("CLADEFS_FIRECRACKER_JAILER") else { return Ok(None) };
+        let Some(jailer) = std::env::var_os(JAILER) else { return Ok(None) };
         ensure!(cfg!(target_os = "linux"), "Firecracker's jailer is Linux's");
-        let id = |name: &str| -> anyhow::Result<u32> {
-            let value = std::env::var(name).with_context(|| format!("{name} not set"))?;
-            value.parse().with_context(|| format!("{name} is not a number"))
-        };
-        let (uid, gid) = (id("CLADEFS_JAIL_UID")?, id("CLADEFS_JAIL_GID")?);
-        Ok(Some(Self { jailer, uid, gid, binds: Vec::new() }))
+        let (uid, gid) = jail_ids()?;
+        Ok(Some(Self { jailer, uid, gid, binds: Vec::new(), devices: JailDevices::default() }))
     }
 
     /// The jailer's command running `firecracker`, whose console is `console`, in the test's
@@ -1467,6 +1511,7 @@ impl Jail {
         console: &Path,
         written: &[PathBuf],
     ) -> anyhow::Result<std::process::Command> {
+        use std::os::unix::fs::FileTypeExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static JAILED: AtomicUsize = AtomicUsize::new(0);
 
@@ -1498,10 +1543,17 @@ impl Jail {
         // snapshots', and writes the images it is given: those alone are the jail user's, not
         // what else is there, the cells, the daemon's bucket and cache, the root's tree, which
         // every spawn walked, ever more of them, a step of 16 VMs' spawns taking 48 s at 145 VMs
-        // (board 5588).
+        // (board 5588). A block device it writes, a loop device's, is in no directory bound into
+        // the jail: its node is made in the jail, at its own path, the jail user's, as the jailer
+        // makes /dev/kvm's, the host's left as it is (board 16478).
         own_one(dir, self.uid, self.gid)?;
         for path in written {
-            own(path, self.uid, self.gid)?;
+            match std::fs::metadata(path) {
+                Ok(device) if device.file_type().is_block_device() => {
+                    jail_device(&mut self.devices, &root, path, &device, self.uid, self.gid)?
+                }
+                _ => own(path, self.uid, self.gid)?,
+            }
         }
         let mut command = std::process::Command::new(&self.jailer);
         command
@@ -1539,6 +1591,27 @@ fn own_one(path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         given => given.with_context(|| format!("giving {} to the jail's user", path.display())),
     }
+}
+
+/// Makes the block device `path`, whose metadata is `device`, in the jail rooted at `root`, at its
+/// own path, `uid`'s and `gid`'s alone, one of `devices`.
+fn jail_device(
+    devices: &mut JailDevices,
+    root: &Path,
+    path: &Path,
+    device: &std::fs::Metadata,
+    uid: u32,
+    gid: u32,
+) -> anyhow::Result<()> {
+    use nix::sys::stat::{Mode, SFlag, mknod};
+    use std::os::unix::fs::MetadataExt;
+    let at = root.join(path.strip_prefix("/").context("a relative path")?);
+    std::fs::create_dir_all(at.parent().context("a device in no directory")?)?;
+    mknod(&at, SFlag::S_IFBLK, Mode::S_IRUSR | Mode::S_IWUSR, device.rdev() as nix::libc::dev_t)
+        .with_context(|| format!("making {} in the jail", path.display()))?;
+    devices.0.push(at.clone());
+    std::os::unix::fs::chown(&at, Some(uid), Some(gid))
+        .with_context(|| format!("giving the jail's {} to its user", path.display()))
 }
 
 /// Gives `path`, and what is under it, to `uid` and `gid`, as [`own_one`] does.
@@ -1771,6 +1844,7 @@ mod tests {
             api_inode: None,
             api_guard: None,
             console,
+            jail_devices: JailDevices::default(),
             loops: Vec::new(),
             memory: None,
         }

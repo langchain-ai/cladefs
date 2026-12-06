@@ -99,11 +99,15 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     }
 
     impl TapGuard {
+        /// Adds the tap `name`, up: the jail's user's, if Firecracker runs in one, which may not
+        /// attach to root's (board 16478).
         fn create(name: &str) -> anyhow::Result<Self> {
-            let out = std::process::Command::new("ip")
-                .args(["tuntap", "add", "dev", name, "mode", "tap"])
-                .output()
-                .with_context(|| format!("spawning ip tuntap add {name}"))?;
+            let mut add = std::process::Command::new("ip");
+            add.args(["tuntap", "add", "dev", name, "mode", "tap"]);
+            if let Some((uid, gid)) = crate::vm::jail_user()? {
+                add.args(["user", &uid.to_string(), "group", &gid.to_string()]);
+            }
+            let out = add.output().with_context(|| format!("spawning ip tuntap add {name}"))?;
             ensure!(
                 out.status.success(),
                 "ip tuntap add dev {name} failed ({}): {}",

@@ -46,6 +46,10 @@ pub const SHARED_HEADER_MAGIC: [u8; 8] = *b"CFWAL002";
 /// `magic(8) + version(4) + host_incarnation(8) + stream_epoch(8) + segment(8) + flags(4)`.
 pub const SHARED_HEADER_LEN: usize = 40;
 
+/// The magic and length of a v3 host-shared segment's header, what a host writes for the cells of
+/// buckets at storage 6 (doc-33, Fast WAL v3: Gating).
+pub use v3::{HEADER_LEN as SHARED_V3_HEADER_LEN, HEADER_MAGIC as SHARED_V3_HEADER_MAGIC};
+
 /// Exact byte length of a v2 host-shared tombstone (`0 < 24 < SHARED_HEADER_LEN`, permanently
 /// blocking delayed writer appends at offset 0 or `>= SHARED_HEADER_LEN`):
 /// `magic(4) + version(4) + host_incarnation(8) + value(8)`.

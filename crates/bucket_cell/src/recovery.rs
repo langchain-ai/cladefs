@@ -537,6 +537,21 @@ pub async fn recover_under_from(
         Some(head) => Some(crate::states::walked(bucket, cell, head, ring).await?),
         None => None,
     };
+    recover_under_named(bucket, cell, origin, head, ring).await
+}
+
+/// cladefs: [`recover_under_from`], not walked: the state of `cell` as `head`, read before, names
+/// it, of a record of 39 to its newest state's end. What a taker whose host holds no log of the
+/// cell recovers before its claim, no log to put after what the take will freeze: its freeze walks
+/// the epoch it goes on from once, after the claim (doc-33, Take step 2), and its writer recovers
+/// on from this to there.
+pub async fn recover_under_named(
+    bucket: &impl Bucket,
+    cell: CellId,
+    origin: Option<Origin>,
+    head: Option<Head>,
+    ring: &Ring,
+) -> Result<Recovered, Error> {
     let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
     Ok(recover_layers_from(&checkpoints, cell, origin, Some(head)).await?.flatten())
 }
@@ -553,9 +568,26 @@ pub async fn recover_from(
     head: Option<Head>,
     ring: &Ring,
 ) -> Result<Recovered, Error> {
+    recover_from_with(bucket, cell, origin, head, ring, &Footers::new()).await
+}
+
+/// cladefs: segments' footers read already, by their objects' keys, with their data's lengths:
+/// what a take's freeze read walking the epoch it goes on from (doc-33, Take step 2), which its
+/// recovery then reads no more, each segment's tail read once.
+pub type Footers = BTreeMap<String, (Footer, u64)>;
+
+/// cladefs: [`recover_from`], the footers of `known` read already.
+pub async fn recover_from_with(
+    bucket: &impl Bucket,
+    cell: CellId,
+    origin: Option<Origin>,
+    head: Option<Head>,
+    ring: &Ring,
+    known: &Footers,
+) -> Result<Recovered, Error> {
     let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
     for _ in 0..RESTARTS {
-        match attempt(&checkpoints, cell, origin, head.clone()).await {
+        match attempt(&checkpoints, cell, origin, head.clone(), known).await {
             Ok(recovered) => return Ok(recovered.flatten()),
             Err(Attempt::Restart)
                 if !head::unchanged(head::get(bucket, cell).await?.as_ref(), head.as_ref()) =>
@@ -593,7 +625,7 @@ async fn recover_layers_from<B: Bucket>(
             // cladefs: as a reader finds what the cell holds, past its newest state (doc-33).
             None => crate::states::view(checkpoints.bucket, cell, checkpoints.keys).await?,
         };
-        match attempt(checkpoints, cell, origin, head).await {
+        match attempt(checkpoints, cell, origin, head, &Footers::new()).await {
             Ok(recovered) => return Ok(recovered),
             Err(Attempt::Restart) => {}
             Err(Attempt::Failed(error)) => return Err(error),
@@ -1462,25 +1494,38 @@ pub async fn recover_on(
     head: Option<Head>,
     ring: &Ring,
 ) -> Result<Recovered, Error> {
+    recover_on_with(bucket, origin, before, head, ring, &Footers::new()).await
+}
+
+/// cladefs: [`recover_on`], the footers of `known` read already.
+pub async fn recover_on_with(
+    bucket: &impl Bucket,
+    origin: Option<Origin>,
+    before: Recovered,
+    head: Option<Head>,
+    ring: &Ring,
+    known: &Footers,
+) -> Result<Recovered, Error> {
     let Recovered { state, head: was, touched, layer, freed } = before;
     let cell = state.cell;
+    let anew = |head| recover_from_with(bucket, cell, origin, head, ring, known);
     // cladefs: what `before` named a prefix of what `head` names, or recovered anew: a view walked
     // past its newest state's end (doc-33) may have counted segments a take since froze out,
     // which `head` names not, or names another epoch's (board 16447).
     if was.as_ref().is_some_and(|was| head.as_ref().is_none_or(|head| !names_prefix(was, head))) {
-        return recover_from(bucket, cell, origin, head, ring).await;
+        return anew(head).await;
     }
     let from = was.as_ref().map_or(0, |was| was.end);
     // A checkpoint since, covering what it would follow on from: the collector, going by it, may
     // have deleted those segments, and it recovers anew.
     if head.as_ref().and_then(|head| head.checkpoint).is_some_and(|(segment, _)| segment >= from) {
-        return recover_from(bucket, cell, origin, head, ring).await;
+        return anew(head).await;
     }
     let mut recovered =
         Recovered { state: Layered::of(state), head: head.clone(), touched, layer, freed };
-    match follow((bucket, ring), &mut recovered, from).await {
+    match follow((bucket, ring), &mut recovered, from, known).await {
         Ok(()) => Ok(recovered.flatten()),
-        Err(Attempt::Restart) => recover_from(bucket, cell, origin, head, ring).await,
+        Err(Attempt::Restart) => anew(head).await,
         Err(Attempt::Failed(error)) => Err(error),
     }
 }
@@ -1509,6 +1554,7 @@ async fn attempt<B: Bucket>(
     cell: CellId,
     origin: Option<Origin>,
     head: Option<Head>,
+    known: &Footers,
 ) -> Result<Recovered<Layers>, Attempt> {
     let bucket = checkpoints.bucket;
     let mut touched = BTreeSet::new();
@@ -1558,17 +1604,19 @@ async fn attempt<B: Bucket>(
         })?,
     };
     let mut recovered = Recovered { state, head, touched, layer, freed: None };
-    follow((bucket, checkpoints.keys), &mut recovered, from).await?;
+    follow((bucket, checkpoints.keys), &mut recovered, from, known).await?;
     Ok(recovered)
 }
 
 /// `recovered`, the segments its head names from `from` on applied, read by their tails,
-/// [`AT_ONCE`] at most at once, holding `keys`. One gone, the head is read again: changed, a
-/// checkpoint newer may cover it, and the recovery starts again; else what it names is lost.
+/// [`AT_ONCE`] at most at once, holding `keys`, but those whose footers `known` holds. One gone,
+/// the head is read again: changed, a checkpoint newer may cover it, and the recovery starts
+/// again; else what it names is lost.
 async fn follow<B: Bucket>(
     (bucket, keys): (&B, &Ring),
     recovered: &mut Recovered<Layers>,
     from: u64,
+    known: &Footers,
 ) -> Result<(), Attempt> {
     let Recovered { state, head, touched, freed, .. } = recovered;
     let Some(named) = head.as_ref() else { return Ok(()) };
@@ -1576,7 +1624,10 @@ async fn follow<B: Bucket>(
     let mut footers = futures::stream::iter(named.segments(from))
         .map(|(segment, epoch)| async move {
             let key = paths.segment(cell, segment, epoch);
-            let footer = segment_footer((bucket, keys), cell, (segment, epoch), paths).await?;
+            let footer = match known.get(&key) {
+                Some(footer) => Some(footer.clone()),
+                None => segment_footer((bucket, keys), cell, (segment, epoch), paths).await?,
+            };
             Ok::<_, Error>((key, footer))
         })
         .buffered(AT_ONCE);

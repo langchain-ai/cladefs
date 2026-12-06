@@ -270,10 +270,13 @@ impl FastWalConfig {
         &self,
         host_incarnation: u64,
     ) -> Option<&Arc<crate::fast_wal_shared::SharedFastWalHub>> {
-        [&self.shared, &self.shared_v3]
-            .into_iter()
-            .flatten()
-            .find(|hub| hub.host_incarnation() == host_incarnation)
+        self.hubs().find(|hub| hub.host_incarnation() == host_incarnation)
+    }
+
+    /// cladefs: every hub this host runs, one of each stream format it has (doc-33, Fast WAL v3):
+    /// what its daemon stops, each hub's driver, when it stops its fast WAL.
+    pub fn hubs(&self) -> impl Iterator<Item = &Arc<crate::fast_wal_shared::SharedFastWalHub>> {
+        [&self.shared, &self.shared_v3].into_iter().flatten()
     }
 }
 
@@ -2752,10 +2755,23 @@ mod tests {
             assert_eq!(w1.head().await.end, 0);
 
             // Verify collector protects epoch 1's large own-extent while head.fast_wal.active == ep 1!
+            // Of layout 39, it deletes epoch 1's states alone, w2's first state naming epoch 1's WAL
+            // still (doc-33, Collector: "states of earlier epochs deleted"; `protectWalEpoch`); of
+            // 38, nothing.
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             assert_eq!(w2.head().await.fast_wal.as_ref().unwrap().active, Some(active1.clone()));
+            let collector = bucket_cell::collector::Collector::new();
+            let doomed = collector.dry_run_cell(&*cold, cell).await.unwrap().doomed;
+            let superseded = |meta: &bucket_cell::bucket::Meta| {
+                matches!(layout::kind(&meta.key), layout::Kind::State { epoch, .. } if epoch < w2.epoch())
+            };
+            assert!(doomed.iter().all(superseded), "{doomed:?}");
             let gc_report = bucket_cell::collector::collect(&*cold, 99).await.unwrap();
-            assert_eq!(gc_report.deleted, 0, "GC must protect active fast WAL large extents");
+            assert_eq!(
+                gc_report.deleted,
+                doomed.len(),
+                "GC must protect active fast WAL large extents"
+            );
 
             // Writer 2 fences and recovers epoch 1 across seg 0 (Rolled) and seg 1 (open).
             let target = Some(FastWal {
@@ -3423,8 +3439,10 @@ mod tests {
         made.flush().await.unwrap();
         up.fast_wal(made.last_commit().unwrap()).await.unwrap();
         assert_eq!(up.last_uploaded(), 0, "durable in the WAL alone");
+        // A cell of format 38: its epoch's WAL at format 38's flat key, `<C>wal/<E>/<seg>`
+        // (doc-33, Keys), where the converting taker must find it.
         assert!(
-            bucket::head(&*zones.az1, &layout::Keys::wal(layout::Paths::NEW, cell, 1, 0))
+            bucket::head(&*zones.az1, &layout::Keys::wal(layout::Paths::FLAT, cell, 1, 0))
                 .await
                 .unwrap()
                 .is_some()
