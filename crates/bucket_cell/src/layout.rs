@@ -3053,4 +3053,27 @@ mod tests {
         let checkpointed = Head { checkpoint: Some((4, 3)), ..head };
         assert_eq!(checkpointed.checkpoint(cell), Some(checkpoint(cell, 4, 3)));
     }
+
+    /// doc-33, Format and ratchet: a 38 head reads as a record opened at its epoch, its progress
+    /// the state its first claim since the ratchet keeps as legacy; but none opened for a head
+    /// never taken, nor for a promotion staged and not cut over (v36's `promoting`, v35's
+    /// `end == 0, token == u64::MAX`), and a deleted head's the epoch of its last run, never FINAL.
+    #[test]
+    fn heads_of_38_open_their_epoch_but_untaken_staged_and_deleted_ones() {
+        let made = Head { format: 38, ..Head::of(crate::record::Made::Root, 7) };
+        let live = Head { epoch: 4, end: 5, runs: vec![(0, 1), (3, 4)], ..made.clone() };
+        assert_eq!(live.opened_epoch(), Some(4));
+        let legacy = EpochState::of(&live, 4, 0);
+        assert_eq!((legacy.runs, legacy.closed_end, legacy.end), (vec![(0, 1)], 3, 5));
+        assert_eq!(made.opened_epoch(), None, "never taken");
+        let staged = Head { epoch: 1, promoting: Some(9), ..made.clone() };
+        assert_eq!(staged.opened_epoch(), None, "a promotion staged");
+        let v35 = Head { format: 35, epoch: 1, token: u64::MAX, ..made.clone() };
+        assert_eq!(v35.opened_epoch(), None, "a v35 promotion staged");
+        let deleted = Head { epoch: Head::FINAL, ..live.clone() };
+        assert_eq!(deleted.opened_epoch(), Some(4), "its last run's");
+        let taken_since = Head { epoch: 5, ..live };
+        let legacy = EpochState::of(&taken_since, 5, 0);
+        assert_eq!((legacy.closed_end, legacy.runs.len()), (5, 2), "nothing of epoch 5's yet");
+    }
 }
