@@ -980,20 +980,12 @@ pub async fn create_unmade_with_kind_on(
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
-                match learn_taken(&bucket, cell).await? {
+                match learn_taken(&bucket, cell, (keeping.token, Some(kind))).await? {
                     Some(read) => {
-                        // Validate head preconditions before creating any directory on disk (board
-                        // 14867) so stale, deleted, shredded, promoting, or wrong-kind cells fail
-                        // immediately with zero local disk I/O or R2 recovery.
-                        if let Some(head) = read.head()? {
-                            bucket_cell::head::check_takeable(
-                                cell,
-                                &head,
-                                keeping.token,
-                                Some(kind),
-                                false,
-                            )?;
-                        }
+                        // Head preconditions validated by the read before creating any directory on
+                        // disk (board 14867) so stale, deleted, shredded, promoting, or wrong-kind
+                        // cells fail immediately with zero local disk I/O or R2 recovery.
+                        read.head()?;
                         created_dir_inode = create_dir()?;
                         created_dir = true;
                         (cell, kind, Some(read), false)
@@ -1009,27 +1001,22 @@ pub async fn create_unmade_with_kind_on(
                     }
                 }
             }
-            CellOf::Taken(cell) => match learn_taken(&bucket, cell).await? {
-                Some(read) => {
-                    let Some(head) = read.head()? else {
-                        return Err(bucket_cell::Error::NoCell.into());
-                    };
-                    bucket_cell::head::check_takeable(
-                        cell,
-                        &head,
-                        keeping.token,
-                        expected_kind,
-                        false,
-                    )?;
-                    let kind = expected_kind
-                        .unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::RemovedFxfs));
-                    check_disk_gate(kind)?;
-                    created_dir_inode = create_dir()?;
-                    created_dir = true;
-                    (cell, kind, Some(read), false)
+            CellOf::Taken(cell) => {
+                match learn_taken(&bucket, cell, (keeping.token, expected_kind)).await? {
+                    Some(read) => {
+                        let Some(head) = read.head()? else {
+                            return Err(bucket_cell::Error::NoCell.into());
+                        };
+                        let kind = expected_kind
+                            .unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::RemovedFxfs));
+                        check_disk_gate(kind)?;
+                        created_dir_inode = create_dir()?;
+                        created_dir = true;
+                        (cell, kind, Some(read), false)
+                    }
+                    None => return Err(bucket_cell::Error::NoCell.into()),
                 }
-                None => return Err(bucket_cell::Error::NoCell.into()),
-            },
+            }
         };
         created_cell = Some(cell);
         // Pre-generate and persist our non-zero taking `holder` into `UNMADE` BEFORE writing
@@ -1149,10 +1136,15 @@ async fn make_keys_on(
 async fn learn_taken(
     bucket: &RoutedBucket,
     cell: CellId,
+    (token, kind): (u64, Option<cell::Kind>),
 ) -> Result<Option<bucket_cell::head::Read>, Failure> {
-    let read = crate::caller::until_gone(bucket_cell::head::read(bucket, cell))
-        .await
-        .ok_or(Failure::Cancelled)??;
+    // Refused by what its record says before any state of it is read: a stale, deleted, shredded,
+    // promoting or wrong-kind cell's take one GET (board 14867, doc-33).
+    let takeable = |head: &bucket_cell::layout::Head| -> Result<(), bucket_cell::Error> {
+        bucket_cell::head::check_takeable(cell, head, token, kind, false).map(drop)
+    };
+    let read = bucket_cell::head::read_unless(bucket, cell, takeable);
+    let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
     Ok(read.head()?.is_some().then_some(read))
 }
 
