@@ -24,7 +24,7 @@
 //! ([`trusted`]): the record, the newest state, the record again, and acts only when the record's
 //! epoch is the newest state's and nothing changed between.
 
-use crate::bucket::{self, Bucket, Created};
+use crate::bucket::{self, Bucket};
 use crate::keys::Ring;
 use crate::layout::{self, CellId, EpochState, Head, Joined, Kind, Record};
 use crate::{Error, rules};
@@ -81,7 +81,9 @@ async fn newest_under(
 }
 
 /// Creates `state`, `cell`'s, at its key: written once, one of its own landed though its answer
-/// was lost found its own ([`bucket::create`]); another's there, corrupt.
+/// was lost found its own ([`bucket::create`]); another's there, corrupt. The writer's alone
+/// ([`crate::Writer`], of `full`): the browser client writes no state (board 16378).
+#[cfg(feature = "full")]
 pub(crate) async fn create(
     bucket: &impl Bucket,
     cell: CellId,
@@ -89,8 +91,8 @@ pub(crate) async fn create(
 ) -> Result<(), Error> {
     let key = layout::state(cell, state.epoch, state.n);
     match bucket::create(bucket, &key, state.encode()).await? {
-        Created::Created(_) => Ok(()),
-        Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another state"))),
+        bucket::Created::Created(_) => Ok(()),
+        bucket::Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another state"))),
     }
 }
 

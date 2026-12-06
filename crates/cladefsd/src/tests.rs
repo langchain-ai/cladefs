@@ -2784,6 +2784,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
                 fast_wal: None,
                 fast_wal_allowed: None,
                 for_promotion: false,
+                without_states: false,
             },
         )
         .await

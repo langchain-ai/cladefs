@@ -51,12 +51,16 @@ pub struct Held {
     version: Version,
     /// cladefs: of a claim of a record of 39 whose writer is yet to open it (doc-33, Take): what
     /// the opening needs of the taking. None once open, for a head of 38, a first claim (which
-    /// opens at once), and a promotion's claim (whose first state is its cutover's).
+    /// opens at once), and a promotion's claim (whose first state is its cutover's). The writer's
+    /// alone ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
+    /// (board 16378).
+    #[cfg(feature = "full")]
     pub(crate) opening: Option<Opening>,
 }
 
 /// cladefs: what a claim's writer opens its taking with (doc-33, Take steps 2-5): the fast WAL its
 /// taking asks for, and the check of a WAL's bucket, applied once it froze what it goes on from.
+#[cfg(feature = "full")]
 #[derive(Clone)]
 pub(crate) struct Opening {
     pub(crate) fast_wal: Option<Option<layout::Fsync>>,
@@ -66,12 +70,14 @@ pub(crate) struct Opening {
 /// cladefs: the check a taking applies to the bucket of a fast WAL it finds ([`Taking`]).
 pub type WalAllowed = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+#[cfg(feature = "full")]
 impl std::fmt::Debug for Opening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Opening").field("fast_wal", &self.fast_wal).finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "full")]
 impl Opening {
     /// `head`, frozen, with what the taking asks of its fast WAL; refused if the WAL it names is in
     /// a bucket the taking doesn't allow.
@@ -256,6 +262,10 @@ pub struct Taking {
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
     /// and sets the real placement token.
     pub for_promotion: bool,
+    /// cladefs: true for a taker that writes no states (the browser client, without `full`): a
+    /// claim of a record of 39 is refused it, [`Error::Format`], on every attempt, its CAS retries
+    /// included, before anything is written (board 16378, review 706).
+    pub without_states: bool,
 }
 
 impl std::fmt::Debug for Taking {
@@ -267,6 +277,8 @@ impl std::fmt::Debug for Taking {
             .field("keys", &self.keys)
             .field("fast_wal", &self.fast_wal)
             .field("fast_wal_allowed", &self.fast_wal_allowed.is_some())
+            .field("for_promotion", &self.for_promotion)
+            .field("without_states", &self.without_states)
             .finish()
     }
 }
@@ -359,7 +371,11 @@ pub async fn take(
         // head one already.
         let storage = bucket.storage_for(cell).await?;
         let claim = storage >= layout::STORAGE_EPOCH_STATES || head.of_states();
-        let mut opening = None;
+        if claim && taking.without_states {
+            return Err(Error::Format { cell, format: layout::FORMAT.current });
+        }
+        // Whether its writer opens the taking after the claim ([`Opening`]).
+        let mut opens_later = false;
         if claim {
             next.format = layout::FORMAT.current;
             // What a 38 head named, kept whole in the record until a state of 39 lands.
@@ -373,20 +389,22 @@ pub async fn take(
             if first {
                 // A cell never opened, nothing to carry: its first claim opens it at once.
                 next.opened = Some(epoch);
-            } else if !taking.for_promotion {
-                opening = Some(Opening {
-                    fast_wal: taking.fast_wal,
-                    fast_wal_allowed: taking.fast_wal_allowed.clone(),
-                });
+            } else {
+                opens_later = !taking.for_promotion;
             }
         }
+        #[cfg(feature = "full")]
+        let opening = opens_later.then(|| Opening {
+            fast_wal: taking.fast_wal,
+            fast_wal_allowed: taking.fast_wal_allowed.clone(),
+        });
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,
         // TASK-476); without the rule, as a test shows it needed, none.
         if !rules().versions_carried {
             next.versions.clear();
         }
         if let Some(fast_wal) = taking.fast_wal
-            && opening.is_none()
+            && !opens_later
         {
             // cladefs: kept until the taker's activation replaces it (`wal_kept_on_take`).
             next.fast_wal = taken_fast_wal(next.fast_wal.take(), fast_wal);
@@ -407,7 +425,11 @@ pub async fn take(
             }
         }
         match write(bucket, cell, &found, next).await {
-            Ok(held) => return Ok(Held { opening, ..held }),
+            Ok(held) => {
+                #[cfg(feature = "full")]
+                let held = Held { opening, ..held };
+                return Ok(held);
+            }
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),
@@ -507,7 +529,12 @@ async fn write(
         }
         false => overwrite(bucket, &key, Bytes::from(bytes)).await?,
     };
-    Ok(Held { head: next, version, opening: None })
+    Ok(Held {
+        head: next,
+        version,
+        #[cfg(feature = "full")]
+        opening: None,
+    })
 }
 
 /// cladefs: whether `next`, written over `found`, if any, is a record of 39 (doc-33): a record
@@ -559,7 +586,12 @@ pub(crate) async fn birth(
         }
     };
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
-        Created::Created(version) => Ok(Held { head, version, opening: None }),
+        Created::Created(version) => Ok(Held {
+            head,
+            version,
+            #[cfg(feature = "full")]
+            opening: None,
+        }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
 }

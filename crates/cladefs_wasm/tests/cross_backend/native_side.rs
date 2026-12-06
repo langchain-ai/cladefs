@@ -17,7 +17,7 @@ use bucket_cell::cell::Kind;
 use bucket_cell::keys::{CachingKms, CellKeys};
 use bucket_cell::layout::{self, CellId, Origin, PART};
 use bucket_cell::object;
-use bucket_cell::{Writer, checkpoint, gates, head, lifecycle, recovery};
+use bucket_cell::{Writer, checkpoint, head, lifecycle, recovery};
 use dir_bucket::DirBucket;
 use extent_frame::segment::{TAG_SHIFT, writer_of};
 use extent_keys::Secret;
@@ -253,7 +253,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let step = args.next().expect("usage: native_interop_bin <step2|step4> <bucket_dir>");
     let dir = PathBuf::from(args.next().expect("missing bucket_dir"));
-    let bucket = Arc::new(DirBucket::open(dir.clone(), gates::Ratchet::current()));
+    let bucket = Arc::new(dir_bucket::interop_bucket(dir.clone()));
     let master = MasterKeys::parse(MASTER_HEX, "native").unwrap();
     let bkms = Arc::new(BucketKms::new(bucket.clone(), master));
     let kms = CachingKms::new(bkms.clone());

@@ -189,8 +189,10 @@ pub async fn create_fork_head(
         Ok(())
     };
 
+    // cladefs: read trusted (doc-33, Readers): of a parent of 39, a late state of a writer taken
+    // over, never counted, may name a version or a share its cell no longer has (review 706).
     if crosses {
-        let parent = head::get(bucket, origin.parent).await?;
+        let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
         check_parent(parent.as_ref())?;
     }
 
@@ -242,7 +244,7 @@ pub async fn create_fork_head(
     // failed so `child` is never left stranded in `Made::Forking`; review 522 #3343).
     let refused = match ref_err {
         Some(err) => Some(err),
-        None => match head::get(bucket, origin.parent).await {
+        None => match crate::states::trusted_waiting(bucket, origin.parent).await {
             Ok(parent) => check_parent(parent.as_ref()).err(),
             Err(err) => Some(err),
         },
@@ -3213,6 +3215,7 @@ mod tests {
                     fast_wal: None,
                     fast_wal_allowed: None,
                     for_promotion: false,
+                    without_states: false,
                 },
             )
             .await

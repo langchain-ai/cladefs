@@ -2929,6 +2929,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             fast_wal: self.options.fast_wal,
             fast_wal_allowed,
             for_promotion: false,
+            without_states: false,
         };
         // Keep pre-write KMS/key preparation inside `keys::taking_cancellable` cancellable up to
         // the moment `head::take`'s conditional head PUT starts; once the head takeover begins, do
