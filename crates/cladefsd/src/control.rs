@@ -2,3038 +2,2267 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! The daemon's control API (TASK-43.3): gRPC over a Unix socket, for the host's VM manager, which
-//! launches the VMMs. Its calls and their errors are `proto/cladefs/cladefsd/v1/cladefsd.proto`'s.
+//! TASK-43.3: the extent daemon's control API, gRPC over a Unix socket, as the host's VM manager
+//! calls it, from a client in Rust: every call, and the errors a cell a VM has open gives.
 //!
-//! The cell operations it serves are futures ([`super::cells`], TASK-43.6): their waits, for
-//! uploads, guests' answers, and cells to be let go, hold no thread, and their cells' I/O runs on
-//! the runtime's blocking threads, so that many calls waiting, syncs while object storage is slow,
-//! keep no other call waiting.
+//! The daemon serves on threads of this process: its control socket, and a VM socket, whose
+//! connections, VM processes here, have cells open.
 
-use crate::Daemon;
-use crate::cells;
-use crate::disk;
-use crate::grants::Grants;
-use crate::grpc::Served;
-use crate::memory;
-use crate::storage;
-use bucket_cell::cell::Kind;
-use cladefs_core::Errno;
-use proto::cladefsd_client::CladefsdClient;
-use proto::cladefsd_server::{Cladefsd, CladefsdServer};
-use proto::*;
-use std::path::PathBuf;
-// The real channels' sockets' (`unix_channel`, `channel`, `connect`), which madsim's has none of.
-#[cfg(not(madsim))]
-use std::path::Path;
-use std::sync::Arc;
-use tonic::codegen::http;
-use tonic::{Code, Request, Response, Status};
+// cladefs: the daemon's, on Linux and macOS (board 13065).
+#![cfg(not(madsim))]
 
-/// The API's messages and services, generated from its .proto.
-#[allow(missing_docs)]
-pub mod proto {
-    pub use cladefs_proto::cladefsd_v1::*;
+mod common;
+
+use cladefs::cladefsd::control;
+use cladefs::cladefsd::control::proto::*;
+use cladefs::{CellClient, CellId, Errno};
+use common::daemon::{CAPACITY, Daemon, NEW, failure, name, write};
+use common::pattern;
+use std::time::Duration;
+use tonic::Code;
+
+/// The most a control call making or changing a cell may take (board 16305): a VM's boot makes
+/// several in a row.
+const BUDGET: Duration = Duration::from_millis(100);
+
+/// What `call` returns, failing if it took longer than [`BUDGET`], saying `what` it was.
+fn within_budget<T>(what: &str, call: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let answer = call();
+    let took = started.elapsed();
+    eprintln!("{what} took {took:?}");
+    assert!(took < BUDGET, "{what} took {took:?}, over its budget of {BUDGET:?}");
+    answer
 }
 
-/// cladefs: what a gRPC service names itself by: tonic's trait, or, under madsim, its tonic's
-/// (doc-24, TASK-685.13).
-#[cfg(not(madsim))]
-use tonic::server::NamedService;
-#[cfg(madsim)]
-use tonic::transport::NamedService;
-
-/// The metadata entry of a failed call's status holding the errno it failed with, a decimal
-/// number.
-pub const ERRNO: &str = "cladefs-errno";
-
-/// How many threads the calls' cells' I/O runs on at most: what waits holds none of them, so that
-/// many calls waiting, for uploads or guests, leave them to the others' I/O.
-pub const BLOCKING_THREADS: usize = 32;
-
-/// cladefs: the most bytes an answer of the API is, encoded, as its .proto says (board 8581): the
-/// daemon refuses to send a larger one ([`bounded`]), and its clients, this module's and the Go
-/// one's, take one of this size, where gRPC's default, 4 MiB, failed `GetStats` at some hundreds
-/// of VMs at the most (each VM process some 2 KiB of it, 40 KiB with a guest saying near the most
-/// it may, as `GetStats` says). 64 MiB is some 30,000 VMs at what a guest says today, 1,600 at the
-/// most each may say; past it, `GetStats` leaves out what its caller chooses. The client holds an
-/// answer whole, once.
-pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
-
-/// Serves the control API for the process's default daemon ([`serve_control_on`]).
-#[cfg(not(madsim))]
-pub fn serve_control(
-    listener: std::os::unix::net::UnixListener,
-    tenants: impl Into<PathBuf>,
-) -> std::io::Result<()> {
-    serve_control_on(Daemon::process(), listener, tenants)
-}
-
-/// Serves the control API for `daemon` on `listener` synchronously, blocking on `daemon`'s
-/// consolidated runtime.
-#[cfg(not(madsim))]
-pub(super) fn serve_control_on(
-    daemon: &Arc<Daemon>,
-    listener: std::os::unix::net::UnixListener,
-    tenants: impl Into<PathBuf>,
-) -> std::io::Result<()> {
-    listener.set_nonblocking(true)?;
-    // cladefs: outside the simulation: blocking entry point for synchronous callers and tests.
-    daemon.block_on(serve_control_async(Arc::clone(daemon), listener, tenants.into()))
-}
-
-/// Serves the control API for `daemon` to the callers that connect to `listener`, until accepting
-/// fails for good, whose error it returns; the sockets of the tenants it grants go in the
-/// directory `tenants`. Runs on `daemon`'s consolidated runtime (no separate Tokio runtime; Wave
-/// 4C.5, board 10774).
-#[cfg(not(madsim))]
-pub(super) async fn serve_control_async(
-    daemon: Arc<Daemon>,
-    listener: std::os::unix::net::UnixListener,
-    tenants: PathBuf,
-) -> std::io::Result<()> {
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(
-        tokio::net::UnixListener::from_std(listener)?,
+/// Board 16305: on a bucket that takes a key's writes a second apart, as GCS takes a head's, cells
+/// are made, placed, opened and looked at well within a VM boot's budget, none waiting out a
+/// head's last write: a cell is made on its host, its head created behind in its final form,
+/// taken, and its next opening here goes on from that taking. Before, making a cell wrote its head
+/// twice, and its opening a third time, each a second after the last.
+#[test]
+fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = dir.path().join("faults");
+    std::fs::write(&faults, "rewrite-every-ms=1000").unwrap();
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+        std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let mut daemon = Daemon::new(&dir.path().join("daemon"));
+    // The bucket's first use, its probe and its allocator's block, off the budget.
+    let warm = daemon.create(NEW, None).unwrap();
+    for _ in 0..3 {
+        let cell = within_budget("CreateCell", || daemon.create(NEW, Some(7)).unwrap());
+        within_budget("PlaceCell", || daemon.place(cell, 7).unwrap());
+        let stat = within_budget("StatCell", || daemon.stat(cell).unwrap());
+        assert_eq!((stat.taken_token, stat.taken_epoch), (7, 1), "{stat:?}");
+        let vm = within_budget("a VM's opening", || daemon.open(cell));
+        write(&vm, &pattern(2), b"made");
+        drop(vm);
+        // Its VM went on from its making's taking; the stat of it closed, which uploaded a
+        // commit, takes it.
+        let stat = daemon.wait_closed(cell);
+        assert_eq!(stat.taken_epoch, 2, "{stat:?}");
+    }
+    // The bucket does space a head's writes: a commit uploaded right after its cell was made
+    // waits out the second since its head was created.
+    let cell = daemon.create(NEW, None).unwrap();
+    let started = std::time::Instant::now();
+    let vm = daemon.open(cell);
+    write(&vm, &pattern(3), b"spaced");
+    drop(vm);
+    daemon.wait_closed(cell);
+    daemon.sync(cell).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "a head written twice within {:?}: the bucket spaces no writes",
+        started.elapsed()
     );
-    serve_control_with(daemon, incoming, tenants).await
-}
-
-/// cladefs: serves the control API for `daemon`, as [`serve_control_async`] does, to the
-/// connections `incoming` accepts: through `crate::run::accepting`, an accept failing as the host
-/// may get over tried again after a pause, logged once (board 9760), where tonic passed each
-/// over at once, a busy loop holding one of the runtime's threads while the descriptors stayed
-/// short; one of the listener's own ends it, returned. Its services are [`routes`]'.
-#[cfg(not(madsim))]
-pub(super) async fn serve_control_with(
-    daemon: Arc<Daemon>,
-    incoming: impl futures::Stream<Item = std::io::Result<tokio::net::UnixStream>>
-    + Unpin
-    + Send
-    + 'static,
-    tenants: PathBuf,
-) -> std::io::Result<()> {
-    crate::rewind_faults::install();
-    let routes = routes(daemon, tenants).await;
-    let failed = Arc::new(std::sync::OnceLock::new());
-    let incoming = crate::run::accepting("a control API caller's", incoming, failed.clone());
-    let served =
-        tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming).await;
-    crate::run::accepted_until("the control API's listener", served, failed)
-}
-
-/// cladefs: the control API's services for `daemon`, the sockets of the tenants it grants in the
-/// directory `tenants`: Cladefsd, tonic's health service, its status reported as the daemon
-/// serves VM processes or stops, and the Mount service of the daemon's FUSE mount of cells, if it
-/// has one ([`crate::mount`], TASK-475.2), whose calls, without a mount, fail `UNIMPLEMENTED`:
-/// saying why, of a daemon that can mount none (built without `mount`, or not on Linux).
-/// Each call counted and refused as the daemon drains. What cladefsd serves on its control socket
-/// ([`serve_control_with`]), and an embedder on an endpoint of its own (libcladefs, board 13471).
-#[cfg(not(madsim))]
-pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::service::Routes {
-    let control = Control {
-        daemon: Arc::clone(&daemon),
-        grants: Arc::new(Grants::new(Arc::clone(&daemon), tenants)),
+    // A fork of a version placed as asked, in the same call: no PlaceCell after.
+    let version = daemon.version(cell).unwrap();
+    let request = ForkCellRequest {
+        version: version.version,
+        tenant: version.tenant,
+        cell: version.cell,
+        token: Some(9),
+        ..Default::default()
     };
-    let (reporter, health) = tonic_health::server::health_reporter();
-    // Its first status reported before it serves: the reporter starts with the server's, "",
-    // SERVING, which a check served before a task of its own reported otherwise saw.
-    let mut serving = daemon.serving.subscribe();
-    let mut now = *serving.borrow_and_update();
-    report_health(&daemon, &reporter, now).await;
-    let reporting = Arc::downgrade(&daemon);
-    tokio::spawn(async move {
-        // cladefs: its panic aborts the daemon, as a service thread's does (board 8501): the
-        // health service would say what it last said for ever, the drain waiting for it.
-        let _supervised = local_cell::shared::Awaited::new(HEALTH_REPORTER);
-        loop {
-            // cladefs: a test's reporter gone once it reported SERVING, as no panic but its
-            // runtime's going leaves it, which a drain bounds (board 8503). Guarding outside
-            // the macro reads `now` even when `failpoints` is off (boards 10218, 10489).
-            if now {
-                fail::fail_point!("cladefsd::health_reporter_gone", |_| ());
-            }
-            if serving.changed().await.is_err() {
-                return;
-            }
-            now = *serving.borrow_and_update();
-            // Weak ref breaks the self-referential cycle with `daemon.serving` so dropping an
-            // embedded daemon + routes releases the daemon and lets this task exit (review 503
-            // #3190).
-            let Some(reporting) = reporting.upgrade() else {
-                return;
-            };
-            report_health(&reporting, &reporter, now).await;
-        }
-    });
-    daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    let routes = tonic::service::Routes::new(health)
-        // cladefs: no answer encoded past MAX_MESSAGE_BYTES (board 8581): what grows refuses
-        // first, saying what to leave out (`bounded`); any other, OUT_OF_RANGE, tonic's. Its
-        // calls counted and traced, refusals as the daemon drains among them (board 8565,
-        // board 8569).
-        .add_service(Served::new(Drained::new(
-            &daemon,
-            CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
-        )));
-    match crate::cas::on(&daemon) {
-        Some(cas) => routes.add_service(cas_service(&daemon, cas)),
-        None => routes,
-    }
+    let forked = daemon.runtime.block_on(daemon.client.fork_cell(request)).unwrap().into_inner();
+    let forked = CellId { tenant: forked.tenant, id: forked.cell };
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.placement_token, stat.taken_token), (9, 9), "{stat:?}");
+    daemon.delete(warm).unwrap();
 }
 
-/// cladefs: the CAS's service (board 15894), its calls counted, traced and drained as the API's
-/// are, its messages as large as the API's answers in both ways: a batch of blobs is put whole.
-#[cfg(not(madsim))]
-fn cas_service(
-    daemon: &Arc<Daemon>,
-    cas: &Arc<crate::cas::Cas>,
-) -> Served<Drained<crate::cas::CasServer<crate::cas::Service>>> {
-    let service = crate::cas::CasServer::new(crate::cas::Service::new(Arc::clone(cas)))
-        .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    Served::new(Drained::new(daemon, service))
-}
-
-/// cladefs: serves `daemon`'s control API, as [`serve_control`] does, on the simulated network at
-/// `address`, under madsim, which has no Unix sockets: the socket is a deployment detail (doc-24's
-/// boundary, TASK-685.13). The health service, tonic's, which madsim's tonic doesn't serve, isn't;
-/// its status is reported all the same, as the daemon's drain waits for it. No FUSE mount's
-/// service: FUSE is outside the simulation.
-#[cfg(madsim)]
-pub(super) async fn serve_control_on(
-    daemon: Arc<Daemon>,
-    address: std::net::SocketAddr,
-    tenants: impl Into<PathBuf>,
-) -> std::io::Result<()> {
-    let control = Control {
-        daemon: Arc::clone(&daemon),
-        grants: Arc::new(Grants::new(Arc::clone(&daemon), tenants.into())),
-    };
-    let mut serving = daemon.serving.subscribe();
-    daemon.reported.send_replace(*serving.borrow_and_update());
-    let reporting = Arc::downgrade(&daemon);
-    tokio::spawn(async move {
-        while serving.changed().await.is_ok() {
-            let Some(reporting) = reporting.upgrade() else {
-                return;
-            };
-            reporting.reported.send_replace(*serving.borrow_and_update());
-        }
-    });
-    daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    let cas = crate::cas::on(&daemon).map(|cas| {
-        let service = crate::cas::CasServer::new(crate::cas::Service::new(Arc::clone(cas)))
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        Served::new(Drained::new(&daemon, service))
-    });
-    tonic::transport::Server::builder()
-        .add_service(Served::new(Drained::new(
-            &daemon,
-            CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
-        )))
-        .add_optional_service(cas)
-        .serve(address)
-        .await
-        .map_err(std::io::Error::other)
-}
-
-/// cladefs: a client of the API over `channel`, which takes answers as large as the daemon sends
-/// ([`MAX_MESSAGE_BYTES`], board 8581).
-fn client(channel: tonic::transport::Channel) -> CladefsdClient<tonic::transport::Channel> {
-    CladefsdClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES)
-}
-
-/// cladefs: `answer`, the answer of the API's call `call`, unless it is past [`MAX_MESSAGE_BYTES`]
-/// encoded: refused then, RESOURCE_EXHAUSTED (EMSGSIZE), saying its size, and `smaller`, what the
-/// caller may ask for instead (board 8581).
-fn bounded<T: prost::Message>(call: &str, answer: T, smaller: &str) -> Result<Response<T>, Status> {
-    let (bytes, most) = (answer.encoded_len(), most_answer());
-    if bytes <= most {
-        return Ok(Response::new(answer));
-    }
-    log::warn!("cladefsd: refusing {call}'s answer of {bytes} bytes, past {most}");
-    Err(saying(
-        Errno::EMSGSIZE,
-        format!(
-            "{call}'s answer would be {bytes} bytes, past the most the control API sends, {most}: \
-             {smaller}"
-        ),
-    ))
-}
-
-/// cladefs: the most bytes an answer is: [`MAX_MESSAGE_BYTES`], or in a test, what the
-/// `cladefsd::most_answer` failpoint says, so that one refuses an answer of a few VMs' stats rather
-/// than of a thousand's.
-fn most_answer() -> usize {
-    fail::fail_point!("cladefsd::most_answer", |most: Option<String>| {
-        // Not a number: the test's configuration wrong, which the panic says.
-        most.and_then(|most| most.parse().ok()).expect("cladefsd::most_answer=return(BYTES)")
-    });
-    MAX_MESSAGE_BYTES
-}
-
-/// cladefs: `stats`, as the API has it (TASK-111.4), the guests' histograms left out if
-/// `leave_out_histograms`, and their stats if `leave_out_guests` (board 8581).
-fn stats_response(
-    host: &cladefs_core::Host,
-    stats: crate::stats::HostStats,
-    (leave_out_histograms, leave_out_guests): (bool, bool),
-) -> GetStatsResponse {
-    let named = |pairs: &[(&str, u64)]| -> std::collections::HashMap<String, u64> {
-        pairs.iter().map(|(name, value)| ((*name).to_owned(), *value)).collect()
-    };
-    let vms = stats.vms.into_iter().map(|vm| VmStats {
-        connection: vm.connection,
-        tenant: vm.cell.tenant,
-        cell: vm.cell.id,
-        build: vm.build.clone().unwrap_or_default(),
-        counters: named(&vm.counters()),
-        gauges: named(&vm.gauges()),
-        window: vm.window().map_or_else(Default::default, |window| named(&window)),
-        answered: vm.answered.is_some(),
-        answer_ns: vm.answered.map_or(0, |took| took.as_nanos() as u64),
-        guest: vm.guest.filter(|_| !leave_out_guests).map(|guest| GuestStats {
-            build: guest.build.unwrap_or_default(),
-            counters: guest.counters.into_iter().collect(),
-            histograms: (guest.histograms.into_iter())
-                .filter(|_| !leave_out_histograms)
-                .map(|(name, buckets)| (name, Histogram { buckets }))
-                .collect(),
-        }),
-    });
-    let taken = stats.taken.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    GetStatsResponse {
-        taken_unix_ns: taken.as_nanos() as u64,
-        build: stats.build.to_owned(),
-        counters: stats.counters.into_iter().collect(),
-        gauges: named(&stats.gauges),
-        vms: vms.collect(),
-        // cladefs: its ephemeral cells' directory's incarnation (board 8521); none opened
-        // (ENOTSUP), it keeps no ephemeral cells, which 0 says.
-        incarnation: cladefs_core::ephemeral_host::host_on(host)
-            .map_or(0, |host| host.incarnation()),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum DrainWork {
-    Calls,
-    #[cfg(not(madsim))]
-    PeersDetached,
-    PeersCancellable,
-}
-
-/// cladefs: the API's service, `S`, its calls counted in `daemon.calls_work` (or
-/// `daemon.peers_work` for peer RPCs, board 5380) until they end, and refused (`UNAVAILABLE`) as
-/// `daemon` drains (TASK-141.4). Mutating control/migration calls run to their end in a detached
-/// task whether or not their caller waits for the answer (board 5599, [`crate::caller`]);
-/// read-only `GetPart` peer calls (`peers_cancellable`) run inline so caller cancellation drops
-/// the fetch immediately (review 460 #2922). The health service's calls are not wrapped, as its
-/// watches never end.
-#[derive(Clone)]
-pub(super) struct Drained<S> {
-    daemon: Arc<Daemon>,
-    work: DrainWork,
-    inner: S,
-}
-
-impl<S> Drained<S> {
-    pub(super) fn new(daemon: &Arc<Daemon>, inner: S) -> Self {
-        Self { daemon: Arc::clone(daemon), work: DrainWork::Calls, inner }
-    }
-
-    #[cfg(not(madsim))]
-    pub(super) fn peers(daemon: &Arc<Daemon>, inner: S) -> Self {
-        Self { daemon: Arc::clone(daemon), work: DrainWork::PeersDetached, inner }
-    }
-
-    pub(super) fn peers_cancellable(daemon: &Arc<Daemon>, inner: S) -> Self {
-        Self { daemon: Arc::clone(daemon), work: DrainWork::PeersCancellable, inner }
-    }
-}
-
-impl<S: NamedService> NamedService for Drained<S> {
-    const NAME: &'static str = S::NAME;
-}
-
-/// cladefs: what a service answers a call it refuses with: tonic's, an HTTP response saying the
-/// status; madsim's tonic's, the status itself (TASK-685.13).
-pub(super) trait Refusal {
-    fn refused(status: Status) -> Self;
-}
-
-impl<Answer: Default, E> Refusal for Result<http::Response<Answer>, E> {
-    fn refused(status: Status) -> Self {
-        Ok(status.into_http())
-    }
-}
-
-#[cfg(madsim)]
-impl<M> Refusal for Result<tonic::Response<M>, Status> {
-    fn refused(status: Status) -> Self {
-        Err(status)
-    }
-}
-
-impl<S, Call> tower::Service<Call> for Drained<S>
-where
-    S: tower::Service<Call>,
-    S::Future: Send + 'static,
-    Result<S::Response, S::Error>: Refusal + Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = futures::future::BoxFuture<'static, Result<S::Response, S::Error>>;
-
-    fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: Call) -> Self::Future {
-        let counter = match self.work {
-            DrainWork::Calls => &self.daemon.calls_work,
-            #[cfg(not(madsim))]
-            DrainWork::PeersDetached => &self.daemon.peers_work,
-            DrainWork::PeersCancellable => &self.daemon.peers_work,
-        };
-        let Some(call) = counter.begin(&self.daemon) else {
-            let refused = Status::unavailable("the extent daemon drains, as it is about to exit");
-            return Box::pin(std::future::ready(Refusal::refused(refused)));
-        };
-        let answered = bucket_cell::trace::Parent::current().around(self.inner.call(request));
-        if matches!(self.work, DrainWork::PeersCancellable) {
-            return Box::pin(async move {
-                let _call = call;
-                answered.await
-            });
-        }
-        // cladefs: in a task of its own, which runs to its end, counted until then, whether or not
-        // its caller waits for the answer (board 5599): a caller's deadline, or its stream reset,
-        // drops what awaits it, which stops at whatever await it was in otherwise. Its span, the
-        // one current as it is called (`grpc::Served`), current as the task runs, the parent of
-        // what the call does (board 8569).
-        let work = async move {
-            let answered = answered.await;
-            drop(call);
-            answered
-        };
-        #[cfg(not(madsim))]
-        let detached = cladefs_core::caller::detached_on(self.daemon.runtime().handle(), work);
-        #[cfg(madsim)]
-        let detached = cladefs_core::caller::detached(work);
-        Box::pin(async move {
-            // Its call unfinished, the runtime gone: said, and refused.
-            detached.await.unwrap_or_else(|unfinished| {
-                log::error!("cladefsd: a control call: {unfinished}");
-                Refusal::refused(Status::unavailable(unfinished.to_string()))
-            })
-        })
-    }
-}
-
-/// cladefs: the task that has the health service report whether the daemon serves, as the log
-/// names it if it panics (board 8501).
-#[cfg(not(madsim))]
-const HEALTH_REPORTER: &str = "health reporter";
-
-/// Reports, through the standard gRPC health service (grpc.health.v1.Health), whether `daemon`
-/// serves (TASK-48), `serving`: SERVING while it accepts VM processes' connections, NOT_SERVING
-/// as it starts and once it stops; the whole server's status, named "", and the control API's,
-/// alike. Its callers have it reported once it returns (`Daemon::stop_serving` waits for that).
-#[cfg(not(madsim))]
-async fn report_health(
-    daemon: &Daemon,
-    reporter: &tonic_health::server::HealthReporter,
-    serving: bool,
-) {
-    use tonic_health::ServingStatus;
-    let status = if serving { ServingStatus::Serving } else { ServingStatus::NotServing };
-    reporter.set_service_status("", status).await;
-    reporter.set_service_status(<CladefsdServer<Control> as NamedService>::NAME, status).await;
-    daemon.reported.send_replace(serving);
-}
-
-/// A tonic channel over Unix domain socket `socket`, using dummy endpoint URI `uri`.
-#[cfg(not(madsim))]
-pub async fn unix_channel(
-    socket: impl AsRef<Path>,
-    uri: &'static str,
-) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    let socket = socket.as_ref().to_owned();
-    // The URI names no host: the connector connects to the socket, whatever it asks for.
-    tonic::transport::Endpoint::from_static(uri)
-        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
-            let socket = socket.clone();
-            async move {
-                let stream = tokio::net::UnixStream::connect(socket).await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
-            }
-        }))
-        .await
-}
-
-/// A channel to the control API of the daemon listening at `socket`: for its clients, the API's
-/// and its health service's.
-#[cfg(not(madsim))]
-pub async fn channel(
-    socket: impl AsRef<Path>,
-) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    unix_channel(socket, "http://cladefsd").await
-}
-
-/// cladefs: a channel to the control API of the daemon serving it at `address` on the simulated
-/// network ([`serve_control`], TASK-685.13).
-#[cfg(madsim)]
-pub async fn channel(
-    address: std::net::SocketAddr,
-) -> Result<tonic::transport::Channel, tonic::transport::Error> {
-    tonic::transport::Endpoint::from_shared(format!("http://{address}"))?.connect().await
-}
-
-/// A client of the control API of the daemon listening at `socket`, which takes answers as large
-/// as the daemon sends ([`MAX_MESSAGE_BYTES`]).
-#[cfg(not(madsim))]
-pub async fn connect(
-    socket: impl AsRef<Path>,
-) -> Result<CladefsdClient<tonic::transport::Channel>, tonic::transport::Error> {
-    Ok(client(channel(socket).await?))
-}
-
-/// cladefs: a client of the control API of the daemon serving it at `address` on the simulated
-/// network ([`serve_control`], TASK-685.13).
-#[cfg(madsim)]
-pub async fn connect(
-    address: std::net::SocketAddr,
-) -> Result<CladefsdClient<tonic::transport::Channel>, tonic::transport::Error> {
-    Ok(client(channel(address).await?))
-}
-
-/// The errno a call failed with, as its status's [`ERRNO`] entry has it, if it has one.
-pub fn errno(status: &Status) -> Option<Errno> {
-    // Not text: no errno said.
-    let errno = status.metadata().get(ERRNO)?.to_str().ok()?;
-    // Not a number: no errno said.
-    errno.parse().ok().map(Errno::from_raw)
-}
-
-/// cladefs: refuses to make a cell while the host's memory is full (`super::governor::full_on`,
-/// board 5662): RESOURCE_EXHAUSTED (ENOMEM), so that the VM manager places its VM on another host,
-/// rather than this host's VMs lose to it the pages their windows use. A cell made already opens.
-fn room_for_a_cell(daemon: &Daemon) -> Result<(), Status> {
-    match crate::governor::full_on(daemon) {
-        true => Err(saying(
-            Errno::ENOMEM,
-            "the host's memory is full: the daemon makes no cell more".to_owned(),
-        )),
-        false => Ok(()),
-    }
-}
-
-/// cladefs: the most references one `DecommissionHost` retires unless asked for another count
-/// (board 8523): its batches' requests, references then index entries, in one call.
-const DECOMMISSION_MOST: usize = 10_000;
-
-/// cladefs: the status of a call that failed with `error`, a bucket's, `what` it was doing, which
-/// it logs and carries in the gRPC status message (board 14314).
-fn bucket_status(what: &str, error: bucket_cell::Error) -> Status {
-    let failure = local_cell::upload::Failure::Bucket(error);
-    log::error!("cladefsd: {what}: {failure}");
-    let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-    saying(errno, failure.to_string())
-}
-
-/// The status of a call that failed with `err`, carrying its human-readable reason if present
-/// (board 14314).
-fn cell_status(err: cells::CellError) -> Status {
-    match err.reason {
-        Some(reason) if !reason.is_empty() => saying(err.errno, reason),
-        _ => status(err.errno),
-    }
-}
-
-/// The status of a call that failed with `errno`.
-pub(crate) fn status(errno: Errno) -> Status {
-    saying(errno, format!("{errno:?}"))
-}
-
-/// Maximum UTF-8 byte length of a gRPC status message emitted by [`saying`] so caller-controlled
-/// inputs (such as long OCI image references) cannot produce an HTTP/2 `grpc-message` header past
-/// client header-list limits and hide the original status code / `cladefs-errno` metadata (review
-/// 487 #3073).
-const MAX_GRPC_REASON_BYTES: usize = 1024;
-
-fn bound_grpc_message(mut message: String) -> String {
-    if message.len() <= MAX_GRPC_REASON_BYTES {
-        return message;
-    }
-    let mut end = MAX_GRPC_REASON_BYTES.saturating_sub(3);
-    while end > 0 && !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    message.truncate(end);
-    message.push_str("...");
-    message
-}
-
-/// The status of a call that failed with `errno`, saying `message`: as this API's errors are, and
-/// those of the API of FUSE mounts of many cells (`crate::fuse_control`).
-pub(crate) fn saying(errno: Errno, message: String) -> Status {
-    let code = match errno {
-        Errno::ENOENT => Code::NotFound,
-        Errno::EEXIST => Code::AlreadyExists,
-        Errno::EACCES | Errno::EPERM => Code::PermissionDenied,
-        Errno::EINVAL => Code::InvalidArgument,
-        // cladefs: ENOMEM, the host's memory full (board 5662); EMSGSIZE, an answer past the
-        // most the API sends (board 8581).
-        Errno::ENOSPC | Errno::ENOMEM | Errno::EMSGSIZE => Code::ResourceExhausted,
-        Errno::ETIMEDOUT => Code::DeadlineExceeded,
-        Errno::ECONNABORTED => Code::Cancelled,
-        Errno::EBUSY | Errno::ESTALE | Errno::ENOTSUP | Errno::EROFS => Code::FailedPrecondition,
-        _ => Code::Internal,
-    };
-    let mut status = Status::new(code, bound_grpc_message(message));
-    status.metadata_mut().insert(ERRNO, errno.raw().into());
-    status
-}
-
-/// cladefs: the Fast WAL mode CreateCell's `fast_wal` and `fsync` ask for (doc-29): refused
-/// (`EINVAL`) if `fsync` names a level its mode cannot satisfy, or if `fsync` is set without
-/// `fast_wal`.
-fn durability_mode(
-    fast_wal: Option<bool>,
-    fsync: i32,
-) -> Result<Option<Option<bucket_cell::layout::Fsync>>, Status> {
-    use bucket_cell::layout::Fsync;
-    #[allow(deprecated)]
-    let (fsync, local) = match FsyncLevel::try_from(fsync) {
-        Ok(FsyncLevel::Ordered) => (Fsync::Ordered, false),
-        Ok(FsyncLevel::Local) => (Fsync::Ordered, true),
-        Ok(FsyncLevel::FastWal) => (Fsync::FastWal, false),
-        Err(_) => return Err(status(Errno::EINVAL)),
-    };
-    if fast_wal == Some(true) {
-        if local {
-            return Err(status(Errno::EINVAL));
-        }
-        return Ok(Some(Some(fsync)));
-    }
-    if fsync == Fsync::FastWal {
-        return Err(status(Errno::EINVAL));
-    }
-    if local {
-        log::warn!(
-            "cladefsd: FSYNC_LEVEL_LOCAL is deprecated and removed; using FSYNC_LEVEL_ORDERED"
-        );
-    }
-    let fast_wal = match fast_wal {
-        Some(false) => Some(None),
-        None => None,
-        Some(true) => unreachable!(),
-    };
-    Ok(fast_wal)
-}
-
-/// What StatCell's FsyncLevel is of `fsync`.
-fn fsync_level(fsync: bucket_cell::layout::Fsync) -> FsyncLevel {
-    match fsync {
-        bucket_cell::layout::Fsync::Ordered | bucket_cell::layout::Fsync::Replicated => {
-            FsyncLevel::Ordered
-        }
-        bucket_cell::layout::Fsync::FastWal => FsyncLevel::FastWal,
-    }
-}
-
-/// The reply to a call that did, or failed with an errno.
-/// What StatCell says of a cell that is and holds `state`.
-fn stat_response(state: cells::CellState) -> StatCellResponse {
-    let uploading = state.upload.is_some();
-    let upload = state.upload.unwrap_or(local_cell::upload::UploadStatus {
-        taking: None,
-        uploaded: 0,
-        pending_bytes: 0,
-        oldest_pending: None,
-        stalls: 0,
-        fast_wal: None,
-    });
-    let millis = |time: std::time::SystemTime| {
-        time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
-    };
-    let waited = |since: std::time::SystemTime| {
-        since.elapsed().map_or(0, |waited| waited.as_millis() as u64)
-    };
-    let fast_wal_fsync = upload.taking.and_then(|taking| taking.fast_wal);
-    let fsync = fast_wal_fsync.map_or(FsyncLevel::Ordered, fsync_level);
-    let fast_wal_active = fast_wal_fsync.is_some() || upload.fast_wal.is_some();
-    let (fast_wal_bucket, fast_wal_degraded) = match upload.fast_wal {
-        Some(fw) => (fw.bucket, fw.degraded),
-        None => (String::new(), false),
-    };
-    StatCellResponse {
-        tenant: state.cell.tenant,
-        cell: state.cell.id,
-        capacity: state.info.capacity,
-        used: state.info.used,
-        available: state.info.available,
-        public: state.public,
-        open: state.open,
-        own: state.holding.bytes.own,
-        inherited: state.holding.bytes.inherited,
-        own_extents: state.holding.extents.own,
-        inherited_extents: state.holding.extents.inherited,
-        committed: state.committed,
-        uploading,
-        taken_token: upload.taking.map_or(0, |taking| taking.token),
-        taken_epoch: upload.taking.map_or(0, |taking| taking.epoch),
-        taken_unix_ms: upload.taking.map_or(0, |taking| millis(taking.taken)),
-        uploaded: upload.uploaded,
-        pending_upload_bytes: upload.pending_bytes,
-        oldest_pending_ms: upload.oldest_pending.map_or(0, waited),
-        fsync: fsync as i32,
-        fast_wal: fast_wal_active,
-        fast_wal_bucket,
-        fast_wal_degraded,
-        ephemeral: state.ephemeral,
-        placement_token: state.placement.unwrap_or(0),
-        disk_bytes: state.disk.bytes,
-        disk_charged_bytes: state.disk.charged,
-        disk_granted_bytes: state.disk.granted,
-    }
-}
-
-fn reply<T, E: Into<cells::CellError>>(done: Result<T, E>) -> Result<Response<T>, Status> {
-    done.map(Response::new).map_err(|err| cell_status(err.into()))
-}
-
-/// cladefs: how a VM's memory is served (`ServeMemory`): at `socket`, given to `owner`'s uid and
-/// gid; its VM process connecting within `connect_deadline`, its persists taking
-/// `persist_deadline` at most, or the memory backend's defaults of each.
-#[cfg_attr(
-    not(all(any(target_os = "linux", target_os = "macos"), not(madsim))),
-    allow(dead_code, reason = "no VM's memory is served there")
-)]
-struct MemoryServed {
-    socket: PathBuf,
-    owner: (Option<u32>, Option<u32>),
-    connect_deadline: Option<std::time::Duration>,
-    persist_deadline: Option<std::time::Duration>,
-    diff_files: Vec<PathBuf>,
-}
-
-/// Handle to an active `ServeMemory` listener/session started by [`Daemon::serve_memory_cell`].
-/// Allows an embedder (such as `machined`) to cancel an unconnected listener via an owned atomic
-/// signal (never connecting to or unlinking by pathname) and wait for the serving thread to drop
-/// its open cell reference before deleting an ephemeral cell.
-pub struct ServedMemory {
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
-}
-
-impl ServedMemory {
-    /// Signals any still-pending `accept` on the original listener to cancel (leaving socket
-    /// unlinking exclusively to the listener thread that created it), then joins the serving
-    /// thread so the open cell reference is guaranteed dropped before deleting the cell.
-    pub fn abort_and_join(&mut self) {
-        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-        {
-            self.cancel.store(true, std::sync::atomic::Ordering::Release);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    /// Waits for the `ServeMemory` serving thread to finish (once the connected VM process has
-    /// exited) so its open cell reference is guaranteed dropped before deleting the cell.
-    pub fn join(&mut self) {
-        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
-/// connects as `served` says (`ServeMemory`, board 14698): held as its writer, then listened for.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-async fn serve_memory_handle(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-    cell_dir: &Path,
-    served: MemoryServed,
-) -> Result<ServedMemory, Errno> {
-    let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline, diff_files } =
-        served;
-    let owner = match tenant {
-        cladefs_core::host_cell::DEFAULT_TENANT => crate::server::default_tenant_on(daemon)?,
-        _ => memory::tenant_on(daemon, tenant).ok_or(Errno::EPERM)?,
-    };
-    let arena = owner.memory_arena().clone();
-    let embedded = crate::embedded::embed_at(daemon, cell_dir, arena).await?;
-    if embedded.open_cell().kind() != Some(local_cell::Kind::Memory) {
-        log::warn!(
-            "cladefsd: ServeMemory refused non-Memory cell {} (kind {:?})",
-            cell_dir.display(),
-            embedded.open_cell().kind()
-        );
-        return Err(Errno::EINVAL);
-    }
-    let diffs = if diff_files.is_empty() {
-        None
-    } else {
-        let target = embedded.clone();
-        cells::blocking(move || crate::memory_backend::open_diff_files(&target, &diff_files))
-            .await?
-    };
-    // Its owner and group alone connect, as to a tenant's socket.
-    let listener = crate::bind_given(&socket, 0o660, uid, gid).map_err(|err| {
-        log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
-        err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
-    })?;
-    let mut limits = crate::memory_backend::Limits::default();
-    if let Some(&configured) = daemon.disk_private_bytes.get() {
-        limits.disk_private_bytes = configured;
-        limits.disk_private_reclaim_on_pressure = configured > 0;
-    }
-    limits.connect = connect_deadline.unwrap_or(limits.connect);
-    limits.persist = persist_deadline.unwrap_or(limits.persist);
-    // It serves until the VM process goes, and says how that went.
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let listening = crate::memory_backend::Listening { listener, socket };
-    let handle = crate::memory_backend::serve_with_diffs_cancellable(
-        listening,
-        owner,
-        embedded,
-        limits,
-        diffs,
-        Some(Arc::clone(&cancel)),
-    );
-    Ok(ServedMemory { cancel, handle: Some(handle) })
-}
-
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-async fn serve_memory(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-    cell_dir: &Path,
-    served: MemoryServed,
-) -> Result<ServeMemoryResponse, Errno> {
-    drop(serve_memory_handle(daemon, tenant, cell_dir, served).await?);
-    Ok(ServeMemoryResponse {})
-}
-
-/// cladefs: no VM's memory is served outside Linux and macOS, nor in the simulation.
-#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
-async fn serve_memory_handle(
-    _: &Arc<Daemon>,
-    _: u64,
-    _: &std::path::Path,
-    _: MemoryServed,
-) -> Result<ServedMemory, Errno> {
-    Err(Errno::ENOTSUP)
-}
-
-/// cladefs: no VM's memory is served outside Linux and macOS, nor in the simulation.
-#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
-async fn serve_memory(
-    _: &Arc<Daemon>,
-    _: u64,
-    _: &std::path::Path,
-    _: MemoryServed,
-) -> Result<ServeMemoryResponse, Errno> {
-    Err(Errno::ENOTSUP)
-}
-
-/// A non-empty host path (used for input image/memory files on import, never cell directories).
-fn input_path(path: String) -> Result<PathBuf, Status> {
-    if path.is_empty() {
-        return Err(status(Errno::EINVAL));
-    }
-    Ok(PathBuf::from(path))
-}
-
-/// Validates a `(tenant, cell)` cell identifier from a control RPC (`cell == 0` -> `EINVAL`).
-fn cell_id(tenant: u64, cell: u64) -> Result<cladefs_core::CellId, Status> {
-    if cell == 0 {
-        return Err(status(Errno::EINVAL));
-    }
-    Ok(cladefs_core::CellId { tenant, id: cell })
-}
-
-/// Best-effort cleanup of a failed staging directory under `daemon`, carrying any pending owned
-/// bucket retirement through to retry instead of erasing the sole local record (review 444 #2816).
-async fn cleanup_staging(daemon: &Arc<Daemon>, staging: PathBuf) {
-    cells::remove_upload_interval(daemon, &staging);
-    cells::cleanup_staged_cell(daemon, &staging).await;
-}
-
-/// The API's calls, served from `daemon`'s cells, its managed disk pool, and its grants.
-struct Control {
-    daemon: Arc<Daemon>,
-    grants: Arc<Grants>,
-}
-
-impl Control {
-    /// Formats `errno` as a gRPC `Status`, preserving the missing bucket number when `ENOENT` came
-    /// from an unrecorded routed bucket (board 14543).
-    async fn status_for_cell(
-        &self,
-        cell: cladefs_core::CellId,
-        err: impl Into<cells::CellError>,
-    ) -> Status {
-        let err = err.into();
-        if err.errno == Errno::ENOENT
-            && let Some(bucket) = self.daemon.bucket.get()
-            && let Err(bucket_cell::Error::NoBucket(number)) = bucket.check_bucket_for(cell).await
-        {
-            return saying(Errno::ENOENT, format!("cell {cell}: no bucket {number} is recorded"));
-        }
-        cell_status(err)
-    }
-
-    /// Returns the daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.
-    fn disk_pool(&self) -> Result<&Arc<crate::disks::DiskPool>, Status> {
-        self.daemon.disk_pool().ok_or_else(|| {
-            saying(
-                Errno::ENOTSUP,
-                "no managed disks configured (configure [[disks]] in TOML)".to_owned(),
-            )
-        })
-    }
-
-    /// Resolves `(tenant, cell)` to its canonical local cell directory across the managed disk
-    /// pool, returning `ENOENT` if no disk on this host holds it.
-    async fn resolve_cell(
-        &self,
-        tenant: u64,
-        cell: u64,
-    ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
-        let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
-        let path = cells::blocking(move || pool.find_cell(id)?.ok_or(Errno::ENOENT))
-            .await
-            .map_err(status)?;
-        Ok((id, path))
-    }
-
-    async fn remove_cell<R>(
-        &self,
-        tenant: u64,
-        cell: u64,
-        drop_only: bool,
-        response: R,
-    ) -> Result<Response<R>, Status> {
-        let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let result = if drop_only {
-            cells::drop_here_result(&self.daemon, cell_dir).await
-        } else {
-            cells::delete_result(&self.daemon, cell_dir).await
-        };
-        if result.local_removed
-            && let Some(pool) = self.daemon.disk_pool()
-        {
-            pool.forget_cell(id);
-        }
-        let done = match result.outcome {
-            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
-            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(cells::CellError::from(Errno::ENOENT))
-            }
-            Err(err) => Err(err),
-        };
-        reply(done)
-    }
-
-    /// Resolves `(tenant, cell)` for migration hand-over / abort, falling back to the ephemeral
-    /// host journal's recorded path when a prior crash already deleted the local cell directory.
-    async fn resolve_migrating_cell(
-        &self,
-        tenant: u64,
-        cell: u64,
-    ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
-        let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
-        let host = Arc::clone(&self.daemon.host);
-        let path = cells::blocking(move || {
-            if let Some(found) = pool.find_cell(id)? {
-                return Ok(found);
-            }
-            if let Ok(ephemeral) = cladefs_core::ephemeral_host::host_on(&host)
-                && let Ok(Some(entry)) = ephemeral.entry(id)
-            {
-                return Ok(entry.path);
-            }
-            Err(Errno::ENOENT)
-        })
-        .await
-        .map_err(status)?;
-        Ok((id, path))
-    }
-}
-
-/// The daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.
-fn disk_pool_of(daemon: &Daemon) -> Result<&Arc<crate::disks::DiskPool>, Status> {
-    daemon.disk_pool().ok_or_else(|| {
-        saying(
-            Errno::ENOTSUP,
-            "no managed disks configured (configure [[disks]] in TOML)".to_owned(),
-        )
-    })
-}
-
-/// Picks a managed disk of `daemon`'s and allocates a fresh staging path inside
-/// `<disk>/cells/<TENANT>`.
-async fn stage_for(
-    daemon: &Daemon,
-    tenant: u64,
-) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
-    let pool = Arc::clone(disk_pool_of(daemon)?);
-    let disk = pool.pick_disk().map_err(status)?;
-    let disk_for_stage = Arc::clone(&disk);
-    let staging =
-        cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))
-            .await
-            .map_err(status)?;
-    Ok((disk, staging))
-}
-
-/// Atomically moves `staging` into `<disk>/cells/<TENANT>/<CELL>`, registering `made` in the
-/// pool and migrating any per-cell upload interval and version source entries. Hands ownership of
-/// `staging` to a daemon-owned detached task before acquiring the destination cell hold so caller
-/// cancellation while awaiting the hold cleans up `staging`, and wraps publication, marker
-/// finalization, and metadata relocation in `finish_to_end` so cancellation cannot release the
-/// hold mid-publication (board 15967, review 515 #3300, review 524 #3371-#3373, review 528 #3400).
-async fn commit_staged(
-    daemon: &Arc<Daemon>,
-    disk: Arc<crate::disks::ManagedDisk>,
-    made: cladefs_core::CellId,
-    staging: PathBuf,
-) -> Result<PathBuf, Status> {
-    let daemon_owned = Arc::clone(daemon);
-    let work = async move {
-        let pool = match disk_pool_of(&daemon_owned) {
-            Ok(pool) => Arc::clone(pool),
-            Err(err) => {
-                cladefs_core::caller::finish_to_end(cleanup_staging(&daemon_owned, staging)).await;
-                return Err(err);
-            }
-        };
-        let expected_final_path = crate::disks::DiskPool::cell_path(&disk, made);
-        let held = match cells::hold(&daemon_owned, &expected_final_path).await {
-            Ok(held) => held,
-            Err(errno) => {
-                cladefs_core::caller::finish_to_end(cleanup_staging(&daemon_owned, staging)).await;
-                return Err(status(errno));
-            }
-        };
-        cladefs_core::caller::finish_to_end(async move {
-            let _held = held;
-            let staging_for_commit = staging.clone();
-            match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
-                .await
-                .map_err(status)?
-            {
-                Ok(final_path) => {
-                    // Clear any `UNMADE` ownership marker carried through staging publication now
-                    // that `final_path` is durably published (review 446 #2820).
-                    let local = Arc::clone(daemon_owned.host.local());
-                    let made_path = final_path.clone();
-                    let finalized = cells::blocking(move || {
-                        local_cell::made_host_on(&local, &made_path).map_err(|err| {
-                            log::warn!(
-                                "cladefsd: finalizing published cell at {}: {err:#}",
-                                made_path.display()
-                            );
-                            Errno::EIO
-                        })
-                    })
-                    .await;
-                    // Relocate upload interval and version source unconditionally once
-                    // `pool.commit_staged` has published `final_path`, even if `made_host_on`'s dir
-                    // sync fails (review 524 #3372).
-                    cells::move_upload_interval(&daemon_owned, &staging, &final_path);
-                    cladefs_core::host_cell::move_version_source_on(
-                        &daemon_owned.host,
-                        made,
-                        &staging,
-                        &final_path,
-                    );
-                    finalized.map_err(status)?;
-                    Ok(final_path)
-                }
-                Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
-                    // The atomic rename already published `final_path` before parent-dir `sync_dir`
-                    // failed: migrate the upload interval override and any recorded version source
-                    // path directly without probing disk again (review 342 #2049, review 344 #2057,
-                    // board 15967).
-                    cells::move_upload_interval(&daemon_owned, &staging, &final_path);
-                    cladefs_core::host_cell::move_version_source_on(
-                        &daemon_owned.host,
-                        made,
-                        &staging,
-                        &final_path,
-                    );
-                    Err(status(errno))
-                }
-                Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
-                    cleanup_staging(&daemon_owned, staging).await;
-                    Err(status(errno))
-                }
-            }
-        })
-        .await
-    };
-    #[cfg(not(madsim))]
-    let detached = cladefs_core::caller::detached_on(daemon.runtime().handle(), work);
-    #[cfg(madsim)]
-    let detached = cladefs_core::caller::detached(work);
-    detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
-}
-
-/// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
-/// bucket's storage format gate is below `STORAGE_DISK_KIND` (3), pointing the operator at
-/// `cladefsctl ratchet <URL>`.
-fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
-    let gated = daemon.host.bucket_host().ratchet().storage();
-    let needed = bucket_cell::layout::STORAGE_DISK_KIND;
-    if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
-            .filter(|u| !u.contains('@') && !u.contains('?'))
-            .unwrap_or_else(|| "URL".to_owned());
-        let message = format!(
-            "bucket storage format gate is {gated}, disk cells require storage version {needed}; \
-             run `cladefsctl ratchet {url}` to raise it"
-        );
-        log::warn!("cladefsd: {what}: {message}");
-        return Err(saying(Errno::ENOTSUP, message));
-    }
-    Ok(())
-}
-
-/// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
-/// `block_device::BlockDevice` cell formatted as ext4 or XFS.
-async fn import_disk(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-    capacity: u64,
-    image: PathBuf,
-    reference: Option<String>,
-    options: cladefs_fs::import::DiskImportOptions,
-) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
-    if options.ephemeral && options.make_version {
-        return Err(status(Errno::EINVAL));
-    }
-    check_disk_storage_gate(daemon, "importing disk cell")?;
-    room_for_a_cell(daemon)?;
-    let (disk, staging) = stage_for(daemon, tenant).await?;
-    let (made, version) = match cells::import_disk(
-        daemon,
-        staging.clone(),
-        capacity,
-        image,
-        reference,
-        tenant,
-        options,
-    )
-    .await
-    {
-        Ok(imported) => imported,
-        Err(err) => {
-            cleanup_staging(daemon, staging).await;
-            return Err(cell_status(err));
-        }
-    };
-    let _final_path = commit_staged(daemon, disk, made, staging).await?;
-    Ok((made, version))
-}
-
-impl Daemon {
-    /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
-    /// managed `F_DISK` `block_device::BlockDevice` cell formatted as `options.fs`.
-    pub async fn import_disk(
-        self: &Arc<Self>,
-        tenant: u64,
-        capacity: u64,
-        image: PathBuf,
-        reference: Option<String>,
-        options: cladefs_fs::import::DiskImportOptions,
-    ) -> anyhow::Result<(cladefs_core::CellId, Option<u64>)> {
-        let daemon = Arc::clone(self);
-        let work =
-            async move { import_disk(&daemon, tenant, capacity, image, reference, options).await };
-        #[cfg(not(madsim))]
-        let detached = cladefs_core::caller::detached_on(self.runtime().handle(), work);
-        #[cfg(madsim)]
-        let detached = cladefs_core::caller::detached(work);
-        detached
-            .await
-            .map_err(|unfinished| anyhow::anyhow!("importing a disk image: {unfinished}"))?
-            .map_err(|status| anyhow::anyhow!("importing a disk image: {}", status.message()))
-    }
-
-    /// Returns the logical capacity (in bytes) of the existing managed cell `cell`: for
-    /// initialized `Kind::Disk` cells, the persisted `BlockDevice` size rather than the CoW-padded
-    /// `OpenCell` quota (`disk_cell_capacity`, board 15947).
-    pub async fn cell_capacity(self: &Arc<Self>, cell: cladefs_core::CellId) -> Result<u64, Errno> {
-        if cell.id == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        cells::logical_capacity(self, cell_dir).await
-    }
-
-    /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
-    /// `tenant` on the daemon's managed disk pool (zero bucket uploads), preserving the exact
-    /// underlying [`Errno`] on failure. Runs in a daemon-owned detached task so dropping the
-    /// caller future at any await point cannot leak the staging directory (review 528 #3400).
-    pub async fn create_ephemeral_memory_cell(
-        self: &Arc<Self>,
-        tenant: u64,
-        capacity: u64,
-    ) -> Result<cladefs_core::CellId, Errno> {
-        let daemon = Arc::clone(self);
-        let work = async move {
-            room_for_a_cell(&daemon).map_err(|s| errno(&s).unwrap_or(Errno::ENOMEM))?;
-            let (disk, staging) =
-                stage_for(&daemon, tenant).await.map_err(|s| errno(&s).unwrap_or(Errno::EIO))?;
-            let made = match cells::create(
-                &daemon,
-                staging.clone(),
-                capacity,
-                cladefs_core::CellId { tenant, id: 0 },
-                (None, Kind::Memory, None, None, true),
-            )
-            .await
-            {
-                Ok(made) => made,
-                Err(err) => {
-                    cladefs_core::caller::finish_to_end(cleanup_staging(&daemon, staging)).await;
-                    return Err(err.errno);
-                }
-            };
-            commit_staged(&daemon, disk, made, staging)
-                .await
-                .map_err(|s| errno(&s).unwrap_or(Errno::EIO))?;
-            Ok(made)
-        };
-        #[cfg(not(madsim))]
-        let detached = cladefs_core::caller::detached_on(self.runtime().handle(), work);
-        #[cfg(madsim)]
-        let detached = cladefs_core::caller::detached(work);
-        detached.await.map_err(|_| Errno::EIO)?
-    }
-
-    /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
-    /// at `socket`, accessible to `(uid, gid)`, returning a [`ServedMemory`] handle that lets the
-    /// caller cancel an unconnected listener or wait for its open cell reference to drop before
-    /// deleting an ephemeral cell.
-    pub async fn serve_memory_cell(
-        self: &Arc<Self>,
-        cell: cladefs_core::CellId,
-        socket: PathBuf,
-        uid: u32,
-        gid: u32,
-    ) -> Result<ServedMemory, Errno> {
-        if cell.id == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        let served = MemoryServed {
-            socket,
-            owner: (Some(uid), Some(gid)),
-            connect_deadline: None,
-            persist_deadline: None,
-            diff_files: Vec::new(),
-        };
-        serve_memory_handle(self, cell.tenant, &cell_dir, served).await
-    }
-
-    /// Deletes the managed cell `cell` from this host (and its bucket if persistent).
-    pub async fn delete_managed_cell(
-        self: &Arc<Self>,
-        cell: cladefs_core::CellId,
-    ) -> Result<(), Errno> {
-        if cell.id == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let pool_find = Arc::clone(&pool);
-        let cell_dir =
-            cells::blocking(move || pool_find.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        let result = cells::delete_result(self, cell_dir).await;
-        if result.local_removed {
-            pool.forget_cell(cell);
-        }
-        match result.outcome {
-            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(()),
-            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(Errno::ENOENT)
-            }
-            Err(err) => Err(err.errno),
-        }
-    }
-}
-
-#[tonic::async_trait]
-impl Cladefsd for Control {
-    async fn create_cell(
-        &self,
-        request: Request<CreateCellRequest>,
-    ) -> Result<Response<CreateCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::create_cell").await;
-        let CreateCellRequest {
-            capacity,
-            token,
-            tenant,
-            cell,
-            kind,
-            fsync,
-            upload_interval_ms,
-            fast_wal,
-            ephemeral,
-        } = request.into_inner();
-        if ephemeral
-            && (cell != 0
-                || token.is_some()
-                || fast_wal.is_some()
-                || fsync != FsyncLevel::Ordered as i32
-                || upload_interval_ms.is_some())
-        {
-            return Err(status(Errno::EINVAL));
-        }
-        let upload_interval =
-            cells::parse_upload_interval_ms(upload_interval_ms).map_err(status)?;
-        room_for_a_cell(&self.daemon)?;
-        let fast_wal = durability_mode(fast_wal, fsync)?;
-        // cladefs: a fast WAL cell needs a configured appendable zonal bucket (doc-29):
-        // refused before anything is made.
-        if fast_wal.is_some_and(|fw| fw.is_some()) {
-            let configured = storage::fast_wal_config(&self.daemon).map_err(status)?;
-            if configured.is_none() {
-                return Err(saying(
-                    Errno::ENOTSUP,
-                    "a fast WAL cell needs the daemon's appendable zonal bucket \
-                     ([fast_wal].bucket)"
-                        .to_owned(),
-                ));
-            }
-        }
-        #[allow(deprecated)]
-        let kind = match CellKind::try_from(kind) {
-            Ok(CellKind::Fxfs) if cell == 0 => {
-                return Err(saying(
-                    Errno::ENOTSUP,
-                    "Fxfs cells have been removed (hotbed question 673); use CELL_KIND_DISK"
-                        .to_owned(),
-                ));
-            }
-            // When taking an existing cell from the bucket (`cell != 0`), callers that omit `kind`
-            // (proto3 default 0) default to `Kind::Disk`.
-            Ok(CellKind::Fxfs) => Kind::Disk,
-            Ok(CellKind::Sqlite) => Kind::Sqlite,
-            Ok(CellKind::Memory) => Kind::Memory,
-            Ok(CellKind::Disk) => {
-                check_disk_storage_gate(&self.daemon, "creating disk cell")?;
-                Kind::Disk
-            }
-            Err(_) => return Err(status(Errno::EINVAL)),
-        };
-        let pool = Arc::clone(self.disk_pool()?);
-        if cell != 0 {
-            let target_id = cladefs_core::CellId { tenant, id: cell };
-            let _reserved = pool.reserve_cell(target_id).map_err(status)?;
-            let pool_find = Arc::clone(&pool);
-            let existing =
-                cells::blocking(move || pool_find.find_cell(target_id)).await.map_err(status)?;
-            if let Some(existing) = existing {
-                // Serialize unmade classification and cleanup with concurrent `DropCell` /
-                // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
-                // (never `store.deleted` or an empty unmarked directory left by a failed final
-                // `rmdir`, review 339 #2022/#2023). If a VM or another operation already holds
-                // `existing` (`EBUSY`), treat it as a live duplicate and return `EEXIST`
-                // (`open_cells_are_their_vms`, review 341 #2027).
-                let _held = match cells::hold_cell_alone(&self.daemon, &existing).await {
-                    Ok(held) => held,
-                    Err(Errno::EBUSY) => return Err(status(Errno::EEXIST)),
-                    Err(errno) => return Err(status(errno)),
-                };
-                let pool_check = Arc::clone(&pool);
-                let host = Arc::clone(&self.daemon.host);
-                let still_exists = cells::blocking(move || {
-                    cells::removed_if_unmade_marked_on(&host, &existing)?;
-                    if cells::entry_exists(&existing)? {
-                        return Ok(true);
-                    }
-                    pool_check.forget_cell(target_id);
-                    Ok(false)
-                })
-                .await
-                .map_err(status)?;
-                if still_exists {
-                    return Err(status(Errno::EEXIST));
-                }
-            }
-            // Stage explicit-ID creation before publishing the canonical `<TENANT>/<CELL>`
-            // directory so a crash mid-creation never leaves an unmarked partial directory that
-            // blocks retries with `EEXIST` (review 341 #2028).
-            let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-            let made = match cells::create(
-                &self.daemon,
-                staging.clone(),
-                capacity,
-                target_id,
-                (token, kind, fast_wal, upload_interval, false),
-            )
-            .await
-            {
-                Ok(made) => made,
-                Err(err) => {
-                    cleanup_staging(&self.daemon, staging).await;
-                    return Err(cell_status(err));
-                }
-            };
-            let _ = commit_staged(&self.daemon, disk, made, staging).await?;
-            return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
-        }
-        if !ephemeral {
-            // cladefs: a new cell, its ID its bucket's allocator's, made in its canonical
-            // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
-            // the bucket path"): the call waits for no bucket at the Ordered level.
-            let disk = pool.pick_disk().map_err(status)?;
-            let (path, minted) =
-                cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
-            let asked = (token, kind, fast_wal, upload_interval);
-            let made =
-                cells::create_minted(&self.daemon, path.clone(), capacity, minted, asked).await;
-            let made = made.map_err(cell_status)?;
-            pool.register_cell(made, path);
-            return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
-        }
-        let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-        let made = match cells::create(
-            &self.daemon,
-            staging.clone(),
-            capacity,
-            cladefs_core::CellId { tenant, id: 0 },
-            (token, kind, fast_wal, upload_interval, ephemeral),
-        )
-        .await
-        {
-            Ok(made) => made,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(cell_status(err));
-            }
-        };
-        let _ = commit_staged(&self.daemon, disk, made, staging).await?;
-        Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }))
-    }
-
-    async fn import_image(
-        &self,
-        request: Request<ImportImageRequest>,
-    ) -> Result<Response<ImportImageResponse>, Status> {
-        let ImportImageRequest {
-            capacity,
-            image,
-            reference,
-            tenant,
-            filesystem,
-            make_version,
-            ephemeral,
-        } = request.into_inner();
-        let image = input_path(image)?;
-        let reference = Some(reference).filter(|reference| !reference.is_empty());
-        let fs = ImportFilesystem::try_from(filesystem).map_err(|_| status(Errno::EINVAL))?;
-        #[allow(deprecated)]
-        let disk_fs = match fs {
-            ImportFilesystem::Fxfs => {
-                return Err(saying(
-                    Errno::ENOTSUP,
-                    "Fxfs image import has been removed (hotbed question 673); specify \
-                     IMPORT_FILESYSTEM_XFS, IMPORT_FILESYSTEM_EXT4, or IMPORT_FILESYSTEM_RAW"
-                        .to_owned(),
-                ));
-            }
-            ImportFilesystem::Ext4 => cladefs_fs::import::DiskFs::Ext4,
-            ImportFilesystem::Xfs => cladefs_fs::import::DiskFs::Xfs,
-            ImportFilesystem::Raw => cladefs_fs::import::DiskFs::Raw,
-        };
-        let options =
-            cladefs_fs::import::DiskImportOptions { fs: disk_fs, make_version, ephemeral };
-        let (made, version) =
-            import_disk(&self.daemon, tenant, capacity, image, reference, options).await?;
-        Ok(Response::new(ImportImageResponse {
-            tenant: made.tenant,
-            cell: made.id,
-            version: version.unwrap_or(0),
-        }))
-    }
-
-    async fn import_memory(
-        &self,
-        request: Request<ImportMemoryRequest>,
-    ) -> Result<Response<ImportMemoryResponse>, Status> {
-        let ImportMemoryRequest { file, tenant, make_version, ephemeral } = request.into_inner();
-        let file = input_path(file)?;
-        if ephemeral && make_version {
-            return Err(status(Errno::EINVAL));
-        }
-        room_for_a_cell(&self.daemon)?;
-        let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-        let (made, version) = match cells::import_memory(
-            &self.daemon,
-            staging.clone(),
-            file,
-            tenant,
-            make_version,
-            ephemeral,
-        )
-        .await
-        {
-            Ok(imported) => imported,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(cell_status(err));
-            }
-        };
-        let _final_path = commit_staged(&self.daemon, disk, made, staging).await?;
-        Ok(Response::new(ImportMemoryResponse {
-            tenant: made.tenant,
-            cell: made.id,
-            version: version.unwrap_or(0),
-        }))
-    }
-
-    async fn fork_cell(
-        &self,
-        request: Request<ForkCellRequest>,
-    ) -> Result<Response<ForkCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::fork_cell").await;
-        #[allow(deprecated)]
-        let ForkCellRequest {
-            version,
-            tenant: of_tenant,
-            cell,
-            ephemeral,
-            target_tenant,
-            persistent,
-            warm,
-        } = request.into_inner();
-        let of = cell_id(of_tenant, cell)?;
-        // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
-        if ephemeral && persistent == Some(true) {
-            return Err(status(Errno::EINVAL));
-        }
-        let is_ephemeral = match persistent {
-            Some(persistent) => !persistent,
-            None => ephemeral,
-        };
-        room_for_a_cell(&self.daemon)?;
-        if version == 0 && is_ephemeral {
-            return Err(status(Errno::EINVAL));
-        }
-        let explicit_tenant = target_tenant.filter(|&t| t != 0);
-        let dest_tenant = explicit_tenant.unwrap_or(of.tenant);
-        let pool = Arc::clone(self.disk_pool()?);
-        if version != 0 && is_ephemeral {
-            let disk = pool.pick_disk().map_err(status)?;
-            let disk_dir = Arc::clone(&disk);
-            let tenant_dir = cells::blocking(move || {
-                crate::disks::DiskPool::ensure_tenant_dir(&disk_dir, dest_tenant)
-            })
-            .await
-            .map_err(status)?;
-            let (forked, final_path) = match cells::fork_ephemeral_of_version_in(
-                &self.daemon,
-                of,
-                version,
-                tenant_dir,
-                explicit_tenant,
-            )
-            .await
-            {
-                Ok(forked) => forked,
-                Err(err) => return Err(self.status_for_cell(of, err).await),
-            };
-            pool.register_cell(forked, final_path);
-            if warm == Some(true) {
-                let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
-            }
-            return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
-        }
-        let (disk, staging) = stage_for(&self.daemon, dest_tenant).await?;
-        let forked = match version {
-            0 => {
-                let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-                cells::fork(&self.daemon, from_path, staging.clone(), explicit_tenant).await
-            }
-            _ => {
-                cells::fork_of_version(&self.daemon, of, version, staging.clone(), explicit_tenant)
-                    .await
-            }
-        };
-        let forked = match forked {
-            Ok(forked) => forked,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(self.status_for_cell(of, err).await);
-            }
-        };
-        let _ = commit_staged(&self.daemon, disk, forked, staging).await?;
-        if warm == Some(true) && version != 0 {
-            let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
-        }
-        Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
-    }
-
-    async fn warm_version(
-        &self,
-        request: Request<WarmVersionRequest>,
-    ) -> Result<Response<WarmVersionResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::warm_version").await;
-        let WarmVersionRequest { tenant: of_tenant, cell, version, target_tenant } =
-            request.into_inner();
-        let of = cell_id(of_tenant, cell)?;
-        if version == 0 {
-            return Err(status(Errno::EINVAL));
-        }
-        let explicit_tenant = target_tenant.filter(|&t| t != 0);
-        let scheduled = match cells::warm_version(&self.daemon, of, version, explicit_tenant).await
-        {
-            Ok(scheduled) => scheduled,
-            Err(err) => return Err(self.status_for_cell(of, err).await),
-        };
-        Ok(Response::new(WarmVersionResponse { scheduled }))
-    }
-
-    async fn migrate_ephemeral_cell(
-        &self,
-        request: Request<MigrateEphemeralCellRequest>,
-    ) -> Result<Response<MigrateEphemeralCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::migrate").await;
-        let MigrateEphemeralCellRequest { peer, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let migration = crate::migration::migrate_on(&self.daemon, cell_dir, peer).await?;
-        Ok(Response::new(MigrateEphemeralCellResponse { migration }))
-    }
-
-    async fn hand_over_ephemeral_cell(
-        &self,
-        request: Request<HandOverEphemeralCellRequest>,
-    ) -> Result<Response<HandOverEphemeralCellResponse>, Status> {
-        let HandOverEphemeralCellRequest { tenant, cell } = request.into_inner();
-        let (id, cell_dir) = self.resolve_migrating_cell(tenant, cell).await?;
-        crate::migration::hand_over_on(&self.daemon, cell_dir).await?;
-        if let Some(pool) = self.daemon.disk_pool() {
-            pool.forget_cell(id);
-        }
-        Ok(Response::new(HandOverEphemeralCellResponse {}))
-    }
-
-    async fn abort_ephemeral_migration(
-        &self,
-        request: Request<AbortEphemeralMigrationRequest>,
-    ) -> Result<Response<AbortEphemeralMigrationResponse>, Status> {
-        let AbortEphemeralMigrationRequest { tenant, cell } = request.into_inner();
-        let (id, cell_dir) = self.resolve_migrating_cell(tenant, cell).await?;
-        let done = crate::migration::abort_on(&self.daemon, cell_dir).await;
-        if let Err(ref err) = done
-            && errno(err) == Some(Errno::EEXIST)
-            && let Some(pool) = self.daemon.disk_pool()
-        {
-            pool.forget_cell(id);
-        }
-        done.map(|()| Response::new(AbortEphemeralMigrationResponse {}))
-    }
-
-    async fn wait_ephemeral_hand_over(
-        &self,
-        request: Request<WaitEphemeralHandOverRequest>,
-    ) -> Result<Response<WaitEphemeralHandOverResponse>, Status> {
-        let WaitEphemeralHandOverRequest { tenant, cell, migration } = request.into_inner();
-        let id = cell_id(tenant, cell)?;
-        let waited = super::migration::wait_hand_over_on(&self.daemon, id, migration).await?;
-        Ok(Response::new(WaitEphemeralHandOverResponse {
-            migration: waited.migration,
-            tenant: waited.cell.tenant,
-            cell: waited.cell.id,
-        }))
-    }
-
-    async fn prepare_ephemeral_promotion(
-        &self,
-        request: Request<PrepareEphemeralPromotionRequest>,
-    ) -> Result<Response<PrepareEphemeralPromotionResponse>, Status> {
-        let PrepareEphemeralPromotionRequest { tenant, cell, token } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let promoted = crate::promote::prepare_on(&self.daemon, cell_dir, token).await?;
-        Ok(Response::new(PrepareEphemeralPromotionResponse {
-            tenant: promoted.tenant,
-            cell: promoted.id,
-        }))
-    }
-
-    async fn promote_ephemeral_cell(
-        &self,
-        request: Request<PromoteEphemeralCellRequest>,
-    ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::promote").await;
-        let PromoteEphemeralCellRequest { tenant, cell, token } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let promoted = crate::promote::promote_on(&self.daemon, cell_dir, token).await?;
-        Ok(Response::new(PromoteEphemeralCellResponse {
-            tenant: promoted.cell.tenant,
-            cell: promoted.cell.id,
-            segments_uploaded: promoted.segments_uploaded,
-            extents_uploaded: promoted.extents_uploaded,
-            bytes_uploaded: promoted.bytes_uploaded,
-        }))
-    }
-
-    async fn abort_ephemeral_promotion(
-        &self,
-        request: Request<AbortEphemeralPromotionRequest>,
-    ) -> Result<Response<AbortEphemeralPromotionResponse>, Status> {
-        let AbortEphemeralPromotionRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        crate::promote::abort_on(&self.daemon, cell_dir).await?;
-        Ok(Response::new(AbortEphemeralPromotionResponse {}))
-    }
-
-    async fn mount_disk(
-        &self,
-        request: Request<MountDiskRequest>,
-    ) -> Result<Response<MountDiskResponse>, Status> {
-        let MountDiskRequest { tenant, cell, version } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        // Version 0, none, refused there (`EINVAL`), as UnmountDisk's.
-        let mounted = match crate::mounted::mount(&self.daemon, (of, version)).await {
-            Ok(mounted) => mounted,
-            Err(err) => return Err(self.status_for_cell(of, err).await),
-        };
-        Ok(Response::new(MountDiskResponse {
-            device: mounted.device.to_string_lossy().into_owned(),
-            size: mounted.size,
-        }))
-    }
-
-    async fn unmount_disk(
-        &self,
-        request: Request<UnmountDiskRequest>,
-    ) -> Result<Response<UnmountDiskResponse>, Status> {
-        let UnmountDiskRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        crate::mounted::unmount(&self.daemon, (of, version), force).await.map_err(status)?;
-        Ok(Response::new(UnmountDiskResponse {}))
-    }
-
-    async fn list_mounted_disks(
-        &self,
-        _: Request<ListMountedDisksRequest>,
-    ) -> Result<Response<ListMountedDisksResponse>, Status> {
-        let disks = crate::mounted::list(&self.daemon).into_iter().map(|mounted| MountedDisk {
-            tenant: mounted.key.0.tenant,
-            cell: mounted.key.0.id,
-            version: mounted.key.1,
-            device: mounted.device.to_string_lossy().into_owned(),
-            size: mounted.size,
-            reads: mounted.reads,
-            bytes_read: mounted.bytes_read,
-            errors: mounted.errors,
-        });
-        Ok(Response::new(ListMountedDisksResponse { disks: disks.collect() }))
-    }
-
-    async fn serve9p(
-        &self,
-        request: Request<Serve9pRequest>,
-    ) -> Result<Response<Serve9pResponse>, Status> {
-        let Serve9pRequest { tenant, cell, version, read_only, listen_addr } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        let listen = (!listen_addr.is_empty()).then_some(listen_addr);
-        let exported = match crate::export::serve(
-            &self.daemon,
-            (of, version, crate::export::Protocol::NineP),
-            read_only,
-            listen,
-        )
-        .await
-        {
-            Ok(exported) => exported,
-            Err(err) => return Err(self.status_for_cell(of, err).await),
-        };
-        Ok(Response::new(Serve9pResponse {
-            address: exported.address,
-            read_only: exported.read_only,
-            tls: exported.tls,
-        }))
-    }
-
-    async fn stop9p(
-        &self,
-        request: Request<Stop9pRequest>,
-    ) -> Result<Response<Stop9pResponse>, Status> {
-        let Stop9pRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        crate::export::stop(&self.daemon, (of, version, crate::export::Protocol::NineP), force)
-            .await
-            .map_err(status)?;
-        Ok(Response::new(Stop9pResponse {}))
-    }
-
-    async fn list9p_exports(
-        &self,
-        _: Request<List9pExportsRequest>,
-    ) -> Result<Response<List9pExportsResponse>, Status> {
-        let exports = crate::export::list(&self.daemon, crate::export::Protocol::NineP)
-            .into_iter()
-            .map(|e| Export9p {
-                tenant: e.key.0.tenant,
-                cell: e.key.0.id,
-                version: e.key.1,
-                address: e.address,
-                read_only: e.read_only,
-                tls: e.tls,
-                connections: e.connections,
-                bytes_sent: e.bytes_sent,
-                bytes_received: e.bytes_received,
-                errors: e.errors,
-            });
-        Ok(Response::new(List9pExportsResponse { exports: exports.collect() }))
-    }
-
-    async fn serve_nfs(
-        &self,
-        request: Request<ServeNfsRequest>,
-    ) -> Result<Response<ServeNfsResponse>, Status> {
-        let ServeNfsRequest { tenant, cell, version, read_only, listen_addr } =
-            request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        let listen = (!listen_addr.is_empty()).then_some(listen_addr);
-        let exported = match crate::export::serve(
-            &self.daemon,
-            (of, version, crate::export::Protocol::Nfs4),
-            read_only,
-            listen,
-        )
-        .await
-        {
-            Ok(exported) => exported,
-            Err(err) => return Err(self.status_for_cell(of, err).await),
-        };
-        Ok(Response::new(ServeNfsResponse {
-            address: exported.address,
-            read_only: exported.read_only,
-            tls: exported.tls,
-        }))
-    }
-
-    async fn stop_nfs(
-        &self,
-        request: Request<StopNfsRequest>,
-    ) -> Result<Response<StopNfsResponse>, Status> {
-        let StopNfsRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        crate::export::stop(&self.daemon, (of, version, crate::export::Protocol::Nfs4), force)
-            .await
-            .map_err(status)?;
-        Ok(Response::new(StopNfsResponse {}))
-    }
-
-    async fn list_nfs_exports(
-        &self,
-        _: Request<ListNfsExportsRequest>,
-    ) -> Result<Response<ListNfsExportsResponse>, Status> {
-        let exports = crate::export::list(&self.daemon, crate::export::Protocol::Nfs4)
-            .into_iter()
-            .map(|e| ExportNfs {
-                tenant: e.key.0.tenant,
-                cell: e.key.0.id,
-                version: e.key.1,
-                address: e.address,
-                read_only: e.read_only,
-                tls: e.tls,
-                connections: e.connections,
-                bytes_sent: e.bytes_sent,
-                bytes_received: e.bytes_received,
-                errors: e.errors,
-            });
-        Ok(Response::new(ListNfsExportsResponse { exports: exports.collect() }))
-    }
-
-    async fn decommission_host(
-        &self,
-        request: Request<DecommissionHostRequest>,
-    ) -> Result<Response<DecommissionHostResponse>, Status> {
-        let DecommissionHostRequest { incarnation, most } = request.into_inner();
-        let most = match most {
-            0 => DECOMMISSION_MOST,
-            most => usize::try_from(most).unwrap_or(usize::MAX),
-        };
-        let said = base32_id::Short(incarnation);
-        let decommissioned = async {
-            // cladefs: an incarnation no host makes (each makes an odd one, `ephemeral_host`), or
-            // this daemon's own, whose live cells' references it would retire (board 8519): a
-            // mistyped ID, refused before anything is written. Its directory not opened (ENOTSUP),
-            // the daemon has no incarnation to be.
-            let own = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
-                .is_ok_and(|host| host.incarnation() == incarnation);
-            if incarnation % 2 == 0 || own {
-                log::warn!(
-                    "cladefsd: decommissioning host {said}: refused, no host's to decommission"
-                );
-                return Err(status(Errno::EINVAL));
-            }
-            let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-            let what = format!("decommissioning host {said}");
-            let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?
-                .map_err(|err| bucket_status(&what, err))?;
-            let decommissioning =
-                bucket_cell::lifecycle::decommission(&*bucket, &buckets, incarnation, most);
-            let done = decommissioning.await.map_err(|err| bucket_status(&what, err))?;
-            let bucket_cell::lifecycle::Decommissioned { retired, left } = done;
-            let auth = bucket_cell::events::authority(&bucket)
-                .await
-                .map_err(|err| bucket_status(&what, err))?;
-            bucket_cell::events::publish(
-                &*auth,
-                bucket_cell::events::Publish::HostDecommissioned(incarnation),
-            )
-            .await
-            .map_err(|err| bucket_status(&what, err))?;
-            match retired + left {
-                0 => log::warn!("cladefsd: decommissioning host {said}: no references of its"),
-                _ => log::info!(
-                    "cladefsd: decommissioning host {said}: retired {retired}, left {left}"
-                ),
-            }
-            Ok::<_, Status>(DecommissionHostResponse { retired: retired as u64, left: left as u64 })
-        };
-        decommissioned.await.map(Response::new)
-    }
-
-    async fn list_ephemeral_hosts(
-        &self,
-        _: Request<ListEphemeralHostsRequest>,
-    ) -> Result<Response<ListEphemeralHostsResponse>, Status> {
-        let listed = async {
-            let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-            let what = "listing the ephemeral cells' hosts";
-            let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?
-                .map_err(|err| bucket_status(what, err))?;
-            let hosts = cladefs_core::caller::until_gone(bucket_cell::lifecycle::ephemeral_hosts(
-                &*bucket, &buckets,
-            ))
-            .await
-            .ok_or_else(|| status(Errno::ECONNABORTED))?;
-            let hosts = hosts.map_err(|refused| bucket_status(what, refused.into()))?;
-            let hosts = hosts.into_iter().map(|(incarnation, host)| EphemeralHost {
-                incarnation,
-                references: host.references as u64,
-                decommissioned: host.decommissioned,
-            });
-            Ok::<_, Status>(ListEphemeralHostsResponse { hosts: hosts.collect() })
-        };
-        let listed = listed.await?;
-        bounded("ListEphemeralHosts", listed, "decommission hosts gone for good")
-    }
-
-    async fn serve_memory(
-        &self,
-        request: Request<ServeMemoryRequest>,
-    ) -> Result<Response<ServeMemoryResponse>, Status> {
-        let ServeMemoryRequest {
-            tenant,
-            cell,
-            socket,
-            persist_deadline_ms,
-            uid,
-            gid,
-            connect_deadline_ms,
-            diff_files,
-        } = request.into_inner();
-        let socket = input_path(socket)?;
-        let diff_files: Vec<PathBuf> =
-            diff_files.into_iter().map(input_path).collect::<Result<_, _>>()?;
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let millis = |ms: u64| Some(ms).filter(|&ms| ms > 0).map(std::time::Duration::from_millis);
-        let served = MemoryServed {
-            socket,
-            owner: (uid, gid),
-            connect_deadline: millis(connect_deadline_ms),
-            persist_deadline: millis(persist_deadline_ms),
-            diff_files,
-        };
-        reply(serve_memory(&self.daemon, tenant, &cell_dir, served).await)
-    }
-
-    async fn delete_cell(
-        &self,
-        request: Request<DeleteCellRequest>,
-    ) -> Result<Response<DeleteCellResponse>, Status> {
-        let DeleteCellRequest { tenant, cell } = request.into_inner();
-        self.remove_cell(tenant, cell, false, DeleteCellResponse {}).await
-    }
-
-    async fn drop_cell(
-        &self,
-        request: Request<DropCellRequest>,
-    ) -> Result<Response<DropCellResponse>, Status> {
-        let DropCellRequest { tenant, cell } = request.into_inner();
-        self.remove_cell(tenant, cell, true, DropCellResponse {}).await
-    }
-
-    async fn resize_cell(
-        &self,
-        request: Request<ResizeCellRequest>,
-    ) -> Result<Response<ResizeCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::resize_cell").await;
-        let ResizeCellRequest { capacity, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(cells::resize(&self.daemon, cell_dir, capacity).await.map(|()| ResizeCellResponse {}))
-    }
-
-    async fn place_cell(
-        &self,
-        request: Request<PlaceCellRequest>,
-    ) -> Result<Response<PlaceCellResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::place_cell").await;
-        let PlaceCellRequest { token, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(cells::place(&self.daemon, cell_dir, token).await.map(|()| PlaceCellResponse {}))
-    }
-
-    async fn make_public(
-        &self,
-        request: Request<MakePublicRequest>,
-    ) -> Result<Response<MakePublicResponse>, Status> {
-        let MakePublicRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(cells::make_public(&self.daemon, cell_dir).await.map(|()| MakePublicResponse {}))
-    }
-
-    async fn make_version(
-        &self,
-        request: Request<MakeVersionRequest>,
-    ) -> Result<Response<MakeVersionResponse>, Status> {
-        let MakeVersionRequest { keep_last, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let keep_last = Some(keep_last).filter(|&keep| keep > 0);
-        let made = cells::make_version(&self.daemon, cell_dir, keep_last).await;
-        reply(made.map(|version| MakeVersionResponse { version }))
-    }
-
-    async fn list_versions(
-        &self,
-        request: Request<ListVersionsRequest>,
-    ) -> Result<Response<ListVersionsResponse>, Status> {
-        let ListVersionsRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let versions = cells::versions(&self.daemon, cell_dir).await.map_err(status)?;
-        let listed = ListVersionsResponse {
-            versions: (versions.into_iter())
-                .map(|cladefs_core::VersionInfo { id, uploaded, shared }| Version {
-                    id,
-                    uploaded,
-                    shared,
-                })
-                .collect(),
-        };
-        bounded("ListVersions", listed, "drop versions (DropVersions)")
-    }
-
-    async fn drop_versions(
-        &self,
-        request: Request<DropVersionsRequest>,
-    ) -> Result<Response<DropVersionsResponse>, Status> {
-        let DropVersionsRequest { versions, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let dropped =
-            cells::drop_versions(&self.daemon, cell_dir, versions.into_iter().collect()).await;
-        reply(dropped.map(|()| DropVersionsResponse {}))
-    }
-
-    async fn share_version(
-        &self,
-        request: Request<ShareVersionRequest>,
-    ) -> Result<Response<ShareVersionResponse>, Status> {
-        let ShareVersionRequest { version, shared, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let shared = cells::share_version(&self.daemon, cell_dir, version, shared).await;
-        reply(shared.map(|()| ShareVersionResponse {}))
-    }
-
-    async fn sync_cell(
-        &self,
-        request: Request<SyncCellRequest>,
-    ) -> Result<Response<SyncCellResponse>, Status> {
-        let SyncCellRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(cells::sync(&self.daemon, cell_dir).await.map(|()| SyncCellResponse {}))
-    }
-
-    async fn stat_cell(
-        &self,
-        request: Request<StatCellRequest>,
-    ) -> Result<Response<StatCellResponse>, Status> {
-        let StatCellRequest { tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        reply(cells::stat(&self.daemon, cell_dir).await.map(stat_response))
-    }
-
-    async fn list_cells(
-        &self,
-        _request: Request<ListCellsRequest>,
-    ) -> Result<Response<ListCellsResponse>, Status> {
-        let pool = self.daemon.disk_pool();
-        let cells = cells::list(&self.daemon).map_err(status)?.into_iter().map(|(path, state)| {
-            let disk_id = pool.and_then(|pool| pool.disk_id_for_path(&path)).unwrap_or_default();
-            ListedCell {
-                tenant: state.cell.tenant,
-                cell: state.cell.id,
-                disk_id,
-                stat: Some(stat_response(state)),
-            }
-        });
-        let listed = ListCellsResponse { stores: cells.collect() };
-        bounded("ListCells", listed, "StatCell each cell instead")
-    }
-
-    async fn get_counters(
-        &self,
-        _request: Request<GetCountersRequest>,
-    ) -> Result<Response<GetCountersResponse>, Status> {
-        let cladefs_core::stats::Stats {
-            maps,
-            map_ns,
-            faults,
-            fault_ns,
-            page_ins,
-            page_in_bytes,
-            fetched_bytes,
-            reads,
-            read_bytes,
-            read_stored_bytes,
-            prefetches,
-            unpacks,
-            // The VM processes' changes to their windows, as they told the daemon, which its
-            // stats file and metrics report: not the API.
-            stage_ops: _,
-            stage_ns: _,
-            commits,
-            commit_ns,
-            commit_store_ns,
-            commit_wait_ns,
-            segment_closes,
-            segment_close_ns,
-            // cladefs: the maps the daemon sent the VM processes' windows, which its stats file and
-            // metrics report: not the API (TASK-108.1).
-            stage_maps: _,
-            stage_map_bytes: _,
-            // And the VM processes' changes that took access away, as they told it (TASK-91.16).
-            stage_overwrites: _,
-            stage_leave_outs: _,
-            // And the extent cache's trims (TASK-109.2).
-            cache_trims: _,
-            cache_trim_ns: _,
-            // And the faults by kind (TASK-111.1).
-            fault_refusals: _,
-            fault_waits: _,
-            // And the windows' runs of pages (TASK-131.1).
-            stage_segments: _,
-            // And the runs of private pages they made (TASK-164.10).
-            stage_private_runs: _,
-            stage_private_pages: _,
-            stage_private_ns: _,
-            vm_private_requests: _,
-            vm_private_request_ns: _,
-            // How well forks' boots were predicted, and what of it was read into memory ahead of
-            // them, which its stats file and metrics report.
-            predicted_read: _,
-            predicted_unread: _,
-            read_unpredicted: _,
-            prefetch_page_ins: _,
-        } = cladefs_core::stats::stats();
-        use bucket_cell::object_bucket::{Request, Upload};
-        let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?.stats();
-        let object_storage = Some(ObjectStorageStats {
-            requests: (Request::ALL.into_iter())
-                .map(|request| (request.name().to_owned(), bucket.requests(request)))
-                .collect(),
-            uploaded_bytes: (Upload::ALL.into_iter())
-                .map(|upload| (upload.name().to_owned(), bucket.uploaded(upload)))
-                .collect(),
-            downloaded_bytes: bucket.downloaded,
-            failures: (Request::ALL.into_iter())
-                .map(|request| (request.name().to_owned(), bucket.failures(request)))
-                .collect(),
-        });
-        Ok(Response::new(GetCountersResponse {
-            maps,
-            map_ns,
-            faults,
-            fault_ns,
-            page_ins,
-            page_in_bytes,
-            fetched_bytes,
-            reads,
-            read_bytes,
-            read_stored_bytes,
-            prefetches,
-            unpacks,
-            object_storage,
-            commits,
-            commit_ns,
-            commit_store_ns,
-            commit_wait_ns,
-            segment_closes,
-            segment_close_ns,
-        }))
-    }
-
-    async fn get_stats(
-        &self,
-        request: Request<GetStatsRequest>,
-    ) -> Result<Response<GetStatsResponse>, Status> {
-        let GetStatsRequest { wait_ms, leave_out_histograms, leave_out_guests, leave_out_vms } =
-            request.into_inner();
-        let wait = match wait_ms {
-            0 => crate::stats::WAIT,
-            ms => std::time::Duration::from_millis(ms.into()),
-        };
-        let stats = crate::stats::take_on(&self.daemon, wait, !leave_out_vms).await;
-        let answer =
-            stats_response(&self.daemon.host, stats, (leave_out_histograms, leave_out_guests));
-        let smaller = match (leave_out_histograms, leave_out_guests, leave_out_vms) {
-            (false, false, _) => "leave out the guests' histograms (leave_out_histograms)",
-            (true, false, _) => "leave out the guests' stats (leave_out_guests)",
-            (_, true, _) => "leave out the VM processes (leave_out_vms)",
-        };
-        bounded("GetStats", answer, smaller)
-    }
-
-    async fn grant(
-        &self,
-        request: Request<GrantRequest>,
-    ) -> Result<Response<GrantResponse>, Status> {
-        let GrantRequest { tenant, uid, gid } = request.into_inner();
-        let pool = Arc::clone(self.disk_pool()?);
-        let grants = self.grants.clone();
-        let granted = cells::blocking(move || {
-            let all_dirs = pool.ensure_tenant_dirs(tenant)?;
-            let socket = grants.grant_many(tenant, &all_dirs, (uid, gid))?;
-            let socket = socket.into_os_string().into_string().map_err(|_| Errno::EINVAL)?;
-            Ok(GrantResponse { socket })
-        });
-        reply(granted.await)
-    }
-
-    async fn revoke(
-        &self,
-        request: Request<RevokeRequest>,
-    ) -> Result<Response<RevokeResponse>, Status> {
-        let tenant = request.into_inner().tenant;
-        let grants = self.grants.clone();
-        reply(cells::blocking(move || grants.revoke(tenant).map(|()| RevokeResponse {})).await)
-    }
-
-    async fn set_memory_limit(
-        &self,
-        request: Request<SetMemoryLimitRequest>,
-    ) -> Result<Response<SetMemoryLimitResponse>, Status> {
-        let SetMemoryLimitRequest { tenant, bytes } = request.into_inner();
-        reply(memory::set_limit_on(&self.daemon, tenant, bytes).map(|()| SetMemoryLimitResponse {}))
-    }
-
-    async fn set_memory_weight(
-        &self,
-        request: Request<SetMemoryWeightRequest>,
-    ) -> Result<Response<SetMemoryWeightResponse>, Status> {
-        let SetMemoryWeightRequest { tenant, weight } = request.into_inner();
-        reply(
-            memory::set_weight_on(&self.daemon, tenant, weight)
-                .map(|()| SetMemoryWeightResponse {}),
-        )
-    }
-
-    async fn set_tenant_in_flight(
-        &self,
-        request: Request<SetTenantInFlightRequest>,
-    ) -> Result<Response<SetTenantInFlightResponse>, Status> {
-        let SetTenantInFlightRequest { tenant, bytes } = request.into_inner();
-        reply(
-            memory::set_in_flight_on(&self.daemon, tenant, bytes)
-                .map(|()| SetTenantInFlightResponse {}),
-        )
-    }
-
-    async fn shrink_memory(
-        &self,
-        request: Request<ShrinkMemoryRequest>,
-    ) -> Result<Response<ShrinkMemoryResponse>, Status> {
-        bucket_cell::buggify::maybe_yield("control::shrink_memory").await;
-        let ShrinkMemoryRequest { tenant, target_bytes } = request.into_inner();
-        // cladefs: on the call's task: its evictions' passes are synchronous, and it waits for the
-        // pages they evict holding no thread (board 2946).
-        let shrunk = memory::shrink_on(&self.daemon, tenant, target_bytes).await;
-        reply(shrunk.map(|bytes| ShrinkMemoryResponse { bytes }))
-    }
-
-    async fn set_disk_limit(
-        &self,
-        request: Request<SetDiskLimitRequest>,
-    ) -> Result<Response<SetDiskLimitResponse>, Status> {
-        let SetDiskLimitRequest { tenant, bytes } = request.into_inner();
-        reply(disk::set_limit_on(&self.daemon, tenant, bytes).map(|()| SetDiskLimitResponse {}))
-    }
-
-    async fn get_tenant_disk(
-        &self,
-        request: Request<GetTenantDiskRequest>,
-    ) -> Result<Response<GetTenantDiskResponse>, Status> {
-        let tenant = request.into_inner().tenant;
-        let response = |disk::Counted { bytes, limit, reserved }| GetTenantDiskResponse {
-            bytes,
-            limit_bytes: limit,
-            reserved_bytes: reserved,
-        };
-        reply(disk::count_on(&self.daemon, tenant).map(response))
-    }
-
-    async fn set_disk_weight(
-        &self,
-        request: Request<SetDiskWeightRequest>,
-    ) -> Result<Response<SetDiskWeightResponse>, Status> {
-        let SetDiskWeightRequest { tenant, weight } = request.into_inner();
-        reply(disk::set_weight_on(&self.daemon, tenant, weight).map(|()| SetDiskWeightResponse {}))
-    }
-
-    async fn set_scoped_peers(
-        &self,
-        request: Request<SetScopedPeersRequest>,
-    ) -> Result<Response<SetPeersResponse>, Status> {
-        let _update = self.daemon.peers_update.lock().await;
-        let SetScopedPeersRequest { peers } = request.into_inner();
-        let resolved = match crate::peers::resolve_scoped_peers(&self.daemon, peers) {
-            Ok(resolved) => resolved,
-            Err(errno) => return reply(Err(errno)),
-        };
-        reply(crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}))
-    }
-
-    async fn set_peers(
-        &self,
-        request: Request<SetPeersRequest>,
-    ) -> Result<Response<SetPeersResponse>, Status> {
-        let _update = self.daemon.peers_update.lock().await;
-        #[allow(deprecated)]
-        let SetPeersRequest { addresses, peers, scoped } = request.into_inner();
-        let (resolved, publish_events) =
-            match crate::peers::resolve_set_peers(&self.daemon, addresses, peers, scoped) {
-                Ok(resolved) => resolved,
-                Err(errno) => return reply(Err(errno)),
-            };
-        if !publish_events {
-            return reply(
-                crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}),
-            );
-        }
-        // Refuse legacy flat `SetPeers` on a daemon already switched to scoped governance before
-        // touching the bucket-global `events` log (review 517 finding 3315).
-        if crate::peers::is_scoped_governed(&self.daemon) {
-            return Err(Status::failed_precondition(
-                "this daemon's peer list is governed by SetScopedPeers; use SetScopedPeers instead",
-            ));
-        }
-        // cladefs: thin v1 gRPC shim over global `events` (board 11711): for unscoped single-site
-        // daemons, publish `PeersUpdated` so other unscoped daemons sharing the bucket converge
-        // without fan-out, then apply locally.
-        let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let authority =
-            cladefs_core::caller::until_gone(bucket_cell::events::resolve_authority(&bucket))
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?;
-        let published = match authority {
-            Ok((auth, number)) => bucket_cell::events::publish(
-                &*auth,
-                bucket_cell::events::Publish::PeersUpdated {
-                    bucket: number,
-                    addresses: resolved.clone(),
-                },
-            )
-            .await
-            .map(|log| (number, log)),
-            Err(err) => Err(err),
-        };
-        let (number, log) = match published {
-            Ok(published) => published,
-            Err(err) => {
-                let failure = local_cell::upload::Failure::Bucket(err);
-                let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-                log::error!("cladefsd: publishing SetPeers to events: {failure}");
-                return Err(saying(errno, format!("publishing SetPeers to events: {failure}")));
-            }
-        };
-        let generation = log.peers_for(number).map_or(0, |peers| peers.generation);
-        match crate::peers::set_generation_on(&self.daemon, number, generation, resolved) {
-            Ok(crate::peers::ApplyGeneration::Scoped) => Err(Status::failed_precondition(
-                "this daemon's peer list switched to SetScopedPeers concurrently; use SetScopedPeers instead",
-            )),
-            Ok(crate::peers::ApplyGeneration::Applied | crate::peers::ApplyGeneration::Stale) => {
-                Ok(Response::new(SetPeersResponse {}))
-            }
-            Err(errno) => reply(Err(errno)),
-        }
-    }
-
-    async fn shred_cell(
-        &self,
-        request: Request<ShredCellRequest>,
-    ) -> Result<Response<ShredCellResponse>, Status> {
-        let ShredCellRequest { tenant, cell } = request.into_inner();
-        let cell = cladefs_core::CellId { tenant, id: cell };
-        let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let shredded = cladefs_core::bucket::shred_cell_on(&self.daemon.host, &bucket, cell)
-            .await
-            .map_err(|err| {
-                let failure = local_cell::upload::Failure::Bucket(err);
-                let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-                log::error!("cladefsd: shredding cell {cell}: {failure}");
-                saying(errno, format!("shredding cell {cell}: {failure}"))
-            })?;
-        let (removed, forgotten) = shredded;
-        let keks_removed = u32::try_from(removed).unwrap_or(u32::MAX);
-        Ok(Response::new(ShredCellResponse {
-            keks_removed,
-            forgotten: Some(forgotten_of(forgotten)),
-        }))
-    }
-
-    async fn forget_tenant_keys(
-        &self,
-        request: Request<ForgetTenantKeysRequest>,
-    ) -> Result<Response<ForgetTenantKeysResponse>, Status> {
-        let ForgetTenantKeysRequest { tenant, why } = request.into_inner();
-        let why = match why.is_empty() {
-            true => {
-                format!("tenant {tenant}: its KEK is revoked or destroyed, the control API says")
-            }
-            false => why,
-        };
-        let scope = bucket_cell::keys::Scope::Tenant(tenant);
-        let host = Arc::clone(&self.daemon.host);
-        let forgotten =
-            cells::blocking(move || Ok(cladefs_core::bucket::forget_on(&host, scope, &why))).await;
-        reply(
-            forgotten.map(|forgotten| ForgetTenantKeysResponse {
-                forgotten: Some(forgotten_of(forgotten)),
-            }),
-        )
-    }
-
-    async fn shred_tenant(
-        &self,
-        request: Request<ShredTenantRequest>,
-    ) -> Result<Response<ShredTenantResponse>, Status> {
-        use cladefs_core::bucket::ShredError;
-        let ShredTenantRequest { tenant } = request.into_inner();
-        let (destroyed, forgotten) =
-            cladefs_core::bucket::shred_tenant_on(&self.daemon.host, tenant).await.map_err(
-                |err| {
-                    let errno = match &err {
-                        ShredError::InvalidTenant(_) => Errno::EINVAL,
-                        ShredError::Unsupported(_) => Errno::ENOTSUP,
-                        ShredError::Failed(_) => Errno::EIO,
-                    };
-                    log::error!("cladefsd: shredding tenant {tenant}: {err}");
-                    saying(errno, err.to_string())
-                },
-            )?;
-        let shredded_now = destroyed == bucket_cell::bucket_kms::Destroyed::Now;
-        Ok(Response::new(ShredTenantResponse {
-            shredded_now,
-            forgotten: Some(forgotten_of(forgotten)),
-        }))
-    }
-
-    async fn reload_kms(
-        &self,
-        request: Request<ReloadKmsRequest>,
-    ) -> Result<Response<ReloadKmsResponse>, Status> {
-        use bucket_cell::bucket_kms::Unreloaded;
-        let ReloadKmsRequest {} = request.into_inner();
-        let reloaded =
-            cladefs_core::bucket::reload_kms_on(&self.daemon.host).await.map_err(|refused| {
-                let errno = match &refused {
-                    Unreloaded::Malformed(_) => Errno::EINVAL,
-                    Unreloaded::InUse(_) => Errno::EBUSY,
-                    Unreloaded::Unreached(_) => Errno::EIO,
-                    Unreloaded::Unsupported(_) => Errno::ENOTSUP,
-                };
-                log::error!("cladefsd: reloading the KMS: {refused}");
-                saying(errno, format!("reloading the KMS: {refused}"))
-            })?;
-        let ids = |ids: Vec<extent_keys::kms::master::MasterKeyId>| {
-            ids.iter().map(ToString::to_string).collect()
-        };
-        let master_keys = (reloaded.master_keys.into_iter())
-            .map(|changed| MasterKeysReloaded {
-                bucket: changed.bucket.into(),
-                added: ids(changed.added),
-                removed: ids(changed.removed),
-            })
-            .collect();
-        Ok(Response::new(ReloadKmsResponse { renamed: reloaded.renamed, master_keys }))
-    }
-
-    async fn list_disks(
-        &self,
-        _request: Request<ListDisksRequest>,
-    ) -> Result<Response<ListDisksResponse>, Status> {
-        use bucket_cell::host_disk::{DiskHealthState, DiskPlacement};
-        let pool = Arc::clone(self.disk_pool()?);
-        let disks = cells::blocking(move || {
-            let mut out = Vec::with_capacity(pool.disks().len() + pool.degraded().len());
-            for disk in pool.disks() {
-                let hd = &disk.host_disk;
-                let device = hd.dev().map_or_else(String::new, |dev| {
-                    format!(
-                        "{}:{}",
-                        libc::major(dev as libc::dev_t),
-                        libc::minor(dev as libc::dev_t)
-                    )
-                });
-                // Sample failure on an offline/broken disk reports 0 size/free without failing the
-                // whole ListDisks RPC.
-                let (size_bytes, free_bytes) =
-                    hd.sample().map_or((0, 0), |sample| (sample.size, sample.free));
-                let state = match hd.health() {
-                    DiskHealthState::Online => DiskHealthMode::DiskHealthOnline,
-                    DiskHealthState::Suspect => DiskHealthMode::DiskHealthSuspect,
-                    DiskHealthState::Offline => DiskHealthMode::DiskHealthOffline,
-                    DiskHealthState::Returning => DiskHealthMode::DiskHealthReturning,
-                } as i32;
-                let placement = match disk.placement() {
-                    DiskPlacement::ReadWrite => DiskPlacementMode::DiskPlacementReadWrite,
-                    DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
-                    DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
-                } as i32;
-                out.push(DiskInfo {
-                    id: disk.id.clone(),
-                    device,
-                    state,
-                    placement,
-                    size_bytes,
-                    free_bytes,
-                    cap_bytes: disk.cap().unwrap_or(0),
-                    headroom_bytes: hd.headroom(),
-                    allowance_bytes: hd.allowance(),
-                    cells_bytes: hd.cells.bytes(),
-                    reserved_bytes: hd.cells.reserved() + hd.cells.pledged(),
-                    cache_bytes: hd.cache.get(),
-                    cache_cap_bytes: disk.cache_cap().unwrap_or(0),
-                    spare_bytes: disk.spare(),
-                    under_pressure: hd.under_pressure(),
-                    dirty_budget_bytes: disk.dirty_budget().unwrap_or(0),
-                });
-            }
-            for degraded in pool.degraded() {
-                let placement = match degraded.policy.placement {
-                    DiskPlacement::ReadWrite => DiskPlacementMode::DiskPlacementReadWrite,
-                    DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
-                    DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
-                } as i32;
-                out.push(DiskInfo {
-                    id: degraded.id.clone(),
-                    device: String::new(),
-                    state: DiskHealthMode::DiskHealthOffline as i32,
-                    placement,
-                    size_bytes: 0,
-                    free_bytes: 0,
-                    cap_bytes: degraded.policy.cap.unwrap_or(0),
-                    headroom_bytes: 0,
-                    allowance_bytes: 0,
-                    cells_bytes: 0,
-                    reserved_bytes: 0,
-                    cache_bytes: 0,
-                    cache_cap_bytes: degraded.policy.cache_cap.unwrap_or(0),
-                    spare_bytes: 0,
-                    under_pressure: false,
-                    dirty_budget_bytes: degraded.policy.dirty_budget.unwrap_or(0),
-                });
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(status)?;
-        bounded("ListDisks", ListDisksResponse { disks }, "fewer managed disks")
-    }
-
-    async fn set_disk_governance(
-        &self,
-        request: Request<SetDiskGovernanceRequest>,
-    ) -> Result<Response<SetDiskGovernanceResponse>, Status> {
-        use bucket_cell::host_disk::{DiskHeadroom, DiskPlacement};
-        let SetDiskGovernanceRequest {
-            id,
-            cap_bytes,
-            clear_cap,
-            cache_cap_bytes,
-            clear_cache_cap,
-            headroom_bytes,
-            headroom_percent,
-            clear_headroom,
-            dirty_budget_bytes,
-            clear_dirty_budget,
-            placement,
-        } = request.into_inner();
-        if id.is_empty()
-            || (cap_bytes.is_some() && clear_cap)
-            || (cache_cap_bytes.is_some() && clear_cache_cap)
-            || (headroom_bytes.is_some() && headroom_percent.is_some())
-            || ((headroom_bytes.is_some() || headroom_percent.is_some()) && clear_headroom)
-            || (dirty_budget_bytes.is_some() && clear_dirty_budget)
-        {
-            return Err(status(Errno::EINVAL));
-        }
-        let placement = match placement {
-            None => None,
-            Some(raw) => Some(match DiskPlacementMode::try_from(raw) {
-                Ok(DiskPlacementMode::DiskPlacementReadWrite) => DiskPlacement::ReadWrite,
-                Ok(DiskPlacementMode::DiskPlacementDrain) => DiskPlacement::Drain,
-                Ok(DiskPlacementMode::DiskPlacementReadOnly) => DiskPlacement::ReadOnly,
-                Err(_) => return Err(status(Errno::EINVAL)),
-            }),
-        };
-        let headroom = if clear_headroom {
-            Some(None)
-        } else if let Some(bytes) = headroom_bytes {
-            Some(Some(DiskHeadroom::Bytes(bytes)))
-        } else {
-            headroom_percent.map(|pct| Some(DiskHeadroom::Percent(u64::from(pct))))
-        };
-        let update = crate::disks::GovernanceUpdate {
-            cap: if clear_cap { Some(None) } else { cap_bytes.map(Some) },
-            cache_cap: if clear_cache_cap { Some(None) } else { cache_cap_bytes.map(Some) },
-            headroom,
-            dirty_budget: if clear_dirty_budget {
-                Some(None)
-            } else {
-                dirty_budget_bytes.map(Some)
-            },
-            placement,
-        };
-        let pool = self.disk_pool()?;
-        reply(pool.update_governance(&id, update).map(|()| SetDiskGovernanceResponse {}))
-    }
-}
-
-/// cladefs: what a host forgot of a tenant's or a cell's keys, as the API has it (TASK-411.7).
-fn forgotten_of(forgotten: cladefs_core::bucket::Forgotten) -> Forgotten {
-    let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
-    let cladefs_core::bucket::Forgotten { stores, rings, kept, extents, bytes } = forgotten;
-    Forgotten { stores: count(stores), rings: count(rings), kept: count(kept), extents, bytes }
-}
-
-/// The error of a call that failed with `status`, saying it was `what`: with the errno it failed
-/// with, if any ([`crate::Error::errno`] finds it), and what the daemon said of it (board 8583),
-/// unless it said no more than the errno's name ([`status`]); without an errno, the status whole.
-pub fn failed(what: String, status: Status) -> cladefs_core::Error {
-    cladefs_core::Error::new(match errno(&status) {
-        Some(errno) => match status.message() {
-            said if said.is_empty() || said == format!("{errno:?}") => {
-                anyhow::Error::new(errno).context(what)
-            }
-            said => anyhow::Error::new(errno).context(said.to_owned()).context(what),
-        },
-        None => anyhow::Error::new(status).context(what),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::channel::oneshot;
-
-    /// A service of one call, which waits for `go`, then says whether its caller had given up.
-    struct OneCall(Option<(oneshot::Receiver<()>, oneshot::Sender<&'static str>)>);
-
-    impl tower::Service<()> for OneCall {
-        type Response = http::Response<()>;
-        type Error = std::convert::Infallible;
-        type Future = futures::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
-
-        fn poll_ready(
-            &mut self,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, (): ()) -> Self::Future {
-            let (go, ended) = self.0.take().expect("one call");
-            Box::pin(async move {
-                go.await.unwrap();
-                let heard = match futures::FutureExt::now_or_never(cladefs_core::caller::gone()) {
-                    Some(()) => "its caller gone",
-                    None => "its caller waiting",
-                };
-                ended.send(heard).unwrap();
-                Ok(http::Response::new(()))
-            })
-        }
-    }
-
-    /// cladefs: board 5662: while the host's memory is full, a cell is refused, RESOURCE_EXHAUSTED
-    /// with ENOMEM, which the client reads back; once it isn't, made.
-    #[test]
-    fn cells_are_refused_while_the_hosts_memory_is_full() {
-        let daemon = Daemon::new();
-        crate::governor::set_full_on(&daemon, true);
-        let refused = room_for_a_cell(&daemon).unwrap_err();
-        assert_eq!(refused.code(), Code::ResourceExhausted);
-        assert_eq!(errno(&refused), Some(Errno::ENOMEM));
-        assert_eq!(refused.message(), "the host's memory is full: the daemon makes no cell more");
-        crate::governor::set_full_on(&daemon, false);
-        assert!(room_for_a_cell(&daemon).is_ok());
-    }
-
-    /// cladefs: board 11669: `ImportImage` enforces full-host memory admission control
-    /// (`room_for_a_cell`), returning `RESOURCE_EXHAUSTED` with `ENOMEM` when the host is full.
-    #[tokio::test]
-    async fn import_image_is_refused_while_the_hosts_memory_is_full() {
-        let daemon = Daemon::new();
-        crate::governor::set_full_on(&daemon, true);
-        let grants = Arc::new(Grants::new(Arc::clone(&daemon), PathBuf::new()));
-        let control = Control { daemon, grants };
-        let refused = Cladefsd::import_image(
-            &control,
-            Request::new(ImportImageRequest {
-                capacity: 1 << 24,
-                image: "/nonexistent/image".into(),
-                reference: String::new(),
-                tenant: 0,
-                filesystem: ImportFilesystem::Xfs.into(),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(refused.code(), Code::ResourceExhausted);
-        assert_eq!(errno(&refused), Some(Errno::ENOMEM));
-        assert_eq!(refused.message(), "the host's memory is full: the daemon makes no cell more");
-    }
-
-    #[tokio::test]
-    async fn fxfs_cell_and_import_are_refused() {
-        let daemon = Daemon::new();
-        let grants = Arc::new(Grants::new(Arc::clone(&daemon), PathBuf::new()));
-        let control = Control { daemon, grants };
-        #[allow(deprecated)]
-        let create_err = Cladefsd::create_cell(
-            &control,
-            Request::new(CreateCellRequest {
-                capacity: 16 << 20,
-                kind: CellKind::Fxfs as i32,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(create_err.code(), Code::FailedPrecondition);
-        assert_eq!(errno(&create_err), Some(Errno::ENOTSUP));
-
-        #[allow(deprecated)]
-        let import_err = Cladefsd::import_image(
-            &control,
-            Request::new(ImportImageRequest {
-                capacity: 16 << 20,
-                image: "/nonexistent/image".into(),
-                filesystem: ImportFilesystem::Fxfs as i32,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(import_err.code(), Code::FailedPrecondition);
-        assert_eq!(errno(&import_err), Some(Errno::ENOTSUP));
-    }
-
-    /// Storage-format-gated refusals for `Kind::Disk` (`ImportImage` and `CreateCell`) return a
-    /// `FAILED_PRECONDITION` (`ENOTSUP`) status naming the bucket's current storage gate, the
-    /// required version (3), and `cladefsctl ratchet`.
-    #[tokio::test]
-    async fn disk_storage_gate_refusal_mentions_ratchet() {
-        let daemon = Daemon::new();
-        daemon
-            .host
-            .bucket_host()
-            .ratchet()
-            .load(formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS })
-            .unwrap();
-        let grants = Arc::new(Grants::new(Arc::clone(&daemon), PathBuf::new()));
-        let control = Control { daemon, grants };
-
-        let import_err = Cladefsd::import_image(
-            &control,
-            Request::new(ImportImageRequest {
-                capacity: 16 << 20,
-                image: "/nonexistent/raw.img".into(),
-                reference: String::new(),
-                tenant: 0,
-                filesystem: ImportFilesystem::Raw.into(),
-                make_version: false,
-                ephemeral: false,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(import_err.code(), Code::FailedPrecondition);
-        assert_eq!(errno(&import_err), Some(Errno::ENOTSUP));
-        let msg = import_err.message();
-        assert!(msg.contains("storage format gate is 1"), "{msg}");
-        assert!(msg.contains("require storage version 3"), "{msg}");
-        assert!(msg.contains("cladefsctl ratchet"), "{msg}");
-
-        let create_err = Cladefsd::create_cell(
-            &control,
-            Request::new(CreateCellRequest {
-                capacity: 16 << 20,
-                token: None,
-                tenant: 0,
-                cell: 0,
-                kind: CellKind::Disk as i32,
-                fsync: FsyncLevel::Ordered as i32,
-                upload_interval_ms: None,
-                fast_wal: None,
-                ephemeral: false,
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(create_err.code(), Code::FailedPrecondition);
-        assert_eq!(errno(&create_err), Some(Errno::ENOTSUP));
-        let msg = create_err.message();
-        assert!(msg.contains("storage format gate is 1"), "{msg}");
-        assert!(msg.contains("require storage version 3"), "{msg}");
-        assert!(msg.contains("cladefsctl ratchet"), "{msg}");
-    }
-
-    /// A call of the API whose caller gives up, dropping what awaits its answer, runs to its end,
-    /// counted for the drain until then (board 5599): stopped at the await it was in, it left what
-    /// it began half done (board 5382, board 5384).
-    #[tokio::test]
-    async fn calls_given_up_on_run_to_their_end() {
-        let daemon = Daemon::new();
-        let (go, going) = oneshot::channel();
-        let (ended, end) = oneshot::channel();
-        let mut service = Drained::new(&daemon, OneCall(Some((going, ended))));
-        let answer = tower::Service::call(&mut service, ());
-        assert_eq!(daemon.calls_work.count(), 1);
-        drop(answer);
-        assert_eq!(daemon.calls_work.count(), 1, "a call given up on stopped");
-        go.send(()).unwrap();
-        assert_eq!(end.await, Ok("its caller gone"));
-        daemon.calls_work.done().await;
-
-        // One whose caller waits is answered, its caller never heard gone.
-        let (go, going) = oneshot::channel();
-        let (ended, end) = oneshot::channel();
-        let mut service = Drained::new(&daemon, OneCall(Some((going, ended))));
-        let answer = tower::Service::call(&mut service, ());
-        go.send(()).unwrap();
-        assert!(answer.await.is_ok());
-        assert_eq!(end.await, Ok("its caller waiting"));
-        assert_eq!(daemon.calls_work.count(), 0);
-    }
-
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn serve_memory_refuses_non_memory_cell_kind() {
-        // SAFETY: Nextest runs each test in its own process; matches `crate::tests` setup.
-        unsafe {
-            std::env::set_var("CLADEFSD_TOKEN", "1");
-            std::env::set_var("CLADEFSD_BUCKET", "memory:///serve-mem-kind");
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new();
-        let disk_root = dir.path().join("disk0");
-        local_cell::upload::blocking(|| daemon.configure_disks(&[disk_root])).unwrap();
-        let bucket = Arc::new(
-            bucket_cell::object_bucket::ObjectBucket::new(
-                Arc::new(object_store::memory::InMemory::new()),
-                "serve-mem-kind",
-            )
-            .unrouted(),
-        );
-        crate::storage::use_bucket_on(&daemon, bucket);
-        let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants")));
-        let control = Control { daemon: Arc::clone(&daemon), grants };
-
-        // Create a Disk (non-Memory) cell.
-        let created = Cladefsd::create_cell(
-            &control,
-            Request::new(CreateCellRequest {
-                capacity: 1 << 20,
-                token: None,
-                tenant: 0,
-                cell: 0,
-                kind: CellKind::Disk as i32,
-                fsync: FsyncLevel::Ordered as i32,
-                upload_interval_ms: None,
-                fast_wal: None,
-                ephemeral: false,
-            }),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-
-        let sock = dir.path().join("vm-mem.sock");
-        let served = Cladefsd::serve_memory(
-            &control,
-            Request::new(ServeMemoryRequest {
-                tenant: created.tenant,
-                cell: created.cell,
-                socket: sock.to_string_lossy().into_owned(),
-                persist_deadline_ms: 0,
-                uid: None,
-                gid: None,
-                connect_deadline_ms: 50,
-                diff_files: vec![],
-            }),
-        )
-        .await;
-
-        assert!(
-            served.is_err() && errno(served.as_ref().unwrap_err()) == Some(Errno::EINVAL),
-            "ServeMemory must refuse a non-Memory (Kind::Disk) cell with EINVAL, got: {served:?}"
-        );
-    }
-
-    /// board 14543: ForkCell of a version whose cell belongs to a bucket unrecorded in this
-    /// daemon's root fails promptly with ENOENT (`Code::NotFound`) naming the bucket rather than
-    /// retrying every 5 s forever.
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn fork_cell_in_unrecorded_bucket_fails_promptly() {
-        // SAFETY: Nextest runs each test in its own process; matches `crate::tests` setup.
-        unsafe {
-            std::env::set_var("CLADEFSD_TOKEN", "1");
-            std::env::set_var("CLADEFSD_BUCKET", "memory:///unrecorded-bucket-fork");
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new();
-        let disk_root = dir.path().join("disk0");
-        local_cell::upload::blocking(|| daemon.configure_disks(&[disk_root])).unwrap();
-        let home = Arc::new(bucket_cell::object_bucket::ObjectBucket::new(
-            Arc::new(object_store::memory::InMemory::new()),
-            "unrecorded-bucket-fork",
-        ));
-        let registered = Arc::new(bucket_cell::object_bucket::Registered::new(Vec::new()));
-        let bucket = Arc::new(bucket_cell::object_bucket::RoutedBucket::new(home, registered));
-        crate::storage::use_bucket_on(&daemon, bucket);
-        let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants")));
-        let control = Control { daemon: Arc::clone(&daemon), grants };
-
-        // Cell in bucket 1 on a daemon whose root bucket records no bucket 1.
-        let cell_in_bucket_1 = (1u64 << 48) | 0x42;
-        #[allow(deprecated)]
-        let req = ForkCellRequest {
-            tenant: 0,
-            cell: cell_in_bucket_1,
-            version: 1,
+/// A cell made, written by a VM, grown, forked, made a public base, synced to object storage,
+/// dropped locally and taken back from object storage, placed, and deleted, through the API.
+#[test]
+fn cells_through_the_control_api() {
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+
+    let cell = daemon.create(NEW, None).unwrap();
+    assert_ne!(cell.id, 0);
+    let vm = daemon.open(cell);
+    assert_eq!(vm.cell(), cell.id);
+    write(&vm, &pattern(1), b"base");
+    drop(vm);
+    let stat = daemon.wait_closed(cell);
+    assert_eq!(
+        stat,
+        StatCellResponse {
+            tenant: cell.tenant,
+            cell: cell.id,
+            capacity: CAPACITY,
+            used: 64 << 10,
+            available: CAPACITY - (64 << 10),
+            public: false,
+            open: false,
+            own: 64 << 10,
+            inherited: 0,
+            own_extents: 1,
+            inherited_extents: 0,
+            committed: 1,
+            // Closed, the stat opens it, as the daemon opens any cell, taking its cell's head
+            // (TASK-165.9): what it committed, uploaded. Its VM's opening went on from its
+            // making's taking, which uploaded nothing (board 16305): the stat's is the second.
+            uploading: true,
+            taken_token: 1,
+            taken_epoch: 2,
+            taken_unix_ms: stat.taken_unix_ms,
+            uploaded: 1,
+            pending_upload_bytes: 0,
+            oldest_pending_ms: 0,
+            fsync: FsyncLevel::Ordered.into(),
+            // Not using Fast WAL (doc-29).
+            fast_wal: false,
+            fast_wal_bucket: String::new(),
+            fast_wal_degraded: false,
             ephemeral: false,
-            target_tenant: None,
-            persistent: Some(true),
-            warm: None,
-        };
-        let forked = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            Cladefsd::fork_cell(&control, Request::new(req)),
-        )
-        .await
-        .expect("ForkCell in an unrecorded bucket must fail promptly, not retry forever");
+            // Never placed: the daemon's placement's, CLADEFSD_TOKEN (board 13879).
+            placement_token: 1,
+            disk_bytes: stat.disk_bytes,
+            disk_charged_bytes: stat.disk_charged_bytes,
+            disk_granted_bytes: 0,
+        }
+    );
+    // Closed, framed and uploaded: what it takes, and of no data to frame or seal, a reserve of
+    // the one open cell's alone, as the stat opened it (board 14868).
+    assert!(stat.disk_bytes > 64 << 10, "{stat:?}");
+    assert_eq!(
+        stat.disk_charged_bytes,
+        stat.disk_bytes + bucket_cell::host_disk::RESERVE_PER_STORE,
+        "{stat:?}"
+    );
 
-        let status = forked.expect_err("ForkCell in an unrecorded bucket must fail");
-        assert_eq!(status.code(), Code::NotFound, "got status: {status:?}");
-        assert!(
-            status.message().contains("bucket 1"),
-            "error message must name bucket 1, got: {:?}",
-            status.message()
-        );
+    // Growing a closed uninitialized `Kind::Disk` cell updates its capacity; shrinking without a
+    // guest to agree returns `EBUSY`.
+    let resizable = daemon.create(NEW, None).unwrap();
+    daemon.resize(resizable, 2 * CAPACITY).unwrap();
+    assert_eq!(daemon.stat(resizable).unwrap().capacity, 2 * CAPACITY);
+    // Its guest, which would have to agree, isn't there.
+    assert_eq!(
+        failure(daemon.resize(resizable, CAPACITY)),
+        (Code::FailedPrecondition, Errno::EBUSY)
+    );
+    daemon.delete(resizable).unwrap();
+
+    let forked = daemon.fork(cell, None).unwrap();
+    assert_ne!(forked, cell);
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.cell, stat.used, stat.public), (forked.id, 64 << 10, false));
+    // TASK-49: all it holds, it inherited; TASK-454: the extent too.
+    assert_eq!((stat.own, stat.inherited), (0, 64 << 10));
+    assert_eq!((stat.own_extents, stat.inherited_extents), (0, 1));
+    daemon.make_public(cell).unwrap();
+    assert!(daemon.stat(cell).unwrap().public);
+    assert!(!daemon.stat(forked).unwrap().public, "a fork of a public base is its own");
+
+    // The fork's commits in object storage, dropped locally and taken again from object storage,
+    // placed after this one's: what it holds there.
+    daemon.sync(forked).unwrap();
+    daemon.drop_cell(forked).unwrap();
+    assert_eq!(daemon.create(forked, Some(2)).unwrap(), forked);
+    let vm = daemon.open(forked);
+    assert_eq!(vm.root().unwrap(), b"base");
+    drop(vm);
+    // Board 13879: closed, the placement CreateCell made it at.
+    assert_eq!(daemon.wait_closed(forked).placement_token, 2);
+
+    daemon.place(cell, 3).unwrap();
+    let placed = daemon.stat(cell).unwrap();
+    assert_eq!((placed.open, placed.placement_token), (false, 3));
+    daemon.delete(forked).unwrap();
+    assert_eq!(failure(daemon.stat(forked)), (Code::NotFound, Errno::ENOENT));
+
+    let counters = daemon.counters();
+    let object_storage = counters.object_storage.expect("the daemon has a bucket");
+    assert!(object_storage.requests["create"] > 0, "{object_storage:?}");
+    assert!(object_storage.uploaded_bytes.values().sum::<u64>() >= 64 << 10, "{object_storage:?}");
+}
+
+/// TASK-50.5: the cells VM processes have open are listed, with their writers' takings of their
+/// cells' heads, as this host's placement took them, and their uploads: synced, nothing waits.
+#[test]
+fn open_cells_are_listed_with_their_takings_and_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let before = std::time::SystemTime::now();
+    let (first, one) = daemon.open_new(0, CAPACITY);
+    write(&one, &pattern(1), b"one");
+    let (second, two) = daemon.open_new(0, CAPACITY);
+    daemon.sync(first).unwrap();
+    daemon.sync(second).unwrap();
+    let after = std::time::SystemTime::now();
+
+    let listed = daemon.list();
+    let mut expected = [(first, 1u64), (second, 0u64)];
+    expected.sort_by_key(|(id, _)| (id.tenant, id.id));
+    let ids: Vec<_> = listed.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [expected[0].0, expected[1].0]);
+    let millis = |time: std::time::SystemTime| {
+        time.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    };
+    for ((_, stat), (cell, extents)) in listed.iter().zip(expected) {
+        assert_eq!((stat.cell, stat.open, stat.uploading), (cell.id, true, true));
+        // TASK-454: the extent the first wrote; none, the second.
+        assert_eq!((stat.own_extents, stat.inherited_extents), (extents, 0));
+        assert_eq!((stat.taken_token, stat.taken_epoch, stat.placement_token), (1, 1, 1));
+        assert!((millis(before)..=millis(after)).contains(&stat.taken_unix_ms), "{stat:?}");
+        assert_eq!(stat.uploaded, stat.committed, "{stat:?}");
+        assert_eq!((stat.pending_upload_bytes, stat.oldest_pending_ms), (0, 0));
     }
+    assert_eq!(daemon.stat(expected[0].0).unwrap(), listed[0].1);
+    drop((one, two));
+}
 
-    /// Board 15907 / review 503 #3187 & #3190: dropping an embedded `Daemon` (and its control
-    /// `routes`) inside an async Tokio runtime releases the daemon (no health-reporter strong
-    /// cycle) and does not panic even when the daemon's consolidated runtime and the host's
-    /// bucket runtime have both been initialized.
-    #[cfg(not(madsim))]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn dropping_embedded_daemon_with_initialized_runtimes_releases_and_does_not_panic() {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new();
-        let _ = daemon.runtime();
-        let _ = daemon.host().local().bucket_runtime().unwrap();
-        let control_routes = routes(Arc::clone(&daemon), dir.path().join("tenants")).await;
-        let weak = Arc::downgrade(&daemon);
-        drop(control_routes);
-        drop(daemon);
-        assert!(
-            weak.upgrade().is_none(),
-            "control health reporter must not retain a strong Arc<Daemon> after routes drop"
-        );
+/// TASK-454: StatCell and ListCells say how many extents a cell holds, its own and those it
+/// inherited, as its VM writes and frees them, open and closed, and of its fork.
+#[test]
+fn extents_are_counted_through_the_control_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let write = |vm: &CellClient, sequence: u64| {
+        let extent = cladefs::ExtentId { cell: vm.cell(), sequence };
+        vm.write(extent, 0, &[cladefs::VolatileSlice::from(&pattern(sequence)[..4096])]).unwrap();
+        extent
+    };
+    let counts = |stat: &StatCellResponse| (stat.own_extents, stat.inherited_extents);
+
+    let (base, vm) = daemon.open_new(0, CAPACITY);
+    assert_eq!(counts(&daemon.stat(base).unwrap()), (0, 0));
+    let written: Vec<_> = (1..=3).map(|sequence| write(&vm, sequence)).collect();
+    vm.commit(None).unwrap();
+    assert_eq!(counts(&daemon.stat(base).unwrap()), (3, 0));
+    drop(vm);
+    assert_eq!(counts(&daemon.stat(base).unwrap()), (3, 0));
+
+    let fork = daemon.fork(base, None).unwrap();
+    assert_eq!(counts(&daemon.stat(fork).unwrap()), (0, 3));
+    let vm = daemon.open(fork);
+    let own = [write(&vm, 1), write(&vm, 2)];
+    vm.free(written[0]).unwrap();
+    vm.free(own[1]).unwrap();
+    // Open, as its VM has it, committed or not.
+    assert_eq!(counts(&daemon.stat(fork).unwrap()), (1, 2));
+    vm.commit(None).unwrap();
+    let listed = daemon.list().into_iter().find(|(id, _)| *id == fork);
+    assert_eq!(listed.map(|(_, stat)| counts(&stat)), Some((1, 2)));
+    drop(vm);
+    assert_eq!(counts(&daemon.stat(fork).unwrap()), (1, 2));
+    assert_eq!(counts(&daemon.stat(base).unwrap()), (3, 0));
+}
+
+/// A cell a VM process has open is its: the API refuses what would change it under its guest,
+/// grows it, forks it live, and syncs it; and calls fail with the errnos the .proto says.
+#[test]
+fn open_cells_are_their_vms() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let (cell, vm) = daemon.open_new(0, CAPACITY);
+    write(&vm, &pattern(2), b"open");
+
+    assert!(daemon.stat(cell).unwrap().open);
+    let busy = (Code::FailedPrecondition, Errno::EBUSY);
+    assert_eq!(failure(daemon.delete(cell)), busy);
+    assert_eq!(failure(daemon.make_public(cell)), busy);
+    assert_eq!(failure(daemon.place(cell, 1)), busy);
+    assert_eq!(failure(daemon.create(cell, None)), (Code::AlreadyExists, Errno::EEXIST));
+    // Grown at once, as its VM process sees.
+    daemon.resize(cell, 2 * CAPACITY).unwrap();
+    assert_eq!(vm.info().unwrap().capacity, 2 * CAPACITY);
+    // Forked live: nothing is open on it.
+    let forked = daemon.fork(cell, None).unwrap();
+    assert_eq!(daemon.stat(forked).unwrap().cell, forked.id);
+
+    assert_eq!(failure(daemon.create(forked, None)), (Code::AlreadyExists, Errno::EEXIST));
+    let none = CellId { tenant: 0, id: 0xdead_beef };
+    assert_eq!(failure(daemon.stat(none)), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(failure(daemon.stat(NEW)), (Code::InvalidArgument, Errno::EINVAL));
+    // Synced as its VM process goes on.
+    daemon.sync(cell).unwrap();
+
+    // Gone with its VM process, once the daemon finds it gone, it is the API's.
+    drop(vm);
+    daemon.wait_closed(cell);
+    daemon.delete(cell).unwrap();
+}
+
+/// Dumps the ext4 `BlockDevice` in `cell_dir` to a sparse file and reads `file_path` out of it via
+/// `debugfs` so import tests verify the actual imported file bytes, not just ext4 superblock magic
+/// (hotbed review 292 finding 1701).
+#[cfg(target_os = "linux")]
+fn read_imported_ext4_file(
+    runtime: &tokio::runtime::Runtime,
+    cell_dir: &std::path::Path,
+    file_path: &str,
+) -> Vec<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let open = runtime.block_on(cladefs::OpenCell::open(cell_dir)).unwrap();
+    let dev = cladefs::OpenCellDevice::new(std::sync::Arc::new(open), None).unwrap();
+    let blocks =
+        block_device::BlockDevice::open(storage_device::DeviceHolder::new(dev), Default::default())
+            .unwrap();
+    let size = blocks.size().unwrap();
+    let scratch = tempfile::NamedTempFile::new().unwrap();
+    scratch.as_file().set_len(size).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < size {
+        let len = ((size - off) as usize).min(buf.len());
+        blocks.read(off, &mut buf[..len]).unwrap();
+        if buf[..len].iter().any(|&b| b != 0) {
+            scratch.as_file().write_all_at(&buf[..len], off).unwrap();
+        }
+        off += len as u64;
     }
+    let out = std::process::Command::new(common::debugfs())
+        .args(["-R", &format!("cat {file_path}")])
+        .arg(scratch.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "debugfs cat {file_path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
 
-    /// Review 528 #3400: cancelling a direct `commit_staged` call while it is blocked waiting for
-    /// the destination path hold must still clean up its staging directory via the daemon-owned
-    /// detached task, even while the competing hold remains active.
-    #[cfg(not(madsim))]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn commit_staged_cancelled_during_hold_cleans_up_staging() {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new();
-        let disk_root = dir.path().join("disk0");
-        local_cell::upload::blocking(|| daemon.configure_disks(&[disk_root])).unwrap();
+/// A container image imported is a `Kind::Disk` cell holding its filesystem.
+#[cfg(target_os = "linux")]
+#[test]
+fn imports_images() {
+    use cladefs::import::testing::{Entry, Kind, layer};
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let image = dir.path().join("layer.tar");
+    let hello = b"hello from the image\n";
+    std::fs::write(&image, layer(&[Entry::new("hello", Kind::File(hello))]).unwrap()).unwrap();
 
-        let (disk, staging) = stage_for(&daemon, 1).await.unwrap();
-        std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("marker"), b"staged").unwrap();
+    let cell = daemon.import(0, &image).unwrap();
+    assert_eq!(daemon.stat(cell).unwrap().cell, cell.id);
+    let cell_dir = daemon.cell_path(cell);
 
-        let made = cladefs_core::CellId { tenant: 1, id: 7 };
-        let expected_final_path = crate::disks::DiskPool::cell_path(&disk, made);
-        let blocker = cells::hold(&daemon, &expected_final_path).await.unwrap();
+    assert_eq!(read_imported_ext4_file(&daemon.runtime, &cell_dir, "/hello"), hello);
+}
 
-        let mut commit = Box::pin(commit_staged(&daemon, disk, made, staging.clone()));
-        // Poll once so `commit_staged` spawns its daemon-owned task and blocks on `cells::hold`.
-        let parked = tokio::time::timeout(std::time::Duration::from_millis(50), &mut commit).await;
-        assert!(parked.is_err(), "commit_staged must block while destination path is held");
-        assert!(staging.exists(), "staging must still exist while awaiting the destination hold");
+/// An image that cannot be made into a cell leaves none behind: one whose entry's time is out of
+/// range failed the import, which must leave no cell half made.
+#[cfg(target_os = "linux")]
+#[test]
+fn imports_that_fail_leave_no_cell() {
+    use cladefs::import::testing::{Entry, Kind, layer};
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let image = |name: &str, entry: Entry<'_>| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, layer(&[entry]).unwrap()).unwrap();
+        path
+    };
+    let out_of_range = image("out-of-range.tar", Entry::new("f", Kind::File(b"f")).mtime(u64::MAX));
+    let whole = image("whole.tar", Entry::new("f", Kind::File(b"f")));
 
-        // Dropping the caller future while `blocker` is still held must wake `gone()` in the
-        // detached task, cancel `cells::hold`, and remove `staging`.
-        drop(commit);
+    assert_eq!(failure(daemon.import(0, &out_of_range)), (Code::InvalidArgument, Errno::EINVAL));
+    let tenant0 = dir.path().join("disk0/cells").join(base32_id::Padded(0).to_string());
+    if tenant0.exists() {
+        assert_eq!(std::fs::read_dir(&tenant0).unwrap().count(), 0, "left half-made cell");
+    }
+    let cell = daemon.import(0, &whole).unwrap();
+    assert_eq!(daemon.stat(cell).unwrap().cell, cell.id);
+}
+
+/// An import its caller gave up on runs to its end cleanly (board 5599, board 5384).
+#[cfg(target_os = "linux")]
+#[test]
+fn imports_given_up_on_hold_their_paths_to_their_end() {
+    use cladefs::import::testing::{Entry, Kind, layer};
+    use std::sync::{Mutex, mpsc};
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(dir.path());
+    let image = dir.path().join("layer.tar");
+    let hello = b"hello from the image\n";
+    std::fs::write(&image, layer(&[Entry::new("hello", Kind::File(hello))]).unwrap()).unwrap();
+
+    // The import held under way until let go.
+    let (under_way, seen) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    fail::cfg_callback("cladefsd::import", move || {
+        under_way.send(()).unwrap();
+        gone.lock().unwrap().recv().unwrap();
+    })
+    .unwrap();
+    // Its caller gives up once it is under way: the call dropped, its stream reset.
+    let request = ImportImageRequest {
+        capacity: CAPACITY,
+        image: name(&image),
+        reference: String::new(),
+        tenant: 0,
+        filesystem: ImportFilesystem::Ext4.into(),
+        ..Default::default()
+    };
+    let mut client = daemon.client.clone();
+    daemon.runtime.block_on(async {
+        let call = tokio::spawn(async move { client.import_image(request).await });
+        tokio::task::spawn_blocking(move || seen.recv().unwrap()).await.unwrap();
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+    });
+
+    // Let go, the import ends and publishes the completed cell into disk0/cells/<tenant0>/<cell>.
+    fail::remove("cladefsd::import");
+    go.send(()).unwrap();
+    let tenant0 = dir.path().join("disk0/cells").join(base32_id::Padded(0).to_string());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let cell_dir = loop {
+        let found = std::fs::read_dir(&tenant0).ok().and_then(|entries| {
+            entries.flatten().map(|e| e.path()).find(|p| {
+                p.is_dir()
+                    && !p.file_name().unwrap().to_string_lossy().starts_with('.')
+                    && p.join("store").exists()
+            })
+        });
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(std::time::Instant::now() < deadline, "aborted import never finished");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(read_imported_ext4_file(&daemon.runtime, &cell_dir, "/hello"), hello);
+}
+
+/// A fork of a cell this host never had: the cell taken from object storage
+/// (CreateCell of its cell, placed after the host that wrote it), then forked (ForkCell), whose
+/// VM reads what the cell held, its data fetched as read.
+#[test]
+fn forks_of_cells_never_had_here() {
+    // SAFETY: as in cells_through_the_control_api.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///elsewhere");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    // Another host's: written, synced, and gone from here.
+    let (cell, vm) = daemon.open_new(0, CAPACITY);
+    write(&vm, &pattern(7), b"elsewhere");
+    drop(vm);
+    daemon.wait_closed(cell);
+    daemon.sync(cell).unwrap();
+    daemon.drop_cell(cell).unwrap();
+
+    assert_eq!(daemon.create(cell, Some(2)).unwrap(), cell);
+    let forked = daemon.fork(cell, None).unwrap();
+    let vm = daemon.open(forked);
+    assert_eq!(vm.cell(), forked.id);
+    assert_eq!(vm.root().unwrap(), b"elsewhere");
+    let extent = cladefs::ExtentId { cell: cell.id, sequence: 1 };
+    let mut read = vec![0; 64 << 10];
+    vm.read(extent, 0, &mut [cladefs::VolatileSliceMut::from(&mut read[..])]).unwrap();
+    assert!(read == pattern(7), "the fork reads other bytes");
+}
+
+/// TASK-43.6: calls waiting hold no thread: shrinks waiting for guests that don't answer, more of
+/// them than the threads the calls' I/O runs on, leave another call to complete at once, and end
+/// as the guests' time to answer does.
+#[test]
+fn shrinks_waiting_for_their_guests_hold_no_threads() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Raise RLIMIT_NOFILE (e.g. on macOS, whose default 10,240 admits fewer than
+    // BLOCKING_THREADS + 16 connections under `cell_open_files()`).
+    cladefs::cladefsd::raise_open_files_limit().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let idle = daemon.create(NEW, None).unwrap();
+    let count = cladefs::cladefsd::control::BLOCKING_THREADS + 16;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (vms, cells): (Vec<_>, Vec<_>) = (0..count)
+        .map(|_| {
+            let (cell, client) = daemon.open_new(0, CAPACITY);
+            // A guest that never answers.
+            let asked = asked.clone();
+            client.on_capacity(move |_, ask| {
+                if ask {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            (client, cell)
+        })
+        .collect();
+
+    let shrinks: Vec<_> = (cells.iter())
+        .map(|&cell| {
+            let mut client = daemon.client.clone();
+            let request =
+                ResizeCellRequest { tenant: cell.tenant, cell: cell.id, capacity: CAPACITY / 2 };
+            daemon.runtime.spawn(async move { client.resize_cell(request).await })
+        })
+        .collect();
+    daemon.runtime.block_on(async {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while staging.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "staging directory {} leaked after commit_staged cancellation",
-                staging.display()
-            );
+        while asked.load(Ordering::Relaxed) < count {
+            assert!(tokio::time::Instant::now() < deadline, "the guests weren't all asked");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        drop(blocker);
+    });
+    let start = std::time::Instant::now();
+    assert_eq!(daemon.stat(idle).unwrap().capacity, CAPACITY);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+
+    for shrink in shrinks {
+        let shrunk = daemon.runtime.block_on(shrink).unwrap();
+        assert_eq!(failure(shrunk), (Code::DeadlineExceeded, Errno::ETIMEDOUT));
     }
+    drop(vms);
+}
+
+/// TASK-48: the control socket serves the standard gRPC health service: NOT_SERVING until the
+/// daemon accepts VM processes, SERVING while it does, NOT_SERVING once it stops; Watch streams
+/// each change, for the whole server and the control API alike.
+#[test]
+fn health_follows_whether_the_daemon_serves() {
+    use tonic_health::pb::HealthCheckRequest;
+    use tonic_health::pb::health_check_response::ServingStatus;
+    use tonic_health::pb::health_client::HealthClient;
+    // SAFETY: As above.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let control = dir.path().join("control.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+    let tenants = dir.path().join("tenants");
+    std::thread::spawn(move || cladefs::cladefsd::serve_control(listener, tenants));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let channel = cladefs::cladefsd::control::channel(&control).await.unwrap();
+        let health = HealthClient::new(channel);
+        let mut watcher = health.clone();
+        let status = |service: &str| {
+            let mut health = health.clone();
+            let request = HealthCheckRequest { service: service.to_owned() };
+            async move { health.check(request).await.unwrap().into_inner().status() }
+        };
+        let api = "cladefs.cladefsd.v1.Cladefsd";
+        assert_eq!(status("").await, ServingStatus::NotServing);
+        assert_eq!(status(api).await, ServingStatus::NotServing);
+        let request = HealthCheckRequest { service: String::new() };
+        let mut watch = watcher.watch(request).await.unwrap().into_inner();
+        let mut next = async || watch.message().await.unwrap().unwrap().status();
+        assert_eq!(next().await, ServingStatus::NotServing);
+
+        let vms = std::os::unix::net::UnixListener::bind(dir.path().join("vms.sock")).unwrap();
+        std::thread::spawn(move || cladefs::cladefsd::serve(vms));
+        assert_eq!(next().await, ServingStatus::Serving);
+        assert_eq!(status(api).await, ServingStatus::Serving);
+
+        cladefs::cladefsd::stop_serving().await;
+        assert_eq!(next().await, ServingStatus::NotServing);
+        assert_eq!(status(api).await, ServingStatus::NotServing);
+    });
+}
+
+/// TASK-411.7, and TASK-411's AC #3 (cladefsd serving a VM's encrypted cell through its
+/// socket): two cells of a tenant whose KEK the daemon's KMS (`CLADEFS_KMS`) keeps, each
+/// written by its VM, read back, no file of their directories holding what they wrote in the
+/// clear. `ShredCell` takes the first cell's wrapped KEK out of its object and halts it,
+/// its VM's reads failing with EACCES, the other's reading on; called again, it finds the cell
+/// shredded and halts nothing more. `ForgetTenantKeys`, once the tenant's KEK is destroyed in the
+/// KMS, halts the other. Closed, neither cell opens again (PERMISSION_DENIED, EACCES).
+#[test]
+fn encrypted_cells_served_and_shredded_through_the_control_api() {
+    let keys = tempfile::tempdir().unwrap();
+    let kms_dir = keys.path().join("kms");
+    let kms = extent_keys::kms::LocalKms::open(&kms_dir).unwrap();
+    kms.create(1).unwrap();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe { std::env::set_var("CLADEFS_KMS", format!("local://{}", kms_dir.display())) };
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let of_tenant = CellId { tenant: 1, id: 0 };
+    let cell = daemon.create(of_tenant, None).unwrap();
+    let other = daemon.create(of_tenant, None).unwrap();
+    assert_ne!(cell, other);
+    let vms = [daemon.open(cell), daemon.open(other)];
+    for (seed, vm) in (1..).zip(&vms) {
+        write(vm, &pattern(seed), b"encrypted");
+    }
+    let read = |vm: &CellClient, seed: u64| {
+        let mut data = vec![0; 64 << 10];
+        let extent = cladefs::ExtentId { cell: vm.cell(), sequence: 1 };
+        let done = vm.read(extent, 0, &mut [cladefs::VolatileSliceMut::from(&mut data[..])]);
+        done.map(|()| data == pattern(seed))
+    };
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Ok(true), Ok(true)));
+    daemon.sync(cell).unwrap();
+    daemon.sync(other).unwrap();
+    // Beside the daemon's cells, which work on behind its API (TASK-463).
+    for (seed, id) in (1..).zip([cell, other]) {
+        let path = daemon.cell_path(id);
+        let held = cladefs::testing::files_holding_beside(&path, &[&pattern(seed)[..64]]);
+        assert_eq!(held, Vec::<String>::new(), "files holding what their VM wrote");
+    }
+
+    let shred = |daemon: &mut Daemon| {
+        let request = ShredCellRequest { tenant: 1, cell: cell.id };
+        let shredded = daemon.runtime.block_on(daemon.client.shred_cell(request)).unwrap();
+        let ShredCellResponse { keks_removed, forgotten } = shredded.into_inner();
+        (keks_removed, forgotten.unwrap().stores)
+    };
+    assert_eq!(shred(&mut daemon), (1, 1));
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Err(Errno::EACCES), Ok(true)));
+    assert_eq!(shred(&mut daemon), (0, 0));
+
+    kms.destroy(1).unwrap();
+    let request = ForgetTenantKeysRequest { tenant: 1, why: "tenant 1: destroyed".into() };
+    let forgotten = daemon.runtime.block_on(daemon.client.forget_tenant_keys(request)).unwrap();
+    assert_eq!(forgotten.into_inner().forgotten.unwrap().stores, 1);
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Err(Errno::EACCES), Err(Errno::EACCES)));
+
+    // Once the daemon lets them go, which it does after their VM processes' connections went.
+    drop(vms);
+    let denied = (Code::PermissionDenied, Errno::EACCES);
+    assert_eq!(failure(daemon.stat_once_closed(cell)), denied);
+    assert_eq!(failure(daemon.stat_once_closed(other)), denied);
+}
+
+/// TASK-411.27: a daemon given a master key (`CLADEFS_MASTER_KEY`) and no `CLADEFS_KMS` encrypts
+/// its tenants' cells under the bucket KMS, each tenant's KEK made in its bucket on first use; what
+/// VMs wrote is in no file of the cells' directories in the clear. `ShredTenant` replaces the first
+/// tenant's KEK object by a tombstone and halts its cell, its VM's reads failing with EACCES, the
+/// other tenant's reading on; called again, it finds the tenant shredded and halts nothing more.
+/// Closed, the cell opens no more (PERMISSION_DENIED, EACCES).
+#[test]
+fn tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api() {
+    let master: String = (0..32).map(|byte| format!("{byte:02x}")).collect();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let of = |tenant| CellId { tenant, id: 0 };
+    let ours = daemon.create(of(1), None).unwrap();
+    let theirs = daemon.create(of(2), None).unwrap();
+    let vms = [daemon.open(ours), daemon.open(theirs)];
+    for (seed, vm) in (1..).zip(&vms) {
+        write(vm, &pattern(seed), b"encrypted");
+    }
+    let read = |vm: &CellClient, seed: u64| {
+        let mut data = vec![0; 64 << 10];
+        let extent = cladefs::ExtentId { cell: vm.cell(), sequence: 1 };
+        let done = vm.read(extent, 0, &mut [cladefs::VolatileSliceMut::from(&mut data[..])]);
+        done.map(|()| data == pattern(seed))
+    };
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Ok(true), Ok(true)));
+    daemon.sync(ours).unwrap();
+    daemon.sync(theirs).unwrap();
+    for (seed, id) in (1..).zip([ours, theirs]) {
+        let mut paths = vec![daemon.cell_path(id)];
+        while let Some(at) = paths.pop() {
+            if at.is_dir() {
+                paths.extend(std::fs::read_dir(&at).unwrap().map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            let bytes = std::fs::read(&at).unwrap();
+            let held = bytes.windows(64).any(|window| window == &pattern(seed)[..64]);
+            assert!(!held, "{} holds what its VM wrote", at.display());
+        }
+    }
+
+    let shred = |daemon: &mut Daemon| {
+        let request = ShredTenantRequest { tenant: 1 };
+        let shredded = daemon.runtime.block_on(daemon.client.shred_tenant(request)).unwrap();
+        let ShredTenantResponse { shredded_now, forgotten } = shredded.into_inner();
+        (shredded_now, forgotten.unwrap().stores)
+    };
+    assert_eq!(shred(&mut daemon), (true, 1));
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Err(Errno::EACCES), Ok(true)));
+    assert_eq!(shred(&mut daemon), (false, 0));
+
+    // Once the daemon lets it go, which it does after its VM process's connection went (board 8282).
+    drop(vms);
+    assert_eq!(failure(daemon.stat_once_closed(ours)), (Code::PermissionDenied, Errno::EACCES));
+
+    // Default tenant 0 is refused with INVALID_ARGUMENT / EINVAL.
+    let zero =
+        daemon.runtime.block_on(daemon.client.shred_tenant(ShredTenantRequest { tenant: 0 }));
+    assert_eq!(failure(zero.map(drop)), (Code::InvalidArgument, Errno::EINVAL));
+}
+
+/// Standalone keyless `shred_tenant_bucket` (without calling `ShredTenant` or `ForgetTenantKeys`
+/// on the daemon) tombstones the bucket KMS and publishes `TenantShredded` to the root bucket's
+/// `events` object; the running daemon's background poller detects it and halts open cells of
+/// that tenant (`EACCES`) while leaving other tenants' open cells healthy.
+#[test]
+fn standalone_shred_halts_open_cells_on_uncalled_daemon_via_events() {
+    let master: String = (0..32).map(|byte| format!("{byte:02x}")).collect();
+    // SAFETY: nextest runs each test in a process of its own before daemon threads start.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    cladefs::cladefsd::events::start_with(Some(std::time::Duration::from_millis(50))).unwrap();
+    let bucket_url = std::env::var("CLADEFSD_BUCKET").unwrap();
+    let of = |tenant| CellId { tenant, id: 0 };
+    let victim = daemon.create(of(11), None).unwrap();
+    let survivor = daemon.create(of(12), None).unwrap();
+    let vms = [daemon.open(victim), daemon.open(survivor)];
+    for (seed, vm) in (1..).zip(&vms) {
+        write(vm, &pattern(seed), b"events");
+    }
+    let read = |vm: &CellClient, seed: u64| {
+        let mut data = vec![0; 64 << 10];
+        let extent = cladefs::ExtentId { cell: vm.cell(), sequence: 1 };
+        let done = vm.read(extent, 0, &mut [cladefs::VolatileSliceMut::from(&mut data[..])]);
+        done.map(|()| data == pattern(seed))
+    };
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Ok(true), Ok(true)));
+
+    // Shred tenant 11 directly at the bucket without calling the daemon and without needing
+    // CLADEFS_MASTER_KEY (unset it before calling the standalone API).
+    // SAFETY: single test process, daemon already read its env on boot.
+    unsafe {
+        std::env::remove_var("CLADEFS_MASTER_KEY");
+    }
+    let destroyed = cladefs::bucket::shred_tenant_bucket(&bucket_url, 11).unwrap();
+    assert_eq!(destroyed, bucket_cell::bucket_kms::Destroyed::Now);
+
+    // Wait up to 5 s for the daemon's events poller to detect TenantShredded(11) and halt victim.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if read(&vms[0], 1) == Err(Errno::EACCES) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon events poller did not halt shredded tenant 11 within 5s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(read(&vms[1], 2), Ok(true));
+}
+
+/// board 11665: when `CellShredded` events are trimmed from the bounded `events` tail before a
+/// daemon polls (`update.skipped == true`), the daemon reconciles its open cells against their
+/// bucket heads (`head.shredded`) and halts shredded cells with `EACCES` while healthy cells stay
+/// open.
+#[test]
+fn trimmed_cell_shred_event_reconciles_open_cell_via_head_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket");
+    std::fs::create_dir(&bucket_dir).unwrap();
+    let bucket_url = format!("file://{}", bucket_dir.display());
+    let master: String = (0..32).map(|byte| format!("{byte:02x}")).collect();
+    // SAFETY: nextest runs each test in a process of its own before daemon threads start.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master);
+        std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let mut daemon = Daemon::new(dir.path());
+    cladefs::cladefsd::events::start_with(Some(std::time::Duration::from_millis(50))).unwrap();
+    let of = |tenant| CellId { tenant, id: 0 };
+    let victim_cell = daemon.create(of(13), None).unwrap();
+    let survivor_cell = daemon.create(of(13), None).unwrap();
+    let vms = [daemon.open(victim_cell), daemon.open(survivor_cell)];
+    for (seed, vm) in (1..).zip(&vms) {
+        write(vm, &pattern(seed), b"events");
+    }
+    daemon.sync(victim_cell).unwrap();
+    daemon.sync(survivor_cell).unwrap();
+    let read = |vm: &cladefs::CellClient, seed: u64| {
+        let mut data = vec![0; 64 << 10];
+        let extent = cladefs::ExtentId { cell: vm.cell(), sequence: 1 };
+        let done = vm.read(extent, 0, &mut [cladefs::VolatileSliceMut::from(&mut data[..])]);
+        done.map(|()| data == pattern(seed))
+    };
+    assert_eq!((read(&vms[0], 1), read(&vms[1], 2)), (Ok(true), Ok(true)));
+
+    // First publish an unrelated event so the daemon's poller advances `last_seq = 1`.
+    let bucket = bucket_cell::object_bucket::ObjectBucket::from_url(&bucket_url).unwrap();
+    daemon.runtime.block_on(async {
+        bucket_cell::events::publish(
+            &bucket,
+            bucket_cell::events::Publish::CellShredded(cladefs::CellId { tenant: 99, id: 1 }),
+        )
+        .await
+        .unwrap();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    // Shred `victim_cell`'s head directly and advance `events` past `MAX_EVENTS` so `victim_cell`'s
+    // `CellShredded` event is trimmed out of the tail (`oldest_seq = 2000 > last_seq + 1`).
+    daemon.runtime.block_on(async {
+        use bucket_cell::bucket::{Bucket as _, PutMode};
+        let removed = bucket_cell::keys::shred(&bucket, victim_cell).await.unwrap();
+        assert_eq!(removed, 1);
+        let trimmed = bucket_cell::events::EventLog {
+            latest_seq: 2000,
+            oldest_seq: 2000,
+            events: vec![bucket_cell::events::Event {
+                seq: 2000,
+                unix_ms: 1,
+                kind: Some(bucket_cell::events::EventKind::CellShredded(
+                    bucket_cell::events::CellShredded { tenant: 99, cell: 2 },
+                )),
+            }],
+            ..Default::default()
+        };
+        let bytes = bucket_cell::events::encode(&trimmed);
+        bucket.put(bucket_cell::layout::EVENTS, bytes.into(), PutMode::Overwrite).await.unwrap();
+    });
+
+    // The poller sees `update.skipped == true`, reconciles open cells via `head::get`, and halts
+    // `victim` while leaving `survivor` unaffected.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if read(&vms[0], 1) == Err(Errno::EACCES) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon events poller did not reconcile trimmed CellShredded within 5s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(read(&vms[1], 2), Ok(true));
+}
+
+/// board 8487: a tenant added to the KMS's key overrides file (`keys=FILE`) while the daemon runs
+/// wraps under its own key (BYOK) from the next call on, `ReloadKms` reading the file again, no
+/// restart: before it, tenant 7's cells are refused, as the template names a key OpenBao lacks.
+/// A file with a line that is no override is refused (INVALID_ARGUMENT, EINVAL), naming the line,
+/// the overrides in use kept; so is renaming the key of a tenant with cells, or dropping its
+/// override (FAILED_PRECONDITION, EBUSY), as its cells would open no more (board 2062).
+#[test]
+fn key_overrides_reload_without_a_restart_openbao() {
+    use extent_keys::testing::openbao::DevServer;
+    let Some(bao) = DevServer::start() else { return };
+    bao.transit("transit");
+    for key in ["cladefs-tenant-1", "byok-7"] {
+        bao.bao(&["write", "-f", &format!("transit/keys/{key}")]);
+    }
+    bao.policy("cladefs", &DevServer::cladefs_policy("transit", "*"));
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::write(&keys, "# tenants with keys of their own\n").unwrap();
+    let url = bao.url("transit", &format!("key=cladefs-tenant-{{tenant}}&keys={}", keys.display()));
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir(&bucket).unwrap();
+    // SAFETY: as in tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api.
+    unsafe {
+        std::env::remove_var("CLADEFS_MASTER_KEY");
+        std::env::set_var("CLADEFS_KMS", &url);
+        std::env::set_var(extent_keys::kms::openbao::TOKEN_ENV, bao.token("cladefs"));
+        std::env::set_var("CLADEFSD_BUCKET", format!("file://{}", bucket.display()));
+    }
+    let mut daemon = Daemon::new(dir.path());
+    let of = |tenant| CellId { tenant, id: 0 };
+    let reload = |daemon: &mut Daemon| {
+        let reloaded = daemon.runtime.block_on(daemon.client.reload_kms(ReloadKmsRequest {}));
+        reloaded.map(tonic::Response::into_inner)
+    };
+    let seven = base32_id::Short(7).to_string();
+    daemon.create(of(1), None).unwrap();
+    let early = daemon.create(of(7), None);
+    assert_eq!(failure(early).0, Code::PermissionDenied);
+
+    std::fs::write(&keys, format!("# tenants with keys of their own\n{seven} byok-7\n")).unwrap();
+    let reloaded = reload(&mut daemon).unwrap();
+    assert_eq!(reloaded, ReloadKmsResponse { renamed: vec![7], master_keys: vec![] });
+    let byok = daemon.create(of(7), None).unwrap();
+    let vm = daemon.open(byok);
+    write(&vm, &pattern(7), b"byok");
+    drop(vm);
+    daemon.sync(byok).unwrap();
+    assert_eq!(reload(&mut daemon).unwrap(), ReloadKmsResponse::default());
+
+    let refusal = |daemon: &mut Daemon| {
+        let refused = reload(daemon).unwrap_err();
+        let errno = cladefs::cladefsd::control::errno(&refused).unwrap();
+        (refused.code(), errno, refused.message().to_owned())
+    };
+    std::fs::write(&keys, format!("{seven} byok-7\nnot-base-32! byok-8\n")).unwrap();
+    let malformed =
+        format!("reloading the KMS: {url}: the key overrides' line 2: no tenant in base 32");
+    assert_eq!(refusal(&mut daemon), (Code::InvalidArgument, Errno::EINVAL, malformed));
+    for overrides in [format!("{seven} byok-7b\n"), String::new()] {
+        std::fs::write(&keys, overrides).unwrap();
+        let (code, errno, message) = refusal(&mut daemon);
+        assert_eq!((code, errno), (Code::FailedPrecondition, Errno::EBUSY));
+        let renamed = format!(
+            "reloading the KMS: {url}: tenant 7's KEK would be renamed, and it has cells in the \
+             host's bucket ({seven}/"
+        );
+        assert!(message.starts_with(&renamed), "{message}");
+    }
+    // Every refusal kept the overrides in use: tenant 7's next cell is under byok-7 still, which
+    // OpenBao has, byok-7b not.
+    daemon.create(of(7), None).unwrap();
+}
+
+/// board 8487: master keys added to `CLADEFS_MASTER_KEY_FILE` while the daemon runs are its from
+/// the next KEK object on, `ReloadKms` reading the file again; removing one is refused while a
+/// tenant's KEK object is under it, or the registry of buckets records it as the bucket's (board
+/// 8483), FAILED_PRECONDITION (EBUSY), and done once a rotation moved both to another; a file
+/// holding no key is refused (INVALID_ARGUMENT, EINVAL), the keys in use kept.
+#[test]
+fn master_keys_reload_without_a_restart_keeping_those_in_use() {
+    use bucket_cell::identity::{self, Details};
+    use extent_keys::kms::master::MasterKeys;
+    let hex = |byte: u8| format!("{byte:02x}").repeat(32);
+    let (a, b, c) = (hex(0xa1), hex(0xb2), hex(0xc3));
+    let id = |key: &str| MasterKeys::parse(key, "a test's").unwrap().newest().id().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("master-keys");
+    std::fs::write(&file, &a).unwrap();
+    std::fs::create_dir(dir.path().join("bucket")).unwrap();
+    let url = format!("file://{}", dir.path().join("bucket").display());
+    let bucket = bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let details = Details { master_key_id: Some(id(&a)), ..Details::default() };
+    runtime.block_on(identity::format(&bucket, &details)).unwrap();
+    // SAFETY: as in tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::remove_var("CLADEFS_MASTER_KEY");
+        std::env::set_var("CLADEFS_MASTER_KEY_FILE", &file);
+        std::env::set_var("CLADEFSD_BUCKET", &url);
+    }
+    let mut daemon = Daemon::new(dir.path());
+    let of = |tenant| CellId { tenant, id: 0 };
+    let reload = |daemon: &mut Daemon| {
+        let reloaded = daemon.runtime.block_on(daemon.client.reload_kms(ReloadKmsRequest {}));
+        reloaded.map(tonic::Response::into_inner)
+    };
+    let refusal = |daemon: &mut Daemon| {
+        let refused = reload(daemon).unwrap_err();
+        let errno = cladefs::cladefsd::control::errno(&refused).unwrap();
+        (refused.code(), errno, refused.message().to_owned())
+    };
+    let changed = |added: &[&str], removed: &[&str]| ReloadKmsResponse {
+        renamed: vec![],
+        master_keys: vec![MasterKeysReloaded {
+            bucket: 1,
+            added: added.iter().map(|key| id(key)).collect(),
+            removed: removed.iter().map(|key| id(key)).collect(),
+        }],
+    };
+    daemon.create(of(1), None).unwrap();
+
+    std::fs::write(&file, format!("{b}\n{a}\n")).unwrap();
+    assert_eq!(reload(&mut daemon).unwrap(), changed(&[&b], &[]));
+    daemon.create(of(2), None).unwrap();
+
+    let busy = |why: String| (Code::FailedPrecondition, Errno::EBUSY, why);
+    std::fs::write(&file, &a).unwrap();
+    let sealed = format!(
+        "reloading the KMS: bucket 1: tenant 2's KEK object is under master key {}: rotate them \
+         under another first (cladefs-gc --rotate-master-key), then remove it",
+        id(&b)
+    );
+    assert_eq!(refusal(&mut daemon), busy(sealed));
+    std::fs::write(&file, &b).unwrap();
+    let recorded = format!(
+        "reloading the KMS: bucket 1: the registry of buckets records master key {} as its \
+         tenants' KEKs': rotate them under another first (cladefs-gc --rotate-master-key), then \
+         remove it",
+        id(&a)
+    );
+    assert_eq!(refusal(&mut daemon), busy(recorded));
+
+    let both = MasterKeys::parse(&format!("{b},{a}"), "a test's").unwrap();
+    let rotated = runtime.block_on(bucket_cell::bucket_kms::rotate(&bucket, &both)).unwrap();
+    assert_eq!((rotated.rewrapped, rotated.newest, rotated.refused.len()), (1, 1, 0));
+    let recorded = runtime.block_on(identity::record_master_key(&bucket, 1, &id(&b)));
+    assert!(recorded.unwrap().is_some());
+    assert_eq!(reload(&mut daemon).unwrap(), changed(&[], &[&a]));
+    daemon.create(of(3), None).unwrap();
+
+    std::fs::write(&file, &c).unwrap();
+    let recorded = format!(
+        "reloading the KMS: bucket 1: the registry of buckets records master key {} as its \
+         tenants' KEKs': rotate them under another first (cladefs-gc --rotate-master-key), then \
+         remove it",
+        id(&b)
+    );
+    assert_eq!(refusal(&mut daemon), busy(recorded));
+    std::fs::write(&file, "not a key").unwrap();
+    let malformed = format!(
+        "reloading the KMS: bucket 1's bucket KMS: CLADEFS_MASTER_KEY_FILE {}: key 1 of 3: not 64 \
+         hexadecimal digits",
+        file.display()
+    );
+    assert_eq!(refusal(&mut daemon), (Code::InvalidArgument, Errno::EINVAL, malformed));
+    daemon.create(of(4), None).unwrap();
+}
+
+/// What a guest of today says of its stats, as its Fxfs and its driver write them: its device's
+/// and its window's requests timed (a count, nanoseconds, a histogram of 24 buckets each), and the
+/// rest of its counters, some 50 lines and 12 histograms in all.
+#[cfg(target_os = "linux")]
+fn todays_guest() -> String {
+    let mut text = String::new();
+    for (n, timed) in ["device_reads", "device_writes", "device_commits", "seal_waits", "seals"]
+        .into_iter()
+        .chain(["writes_held_by_seals", "window_map_requests", "window_faults", "window_unmaps"])
+        .chain(["window_shrinks", "window_prefaults", "window_private_requests"])
+        .enumerate()
+    {
+        let count = 1_000 * (n as u64 + 1);
+        text += &format!("{timed} {count}\n{timed}_ns {}\n{timed}_hist ", count * 45_000);
+        let buckets: Vec<String> =
+            (0..24).map(|bucket| ((count >> bucket) % 900).to_string()).collect();
+        text += &(buckets.join(",") + "\n");
+    }
+    for n in 0..26 {
+        text += &format!("vfs_counter_{n} {}\n", 12_345 * n);
+    }
+    text + "commit 0123456789abcdef0123456789abcdef01234567\n"
+}
+
+/// What a guest says of its stats near the most it may (`MAX_STATS`, 64 KiB): 2,000 counters, and
+/// 100 histograms of 24 buckets.
+#[cfg(target_os = "linux")]
+fn full_guest() -> String {
+    let mut text = String::new();
+    for n in 0..2_000 {
+        text += &format!("c{n:04} {}\n", 1_234_567_890_123u64 + n);
+    }
+    for n in 0..100 {
+        let buckets: Vec<String> = (0..24).map(|bucket| (1_234_567 + bucket).to_string()).collect();
+        text += &format!("h{n:03}_hist {}\n", buckets.join(","));
+    }
+    assert!(text.len() < 64 << 10, "{}", text.len());
+    text
+}
+
+/// board 8581: GetStats of VM processes past gRPC's default limit of a message, 4 MiB, which the
+/// clients failed with OUT_OF_RANGE as a host was busiest, is taken through the tonic client, each
+/// VM process's size measured: one of today's guest's some 2 KiB (1,960 bytes), one near the most
+/// a guest says some 40 KiB (40,568), as the .proto says. Past the most the daemon sends, here lowered to 2 MiB, it is
+/// refused, RESOURCE_EXHAUSTED (EMSGSIZE), saying what to leave out, until enough is.
+#[test]
+#[cfg(target_os = "linux")]
+fn stats_of_many_vms_are_taken_and_bounded() {
+    use std::sync::Arc;
+    const VMS: usize = 120;
+    // Each VM process's cell and connection hold files open, past the usual 1,024 (board 8595).
+    cladefs::cladefsd::raise_open_files_limit().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let (today, full) = (todays_guest(), full_guest());
+    let vms: Vec<Arc<CellClient>> = (0..=VMS)
+        .map(|n| {
+            let (_, vm) = daemon.open_new(0, CAPACITY);
+            let vm = Arc::new(vm);
+            let guest = if n == 0 { today.clone() } else { full.clone() };
+            // Its guest answers each ask, off the thread the ask comes on.
+            let answering = Arc::downgrade(&vm);
+            vm.on_stats_asked(move |ask| {
+                let (vm, guest) = (answering.clone(), guest.clone());
+                std::thread::spawn(move || {
+                    if let Some(vm) = vm.upgrade() {
+                        vm.answer_stats(ask, Some(&guest)).unwrap();
+                    }
+                });
+                true
+            });
+            vm
+        })
+        .collect();
+    let client = cladefs::testing::Control::connect(dir.path().join("control.sock")).unwrap();
+    let asking = GetStatsRequest { wait_ms: 30_000, ..GetStatsRequest::default() };
+
+    let stats = client.call(async |client| client.get_stats(asking.clone()).await).unwrap();
+    assert_eq!(stats.vms.len(), VMS + 1);
+    assert!(stats.vms.iter().all(|vm| vm.answered), "a VM process not answering");
+    let bytes = prost::Message::encoded_len(&stats);
+    assert!(bytes > 4 << 20 && bytes < cladefs::cladefsd::control::MAX_MESSAGE_BYTES, "{bytes}");
+    let (todays, fullest) =
+        (prost::Message::encoded_len(&stats.vms[0]), prost::Message::encoded_len(&stats.vms[1]));
+    eprintln!(
+        "GetStats: {bytes} bytes; a VM process of today's guest {todays}, of a full one {fullest}"
+    );
+    assert!((1 << 10..3 << 10).contains(&todays), "today's guest's VM process: {todays} bytes");
+    assert!((32 << 10..48 << 10).contains(&fullest), "a full guest's VM process: {fullest} bytes");
+    let listed = client.call(async |client| client.list_cells(ListCellsRequest {}).await).unwrap();
+    assert_eq!(listed.stores.len(), VMS + 1);
+
+    fail::cfg("cladefsd::most_answer", "return(2097152)").unwrap();
+    let mut asked = |leave_out: [bool; 3]| {
+        let [leave_out_histograms, leave_out_guests, leave_out_vms] = leave_out;
+        let request = GetStatsRequest {
+            leave_out_histograms,
+            leave_out_guests,
+            leave_out_vms,
+            ..asking.clone()
+        };
+        let answered = daemon.runtime.block_on(daemon.client.get_stats(request));
+        answered.map(tonic::Response::into_inner)
+    };
+    for (leave_out, said) in [
+        ([false; 3], "leave out the guests' histograms (leave_out_histograms)"),
+        ([true, false, false], "leave out the guests' stats (leave_out_guests)"),
+    ] {
+        let refused = asked(leave_out).unwrap_err();
+        assert_eq!(failure::<()>(Err(refused.clone())), (Code::ResourceExhausted, Errno::EMSGSIZE));
+        assert!(refused.message().starts_with("GetStats's answer would be "), "{refused:?}");
+        assert!(
+            refused
+                .message()
+                .ends_with(&format!(" past the most the control API sends, 2097152: {said}")),
+            "{refused:?}"
+        );
+    }
+    let without = asked([false, true, false]).unwrap();
+    assert_eq!(without.vms.len(), VMS + 1);
+    assert!(without.vms.iter().all(|vm| vm.guest.is_none() && vm.answered));
+    let without = asked([false, false, true]).unwrap();
+    assert_eq!((without.vms.len(), without.build.as_str()), (0, cladefs::BUILD_COMMIT));
+    fail::remove("cladefsd::most_answer");
+    drop(vms);
+}
+
+/// board 11222: memory cells imported, versioned, synced and forked through the control API alone,
+/// without touching `MemoryCell::import` in Rust: zero pages stored as holes, contents read back
+/// intact through a fork, and bad files / missing files refused.
+#[test]
+#[cfg(target_os = "linux")]
+fn memory_cells_through_the_control_api() {
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let ps = cladefs::pages::page_size() as usize;
+    let pages = 64usize;
+    let size = (pages * ps) as u64;
+
+    // Sparse memory image: mostly zero pages, with 4 non-zero pages scattered across it.
+    let mut expected = vec![0u8; size as usize];
+    for &(page, seed) in &[(0usize, 0x11u8), (3, 0x22), (31, 0x33), (63, 0x44)] {
+        for (i, byte) in expected[page * ps..(page + 1) * ps].iter_mut().enumerate() {
+            *byte = seed ^ (i % 251) as u8;
+        }
+    }
+    let mem_file = dir.path().join("snapshot.mem");
+    std::fs::write(&mem_file, &expected).unwrap();
+
+    // Import with `make_version: true` in one call.
+    let imported = daemon
+        .runtime
+        .block_on(daemon.client.import_memory(ImportMemoryRequest {
+            file: name(&mem_file),
+            tenant: 0,
+            make_version: true,
+            ephemeral: false,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(imported.tenant, 0);
+    assert_ne!(imported.cell, 0);
+    assert_ne!(imported.version, 0);
+    let mem_cell = CellId { tenant: imported.tenant, id: imported.cell };
+
+    // Zero pages are discarded as holes: used bytes are far smaller than the memory file size.
+    let stat = daemon.stat(mem_cell).unwrap();
+    assert_eq!(stat.cell, imported.cell);
+    assert!(stat.used < size / 2, "expected zero pages discarded as holes, got used={}", stat.used);
+
+    // Sync to the bucket and fork the version through the control API, then read back every byte.
+    daemon.sync(mem_cell).unwrap();
+    let forked = daemon
+        .runtime
+        .block_on(daemon.client.fork_cell(ForkCellRequest {
+            tenant: imported.tenant,
+            cell: imported.cell,
+            version: imported.version,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert_ne!(forked.cell, imported.cell);
+    let forked_cell = CellId { tenant: forked.tenant, id: forked.cell };
+    let opened =
+        cladefs::memory_cell::MemoryCell::open_cell(&daemon.vms, forked_cell, size).unwrap();
+    let mut got = vec![0u8; size as usize];
+    opened.read(0, &mut got).unwrap();
+    assert!(got == expected, "forked memory cell contents differ from imported file");
+    opened.close().unwrap();
+
+    // Import without `make_version`, then call `MakeVersion` via the control API.
+    let imported2 = daemon
+        .runtime
+        .block_on(daemon.client.import_memory(ImportMemoryRequest {
+            file: name(&mem_file),
+            tenant: 0,
+            make_version: false,
+            ephemeral: false,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(imported2.version, 0);
+    let ver = daemon
+        .runtime
+        .block_on(daemon.client.make_version(MakeVersionRequest {
+            tenant: imported2.tenant,
+            cell: imported2.cell,
+            keep_last: 0,
+        }))
+        .unwrap()
+        .into_inner()
+        .version;
+    assert_ne!(ver, 0);
+
+    // Error cases: missing file (ENOENT), unaligned/empty file (EINVAL).
+    let missing = daemon.runtime.block_on(daemon.client.import_memory(ImportMemoryRequest {
+        file: name(&dir.path().join("no-such-file.mem")),
+        tenant: 0,
+        make_version: false,
+        ephemeral: false,
+    }));
+    assert_eq!(failure(missing), (Code::NotFound, Errno::ENOENT));
+
+    let bad_file = dir.path().join("unaligned.mem");
+    std::fs::write(&bad_file, vec![1u8; 123]).unwrap();
+    let bad = daemon.runtime.block_on(daemon.client.import_memory(ImportMemoryRequest {
+        file: name(&bad_file),
+        tenant: 0,
+        make_version: false,
+        ephemeral: false,
+    }));
+    assert_eq!(failure(bad), (Code::InvalidArgument, Errno::EINVAL));
+
+    // Importing directly for tenant 7 assigns tenant 7 on a daemon-chosen disk.
+    daemon.grant(7, None).unwrap();
+    let right_tenant = daemon
+        .runtime
+        .block_on(daemon.client.import_memory(ImportMemoryRequest {
+            file: name(&mem_file),
+            tenant: 7,
+            make_version: true,
+            ephemeral: false,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(right_tenant.tenant, 7);
+    assert_ne!(right_tenant.version, 0);
+
+    // Ephemeral memory import: rejects make_version=true, otherwise stays local with ephemeral=true.
+    let bad_ephemeral = daemon.runtime.block_on(daemon.client.import_memory(ImportMemoryRequest {
+        file: name(&mem_file),
+        tenant: 0,
+        make_version: true,
+        ephemeral: true,
+    }));
+    assert_eq!(failure(bad_ephemeral), (Code::InvalidArgument, Errno::EINVAL));
+    let imported_eph = daemon
+        .runtime
+        .block_on(daemon.client.import_memory(ImportMemoryRequest {
+            file: name(&mem_file),
+            tenant: 0,
+            make_version: false,
+            ephemeral: true,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(imported_eph.version, 0);
+    let eph_id = CellId { tenant: imported_eph.tenant, id: imported_eph.cell };
+    let eph_stat = daemon.stat(eph_id).unwrap();
+    assert!(eph_stat.ephemeral);
+    assert!(!eph_stat.uploading);
+    // No placement holds an ephemeral cell (board 13879).
+    assert_eq!(eph_stat.placement_token, 0);
+    let eph_open = cladefs::memory_cell::MemoryCell::open_ephemeral_existing(
+        &daemon.vms,
+        std::path::Path::new(&eph_id.to_string()),
+        Some(eph_id),
+        size,
+    )
+    .unwrap();
+    let mut got_eph = vec![0u8; size as usize];
+    eph_open.read(0, &mut got_eph).unwrap();
+    assert!(got_eph == expected);
+    eph_open.close().unwrap();
+    daemon.delete(eph_id).unwrap();
+
+    // Standalone ephemeral CreateCell via control API.
+    let created_eph = daemon
+        .runtime
+        .block_on(daemon.client.create_cell(CreateCellRequest {
+            capacity: CAPACITY,
+            kind: CellKind::Memory.into(),
+            ephemeral: true,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert_ne!(created_eph.cell, 0);
+    let created_eph_id = CellId { tenant: created_eph.tenant, id: created_eph.cell };
+    let stat_eph = daemon.stat(created_eph_id).unwrap();
+    assert!(stat_eph.ephemeral);
+    assert!(!stat_eph.uploading);
+    daemon.delete(created_eph_id).unwrap();
+    let bad_create_eph = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: CAPACITY,
+        kind: CellKind::Disk.into(),
+        token: Some(1),
+        ephemeral: true,
+        ..Default::default()
+    }));
+    assert_eq!(failure(bad_create_eph), (Code::InvalidArgument, Errno::EINVAL));
+}
+
+/// doc-29: Fast WAL cells are refused with ENOTSUP without CLADEFSD_FAST_WAL_BUCKET and with
+/// EINVAL on invalid durability mode combinations.
+#[test]
+fn fast_wal_refused_without_bucket_and_on_invalid_combinations() {
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///fast-wal-ctl-refused");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+        std::env::remove_var("CLADEFSD_FAST_WAL_BUCKET");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::new(dir.path());
+    let create = |daemon: &mut Daemon, request: CreateCellRequest| {
+        daemon.runtime.block_on(daemon.client.create_cell(request)).map(|made| made.into_inner())
+    };
+
+    // Without CLADEFSD_FAST_WAL_BUCKET, fast_wal = true is refused with ENOTSUP before making anything.
+    let refused = create(
+        &mut daemon,
+        CreateCellRequest {
+            capacity: CAPACITY,
+            kind: CellKind::Disk.into(),
+            fast_wal: Some(true),
+            fsync: FsyncLevel::FastWal.into(),
+            ..CreateCellRequest::default()
+        },
+    );
+    assert_eq!(failure(refused), (Code::FailedPrecondition, Errno::ENOTSUP));
+    assert!(daemon.list().is_empty());
+
+    // Invalid combinations are refused with EINVAL and create no cell.
+    let invalid = [(None, FsyncLevel::FastWal), (Some(false), FsyncLevel::FastWal)];
+    for (fast_wal, fsync) in invalid {
+        let res = create(
+            &mut daemon,
+            CreateCellRequest {
+                capacity: CAPACITY,
+                kind: CellKind::Disk.into(),
+                fast_wal,
+                fsync: fsync.into(),
+                ..CreateCellRequest::default()
+            },
+        );
+        assert_eq!(failure(res), (Code::InvalidArgument, Errno::EINVAL), "{fast_wal:?} {fsync:?}");
+        assert!(daemon.list().is_empty());
+    }
+}
+
+/// doc-29: Fast WAL cells created, written, stated, and taken through the control API.
+#[test]
+fn cells_are_made_fast_wal_through_the_control_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast_wal_dir = dir.path().join("fast-wal-store");
+    std::fs::create_dir_all(&fast_wal_dir).unwrap();
+    let fast_wal_url = format!("file://{}", fast_wal_dir.display());
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///fast-wal-ctl");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut daemon2 = Daemon::new(dir2.path());
+    daemon2
+        .runtime
+        .block_on(daemon2.inner.open_fast_wal(&cladefs::config::FastWalSectionConfig {
+            bucket: Some(fast_wal_url.clone()),
+            large_extent_bytes: None,
+            allowed_buckets: Vec::new(),
+        }))
+        .unwrap();
+    let create = |daemon: &mut Daemon, request: CreateCellRequest| {
+        daemon.runtime.block_on(daemon.client.create_cell(request)).map(|made| made.into_inner())
+    };
+    let made = create(
+        &mut daemon2,
+        CreateCellRequest {
+            capacity: CAPACITY,
+            kind: CellKind::Disk.into(),
+            fast_wal: Some(true),
+            fsync: FsyncLevel::FastWal.into(),
+            ..CreateCellRequest::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(made.cell, 0);
+    let first = CellId { tenant: made.tenant, id: made.cell };
+
+    let vm = daemon2.open(first);
+    write(&vm, &pattern(1), b"fast-wal-data");
+    let stat = daemon2.stat(first).unwrap();
+    assert!(stat.fast_wal);
+    assert_eq!(stat.fast_wal_bucket, fast_wal_url);
+    assert!(!stat.fast_wal_degraded);
+    assert_eq!(stat.fsync(), FsyncLevel::FastWal);
+    drop(vm);
+    let closed = daemon2.wait_closed(first);
+    assert!(closed.fast_wal);
+    assert_eq!(closed.fsync(), FsyncLevel::FastWal);
+
+    // Drop the local copy and re-take the same cell at a higher token (inherits Fast WAL from head).
+    daemon2.drop_cell(first).unwrap();
+    create(
+        &mut daemon2,
+        CreateCellRequest {
+            capacity: CAPACITY,
+            tenant: made.tenant,
+            cell: made.cell,
+            token: Some(2),
+            ..CreateCellRequest::default()
+        },
+    )
+    .unwrap();
+    let vm2 = daemon2.open(first);
+    let stat2 = daemon2.stat(first).unwrap();
+    assert!(stat2.fast_wal);
+    assert_eq!(stat2.fsync(), FsyncLevel::FastWal);
+    assert_eq!(stat2.fast_wal_bucket, fast_wal_url);
+    drop(vm2);
+
+    // Explicit fast_wal=true and FSYNC_LEVEL_FAST_WAL keeps FastWal fsync.
+    let made3 = create(
+        &mut daemon2,
+        CreateCellRequest {
+            capacity: CAPACITY,
+            kind: CellKind::Disk.into(),
+            fast_wal: Some(true),
+            fsync: FsyncLevel::FastWal.into(),
+            ..CreateCellRequest::default()
+        },
+    )
+    .unwrap();
+    let zero_rep = CellId { tenant: made3.tenant, id: made3.cell };
+    let vm3 = daemon2.open(zero_rep);
+    // Exercise guest fsync (`commit_ordered` -> `Waiting::FastWal` via `head.fast_wal.fsync`).
+    let extent = cladefs::ExtentId { cell: vm3.cell(), sequence: 1 };
+    let data = pattern(2);
+    vm3.write(extent, 0, &[cladefs::VolatileSlice::from(&data[..])]).unwrap();
+    vm3.commit_ordered(Some(b"zero-rep-fw")).unwrap();
+    let cell3 = bucket_cell::layout::CellId { tenant: made3.tenant, id: made3.cell };
+    // Epoch 1 (from `create_cell`) was empty and fenced by epoch 2 with the 36-byte `CFTF`
+    // tombstone; epoch 2's segment 0 must already contain the committed record before returning.
+    let wal_ep1 = fast_wal_dir.join(bucket_cell::layout::wal(cell3, 1, 0));
+    assert_eq!(
+        std::fs::metadata(&wal_ep1).unwrap().len(),
+        local_cell::fast_wal::TOMBSTONE_LEN as u64
+    );
+    let wal_ep2 = fast_wal_dir.join(bucket_cell::layout::wal(cell3, 2, 0));
+    let wal_len = std::fs::metadata(&wal_ep2)
+        .expect("FSYNC_LEVEL_FAST_WAL must append to fast WAL before returning")
+        .len();
+    assert!(
+        wal_len > local_cell::fast_wal::HEADER_LEN as u64,
+        "fast WAL segment {wal_ep2:?} must contain the committed record (len={wal_len})"
+    );
+    let stat3 = daemon2.stat(zero_rep).unwrap();
+    assert!(stat3.fast_wal);
+    assert_eq!(stat3.fsync(), FsyncLevel::FastWal);
+    drop(vm3);
+    daemon2.wait_closed(zero_rep);
+
+    // Hotbed review 118 #426: corrupt local WAL files of an active Fast WAL cell and verify
+    // reopening recovers cleanly from the remote cold + fast WAL buckets.
+    let zero_rep_dir = daemon2.cell_path(zero_rep);
+    std::fs::write(zero_rep_dir.join("wal"), b"corrupt-local-wal-start-file").unwrap();
+    let vm3_reopened = daemon2.open(zero_rep);
+    assert_eq!(vm3_reopened.root().unwrap(), b"zero-rep-fw");
+    drop(vm3_reopened);
+}
+
+/// hotbed question 547: multi-disk JBOD governance via `ListDisks` and `SetDiskGovernance`:
+/// draining a disk routes new cells strictly to the remaining `READ_WRITE` disk while keeping
+/// existing cells writable; marking all disks non-writable refuses new placements (`ENOSPC`);
+/// per-disk caps/cache caps/dirty budgets update live; raw host paths on VM `OPEN` are refused
+/// (`EINVAL`).
+#[test]
+fn disk_pool_governs_multiple_disks_placement_and_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk0 = dir.path().join("disk0");
+    let disk1 = dir.path().join("disk1");
+    let mut daemon = Daemon::with_disks(dir.path(), &[disk0.clone(), disk1.clone()]);
+
+    let disks = daemon.list_disks().unwrap();
+    assert_eq!(disks.len(), 2);
+    assert_eq!(disks[0].id, "disk-0");
+    assert_eq!(disks[1].id, "disk-1");
+    assert_eq!(disks[0].placement(), DiskPlacementMode::DiskPlacementReadWrite);
+    assert_eq!(disks[0].state(), DiskHealthMode::DiskHealthOnline);
+
+    // Raw host paths on VM socket OPEN are refused with EINVAL when DiskPool is active.
+    let raw = CellClient::connect(&daemon.vms, dir.path().join("sneaky-host-path"), CAPACITY);
+    assert_eq!(raw.err().and_then(|e| e.errno()), Some(Errno::EINVAL));
+
+    // Drain disk-0: all new cells must land on disk-1.
+    daemon
+        .set_disk_governance(SetDiskGovernanceRequest {
+            id: "disk-0".into(),
+            placement: Some(DiskPlacementMode::DiskPlacementDrain.into()),
+            cap_bytes: Some(512 << 20),
+            cache_cap_bytes: Some(128 << 20),
+            dirty_budget_bytes: Some(64 << 20),
+            ..Default::default()
+        })
+        .unwrap();
+    let updated = daemon.list_disks().unwrap().into_iter().find(|d| d.id == "disk-0").unwrap();
+    assert_eq!(updated.placement(), DiskPlacementMode::DiskPlacementDrain);
+    assert_eq!(updated.cap_bytes, 512 << 20);
+    assert_eq!(updated.cache_cap_bytes, 128 << 20);
+    assert_eq!(updated.dirty_budget_bytes, 64 << 20);
+
+    let c1 = daemon.create(NEW, None).unwrap();
+    let p1 = daemon.cell_path(c1);
+    assert!(p1.starts_with(disk1.canonicalize().unwrap()), "expected disk1, got {}", p1.display());
+
+    // Mark disk-1 READ_ONLY as well: no disk accepts new cells -> ENOSPC.
+    daemon
+        .set_disk_governance(SetDiskGovernanceRequest {
+            id: "disk-1".into(),
+            placement: Some(DiskPlacementMode::DiskPlacementReadOnly.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let full = daemon.create(NEW, None);
+    assert_eq!(failure(full), (Code::ResourceExhausted, Errno::ENOSPC));
+
+    // Unknown disk ID -> ENOENT.
+    let missing = daemon.set_disk_governance(SetDiskGovernanceRequest {
+        id: "nvme99".into(),
+        placement: Some(DiskPlacementMode::DiskPlacementDrain.into()),
+        ..Default::default()
+    });
+    assert_eq!(failure(missing), (Code::NotFound, Errno::ENOENT));
+
+    // Restore disk-0 to READ_WRITE and clear cap_bytes -> new cells land on disk-0.
+    daemon
+        .set_disk_governance(SetDiskGovernanceRequest {
+            id: "disk-0".into(),
+            placement: Some(DiskPlacementMode::DiskPlacementReadWrite.into()),
+            clear_cap: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let restored = daemon.list_disks().unwrap().into_iter().find(|d| d.id == "disk-0").unwrap();
+    assert_eq!(restored.placement(), DiskPlacementMode::DiskPlacementReadWrite);
+    assert_eq!(restored.cap_bytes, 0);
+    let c2 = daemon.create(NEW, None).unwrap();
+    let p2 = daemon.cell_path(c2);
+    assert!(p2.starts_with(disk0.canonicalize().unwrap()), "expected disk0, got {}", p2.display());
+}
+
+/// hotbed question 547: `cladefsd --config cladefs.toml` boots from a TOML config file with
+/// multiple `[[disks]]`, enforces per-disk caps and placement modes on startup, and exposes them
+/// through `ListDisks`.
+#[test]
+#[cfg(target_os = "linux")]
+fn cladefsd_boots_from_toml_config_with_per_disk_governance() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let vm_sock = dir.path().join("cladefsd.sock");
+    let ctl_sock = dir.path().join("control.sock");
+    let nvme0 = dir.path().join("nvme0");
+    let nvme1 = dir.path().join("nvme1");
+    let config_path = dir.path().join("cladefs.toml");
+    let toml = format!(
+        r#"
+[daemon]
+vm_socket = "{vm}"
+control_socket = "{ctl}"
+token = 1
+
+[bucket]
+url = "memory:///toml-boot"
+
+[disk]
+headroom = "64 MiB"
+part_cache = false
+
+[[disks]]
+id = "nvme0"
+path = "{d0}"
+cap = "1 GiB"
+cache_cap = "256 MiB"
+dirty_budget = "64 MiB"
+placement = "read_write"
+
+[[disks]]
+id = "nvme1"
+path = "{d1}"
+cap = "2 GiB"
+placement = "drain"
+"#,
+        vm = vm_sock.display(),
+        ctl = ctl_sock.display(),
+        d0 = nvme0.display(),
+        d1 = nvme1.display(),
+    );
+    std::fs::write(&config_path, toml).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
+        .args(["--config", config_path.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(&ctl_sock).is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "cladefsd exited early");
+        assert!(Instant::now() < deadline, "cladefsd never served");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let control = cladefs::testing::Control::connect(&ctl_sock).unwrap();
+    let disks =
+        control.call(async |client| client.list_disks(ListDisksRequest {}).await).unwrap().disks;
+    assert_eq!(disks.len(), 2);
+    assert_eq!(disks[0].id, "nvme0");
+    assert_eq!(disks[0].cap_bytes, 1 << 30);
+    assert_eq!(disks[0].cache_cap_bytes, 256 << 20);
+    assert_eq!(disks[0].dirty_budget_bytes, 64 << 20);
+    assert_eq!(disks[0].placement(), DiskPlacementMode::DiskPlacementReadWrite);
+    assert_eq!(disks[1].id, "nvme1");
+    assert_eq!(disks[1].cap_bytes, 2 << 30);
+    assert_eq!(disks[1].placement(), DiskPlacementMode::DiskPlacementDrain);
+
+    // Creating a cell must land on nvme0 (nvme1 is draining).
+    let made = control
+        .call(async |client| {
+            client
+                .create_cell(CreateCellRequest {
+                    capacity: CAPACITY,
+                    kind: CellKind::Disk.into(),
+                    ..CreateCellRequest::default()
+                })
+                .await
+        })
+        .unwrap();
+    assert_ne!(made.cell, 0);
+    let expected_dir = nvme0
+        .join("cells")
+        .join(base32_id::Padded(made.tenant).to_string())
+        .join(base32_id::Padded(made.cell).to_string());
+    assert!(expected_dir.is_dir(), "expected cell under nvme0 at {}", expected_dir.display());
+
+    // Cleanup daemon process.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// hotbed review 135: concurrent `CreateCell(cell != 0)` calls for the same `(tenant, cell)` on a
+/// multi-disk daemon serialize through `DiskPool::reserve_cell`: one succeeds, the retry returns
+/// `EEXIST`, and only one copy of `cells/<TENANT>/<CELL>` exists across all disks.
+#[test]
+fn concurrent_named_create_cell_returns_eexist_and_leaves_one_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk0 = dir.path().join("disk0");
+    let disk1 = dir.path().join("disk1");
+    let mut daemon = Daemon::with_disks(dir.path(), &[disk0.clone(), disk1.clone()]);
+
+    // Create and sync a cell, then drop it locally so it exists in the bucket ready to be taken.
+    let cell = daemon.create(NEW, Some(1)).unwrap();
+    daemon.sync(cell).unwrap();
+    daemon.drop_cell(cell).unwrap();
+
+    let mut c1 = daemon.client.clone();
+    let mut c2 = daemon.client.clone();
+    let req = CreateCellRequest {
+        capacity: CAPACITY,
+        token: Some(2),
+        tenant: cell.tenant,
+        cell: cell.id,
+        ..CreateCellRequest::default()
+    };
+    let (r1, r2) =
+        daemon.runtime.block_on(async { tokio::join!(c1.create_cell(req), c2.create_cell(req)) });
+    let results = [r1, r2];
+    let ok_count = results.iter().filter(|r| r.is_ok()).count();
+    let eexist_count = results
+        .iter()
+        .filter(|r| r.as_ref().err().is_some_and(|s| s.code() == Code::AlreadyExists))
+        .count();
+    assert_eq!(ok_count, 1, "expected exactly 1 success: {results:?}");
+    assert_eq!(eexist_count, 1, "expected exactly 1 AlreadyExists: {results:?}");
+
+    let rel = std::path::Path::new("cells")
+        .join(base32_id::Padded(cell.tenant).to_string())
+        .join(base32_id::Padded(cell.id).to_string());
+    let copies = [disk0.join(&rel), disk1.join(&rel)].into_iter().filter(|p| p.exists()).count();
+    assert_eq!(copies, 1, "expected exactly one on-disk copy across disks");
+}
+
+/// `ForkCellRequest.persistent` (defaults to true; false = ephemeral) replaces the deprecated
+/// `ephemeral` field while continuing to accept `ephemeral: true` and rejecting contradictory
+/// `(ephemeral: true, persistent: Some(true))` with `EINVAL`.
+#[test]
+fn fork_cell_persistent_and_deprecated_ephemeral() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    let disk = dir.path().join("disk0");
+    let ephemeral = dir.path().join("ephemeral");
+    let vms = dir.path().join("cladefsd.sock");
+    let control = dir.path().join("control.sock");
+    std::fs::create_dir(&bucket).unwrap();
+    std::fs::create_dir(&disk).unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut cfg =
+        common::test_daemon_config(&vms, &disk, &format!("file://{}/", bucket.display()), 1);
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.disk.part_cache = true;
+    cfg.disk.ephemeral_journal = Some(ephemeral);
+    let config_path = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
+    let _process = KillOnDrop(
+        std::process::Command::new(env!("CARGO_BIN_EXE_cladefsd"))
+            .args(["--config", config_path.to_str().unwrap()])
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(&vms).is_err() {
+        assert!(std::time::Instant::now() < deadline, "daemon never served");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut client = runtime.block_on(control::connect(&control)).unwrap();
+
+    // Create a base cell, make a version, and sync it to the bucket.
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk.into(),
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    let version = runtime
+        .block_on(client.make_version(MakeVersionRequest {
+            tenant: created.tenant,
+            cell: created.cell,
+            keep_last: 0,
+        }))
+        .unwrap()
+        .into_inner()
+        .version;
+    runtime
+        .block_on(client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }))
+        .unwrap();
+
+    let is_ephemeral_cell = |client: &mut control::proto::cladefsd_client::CladefsdClient<
+        tonic::transport::Channel,
+    >,
+                             tenant: u64,
+                             cell: u64| {
+        runtime
+            .block_on(client.stat_cell(StatCellRequest { tenant, cell }))
+            .unwrap()
+            .into_inner()
+            .ephemeral
+    };
+
+    // 1. Default (persistent: None, ephemeral: false) -> persistent bucket-backed cell.
+    let dst_default = runtime
+        .block_on(client.fork_cell(ForkCellRequest {
+            tenant: created.tenant,
+            cell: created.cell,
+            version,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(
+        !is_ephemeral_cell(&mut client, dst_default.tenant, dst_default.cell),
+        "default fork must be persistent"
+    );
+
+    // 2. Explicit persistent: Some(true) -> persistent bucket-backed cell.
+    let dst_persistent = runtime
+        .block_on(client.fork_cell(ForkCellRequest {
+            tenant: created.tenant,
+            cell: created.cell,
+            version,
+            persistent: Some(true),
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(
+        !is_ephemeral_cell(&mut client, dst_persistent.tenant, dst_persistent.cell),
+        "persistent: true must be persistent"
+    );
+
+    // 3. Explicit persistent: Some(false) -> ephemeral cell.
+    let dst_non_persistent = runtime
+        .block_on(client.fork_cell(ForkCellRequest {
+            tenant: created.tenant,
+            cell: created.cell,
+            version,
+            persistent: Some(false),
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(
+        is_ephemeral_cell(&mut client, dst_non_persistent.tenant, dst_non_persistent.cell),
+        "persistent: false must be ephemeral"
+    );
+
+    // 4. Deprecated ephemeral: true (with persistent: None) still creates an ephemeral cell.
+    #[allow(deprecated)]
+    let dst_deprecated = runtime
+        .block_on(client.fork_cell(ForkCellRequest {
+            tenant: created.tenant,
+            cell: created.cell,
+            version,
+            ephemeral: true,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(
+        is_ephemeral_cell(&mut client, dst_deprecated.tenant, dst_deprecated.cell),
+        "deprecated ephemeral: true must still work"
+    );
+
+    // 5. Contradictory (ephemeral: true, persistent: Some(true)) -> EINVAL.
+    #[allow(deprecated)]
+    let conflict = runtime.block_on(client.fork_cell(ForkCellRequest {
+        tenant: created.tenant,
+        cell: created.cell,
+        version,
+        ephemeral: true,
+        persistent: Some(true),
+        ..Default::default()
+    }));
+    assert_eq!(failure(conflict), (Code::InvalidArgument, Errno::EINVAL));
+
+    // 6. persistent: Some(false) without a version (forking live cell directly) -> EINVAL.
+    let no_ver = runtime.block_on(client.fork_cell(ForkCellRequest {
+        tenant: created.tenant,
+        cell: created.cell,
+        persistent: Some(false),
+        ..Default::default()
+    }));
+    assert_eq!(failure(no_ver), (Code::InvalidArgument, Errno::EINVAL));
+
+    // 7. PromoteEphemeralCell / PrepareEphemeralPromotion / AbortEphemeralPromotion over gRPC
+    // (board 14975): refuses persistent cells with ENOTSUP; prepares, aborts, re-prepares, and
+    // promotes an ephemeral disk cell so StatCell.ephemeral flips false and MakeVersion succeeds.
+    let bad_promote =
+        runtime.block_on(client.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+            tenant: dst_persistent.tenant,
+            cell: dst_persistent.cell,
+            token: 0,
+        }));
+    assert_eq!(failure(bad_promote), (Code::FailedPrecondition, Errno::ENOTSUP));
+
+    runtime
+        .block_on(client.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+            token: 0,
+        }))
+        .unwrap();
+    runtime
+        .block_on(client.abort_ephemeral_promotion(AbortEphemeralPromotionRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+        }))
+        .unwrap();
+    assert!(
+        is_ephemeral_cell(&mut client, dst_non_persistent.tenant, dst_non_persistent.cell),
+        "aborted promotion leaves cell ephemeral"
+    );
+
+    let promoted = runtime
+        .block_on(client.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+            token: 0,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (promoted.tenant, promoted.cell),
+        (dst_non_persistent.tenant, dst_non_persistent.cell)
+    );
+    assert!(promoted.segments_uploaded >= 1);
+    assert!(
+        !is_ephemeral_cell(&mut client, dst_non_persistent.tenant, dst_non_persistent.cell),
+        "promoted cell must report ephemeral=false"
+    );
+    let ver_after = runtime
+        .block_on(client.make_version(MakeVersionRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+            keep_last: 0,
+        }))
+        .unwrap()
+        .into_inner()
+        .version;
+    assert_ne!(ver_after, 0, "promoted cell must support MakeVersion");
+}
+
+/// Board 14867 (hotbed reviews 261 & 264): on a cold daemon sharing a `file://` bucket, looping
+/// `DropCell` + `CreateCell(cell != 0, capacity = 0)` against a stale, deleted, or missing cell
+/// answers every time (`ESTALE`/`EROFS`/`ENOENT`) after the single head GET without downloading
+/// checkpoints/segments or leaving directories on disk, while a dangling symlink at the
+/// destination returns `ALREADY_EXISTS`/`EEXIST` with zero bucket requests, and a cold successful
+/// `TakeCell` demonstrably triggers multi-GET recovery + head update.
+#[test]
+fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket");
+    let seed_dir = dir.path().join("seed");
+    let cold_dir = dir.path().join("cold");
+    std::fs::create_dir(&bucket_dir).unwrap();
+    std::fs::create_dir(&seed_dir).unwrap();
+    std::fs::create_dir(&cold_dir).unwrap();
+    let bucket_url = format!("file://{}/", bucket_dir.display());
+    let master_key: String = (0..32u8).map(|b| format!("{b:02x}")).collect();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master_key);
+        std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+
+    // Seed the cell with committed, uploaded data and advance its placement token to 5 on a
+    // separate `seed` daemon so `cold` starts with an empty decoded-checkpoint and KMS cache.
+    let cell = {
+        let mut seed = Daemon::cold(&seed_dir);
+        let cell = seed.create(NEW, None).unwrap();
+        let vm = seed.open(cell);
+        write(&vm, &pattern(1), b"stale-loop-data");
+        drop(vm);
+        seed.wait_closed(cell);
+        seed.sync(cell).unwrap();
+        seed.drop_cell(cell).unwrap();
+        // Advance the cell's placement token to 5 and append one more commit (below
+        // `CHECKPOINT_MIN_ON_CLOSE` once the initial checkpoint exists) so the bucket holds an
+        // uncheckpointed segment whose recovery requires a recovery-specific `get-range`.
+        assert_eq!(seed.create(cell, Some(5)).unwrap(), cell);
+        let vm2 = seed.open(cell);
+        let data2 = pattern(2);
+        vm2.write(
+            cladefs::ExtentId { cell: vm2.cell(), sequence: 2 },
+            0,
+            &[cladefs::VolatileSlice::from(data2.as_slice())],
+        )
+        .unwrap();
+        vm2.commit(Some(b"uncheckpointed-segment")).unwrap();
+        drop(vm2);
+        seed.wait_closed(cell);
+        seed.sync(cell).unwrap();
+        seed.drop_cell(cell).unwrap();
+        cell
+    };
+
+    let mut daemon = Daemon::cold(&cold_dir);
+    let tenant0_dir = cold_dir.join("disk0/cells").join(base32_id::Padded(0).to_string());
+    let cell_dir = tenant0_dir.join(base32_id::Padded(cell.id).to_string());
+    assert!(!cell_dir.exists());
+
+    let object_counts = |client: &mut control::proto::cladefsd_client::CladefsdClient<
+        tonic::transport::Channel,
+    >,
+                         rt: &tokio::runtime::Runtime| {
+        let counters =
+            rt.block_on(client.get_counters(GetCountersRequest {})).unwrap().into_inner();
+        let storage = counters.object_storage.expect("object_storage counters must be present");
+        let count = |name: &str| {
+            *storage.requests.get(name).unwrap_or_else(|| panic!("missing {name} counter"))
+        };
+        (count("get"), count("get-range"), count("create"), count("update"), count("list"))
+    };
+    let delta = |after: (u64, u64, u64, u64, u64), before: (u64, u64, u64, u64, u64)| {
+        (
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+            after.3 - before.3,
+            after.4 - before.4,
+        )
+    };
+
+    // Warm one-time bucket-level routing/identity metadata with an unrelated missing cell in the
+    // same bucket number as `cell` so the target cell stays 100% cold in `ObjectBucket::decoded`
+    // and `CachingKms`, while exact GET counts below reflect only per-call work.
+    let missing = CellId { tenant: cell.tenant, id: (cell.id & !0xffff_ffffu64) | 0xdead_beef };
+    let warmup = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: 0,
+        token: None,
+        tenant: missing.tenant,
+        cell: missing.id,
+        kind: CellKind::Disk as i32,
+        ..Default::default()
+    }));
+    assert_eq!(failure(warmup), (Code::NotFound, Errno::ENOENT));
+
+    // On a 100% cold daemon, 20 stale TakeCell calls must issue exactly 20 head GETs and zero
+    // checkpoint, KMS, segment, write, or list requests.
+    let before_stale = object_counts(&mut daemon.client, &daemon.runtime);
+    for _ in 0..20 {
+        assert_eq!(failure(daemon.drop_cell(cell)), (Code::NotFound, Errno::ENOENT));
+        let taken = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+            capacity: 0,
+            token: None,
+            tenant: cell.tenant,
+            cell: cell.id,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }));
+        assert_eq!(failure(taken), (Code::FailedPrecondition, Errno::ESTALE));
+        assert!(!cell_dir.exists(), "stale TakeCell must not create a local directory");
+    }
+    let stale_delta = delta(object_counts(&mut daemon.client, &daemon.runtime), before_stale);
+    assert_eq!(
+        stale_delta,
+        (20, 0, 0, 0, 0),
+        "20 stale TakeCell calls must issue exactly 20 head GETs and zero checkpoint/segment/write/list requests"
+    );
+
+    // Dangling symlink at the destination path must fail ALREADY_EXISTS / EEXIST through gRPC
+    // without touching the bucket (hotbed review 264 #1448).
+    std::fs::create_dir_all(&tenant0_dir).unwrap();
+    std::os::unix::fs::symlink(cold_dir.join("nowhere"), &cell_dir).unwrap();
+    let before_dangling = object_counts(&mut daemon.client, &daemon.runtime);
+    let dangling = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: 0,
+        token: None,
+        tenant: cell.tenant,
+        cell: cell.id,
+        kind: CellKind::Disk as i32,
+        ..Default::default()
+    }));
+    assert_eq!(failure(dangling), (Code::AlreadyExists, Errno::EEXIST));
+    assert_eq!(
+        delta(object_counts(&mut daemon.client, &daemon.runtime), before_dangling),
+        (0, 0, 0, 0, 0),
+        "dangling destination symlink must fail EEXIST without issuing bucket requests"
+    );
+    std::fs::remove_file(&cell_dir).unwrap();
+
+    // Positive control on the cold daemon: the seeded cell has 1 uncheckpointed segment (below
+    // `CHECKPOINT_MIN_ON_CLOSE`), so a cold successful TakeCell(token = 5) must issue at least 1
+    // recovery-specific `get-range` (segment footer read, never issued by head GET or mirror
+    // discovery) and at least 1 head `update` (hotbed review 264 #1449, review 266 #1455).
+    let before_ok = object_counts(&mut daemon.client, &daemon.runtime);
+    assert_eq!(daemon.create(cell, Some(5)).unwrap(), cell);
+    let ok_delta = delta(object_counts(&mut daemon.client, &daemon.runtime), before_ok);
+    assert!(
+        ok_delta.1 >= 1 && ok_delta.3 >= 1,
+        "cold successful TakeCell must perform segment recovery (get-range >= 1) and head update (>= 1): {ok_delta:?}"
+    );
+
+    // Delete the cell at the higher placement token (5), then loop DropCell + TakeCell(capacity 0).
+    daemon.delete(cell).unwrap();
+    let before_deleted = object_counts(&mut daemon.client, &daemon.runtime);
+    for _ in 0..10 {
+        assert_eq!(failure(daemon.drop_cell(cell)), (Code::NotFound, Errno::ENOENT));
+        let taken = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+            capacity: 0,
+            token: None,
+            tenant: cell.tenant,
+            cell: cell.id,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }));
+        assert_eq!(failure(taken), (Code::FailedPrecondition, Errno::EROFS));
+        assert!(!cell_dir.exists(), "deleted TakeCell must not create a local directory");
+    }
+    let deleted_delta = delta(object_counts(&mut daemon.client, &daemon.runtime), before_deleted);
+    assert_eq!(
+        deleted_delta,
+        (10, 0, 0, 0, 0),
+        "10 deleted TakeCell calls must issue exactly 10 head GETs and zero recovery/write requests"
+    );
+
+    // Nonexistent cell ID -> ENOENT with exactly 1 head GET and zero other requests.
+    let missing = CellId { tenant: 0, id: 0xdead_beef };
+    let before_missing = object_counts(&mut daemon.client, &daemon.runtime);
+    let taken = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: 0,
+        token: None,
+        tenant: missing.tenant,
+        cell: missing.id,
+        kind: CellKind::Disk as i32,
+        ..Default::default()
+    }));
+    assert_eq!(failure(taken), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(
+        delta(object_counts(&mut daemon.client, &daemon.runtime), before_missing),
+        (1, 0, 0, 0, 0)
+    );
+}
+
+/// board 15656: `WarmVersion` RPC and `ForkCellRequest.warm` kick off Stage 2 whole-segment
+/// hydration of a base version into a cold daemon's `PartCache` even before any guest opens a
+/// fork, and refuse `version == 0` with `EINVAL`.
+#[test]
+fn warm_version_and_fork_warm_hydrate_cold_part_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket");
+    let seed_dir = dir.path().join("seed");
+    let cold_dir = dir.path().join("cold");
+    let part_cache_dir = dir.path().join("part-cache");
+    std::fs::create_dir(&bucket_dir).unwrap();
+    std::fs::create_dir(&seed_dir).unwrap();
+    std::fs::create_dir(&cold_dir).unwrap();
+    std::fs::create_dir(&part_cache_dir).unwrap();
+    let bucket_url = format!("file://{}/", bucket_dir.display());
+    let master_key: String = (0..32u8).map(|b| format!("{b:02x}")).collect();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master_key);
+        std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+
+    // Seed a cell with several MiB of data and make a version.
+    let (base, version) = {
+        let mut seed = Daemon::cold(&seed_dir);
+        let base = seed.create(NEW, None).unwrap();
+        let vm = seed.open(base);
+        let payload: Vec<u8> = (0..(4 << 20)).map(|i| ((i * 31) ^ (i >> 8)) as u8).collect();
+        vm.write(
+            cladefs::ExtentId { cell: vm.cell(), sequence: 1 },
+            0,
+            &[cladefs::VolatileSlice::from(payload.as_slice())],
+        )
+        .unwrap();
+        vm.commit(Some(b"warm-base")).unwrap();
+        drop(vm);
+        seed.wait_closed(base);
+        seed.sync(base).unwrap();
+        let version = seed.version(base).unwrap().version;
+        (base, version)
+    };
+
+    // Start a fresh cold daemon with an empty PartCache sharing the bucket (board 15645 / 15915:
+    // configure the part cache explicitly rather than via removed legacy env vars).
+    let mut cold = Daemon::cold_with_part_cache(&cold_dir, &part_cache_dir, 512u64 << 20);
+
+    // version == 0 -> EINVAL.
+    let bad = cold.runtime.block_on(cold.client.warm_version(WarmVersionRequest {
+        tenant: base.tenant,
+        cell: base.id,
+        version: 0,
+        target_tenant: None,
+    }));
+    assert_eq!(failure(bad), (Code::InvalidArgument, Errno::EINVAL));
+
+    // Call WarmVersion with zero guest forks open -> schedules Stage 2 hydration immediately.
+    let resp = cold
+        .runtime
+        .block_on(cold.client.warm_version(WarmVersionRequest {
+            tenant: base.tenant,
+            cell: base.id,
+            version,
+            target_tenant: None,
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(resp.scheduled, "WarmVersion must schedule Stage 2 hydration when PartCache is active");
+
+    // Wait for Stage 2 hydration to complete into the cold PartCache.
+    use cladefs_core::hydrate::{HydrationMode, StopReason};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut hydrated_parts = 0u64;
+    while std::time::Instant::now() < deadline {
+        let stats = cold.inner.host().hydrator().stats();
+        hydrated_parts = stats.parts(HydrationMode::Whole) + stats.parts(HydrationMode::Coalesced);
+        if hydrated_parts > 0
+            && stats.promotions_stage2 >= 1
+            && stats.stopped(StopReason::Complete) >= 1
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let stats = cold.inner.host().hydrator().stats();
+    assert!(
+        stats.promotions_stage2 >= 1
+            && stats.stopped(StopReason::Complete) >= 1
+            && hydrated_parts > 0,
+        "expected WarmVersion to complete Stage 2 hydration with zero forks open, got {stats:?}"
+    );
+
+    // ForkCell with `warm: Some(true)` also succeeds cleanly.
+    let forked = cold
+        .runtime
+        .block_on(cold.client.fork_cell(ForkCellRequest {
+            tenant: base.tenant,
+            cell: base.id,
+            version,
+            warm: Some(true),
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert_ne!(forked.cell, base.id);
 }

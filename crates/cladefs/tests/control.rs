@@ -84,6 +84,19 @@ fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
         "a head written twice within {:?}: the bucket spaces no writes",
         started.elapsed()
     );
+    // A fork of a version placed as asked, in the same call: no PlaceCell after.
+    let version = daemon.version(cell).unwrap();
+    let request = ForkCellRequest {
+        version: version.version,
+        tenant: version.tenant,
+        cell: version.cell,
+        token: Some(9),
+        ..Default::default()
+    };
+    let forked = daemon.runtime.block_on(daemon.client.fork_cell(request)).unwrap().into_inner();
+    let forked = CellId { tenant: forked.tenant, id: forked.cell };
+    let stat = daemon.stat(forked).unwrap();
+    assert_eq!((stat.placement_token, stat.taken_token), (9, 9), "{stat:?}");
     daemon.delete(warm).unwrap();
 }
 
