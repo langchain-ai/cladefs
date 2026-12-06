@@ -38,20 +38,51 @@ const MAX_PINNED_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct PinTable {
-    map: HashMap<u64, Vec<Arc<PlacedGuard>>>,
-    order: VecDeque<u64>,
+    map: HashMap<u64, (u64, Vec<Arc<PlacedGuard>>)>,
+    order: VecDeque<(u64, u64)>,
+    next_epoch: u64,
 }
 
 impl PinTable {
     fn insert(&mut self, hp: u64, guard: Arc<PlacedGuard>) {
-        if !self.map.contains_key(&hp) {
-            self.order.push_back(hp);
-        }
-        self.map.entry(hp).or_default().push(guard);
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        let epoch = self.next_epoch;
+        let entry = self.map.entry(hp).or_insert_with(|| (epoch, Vec::new()));
+        entry.0 = epoch;
+        entry.1.push(guard);
+        self.order.push_back((hp, epoch));
+        self.maybe_compact();
     }
 
     fn remove(&mut self, hp: u64) {
-        self.map.remove(&hp);
+        if self.map.remove(&hp).is_some() {
+            self.maybe_compact();
+        }
+    }
+
+    fn pop_oldest(&mut self) -> Option<u64> {
+        while let Some((hp, epoch)) = self.order.pop_front() {
+            if self.map.get(&hp).is_some_and(|(cur, _)| *cur == epoch) {
+                return Some(hp);
+            }
+        }
+        None
+    }
+
+    fn requeue(&mut self, hp: u64) {
+        if let Some((cur_epoch, _)) = self.map.get_mut(&hp) {
+            self.next_epoch = self.next_epoch.wrapping_add(1);
+            *cur_epoch = self.next_epoch;
+            self.order.push_back((hp, *cur_epoch));
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        let cap = self.map.len().saturating_mul(2).saturating_add(64);
+        if self.order.len() > cap {
+            let map = &self.map;
+            self.order.retain(|(hp, epoch)| map.get(hp).is_some_and(|(cur, _)| *cur == *epoch));
+        }
     }
 
     fn len(&self) -> usize {
@@ -190,7 +221,14 @@ impl InProcessDaxState {
                 }
                 Some(Contents::Extent { extent, offset }) => {
                     if offset.is_multiple_of(host_ps)
-                        && self.try_map_arena_extent(&mut pins, extent, offset, run_start, len)?
+                        && self.try_map_arena_extent(
+                            &mut pins,
+                            extent,
+                            offset,
+                            run_start,
+                            len,
+                            hp_start..chunk_end,
+                        )?
                     {
                         for hp in (run_start..run_end).step_by(host_ps as usize) {
                             self.set_host_page_clean(hp);
@@ -235,8 +273,11 @@ impl InProcessDaxState {
         Ok(())
     }
 
-    /// Evicts or privatizes previously pinned arena host pages until `pins.len() <= target_len`,
-    /// releasing their slab `PlacedGuard`s immediately without losing dirty writes (review 686 #4308).
+    /// Privatizes previously pinned arena host pages into anonymous RW mappings until
+    /// `pins.len() <= target_len`, releasing their slab `PlacedGuard`s immediately without ever
+    /// installing `PROT_NONE` or clearing `state_table` inside V8's fault callback (review 686
+    /// #4308, review 689 #4317). Every page V8 may have already validated for a multi-page access
+    /// (`memory.copy` / unaligned load) remains mapped RW with identical contents and state.
     fn evict_pinned_pages(&self, pins: &mut PinTable, target_len: usize, exclude: Range<u64>) {
         if self.is_shared || pins.len() <= target_len {
             return;
@@ -244,123 +285,70 @@ impl InProcessDaxState {
         let host_ps = self.host_ps;
         let sub_pages = host_ps / DAX_PAGE_SIZE;
         let mut deferred = Vec::new();
-        let mut scratch = Vec::new();
+        let mut scratch = vec![0u8; host_ps as usize];
 
         while pins.len() > target_len {
-            let Some(victim_hp) = pins.order.pop_front() else {
+            let Some(victim_hp) = pins.pop_oldest() else {
                 break;
             };
-            if !pins.map.contains_key(&victim_hp) {
-                continue;
-            }
             if victim_hp >= exclude.start && victim_hp < exclude.end {
                 deferred.push(victim_hp);
                 continue;
             }
 
-            let mut all_clean = true;
             let mut any_mapped = false;
             for i in 0..sub_pages {
-                let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE) else {
-                    all_clean = false;
-                    break;
-                };
-                let st = self.state_table[pfn].load(Ordering::Acquire);
-                if st != 0 {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE)
+                    && self.state_table[pfn].load(Ordering::Acquire) != 0
+                {
                     any_mapped = true;
-                }
-                if st != 1 {
-                    all_clean = false;
+                    break;
                 }
             }
-
             if !any_mapped {
                 pins.remove(victim_hp);
                 continue;
             }
 
             let dst = (self.phys_base + victim_hp) as usize;
-            if all_clean {
-                // Clean host page: clear state_table 1 -> 0, remap PROT_NONE, drop slab pin.
-                let mut cleared = 0u64;
-                for i in 0..sub_pages {
-                    let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE) else {
-                        break;
-                    };
-                    if self.state_table[pfn]
-                        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        break;
-                    }
-                    cleared += 1;
-                }
-                if cleared == sub_pages {
-                    // SAFETY: Single-threaded non-shared memory; all sub-pages are state 0 and
-                    // inside our exclusive DAX window.
-                    let mapped = unsafe {
-                        libc::mmap(
-                            self.base_ptr.add(dst).cast::<c_void>(),
-                            host_ps as usize,
-                            libc::PROT_NONE,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                            -1,
-                            0,
-                        )
-                    };
-                    if mapped != libc::MAP_FAILED {
-                        pins.remove(victim_hp);
-                        continue;
-                    }
-                }
-                for i in 0..cleared {
-                    if let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE) {
-                        self.state_table[pfn].store(1, Ordering::Release);
-                    }
-                }
-                deferred.push(victim_hp);
-            } else {
-                // Dirty (or partially dirty) host page: copy into private anonymous RW page so
-                // dirty bytes and `state_table` stay intact while releasing the slab arena pin.
-                scratch.resize(host_ps as usize, 0);
-                // SAFETY: `victim_hp` is currently mapped RW inside our exclusive DAX window.
+            // SAFETY: `victim_hp` is currently mapped RW inside our exclusive DAX window.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.base_ptr.add(dst),
+                    scratch.as_mut_ptr(),
+                    host_ps as usize,
+                );
+            }
+            // SAFETY: Replacing file-backed MAP_PRIVATE mapping with an anonymous RW page at the
+            // same fixed address on a single-threaded non-shared Wasm memory keeps all bytes and
+            // `state_table` entries intact while releasing the slab arena pin.
+            let mapped = unsafe {
+                libc::mmap(
+                    self.base_ptr.add(dst).cast::<c_void>(),
+                    host_ps as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if mapped != libc::MAP_FAILED {
+                // SAFETY: Newly mapped anonymous RW page of `host_ps` bytes.
                 unsafe {
                     ptr::copy_nonoverlapping(
+                        scratch.as_ptr(),
                         self.base_ptr.add(dst),
-                        scratch.as_mut_ptr(),
                         host_ps as usize,
                     );
                 }
-                // SAFETY: Replacing file-backed MAP_PRIVATE mapping with anonymous RW page at the
-                // same fixed address on a single-threaded non-shared Wasm memory.
-                let mapped = unsafe {
-                    libc::mmap(
-                        self.base_ptr.add(dst).cast::<c_void>(),
-                        host_ps as usize,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                        -1,
-                        0,
-                    )
-                };
-                if mapped != libc::MAP_FAILED {
-                    // SAFETY: Newly mapped anonymous RW page of `host_ps` bytes.
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            scratch.as_ptr(),
-                            self.base_ptr.add(dst),
-                            host_ps as usize,
-                        );
-                    }
-                    pins.remove(victim_hp);
-                } else {
-                    deferred.push(victim_hp);
-                }
+                pins.remove(victim_hp);
+            } else {
+                deferred.push(victim_hp);
             }
         }
 
         for hp in deferred {
-            pins.order.push_back(hp);
+            pins.requeue(hp);
         }
     }
 
@@ -371,13 +359,14 @@ impl InProcessDaxState {
         ext_off: u64,
         disk_at: u64,
         len: u64,
+        fault_chunk: Range<u64>,
     ) -> Result<bool> {
         if pins.len() >= self.max_pinned_host_pages {
             if self.is_shared {
                 return Ok(false);
             }
             let target = (self.max_pinned_host_pages * 3) / 4;
-            self.evict_pinned_pages(pins, target, disk_at..disk_at + len);
+            self.evict_pinned_pages(pins, target, fault_chunk.clone());
         }
 
         let host_ps = self.host_ps;
@@ -396,10 +385,11 @@ impl InProcessDaxState {
         let placements = match self.daemon.block_on(cached.place_pinned(pages.clone())) {
             Ok(p) => p,
             Err(errno) => {
-                // Release our own arena pins and retry once; if the shared arena is still under
-                // pressure, fall back to anonymous `blocks.read` instead of failing the guest
-                // (review 686 #4308). Real host V8 DAX fault callback, outside the simulation.
-                self.evict_pinned_pages(pins, 0, disk_at..disk_at + len);
+                // Release our own arena pins (privatizing in place) and retry once; if the shared
+                // arena is still under pressure, fall back to anonymous `blocks.read` instead of
+                // failing the guest (review 686 #4308, review 689 #4317). Real host V8 DAX fault
+                // callback, outside the simulation.
+                self.evict_pinned_pages(pins, 0, fault_chunk);
                 match self.daemon.block_on(cached.place_pinned(pages.clone())) {
                     Ok(p) => p,
                     Err(retry_errno) => {
