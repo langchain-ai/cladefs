@@ -25,6 +25,10 @@
 //!   byte offset as the nonce, eliminating any AES-GCM nonce reuse with a concurrent old writer.
 //! - Segment rollover appends `WalRecord::Rolled` strictly below `MaxParts` (`rollBeforeLimit`)
 //!   before creating `seg + 1` (`rollBeforeNext`).
+//! - A writer stopped cleanly ends its open segment with `WalRecord::Rolled` (`rollOnClose`), so
+//!   that the next opening of the cell on its host, going on from the taking its close kept, every
+//!   commit acknowledged cold (`keepAfterAck`), appends at the segment after, fencing nothing, and a
+//!   later taker's walk passes all both wrote ([`WalLeft`], board 16392).
 //! - Takeover preserves `head.fast_wal.active` (`keepOldWalInHead`), validates the active bucket
 //!   URL against `CLADEFSD_FAST_WAL_ALLOWED_BUCKETS`, fences and recovers the old epoch's WAL
 //!   segments across rollovers (`fenceFollowsRoll`), flushes recovered commits to cold segments,
@@ -1217,6 +1221,23 @@ impl OpenSegment {
     }
 }
 
+/// cladefs: where a clean close left its epoch's fast WAL, for its host's next opening of the cell,
+/// going on from the taking it kept at the same epoch, to go on with (board 16392, doc-33 "Cells
+/// made off the bucket path"; specs/fast-wal's `Close` and `Resume`).
+#[derive(Debug)]
+pub(crate) enum WalLeft {
+    /// Its per-cell WAL, its open segment ended with `Rolled` (`rollOnClose`), so that a taker's
+    /// walk passes all it wrote: the segment the next opening's writer begins, and its segments
+    /// rolled but not reclaimed yet, which that writer reclaims. A host with a shared stream for
+    /// the cell's bucket moves the cell to it by a state instead, as a take would.
+    Cell { next_segment: u64, rolled: VecDeque<(u64, u64)> },
+    /// The host's shared stream its head names, its registration gone: the next opening registers
+    /// on it again, or, the hub having moved on from it, degrades and moves to the hub's stream by
+    /// a state once what it holds is acknowledged cold
+    /// ([`crate::fast_wal_shared::SharedFastWalHub::register_cell`]).
+    Stream,
+}
+
 /// Background fast WAL writer task owning append sequencing, adaptive batching, large-extent
 /// pre-upload, proactive rollover, and rolled-segment tombstone reclamation.
 pub struct FastWalWriter<C: Bucket, F: Bucket> {
@@ -1276,26 +1297,57 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         }
     }
 
-    /// Runs the writer loop until stopped or fenced.
-    pub async fn run(mut self) {
-        loop {
+    /// cladefs: the writer going on with its epoch's WAL where a clean close of the cell's last
+    /// opening on this host left it, `next_segment` and its segments rolled not reclaimed,
+    /// `rolled` ([`WalLeft::Cell`], board 16392): never at a segment that opening wrote.
+    pub(crate) fn resumed(mut self, next_segment: u64, rolled: VecDeque<(u64, u64)>) -> Self {
+        self.next_segment = next_segment;
+        self.rolled = rolled;
+        self
+    }
+
+    /// Runs the writer loop until stopped or fenced. Stopped cleanly, it ends its open segment with
+    /// `Rolled` (`rollOnClose`, board 16392) and returns where it left its WAL, for the next
+    /// opening of the cell here to go on with; none if it was fenced, failed or halted, or its
+    /// `Rolled` landed not.
+    pub(crate) async fn run(mut self) -> Option<WalLeft> {
+        let stopped = loop {
             self.reclaim_rolled().await;
             let (batch, stopped) = self.take_batch().await;
             if batch.is_empty() {
                 if stopped {
-                    break;
+                    break true;
                 }
                 continue;
             }
             if let Err(err) = self.flush_batch(batch).await {
                 self.sink.fail(err);
-                break;
+                break false;
             }
             if self.halted {
-                break;
+                break false;
+            }
+        };
+        let ended = stopped && self.sink.failed().is_none() && self.end_segment().await;
+        self.reclaim_rolled().await;
+        let Self { next_segment, rolled, .. } = self;
+        ended.then_some(WalLeft::Cell { next_segment, rolled })
+    }
+
+    /// cladefs: ends its open segment, if it has one, with `Rolled`, its sink stopped
+    /// (`rollOnClose`, board 16392): a later taker walks past all it wrote to the segment the next
+    /// writer of its epoch here begins. Whether it ended: not if the `Rolled` landed not, its
+    /// bucket refusing it or out (the sink stopped, it gives up on a transient failure).
+    async fn end_segment(&mut self) -> bool {
+        let Some(open) = &self.open else { return true };
+        let covered = open.max_commit_epoch;
+        match self.roll_current_segment(covered).await {
+            Ok(rolled) => rolled && !self.halted,
+            Err(err) => {
+                log::warn!("cladefs: ending cell {}'s fast WAL segment: {err}", self.cell);
+                false
             }
         }
-        self.reclaim_rolled().await;
     }
 
     fn rolled_ready(&self) -> bool {

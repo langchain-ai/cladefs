@@ -10,9 +10,6 @@
 # scripts/check-exclusions.py holds each line's task open, scripts/test-weakening.py flags a line
 # added.
 #
-# At the Fast WAL level a cell's first ServeMemory takes it, fencing the WAL of the making's
-# epoch, and activates its own: two writes of a head created within the second (measured
-# 2026-12-06: 2.0 s). doc-33's zonal made record (`<C>made`) would let it go on from the making;
-# it is a format of its own, awaiting the user's approval. Every other RPC of a boot is within its
-# budget at both levels, in both worlds, since board 16305's local fork and unborn cells.
-board 16305 daemon fast-wal ServeMemory
+# Every RPC of a boot is within its budget at both levels, in both worlds: board 16305's local
+# fork and unborn cells, and at the Fast WAL level ServeMemory going on from the taking its making
+# left, its WAL continued (board 16392).

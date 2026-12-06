@@ -133,6 +133,27 @@
 (*   `offset = 0` retries (DeleteClearsRolled).                            *)
 (* - walContiguous: fast-WAL appends never skip a commit not already      *)
 (*   acknowledged cold (WalSkipsUnacked).                                  *)
+(*                                                                         *)
+(* The same host's next opening (board 16392, doc-33 "Cells made off the   *)
+(* bucket path"): a writer closing cleanly keeps its taking in its host's  *)
+(* memory (`Close`: the session "kept", lost with the host), and the       *)
+(* host's next opening goes on from it at the same epoch while the record  *)
+(* still names that epoch (`Resume`, the code's `Takings::take` and        *)
+(* `head::Read::left_by`): no claim, no fence, its epoch's WAL continued   *)
+(* at the segment the kept taking names, its history the cell's as the     *)
+(* bucket holds it. A writer resumed after a take is a zombie as any, its  *)
+(* appends refused by the taker's fence: the record's check is what keeps  *)
+(* it from serving, not a WAL rule.                                        *)
+(*                                                                         *)
+(* - rollOnClose: a close keeping its taking ends its WAL's open segment   *)
+(*   with `rolled` first, the next opening's writer starting at the        *)
+(*   segment after, so a taker's walk passes what the closer wrote         *)
+(*   (NoRollOnClose: the closer's segment left open, the next opening      *)
+(*   appending past the segment a taker's fence stops at).                 *)
+(* - keepAfterAck: a taking is kept only once every commit its writer      *)
+(*   holds is acknowledged cold, as the next opening reads no WAL of its   *)
+(*   epoch (NoKeepAfterAck: a commit told durable by the WAL alone, gone   *)
+(*   from the next opening's history).                                     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
@@ -169,11 +190,13 @@ AllRules == {
     "madeReadBeforeClaim",
     "forkToldAfterMade",
     "takeMadeFork",
-    "giveUpUnmadeOnly"
+    "giveUpUnmadeOnly",
+    "rollOnClose",
+    "keepAfterAck"
 }
 
 AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast", "stateFirst",
-          "sweepMade", "forkFast"}
+          "sweepMade", "forkFast", "keep"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -229,7 +252,8 @@ NoSes == [
     headAcked  |-> 0,
     made       |-> 0,
     recorded   |-> FALSE,
-    forkWait   |-> FALSE
+    forkWait   |-> FALSE,
+    resumed    |-> FALSE
 ]
 
 VARIABLES
@@ -257,7 +281,9 @@ VARIABLES
     walObj,     \* [ep \in Epochs |-> [seg \in Segs |-> Seq(Entry)]] in the fast zonal bucket
     inFlight,   \* set of in-flight append/roll requests to the fast zonal bucket
     doneReqs,   \* set of requests accepted by the fast zonal bucket (for writer ack)
-    ses,        \* [h \in Hosts |-> session state] (volatile memory only; lost on crash)
+    ses,        \* [h \in Hosts |-> session state] (volatile memory only; lost on crash): "kept", a
+                \* taking a clean close left its host's next opening, at epoch `ep`, its WAL's
+                \* next segment `curSeg`
     told,       \* commits acknowledged to the guest (FastWal or Uploaded)
     large,      \* commits that carry a large extent
     pred,       \* [id \in Ids |-> preceding commit ID when created, or 0]
@@ -308,7 +334,7 @@ TypeOK ==
     /\ rec.epoch \in 0..MaxTakes
     /\ OpenedEp \in 0..MaxTakes
     /\ \A h \in Hosts : ses[h].st \in {"none", "freezing", "fencing", "recovering", "activating",
-                                       "serving"}
+                                       "serving", "kept"}
     /\ told \subseteq Ids
     /\ large \subseteq Ids
 
@@ -351,7 +377,8 @@ Take(h) ==
         F == IF zonal THEN zmade ELSE OpenedEp
         fresh == F = 0
     IN
-    /\ ses[h].st = "none"
+    \* A taking kept, gone with the take (`Takings::take`: once, whatever it finds).
+    /\ ses[h].st \in {"none", "kept"}
     /\ e <= MaxTakes
     /\ ~rec.deleted
     /\ R("takeMadeFork") => ~rec.forking
@@ -753,6 +780,46 @@ LearnFastWal(h) ==
                    crashes>>
 
 (***************************************************************************)
+(* The same host's next opening: Close keeps the taking, Resume goes on    *)
+(***************************************************************************)
+
+\* Writer h closes cleanly, its taking kept for its host's next opening (`Takings::keep`): nothing
+\* in flight; by keepAfterAck, every commit it holds acknowledged cold; by rollOnClose, its WAL's
+\* open segment ended with `rolled` (SendRoll, landed), the next opening's writer to start at the
+\* segment after. Without, it leaves the segment open and the next opening starts past it.
+Close(h) ==
+    LET s == ses[h] IN
+    /\ "keep" \in Can
+    /\ s.st = "serving"
+    \* Its taking the record's, opened: a clean close's last GET found it so.
+    /\ rec.epoch = s.ep /\ OpenedEp = s.ep
+    /\ s.pendReq = NoReq
+    /\ R("keepAfterAck") => s.headAcked = Len(s.log)
+    /\ R("rollOnClose") => s.walOff = 0
+    /\ s.walOff = 0 \/ s.curSeg < MaxSegs
+    /\ ses' = [ses EXCEPT ![h] = [NoSes EXCEPT !.st = "kept", !.ep = s.ep,
+                                   !.curSeg = IF s.walOff = 0 THEN s.curSeg ELSE s.curSeg + 1]]
+    /\ UNCHANGED <<rec, states, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred,
+                   next, crashes>>
+
+\* h's next opening goes on from the taking it kept, the record still naming its epoch (its object
+\* unwritten since, `head::Read::left_by`): no claim, no fence, no state; serving at once on the cell
+\* as the bucket holds it, its epoch's WAL continued at the segment the kept taking names.
+Resume(h) ==
+    LET s == ses[h]
+        hist == IdsOf(View)
+    IN
+    /\ s.st = "kept"
+    /\ rec.epoch = s.ep
+    /\ ses' = [ses EXCEPT ![h] = [NoSes EXCEPT !.st = "serving", !.ep = s.ep, !.curSeg = s.curSeg,
+                                   !.base = StateOfEp(s.ep).closed, !.log = hist,
+                                   !.walSent = Len(hist), !.walAcked = Len(hist),
+                                   !.coldSent = Len(hist), !.coldLanded = Len(hist),
+                                   !.headAcked = Len(hist), !.resumed = TRUE]]
+    /\ UNCHANGED <<rec, states, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred,
+                   next, crashes>>
+
+(***************************************************************************)
 (* Background cold uploader, WAL deletion, sweeping, and cold GC           *)
 (***************************************************************************)
 
@@ -773,7 +840,8 @@ ColdSend(h) ==
                    inFlight, doneReqs, told, large, pred, next, crashes>>
 
 \* A cold PUT lands, whenever, though its writer has gone: its epoch's segments extended; its
-\* writer, if it still is, told.
+\* writer, if it still is, told: the writer of its epoch whose history it is a prefix of (a writer
+\* resumed from a kept taking is told nothing of a PUT its closer sent that it does not hold).
 ColdDeliver(m) ==
     /\ m \in coldIF
     /\ coldIF' = coldIF \ {m}
@@ -781,6 +849,7 @@ ColdDeliver(m) ==
     /\ lateCold' = (lateCold \/ m.ep < rec.epoch)
     /\ ses' = [h \in Hosts |->
                  IF ses[h].st = "serving" /\ ses[h].ep = m.ep
+                    /\ IsPrefix(m.ids, SubSeq(ses[h].log, Len(ses[h].base) + 1, Len(ses[h].log)))
                  THEN [ses[h] EXCEPT !.coldLanded =
                           IF Len(ses[h].base) + Len(m.ids) > @ THEN Len(ses[h].base) + Len(m.ids)
                           ELSE @]
@@ -874,6 +943,7 @@ Next ==
         \/ Commit(h) \/ SendBatch(h) \/ SendRoll(h) \/ LearnFastWal(h)
         \/ ColdSend(h) \/ ColdAck(h) \/ CrashHost(h) \/ MakeFast(h) \/ ColdCreate(h)
         \/ MakerForked(h) \/ CellGone(h)
+        \/ Close(h) \/ Resume(h)
         \/ \E id \in Ids : PutLargeExtent(h, id)
         \/ \E seg \in Segs : DeleteWal(h, seg)
     \/ \E req \in inFlight : DeliverFastWal(req) \/ RejectFastWal(req)
@@ -965,5 +1035,9 @@ NoMakerFenced == ~makerFenced
 \* Reachability (ReachesSupersededNewest): a taker's state is the newest while the record has moved
 \* past it (trustedCleanup).
 NoSupersededNewest == ~\E x \in states : x.ep = OpenedEp /\ x.ep < rec.epoch /\ x.ep > 1
+
+\* Reachability (ReachesContinued): a writer resumed from a kept taking appended to its epoch's WAL
+\* past the segment the closer rolled.
+NoContinued == ~\E h \in Hosts : ses[h].resumed /\ ses[h].curSeg > 0 /\ ses[h].walOff > 0
 
 =============================================================================
