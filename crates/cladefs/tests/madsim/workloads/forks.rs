@@ -415,6 +415,8 @@ struct Plan {
     forks: Arc<Forks>,
     /// How long after the step begins its host is killed, or its base deleted.
     after: Duration,
+    /// Where its host's kill and start again run, which the heal waits for.
+    restarts: Arc<super::Restarts>,
 }
 
 impl Plan {
@@ -560,16 +562,16 @@ impl Plan {
 
     /// A version forked on another host, killed as it forks, and started again a while after: the
     /// fork is finished or deleted by its host's start, and the fork asked for again, answered
-    /// once the host is back up. The restart is a task of its own, which the heal doesn't abort:
-    /// one aborted between a kill and its start leaves the host down for good.
+    /// once the host is back up. The restart is the run's ([`super::Restarts`]), which the heal
+    /// waits for.
     async fn killed(&self) {
         let Some((cell, version, held)) = self.pick() else { return };
         let (target, after) = (self.targets[0], self.after);
         let id = self.nodes[target];
-        drop(madsim::task::spawn(async move {
+        self.restarts.spawn(async move {
             madsim::time::sleep(after).await;
             node_local::restart(id).await;
-        }));
+        });
         let _ = self.fork(target, cell, version, &held).await;
     }
 
@@ -591,7 +593,7 @@ impl Plan {
             let dies = Duration::from_micros(1u64 << rng.gen_range(10..19u32));
             (dies, Duration::from_millis(rng.gen_range(200..1500)), rng.gen_range(0..300))
         };
-        drop(madsim::task::spawn(async move {
+        self.restarts.spawn(async move {
             madsim::time::sleep(dies).await;
             // Its disk lost only if down still: another step's restart may have started it again as
             // its tasks drained (board 16186, seed 63).
@@ -606,7 +608,7 @@ impl Plan {
             }
             madsim::time::sleep(back).await;
             node_local::restart(id).await;
-        }));
+        });
         let dropping = async {
             madsim::time::sleep(Duration::from_millis(drops)).await;
             self.drop_version(version).await
@@ -797,6 +799,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                 told: round.told.clone(),
                 forks: forks.clone(),
                 after,
+                restarts: round.restarts.clone(),
             };
             round.manager.spawn(async move {
                 madsim::time::sleep(begun).await;

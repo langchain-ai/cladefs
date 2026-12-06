@@ -124,13 +124,12 @@ fn rivals(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 
 /// cladefs: host `host` (0-based) killed `after` a while, as its process dies, mid-take if `after`
 /// falls in a rival's: its disk lost now and then, as the seed says, and started again up to two
-/// seconds after. The task is its own, which the heal doesn't abort: one aborted between a kill
-/// and its start leaves the host down for good (as `workloads::forks`' kills).
+/// seconds after. The task is the run's ([`super::Restarts`]), which the heal waits for.
 fn crash(round: &Round<'_>, host: usize, after: Duration) {
     let id = round.nodes[host].id();
     let loses = round.profile.lose && madsim::rand::thread_rng().gen_bool(0.5);
     let down = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
-    drop(madsim::task::spawn(async move {
+    round.restarts.spawn(async move {
         madsim::time::sleep(after).await;
         // Its disk lost only if down still: not if another's restart started it as it drained.
         if node_local::kill(id).await && loses {
@@ -139,7 +138,7 @@ fn crash(round: &Round<'_>, host: usize, after: Duration) {
         }
         madsim::time::sleep(down).await;
         node_local::restart(id).await;
-    }));
+    });
 }
 
 /// cladefs: a stretch of trouble for a fast WAL cell's buckets, as the seed says: after a time, one

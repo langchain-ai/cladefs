@@ -17,6 +17,28 @@ pub(crate) mod forks;
 pub(crate) mod stale;
 pub(crate) mod zombies;
 
+/// cladefs: a run's tasks that kill a host and start it again, which the heal waits for before its
+/// last take rather than aborting them: one aborted between a kill and its start leaves the host
+/// down for good, and one left running kills a host after the take, its disk lost, so the check's
+/// open finds no cell (board 14718).
+#[derive(Default)]
+pub(crate) struct Restarts(std::sync::Mutex<Vec<madsim::task::JoinHandle<()>>>);
+
+impl Restarts {
+    /// Runs `restart`, a host's kill and its start again, until the heal.
+    pub(crate) fn spawn(&self, restart: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.0.lock().unwrap().push(madsim::task::spawn(restart));
+    }
+
+    /// Once every restart spawned has run to its end.
+    pub(crate) async fn settled(&self) {
+        let restarts = std::mem::take(&mut *self.0.lock().unwrap());
+        for restart in restarts {
+            restart.await.expect("a host's restart panicked");
+        }
+    }
+}
+
 /// A round of the attrition, as its families see it.
 pub(crate) struct Round<'a> {
     pub profile: &'a Profile,
@@ -36,6 +58,8 @@ pub(crate) struct Round<'a> {
     /// The host (0-based) whose writer writes this round, having taken the cell.
     pub host: usize,
     pub told: &'a Arc<Told>,
+    /// Where its steps' kills and starts again run, which the heal waits for.
+    pub restarts: &'a Arc<Restarts>,
 }
 
 /// The attrition healed, its last host (1) having taken the cell, as its families see it.
