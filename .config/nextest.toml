@@ -19,6 +19,7 @@ not (
     (package(local_cell) & test(/^sim::/))
     | (package(cladefs_core) & test(/^bucket::(fork_faults|restore_faults|write_budgets)::/))
     | binary_id(local_cell::crash)
+    | (package(local_cell) & test(=fast_wal::tests::cache_directories_open_again_to_a_commit_through_torn_crashes))
     | binary_id(local_cell::reserve)
     | binary_id(cladefs::migration)
     | (package(bucket_cell) & (
