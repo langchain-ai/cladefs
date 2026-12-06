@@ -337,6 +337,52 @@ they already list.
 - `Bucket::rewritable` and `swaps` stay for 38 writers until a later change retires 38 writing (not
   reading).
 
+## Fast WAL v3: an authenticated host-shared stream (board 16189)
+
+Folded into storage 6 (the user's decision, 2026-12-05); **its format awaits the user's approval.**
+Review 624 (#3932, #3933) on the host-shared stream (fast WAL v2, `CFWAL002`): recovery filters a
+batch's entries by `(tenant, cell, cell_epoch)` read in the clear before it verifies anything, so a
+flipped bit skips a durable commit silently; the rolled marker `CFWS` carries no authenticator, the
+tombstones `CFTX`/`CFTT` neither an authenticator nor a stream epoch, and another cell's fence
+`CFWX` is taken as the stream's end unverified, so a tombstone or fence from elsewhere ends a
+recovery early. v3 authenticates everything recovery trusts, keeping each commit's payload under its
+own cell's DEK (no tenant reads another's).
+
+**The stream key.** A host draws 32 random bytes, K, for each `(host_incarnation, stream_epoch)` it
+opens. Each cell activated on the stream wraps K with its current DEK (AES-KW, as KEKs wrap DEKs:
+doc-16) and names it in its state's `fast_wal.active.shared`, so the cell's taker, holding the
+cell's DEK, unwraps it:
+
+| `SharedWal` field | v38 | v39 |
+|---|---|---|
+| `host_incarnation`, `stream_epoch`, `start_seg` | yes | yes |
+| `key` | — | `{ dek_generation: u32, wrapped: [u8; 40] }`: K under the cell's DEK of that generation (AES-KW, RFC 3394) |
+
+**MACs.** HMAC-SHA-256, truncated to 16 bytes, under `K_mac = HKDF-SHA-256(K, salt = none,
+info = "cladefs fast-wal v3 mac")` (aws-lc-rs, already a dependency). Every MAC's input begins with
+the domain string, the record's magic, `host_incarnation`, `stream_epoch`, `segment` and the
+record's byte offset: a record copied to another stream, segment or offset fails. No nonce, so the
+stream's writer and any cell's taker can MAC records with the one key.
+
+| Record | v2 | v3 |
+|---|---|---|
+| Header | `CFWAL002`, version, incarnation, stream epoch, segment, flags: 40 bytes | `CFWAL003`, version 3, incarnation, stream epoch, segment, flags, then MAC: 56 bytes |
+| Batch `CFWB` | entries, each with its routing in the clear | a directory (count; per entry: tenant, cell, cell epoch, offset, length, and the entry's AEAD tag), the directory's MAC, then the entries, each still encrypted under its cell's DEK |
+| Rolled `CFWS` | magic | magic, the next segment, MAC |
+| Fence `CFWX` | magic, the taker's cell and epoch | the same, then MAC (the taker's cell unwrapped K) |
+| Empty fence `CFTX`, rolled tombstone `CFTT` | 24 bytes: magic, version, incarnation, value | 48 bytes: magic, version, incarnation, stream epoch, value, MAC; still shorter than the header (56), so every writer append at offset 0 or past the header stays refused |
+
+**Recovery.** It verifies the header, then each record's MAC, in order, before it reads anything of
+one; a batch's directory MAC covers every entry's tag, so an entry missing, altered or misrouted
+fails the whole batch. A MAC that fails is **corruption**: recovery stops and the take fails loudly
+(AGENTS.md: no silent fallback), never a record skipped nor a stream treated as ended. Then it
+filters the directory by its cell and decrypts its own entries under the cell's DEK, each entry's
+AEAD binding the same coordinates.
+
+**Gating.** v3 is written only once the bucket's storage gate is 6; a host writes v2 below it. Every
+v2 and v1 object stays readable (`fast_wal_shared::wire` keeps its v2 decoder; recovery dispatches on
+the header's magic). A stream's key never outlives its stream epoch: a new epoch draws a new K.
+
 ## The spec
 
 specs/bucket (Bucket.tla) is rewritten in place (board 16161): `head` is the taking record
