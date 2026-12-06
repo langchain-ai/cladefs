@@ -719,6 +719,10 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         self.map.len()
     }
 
+    fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
     fn retain_keys(&mut self, mut keep: impl FnMut(&K) -> bool) {
         let drop_keys: Vec<K> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
         for key in drop_keys {
@@ -2100,6 +2104,28 @@ impl Cas {
     /// even when they reappear with the same size and ETag (review 769 #4620).
     pub(crate) fn not_found_retire_gen(&self) -> u64 {
         self.not_found_retire_gen.load(Ordering::Acquire)
+    }
+
+    /// Snapshot of pack keys retired due to `404 NotFound` (non-corrupt) that are not currently
+    /// pending startup reconciliation or conflict-quarantined, so `poll_recent_packs` can directly
+    /// probe restored historical packs outside the today/yesterday listing window without
+    /// re-listing old day directories (review 776 #4634).
+    pub(crate) fn not_found_retired_pack_keys(&self) -> Vec<Arc<str>> {
+        let retired_packs = self.retired_packs.lock().unwrap();
+        if retired_packs.is_empty() {
+            return Vec::new();
+        }
+        let pending = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        retired_packs
+            .keys()
+            .filter(|key| {
+                retired_packs.peek(key).is_some_and(|info| !info.corrupt_object)
+                    && !pending.contains(*key)
+                    && !quarantined.keys.contains_key(key.as_ref())
+            })
+            .cloned()
+            .collect()
     }
 
     /// Whether `pack_key` is retired and a valid live read with `meta_hash` proves it was either

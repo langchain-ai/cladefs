@@ -9866,10 +9866,11 @@ async fn versioned_s3_list_without_version_id_does_not_quarantine_pack() {
     assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
 }
 
-/// Review 769 #4620: an indexed pack deleted from the bucket whose absence is observed by a
-/// payload GET (`404 NotFound` -> `retire_pack_and_coord_if_current`) and then restored with
-/// identical bytes (same size and exact same ETag) must be unretired and readable on the next
-/// pack poll rather than remaining permanently hidden.
+/// Review 769 #4620 & review 776 #4634: an indexed pack deleted from the bucket whose absence is
+/// observed by a payload GET (`404 NotFound` -> `retire_pack_and_coord_if_current`) and then
+/// restored with identical bytes (same size and exact same ETag) must be unretired and readable on
+/// the next pack poll / `GetBlob`, BOTH for a pack in today's prefix and for a historical pack at
+/// least two days old outside the recent polling window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn payload_404_then_same_etag_restore_becomes_readable_on_next_poll() {
     let cluster = Cluster::new();
@@ -9879,26 +9880,46 @@ async fn payload_404_then_same_etag_restore_becomes_readable_on_next_poll() {
     let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
     pack.extend_from_slice(&table.encode(pack.len() as u64));
 
-    let today = format::date(
+    let old_blob = noise(7764634, 2048);
+    let old_rec = format::Record::of(format::sha256(&old_blob), &old_blob, 0);
+    let mut old_pack = old_rec.encode();
+    let old_table = Table { entries: vec![(old_rec.sha, old_rec.stored_at(0))] };
+    old_pack.extend_from_slice(&old_table.encode(old_pack.len() as u64));
+
+    let now_ms =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
-            as u64,
-    );
+            as u64;
+    let today = format::date(now_ms);
+    let three_days_ago = format::date(now_ms.saturating_sub(3 * 86_400_000));
     let key: Arc<str> =
         Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004620.pack"));
+    let old_key: Arc<str> =
+        Arc::from(format!("_cas/packs/{three_days_ago}/00000000000000000000000000004634.pack"));
     cluster.objects.pin_etag(&key, "\"same-content-md5-4620\"");
+    cluster.objects.pin_etag(&old_key, "\"same-content-md5-4634\"");
     cluster.raw.put(&key, pack.clone().into(), PutMode::Create).await.unwrap();
+    cluster.raw.put(&old_key, old_pack.clone().into(), PutMode::Create).await.unwrap();
 
     let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
     reader.cas.indexed().await;
-    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+    // Verify both packs were indexed at startup without warming the local disk cache, so the
+    // subsequent `get()` after bucket deletion deterministically hits `404` on the bucket.
+    assert_eq!(
+        reader.entry(&blob).and_then(|e| e.remote.map(|r| r.key)),
+        Some(Arc::clone(&key)),
+        "today's pack must be indexed at startup"
+    );
+    assert_eq!(
+        reader.entry(&old_blob).and_then(|e| e.remote.map(|r| r.key)),
+        Some(Arc::clone(&old_key)),
+        "historical pack must be indexed at startup"
+    );
 
-    // Delete `key` and let a payload GET observe `404 NotFound`, calling
-    // `retire_pack_and_coord_if_current` while `Known::packs` still holds `KnownPack::Listed`.
+    // 1. Today's pack: delete, observe payload `404` (`retire_pack_and_coord_if_current`), restore
+    //    identical bytes (same size + exact same pinned ETag), and verify next poll unretires it.
     cluster.raw.delete(&key).await.unwrap();
     assert_eq!(reader.get(&blob).await, Err(tonic::Code::NotFound));
-    assert!(reader.cas.is_pack_retired(&key), "404 payload GET must retire pack");
-
-    // Restore identical bytes at `key` (same size AND exact same pinned ETag) and poll again.
+    assert!(reader.cas.is_pack_retired(&key), "404 payload GET must retire today's pack");
     cluster.raw.put(&key, pack.into(), PutMode::Create).await.unwrap();
     reader.cas.refresher.refresh_packs().await.unwrap();
     assert!(
@@ -9909,6 +9930,23 @@ async fn payload_404_then_same_etag_restore_becomes_readable_on_next_poll() {
         reader.get(&blob).await.as_deref(),
         Ok(&blob[..]),
         "review 769 #4620: same-ETag restored pack blobs must be readable after next poll"
+    );
+
+    // 2. Historical pack (3 days old, outside today/yesterday listing window): delete, observe
+    //    payload `404`, restore identical bytes (same size + exact same ETag), and verify a
+    //    subsequent `GetBlob` unretires and reads it without needing bootstrap (review 776 #4634).
+    cluster.raw.delete(&old_key).await.unwrap();
+    assert_eq!(reader.get(&old_blob).await, Err(tonic::Code::NotFound));
+    assert!(reader.cas.is_pack_retired(&old_key), "404 payload GET must retire historical pack");
+    cluster.raw.put(&old_key, old_pack.into(), PutMode::Create).await.unwrap();
+    assert_eq!(
+        reader.get(&old_blob).await.as_deref(),
+        Ok(&old_blob[..]),
+        "review 776 #4634: restored historical pack must be unretired and readable on GetBlob"
+    );
+    assert!(
+        !reader.cas.is_pack_retired(&old_key),
+        "review 776 #4634: restored historical pack must no longer be retired"
     );
 }
 

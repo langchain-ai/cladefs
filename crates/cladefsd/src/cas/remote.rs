@@ -2351,6 +2351,120 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
     (learned, first_err)
 }
 
+/// Directly probes pack keys retired as missing (`404 NotFound`) whose day prefix was not
+/// covered by `skip_prefixes` (historical packs older than yesterday that regular
+/// `poll_recent_packs` listings do not visit), so restoring an older pack at the same key and ETag
+/// unretires and re-indexes it without re-listing historical day directories (review 776 #4634).
+async fn reconcile_not_found_retired_packs(
+    cas: &Cas,
+    skip_prefixes: &[String],
+    known: &mut Known,
+) -> (usize, Option<String>) {
+    let keys: Vec<Arc<str>> = cas
+        .not_found_retired_pack_keys()
+        .into_iter()
+        .filter(|key| {
+            pack_day_prefix(key)
+                .is_none_or(|prefix| !skip_prefixes.iter().any(|polled| polled == prefix))
+        })
+        .collect();
+    if keys.is_empty() {
+        return (0, None);
+    }
+    // Lightweight concurrent `HEAD` probe first so packs that remain `404 NotFound` incur zero
+    // quarantine or generation churn.
+    let mut probes = futures::stream::iter(keys)
+        .map(|key| async move {
+            let res = match tokio::time::timeout(DEADLINE, cas.bucket.head(&key)).await {
+                Ok(Ok(_)) => Ok(true),
+                Ok(Err(Error::NotFound)) => Ok(false),
+                Ok(Err(err)) => Err(format!("checking retired pack {key}: {err}")),
+                Err(_) => {
+                    Err(format!("checking retired pack {key}: no answer within {DEADLINE:?}"))
+                }
+            };
+            (key, res)
+        })
+        .buffer_unordered(READS_AT_ONCE);
+    let mut present = Vec::new();
+    let mut first_err: Option<String> = None;
+    while let Some((key, res)) = probes.next().await {
+        match res {
+            Ok(true) => present.push(key),
+            Ok(false) => {}
+            Err(err) => {
+                log::warn!("cladefsd: CAS: {err}: will retry");
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    let mut learned = 0usize;
+    for key in present {
+        let q_gen = cas.quarantine_pack(&key);
+        match read_table_stable(cas, &key).await {
+            Ok(StableTable::Present { table: actual, meta_hash: actual_meta_hash, .. }) => {
+                let actual_fp = table_fingerprint(&actual);
+                if cas.replace_pack_entries_if_current(&key, &actual, q_gen) {
+                    cas.refresher.certify_pack(&key, actual_fp, actual_meta_hash);
+                    if let Some(day_prefix) = pack_day_prefix(&key) {
+                        known.pack_day_digests.remove(day_prefix);
+                    }
+                    known.packs.insert(
+                        key,
+                        KnownPack::Listed {
+                            table_fp: Some(actual_fp),
+                            meta_hash: actual_meta_hash,
+                        },
+                    );
+                    learned = learned.saturating_add(1);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!(
+                            "reconcile of restored retired pack {key} superseded by newer quarantine"
+                        )
+                    });
+                }
+            }
+            Ok(StableTable::NotFound) => {
+                if cas.retire_pack_if_current(&key, q_gen) {
+                    cas.refresher.uncertify_pack(&key);
+                    if let Some(day_prefix) = pack_day_prefix(&key) {
+                        known.pack_day_digests.remove(day_prefix);
+                    }
+                    known.packs.insert(key, KnownPack::Absent);
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of missing pack {key} superseded by newer quarantine")
+                    });
+                }
+            }
+            Ok(StableTable::Corrupt { meta_hash: actual_meta_hash, .. }) => {
+                if cas.retire_corrupt_pack_if_current(&key, q_gen, actual_meta_hash) {
+                    cas.refresher.uncertify_pack(&key);
+                    if let Some(day_prefix) = pack_day_prefix(&key) {
+                        known.pack_day_digests.remove(day_prefix);
+                    }
+                    known.packs.insert(
+                        key,
+                        KnownPack::Listed { table_fp: None, meta_hash: actual_meta_hash },
+                    );
+                } else {
+                    first_err.get_or_insert_with(|| {
+                        format!("retire of corrupt pack {key} superseded by newer quarantine")
+                    });
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "cladefsd: CAS: reconciling restored retired pack {key}: {err}: will retry"
+                );
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    (learned, first_err)
+}
+
 async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<String>) {
     let (mut learned, mut first_err) = reconcile_conflict_quarantined(cas, known).await;
     let (prefixes, started_day) = match prefixes_to_poll(
@@ -2366,14 +2480,24 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
             return (learned, first_err.or(Some(err)));
         }
     };
+    let mut polled_prefixes = Vec::with_capacity(prefixes.len());
     for prefix in prefixes {
         match read_unlisted_packs(cas, &prefix, known).await {
-            Ok(n) => learned = learned.saturating_add(n),
+            Ok(n) => {
+                learned = learned.saturating_add(n);
+                polled_prefixes.push(prefix);
+            }
             Err(err) => {
                 log::warn!("cladefsd: CAS: scanning unlisted packs: {err}");
                 first_err.get_or_insert(err);
             }
         }
+    }
+    let (restored_n, restored_err) =
+        reconcile_not_found_retired_packs(cas, &polled_prefixes, known).await;
+    learned = learned.saturating_add(restored_n);
+    if let Some(err) = restored_err {
+        first_err.get_or_insert(err);
     }
     if first_err.is_none() {
         advance_covered_day(&mut known.packs_covered_day, started_day);
