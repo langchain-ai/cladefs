@@ -27,7 +27,9 @@
 use crate::bucket::{self, Bucket};
 use crate::keys::Ring;
 use crate::layout::{self, CellId, EpochState, Head, Joined, Keys as _, Kind, Record};
+use crate::recovery::Footers;
 use crate::{Error, rules};
+use std::collections::BTreeSet;
 
 /// How many times a trusted read waits out a take mid-way ([`trusted_waiting`]) before it gives
 /// up, [`Error::Raced`]: a taker that crashed before its first state leaves its cell mid-way until
@@ -370,17 +372,28 @@ pub async fn walked(
     head: Head,
     keys: &Ring,
 ) -> Result<Head, Error> {
+    Ok(walked_reading(bucket, cell, head, keys).await?.0)
+}
+
+/// [`walked`], with the footers it read.
+async fn walked_reading(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Head,
+    keys: &Ring,
+) -> Result<(Head, Footers), Error> {
     if !head.of_states() || head.deleted() || (head.state.is_none() && head.legacy.is_some()) {
-        return Ok(head);
+        return Ok((head, Footers::new()));
     }
-    let Some(from) = head.opened_epoch() else { return Ok(head) };
-    let (end, cuts) = walk(bucket, cell, (from, head.end), head.paths, keys).await?;
+    let Some(from) = head.opened_epoch() else { return Ok((head, Footers::new())) };
+    let walked = walk(bucket, cell, (from, head.end), head.paths, keys).await?;
+    let Walked { end, cuts, footers } = walked;
     let kept: Vec<_> = (cuts.iter())
         .filter(|(_, cut)| !head.dropped.contains(&cut.id))
         .map(|(at, cut)| (*at, cut))
         .collect();
     let end = end.max(head.end);
-    Ok(head.holding(from, end).naming(kept))
+    Ok((head.holding(from, end).naming(kept), footers))
 }
 
 /// Where the epoch a take goes on from, F, ends, frozen once, before anything else reads F
@@ -390,17 +403,18 @@ pub async fn walked(
 /// first claim opened, from its first segment. [`Error::Fenced`] if a state of an epoch past the
 /// claim's stands, or the record names another taking: another's take since, whose taker opened
 /// with it (board 16361). The record written meanwhile but its taking the claim's, the states are
-/// read again under it.
+/// read again under it. With the footers its walk read, which the take's recovery reads no more
+/// ([`crate::recovery::recover_on_with`]).
 pub async fn freeze(
     bucket: &impl Bucket,
     cell: CellId,
     claimed: &crate::head::Held,
     keys: &Ring,
-) -> Result<Head, Error> {
+) -> Result<(Head, Footers), Error> {
     let taking = |record: &Record| (record.epoch, record.holder);
     let (mut version, mut record) = (claimed.version().clone(), Record::of(&claimed.head));
     for _ in 0..RELISTS {
-        let newest = match newest(bucket, cell, (&version, &record)).await? {
+        let newest = match newest_listed(bucket, cell, (&version, &record)).await? {
             Newest::Found(newest) => newest,
             Newest::Taken => {
                 let object = bucket::get(bucket, &layout::head(cell)).await?;
@@ -416,14 +430,27 @@ pub async fn freeze(
         let Joined::Head(base) = Head::joined(cell, record, newest)? else {
             return Err(Error::Fenced);
         };
-        return walked(bucket, cell, base, keys).await;
+        return walked_reading(bucket, cell, base, keys).await;
     }
     Err(Error::Raced)
 }
 
+/// What a walk of an epoch's segments found ([`walk`]).
+struct Walked {
+    /// Where the segments with none missing end, cut back to the last ending a commit.
+    end: u64,
+    /// The versions those cut, by the segments cutting them.
+    cuts: Vec<(u64, layout::NewVersion)>,
+    /// The footers it read, by their segments' keys.
+    footers: Footers,
+}
+
 /// The end of `cell`'s segments of `epoch` from `start` on, and the versions those cut: walked by
-/// their footers in order to the first one missing, cut back to the last ending a commit. Without
-/// rule `contiguous_prefix`, as specs/bucket's NoContiguousPrefix shows it needed: as far as the
+/// their footers in order to the first one missing, cut back to the last ending a commit. Its
+/// segments those a listing of them names: a strongly consistent listing after the claim names
+/// every segment that returned before it, and so every one acknowledged (doc-33, The rule), and no
+/// footer is read of one not there (doc-33, Take step 2: "or from the same LIST"). Without rule
+/// `contiguous_prefix`, as specs/bucket's NoContiguousPrefix shows it needed: as far as the
 /// epoch's segments listed reach, past any gap.
 async fn walk(
     bucket: &impl Bucket,
@@ -431,30 +458,30 @@ async fn walk(
     (epoch, start): (u64, u64),
     paths: layout::Paths,
     keys: &Ring,
-) -> Result<(u64, Vec<(u64, layout::NewVersion)>), Error> {
-    if rules().contiguous_prefix {
-        return walk_contiguous(bucket, cell, (epoch, start), paths, keys).await;
-    }
-    let listed = bucket::list(bucket, &paths.segments(cell, epoch)).await?;
-    let last = (listed.iter())
+) -> Result<Walked, Error> {
+    let metas = bucket::list(bucket, &paths.segments(cell, epoch)).await?;
+    let listed: BTreeSet<u64> = (metas.iter())
         .filter_map(|meta| match layout::kind(&meta.key) {
-            Kind::Segment { cell: of, segment, epoch: by }
-                if of == cell && by == epoch && segment >= start =>
-            {
+            Kind::Segment { cell: of, segment, epoch: by } if of == cell && by == epoch => {
                 Some(segment)
             }
             _ => None,
         })
-        .max();
-    Ok((last.map_or(start, |last| last.saturating_add(1)), Vec::new()))
+        .collect();
+    if rules().contiguous_prefix {
+        return walk_contiguous(bucket, cell, (epoch, start), paths, keys, &listed).await;
+    }
+    let last = listed.range(start..).next_back();
+    let end = last.map_or(start, |last| last.saturating_add(1));
+    Ok(Walked { end, cuts: Vec::new(), footers: Footers::new() })
 }
 
-/// How many footers a walk reads at once: the keys it reads are known, `<epoch>.<segment>` in
-/// order, so it reads the next few together, and stops at the first missing.
-const WALK_AT_ONCE: u64 = 16;
+/// How many footers a walk reads at once.
+const WALK_AT_ONCE: usize = 16;
 
-/// The end of `cell`'s segments of `epoch` from `start` on, walked by their footers in order to
-/// the first one missing, cut back to the last ending a commit, and the versions those cut.
+/// The end of `cell`'s segments of `epoch` from `start` on, those of `listed`, walked by their
+/// footers in order to the first one missing, cut back to the last ending a commit, the versions
+/// those cut, and the footers it read.
 #[deny(clippy::arithmetic_side_effects)]
 async fn walk_contiguous(
     bucket: &impl Bucket,
@@ -462,27 +489,33 @@ async fn walk_contiguous(
     (epoch, start): (u64, u64),
     paths: layout::Paths,
     keys: &Ring,
-) -> Result<(u64, Vec<(u64, layout::NewVersion)>), Error> {
+    listed: &BTreeSet<u64>,
+) -> Result<Walked, Error> {
     use futures::StreamExt as _;
-    let (mut end, mut segment) = (start, start);
-    let (mut cuts, mut begun) = (Vec::new(), Vec::new());
-    loop {
-        let to = segment.saturating_add(WALK_AT_ONCE);
-        let footers: Vec<_> = futures::stream::iter(segment..to)
-            .map(|at| crate::recovery::segment_footer((bucket, keys), cell, (at, epoch), paths))
-            .buffered(usize::try_from(WALK_AT_ONCE).unwrap_or(1))
-            .collect()
-            .await;
-        for footer in footers {
-            let Some((footer, _)) = footer? else { return Ok((end, cuts)) };
-            begun.extend(footer.contents.versions.iter().map(|cut| (segment, *cut)));
-            segment = segment
-                .checked_add(1)
-                .ok_or_else(|| Error::Corrupt(format!("{cell}: segment numbers exhausted")))?;
-            if footer.contents.continued.is_none() {
-                end = segment;
-                cuts.append(&mut begun);
-            }
+    // The listed run from `start` with none missing.
+    let run = (listed.range(start..).copied().zip(start..)).take_while(|(at, next)| at == next);
+    let mut read = futures::stream::iter(run.map(|(at, _)| at))
+        .map(|at| async move {
+            let footer = crate::recovery::segment_footer((bucket, keys), cell, (at, epoch), paths);
+            Ok::<_, Error>((paths.segment(cell, at, epoch), footer.await?))
+        })
+        .buffered(WALK_AT_ONCE);
+    let mut walked = Walked { end: start, cuts: Vec::new(), footers: Footers::new() };
+    let mut begun = Vec::new();
+    while let Some(read) = read.next().await {
+        // Gone since it was listed: the walk ends there, as at one missing.
+        let (key, Some((footer, len))) = read? else { break };
+        let segment = footer.segment;
+        begun.extend(footer.contents.versions.iter().map(|cut| (segment, *cut)));
+        let next = segment
+            .checked_add(1)
+            .ok_or_else(|| Error::Corrupt(format!("{cell}: segment numbers exhausted")))?;
+        let commit_ends = footer.contents.continued.is_none();
+        walked.footers.insert(key, (footer, len));
+        if commit_ends {
+            walked.end = next;
+            walked.cuts.append(&mut begun);
         }
     }
+    Ok(walked)
 }

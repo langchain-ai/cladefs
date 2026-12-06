@@ -335,21 +335,30 @@ impl<B: Bucket> Writer<B> {
             None => held.head.legacy.is_some() && held.head.paths.from == held.head.epoch,
         };
         let claimed_versions = if trusted { held.head.versions.clone() } else { Vec::new() };
+        // The footers its freeze's walk read, which its recovery reads no more.
+        let mut walked = recovery::Footers::new();
         if let Some(opening) = &opening {
-            let frozen = Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
+            let (frozen, footers) = Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
             let mut frozen = opening.apply(cell, frozen)?;
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
                 frozen.versions.clear();
             }
             held.head = frozen;
+            walked = footers;
         }
         let epoch = held.head.epoch;
         let (origin, named) = (held.head.origin(), Some(held.head.clone()));
         let recovered = match before {
-            None => Box::pin(recovery::recover_from(&*bucket, cell, origin, named, &keys)).await,
+            None => {
+                let recovering =
+                    recovery::recover_from_with(&*bucket, cell, origin, named, &keys, &walked);
+                Box::pin(recovering).await
+            }
             Some(before) => {
-                Box::pin(recovery::recover_on(&*bucket, origin, before, named, &keys)).await
+                let recovering =
+                    recovery::recover_on_with(&*bucket, origin, before, named, &keys, &walked);
+                Box::pin(recovering).await
             }
         };
         let Recovered { state, layer, freed: recovered_freed, .. } = recovered?;

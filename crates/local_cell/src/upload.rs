@@ -3349,15 +3349,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             false => {
                 let keys = CellKeys::to_take(cell, &found, kms.clone(), holder);
                 let ring = cancel.run(keys::ring(&**bucket, &keys, cell, &found, true)).await?;
-                let recovered = cancel
-                    .run(bucket_cell::recovery::recover_under_from(
-                        &**bucket,
-                        cell,
-                        found.origin(),
-                        Some(found.clone()),
-                        &ring,
-                    ))
-                    .await?;
+                // Of a record of 39, walked past its newest state's end only for a log here to
+                // check against what the take will freeze; else its freeze walks once (doc-33, Take
+                // step 2), and the writer recovers on from the state's end.
+                let (origin, named) = (found.origin(), Some(found.clone()));
+                let recovered = match recovering.has_wal() {
+                    true => {
+                        let recovery = bucket_cell::recovery::recover_under_from(
+                            &**bucket, cell, origin, named, &ring,
+                        );
+                        cancel.run(recovery).await?
+                    }
+                    false => {
+                        let recovery = bucket_cell::recovery::recover_under_named(
+                            &**bucket, cell, origin, named, &ring,
+                        );
+                        cancel.run(recovery).await?
+                    }
+                };
                 // Where the writer's chain would go: the log's restamping, not looked at here.
                 // Cells with an active fast WAL treat local disk WAL as cache-only and drop it
                 // after fencing & recovering the fast WAL.
