@@ -135,7 +135,13 @@ pub struct Child {
 /// 38: [`ActiveWal::shared`] records host-shared multi-cell fast WAL stream coordinates
 /// (`hosts/<incarnation>/wal/<stream_epoch>/<segment>`, `fast wal` v2) ungated at `storage` v5;
 /// version 35..=37 heads decode through frozen `v37::FastWal` (`shared: None`).
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 38);
+/// 39 (doc-33, board 16319), ungated at `storage` v6 ([`STORAGE_EPOCH_STATES`]): the head object is
+/// the cell's taking record ([`Record`]), which only a take's claim, a deletion, a shred, a key
+/// rotation and a promotion's cutover write; a writer's progress is its per-epoch states
+/// ([`EpochState`], [`state`]), each written once, and its commits are acknowledged by a GET of the
+/// record ([`crate::states`]). Version 31..=38 heads decode through frozen [`v38::Head`] and read as
+/// a record whose progress is the head's own ([`Head::opened_epoch`]).
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 39);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
@@ -149,6 +155,10 @@ pub const STORAGE_BLOCK_DEVICE_JOURNAL: u32 = 4;
 /// Bucket `storage` ratchet version that ungates `bucket layout` v38 ([`ActiveWal::shared`]) and
 /// `fast wal` v2 (host-shared multi-cell fast WAL streams).
 pub const STORAGE_SHARED_FAST_WAL: u32 = 5;
+
+/// Bucket `storage` ratchet version that ungates `bucket layout` v39: the taking [`Record`], the
+/// per-epoch [`EpochState`]s, and acknowledgements by a GET of the record (doc-33, board 16319).
+pub const STORAGE_EPOCH_STATES: u32 = 6;
 
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
@@ -179,10 +189,16 @@ pub const FORMAT_STORAGE_V2: u32 = 36;
 /// Bucket layout format written when a bucket's `storage` ratchet is at version 3 or 4 (doc-28).
 pub const FORMAT_STORAGE_V3: u32 = 37;
 
+/// Bucket layout format written when a bucket's `storage` ratchet is at version 5 (doc-28): heads
+/// of [`v38::Head`], acknowledged by their swaps.
+pub const FORMAT_STORAGE_V5: u32 = 38;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_SHARED_FAST_WAL {
+    if storage >= STORAGE_EPOCH_STATES {
         FORMAT.current
+    } else if storage >= STORAGE_SHARED_FAST_WAL {
+        FORMAT_STORAGE_V5
     } else if storage >= STORAGE_DISK_KIND {
         FORMAT_STORAGE_V3
     } else if storage >= STORAGE_PROMOTING_HEAD {
@@ -225,6 +241,8 @@ const READS: &str = "reads/";
 /// cladefs: under a cell's prefix, fast WAL segments in an appendable zonal bucket ([`wal`],
 /// doc-29).
 const WAL: &str = "wal/";
+/// cladefs: under a cell's prefix, its per-epoch states ([`state`], doc-33).
+const STATES: &str = "state/";
 /// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
 /// ([`shared_wal`], `storage` v5).
 const HOSTS: &str = "hosts/";
@@ -289,6 +307,25 @@ pub fn checkpoint(cell: CellId, segment: u64, epoch: u64) -> String {
 /// (TASK-407, TASK-515, doc-27).
 pub fn head(cell: CellId) -> String {
     format!("{}head", cell.prefix())
+}
+
+/// cladefs: the prefix of every per-epoch state of `cell` ([`EpochState`], doc-33): listed in the
+/// order of their epochs, then of their numbers.
+pub fn states(cell: CellId) -> String {
+    format!("{}{STATES}", cell.prefix())
+}
+
+/// cladefs: the prefix of the states of `cell`'s writer of epoch `epoch` ([`state`]).
+pub fn states_of(cell: CellId, epoch: u64) -> String {
+    format!("{}{}.", states(cell), Padded(epoch))
+}
+
+/// cladefs: state `n` of `cell`'s writer of epoch `epoch` ([`EpochState`], doc-33): written once,
+/// by that writer alone, each built on the one before (`n` from 0 up), never conditional on
+/// another object; it counts once a GET of the record after it finds the record that writer's
+/// taking still ([`crate::states`]).
+pub fn state(cell: CellId, epoch: u64, n: u64) -> String {
+    format!("{}{}.{}", states(cell), Padded(epoch), Padded(n))
 }
 
 /// cladefs: the prefix of `cell`'s fast WAL objects in its appendable zonal bucket (doc-29).
@@ -744,6 +781,12 @@ pub enum Kind {
         epoch: u64,
         segment: u64,
     },
+    /// cladefs: a per-epoch state of a cell's writer of `epoch`, its `n`th ([`state`], doc-33).
+    State {
+        cell: CellId,
+        epoch: u64,
+        n: u64,
+    },
     Unknown,
 }
 
@@ -771,6 +814,7 @@ impl Kind {
             Self::Decommissioned { .. } => "decommissioned",
             Self::Evidence { .. } => "evidence",
             Self::Wal { .. } => "wal",
+            Self::State { .. } => "state",
             Self::Unknown => "unknown",
         }
     }
@@ -786,6 +830,7 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::Checkpoint { cell, .. }
         | Kind::Head { cell, .. }
         | Kind::Wal { cell, .. }
+        | Kind::State { cell, .. }
         | Kind::Reference { parent: cell, .. }
         | Kind::Retired { parent: cell, .. }
         | Kind::Pin { parent: cell, .. }
@@ -922,6 +967,10 @@ pub fn kind(key: &str) -> Kind {
             let (epoch, segment) = rest.split_once('/')?;
             return Some(Kind::Wal { cell, epoch: number(epoch)?, segment: number(segment)? });
         }
+        if let Some(rest) = rest.strip_prefix(STATES) {
+            let (epoch, n) = rest.split_once('.')?;
+            return Some(Kind::State { cell, epoch: number(epoch)?, n: number(n)? });
+        }
         None
     };
     parsed().unwrap_or(Kind::Unknown)
@@ -977,18 +1026,24 @@ pub struct Origin {
     pub epoch: u64,
 }
 
-/// A cell's head (TASK-407, TASK-515), its one swapped object: what made it and whose it is
+/// A cell's head as a reader finds it (TASK-407, TASK-515, doc-33): what made it and whose it is
 /// ([`crate::record`]), its keys ([`crate::keys`]), its kind ([`crate::cell`]), its writer's
 /// taking, of the epoch after the taking before, by `holder`, with the fencing token `token`; and
-/// what the cell holds, its segments to `end`, its newest checkpoint and its versions. Swapped with
-/// a condition (S3 If-Match, GCS generation), by its writer alone while it holds it: a segment or a
-/// checkpoint is the cell's only once the head names it, so that one its writer uploaded, taken
-/// over before it swapped the head, never is, nor ever will be, and the collector deletes it. A
-/// takeover swaps it to the next epoch, which fences the writer before: its next swap fails. Epoch
-/// 0 is a head made and never taken, a fork's child's until its fork is made; [`Head::FINAL`] a
-/// deleted cell's: no writer takes it again. Heads are never deleted, but with a dead cell
+/// what the cell holds, its segments to `end`, its newest checkpoint and its versions.
+///
+/// Of a head of format 38 or older ([`v38::Head`]), one object holds all of it, swapped with a
+/// condition (S3 If-Match, GCS generation) by its writer alone while it holds it: a segment or a
+/// checkpoint is the cell's only once the head names it. Of format 39 ([`Record`]), the object is
+/// the taking record alone, and what the cell holds is its newest per-epoch state's
+/// ([`EpochState`]), or the progress a 38 head had when a claim converted it ([`Record::legacy`]):
+/// [`crate::head::read`] reads the record, then the newest state, and joins them here. Epoch 0 is a
+/// head made and never taken, a fork's child's until its fork is made; [`Head::FINAL`] a deleted
+/// cell's: no writer takes it again. Heads are never deleted, but with a dead cell
 /// ([`Head::removable`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+///
+/// Never encoded as it is: a writer writes a [`v38::Head`] ([`Head::encode_for_storage`]) or a
+/// [`Record`] and its states ([`Record::of`], [`EpochState::of`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     /// The format of the cell's objects ([`FORMAT`]), first, so that a reader of any format reads
     /// it before the rest, which it reads only if it is of its own ([`Head::decode`], TASK-141.2,
@@ -1059,6 +1114,19 @@ pub struct Head {
     /// collector reap the stranded head + segments if `incarnation` is decommissioned), cleared
     /// atomically to `None` on cutover (`Writer::acknowledge_with_checkpoint`).
     pub promoting: Option<u64>,
+    /// cladefs (format 39): the epoch the cell's first claim opened, as its record says; none for
+    /// a cell never opened by a claim, and for heads of older formats ([`Head::opened_epoch`]).
+    pub opened: Option<u64>,
+    /// cladefs (format 39): the versions dropped that the state's `end` does not cover the cutting
+    /// segments of ([`EpochState::dropped`]), so that a taker counting segments past it does not
+    /// bring them back.
+    pub dropped: Vec<u64>,
+    /// cladefs (format 39): the progress a 38 head held when a claim converted it ([`Record::legacy`]),
+    /// as the record keeps it.
+    pub legacy: Option<EpochState>,
+    /// cladefs (format 39): the state the progress is read from, by its epoch and number; none if
+    /// from [`Head::legacy`], from no state, or of a head of an older format.
+    pub state: Option<(u64, u64)>,
 }
 
 /// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
@@ -1198,6 +1266,7 @@ pub(crate) mod v31 {
                 replication,
                 fast_wal: None,
                 promoting: None,
+                ..super::Head::default()
             }
         }
     }
@@ -1283,6 +1352,7 @@ pub(crate) mod v32 {
                 replication,
                 fast_wal: None,
                 promoting: None,
+                ..super::Head::default()
             }
         }
     }
@@ -1339,6 +1409,7 @@ pub(crate) mod v35 {
                 replication: self.replication,
                 fast_wal: self.fast_wal.map(v37::FastWal::into_current),
                 promoting: None,
+                ..super::Head::default()
             }
         }
 
@@ -1427,6 +1498,7 @@ pub(crate) mod v36 {
                 replication: self.replication,
                 fast_wal: self.fast_wal.map(v37::FastWal::into_current),
                 promoting: self.promoting,
+                ..super::Head::default()
             }
         }
 
@@ -1555,6 +1627,7 @@ pub(crate) mod v37 {
                 replication: self.replication,
                 fast_wal: self.fast_wal.map(FastWal::into_current),
                 promoting: self.promoting,
+                ..super::Head::default()
             }
         }
 
@@ -1585,6 +1658,324 @@ pub(crate) mod v37 {
                 promoting: head.promoting,
             })
         }
+    }
+}
+
+/// Frozen format 38 head (doc-28): the one object a cell's head was before 39 split it into the
+/// taking [`Record`] and per-epoch [`EpochState`]s, written still on buckets whose `storage` ratchet
+/// is at version 5, and read through [`Head`].
+pub mod v38 {
+    use super::{FastWal, Replication, Version};
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct Head {
+        pub format: u32,
+        pub owner: u64,
+        pub made: crate::record::Made,
+        pub kind: Option<crate::cell::Kind>,
+        pub keks: Vec<crate::keys::Kek>,
+        pub shredded: bool,
+        pub deks: Vec<crate::keys::Dek>,
+        pub inherited: Vec<crate::keys::InheritedDek>,
+        pub epoch: u64,
+        pub holder: u64,
+        pub token: u64,
+        pub end: u64,
+        pub swaps: u64,
+        pub runs: Vec<(u64, u64)>,
+        pub checkpoint: Option<(u64, u64)>,
+        pub versions: Vec<Version>,
+        pub replication: Option<Replication>,
+        pub fast_wal: Option<FastWal>,
+        pub promoting: Option<u64>,
+    }
+
+    impl Head {
+        pub(crate) fn into_current(self) -> super::Head {
+            super::Head {
+                format: self.format,
+                owner: self.owner,
+                made: self.made,
+                kind: self.kind,
+                keks: self.keks,
+                shredded: self.shredded,
+                deks: self.deks,
+                inherited: self.inherited,
+                epoch: self.epoch,
+                holder: self.holder,
+                token: self.token,
+                end: self.end,
+                swaps: self.swaps,
+                runs: self.runs,
+                checkpoint: self.checkpoint,
+                versions: self.versions,
+                replication: self.replication,
+                fast_wal: self.fast_wal,
+                promoting: self.promoting,
+                ..super::Head::default()
+            }
+        }
+
+        /// `head` as format 38 holds it: what a head of an older format, or one of 38, holds.
+        pub fn of(head: &super::Head) -> Self {
+            Self {
+                format: super::FORMAT_STORAGE_V5,
+                owner: head.owner,
+                made: head.made,
+                kind: head.kind,
+                keks: head.keks.clone(),
+                shredded: head.shredded,
+                deks: head.deks.clone(),
+                inherited: head.inherited.clone(),
+                epoch: head.epoch,
+                holder: head.holder,
+                token: head.token,
+                end: head.end,
+                swaps: head.swaps,
+                runs: head.runs.clone(),
+                checkpoint: head.checkpoint,
+                versions: head.versions.clone(),
+                replication: head.replication.clone(),
+                fast_wal: head.fast_wal.clone(),
+                promoting: head.promoting,
+            }
+        }
+    }
+}
+
+/// cladefs: a cell's taking record, format 39 (doc-33, board 16319): its head object, which holds
+/// what a take, a deletion, a shred, a key rotation and a promotion's cutover change, and is
+/// written by those alone, with the condition every head write has (S3 If-Match, GCS generation,
+/// Azure ETag). A writer's progress is in its [`EpochState`]s; no commit writes the record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+pub struct Record {
+    /// [`FORMAT`], 39 or later, first, as every head's.
+    pub format: u32,
+    pub owner: u64,
+    pub made: crate::record::Made,
+    pub kind: Option<crate::cell::Kind>,
+    pub keks: Vec<crate::keys::Kek>,
+    pub shredded: bool,
+    pub deks: Vec<crate::keys::Dek>,
+    pub inherited: Vec<crate::keys::InheritedDek>,
+    pub epoch: u64,
+    pub holder: u64,
+    pub token: u64,
+    /// One more each write, so that every write of the record writes bytes of its own (S3's ETag
+    /// is the bytes' MD5, and record writes can repeat bytes: a promotion handed A to B to A).
+    pub swaps: u64,
+    pub promoting: Option<u64>,
+    /// The epoch a cell's first claim opened, set by that claim alone (a cell never opened, with
+    /// nothing to carry, opens at its claim): until that epoch's writer writes a state, readers
+    /// find it here; once any state is written, the newest state's epoch is the one opened.
+    pub opened: Option<u64>,
+    /// The progress the 38 head held that the first claim since the ratchet converted (doc-33,
+    /// Format and ratchet): read as its epoch's state until a state of a 39 epoch lands, so that a
+    /// taker crashing before its first state leaves the next one all the 38 head named.
+    pub legacy: Option<EpochState>,
+}
+
+/// cladefs: what a cell's writer of `epoch` acknowledged, as of its `n`th state, format 39
+/// (doc-33, board 16319): written at [`state`], once, after everything it names was acknowledged;
+/// it counts once a GET of the record after it finds the record that writer's taking still.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+pub struct EpochState {
+    /// [`FORMAT`], 39 or later, first.
+    pub format: u32,
+    /// Its writer's epoch, and its number: its key's ([`state`]), which a reader checks it holds.
+    pub epoch: u64,
+    pub n: u64,
+    /// The cell's segments acknowledged: `0..end`, a lower bound of the cell's.
+    pub end: u64,
+    /// The runs of the epochs closed before `epoch`, each from its first segment on, to the next
+    /// run's, the last to `closed_end`; segments `closed_end..end` are `epoch`'s.
+    pub runs: Vec<(u64, u64)>,
+    /// Where the closed epochs end: its first state's take froze it there.
+    pub closed_end: u64,
+    /// The newest checkpoint named, by its segment and its writer's epoch.
+    pub checkpoint: Option<(u64, u64)>,
+    /// The cell's versions, oldest first.
+    pub versions: Vec<Version>,
+    /// The versions dropped whose cutting segments `end` does not cover yet: a taker counting
+    /// segments past `end` does not bring them back from their footers (rule `dropped_named`).
+    pub dropped: Vec<u64>,
+    /// The cell's fast WAL, its active one among it (doc-29).
+    pub fast_wal: Option<FastWal>,
+}
+
+impl Record {
+    /// `head`'s record: what its taking holds, its progress none of. Of this format, 39.
+    pub fn of(head: &Head) -> Self {
+        Self {
+            format: FORMAT.current,
+            owner: head.owner,
+            made: head.made,
+            kind: head.kind,
+            keks: head.keks.clone(),
+            shredded: head.shredded,
+            deks: head.deks.clone(),
+            inherited: head.inherited.clone(),
+            epoch: head.epoch,
+            holder: head.holder,
+            token: head.token,
+            swaps: head.swaps,
+            promoting: head.promoting,
+            opened: head.opened,
+            legacy: head.legacy.clone(),
+        }
+    }
+
+    pub fn deleted(&self) -> bool {
+        self.epoch == Head::FINAL
+    }
+
+    /// The record of `cell` that `bytes` encode, of format 39 or later: refused as corrupt if what
+    /// it says can't be (an untrusted bucket's object, as a head is).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode(cell: CellId, bytes: &[u8]) -> Result<Self, crate::Error> {
+        let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
+        let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
+        if format < 39 {
+            return Err(crate::Error::Format { cell, format });
+        }
+        let record: Self = decode(bytes)?;
+        let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
+        if record.epoch == Head::FINAL.saturating_sub(1) {
+            return corrupt(format!("live epoch {} exhausted (adjacent to FINAL)", record.epoch));
+        }
+        if record.swaps == u64::MAX {
+            return corrupt("swaps counter exhausted".into());
+        }
+        if record.promoting.is_some() && record.deleted() {
+            return corrupt(format!("promoting {:?} once deleted", record.promoting));
+        }
+        if let Some(opened) = record.opened
+            && (opened == 0
+                || opened >= Head::FINAL.saturating_sub(1)
+                || (!record.deleted() && opened > record.epoch))
+        {
+            return corrupt(format!("opened {opened} at epoch {}", record.epoch));
+        }
+        if let Some(legacy) = &record.legacy {
+            legacy.check(cell)?;
+            if legacy.epoch >= record.epoch {
+                return corrupt(format!("legacy of epoch {} at {}", legacy.epoch, record.epoch));
+            }
+        }
+        if record.made.origin().is_some_and(|origin| origin.parent == cell) {
+            return corrupt("names the cell itself as its origin".into());
+        }
+        Ok(record)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        encode(&Self { format: FORMAT.current, ..self.clone() })
+    }
+}
+
+impl EpochState {
+    /// The state of the writer of `epoch`, its `n`th, naming what `head` holds: its runs of other
+    /// epochs closed, and its segments of `epoch`'s after them.
+    pub fn of(head: &Head, epoch: u64, n: u64) -> Self {
+        let mut runs = head.runs.clone();
+        let closed_end = match runs.last() {
+            Some(&(from, last)) if last == epoch => {
+                runs.pop();
+                from
+            }
+            _ => head.end,
+        };
+        Self {
+            format: FORMAT.current,
+            epoch,
+            n,
+            end: head.end,
+            runs,
+            closed_end,
+            checkpoint: head.checkpoint,
+            versions: head.versions.clone(),
+            dropped: head.dropped.clone(),
+            fast_wal: head.fast_wal.clone(),
+        }
+    }
+
+    /// The runs it names, those of `epoch`'s among them: every segment of `0..end`.
+    pub fn all_runs(&self) -> Vec<(u64, u64)> {
+        let mut runs = self.runs.clone();
+        if self.end > self.closed_end {
+            runs.push((self.closed_end, self.epoch));
+        }
+        runs
+    }
+
+    /// The state at `cell`'s key of `epoch`'s `n`th that `bytes` encode: refused as corrupt if it
+    /// says it is another's, or what it says can't be.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode(cell: CellId, epoch: u64, n: u64, bytes: &[u8]) -> Result<Self, crate::Error> {
+        let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
+        let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
+        if format < 39 {
+            return Err(crate::Error::Format { cell, format });
+        }
+        let state: Self = decode(bytes)?;
+        if (state.epoch, state.n) != (epoch, n) {
+            return Err(crate::Error::Corrupt(format!(
+                "{}: holds the state of {}.{}",
+                self::state(cell, epoch, n),
+                state.epoch,
+                state.n
+            )));
+        }
+        state.check(cell)?;
+        Ok(state)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        encode(&Self { format: FORMAT.current, ..self.clone() })
+    }
+
+    /// Whether what it says can be: its runs name every segment of `0..closed_end`, in order, of
+    /// closed epochs; its checkpoint and versions are of segments it names.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn check(&self, cell: CellId) -> Result<(), crate::Error> {
+        let corrupt = |what: String| {
+            Err(crate::Error::Corrupt(format!("{cell}'s state {}.{}: {what}", self.epoch, self.n)))
+        };
+        if self.epoch == 0 || self.epoch >= Head::FINAL.saturating_sub(1) || self.n == u64::MAX {
+            return corrupt("no epoch's".into());
+        }
+        if self.end == u64::MAX || self.closed_end > self.end {
+            return corrupt(format!("closed end {} past end {}", self.closed_end, self.end));
+        }
+        let from_zero = self.runs.first().is_none_or(|&(from, _)| from == 0);
+        let ascending =
+            self.runs.windows(2).all(|pair| matches!(pair, [(a, e), (b, f)] if a < b && e < f));
+        let within =
+            self.runs.iter().all(|&(from, run)| from < self.closed_end && run < self.epoch);
+        let named = self.closed_end == 0 || !self.runs.is_empty();
+        if !(from_zero && ascending && within && named) {
+            return corrupt(format!(
+                "runs {:?} not naming every segment to {}, in order",
+                self.runs, self.closed_end
+            ));
+        }
+        if self.checkpoint.is_some_and(|(segment, _)| segment >= self.end) {
+            return corrupt(format!("checkpoint {:?} past end {}", self.checkpoint, self.end));
+        }
+        if self.versions.iter().any(|version| version.at >= self.end) {
+            return corrupt(format!("a version past end {}", self.end));
+        }
+        if let Some(shared) =
+            self.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).and_then(|a| a.shared)
+            && (shared.host_incarnation == 0
+                || shared.stream_epoch == 0
+                || shared.start_seg == u64::MAX)
+        {
+            return corrupt(format!("invalid shared fast WAL coordinates {shared:?}"));
+        }
+        Ok(())
     }
 }
 
@@ -1682,7 +2073,11 @@ impl Head {
             35 => decode::<v35::Head>(bytes)?.into_current(),
             36 => decode::<v36::Head>(bytes)?.into_current(),
             37 => decode::<v37::Head>(bytes)?.into_current(),
-            38.. => decode(bytes)?,
+            38 => decode::<v38::Head>(bytes)?.into_current(),
+            // A taking record alone is no head: its progress is in its states, which a read of the
+            // bucket joins it with ([`crate::head::read`], doc-33). Refused by its format here, so
+            // that what reads raw head bytes never takes a record for a head that holds nothing.
+            39.. => return Err(crate::Error::Format { cell, format }),
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         };
         // Runs name every segment: the first from 0, each after the one before, within 0..end.
@@ -1748,15 +2143,15 @@ impl Head {
         Ok(head)
     }
 
-    /// Encodes `self` for a bucket whose `storage` ratchet is at `storage` (doc-28, board 15005):
-    /// writes v38 when `storage >= STORAGE_SHARED_FAST_WAL`, v37 when `storage >=
+    /// Encodes `self` as a head of format 38 or older, one object holding its progress, for a
+    /// bucket whose `storage` ratchet is at `storage` (doc-28, board 15005); never a record of 39,
+    /// which [`Record::of`] encodes: writes v38 when `storage >= STORAGE_SHARED_FAST_WAL`, v37 when `storage >=
     /// STORAGE_DISK_KIND` (refusing `ActiveWal::shared`), v36 when `storage >=
     /// STORAGE_PROMOTING_HEAD` (refusing `Kind::Disk`), or v35 when `storage < 2` (refusing
     /// `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         if storage >= STORAGE_SHARED_FAST_WAL {
-            let head = Self { format: FORMAT.current, ..self.clone() };
-            return Ok((FORMAT.current, encode(&head)));
+            return Ok((FORMAT_STORAGE_V5, encode(&v38::Head::of(self))));
         }
         if self
             .fast_wal
@@ -1811,6 +2206,110 @@ impl Head {
     /// Whether the cell was deleted: no writer takes it again.
     pub fn deleted(&self) -> bool {
         self.epoch == Self::FINAL
+    }
+
+    /// cladefs: `cell`'s head as a reader finds it of `record` and its newest state, `state`, if it
+    /// has one (doc-33): the record's taking, and the progress of the state, else of the 38 head
+    /// it converted ([`Record::legacy`]), else none. A deleted cell's versions are gone with it.
+    pub fn joined(
+        cell: CellId,
+        record: Record,
+        state: Option<EpochState>,
+    ) -> Result<Self, crate::Error> {
+        if let Some(state) = &state
+            && (state.epoch > record.epoch
+                || record.legacy.as_ref().is_some_and(|legacy| state.epoch <= legacy.epoch))
+        {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}: a state of epoch {} beside a record of {}",
+                state.epoch, record.epoch
+            )));
+        }
+        let (progress, from) = match state {
+            Some(state) => {
+                let from = (state.epoch, state.n);
+                (Some(state), Some(from))
+            }
+            None => (record.legacy.clone(), None),
+        };
+        let progress = progress.unwrap_or_default();
+        let deleted = record.deleted();
+        Ok(Self {
+            format: record.format,
+            owner: record.owner,
+            made: record.made,
+            kind: record.kind,
+            keks: record.keks,
+            shredded: record.shredded,
+            deks: record.deks,
+            inherited: record.inherited,
+            epoch: record.epoch,
+            holder: record.holder,
+            token: record.token,
+            end: progress.end,
+            swaps: record.swaps,
+            runs: progress.all_runs(),
+            checkpoint: progress.checkpoint,
+            versions: if deleted { Vec::new() } else { progress.versions },
+            replication: None,
+            fast_wal: progress.fast_wal,
+            promoting: record.promoting,
+            opened: record.opened,
+            dropped: progress.dropped,
+            legacy: record.legacy,
+            state: from,
+        })
+    }
+
+    /// cladefs: whether the head is a record of format 39 or later, its progress in states
+    /// (doc-33): acknowledged by GETs, not by swaps.
+    pub fn of_states(&self) -> bool {
+        self.format >= 39
+    }
+
+    /// cladefs: the epoch whose progress the head holds, the one opened last (doc-33): of a record,
+    /// its newest state's, else its legacy's, else the one its first claim opened; of a head of
+    /// format 38 or older, its epoch, none for one never taken, or a promotion staged and not cut
+    /// over (`end == 0` with `promoting`, or v35's `end == 0, token == u64::MAX`); for a deleted
+    /// one, the epoch of its last run.
+    pub fn opened_epoch(&self) -> Option<u64> {
+        if self.of_states() {
+            return self
+                .state
+                .map(|(epoch, _)| epoch)
+                .or(self.legacy.as_ref().map(|legacy| legacy.epoch))
+                .or(self.opened);
+        }
+        let staged = self.end == 0
+            && (self.promoting.is_some()
+                || (self.format <= FORMAT_STORAGE_V1 && self.token == u64::MAX));
+        if self.deleted() {
+            self.runs.last().map(|&(_, epoch)| epoch)
+        } else if self.epoch == 0 || staged {
+            None
+        } else {
+            Some(self.epoch)
+        }
+    }
+
+    /// cladefs: whether a reader may act on the progress it holds (rule `states_trusted`, doc-33):
+    /// not while a take is mid-way, the record's epoch past the one opened, when a late state of
+    /// the epoch taken over (a drop, a share, never counted) may be newer than what its taker
+    /// carries. A head of format 38 or older is one object, always so; a terminal cell's (deleted,
+    /// shredded) is no take mid-way.
+    pub fn trusted(&self) -> bool {
+        !crate::rules().states_trusted || !self.mid_take()
+    }
+
+    /// cladefs: whether a take of the cell is mid-way (doc-33): a record of 39, live, whose epoch
+    /// is past the one opened, its taker's first state yet to land. A head of format 38 or older is
+    /// one object, never so; nor is a terminal cell's (deleted, shredded), which no epoch opens
+    /// after.
+    pub fn mid_take(&self) -> bool {
+        self.of_states()
+            && !self.deleted()
+            && !self.shredded
+            && self.opened_epoch().is_some_and(|opened| opened != self.epoch)
     }
 
     /// The epoch of the writer of segment `segment`, if the head names it.
@@ -2026,6 +2525,13 @@ impl Retired {
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         }
     }
+}
+
+/// `head` as a bucket before the ratchet to 39 holds it, a head of format 38 holding its
+/// progress ([`v38::Head`]): what tests write raw.
+#[cfg(any(test, feature = "testing"))]
+pub fn encode_head(head: &Head) -> Vec<u8> {
+    encode(&v38::Head::of(head))
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
@@ -2487,7 +2993,7 @@ mod tests {
                     && froms.windows(2).all(|pair| pair[0] < pair[1])
                     && froms.iter().all(|&from| from < end)
                     && (end == 0 || !froms.is_empty());
-                let decoded = Head::decode(cell, &encode(&head));
+                let decoded = Head::decode(cell, &encode_head(&head));
                 if !valid {
                     assert!(matches!(decoded, Err(crate::Error::Corrupt(_))), "{end} {runs:?}");
                     continue;
@@ -2553,5 +3059,28 @@ mod tests {
         assert_eq!(head.clone().holding(3, 5), head, "nothing named twice, nor taken back");
         let checkpointed = Head { checkpoint: Some((4, 3)), ..head };
         assert_eq!(checkpointed.checkpoint(cell), Some(checkpoint(cell, 4, 3)));
+    }
+
+    /// doc-33, Format and ratchet: a 38 head reads as a record opened at its epoch, its progress
+    /// the state its first claim since the ratchet keeps as legacy; but none opened for a head
+    /// never taken, nor for a promotion staged and not cut over (v36's `promoting`, v35's
+    /// `end == 0, token == u64::MAX`), and a deleted head's the epoch of its last run, never FINAL.
+    #[test]
+    fn heads_of_38_open_their_epoch_but_untaken_staged_and_deleted_ones() {
+        let made = Head { format: 38, ..Head::of(crate::record::Made::Root, 7) };
+        let live = Head { epoch: 4, end: 5, runs: vec![(0, 1), (3, 4)], ..made.clone() };
+        assert_eq!(live.opened_epoch(), Some(4));
+        let legacy = EpochState::of(&live, 4, 0);
+        assert_eq!((legacy.runs, legacy.closed_end, legacy.end), (vec![(0, 1)], 3, 5));
+        assert_eq!(made.opened_epoch(), None, "never taken");
+        let staged = Head { epoch: 1, promoting: Some(9), ..made.clone() };
+        assert_eq!(staged.opened_epoch(), None, "a promotion staged");
+        let v35 = Head { format: 35, epoch: 1, token: u64::MAX, ..made.clone() };
+        assert_eq!(v35.opened_epoch(), None, "a v35 promotion staged");
+        let deleted = Head { epoch: Head::FINAL, ..live.clone() };
+        assert_eq!(deleted.opened_epoch(), Some(4), "its last run's");
+        let taken_since = Head { epoch: 5, ..live };
+        let legacy = EpochState::of(&taken_since, 5, 0);
+        assert_eq!((legacy.closed_end, legacy.runs.len()), (5, 2), "nothing of epoch 5's yet");
     }
 }

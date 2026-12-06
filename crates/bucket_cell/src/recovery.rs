@@ -498,7 +498,7 @@ pub async fn recover_under(
 }
 
 /// cladefs: the state of `cell` as [`recover_under`] finds it, starting from `head`, what a read of
-/// its head found, rather than a read of its own (TASK-449): as an opening cell reads its head at
+/// its head found, rather than a read of its own (TASK-449), walked past its newest state: as an opening cell reads its head at
 /// once with its record, and a cell at a version knows it has none. The head read before is as good
 /// as one read now: it names what the cell held as of that read, the recovery is of that, and
 /// whatever takes the cell after goes on from what is there then (`Writer::take`). Something it
@@ -510,6 +510,12 @@ pub async fn recover_under_from(
     head: Option<Head>,
     ring: &Ring,
 ) -> Result<Recovered, Error> {
+    // cladefs: of a record of 39, past its newest state's end as a reader finds it (doc-33): what a
+    // take of it would freeze, which a host's log is put after.
+    let head = match head {
+        Some(head) => Some(crate::states::walked(bucket, cell, head, ring).await?),
+        None => None,
+    };
     let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
     Ok(recover_layers_from(&checkpoints, cell, origin, Some(head)).await?.flatten())
 }
@@ -530,7 +536,9 @@ pub async fn recover_from(
     for _ in 0..RESTARTS {
         match attempt(&checkpoints, cell, origin, head.clone()).await {
             Ok(recovered) => return Ok(recovered.flatten()),
-            Err(Attempt::Restart) if head::get(bucket, cell).await? != head => {
+            Err(Attempt::Restart)
+                if !head::unchanged(head::get(bucket, cell).await?.as_ref(), head.as_ref()) =>
+            {
                 return Err(Error::Fenced);
             }
             Err(Attempt::Restart) => {}
@@ -561,7 +569,8 @@ async fn recover_layers_from<B: Bucket>(
     for _ in 0..RESTARTS {
         let head = match first.take() {
             Some(head) => head,
-            None => head::get(checkpoints.bucket, cell).await?,
+            // cladefs: as a reader finds what the cell holds, past its newest state (doc-33).
+            None => crate::states::view(checkpoints.bucket, cell, checkpoints.keys).await?,
         };
         match attempt(checkpoints, cell, origin, head).await {
             Ok(recovered) => return Ok(recovered),
@@ -1510,7 +1519,7 @@ async fn follow<B: Bucket>(
 async fn moved(bucket: &impl Bucket, cell: CellId, head: Option<&Head>) -> Attempt {
     match head::get(bucket, cell).await {
         Err(error) => Attempt::Failed(error),
-        Ok(now) if now.as_ref() != head => Attempt::Restart,
+        Ok(now) if !head::unchanged(now.as_ref(), head) => Attempt::Restart,
         Ok(_) => Attempt::Failed(Error::Lost(format!("cell {cell}: what its head names"))),
     }
 }
@@ -1519,7 +1528,7 @@ async fn moved(bucket: &impl Bucket, cell: CellId, head: Option<&Head>) -> Attem
 /// of its data, as its trailer says: read by its object's tail, a ranged read of its last bytes,
 /// which hold them ([`object::tail`]), not by the segment whole. cladefs: checked against its MAC
 /// if `keys` hold its key (TASK-411.3); in the clear, corrupt (TASK-411.28).
-async fn segment_footer(
+pub(crate) async fn segment_footer(
     (bucket, keys): (&impl Bucket, &Ring),
     cell: CellId,
     segment: u64,
@@ -1665,7 +1674,8 @@ fn state_at_with_head<'a, B: Bucket>(
             None => {
                 // cladefs: no head, no segment named, whatever is kept (board 8543): the cell
                 // removed, or being removed, its checkpoints listed still.
-                let Some(head) = head::get(bucket, cell).await? else {
+                let view = crate::states::view_to(bucket, cell, at, checkpoints.keys).await?;
+                let Some(head) = view else {
                     return Err(Attempt::Failed(Error::Lost(layout::head(cell))));
                 };
                 fetched = head;
@@ -1805,7 +1815,8 @@ pub(crate) async fn checkpoint_at_with(
     let head = match known_head {
         Some(head) => head,
         None => {
-            let Some(head) = head::get(bucket, cell).await? else {
+            let Some(head) = crate::states::view_to(bucket, cell, at, &Ring::keyless()).await?
+            else {
                 return Err(Error::Lost(format!(
                     "segment {at} of {cell}",
                     at = base32_id::Short(at)
@@ -1914,8 +1925,14 @@ impl RecoveredKeys {
         self.head.as_ref().and_then(|head| head.checkpoint)
     }
 
+    /// The epoch whose segments past its end the cell may yet name: its head's; cladefs: of a
+    /// record of 39, the one opened, its newest state's (doc-33, the spec's `CollectView`), the
+    /// record's own but where a take is mid-way, which a pass acts on only by a rule turned off.
     pub fn epoch(&self) -> u64 {
-        self.head.as_ref().map_or(0, |head| head.epoch)
+        self.head.as_ref().map_or(0, |head| match head.of_states() {
+            true => head.opened_epoch().unwrap_or(head.epoch),
+            false => head.epoch,
+        })
     }
 }
 
@@ -2254,11 +2271,24 @@ async fn checkpoint_live_keys(
 /// finds what its head names gone and its head changed; reading its base checkpoint's tail alone,
 /// and its parts, a ranged read each, only if a segment since frees or seals again an extent it
 /// names ([`checkpoint_live_keys`]).
+///
+/// cladefs: of a record of 39, from `view` alone, the head the pass read trusted (doc-33, the
+/// spec's `CollectView`): to its newest state's end, as the pass decided to act on it. Something
+/// it names gone, and the cell's head changed since, the pass gives up on the cell
+/// ([`crate::Left::Reread`]) rather than read it anew, untrusted.
 pub(crate) async fn recover_keys<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     origin: Option<Origin>,
+    view: Option<&Head>,
 ) -> Result<RecoveredKeys, Error> {
+    if let Some(view) = view {
+        return match attempt_keys(checkpoints, cell, origin, Some(view.clone())).await {
+            Ok(recovered) => Ok(recovered),
+            Err(Attempt::Restart) => Err(Error::Left(crate::Left::Reread)),
+            Err(Attempt::Failed(error)) => Err(error),
+        };
+    }
     for _ in 0..RESTARTS {
         let head = head::get(checkpoints.bucket, cell).await?;
         match attempt_keys(checkpoints, cell, origin, head).await {
@@ -2370,28 +2400,42 @@ async fn attempt_keys<B: Bucket>(
 /// its head names, a pass keeps (its versions', the origins its references name): the keys of the
 /// objects holding the extents any of them names, read in one walk where they share a checkpoint,
 /// and what reading them read, as [`recover_at`] has each. [`Error::Lost`] if any is.
+///
+/// cladefs: of a record of 39, by `view`, the head the pass read trusted (doc-33), never one read
+/// anew, which may be a late state of a writer taken over since, its runs another taker's.
 pub(crate) async fn keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     ats: &BTreeSet<u64>,
+    view: Option<&Head>,
 ) -> Result<(FxHashSet<String>, BTreeSet<String>), Error> {
     retry_recovery!(
-        |touched| attempt_keys_at(checkpoints, cell, ats, touched),
+        |touched| attempt_keys_at(checkpoints, cell, (ats, view), touched),
         format!("cell {cell} at {ats:x?}: what its recovery starts from keeps going")
     )
 }
 
 /// [`keys_at`]'s attempt: the checkpoint at each of `ats`, by its exact key, its tail alone; the
-/// rest walked from the newest checkpoint up to them ([`walk_keys`]).
+/// rest walked from the newest checkpoint up to them ([`walk_keys`]). By `view`, if given, walked
+/// past its newest state's end only for an origin there ([`crate::states::walked_to`]).
 async fn attempt_keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
-    ats: &BTreeSet<u64>,
+    (ats, view): (&BTreeSet<u64>, Option<&Head>),
     touched: &mut BTreeSet<String>,
 ) -> Result<FxHashSet<String>, Attempt> {
     let bucket = checkpoints.bucket;
     let mut named = FxHashSet::default();
-    let Some(head) = head::get(bucket, cell).await? else {
+    let head = match (view, ats.last()) {
+        (Some(view), Some(&last)) => {
+            let walked =
+                crate::states::walked_to(bucket, cell, view.clone(), last, checkpoints.keys);
+            Some(walked.await?)
+        }
+        (Some(view), None) => Some(view.clone()),
+        (None, _) => head::get(bucket, cell).await?,
+    };
+    let Some(head) = head else {
         return Err(Attempt::Failed(Error::Lost(layout::head(cell))));
     };
 
@@ -2921,7 +2965,8 @@ mod tests {
     /// the segments the head names since, finding what recovering anew finds.
     #[test]
     fn recoveries_read_the_segments_their_heads_name_at_once() {
-        let bucket = SimBucket::new();
+        // The requests of a head of 38's (layout 39's walk: `writer::tests::epoch_states`).
+        let bucket = SimBucket::new().with_ratchet(crate::testing::ratchet_at(5));
         let (writer, _) = bucket.served(async {
             lifecycle::create(&*bucket, test_cell(1), 0).await.unwrap();
             Writer::open(bucket.clone(), test_cell(1), 10, 0).await.unwrap()
@@ -2961,7 +3006,8 @@ mod tests {
     /// follow on from, or later, recovers anew, from it: the segments it covers may be gone.
     #[test]
     fn recoveries_recovered_on_past_a_newer_checkpoint_recover_anew() {
-        let bucket = SimBucket::new();
+        // The requests of a head of 38's (layout 39's walk: `writer::tests::epoch_states`).
+        let bucket = SimBucket::new().with_ratchet(crate::testing::ratchet_at(5));
         let (writer, _) = bucket.served(async {
             lifecycle::create(&*bucket, test_cell(1), 0).await.unwrap();
             Writer::open(bucket.clone(), test_cell(1), 10, 0).await.unwrap()
@@ -3585,7 +3631,8 @@ mod tests {
             let at = writer.add_segment(seg0).unwrap();
             writer.upload(at).await.unwrap();
             writer.acknowledge().await.unwrap();
-            let head = crate::head::get(&*bucket, cell).await.unwrap().unwrap();
+            // The head as its writer acknowledged segment 0 (of layout 39, past its state's end).
+            let head = writer.head().await;
 
             // Overwrite segment 0 with a forged segment framed under a random attacker DEK and
             // an unheld KeyId generation (999) not present in `writer.keys()`.
@@ -3652,14 +3699,14 @@ mod tests {
             crate::bucket::Bucket::put(
                 &bucket,
                 &layout::head(cell),
-                layout::encode(&head).into(),
+                layout::encode_head(&head).into(),
                 crate::bucket::PutMode::Overwrite,
             )
             .await
             .unwrap();
 
             let checkpoints = Checkpoints::new(&bucket, 1);
-            let res = recover_keys(&checkpoints, cell, None).await;
+            let res = recover_keys(&checkpoints, cell, None, None).await;
             assert!(
                 matches!(res, Err(Error::Corrupt(_))),
                 "recover_keys must reject an untrusted checkpoint with through == Some(u64::MAX) \
@@ -3683,7 +3730,7 @@ mod tests {
             ] {
                 let mut head = Head::of(made, 1);
                 head.epoch = 1;
-                let bytes = layout::encode(&head);
+                let bytes = layout::encode_head(&head);
                 let decoded = Head::decode(cell, &bytes);
                 assert!(
                     matches!(decoded, Err(Error::Corrupt(_))),
@@ -3706,7 +3753,7 @@ mod tests {
                     matches!(direct, Err(Attempt::Failed(Error::Corrupt(_)))),
                     "state_of_origin must reject self-origin without recursing"
                 );
-                let recovered = recover_keys(&checkpoints, cell, None).await;
+                let recovered = recover_keys(&checkpoints, cell, None, None).await;
                 assert!(
                     matches!(recovered, Err(Error::Corrupt(_))),
                     "recover_keys must reject self-origin head as Corrupt (got {:?})",
@@ -3738,10 +3785,8 @@ mod tests {
             let at = writer.add_segment(seg0).unwrap();
             writer.upload(at).await.unwrap();
             writer.acknowledge().await.unwrap();
-            let head = crate::head::get(&ObjectBucket::new(memory.clone(), ""), cell)
-                .await
-                .unwrap()
-                .unwrap();
+            // The head as its writer acknowledged segment 0 (of layout 39, past its state's end).
+            let head = writer.head().await;
 
             // 1) Before any checkpoint exists: `recover_version_with_head` falls back to walk and
             // reports `exact_checkpoint == false`.

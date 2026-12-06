@@ -120,7 +120,7 @@ impl Default for SimBucket {
             inner: Arc::default(),
             home: 0,
             pinned: false,
-            ratchet: Arc::new(formats::Ratchet::current()),
+            ratchet: Arc::new(crate::object_bucket::default_ratchet()),
         }
     }
 }
@@ -873,6 +873,14 @@ impl Bucket for Direct {
     }
 }
 
+/// cladefs: a ratchet at `storage`, for a bucket gated there (doc-28): one before the ratchet to
+/// layout 39 (storage 5), whose heads are swapped, for tests of what 38 does.
+pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
+    let gates =
+        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    Arc::new(formats::Ratchet::from_gates(gates).expect("a storage version this build reads"))
+}
+
 /// cladefs: the ID of the version [`versioned`] names.
 pub const VERSION: u64 = 0xa;
 
@@ -1073,6 +1081,23 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
     let mut versions: BTreeSet<(CellId, u64)> = BTreeSet::new();
     let mut retirable = BTreeSet::new();
     for (&cell, record) in &records {
+        // cladefs: its per-epoch states (doc-33): those from the newest on, a live cell's, or a
+        // deleted one's while it is not dead, its references' origins reading it; every one of a
+        // shredded cell's, until it is deleted.
+        needed.extend(
+            keys.iter()
+                .filter(|key| match layout::kind(key) {
+                    Kind::State { cell: of, epoch, n } if of == cell => {
+                        let newest = record.state.is_none_or(|newest| (epoch, n) >= newest);
+                        match record.deleted() {
+                            true => !dead(cell) && newest,
+                            false => record.shredded || newest,
+                        }
+                    }
+                    _ => false,
+                })
+                .cloned(),
+        );
         // Every cell's head stays, a deleted one's final, which fences its writers (TASK-174,
         // TASK-407): but that of a cell that goes whole (TASK-455).
         let head = layout::head(cell);

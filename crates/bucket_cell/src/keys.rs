@@ -3317,7 +3317,9 @@ mod tests {
     fn takings_refuse_heads_naming_replication() {
         use crate::layout::{Configuration, Fsync, Member, Replication, Wish};
         let (_dir, _counted, kms) = kms();
-        let bucket = Direct(SimBucket::new());
+        // A head of 38 or older: no record of 39 names replication.
+        let storage = crate::layout::STORAGE_SHARED_FAST_WAL;
+        let bucket = Direct(SimBucket::new().with_ratchet(crate::testing::ratchet_at(storage)));
         block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
         let taking = head::Taking { holder: 5, ..head::Taking::default() };
         let (held, _) = block_on(taking_(&bucket, &kms, TEST_CELL, taking)).unwrap();

@@ -638,8 +638,9 @@ mod tests {
             sandbox,
             Some(&filled.bases[0]),
         ));
-        // Its head, two segments, a checkpoint, and its reference.
-        assert_eq!(sum.unwrap().objects, 5);
+        // Its head, two segments, a checkpoint, the state naming them (layout 39, doc-33), and its
+        // reference.
+        assert_eq!(sum.unwrap().objects, 6);
         assert_eq!(of_base(&bucket), [1, 0]);
         let swept = [sweep(&bucket), sweep(&bucket), sweep(&bucket)];
         assert_eq!(swept.each_ref().map(|swept| swept.report.removed), [1, 0, 0]);

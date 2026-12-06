@@ -3012,6 +3012,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .await?;
             if active.shared.is_none() {
                 let sweep_bucket = old_bucket.clone();
+                let sweep_cold = bucket.clone();
                 let sweep_keys = writer.keys().clone();
                 let head_epoch = writer.epoch();
                 let active_wal_epoch =
@@ -3020,6 +3021,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     async move {
                         if let Err(err) = crate::fast_wal::sweep_superseded(
                             &sweep_bucket,
+                            &*sweep_cold,
                             cell,
                             head_epoch,
                             active_wal_epoch,

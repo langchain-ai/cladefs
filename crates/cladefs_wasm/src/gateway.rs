@@ -218,6 +218,9 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::Decommissioned { .. }
         | layout::Kind::ObjectIds { .. }
         | layout::Kind::Wal { .. }
+        // cladefs: a writer's per-epoch state (doc-33): not the browser's until the gateway
+        // validates each state create against the one before (doc-33, Readers).
+        | layout::Kind::State { .. }
         | layout::Kind::Former { .. }
         | layout::Kind::Unknown => (false, false, false, false),
     };

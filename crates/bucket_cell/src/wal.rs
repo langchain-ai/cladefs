@@ -170,7 +170,7 @@ mod tests {
     use crate::layout::test_cell;
     use crate::layout::{self, Contents, Continued};
     use crate::object_bucket::ObjectBucket;
-    use crate::{Writer, head, lifecycle};
+    use crate::{Writer, lifecycle};
     use object_store::memory::InMemory;
     use std::sync::Arc;
     use storage_device::ExtentId;
@@ -182,6 +182,17 @@ mod tests {
     /// A bucket holding cell 1, a root.
     async fn bucket() -> Arc<ObjectBucket> {
         let bucket = memory();
+        lifecycle::create(&*bucket, test_cell(1), 0).await.unwrap();
+        bucket
+    }
+
+    /// [`bucket`] before the ratchet to layout 39 (storage 5): a segment landed is the cell's only
+    /// once a head's swap names it. Of 39, a take's walk counts the segments landed in order past
+    /// the newest state, acknowledged or not (doc-33; `writer::tests::epoch_states`).
+    async fn swapped() -> Arc<ObjectBucket> {
+        let ratchet = crate::testing::ratchet_at(layout::STORAGE_SHARED_FAST_WAL);
+        let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet);
+        let bucket = Arc::new(bucket);
         lifecycle::create(&*bucket, test_cell(1), 0).await.unwrap();
         bucket
     }
@@ -236,7 +247,9 @@ mod tests {
     /// The commits the segments cell 1's head names make, in order: each once, if its history
     /// is whole.
     async fn history(bucket: &Arc<ObjectBucket>) -> Vec<u64> {
-        let named = head::get(&**bucket, test_cell(1)).await.unwrap().unwrap_or_default();
+        let keys = crate::keys::Ring::keyless();
+        let named = crate::states::view(&**bucket, test_cell(1), &keys).await.unwrap();
+        let named = named.unwrap_or_default();
         let mut commits = Vec::new();
         for (segment, epoch) in named.segments(0) {
             let key = layout::segment(test_cell(1), segment, epoch);
@@ -252,7 +265,7 @@ mod tests {
     #[test]
     fn logs_landed_unacknowledged_are_stamped_again() {
         futures::executor::block_on(async {
-            let bucket = bucket().await;
+            let bucket = swapped().await;
             let first = open(&bucket, 10).await;
             let mut wal = log(&first);
             let segments = [close(&first, &mut wal, commit(1)), close(&first, &mut wal, commit(2))];
@@ -318,7 +331,7 @@ mod tests {
     #[test]
     fn logs_partly_acknowledged_go_on_after_the_heads_end() {
         futures::executor::block_on(async {
-            let bucket = bucket().await;
+            let bucket = swapped().await;
             let first = open(&bucket, 10).await;
             let mut wal = log(&first);
             let segment = close(&first, &mut wal, commit(1));

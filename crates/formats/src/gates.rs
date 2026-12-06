@@ -51,7 +51,9 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// 3: `Kind::Disk` (`bucket layout` v37, `cell directory` v20) for `VIRTIO_EXTENT_F_DISK` cells.
 /// 4: `block device` v3 (`Root::journal` root-indexed delta journal for small flushes).
 /// 5: host-shared multi-cell fast WAL (`bucket layout` v38 `ActiveWal::shared`, `fast wal` v2).
-pub const CURRENT_STORAGE: u32 = 5;
+/// 6 (doc-33, board 16319): `bucket layout` v39, the taking record and per-epoch states, commits
+/// acknowledged by a GET of the record.
+pub const CURRENT_STORAGE: u32 = 6;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

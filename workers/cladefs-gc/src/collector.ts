@@ -48,7 +48,10 @@ export interface CollectResult {
 	retired: number;
 	skipped: number;
 	removed: number;
-	left?: "held" | "swept";
+	// cladefs: 1 when the pass left the cell whole, a take of it mid-way (doc-33).
+	taking: number;
+	// cladefs: "reread": doc-33's collector left the cell, its record changing as the pass read it.
+	left?: "held" | "swept" | "reread";
 }
 
 export interface DoomedEntry {

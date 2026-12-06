@@ -102,8 +102,8 @@ fn said(out: &std::process::Output) -> String {
 /// took, and its slowest, `slowest`.
 fn swept(deleted: usize, bytes: u64, cells: usize, slowest: &str) -> String {
     format!(
-        "cladefs-gc: deleted {deleted} ({bytes} bytes), retired 0 references, over {cells} cells (0 unchanged), 0 held by other passes, 0 swept by them since, 0 \
-         failed; requests: R\ncladefs-gc: took T s; slowest: {slowest}\n"
+        "cladefs-gc: deleted {deleted} ({bytes} bytes), retired 0 references, over {cells} cells (0 unchanged, 0 mid-take), 0 held by other passes, 0 swept by them since, \
+         0 changing as read, 0 failed; requests: R\ncladefs-gc: took T s; slowest: {slowest}\n"
     )
 }
 
@@ -245,12 +245,13 @@ fn collects_a_file_bucket() {
     });
     let left: Vec<&str> = left.iter().map(String::as_str).collect();
     let at = "tenants/0000000000001/cells/0000000000001";
-    // Its head, which names its checkpoint (TASK-407) and keeps its KEK; and its tenant's KEK
-    // object, the bucket KMS's (TASK-411.28).
+    // Its head, which keeps its KEK, and its state, which names its checkpoint (TASK-407; layout
+    // 39, doc-33); and its tenant's KEK object, the bucket KMS's (TASK-411.28).
     let cell = bucket_cell::layout::CellId { tenant: 1, id: 1 };
     let kept: Vec<String> = vec![
         format!("{at}/checkpoints/0000000000001.0000000000001"),
         bucket_cell::layout::head(cell),
+        bucket_cell::layout::state(cell, 1, 0),
         "tenants/0000000000001/kek".to_owned(),
     ];
     assert_eq!(left, kept);
@@ -336,6 +337,7 @@ fn dry_runs_delete_nothing() {
         format!("{at}/checkpoints/0000000000001.0000000000001"),
         format!("{at}/gc/lease"),
         bucket_cell::layout::head(cell),
+        bucket_cell::layout::state(cell, 1, 0),
         "tenants/0000000000001/kek".to_owned(),
     ];
     assert_eq!(names, kept);
@@ -393,8 +395,9 @@ fn usage_says_what_each_files_cell_and_tenant_takes_as_passes_found() {
     assert_eq!(
         did,
         "cladefs-gc: cell 1/1: deleted 2 (596 bytes), retired 0 references, in T s; requests: \
-         R\ncladefs-gc: deleted 2 (596 bytes), retired 0 references, over 3 cells (0 unchanged), \
-         0 held by other passes, 0 swept by them since, 0 failed; requests: R\n"
+         R\ncladefs-gc: deleted 2 (596 bytes), retired 0 references, over 3 cells (0 unchanged, \
+         0 mid-take), 0 held by other passes, 0 swept by them since, 0 changing as read, 0 \
+         failed; requests: R\n"
     );
     assert!(slowest.starts_with("cladefs-gc: took T s; slowest: "), "{slowest}");
     let after = now().as_millis() as u64;
@@ -700,8 +703,8 @@ fn sweeps_run_once_that_fail_fail_the_run() {
     assert_eq!(
         rest,
         "cladefs-gc: deleted 0 (0 bytes), retired 0 references, over 1 \
-         cells (0 unchanged), 0 held by other passes, 0 swept by them since, 1 failed; requests: \
-         R\ncladefs-gc: took T s; slowest: 1/1 T s\nError: \"the sweep did not go through: 1 \
+         cells (0 unchanged, 0 mid-take), 0 held by other passes, 0 swept by them since, 0 \
+         changing as read, 1 failed; requests: R\ncladefs-gc: took T s; slowest: 1/1 T s\nError: \"the sweep did not go through: 1 \
          passes failed\"\n"
     );
     assert_eq!(out.status.code(), Some(1));
