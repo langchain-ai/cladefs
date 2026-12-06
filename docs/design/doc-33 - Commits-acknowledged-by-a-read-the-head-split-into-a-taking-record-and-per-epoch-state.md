@@ -237,6 +237,113 @@ before it. Promotion becomes a take whose first state waits for the upload: `ack
 merges into that step, and the `end == 0` tests of an unmade promotion become `opened` none with
 no state.
 
+## Cells made off the bucket path (board 16305)
+
+**Requirement (the user, 2026-12-05):** making a cell, a root or memory cell (CreateCell) or a fork
+of a version (ForkCell), takes **under 100 ms**, at the Ordered level and at the Fast WAL level, on
+any bucket, GCS among them; and no control RPC (CreateCell, ForkCell, PlaceCell, ResizeCell,
+StatCell, ServeMemory, DeleteCell) ever waits out a bucket's per-object rate limit. Measured on GCS
+today (board 16305): a VM boot spends 6.6 s of 8.4 s in these RPCs, a base's first boot 28 s.
+
+**Why it is slow:** making a cell is a synchronous bucket protocol whatever the cell's level: the
+head created, then taken, then changed (a fork's record made, its capacity set, its placement's
+token), each write of one object after the other, and GCS takes one write of an object a second.
+An Ordered cell promises nothing past the daemon's life, yet waits for the bucket to make it.
+
+**The rule: making a cell is a commit at the cell's level, like any other.**
+
+- **Ordered.** The cell is made on the host alone: its ID from the host's allocator block
+  (`objectid`, no request), its DEK drawn and wrapped under the tenant's KEK the host holds (no
+  KMS request; one only when the host holds no KEK for the tenant), its cell directory, and its
+  writer open at epoch 1, holding the taking it will record. The call returns in microseconds.
+  The record is created in the background, **in its final form** (made, kind, keys, capacity,
+  holder, token, `opened` = 1: claimed in its create, so its first open writes nothing), one
+  create-if-absent of a new key, never rate-limited. Nothing reaches the bucket before it: the
+  writer's first upload waits for the record (`recordBeforeUpload`; the collector deletes objects of
+  a cell with no record). A host lost before it loses the cell, as Ordered allows.
+- **Fast WAL.** As Ordered, and the record's bytes are appended to the fast WAL as the cell's first
+  commit (one zonal append, ~2-3 ms) before the call returns: a cell told made survives the host.
+  A taker of a cell with no cold record finds it in the zonal record (`<C>made`, create-only, in the
+  allowed fast bucket), then creates the cold record itself, at its own epoch, create-if-absent,
+  and goes on as any take, fencing and replaying epoch 1's WAL. The maker's background create then
+  finds the key taken, and its writer is fenced as by any take (its GETs see the taker's epoch).
+- **ForkCell of a version.** The child is made as above, its writer recovering the parent's state
+  at the version from the host's copy of the parent's versions (no request). The fork's protocol
+  (the child's record, being made; its reference under the parent; the version read again after
+  the reference: `forksRecordFirst`, `forksReferFirst`, `forksCheck`) runs in the background, in that
+  order, before the child's first upload. If the check fails (the version dropped meanwhile), the
+  child is deleted and its writer halted (`EIO`): no ordered commit of it was promised past the
+  daemon, and its inherited reads never came from data the collector may delete once the
+  reference stood. Capacity and token are ForkCell's arguments: fork, resize and place are one
+  call and one record (16305 ask 2).
+- **PlaceCell** sets the token the cell's record is created or next claimed with: a write only if
+  the cell has a record and is closed, else none. The fence holds as before: no writer of a lower
+  token claims, and the record carries the token before anything of the cell is uploaded.
+- **ResizeCell** of an open cell is a state's field (no record write); of a closed cell, applied at
+  its next open (none). **StatCell** reads (record, newest state): it writes nothing. **DeleteCell**
+  is one CAS (`FINAL`), or for a cell with no record yet, a local delete and no request.
+- **ServeMemory** of a cell made with a token opens it with no take: it was claimed in its create.
+
+**What each request path costs:**
+
+| RPC | Today on GCS (16305) | After, Ordered | After, Fast WAL |
+|---|---|---|---|
+| CreateCell (memory or root) | 1.16 s | local; record in background | one zonal append (~3 ms); records in background |
+| ForkCell (+ capacity, token) | 1.24 s + ResizeCell 3.2 s | local; fork protocol in background | one zonal append; fork protocol in background |
+| PlaceCell | 3 ms | local (or one CAS of a closed cell's record) | same |
+| ResizeCell | 3.2 s | local (a state, or the next open) | same |
+| StatCell (closed) | 1.0 s | reads only | same |
+| ServeMemory | 0.96 s | local (no take) | same |
+| DeleteCell | 1.07 s | one CAS (or local) | same |
+
+**Collector and readers.** A cell with no record has nothing in the bucket. The fork's reference
+lands before the child uploads anything, so a pass that lists references after the states keeps
+what the child inherits (as today). A cell's zonal `<C>made` is deleted once its cold record exists;
+a sweep keeps it while no cold record exists and its host incarnation lives.
+
+**What has to be modelled** (specs/bucket, specs/fast-wal): a writer open before its record
+(Ordered: the record created later, `recordBeforeUpload`; crash before it loses the cell); a fork
+made locally, its protocol later, failing after its writer started; the Fast WAL create: the zonal
+record, a taker creating the cold record first and fencing the maker.
+
+## Why we did not find this first
+
+A client found it: on GCS, cladefs makes a VM's cells two orders of magnitude slower than expected.
+Nothing of ours could have:
+
+1. **No test, benchmark or soak ever ran on GCS.** Every one runs on a file bucket with a fixed
+   latency per request (`CLADEFS_BUCKET_LATENCY_MS`: `bench-host.sh`, `bench-rounds.sh`,
+   `soak-host.sh`, `test-e2e-job.sh`, cladefsd's tests). GCS's write spacing exists only for
+   `gcs://` URLs (`object_bucket.rs`: `"gcs" => GCS_REWRITE_EVERY`, zero for any other backend), so
+   no run ever paid it. The madsim world's buckets don't model it either.
+2. **No latency budget on any control RPC.** docs/testing.md and the benchmarks measure commits,
+   fsyncs, reads and density; nothing measures CreateCell, ForkCell, ResizeCell, StatCell or
+   ServeMemory. The only end-to-end bound, cells-per-host's, gives a VM boot **10 s**, so an 8.4 s
+   boot passes it.
+3. **Designs costed commits, never cell making.** TASK-690 accepted one head swap a second on GCS as
+   group commit and measured nothing end to end; doc-27 and this doc's first draft costed the
+   commit path alone; reviews (625 among them) checked correctness and the commit path's costs. No
+   design listed what each control RPC writes.
+4. **Durability levels stopped at commits.** Ordered was defined for a commit's fsync; nobody asked
+   what making a cell waits for at Ordered, so it waits for the bucket as Uploaded would.
+
+**What changes:**
+
+- **A latency budget per control RPC, checked on every change**: CreateCell, ForkCell, PlaceCell,
+  ResizeCell, StatCell, ServeMemory, DeleteCell under 100 ms at Ordered and Fast WAL; a VM boot's
+  cell work under 100 ms (cells-per-host's 10 s boot budget becomes the boot's own, cells under 100
+  ms of it).
+- **Benchmarks against each backend's own behaviour**: the file bucket gains a per-object write
+  spacing mode that models GCS (`CLADEFS_BUCKET_REWRITE_EVERY`), the bench and soak scripts run with
+  it, and a scheduled run (hotbed schedule) makes cells and boots VMs against a real GCS bucket
+  (the GCP project already used for KMS tests), failing on a budget missed.
+- **The madsim world spaces writes as GCS does** in one of its bucket profiles, so a request path
+  that waits on it shows in simulated time.
+- **Every design lists the requests of each control path**, with counts per backend, as this doc's
+  table now does; a review checks it.
+- **Instrumentation**: a histogram of time spent waiting in `rewritable`, per RPC (16305 ask 7), so
+  any wait shows in production metrics.
+
 ## Readers
 
 | Reader | Today | After |
