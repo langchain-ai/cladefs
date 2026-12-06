@@ -54,7 +54,9 @@ tokio-stream = { version = "0.1.19", features = ["net"] }
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }
 tonic-health = "0.14.6"
 tower = "0.5.3"
+unkernel_host.workspace = true
 url.workspace = true
+v8_wasm.workspace = true
 zerocopy.workspace = true
 zstd.workspace = true
 

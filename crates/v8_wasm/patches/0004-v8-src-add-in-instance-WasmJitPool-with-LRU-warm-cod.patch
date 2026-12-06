@@ -1,0 +1,1741 @@
+diff --git a/include/v8-wasm.h b/include/v8-wasm.h
+index 615bf3ba..9f203b13 100644
+--- a/include/v8-wasm.h
++++ b/include/v8-wasm.h
+@@ -397,6 +397,57 @@ class V8_EXPORT WasmMemoryMapDescriptor : public Object {
+  private:
+   static void CheckCast(Value* object);
+ };
++
++// Statistics for an in-instance Wasm JIT pool.
++struct WasmJitPoolStats {
++  uint64_t compiled = 0;
++  uint64_t live = 0;
++  uint64_t freed = 0;
++  uint64_t tier_ups = 0;
++  uint64_t cache_hits = 0;
++  uint64_t cached = 0;
++  uint32_t max_slots = 0;
++  uint32_t cache_slots = 0;
++  uint64_t code_bytes = 0;
++};
++
++// Reusable in-instance WebAssembly JIT slot pool.
++// Validates and compiles single-function Wasm modules directly into a
++// pre-instantiated NativeModule bound to (memory, table), eliminating
++// per-module NativeModule/Instance/GC overhead while preserving full
++// WebAssembly sandbox safety.
++class V8_EXPORT WasmJitPool {
++ public:
++  enum class CompileResult : int {
++    kError = -1,
++    kUnsupported = 0,
++    kInstalled = 1,
++  };
++
++  ~WasmJitPool();
++  WasmJitPool(const WasmJitPool&) = delete;
++  WasmJitPool& operator=(const WasmJitPool&) = delete;
++
++  static std::unique_ptr<WasmJitPool> New(Isolate* isolate,
++                                          Local<WasmMemoryObject> memory,
++                                          Local<Value> table,
++                                          uint32_t max_slots = 2048,
++                                          uint32_t cache_slots = 0);
++
++  CompileResult CompileIntoSlot(Isolate* isolate, uint32_t table_slot,
++                                MemorySpan<const uint8_t> bytes);
++
++  bool FreeSlot(Isolate* isolate, uint32_t table_slot);
++
++  void Destroy(Isolate* isolate);
++
++  WasmJitPoolStats GetStats() const;
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++  explicit WasmJitPool(std::unique_ptr<Impl> impl);
++};
+ }  // namespace v8
+ 
+ #endif  // INCLUDE_V8_WASM_H_
+diff --git a/src/api/api.cc b/src/api/api.cc
+index c9a2f6b0..ef8034bd 100644
+--- a/src/api/api.cc
++++ b/src/api/api.cc
+@@ -64,7 +64,7 @@
+ #include "src/execution/simulator.h"
+ #include "src/execution/v8threads.h"
+ #include "src/execution/vm-state-inl.h"
+-#include "src/handles/global-handles.h"
++#include "src/handles/global-handles-inl.h"
+ #include "src/handles/persistent-handles.h"
+ #include "src/handles/shared-object-conveyor-handles.h"
+ #include "src/handles/traced-handles-inl.h"
+@@ -154,6 +154,14 @@
+ #include "src/wasm/wasm-objects-inl.h"
+ #include "src/wasm/wasm-result.h"
+ #include "src/wasm/wasm-serialization.h"
++#include <list>
++#include "src/compiler/turboshaft/wasm-turboshaft-compiler.h"
++#include "src/compiler/wasm-compiler.h"
++#include "src/wasm/baseline/liftoff-compiler.h"
++#include "src/wasm/compilation-environment-inl.h"
++#include "src/wasm/function-body-decoder.h"
++#include "src/wasm/module-decoder.h"
++#include "src/wasm/wasm-code-manager.h"
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ 
+ #ifdef V8_INTL_SUPPORT
+@@ -8916,6 +8924,791 @@ void v8::WasmMemoryObject::EndDaxCommit() {
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ }
+ 
++
++#if V8_ENABLE_WEBASSEMBLY
++namespace {
++
++void AppendUleb128(std::vector<uint8_t>* out, uint64_t value) {
++  do {
++    uint8_t byte = static_cast<uint8_t>(value & 0x7f);
++    value >>= 7;
++    if (value != 0) byte |= 0x80;
++    out->push_back(byte);
++  } while (value != 0);
++}
++
++void AppendSection(std::vector<uint8_t>* out, uint8_t section_id,
++                   const std::vector<uint8_t>& body) {
++  out->push_back(section_id);
++  AppendUleb128(out, body.size());
++  out->insert(out->end(), body.begin(), body.end());
++}
++
++v8::base::OwnedVector<const uint8_t> BuildSyntheticJitPoolModule(
++    uint32_t max_slots, bool mem64, bool mem_shared, bool mem_has_max,
++    uint64_t mem_max_pages, bool table64) {
++  std::vector<uint8_t> out;
++  out.reserve(128 + static_cast<size_t>(max_slots) * 6);
++  const uint8_t header[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
++  out.insert(out.end(), std::begin(header), std::end(header));
++
++  // Type section:
++  //   type 0: (i64, i64, i64, i64) -> i64
++  //   type 1: (i64, i64, i64) -> i64
++  std::vector<uint8_t> type_sec = {
++      0x02,
++      0x60, 0x04, 0x7e, 0x7e, 0x7e, 0x7e, 0x01, 0x7e,
++      0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x01, 0x7e,
++  };
++  AppendSection(&out, 0x01, type_sec);
++
++  // Import section: env.memory + env.table
++  std::vector<uint8_t> imp_sec;
++  imp_sec.push_back(0x02);
++  const uint8_t mem_imp[] = {0x03, 'e', 'n', 'v', 0x06, 'm', 'e',
++                             'm',  'o', 'r', 'y', 0x02};
++  imp_sec.insert(imp_sec.end(), std::begin(mem_imp), std::end(mem_imp));
++  uint8_t mem_flags = (mem64 ? 0x04 : 0x00) | (mem_shared ? 0x03 : 0x00);
++  imp_sec.push_back(mem_flags);
++  AppendUleb128(&imp_sec, 0);
++  if (mem_shared) {
++    AppendUleb128(&imp_sec, mem_max_pages);
++  }
++  const uint8_t tab_imp[] = {0x03, 'e', 'n', 'v', 0x05, 't',
++                             'a',  'b', 'l', 'e', 0x01, 0x70};
++  imp_sec.insert(imp_sec.end(), std::begin(tab_imp), std::end(tab_imp));
++  imp_sec.push_back(table64 ? 0x04 : 0x00);
++  AppendUleb128(&imp_sec, 0);
++  AppendSection(&out, 0x02, imp_sec);
++
++  // Function section: max_slots functions, all type 0.
++  std::vector<uint8_t> func_sec;
++  AppendUleb128(&func_sec, max_slots);
++  func_sec.insert(func_sec.end(), max_slots, 0x00);
++  AppendSection(&out, 0x03, func_sec);
++
++  // Code section: max_slots dummy bodies: len=3, 0 locals, unreachable, end.
++  std::vector<uint8_t> code_sec;
++  code_sec.reserve(8 + static_cast<size_t>(max_slots) * 4);
++  AppendUleb128(&code_sec, max_slots);
++  for (uint32_t i = 0; i < max_slots; ++i) {
++    code_sec.push_back(0x03);
++    code_sec.push_back(0x00);
++    code_sec.push_back(0x00);
++    code_sec.push_back(0x0b);
++  }
++  AppendSection(&out, 0x0a, code_sec);
++
++  // Unique custom section so V8 NativeModuleCache never shares a pool
++  // NativeModule across isolates or across distinct WasmJitPool instances.
++  static std::atomic<uint64_t> next_pool_id{1};
++  uint64_t pool_id = next_pool_id.fetch_add(1, std::memory_order_relaxed);
++  std::vector<uint8_t> custom_sec = {0x01, 'p'};
++  for (int i = 0; i < 8; ++i) {
++    custom_sec.push_back(static_cast<uint8_t>((pool_id >> (i * 8)) & 0xff));
++  }
++  AppendSection(&out, 0x00, custom_sec);
++
++  return v8::base::OwnedCopyOf(v8::base::VectorOf(out));
++}
++
++uint64_t HashWireBytes(v8::base::Vector<const uint8_t> bytes) {
++  // Fast 64-bit FNV-1a over 8-byte words + tail bytes.
++  uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(bytes.size());
++  const uint8_t* p = bytes.begin();
++  size_t n = bytes.size();
++  while (n >= 8) {
++    uint64_t w;
++    std::memcpy(&w, p, 8);
++    h ^= w;
++    h *= 1099511628211ULL;
++    p += 8;
++    n -= 8;
++  }
++  while (n > 0) {
++    h ^= static_cast<uint64_t>(*p++);
++    h *= 1099511628211ULL;
++    --n;
++  }
++  return h ^ (h >> 33);
++}
++
++bool WireBytesRefEquals(v8::base::Vector<const uint8_t> wire_bytes,
++                        i::wasm::WireBytesRef ref, const char* expected) {
++  size_t len = std::strlen(expected);
++  if (ref.length() != len) return false;
++  if (ref.end_offset() > wire_bytes.size()) return false;
++  return std::memcmp(wire_bytes.begin() + ref.offset(), expected, len) == 0;
++}
++
++class LocalJitWireBytesStorage final : public i::wasm::WireBytesStorage {
++ public:
++  explicit LocalJitWireBytesStorage(v8::base::Vector<const uint8_t> bytes)
++      : bytes_(bytes) {}
++  v8::base::Vector<const uint8_t> GetCode(
++      i::wasm::WireBytesRef ref) const override {
++    return bytes_.SubVector(ref.offset(), ref.end_offset());
++  }
++  std::optional<i::wasm::ModuleWireBytes> GetModuleBytes() const override {
++    return i::wasm::ModuleWireBytes{bytes_};
++  }
++
++ private:
++  v8::base::Vector<const uint8_t> bytes_;
++};
++
++}  // namespace
++
++struct v8::WasmJitPool::Impl {
++  struct CachedSlot {
++    uint32_t pool_slot = 0;
++    uint64_t hash = 0;
++    std::shared_ptr<const v8::base::OwnedVector<const uint8_t>> wire_bytes;
++  };
++  using LruList = std::list<CachedSlot>;
++
++  i::Isolate* i_isolate = nullptr;
++  Global<WasmMemoryObject> memory;
++  Global<Object> table;
++  Global<Object> module_object;
++  Global<Object> instance_object;
++  i::IndirectHandle<i::FixedArray> saved_entries;
++  i::IndirectHandle<i::FixedArray> cached_func_refs;
++  std::shared_ptr<i::wasm::NativeModule> native_module;
++  uint32_t max_slots = 0;
++  uint32_t cache_slots = 0;
++  uint32_t total_slots = 0;
++  std::vector<uint32_t> free_pool_slots;
++  std::unordered_map<uint32_t, uint32_t> table_to_pool;
++  LruList lru_cache;
++  std::unordered_multimap<uint64_t, LruList::iterator> cache_index;
++  uint64_t compiled_count = 0;
++  uint64_t freed_count = 0;
++  uint64_t cache_hits = 0;
++  bool destroyed = false;
++
++  void EvictOneLru() {
++    DCHECK(!lru_cache.empty());
++    auto it = std::prev(lru_cache.end());
++    uint32_t victim = it->pool_slot;
++    uint64_t h = it->hash;
++    auto range = cache_index.equal_range(h);
++    for (auto m = range.first; m != range.second; ++m) {
++      if (m->second == it) {
++        cache_index.erase(m);
++        break;
++      }
++    }
++    lru_cache.erase(it);
++    {
++      i::wasm::WasmCodeRefScope code_ref_scope;
++      native_module->ClearJitSlotCode(victim);
++    }
++    native_module->compilation_state()->AllowAnotherTopTierJob(
++        native_module->module()->num_imported_functions + victim);
++    free_pool_slots.push_back(victim);
++  }
++
++  void ParkSlotInCache(uint32_t pool_slot) {
++    if (cache_slots == 0) {
++      {
++        i::wasm::WasmCodeRefScope code_ref_scope;
++        native_module->ClearJitSlotCode(pool_slot);
++      }
++      native_module->compilation_state()->AllowAnotherTopTierJob(
++          native_module->module()->num_imported_functions + pool_slot);
++      free_pool_slots.push_back(pool_slot);
++      return;
++    }
++    auto wire_bytes = native_module->GetJitSlotWireBytes(pool_slot);
++    if (!wire_bytes) {
++      {
++        i::wasm::WasmCodeRefScope code_ref_scope;
++        native_module->ClearJitSlotCode(pool_slot);
++      }
++      native_module->compilation_state()->AllowAnotherTopTierJob(
++          native_module->module()->num_imported_functions + pool_slot);
++      free_pool_slots.push_back(pool_slot);
++      return;
++    }
++    uint64_t h = HashWireBytes(wire_bytes->as_vector());
++    lru_cache.push_front(CachedSlot{pool_slot, h, std::move(wire_bytes)});
++    cache_index.emplace(h, lru_cache.begin());
++    while (lru_cache.size() > cache_slots) {
++      EvictOneLru();
++    }
++  }
++
++  bool TakeFromCache(v8::base::Vector<const uint8_t> bytes, uint32_t* out_slot) {
++    if (cache_slots == 0 || lru_cache.empty()) return false;
++    uint64_t h = HashWireBytes(bytes);
++    auto range = cache_index.equal_range(h);
++    for (auto m = range.first; m != range.second; ++m) {
++      const auto& cached = m->second->wire_bytes->as_vector();
++      if (cached.size() == bytes.size() &&
++          std::memcmp(cached.begin(), bytes.begin(), bytes.size()) == 0) {
++        *out_slot = m->second->pool_slot;
++        lru_cache.erase(m->second);
++        cache_index.erase(m);
++        return true;
++      }
++    }
++    return false;
++  }
++
++  ~Impl() {
++    if (!saved_entries.is_null()) {
++      i::GlobalHandles::Destroy(saved_entries.location());
++      saved_entries = {};
++    }
++    if (!cached_func_refs.is_null()) {
++      i::GlobalHandles::Destroy(cached_func_refs.location());
++      cached_func_refs = {};
++    }
++  }
++};
++
++v8::WasmJitPool::WasmJitPool(std::unique_ptr<Impl> impl)
++    : impl_(std::move(impl)) {}
++
++v8::WasmJitPool::~WasmJitPool() = default;
++
++std::unique_ptr<v8::WasmJitPool> v8::WasmJitPool::New(
++    Isolate* v8_isolate, Local<WasmMemoryObject> memory_val,
++    Local<Value> table_val, uint32_t max_slots, uint32_t cache_slots) {
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  i::HandleScope scope(i_isolate);
++
++  if (max_slots == 0 || max_slots > 16384 || cache_slots > 16384) {
++    v8_isolate->ThrowException(Exception::RangeError(
++        String::NewFromUtf8Literal(
++            v8_isolate,
++            "maxSlots must be 1..16384 and cacheSlots must be 0..16384")));
++    return nullptr;
++  }
++  uint32_t total_slots = max_slots + cache_slots;
++
++  i::DirectHandle<i::Object> tab_obj = Utils::OpenDirectHandle(*table_val);
++  if (!i::IsWasmTableObject(*tab_obj)) {
++    v8_isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(
++        v8_isolate, "table must be a WebAssembly.Table")));
++    return nullptr;
++  }
++  i::DirectHandle<i::WasmTableObject> i_table =
++      i::Cast<i::WasmTableObject>(tab_obj);
++  if (i_table->unsafe_type() != i::wasm::kWasmFuncRef) {
++    v8_isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(
++        v8_isolate, "table element type must be funcref")));
++    return nullptr;
++  }
++
++  i::DirectHandle<i::WasmMemoryObject> i_memory =
++      Utils::OpenDirectHandle(*memory_val);
++  std::shared_ptr<i::BackingStore> bs =
++      i_memory->array_buffer()->GetBackingStore();
++  if (!bs) {
++    v8_isolate->ThrowException(Exception::TypeError(String::NewFromUtf8Literal(
++        v8_isolate, "memory has no backing store")));
++    return nullptr;
++  }
++
++  bool mem64 = i_memory->is_memory64();
++  bool mem_shared = bs->is_shared();
++  bool mem_has_max = i_memory->has_maximum_pages();
++  uint64_t mem_max_pages =
++      mem_has_max ? static_cast<uint64_t>(i_memory->maximum_pages()) : 0;
++  bool table64 = i_table->is_table64();
++
++  v8::base::OwnedVector<const uint8_t> synthetic_bytes =
++      BuildSyntheticJitPoolModule(total_slots, mem64, mem_shared, mem_has_max,
++                                  mem_max_pages, table64);
++
++  i::wasm::ErrorThrower thrower(i_isolate, "WasmJitPool.New");
++  i::wasm::WasmEnabledFeatures enabled =
++      i::wasm::WasmEnabledFeatures::FromIsolate(i_isolate);
++  i::DirectHandle<i::WasmModuleObject> mod_obj;
++  if (!i::wasm::GetWasmEngine()
++           ->SyncCompile(i_isolate, enabled, i::wasm::CompileTimeImports{},
++                         &thrower, std::move(synthetic_bytes),
++                         /*is_jit_pool=*/true)
++           .ToHandle(&mod_obj)) {
++    i_isolate->Throw(*thrower.Reify());
++    return nullptr;
++  }
++
++  std::shared_ptr<i::wasm::NativeModule> native_module =
++      mod_obj->shared_native_module();
++
++  Local<Context> context = v8_isolate->GetCurrentContext();
++  Local<Object> imports_js = Object::New(v8_isolate);
++  Local<Object> env_js = Object::New(v8_isolate);
++  if (env_js
++          ->Set(context, String::NewFromUtf8Literal(v8_isolate, "memory"),
++                memory_val)
++          .IsNothing() ||
++      env_js
++          ->Set(context, String::NewFromUtf8Literal(v8_isolate, "table"),
++                table_val)
++          .IsNothing() ||
++      imports_js
++          ->Set(context, String::NewFromUtf8Literal(v8_isolate, "env"), env_js)
++          .IsNothing()) {
++    return nullptr;
++  }
++
++  i::DirectHandle<i::WasmInstanceObject> inst_obj;
++  if (!i::wasm::GetWasmEngine()
++           ->SyncInstantiate(
++               i_isolate, &thrower, mod_obj,
++               Utils::OpenDirectHandle(*imports_js.As<Object>()), {})
++           .ToHandle(&inst_obj)) {
++    i_isolate->Throw(*thrower.Reify());
++    return nullptr;
++  }
++
++  auto impl = std::make_unique<Impl>();
++  impl->i_isolate = i_isolate;
++  impl->memory.Reset(v8_isolate, memory_val);
++  impl->table.Reset(v8_isolate, table_val.As<Object>());
++  impl->module_object.Reset(
++      v8_isolate,
++      Utils::ToLocal(i::Cast<i::JSObject>(mod_obj)));
++  impl->instance_object.Reset(
++      v8_isolate,
++      Utils::ToLocal(i::Cast<i::JSObject>(inst_obj)));
++  impl->native_module = std::move(native_module);
++  impl->max_slots = max_slots;
++  impl->cache_slots = cache_slots;
++  impl->total_slots = total_slots;
++
++  i::DirectHandle<i::FixedArray> saved_arr =
++      i_isolate->factory()->NewFixedArray(static_cast<int>(total_slots),
++                                          i::AllocationType::kOld);
++  i::DirectHandle<i::FixedArray> cached_arr =
++      i_isolate->factory()->NewFixedArray(static_cast<int>(total_slots),
++                                          i::AllocationType::kOld);
++  impl->saved_entries = i_isolate->global_handles()->Create(*saved_arr);
++  impl->cached_func_refs = i_isolate->global_handles()->Create(*cached_arr);
++
++  impl->free_pool_slots.reserve(total_slots);
++  for (uint32_t i = total_slots; i > 0; --i) {
++    impl->free_pool_slots.push_back(i - 1);
++  }
++
++  return std::unique_ptr<WasmJitPool>(new WasmJitPool(std::move(impl)));
++}
++
++v8::WasmJitPool::CompileResult v8::WasmJitPool::CompileIntoSlot(
++    Isolate* v8_isolate, uint32_t table_slot,
++    MemorySpan<const uint8_t> bytes) {
++  if (!impl_ || impl_->destroyed) {
++    v8_isolate->ThrowException(Exception::Error(String::NewFromUtf8Literal(
++        v8_isolate, "WasmJitPool has been destroyed")));
++    return CompileResult::kError;
++  }
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  if (i_isolate != impl_->i_isolate) {
++    v8_isolate->ThrowException(Exception::Error(String::NewFromUtf8Literal(
++        v8_isolate, "WasmJitPool used from wrong isolate")));
++    return CompileResult::kError;
++  }
++
++  i::HandleScope scope(i_isolate);
++
++  i::DirectHandle<i::WasmTableObject> i_table = i::Cast<i::WasmTableObject>(
++      Utils::OpenDirectHandle(*impl_->table.Get(v8_isolate)));
++  if (table_slot >= static_cast<uint32_t>(i_table->current_length())) {
++    v8_isolate->ThrowException(Exception::RangeError(String::NewFromUtf8Literal(
++        v8_isolate, "table slot index out of bounds")));
++    return CompileResult::kError;
++  }
++
++  if (bytes.empty() || bytes.size() > i::wasm::max_module_size()) {
++    i::wasm::ErrorThrower thrower(i_isolate, "WasmJitPool.compileIntoSlot");
++    thrower.CompileError(bytes.empty() ? "empty module bytes"
++                                       : "module size exceeds V8 limit");
++    i_isolate->Throw(*thrower.Reify());
++    return CompileResult::kError;
++  }
++
++  // Fast content-addressed warm code cache hit: exact byte-for-byte match
++  // against a previously validated & compiled slot (zero allocation, preserves
++  // TurboFan code!).
++  uint32_t cached_slot = 0;
++  if (impl_->TakeFromCache(v8::base::VectorOf(bytes.data(), bytes.size()),
++                           &cached_slot)) {
++    auto existing = impl_->table_to_pool.find(table_slot);
++    bool reusing_binding = (existing != impl_->table_to_pool.end());
++    if (!reusing_binding && impl_->table_to_pool.size() >= impl_->max_slots) {
++      impl_->ParkSlotInCache(cached_slot);
++      return CompileResult::kUnsupported;
++    }
++    i::DirectHandle<i::WasmInstanceObject> i_inst =
++        i::Cast<i::WasmInstanceObject>(
++            Utils::OpenDirectHandle(*impl_->instance_object.Get(v8_isolate)));
++    i::DirectHandle<i::WasmTrustedInstanceData> i_trusted(
++        i_inst->trusted_data(i_isolate), i_isolate);
++    i::Tagged<i::Object> cached_ref =
++        impl_->cached_func_refs->get(static_cast<int>(cached_slot));
++    i::DirectHandle<i::WasmFuncRef> func_ref;
++    if (i::IsWasmFuncRef(cached_ref)) {
++      func_ref = i::direct_handle(i::Cast<i::WasmFuncRef>(cached_ref), i_isolate);
++    } else {
++      func_ref = i::WasmTrustedInstanceData::GetOrCreateFuncRef(
++          i_isolate, i_trusted, static_cast<int>(cached_slot));
++      impl_->cached_func_refs->set(static_cast<int>(cached_slot), *func_ref);
++    }
++    if (reusing_binding) {
++      uint32_t old_slot = existing->second;
++      i::DirectHandle<i::Object> cur_entry =
++          i::WasmTableObject::Get(i_isolate, i_table, table_slot);
++      i::Tagged<i::Object> old_ref =
++          impl_->cached_func_refs->get(static_cast<int>(old_slot));
++      i::Tagged<i::Object> saved =
++          (*cur_entry == old_ref)
++              ? impl_->saved_entries->get(static_cast<int>(old_slot))
++              : *cur_entry;
++      impl_->saved_entries->set(static_cast<int>(old_slot),
++                                i::ReadOnlyRoots(i_isolate).undefined_value());
++      impl_->saved_entries->set(static_cast<int>(cached_slot), saved);
++      existing->second = cached_slot;
++      i::WasmTableObject::Set(i_isolate, i_table, table_slot, func_ref);
++      impl_->ParkSlotInCache(old_slot);
++    } else {
++      i::DirectHandle<i::Object> prev_entry =
++          i::WasmTableObject::Get(i_isolate, i_table, table_slot);
++      impl_->table_to_pool.emplace(table_slot, cached_slot);
++      impl_->saved_entries->set(static_cast<int>(cached_slot), *prev_entry);
++      i::WasmTableObject::Set(i_isolate, i_table, table_slot, func_ref);
++    }
++    impl_->cache_hits++;
++    impl_->compiled_count++;
++    return CompileResult::kInstalled;
++  }
++
++  auto owned_bytes =
++      std::make_shared<v8::base::OwnedVector<const uint8_t>>(
++          v8::base::OwnedCopyOf(v8::base::VectorOf(bytes.data(), bytes.size())));
++  v8::base::Vector<const uint8_t> wire_vec = owned_bytes->as_vector();
++
++  i::wasm::WasmEnabledFeatures enabled =
++      i::wasm::WasmEnabledFeatures::FromIsolate(i_isolate);
++  i::wasm::WasmDetectedFeatures detected;
++  i::wasm::ModuleResult decode_res = i::wasm::DecodeWasmModule(
++      enabled, wire_vec, /*validate_functions=*/false, i::wasm::kWasmOrigin,
++      &detected);
++  if (decode_res.failed()) {
++    i::wasm::ErrorThrower thrower(i_isolate, "WasmJitPool.compileIntoSlot");
++    thrower.CompileFailed(decode_res.error());
++    i_isolate->Throw(*thrower.Reify());
++    return CompileResult::kError;
++  }
++
++  const i::wasm::WasmModule* mod = decode_res.value().get();
++  const i::wasm::WasmModule* pool_mod = impl_->native_module->module();
++
++  if (mod->num_imported_functions != 0 || mod->num_declared_functions != 1 ||
++      !mod->globals.empty() || !mod->data_segments.empty() ||
++      !mod->elem_segments.empty() || !mod->tags.empty() ||
++      mod->start_function_index != -1 || mod->memories.size() != 1 ||
++      mod->tables.size() > 1) {
++    return CompileResult::kUnsupported;
++  }
++
++  for (const i::wasm::WasmImport& imp : mod->import_table) {
++    if (imp.kind == i::wasm::kExternalMemory) {
++      if (!WireBytesRefEquals(wire_vec, imp.module_name, "env") ||
++          !WireBytesRefEquals(wire_vec, imp.field_name, "memory")) {
++        return CompileResult::kUnsupported;
++      }
++    } else if (imp.kind == i::wasm::kExternalTable) {
++      if (!WireBytesRefEquals(wire_vec, imp.module_name, "env") ||
++          !WireBytesRefEquals(wire_vec, imp.field_name, "table")) {
++        return CompileResult::kUnsupported;
++      }
++    } else {
++      return CompileResult::kUnsupported;
++    }
++  }
++
++  i::DirectHandle<i::WasmMemoryObject> i_memory =
++      Utils::OpenDirectHandle(*impl_->memory.Get(v8_isolate));
++  std::shared_ptr<i::BackingStore> bs =
++      i_memory->array_buffer()->GetBackingStore();
++  if (!bs) return CompileResult::kUnsupported;
++  const i::wasm::WasmMemory& inc_mem = mod->memories[0];
++  const i::wasm::WasmMemory& pool_mem = pool_mod->memories[0];
++  uint64_t current_mem_pages = bs->byte_length() / i::wasm::kWasmPageSize;
++  if (!inc_mem.imported || inc_mem.is_memory64() != pool_mem.is_memory64() ||
++      inc_mem.is_shared != pool_mem.is_shared ||
++      inc_mem.initial_pages > current_mem_pages) {
++    return CompileResult::kUnsupported;
++  }
++  if (inc_mem.has_maximum_pages) {
++    if (!i_memory->has_maximum_pages() ||
++        static_cast<uint64_t>(i_memory->maximum_pages()) >
++            inc_mem.maximum_pages) {
++      return CompileResult::kUnsupported;
++    }
++  }
++
++  if (mod->tables.size() == 1) {
++    const i::wasm::WasmTable& inc_tab = mod->tables[0];
++    const i::wasm::WasmTable& pool_tab = pool_mod->tables[0];
++    if (!inc_tab.imported || inc_tab.shared ||
++        inc_tab.type != i::wasm::kWasmFuncRef ||
++        inc_tab.is_table64() != pool_tab.is_table64() ||
++        inc_tab.initial_size >
++            static_cast<uint32_t>(i_table->current_length())) {
++      return CompileResult::kUnsupported;
++    }
++    if (inc_tab.has_maximum_size) {
++      auto actual_max = i_table->maximum_length_u64();
++      if (!actual_max.has_value() || *actual_max > inc_tab.maximum_size) {
++        return CompileResult::kUnsupported;
++      }
++    }
++  }
++
++  if (mod->types.empty() || mod->types.size() > pool_mod->types.size()) {
++    return CompileResult::kUnsupported;
++  }
++  for (uint32_t i = 0; i < mod->types.size(); ++i) {
++    i::wasm::ModuleTypeIndex idx{i};
++    if (!mod->has_signature(idx) || mod->type(idx).is_shared) {
++      return CompileResult::kUnsupported;
++    }
++    if (*mod->signature(idx) != *pool_mod->signature(idx)) {
++      return CompileResult::kUnsupported;
++    }
++  }
++  if (mod->functions[0].sig_index.index != 0) {
++    return CompileResult::kUnsupported;
++  }
++
++  i::wasm::WireBytesRef body_ref = mod->functions[0].code;
++  if (body_ref.end_offset() > wire_vec.size()) {
++    i::wasm::ErrorThrower thrower(i_isolate, "WasmJitPool.compileIntoSlot");
++    thrower.CompileError("function body out of bounds");
++    i_isolate->Throw(*thrower.Reify());
++    return CompileResult::kError;
++  }
++  v8::base::Vector<const uint8_t> body_bytes =
++      wire_vec.SubVector(body_ref.offset(), body_ref.end_offset());
++  i::wasm::FunctionBody func_body{pool_mod->functions[0].sig,
++                                  body_ref.offset(), body_bytes.begin(),
++                                  body_bytes.end(), /*is_shared=*/false};
++  {
++    i::Zone validation_zone{i::wasm::GetWasmEngine()->allocator(), ZONE_NAME};
++    bool has_direct_func_ref = false;
++    i::wasm::DecodeResult val_res = i::wasm::ValidateFunctionBodyForJitPool(
++        &validation_zone, enabled, mod, &detected, func_body,
++        &has_direct_func_ref);
++    if (val_res.failed()) {
++      i::wasm::ErrorThrower thrower(i_isolate, "WasmJitPool.compileIntoSlot");
++      thrower.CompileFailed(val_res.error());
++      i_isolate->Throw(*thrower.Reify());
++      return CompileResult::kError;
++    }
++    if (has_direct_func_ref) {
++      return CompileResult::kUnsupported;
++    }
++  }
++
++  auto existing = impl_->table_to_pool.find(table_slot);
++  bool reusing_binding = (existing != impl_->table_to_pool.end());
++  bool park_old_slot = reusing_binding && impl_->cache_slots > 0;
++  uint32_t pool_slot = 0;
++  if (reusing_binding && !park_old_slot) {
++    pool_slot = existing->second;
++  } else {
++    if (!reusing_binding && impl_->table_to_pool.size() >= impl_->max_slots) {
++      return CompileResult::kUnsupported;
++    }
++    if (impl_->free_pool_slots.empty() && !impl_->lru_cache.empty()) {
++      impl_->EvictOneLru();
++    }
++    if (impl_->free_pool_slots.empty()) {
++      return CompileResult::kUnsupported;
++    }
++    pool_slot = impl_->free_pool_slots.back();
++  }
++
++  uint32_t pool_func_index = pool_mod->num_imported_functions + pool_slot;
++  pool_mod->set_function_validated(pool_func_index);
++
++  // Compile BEFORE mutating jit_slots_ so a compilation bailout leaves any
++  // previously installed block in table_slot completely untouched.
++  i::wasm::CompilationEnv env =
++      i::wasm::CompilationEnv::ForModule(impl_->native_module.get());
++  i::DelayedCounterUpdates counter_updates;
++  i::wasm::WasmCompilationResult result;
++  if (i::v8_flags.liftoff) {
++    i::wasm::LiftoffOptions options{
++        .func_index = static_cast<int>(pool_func_index),
++        .for_debugging = i::wasm::kNotForDebugging,
++        .counter_updates = &counter_updates,
++        .detected_features = &detected};
++    result = i::wasm::ExecuteLiftoffCompilation(&env, func_body, options);
++  }
++#ifdef V8_ENABLE_TURBOFAN
++  if (result.failed() && !i::v8_flags.liftoff_only) {
++    LocalJitWireBytesStorage local_storage(wire_vec);
++    i::compiler::WasmCompilationData data(func_body);
++    data.func_index = static_cast<int>(pool_func_index);
++    data.wire_bytes_storage = &local_storage;
++    result = i::compiler::turboshaft::ExecuteTurboshaftWasmCompilation(
++        &env, data, &detected, &counter_updates);
++  }
++#endif
++  if (result.failed()) {
++    return CompileResult::kUnsupported;
++  }
++
++  uint64_t gen = impl_->native_module->SetJitSlotWireBytes(
++      pool_slot, owned_bytes, body_ref);
++  result.func_index = static_cast<int>(pool_func_index);
++  result.jit_generation = gen;
++
++  {
++    i::wasm::WasmCodeRefScope code_ref_scope;
++    i::wasm::UnpublishedWasmCode unpublished =
++        impl_->native_module->AddCompiledCode(result);
++    i::wasm::WasmCode* published = impl_->native_module->PublishJitSlotCode(
++        pool_slot, gen, std::move(unpublished));
++    if (published == nullptr) {
++      return CompileResult::kUnsupported;
++    }
++  }
++  impl_->native_module->counter_updates()->AddAll(std::move(counter_updates));
++
++  i::DirectHandle<i::WasmInstanceObject> i_inst =
++      i::Cast<i::WasmInstanceObject>(
++          Utils::OpenDirectHandle(*impl_->instance_object.Get(v8_isolate)));
++  i::DirectHandle<i::WasmTrustedInstanceData> i_trusted(
++      i_inst->trusted_data(i_isolate), i_isolate);
++  i_trusted->tiering_budget_array()[pool_slot].store(
++      i::v8_flags.wasm_tiering_budget, std::memory_order_relaxed);
++  impl_->native_module->compilation_state()->AllowAnotherTopTierJob(
++      pool_func_index);
++
++  i::Tagged<i::Object> cached =
++      impl_->cached_func_refs->get(static_cast<int>(pool_slot));
++  i::DirectHandle<i::WasmFuncRef> func_ref;
++  if (i::IsWasmFuncRef(cached)) {
++    func_ref = i::direct_handle(i::Cast<i::WasmFuncRef>(cached), i_isolate);
++  } else {
++    func_ref = i::WasmTrustedInstanceData::GetOrCreateFuncRef(
++        i_isolate, i_trusted, static_cast<int>(pool_slot));
++    impl_->cached_func_refs->set(static_cast<int>(pool_slot), *func_ref);
++  }
++
++  if (!reusing_binding) {
++    i::DirectHandle<i::Object> prev_entry =
++        i::WasmTableObject::Get(i_isolate, i_table, table_slot);
++    impl_->free_pool_slots.pop_back();
++    impl_->table_to_pool.emplace(table_slot, pool_slot);
++    impl_->saved_entries->set(static_cast<int>(pool_slot), *prev_entry);
++    i::WasmTableObject::Set(i_isolate, i_table, table_slot, func_ref);
++  } else if (park_old_slot) {
++    uint32_t old_slot = existing->second;
++    i::DirectHandle<i::Object> cur_entry =
++        i::WasmTableObject::Get(i_isolate, i_table, table_slot);
++    i::Tagged<i::Object> old_ref =
++        impl_->cached_func_refs->get(static_cast<int>(old_slot));
++    i::Tagged<i::Object> saved =
++        (*cur_entry == old_ref)
++            ? impl_->saved_entries->get(static_cast<int>(old_slot))
++            : *cur_entry;
++    impl_->free_pool_slots.pop_back();
++    impl_->saved_entries->set(static_cast<int>(old_slot),
++                              i::ReadOnlyRoots(i_isolate).undefined_value());
++    impl_->saved_entries->set(static_cast<int>(pool_slot), saved);
++    existing->second = pool_slot;
++    i::WasmTableObject::Set(i_isolate, i_table, table_slot, func_ref);
++    impl_->ParkSlotInCache(old_slot);
++  } else {
++    i::DirectHandle<i::Object> cur_entry =
++        i::WasmTableObject::Get(i_isolate, i_table, table_slot);
++    if (*cur_entry != *func_ref) {
++      impl_->saved_entries->set(static_cast<int>(pool_slot), *cur_entry);
++      i::WasmTableObject::Set(i_isolate, i_table, table_slot, func_ref);
++    }
++  }
++
++  impl_->compiled_count++;
++  return CompileResult::kInstalled;
++}
++
++bool v8::WasmJitPool::FreeSlot(Isolate* v8_isolate, uint32_t table_slot) {
++  if (!impl_ || impl_->destroyed) return false;
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  if (i_isolate != impl_->i_isolate) return false;
++
++  auto it = impl_->table_to_pool.find(table_slot);
++  if (it == impl_->table_to_pool.end()) return false;
++  uint32_t pool_slot = it->second;
++
++  i::HandleScope scope(i_isolate);
++
++  i::DirectHandle<i::WasmTableObject> i_table = i::Cast<i::WasmTableObject>(
++      Utils::OpenDirectHandle(*impl_->table.Get(v8_isolate)));
++  i::DirectHandle<i::Object> saved(
++      impl_->saved_entries->get(static_cast<int>(pool_slot)), i_isolate);
++  impl_->saved_entries->set(static_cast<int>(pool_slot),
++                            i::ReadOnlyRoots(i_isolate).undefined_value());
++
++  if (table_slot < static_cast<uint32_t>(i_table->current_length())) {
++    if (i::IsWasmFuncRef(*saved) || i::IsWasmNull(*saved, i_isolate)) {
++      i::WasmTableObject::Set(i_isolate, i_table, table_slot, saved);
++    } else {
++      i::DirectHandle<i::Object> null_ref(
++          i::ReadOnlyRoots(i_isolate).wasm_null(), i_isolate);
++      i::WasmTableObject::Set(i_isolate, i_table, table_slot, null_ref);
++    }
++  }
++
++  impl_->table_to_pool.erase(it);
++  impl_->ParkSlotInCache(pool_slot);
++  impl_->freed_count++;
++  return true;
++}
++
++void v8::WasmJitPool::Destroy(Isolate* v8_isolate) {
++  if (!impl_ || impl_->destroyed) return;
++  if (reinterpret_cast<i::Isolate*>(v8_isolate) != impl_->i_isolate) return;
++  std::vector<uint32_t> active_slots;
++  active_slots.reserve(impl_->table_to_pool.size());
++  for (const auto& kv : impl_->table_to_pool) {
++    active_slots.push_back(kv.first);
++  }
++  for (uint32_t slot : active_slots) {
++    FreeSlot(v8_isolate, slot);
++  }
++  while (!impl_->lru_cache.empty()) {
++    impl_->EvictOneLru();
++  }
++  impl_->destroyed = true;
++}
++
++v8::WasmJitPoolStats v8::WasmJitPool::GetStats() const {
++  WasmJitPoolStats stats;
++  if (!impl_) return stats;
++  stats.compiled = impl_->compiled_count;
++  stats.live = impl_->table_to_pool.size();
++  stats.freed = impl_->freed_count;
++  stats.cache_hits = impl_->cache_hits;
++  stats.cached = impl_->lru_cache.size();
++  stats.max_slots = impl_->max_slots;
++  stats.cache_slots = impl_->cache_slots;
++  if (impl_->native_module) {
++    stats.tier_ups = impl_->native_module->jit_tier_ups();
++    stats.code_bytes = impl_->native_module->committed_code_space();
++  }
++  return stats;
++}
++#endif  // V8_ENABLE_WEBASSEMBLY
++
+ void v8::WasmMemoryObject::QuiesceDax(Isolate* v8_isolate) {
+ #if V8_ENABLE_WEBASSEMBLY
+   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
+diff --git a/src/runtime/runtime-wasm.cc b/src/runtime/runtime-wasm.cc
+index 1c97b442..cd5a59ab 100644
+--- a/src/runtime/runtime-wasm.cc
++++ b/src/runtime/runtime-wasm.cc
+@@ -464,7 +464,30 @@ RUNTIME_FUNCTION(Runtime_TrapHandlerThrowWasmError) {
+   int pos = summaries.frames.back().AsWasm().SourcePosition();
+ 
+   wasm::WasmCodeRefScope code_ref_scope;
+-  auto wire_bytes = frame->wasm_code()->native_module()->wire_bytes();
++  wasm::NativeModule* native_module = frame->wasm_code()->native_module();
++  std::shared_ptr<const base::OwnedVector<const uint8_t>> jit_wire_bytes;
++  base::Vector<const uint8_t> wire_bytes;
++  if (V8_UNLIKELY(native_module->is_jit_pool())) {
++    uint32_t func_index = frame->wasm_code()->index();
++    const wasm::WasmModule* pool_mod = native_module->module();
++    uint32_t slot_idx = wasm::declared_function_index(pool_mod, func_index);
++    wasm::WireBytesRef body_ref;
++    if (func_index < pool_mod->functions.size() &&
++        native_module->GetJitSlotSnapshot(slot_idx, 0, &jit_wire_bytes,
++                                          &body_ref)) {
++      wire_bytes = jit_wire_bytes->as_vector();
++      uint32_t synth_offset = pool_mod->functions[func_index].code.offset();
++      int rel = pos - static_cast<int>(synth_offset);
++      pos = (rel >= 0) ? static_cast<int>(body_ref.offset()) + rel : -1;
++    } else {
++      pos = -1;
++    }
++  } else {
++    wire_bytes = native_module->wire_bytes();
++  }
++  if (pos < 0 || static_cast<size_t>(pos) >= wire_bytes.size()) {
++    return ThrowWasmError(isolate, MessageTemplate::kWasmTrapMemOutOfBounds);
++  }
+   wasm::WasmOpcode op = static_cast<wasm::WasmOpcode>(wire_bytes.at(pos));
+   MessageTemplate message = MessageTemplate::kWasmTrapMemOutOfBounds;
+   if (op == wasm::kGCPrefix || op == wasm::kExprRefAsNonNull ||
+diff --git a/src/wasm/baseline/liftoff-compiler.cc b/src/wasm/baseline/liftoff-compiler.cc
+index d55de233..c7e7c055 100644
+--- a/src/wasm/baseline/liftoff-compiler.cc
++++ b/src/wasm/baseline/liftoff-compiler.cc
+@@ -1181,7 +1181,7 @@ class LiftoffCompiler {
+     __ AssertInSandboxedExecutionMode();
+ #endif  // V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
+ 
+-    if (v8_flags.wasm_inlining) {
++    if (v8_flags.wasm_inlining && !env_->module->is_jit_pool) {
+       CODE_COMMENT("frame setup");
+       int declared_func_index =
+           func_index_ - env_->module->num_imported_functions;
+@@ -1426,9 +1426,10 @@ class LiftoffCompiler {
+       GenerateOutOfLineCode(&ool);
+     }
+     DCHECK_EQ(frame_size, __ GetTotalFrameSize());
+-    __ PatchPrepareStackFrame(pc_offset_stack_frame_construction_,
+-                              &safepoint_table_builder_, v8_flags.wasm_inlining,
+-                              descriptor_->ParameterSlotCount());
++    __ PatchPrepareStackFrame(
++        pc_offset_stack_frame_construction_, &safepoint_table_builder_,
++        v8_flags.wasm_inlining && !env_->module->is_jit_pool,
++        descriptor_->ParameterSlotCount());
+     __ FinishCode();
+     safepoint_table_builder_.Emit(&asm_, __ GetTotalFrameSlotCountForGC());
+     // Emit the handler table.
+@@ -1444,7 +1445,8 @@ class LiftoffCompiler {
+     DidAssemblerBailout(decoder);
+     DCHECK_EQ(num_exceptions_, 0);
+ 
+-    if (v8_flags.wasm_inlining && !encountered_call_instructions_.empty()) {
++    if (v8_flags.wasm_inlining && !env_->module->is_jit_pool &&
++        !encountered_call_instructions_.empty()) {
+       // Update the call targets stored in the WasmModule.
+       TypeFeedbackStorage& type_feedback = env_->module->type_feedback;
+       base::MutexGuard mutex_guard(&type_feedback.mutex);
+@@ -9875,7 +9877,7 @@ class LiftoffCompiler {
+     call_descriptor = GetLoweredCallDescriptor(zone_, call_descriptor);
+ 
+     int vector_slot = NextFeedbackVectorSlot();
+-    if (v8_flags.wasm_inlining) {
++    if (v8_flags.wasm_inlining && !env_->module->is_jit_pool) {
+       encountered_call_instructions_.push_back(imm.index);
+     }
+ 
+@@ -9921,7 +9923,7 @@ class LiftoffCompiler {
+       }
+     } else {
+       // Update call counts for inlining.
+-      if (v8_flags.wasm_inlining) {
++      if (v8_flags.wasm_inlining && !env_->module->is_jit_pool) {
+         LiftoffRegister vector = __ GetUnusedRegister(kGpReg, {});
+         __ Fill(vector, WasmLiftoffFrameConstants::kFeedbackVectorOffset,
+                 kIntPtrKind);
+@@ -10229,7 +10231,7 @@ class LiftoffCompiler {
+             dispatch_table_offset + WasmDispatchTable::kTargetBias);
+       }
+ 
+-      if (v8_flags.wasm_inlining_call_indirect) {
++      if (v8_flags.wasm_inlining_call_indirect && !env_->module->is_jit_pool) {
+         SCOPED_CODE_COMMENT("Feedback collection for speculative inlining");
+ 
+         ScopedTempRegister vector{std::move(dispatch_table_base)};
+@@ -10361,7 +10363,7 @@ class LiftoffCompiler {
+     Register target_reg = no_reg;
+     Register implicit_arg_reg = no_reg;
+ 
+-    if (v8_flags.wasm_inlining) {
++    if (v8_flags.wasm_inlining && !env_->module->is_jit_pool) {
+       if (deopt_info_bytecode_offset_ == decoder->pc_offset() &&
+           deopt_location_kind_ == LocationKindForDeopt::kEagerDeopt) {
+         CHECK(v8_flags.wasm_deopt);
+@@ -10992,7 +10994,8 @@ WasmCompilationResult ExecuteLiftoffCompilation(
+   result.func_index = compiler_options.func_index;
+   result.result_tier = ExecutionTier::kLiftoff;
+   result.for_debugging = compiler_options.for_debugging;
+-  result.frame_has_feedback_slot = v8_flags.wasm_inlining;
++  result.frame_has_feedback_slot =
++      v8_flags.wasm_inlining && !env->module->is_jit_pool;
+   result.liftoff_frame_descriptions = compiler->ReleaseFrameDescriptions();
+   if (auto* debug_sidetable = compiler_options.debug_sidetable) {
+     *debug_sidetable = debug_sidetable_builder->GenerateDebugSideTable();
+diff --git a/src/wasm/function-body-decoder.cc b/src/wasm/function-body-decoder.cc
+index 08698d0d..665ad37f 100644
+--- a/src/wasm/function-body-decoder.cc
++++ b/src/wasm/function-body-decoder.cc
+@@ -81,6 +81,56 @@ DecodeResult ValidateFunctionBody(Zone* zone, WasmEnabledFeatures enabled,
+   return decoder.toResult(nullptr);
+ }
+ 
++namespace {
++class JitPoolValidationBase {
++ public:
++  using ValidationTag = Decoder::FullValidationTag;
++  static constexpr DecodingMode decoding_mode = kFunctionBody;
++  static constexpr bool kUsesPoppedArgs = false;
++  using Value = ValueBase<ValidationTag>;
++  using Control = ControlBase<Value, ValidationTag>;
++  using FullDecoder = WasmFullDecoder<ValidationTag, class JitPoolValidationInterface>;
++
++#define DEFINE_EMPTY_CALLBACK(name, ...) \
++  void name(FullDecoder* decoder, ##__VA_ARGS__) {}
++  INTERFACE_FUNCTIONS(DEFINE_EMPTY_CALLBACK)
++#undef DEFINE_EMPTY_CALLBACK
++};
++
++class JitPoolValidationInterface : public JitPoolValidationBase {
++ public:
++  explicit JitPoolValidationInterface(bool* has_direct_func_ref)
++      : has_direct_func_ref_(has_direct_func_ref) {}
++
++  void CallDirect(FullDecoder* decoder, const CallFunctionImmediate& imm,
++                  const Value args[], Value returns[]) {
++    *has_direct_func_ref_ = true;
++  }
++  void ReturnCall(FullDecoder* decoder, const CallFunctionImmediate& imm,
++                  const Value args[]) {
++    *has_direct_func_ref_ = true;
++  }
++  void RefFunc(FullDecoder* decoder, uint32_t function_index, Value* result) {
++    *has_direct_func_ref_ = true;
++  }
++
++ private:
++  bool* has_direct_func_ref_;
++};
++}  // namespace
++
++DecodeResult ValidateFunctionBodyForJitPool(
++    Zone* zone, WasmEnabledFeatures enabled, const WasmModule* module,
++    WasmDetectedFeatures* detected, const FunctionBody& body,
++    bool* has_direct_func_ref) {
++  DCHECK_EQ(kWasmOrigin, module->origin);
++  *has_direct_func_ref = false;
++  WasmFullDecoder<Decoder::FullValidationTag, JitPoolValidationInterface>
++      decoder(zone, module, enabled, detected, body, has_direct_func_ref);
++  decoder.Decode();
++  return decoder.toResult(nullptr);
++}
++
+ unsigned OpcodeLength(const uint8_t* pc, const uint8_t* end) {
+   WasmDetectedFeatures unused_detected_features;
+   Zone* no_zone = nullptr;
+diff --git a/src/wasm/function-body-decoder.h b/src/wasm/function-body-decoder.h
+index 3f94489a..3c252948 100644
+--- a/src/wasm/function-body-decoder.h
++++ b/src/wasm/function-body-decoder.h
+@@ -51,6 +51,11 @@ V8_EXPORT_PRIVATE DecodeResult ValidateFunctionBody(
+     Zone* zone, WasmEnabledFeatures enabled, const WasmModule* module,
+     WasmDetectedFeatures* detected, const FunctionBody& body);
+ 
++V8_EXPORT_PRIVATE DecodeResult ValidateFunctionBodyForJitPool(
++    Zone* zone, WasmEnabledFeatures enabled, const WasmModule* module,
++    WasmDetectedFeatures* detected, const FunctionBody& body,
++    bool* has_direct_func_ref);
++
+ struct BodyLocalDecls {
+   // The size of the encoded declarations.
+   uint32_t encoded_size = 0;  // size of encoded declarations
+diff --git a/src/wasm/function-compiler.cc b/src/wasm/function-compiler.cc
+index 18627830..d522a5a1 100644
+--- a/src/wasm/function-compiler.cc
++++ b/src/wasm/function-compiler.cc
+@@ -27,12 +27,14 @@ namespace v8::internal::wasm {
+ 
+ WasmCompilationResult WasmCompilationUnit::ExecuteCompilation(
+     CompilationEnv* env, const WireBytesStorage* wire_bytes_storage,
+-    DelayedCounterUpdates* counter_updates, WasmDetectedFeatures* detected) {
++    DelayedCounterUpdates* counter_updates, WasmDetectedFeatures* detected,
++    WireBytesRef body_override) {
+   DCHECK_GE(func_index_, static_cast<int>(env->module->num_imported_functions));
+   const WasmFunction* func = &env->module->functions[func_index_];
+-  base::Vector<const uint8_t> code = wire_bytes_storage->GetCode(func->code);
++  WireBytesRef code_ref = body_override.is_set() ? body_override : func->code;
++  base::Vector<const uint8_t> code = wire_bytes_storage->GetCode(code_ref);
+   bool is_shared = env->module->type(func->sig_index).is_shared;
+-  wasm::FunctionBody func_body{func->sig, func->code.offset(), code.begin(),
++  wasm::FunctionBody func_body{func->sig, code_ref.offset(), code.begin(),
+                                code.end(), is_shared};
+ 
+   base::ElapsedTimer compile_timer;
+@@ -147,6 +149,7 @@ WasmCompilationResult WasmCompilationUnit::ExecuteCompilation(
+                                 static_cast<int>(result.deopt_data.size()));
+ 
+   result.func_index = func_index_;
++  result.jit_generation = jit_generation_;
+ 
+   if (compile_timer.IsStarted()) {
+     base::TimeDelta compile_time = compile_timer.Elapsed();
+diff --git a/src/wasm/function-compiler.h b/src/wasm/function-compiler.h
+index 11750e2c..1a4f0bfa 100644
+--- a/src/wasm/function-compiler.h
++++ b/src/wasm/function-compiler.h
+@@ -92,13 +92,23 @@ struct WasmCompilationResult {
+   Kind kind = kFunction;
+   ForDebugging for_debugging = kNotForDebugging;
+   bool frame_has_feedback_slot = false;
++  uint64_t jit_generation = 0;
++  bool stale_jit_slot = false;
+   base::OwnedVector<const WasmCode::EffectHandler> effect_handlers;
+ };
+ 
+ class V8_EXPORT_PRIVATE WasmCompilationUnit final {
+  public:
+-  WasmCompilationUnit(int index, ExecutionTier tier, ForDebugging for_debugging)
+-      : func_index_(index), tier_(tier), for_debugging_(for_debugging) {
++  WasmCompilationUnit(int index, ExecutionTier tier, ForDebugging for_debugging,
++                      uint64_t jit_generation = 0)
++      : func_index_(index),
++        tier_(tier),
++        for_debugging_(for_debugging),
++#if V8_TARGET_ARCH_64_BIT
++        jit_generation_(jit_generation) {
++#else
++        jit_generation_(static_cast<uint16_t>(jit_generation)) {
++#endif
+     DCHECK_IMPLIES(for_debugging != ForDebugging::kNotForDebugging,
+                    tier_ == ExecutionTier::kLiftoff);
+   }
+@@ -106,11 +116,15 @@ class V8_EXPORT_PRIVATE WasmCompilationUnit final {
+   WasmCompilationResult ExecuteCompilation(CompilationEnv*,
+                                            const WireBytesStorage*,
+                                            DelayedCounterUpdates*,
+-                                           WasmDetectedFeatures*);
++                                           WasmDetectedFeatures*,
++                                           WireBytesRef body_override = {});
+ 
+   ExecutionTier tier() const { return tier_; }
+   ForDebugging for_debugging() const { return for_debugging_; }
+   int func_index() const { return func_index_; }
++  uint64_t jit_generation() const {
++    return static_cast<uint64_t>(jit_generation_);
++  }
+ 
+   static void CompileWasmFunction(NativeModule*, WasmDetectedFeatures*,
+                                   const WasmFunction*, ExecutionTier);
+@@ -119,6 +133,11 @@ class V8_EXPORT_PRIVATE WasmCompilationUnit final {
+   int func_index_;
+   ExecutionTier tier_;
+   ForDebugging for_debugging_;
++#if V8_TARGET_ARCH_64_BIT
++  uint64_t jit_generation_;
++#else
++  uint16_t jit_generation_;
++#endif
+ };
+ 
+ // {WasmCompilationUnit} should be trivially copyable and small enough so we can
+diff --git a/src/wasm/module-compiler.cc b/src/wasm/module-compiler.cc
+index b9375b96..5525d1e5 100644
+--- a/src/wasm/module-compiler.cc
++++ b/src/wasm/module-compiler.cc
+@@ -1622,10 +1622,15 @@ void TriggerTierUp(Isolate* isolate,
+   NativeModule* native_module = trusted_instance_data->native_module();
+   CompilationStateImpl* compilation_state =
+       Impl(native_module->compilation_state());
+-  WasmCompilationUnit tiering_unit{func_index, ExecutionTier::kTurbofan,
+-                                   kNotForDebugging};
+-
+   const WasmModule* module = native_module->module();
++  uint64_t jit_generation = 0;
++  if (V8_UNLIKELY(native_module->is_jit_pool())) {
++    uint32_t slot_idx = wasm::declared_function_index(module, func_index);
++    jit_generation = native_module->GetJitSlotGeneration(slot_idx);
++    if (jit_generation == 0) return;
++  }
++  WasmCompilationUnit tiering_unit{func_index, ExecutionTier::kTurbofan,
++                                   kNotForDebugging, jit_generation};
+   int priority;
+   {
+     base::MutexGuard mutex_guard(&module->type_feedback.mutex);
+@@ -1645,7 +1650,7 @@ void TriggerTierUp(Isolate* isolate,
+ 
+   // Before adding the tier-up unit or increasing priority, process type
+   // feedback for best code generation.
+-  if (v8_flags.wasm_inlining) {
++  if (v8_flags.wasm_inlining && !native_module->is_jit_pool()) {
+     // TODO(jkummerow): we could have collisions here if different instances
+     // of the same module have collected different feedback. If that ever
+     // becomes a problem, figure out a solution.
+@@ -2097,15 +2102,51 @@ CompilationExecutionResult ExecuteCompilationUnits(
+       // into {global_detected_features}.
+       WasmDetectedFeatures per_function_detected_features;
+       // (asynchronous): Execute the compilation.
+-      WasmCompilationResult result = unit->ExecuteCompilation(
+-          &env.value(), wire_bytes.get(), &counter_updates,
+-          &per_function_detected_features);
++      WasmCompilationResult result;
++      if (V8_UNLIKELY(unit->jit_generation() != 0)) {
++        std::shared_ptr<NativeModule> nm = native_module.lock();
++        std::shared_ptr<const base::OwnedVector<const uint8_t>> slot_bytes;
++        WireBytesRef slot_body_ref;
++        uint32_t slot_idx =
++            declared_function_index(env->module, unit->func_index());
++        if (!nm || !nm->GetJitSlotSnapshot(slot_idx, unit->jit_generation(),
++                                           &slot_bytes, &slot_body_ref)) {
++          result.stale_jit_slot = true;
++        } else {
++          struct JitSlotWireBytesStorage final : public WireBytesStorage {
++            std::shared_ptr<const base::OwnedVector<const uint8_t>> bytes;
++            explicit JitSlotWireBytesStorage(
++                std::shared_ptr<const base::OwnedVector<const uint8_t>> b)
++                : bytes(std::move(b)) {}
++            base::Vector<const uint8_t> GetCode(WireBytesRef ref) const override {
++              return bytes->as_vector().SubVector(ref.offset(), ref.end_offset());
++            }
++            std::optional<ModuleWireBytes> GetModuleBytes() const override {
++              return ModuleWireBytes{bytes->as_vector()};
++            }
++          } slot_storage(std::move(slot_bytes));
++          result = unit->ExecuteCompilation(
++              &env.value(), &slot_storage, &counter_updates,
++              &per_function_detected_features, slot_body_ref);
++        }
++      } else {
++        result = unit->ExecuteCompilation(
++            &env.value(), wire_bytes.get(), &counter_updates,
++            &per_function_detected_features);
++      }
+       global_detected_features.Add(per_function_detected_features);
+-      bool compilation_succeeded = result.succeeded();
++      bool stale_jit = result.stale_jit_slot;
++      bool compilation_succeeded = stale_jit || result.succeeded();
+       ExecutionTier result_tier = result.result_tier;
+       // We don't eagerly compile import wrappers any more.
+       DCHECK_GE(unit->func_index(), env->module->num_imported_functions);
+-      results_to_publish.emplace_back(std::move(result));
++      if (stale_jit) {
++        if (std::shared_ptr<NativeModule> nm = native_module.lock()) {
++          nm->compilation_state()->AllowAnotherTopTierJob(unit->func_index());
++        }
++      } else {
++        results_to_publish.emplace_back(std::move(result));
++      }
+ 
+       bool yield = delegate && delegate->ShouldYield();
+ 
+@@ -2118,7 +2159,7 @@ CompilationExecutionResult ExecuteCompilationUnits(
+         return kNoMoreUnits;
+       }
+ 
+-      if (!unit->for_debugging() && result_tier != current_tier) {
++      if (!stale_jit && !unit->for_debugging() && result_tier != current_tier) {
+         compile_scope.native_module()->AddLiftoffBailout();
+       }
+ 
+@@ -2126,15 +2167,17 @@ CompilationExecutionResult ExecuteCompilationUnits(
+       if (yield ||
+           !(unit = compile_scope.compilation_state()->GetNextCompilationUnit(
+                 queue, tier))) {
+-        std::vector<UnpublishedWasmCode> unpublished_code =
+-            compile_scope.native_module()->AddCompiledCode(
+-                base::VectorOf(results_to_publish));
++        if (!results_to_publish.empty()) {
++          std::vector<UnpublishedWasmCode> unpublished_code =
++              compile_scope.native_module()->AddCompiledCode(
++                  base::VectorOf(results_to_publish));
++          results_to_publish.clear();
++          compile_scope.compilation_state()->SchedulePublishCompilationResults(
++              std::move(unpublished_code), tier);
++        }
+         compile_scope.native_module()->counter_updates()->AddAll(
+             std::move(counter_updates));
+         DCHECK_EQ(0, counter_updates.NumOutstandingUpdates());
+-        results_to_publish.clear();
+-        compile_scope.compilation_state()->SchedulePublishCompilationResults(
+-            std::move(unpublished_code), tier);
+         compile_scope.compilation_state()->OnCompilationStopped(
+             global_detected_features);
+         return yield ? kYield : kNoMoreUnits;
+@@ -2149,7 +2192,7 @@ CompilationExecutionResult ExecuteCompilationUnits(
+       // results to start execution, and do not wait for a batch to fill up.
+       bool liftoff_finished = unit->tier() != current_tier &&
+                               unit->tier() == ExecutionTier::kTurbofan;
+-      if (batch_full || liftoff_finished) {
++      if (!results_to_publish.empty() && (batch_full || liftoff_finished)) {
+         std::vector<UnpublishedWasmCode> unpublished_code =
+             compile_scope.native_module()->AddCompiledCode(
+                 base::VectorOf(results_to_publish));
+@@ -2215,6 +2258,9 @@ void CompileNativeModule(ErrorThrower* thrower,
+                          ProfileInformation* pgo_info) {
+   CHECK(!v8_flags.jitless || v8_flags.wasm_jitless);
+   const WasmModule* module = native_module->module();
++  if (module->is_jit_pool) {
++    native_module->InitJitPool();
++  }
+ 
+   auto* compilation_state = Impl(native_module->compilation_state());
+ 
+@@ -3751,8 +3797,12 @@ void CompilationStateImpl::InitializeCompilationProgress(
+     DCHECK_EQ(0, outstanding_baseline_units_);
+ 
+     // Compute the default compilation progress for all functions, and set it.
+-    const ExecutionTierPair default_tiers = GetDefaultTiersPerModule(
+-        native_module_, native_module_->IsInDebugState(), IsLazyModule(module));
++    const ExecutionTierPair default_tiers =
++        module->is_jit_pool
++            ? ExecutionTierPair{ExecutionTier::kNone, ExecutionTier::kNone}
++            : GetDefaultTiersPerModule(native_module_,
++                                       native_module_->IsInDebugState(),
++                                       IsLazyModule(module));
+     const uint8_t default_progress =
+         RequiredBaselineTierField::encode(default_tiers.baseline_tier) |
+         RequiredTopTierField::encode(default_tiers.top_tier) |
+diff --git a/src/wasm/wasm-code-manager.cc b/src/wasm/wasm-code-manager.cc
+index b4bd7d32..dcefd427 100644
+--- a/src/wasm/wasm-code-manager.cc
++++ b/src/wasm/wasm-code-manager.cc
+@@ -1408,9 +1408,20 @@ std::unique_ptr<WasmCode> NativeModule::AddCodeWithCodeSpace(
+ WasmCode* NativeModule::PublishCode(UnpublishedWasmCode unpublished_code) {
+   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
+                "wasm.PublishCode");
+-  base::RecursiveMutexGuard lock(&allocation_mutex_);
+-  return PublishCodeLocked(std::move(unpublished_code.code),
+-                           unpublished_code.assumptions.get());
++  int func_index = unpublished_code.code ? unpublished_code.code->index() : -1;
++  uint64_t jit_gen = unpublished_code.jit_generation;
++  WasmCode* code = nullptr;
++  {
++    base::RecursiveMutexGuard lock(&allocation_mutex_);
++    code = PublishCodeLocked(std::move(unpublished_code.code),
++                             unpublished_code.assumptions.get(), jit_gen);
++  }
++  if (V8_UNLIKELY(code == nullptr && is_jit_pool() && jit_gen != 0 &&
++                  func_index >= 0)) {
++    compilation_state_->AllowAnotherTopTierJob(
++        static_cast<uint32_t>(func_index));
++  }
++  return code;
+ }
+ 
+ std::vector<WasmCode*> NativeModule::PublishCode(
+@@ -1418,18 +1429,33 @@ std::vector<WasmCode*> NativeModule::PublishCode(
+   TRACE_EVENT1(TRACE_DISABLED_BY_DEFAULT("v8.wasm.detailed"),
+                "wasm.PublishCode", "number", unpublished_codes.size());
+   std::vector<WasmCode*> published_code;
+-  published_code.reserve(unpublished_codes.size());
+-  base::RecursiveMutexGuard lock(&allocation_mutex_);
+-  // The published code is put into the top-most surrounding {WasmCodeRefScope}.
+-  for (auto& unpublished_code : unpublished_codes) {
+-    WasmCode* code = PublishCodeLocked(std::move(unpublished_code.code),
+-                                       unpublished_code.assumptions.get());
+-    if (code == nullptr) {
+-      // There were invalid assumptions in the code.
+-      DCHECK_NOT_NULL(unpublished_code.assumptions);
+-      continue;
++  std::vector<uint32_t> stale_jit_funcs;
++  {
++    base::RecursiveMutexGuard lock(&allocation_mutex_);
++    published_code.reserve(unpublished_codes.size());
++    // The published code is put into the top-most surrounding {WasmCodeRefScope}.
++    for (auto& unpublished_code : unpublished_codes) {
++      int func_index =
++          unpublished_code.code ? unpublished_code.code->index() : -1;
++      uint64_t jit_gen = unpublished_code.jit_generation;
++      WasmCode* code = PublishCodeLocked(std::move(unpublished_code.code),
++                                         unpublished_code.assumptions.get(),
++                                         jit_gen);
++      if (code == nullptr) {
++        // There were invalid assumptions in the code, or a stale JIT pool slot.
++        DCHECK(unpublished_code.assumptions != nullptr || is_jit_pool());
++        if (V8_UNLIKELY(is_jit_pool() && jit_gen != 0 && func_index >= 0)) {
++          stale_jit_funcs.push_back(static_cast<uint32_t>(func_index));
++        }
++        continue;
++      }
++      published_code.push_back(code);
+     }
+-    published_code.push_back(code);
++  }
++  // Release allocation_mutex_ before AllowAnotherTopTierJob (acquires
++  // type_feedback.mutex) to preserve lock ordering.
++  for (uint32_t func_index : stale_jit_funcs) {
++    compilation_state_->AllowAnotherTopTierJob(func_index);
+   }
+   return published_code;
+ }
+@@ -1465,7 +1491,8 @@ WasmCode::Kind GetCodeKind(const WasmCompilationResult& result) {
+ }
+ 
+ WasmCode* NativeModule::PublishCodeLocked(std::unique_ptr<WasmCode> owned_code,
+-                                          AssumptionsJournal* assumptions) {
++                                          AssumptionsJournal* assumptions,
++                                          uint64_t jit_generation) {
+   allocation_mutex_.AssertHeld();
+   DCHECK_LT(owned_code->index(), num_functions());
+ 
+@@ -1507,6 +1534,22 @@ WasmCode* NativeModule::PublishCodeLocked(std::unique_ptr<WasmCode> owned_code,
+                 "Assume an order on execution tiers");
+ 
+   uint32_t slot_idx = declared_function_index(module(), code->index());
++  if (V8_UNLIKELY(is_jit_pool())) {
++    base::MutexGuard jit_guard(&jit_slots_mutex_);
++    if (jit_generation != 0) {
++      if (slot_idx >= jit_slots_.size() ||
++          jit_slots_[slot_idx].generation != jit_generation ||
++          !jit_slots_[slot_idx].wire_bytes) {
++        code->DecRefOnLiveCode();
++        return nullptr;
++      }
++    } else if (slot_idx < jit_slots_.size() &&
++               jit_slots_[slot_idx].wire_bytes) {
++      // Never allow a generation-0 compile to overwrite a live pooled slot.
++      code->DecRefOnLiveCode();
++      return nullptr;
++    }
++  }
+   WasmCode* prior_code = code_table_[slot_idx];
+   // If we are tiered down, install all debugging code (except for stepping
+   // code, which is only used for a single frame and never installed in the
+@@ -1527,6 +1570,10 @@ WasmCode* NativeModule::PublishCodeLocked(std::unique_ptr<WasmCode> owned_code,
+ 
+     PatchJumpTablesLocked(slot_idx, code->instruction_start(),
+                           code->instruction_start(), code->signature_hash());
++    if (V8_UNLIKELY(is_jit_pool() &&
++                    code->tier() == ExecutionTier::kTurbofan)) {
++      jit_tier_ups_.fetch_add(1, std::memory_order_relaxed);
++    }
+   } else {
+     // The code tables does not hold a reference to the code, hence decrement
+     // the initial ref count of 1. The code was added to the
+@@ -2714,7 +2761,7 @@ std::vector<UnpublishedWasmCode> NativeModule::AddCompiledCode(
+     size_t code_size = RoundUp<kCodeAlignment>(result.code_desc.instr_size);
+     base::Vector<uint8_t> this_code_space = code_space.SubVector(0, code_size);
+     code_space += code_size;
+-    generated_code.emplace_back(
++    generated_code.push_back(UnpublishedWasmCode{
+         AddCodeWithCodeSpace(
+             result.func_index, result.code_desc, result.frame_slot_count,
+             result.ool_spill_count, result.tagged_parameter_slots,
+@@ -2725,7 +2772,8 @@ std::vector<UnpublishedWasmCode> NativeModule::AddCompiledCode(
+             result.result_tier, result.for_debugging,
+             std::move(result.effect_handlers), result.frame_has_feedback_slot,
+             this_code_space, jump_tables),
+-        std::move(result.assumptions));
++        std::move(result.assumptions),
++        result.jit_generation});
+   }
+   DCHECK_EQ(0, code_space.size());
+ 
+@@ -2736,6 +2784,105 @@ std::vector<UnpublishedWasmCode> NativeModule::AddCompiledCode(
+   return generated_code;
+ }
+ 
++void NativeModule::InitJitPool() {
++  base::MutexGuard guard(&jit_slots_mutex_);
++  jit_slots_.resize(module_->num_declared_functions);
++}
++
++uint64_t NativeModule::SetJitSlotWireBytes(
++    uint32_t slot_index,
++    std::shared_ptr<const base::OwnedVector<const uint8_t>> wire_bytes,
++    WireBytesRef body_ref) {
++  base::MutexGuard guard(&jit_slots_mutex_);
++  DCHECK_LT(slot_index, jit_slots_.size());
++  JitSlotEntry& entry = jit_slots_[slot_index];
++  entry.generation++;
++  if (entry.generation == 0) entry.generation = 1;
++  entry.wire_bytes = std::move(wire_bytes);
++  entry.body_ref = body_ref;
++  return entry.generation;
++}
++
++bool NativeModule::GetJitSlotSnapshot(
++    uint32_t slot_index, uint64_t expected_gen,
++    std::shared_ptr<const base::OwnedVector<const uint8_t>>* out_wire_bytes,
++    WireBytesRef* out_body_ref) const {
++  base::MutexGuard guard(&jit_slots_mutex_);
++  if (slot_index >= jit_slots_.size()) return false;
++  const JitSlotEntry& entry = jit_slots_[slot_index];
++  if (!entry.wire_bytes) return false;
++  if (expected_gen != 0 && entry.generation != expected_gen) return false;
++  *out_wire_bytes = entry.wire_bytes;
++  *out_body_ref = entry.body_ref;
++  return true;
++}
++
++uint64_t NativeModule::GetJitSlotGeneration(uint32_t slot_index) const {
++  base::MutexGuard guard(&jit_slots_mutex_);
++  if (slot_index >= jit_slots_.size()) return 0;
++  const JitSlotEntry& entry = jit_slots_[slot_index];
++  return entry.wire_bytes ? entry.generation : 0;
++}
++
++std::shared_ptr<const base::OwnedVector<const uint8_t>>
++NativeModule::GetJitSlotWireBytes(uint32_t slot_index) const {
++  base::MutexGuard guard(&jit_slots_mutex_);
++  if (slot_index >= jit_slots_.size()) return nullptr;
++  return jit_slots_[slot_index].wire_bytes;
++}
++
++WasmCode* NativeModule::PublishJitSlotCode(
++    uint32_t slot_index, uint64_t generation,
++    UnpublishedWasmCode unpublished_code) {
++  base::RecursiveMutexGuard lock(&allocation_mutex_);
++  std::unique_ptr<WasmCode> owned_code = std::move(unpublished_code.code);
++  WasmCode* code = owned_code.get();
++  new_owned_code_.emplace_back(std::move(owned_code));
++  WasmCodeRefScope::AddRef(code);
++  code->RegisterTrapHandlerData();
++  {
++    base::MutexGuard jit_guard(&jit_slots_mutex_);
++    if (slot_index >= jit_slots_.size() ||
++        jit_slots_[slot_index].generation != generation ||
++        !jit_slots_[slot_index].wire_bytes) {
++      code->DecRefOnLiveCode();
++      return nullptr;
++    }
++  }
++  WasmCode* prior_code = code_table_[slot_index];
++  code_table_[slot_index] = code;
++  if (prior_code) {
++    WasmCodeRefScope::AddRef(prior_code);
++    prior_code->DecRefOnLiveCode();
++  }
++  PatchJumpTablesLocked(slot_index, code->instruction_start(),
++                        code->instruction_start(), code->signature_hash());
++  return code;
++}
++
++void NativeModule::ClearJitSlotCode(uint32_t slot_index) {
++  base::RecursiveMutexGuard lock(&allocation_mutex_);
++  {
++    base::MutexGuard jit_guard(&jit_slots_mutex_);
++    if (slot_index < jit_slots_.size()) {
++      JitSlotEntry& entry = jit_slots_[slot_index];
++      entry.generation++;
++      if (entry.generation == 0) entry.generation = 1;
++      entry.wire_bytes.reset();
++      entry.body_ref = WireBytesRef{};
++    }
++  }
++  if (slot_index < module_->num_declared_functions) {
++    WasmCode* prior_code = code_table_[slot_index];
++    if (prior_code) {
++      code_table_[slot_index] = nullptr;
++      WasmCodeRefScope::AddRef(prior_code);
++      prior_code->DecRefOnLiveCode();
++      UseLazyStubLocked(module_->num_imported_functions + slot_index);
++    }
++  }
++}
++
+ void NativeModule::SetDebugState(DebugState new_debug_state) {
+   // Do not tier down asm.js (just never change the tiering state).
+   if (module()->origin != kWasmOrigin) return;
+@@ -2767,6 +2914,12 @@ bool ShouldRemoveCode(WasmCode* code, NativeModule::RemoveFilter filter) {
+ }  // namespace
+ 
+ void NativeModule::RemoveCompiledCode(RemoveFilter filter) {
++  if (V8_UNLIKELY(is_jit_pool())) {
++    // Pooled JIT slots hold dynamically compiled user code whose wire bytes do
++    // not live in the synthetic module; never reset them to lazy stubs (e.g.
++    // on debugger attach or tier-down).
++    return;
++  }
+   const uint32_t num_imports = module_->num_imported_functions;
+   const uint32_t num_functions = module_->num_declared_functions;
+   {
+diff --git a/src/wasm/wasm-code-manager.h b/src/wasm/wasm-code-manager.h
+index c6a92ccd..ad001212 100644
+--- a/src/wasm/wasm-code-manager.h
++++ b/src/wasm/wasm-code-manager.h
+@@ -541,6 +541,7 @@ const char* GetWasmCodeKindAsString(WasmCode::Kind);
+ struct UnpublishedWasmCode {
+   std::unique_ptr<WasmCode> code;
+   std::unique_ptr<AssumptionsJournal> assumptions;
++  uint64_t jit_generation = 0;
+ 
+   static constexpr AssumptionsJournal* kNoAssumptions = nullptr;
+ };
+@@ -658,6 +659,27 @@ class V8_EXPORT_PRIVATE NativeModule final {
+   WasmCode* PublishCode(UnpublishedWasmCode);
+   std::vector<WasmCode*> PublishCode(base::Vector<UnpublishedWasmCode>);
+ 
++  // In-instance Wasm JIT pool support.
++  bool is_jit_pool() const { return module_->is_jit_pool; }
++  void InitJitPool();
++  uint64_t SetJitSlotWireBytes(
++      uint32_t slot_index,
++      std::shared_ptr<const base::OwnedVector<const uint8_t>> wire_bytes,
++      WireBytesRef body_ref);
++  bool GetJitSlotSnapshot(
++      uint32_t slot_index, uint64_t expected_gen,
++      std::shared_ptr<const base::OwnedVector<const uint8_t>>* out_wire_bytes,
++      WireBytesRef* out_body_ref) const;
++  uint64_t GetJitSlotGeneration(uint32_t slot_index) const;
++  std::shared_ptr<const base::OwnedVector<const uint8_t>> GetJitSlotWireBytes(
++      uint32_t slot_index) const;
++  WasmCode* PublishJitSlotCode(uint32_t slot_index, uint64_t generation,
++                               UnpublishedWasmCode unpublished_code);
++  void ClearJitSlotCode(uint32_t slot_index);
++  uint64_t jit_tier_ups() const {
++    return jit_tier_ups_.load(std::memory_order_relaxed);
++  }
++
+   // Clears outdated code as necessary when a new instantiation's imports
+   // conflict with previously seen well-known imports.
+   void UpdateWellKnownImports(base::Vector<WellKnownImport> entries);
+@@ -1037,7 +1059,8 @@ class V8_EXPORT_PRIVATE NativeModule final {
+   // {NativeModule}. The {AssumptionsJournal} (if provided) will be checked
+   // before publishing the code, but should only be deallocated by the caller
+   // after releasing the lock, to keep the critical section small.
+-  WasmCode* PublishCodeLocked(std::unique_ptr<WasmCode>, AssumptionsJournal*);
++  WasmCode* PublishCodeLocked(std::unique_ptr<WasmCode>, AssumptionsJournal*,
++                              uint64_t jit_generation = 0);
+ 
+   // Transfer owned code from {new_owned_code_} to {owned_code_}.
+   void TransferNewOwnedCodeLocked() const;
+@@ -1185,6 +1208,15 @@ class V8_EXPORT_PRIVATE NativeModule final {
+   // update counters in an isolate. Store them here instead and publish them the
+   // next time we get hold of an isolate.
+   DelayedCounterUpdates counter_updates_;
++
++  struct JitSlotEntry {
++    uint64_t generation = 0;
++    std::shared_ptr<const base::OwnedVector<const uint8_t>> wire_bytes;
++    WireBytesRef body_ref;
++  };
++  mutable base::Mutex jit_slots_mutex_;
++  std::vector<JitSlotEntry> jit_slots_;
++  std::atomic<uint64_t> jit_tier_ups_{0};
+ };
+ 
+ class V8_EXPORT_PRIVATE WasmCodeManager final {
+diff --git a/src/wasm/wasm-debug.cc b/src/wasm/wasm-debug.cc
+index 8ddfd5ce..918ec7e7 100644
+--- a/src/wasm/wasm-debug.cc
++++ b/src/wasm/wasm-debug.cc
+@@ -209,6 +209,9 @@ class DebugInfoImpl {
+                                             int dead_breakpoint) {
+     mutex_.AssertHeld();  // Mutex is held externally.
+     DCHECK(!v8_flags.wasm_jitless);
++    if (V8_UNLIKELY(native_module_->is_jit_pool())) {
++      return native_module_->GetCode(func_index);
++    }
+ 
+     ForDebugging for_debugging = offsets.size() == 1 && offsets[0] == 0
+                                      ? kForStepping
+@@ -336,6 +339,7 @@ class DebugInfoImpl {
+     breakpoints.insert(insertion_point, offset);
+ 
+     DCHECK(std::is_sorted(all_breakpoints.begin(), all_breakpoints.end()));
++    if (V8_UNLIKELY(native_module_->is_jit_pool())) return;
+     // Find the insertion position within {all_breakpoints}.
+     insertion_point = std::lower_bound(all_breakpoints.begin(),
+                                        all_breakpoints.end(), offset);
+@@ -373,7 +377,7 @@ class DebugInfoImpl {
+                          int dead_breakpoint) {
+     // TODO(paolosev@microsoft.com) - Add support for breakpoints in Wasm
+     // interpreter.
+-    if (v8_flags.wasm_jitless) return;
++    if (v8_flags.wasm_jitless || native_module_->is_jit_pool()) return;
+     mutex_.AssertHeld();  // Mutex is held externally.
+     WasmCode* new_code = RecompileLiftoffWithBreakpoints(
+         func_index, breakpoints, dead_breakpoint);
+@@ -383,7 +387,7 @@ class DebugInfoImpl {
+   void FloodWithBreakpoints(WasmFrame* frame, ReturnLocation return_location) {
+     // TODO(paolosev@microsoft.com) - Add support for breakpoints in Wasm
+     // interpreter.
+-    if (v8_flags.wasm_jitless) return;
++    if (v8_flags.wasm_jitless || native_module_->is_jit_pool()) return;
+     // 0 is an invalid offset used to indicate flooding.
+     constexpr int kFloodingBreakpoints[] = {0};
+     DCHECK(frame->wasm_code()->is_liftoff());
+@@ -426,7 +430,7 @@ class DebugInfoImpl {
+   void ClearStepping(WasmFrame* frame) {
+     // TODO(paolosev@microsoft.com) - Add support for breakpoints in Wasm
+     // interpreter.
+-    if (v8_flags.wasm_jitless) return;
++    if (v8_flags.wasm_jitless || native_module_->is_jit_pool()) return;
+     WasmCodeRefScope wasm_code_ref_scope;
+     base::MutexGuard guard(&mutex_);
+     auto* code = frame->wasm_code();
+diff --git a/src/wasm/wasm-engine.cc b/src/wasm/wasm-engine.cc
+index b8b0b467..96057c05 100644
+--- a/src/wasm/wasm-engine.cc
++++ b/src/wasm/wasm-engine.cc
+@@ -670,7 +670,7 @@ DirectHandle<WasmModuleObject> WasmEngine::FinalizeTranslatedAsmJs(
+ MaybeDirectHandle<WasmModuleObject> WasmEngine::SyncCompile(
+     Isolate* isolate, WasmEnabledFeatures enabled_features,
+     CompileTimeImports compile_imports, ErrorThrower* thrower,
+-    base::OwnedVector<const uint8_t> bytes) {
++    base::OwnedVector<const uint8_t> bytes, bool is_jit_pool) {
+   int compilation_id = next_compilation_id_.fetch_add(1);
+   TRACE_EVENT1("v8.wasm", "wasm.SyncCompile", "id", compilation_id);
+   v8::metrics::Recorder::ContextId context_id =
+@@ -690,6 +690,9 @@ MaybeDirectHandle<WasmModuleObject> WasmEngine::SyncCompile(
+       return {};
+     }
+     module = std::move(result).value();
++    if (is_jit_pool) {
++      module->is_jit_pool = true;
++    }
+     if (WasmError error =
+             ValidateAndSetBuiltinImports(module.get(), bytes.as_vector(),
+                                          compile_imports, &detected_features)) {
+diff --git a/src/wasm/wasm-engine.h b/src/wasm/wasm-engine.h
+index 6c7b6a1f..29d7e95f 100644
+--- a/src/wasm/wasm-engine.h
++++ b/src/wasm/wasm-engine.h
+@@ -190,7 +190,7 @@ class V8_EXPORT_PRIVATE WasmEngine {
+   MaybeDirectHandle<WasmModuleObject> SyncCompile(
+       Isolate* isolate, WasmEnabledFeatures enabled,
+       CompileTimeImports compile_imports, ErrorThrower* thrower,
+-      base::OwnedVector<const uint8_t> bytes);
++      base::OwnedVector<const uint8_t> bytes, bool is_jit_pool = false);
+ 
+   // Synchronously instantiate the given Wasm module with the given imports.
+   // If the module represents an asm.js module, then the supplied {memory}
+diff --git a/src/wasm/wasm-module.h b/src/wasm/wasm-module.h
+index bde5e276..7da50cee 100644
+--- a/src/wasm/wasm-module.h
++++ b/src/wasm/wasm-module.h
+@@ -745,6 +745,7 @@ struct V8_EXPORT_PRIVATE WasmModule {
+   mutable TypeFeedbackStorage type_feedback;
+ 
+   const ModuleOrigin origin;
++  bool is_jit_pool = false;
+   mutable LazilyGeneratedNames lazily_generated_names;
+   std::array<WasmDebugSymbols, WasmDebugSymbols::kNumTypes> debug_symbols{};
+   WireBytesRef build_id;

@@ -30,6 +30,8 @@ _BASE_DEPS = [
     "//crates/host_fs",
     "//crates/node_local",
     "//crates/storage_device",
+    "//crates/unkernel_host",
+    "//crates/v8_wasm",
 ]
 
 _PROD_DEPS = _BASE_DEPS + [

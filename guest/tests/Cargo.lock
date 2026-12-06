@@ -1105,7 +1105,9 @@ dependencies = [
  "tokio-stream",
  "tonic-health",
  "tower",
+ "unkernel_host",
  "url",
+ "v8_wasm",
  "zerocopy",
  "zstd",
 ]
@@ -4575,6 +4577,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7dd6e30e90baa6f72411720665d41d89b9a3d039dc45b8faea1ddd07f617f6af"
 
 [[package]]
+name = "unkernel_host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "log",
+ "thiserror",
+ "v8_wasm",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4624,6 +4637,13 @@ checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "v8_wasm"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
