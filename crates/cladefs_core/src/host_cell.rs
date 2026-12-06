@@ -1125,6 +1125,43 @@ pub async fn open_on(
     open_with_head_on(host, path, keeping, None).await
 }
 
+/// Opens the closed bucket-backed cell at `path` on `host` read-only for metadata inspection
+/// without taking its bucket head or fencing an active writer/Fast WAL (board 16190).
+pub async fn inspect_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+) -> Result<
+    (
+        Arc<LocalCell<HostDir>>,
+        Arc<RoutedBucket>,
+        bucket_cell::keys::RingHold,
+        Option<upload::UploadStatus>,
+    ),
+    Failure,
+> {
+    closed_on(host, path).await?;
+    let recovering = upload::blocking(|| -> Result<_, Failure> {
+        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+    })?;
+    let url = recovering.bucket().map(str::to_owned);
+    let url = url
+        .ok_or_else(|| Failure::msg(format!("{} names no bucket", recovering_path(&recovering))))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    let runtime = crate::bucket::runtime_on(host)?;
+    let (local, ring_hold, upload_status) = upload::inspect_cancellable(
+        recovering,
+        options(),
+        bucket.clone(),
+        keeping,
+        &runtime,
+        crate::caller::cancelled(),
+    )
+    .await?;
+    Ok((local, bucket, ring_hold, upload_status))
+}
+
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
 /// callers that already read the head (such as `cladefsd::cells::opened_version`) avoid a
 /// redundant bucket GET (board 15702).

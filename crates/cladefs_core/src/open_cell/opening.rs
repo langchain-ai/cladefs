@@ -31,13 +31,16 @@ pub struct Opening {
     pub guest: bool,
     /// How its uploader keeps its cell in its bucket, taking its head.
     pub keeping: local_cell::upload::Options,
+    /// Opens a closed bucket-backed cell read-only for metadata inspection without taking its
+    /// bucket head or fencing a remote writer (board 16190).
+    pub read_only: bool,
 }
 
 impl Opening {
     /// As `host` opens open cells where no host's daemon serves them.
     pub fn here_on(host: Arc<crate::Host>) -> Result<Self, Error> {
         let keeping = host_cell::keeping_on(&host)?;
-        Ok(Self { host, arena: None, guest: true, keeping })
+        Ok(Self { host, arena: None, guest: true, keeping, read_only: false })
     }
 
     /// As this process opens open cells where no host's daemon serves them, as [`crate::Storage`]
@@ -51,7 +54,7 @@ impl Opening {
 
     /// Opens on `host` with uploader options `keeping`: the default arena, a guest booting from it.
     pub fn keeping_on(host: Arc<crate::Host>, keeping: local_cell::upload::Options) -> Self {
-        Self { host, arena: None, guest: true, keeping }
+        Self { host, arena: None, guest: true, keeping, read_only: false }
     }
 
     /// Opens with uploader options `keeping`: the default arena, a guest booting from it.
@@ -81,6 +84,13 @@ impl Opening {
     /// Sets how the open cell's uploader keeps its cell in its bucket ([`Opening::keeping`]).
     pub fn with_keeping(mut self, keeping: local_cell::upload::Options) -> Self {
         self.keeping = keeping;
+        self
+    }
+
+    /// Opens a closed cell read-only for metadata inspection without taking its bucket head or
+    /// fencing a remote writer (board 16190).
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
         self
     }
 
@@ -114,8 +124,8 @@ impl Opening {
             if busy {
                 return Err(Errno::EBUSY.into());
             }
-            let cell = match ephemeral {
-                true => {
+            let cell = match (ephemeral, self.read_only) {
+                (true, _) => {
                     let (local, bucket, keys, forked) =
                         host_cell::open_ephemeral_on(&self.host, path, &self.keeping).await?;
                     let assembling = OpenCell::assemble(path, (local, bucket, None), forked, self);
@@ -123,7 +133,16 @@ impl Opening {
                     opened.keys = Some(keys);
                     opened
                 }
-                false => {
+                (false, true) => {
+                    let (local, bucket, keys, upload_status) =
+                        host_cell::inspect_on(&self.host, path, self.keeping.clone()).await?;
+                    let assembling = OpenCell::assemble(path, (local, bucket, None), None, self);
+                    let mut opened = assembling.await?;
+                    opened.keys = Some(keys);
+                    opened.inspected_upload = upload_status;
+                    opened
+                }
+                (false, false) => {
                     let opened = host_cell::open_on(&self.host, path, self.keeping.clone()).await?;
                     OpenCell::new(path, opened, self).await?
                 }
@@ -422,7 +441,7 @@ impl OpenCell {
                 return Err(err);
             }
         };
-        let Opening { host, arena, guest, keeping: _ } = opening;
+        let Opening { host, arena, guest, keeping: _, read_only } = opening;
         let arenas = Arenas { host: host.clone(), own: arena, public: Arc::new(public) };
         let cell = local.description().cell;
         // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).
@@ -436,7 +455,7 @@ impl OpenCell {
             let reading = crate::evidence::Reading { local, arenas: arenas.clone(), fetcher };
             crate::evidence::Evidence::opened_on(&host, forked, cell, bucket, reading)
         });
-        let halt = if uploader.is_none() {
+        let halt = if local.is_ephemeral() {
             Halt::new_ephemeral_on(&host, path, cell)
         } else {
             Halt::new_on(&host, path, cell)
@@ -465,6 +484,8 @@ impl OpenCell {
             path: path.to_owned(),
             dax: CellMutex::new("dax", None),
             uploader,
+            read_only,
+            inspected_upload: None,
             keys: None,
             opening: CellRwLock::new("opening", ()),
             versions_ops: CellRwLock::new("versions_ops", ()),

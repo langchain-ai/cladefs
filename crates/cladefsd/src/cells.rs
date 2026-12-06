@@ -232,10 +232,11 @@ impl Here {
     /// `OpenCell` asynchronously if the open completes after drop (board 15620, review 404 #2470).
     /// Like [`Here::open`], preserving the detailed [`CellError`] reason when opening fails
     /// (board 14314, review 487 #3072).
-    async fn open_detailed(
+    async fn open_mode(
         daemon: &Arc<Daemon>,
         path: &Path,
         hold: Hold,
+        read_only: bool,
     ) -> Result<Self, CellError> {
         let daemon_bg = Arc::clone(daemon);
         let path_bg = path.to_owned();
@@ -245,7 +246,11 @@ impl Here {
             let _cleanup = cleanup;
             #[cfg(all(test, not(madsim)))]
             maybe_pause_open(&path_bg).await;
-            match open_here_detailed(&daemon_bg, &path_bg).await {
+            let open_res = match read_only {
+                true => open_here_read_only_detailed(&daemon_bg, &path_bg).await,
+                false => open_here_detailed(&daemon_bg, &path_bg).await,
+            };
+            match open_res {
                 Ok(open_cell) => Ok(Arc::new(HeldCell::new(Arc::new(open_cell), Some(hold)))),
                 Err(err) => {
                     drop(hold);
@@ -279,8 +284,22 @@ impl Here {
         Ok(Self { daemon: Arc::clone(daemon), held: Some(res?) })
     }
 
+    async fn open_detailed(
+        daemon: &Arc<Daemon>,
+        path: &Path,
+        hold: Hold,
+    ) -> Result<Self, CellError> {
+        Self::open_mode(daemon, path, hold, false).await
+    }
+
     async fn open(daemon: &Arc<Daemon>, path: &Path, hold: Hold) -> Result<Self, Errno> {
         Self::open_detailed(daemon, path, hold).await.map_err(|err| err.errno)
+    }
+
+    /// Opens a closed cell read-only for metadata inspection without taking its bucket head or
+    /// fencing a remote writer (board 16190).
+    async fn open_read_only(daemon: &Arc<Daemon>, path: &Path, hold: Hold) -> Result<Self, Errno> {
+        Self::open_mode(daemon, path, hold, true).await.map_err(|err| err.errno)
     }
 
     /// `open_cell`, which `hold` holds, if anything does: one open for connections, or opened here.
@@ -1498,6 +1517,19 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
 async fn open_here_detailed(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenCell, CellError> {
     attached_detailed(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+        OpenCell::open_with(path, opening).await
+    })
+    .await
+}
+
+/// Like [`open_here_detailed`], opening a closed cell read-only without taking its bucket head or
+/// fencing a remote writer (board 16190).
+async fn open_here_read_only_detailed(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<OpenCell, CellError> {
+    attached_detailed(daemon, path, async |keeping| {
+        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false).read_only();
         OpenCell::open_with(path, opening).await
     })
     .await
@@ -3633,7 +3665,7 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
-    let here = Here::open(daemon, &path, held).await?;
+    let here = Here::open_read_only(daemon, &path, held).await?;
     let cap = logical_capacity_of(&here.held().open_cell);
     finish_here(here, cap).await
 }
@@ -3655,7 +3687,7 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
-    let here = Here::open(daemon, &path, held).await?;
+    let here = Here::open_read_only(daemon, &path, held).await?;
     let state = state_of(daemon, &here.held().open_cell, &path, false);
     finish_here(here, state).await
 }

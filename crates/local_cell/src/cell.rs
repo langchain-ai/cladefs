@@ -1435,6 +1435,23 @@ impl<D: Dir> Recovering<D> {
     /// extents there, with the log's segments' footers applied over it, their extents here; and
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
+        self.open_mode(options, opening, false)
+    }
+
+    /// Opens the recovered cell directory strictly read-only for metadata inspection
+    /// (`upload::inspect_cancellable`, board 16190): replays any local WAL segments in memory over
+    /// the bucket state without rewriting `start`, moving segments into the cache, deleting local
+    /// files, or permitting writes.
+    pub fn open_read_only(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
+        self.open_mode(options, opening, true)
+    }
+
+    fn open_mode(
+        self,
+        options: Options,
+        opening: Opening,
+        read_only: bool,
+    ) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
         let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
@@ -1462,7 +1479,9 @@ impl<D: Dir> Recovering<D> {
         let (Rebased { landed }, chain) = match &found {
             Some(found) => {
                 let rebased = wal.rebase(found)?;
-                start_file.write(&*dir, wal.start())?;
+                if !read_only {
+                    start_file.write(&*dir, wal.start())?;
+                }
                 // Its footers from now on follow those stamped anew.
                 let mut chain = found.chain;
                 for (footer, _) in wal.segments() {
@@ -1477,16 +1496,20 @@ impl<D: Dir> Recovering<D> {
         };
         // What the head names is the bucket's: into the host's cache, as an acknowledgement's
         // files go.
-        let mut leaving = Vec::new();
-        for (footer, number) in landed {
-            let segment = SegmentId { cell: cell.id, number };
-            let key = bucket_cell::layout::segment(cell, footer.segment, footer.epoch);
-            leaving.push((segment_path(segment), Some(key)));
-            leaving.extend(
-                footer.own().map(|(extent, at)| (extent_path(extent), Some(at.key.to_string()))),
-            );
+        if !read_only {
+            let mut leaving = Vec::new();
+            for (footer, number) in landed {
+                let segment = SegmentId { cell: cell.id, number };
+                let key = bucket_cell::layout::segment(cell, footer.segment, footer.epoch);
+                leaving.push((segment_path(segment), Some(key)));
+                leaving.extend(
+                    footer
+                        .own()
+                        .map(|(extent, at)| (extent_path(extent), Some(at.key.to_string()))),
+                );
+            }
+            leave(&*dir, cache.as_deref(), leaving);
         }
-        leave(&*dir, cache.as_deref(), leaving);
 
         // The cell: the bucket's state, the log's footers applied over it. cladefs: the bucket's
         // map of its extents its layer, shared, not copied, the log's its own over it (TASK-453).
@@ -1505,7 +1528,7 @@ impl<D: Dir> Recovering<D> {
         ensure!(replay.begun.is_none(), "cell {cell}'s log ends inside a commit");
         let head = wal.head().or(replay.last_commit);
         let epoch = head.map_or(0, epoch_of);
-        let restate = replay.capacity.is_none() && found.is_some();
+        let restate = !read_only && replay.capacity.is_none() && found.is_some();
         let capacity = replay.capacity.unwrap_or(capacity);
         let bucket_cell::State { extents: Local { mut extents, .. }, root, spent, lengths, .. } =
             replay;
@@ -1524,7 +1547,9 @@ impl<D: Dir> Recovering<D> {
         let next_sequence =
             own.map(|(extent, _)| extent.sequence.saturating_add(1)).max().unwrap_or(0);
         let root = root.unwrap_or_default();
-        remove_unheld(&*dir, cell.id, &extents, &named_own)?;
+        if !read_only {
+            remove_unheld(&*dir, cell.id, &extents, &named_own)?;
+        }
 
         // The segments it holds extents' data in, with the bytes of it each holds, and its own
         // extents' files. They must be there.
@@ -1601,7 +1626,7 @@ impl<D: Dir> Recovering<D> {
             segments,
             own_sizes,
             queue: Queue::new(wal.start(), queued),
-            version: found.is_none(),
+            version: read_only || found.is_none(),
             cuts,
             start_file,
             cache,
