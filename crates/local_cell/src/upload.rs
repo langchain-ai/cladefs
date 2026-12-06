@@ -3365,10 +3365,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // Where the writer's chain would go: the log's restamping, not looked at here.
                 // Cells with an active fast WAL treat local disk WAL as cache-only and drop it
                 // after fencing & recovering the fast WAL.
+                // cladefs: refused here only on a head this host may act on (doc-33, Trusting a
+                // state): no take mid-way, its record read again after the walk unchanged. A take
+                // mid-way freezes its epoch before segments of it that land late, which the walk
+                // finds though they stay nothing ("Late writes stay nothing"), and so may a take
+                // landing during the walk: the cell's history may follow the log yet, which
+                // refusing here would have dropped (board 16567). Else left to the opening's own
+                // check, on its taking once counted ([`Recovering::open`]).
                 if old_active_pre.is_none() {
                     let chain = Chain::new(cell, 0, recovered.end(), 0);
                     let head = recovered.head.clone().unwrap_or_default();
-                    if !recovering.follows(&TakenCell::of(head, &recovered.state, chain)) {
+                    if !recovering.follows(&TakenCell::of(head, &recovered.state, chain))
+                        && found.trusted()
+                        && cancel.run(unchanged_since(&**bucket, cell, &read)).await?
+                    {
                         return Err(bucket_cell::Error::Diverged.into());
                     }
                 }
@@ -4827,6 +4837,17 @@ fn names_no_wal(head: &Head) -> bool {
         && head.opened == Some(1)
         && head.state.is_none()
         && head.legacy.is_none()
+}
+
+/// cladefs: whether `cell`'s record, read again by a GET now, is still the object `read` read, no
+/// write of it since: a take, a deletion or a shred (doc-33, Trusting a state).
+async fn unchanged_since<B: bucket_cell::Bucket>(
+    bucket: &B,
+    cell: CellId,
+    read: &head::Read,
+) -> Result<bool, bucket_cell::Error> {
+    let again = bucket_cell::bucket::get(bucket, &layout::head(cell)).await?;
+    Ok(again.is_some_and(|again| Some(&again.meta.version) == read.version()))
 }
 
 async fn first_read<B: bucket_cell::Bucket>(
