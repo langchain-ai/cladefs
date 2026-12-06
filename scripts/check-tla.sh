@@ -3,8 +3,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Model-check cladefs's TLA+ specs with TLC (tlaplus/tlaplus, MIT): each directory of specs/ holds
-# one spec (its .tla) and its models (TASK-44):
+# Model-check cladefs's TLA+ specs with tlx (vendor/tlx, semistrict/tlx, MIT; Rust native-code
+# TLA+ model checker): each directory of specs/ holds one spec (its .tla) and its models (TASK-44):
 #
 # - specs/bucket: cells in object storage with the host's WAL (doc-7, doc-14, TASK-165.2), each
 #   one log, forked only from its versions, into new cells, compacted by their writers (doc-27):
@@ -48,39 +48,76 @@
 # A deep model, its configuration tagged `\* deep`, an occasional check of hours in all, runs only
 # by name, or with any others as `deep`, its covers with it.
 #
-# TLC runs on Java: $JAVA, or java if it runs, or Homebrew's openjdk. Its jar, the release pinned
-# below, is fetched once into ~/.cache/cladefs/tla and checked against its SHA-256. v1.8.0 is a
-# pre-release TLA+ re-cuts in place (2026-12-03's, pinned 2026-12-05), and 1.7.4, the last that
-# stays put, lacks -noGenerateSpecTE: a jar re-cut since fails the check until the pinned version
-# follows it.
+# Model checking runs on tlx (compiled Rust + Cranelift JIT + generated C; no Java required), built
+# from the vendor/tlx submodule into ~/.cache/cladefs/tla/tlx-target (set TLX to an existing binary
+# or TLX_SRC to another checkout to override).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 specs="$root/specs"
-tla_version=1.8.0
-tla_sha256=05d7411488abe0abaa2a9f6c8cbb2a1cfa5003e25775b3b8e4c80999bb32f63e
-cache="$HOME/.cache/cladefs/tla"
-jar="$cache/tla2tools-$tla_version-${tla_sha256:0:12}.jar"
+source "$root/scripts/lib/user-cache.sh"
 
-if [[ ! -f $jar ]]; then
-    mkdir -p "$cache"
-    curl -sSfL -o "$jar.part" \
-        "https://github.com/tlaplus/tlaplus/releases/download/v$tla_version/tla2tools.jar"
-    mv "$jar.part" "$jar"
-fi
-echo "$tla_sha256  $jar" | shasum -a 256 -c --status ||
-    { echo "$jar does not match its SHA-256: if TLA+ re-cut v$tla_version, check the release's" \
-          "date and digest on GitHub, then pin the new jar here" >&2; exit 1; }
+tlx_src=${TLX_SRC:-$root/vendor/tlx}
+cache=$(user_cache tla)
+export TLX_CACHE=${TLX_CACHE:-$cache/tlx-cache}
 
-java=${JAVA:-}
-if [[ -z $java ]]; then
-    for candidate in java /opt/homebrew/opt/openjdk/bin/java /usr/local/opt/openjdk/bin/java; do
-        if "$candidate" -version > /dev/null 2>&1; then
-            java=$candidate
-            break
+ensure_tlx() {
+    if [[ -n ${TLX:-} ]]; then
+        [[ -x $TLX ]] || { echo "TLX is not executable: $TLX" >&2; exit 2; }
+        echo "$TLX"
+        return 0
+    fi
+    if [[ ! -f "$tlx_src/Cargo.toml" ]]; then
+        if [[ $tlx_src == "$root/vendor/tlx" ]] && command -v git > /dev/null 2>&1; then
+            echo "Initializing vendor/tlx submodule..." >&2
+            git -C "$root" submodule update --init vendor/tlx >&2
+        fi
+    fi
+    [[ -f "$tlx_src/Cargo.toml" ]] || {
+        echo "$tlx_src: no tlx checkout (run: git submodule update --init vendor/tlx)" >&2
+        exit 2
+    }
+    if ! command -v cargo > /dev/null 2>&1; then
+        for cargo_bin in "${CARGO_HOME:-$HOME/.cargo}/bin" "$HOME/.cargo/bin"; do
+            if [[ -x "$cargo_bin/cargo" ]]; then
+                export PATH="$cargo_bin:$PATH"
+                break
+            fi
+        done
+    fi
+    command -v cargo > /dev/null 2>&1 || { echo "cargo is required to build vendor/tlx" >&2; exit 2; }
+
+    local target_dir="$cache/tlx-target"
+    local bin="$target_dir/release/tlx"
+    local lock="$cache/.tlx-build.lock"
+    local waited=0
+    while ! mkdir "$lock" 2> /dev/null; do
+        # Break stale lock if its owner PID is gone.
+        if [[ -f "$lock/pid" ]]; then
+            local owner
+            owner=$(cat "$lock/pid" 2> /dev/null || true)
+            if [[ -n $owner ]] && ! kill -0 "$owner" 2> /dev/null; then
+                rm -rf "$lock"
+                continue
+            fi
+        fi
+        sleep 1
+        waited=$((waited + 1))
+        if (( waited == 10 )); then
+            echo "check-tla.sh: waiting for another tlx build ($lock)..." >&2
         fi
     done
-fi
-[[ -n $java ]] || { echo "No Java runs: set JAVA" >&2; exit 2; }
+    echo "$$" > "$lock/pid"
+    trap 'rm -rf "$lock"' RETURN
+
+    # Run from $root with --manifest-path so rustup uses cladefs's pinned toolchain (rust-toolchain.toml)
+    # rather than downloading vendor/tlx's older pinned toolchain.
+    (cd "$root" && cargo build --release --locked --manifest-path "$tlx_src/Cargo.toml" \
+        --target-dir "$target_dir" --bin tlx) >&2
+    [[ -x $bin ]] || { echo "cargo build succeeded but $bin is missing" >&2; exit 2; }
+    echo "$bin"
+}
+
+tlx=$(ensure_tlx)
 
 # Every model's configuration, as specs/SPEC/[mutations/]NAME.cfg.
 configs=()
@@ -176,10 +213,10 @@ reached() {
         hosts=$(sed -n 's/^    Hosts = {\(.*\)}$/\1/p' "$cfg" | tr -d ' ')
         [[ -n $hosts ]] || { echo "$cfg's symmetry is of no Hosts" >&2; exit 2; }
     fi
-    "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -noGenerateSpecTE \
+    "$tlx" check -tlc -workers auto -noGenerateSpecTE \
         -metadir "$work/$name.states" -dump "$work/$name" -config "$cfg" "$3" \
         > "$work/$name.log" 2>&1 ||
-        { echo "TLC failed on $name:"; sed -n '/^Error:/,$p' "$work/$name.log"; return 1; }
+        { echo "tlx failed on $name:"; sed -n '/^Error:/,$p' "$work/$name.log"; return 1; }
     python3 -I -c '
 import hashlib, itertools, re, sys
 hosts = [h for h in sys.argv[2].split(",") if h]
@@ -289,9 +326,9 @@ for (( r = 0; r < ${#run_cfg[@]}; r++ )); do
     fi
     log="$work/${key//\//-}.log"
     start=$SECONDS
-    # TLC exits nonzero when it finds a violation, whose trace it prints rather than writing it
+    # tlx exits nonzero when it finds a violation, whose trace it prints rather than writing it
     # beside the spec (-noGenerateSpecTE).
-    "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -noGenerateSpecTE \
+    "$tlx" check -workers auto -noGenerateSpecTE \
         -metadir "$work/${key//\//-}.states" -config "$cfg" "${tla[0]}" > "$log" 2>&1 &&
         found=0 || found=$?
     took=$((SECONDS - start))
@@ -301,8 +338,12 @@ for (( r = 0; r < ${#run_cfg[@]}; r++ )); do
         then
             echo "PASS $model: holds, $states distinct states, ${took}s"
         else
-            echo "FAIL $model: TLC found a violation, or failed (exit $found):"
-            sed -n '/^Error:/,$p' "$log" | sed -n 1,200p
+            echo "FAIL $model: tlx found a violation, or failed (exit $found):"
+            if grep -q '^Error:' "$log"; then
+                sed -n '/^Error:/,$p' "$log" | sed -n 1,200p
+            else
+                tail -n 60 "$log"
+            fi
             status=1
         fi
     elif [[ $expect == deadlock ]] && grep -q '^Error: Deadlock reached' "$log"; then

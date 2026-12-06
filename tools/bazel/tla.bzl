@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Native Bazel rule for running TLA+ model checking (TLC) against specs/."""
+"""Native Bazel rule for running TLA+ model checking (tlx) against specs/."""
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
@@ -13,7 +13,7 @@ def tla_spec_test(
         models = None,
         tags = None,
         timeout = "long"):
-    """Runs scripts/check-tla.sh hermetically using Bazel's fetched tla2tools.jar and remote JDK."""
+    """Runs scripts/check-tla.sh using tlx (built/cached from semistrict/tlx, or $TLX)."""
     if models:
         spec_args = models
     else:
@@ -26,16 +26,22 @@ def tla_spec_test(
     sh_test(
         name = name,
         srcs = ["//tools/bazel:run_tla.sh"],
-        args = [
-            "$(rootpath @tla2tools//file)",
-            "$(JAVABASE)/bin/java",
-        ] + spec_args,
+        args = spec_args,
         data = srcs + [
             "//scripts:check-tla.sh",
-            "@rules_java//toolchains:current_java_runtime",
-            "@tla2tools//file",
+            "//scripts:lib/user-cache.sh",
         ],
+        env_inherit = [
+            "HOME",
+            "XDG_CACHE_HOME",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "PATH",
+            "TLX",
+            "TLX_SRC",
+            "TLX_CACHE",
+        ],
+        local = True,
         tags = (tags or []) + ["tla"],
         timeout = timeout,
-        toolchains = ["@rules_java//toolchains:current_java_runtime"],
     )

@@ -104,14 +104,14 @@ support and XFS) and runs the guest tests on it, on this host (Linux with KVM).
 the architecture the run needs): this checkout synced there, the run a hotbed command, the results copied back and
 the run's directory removed (`scripts/lib/host.sh`).
 
-The protocols whose bugs are rare interleavings have TLA+ specs, which TLC
+The protocols whose bugs are rare interleavings have TLA+ specs, which `tlx`
 model-checks exhaustively over small bounds (`specs/`): cells in the bucket with the host's
 write-ahead log (`specs/bucket`, backlog doc-7 and doc-14), and related host coordination
-protocols. Each rule of a protocol has a mutation, the spec with that rule removed, which TLC must
+protocols. Each rule of a protocol has a mutation, the spec with that rule removed, which `tlx` must
 find the violation of.
 
 ```sh
-make check-tla             # about two hours, each model in minutes, on Java; fetches TLC once
+make check-tla             # builds vendor/tlx (semistrict/tlx) once into ~/.cache/cladefs/tla
 ```
 
 ## The nightly measurement on the nightly host

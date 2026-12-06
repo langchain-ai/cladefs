@@ -18,7 +18,7 @@ fix-license-headers:
 	scripts/license-headers.py --fix
 
 # Model-checks the TLA+ specs (specs/), and that each mutation of them fails (backlog doc-8,
-# TASK-44): a few minutes, on Java.
+# TASK-44): builds vendor/tlx (semistrict/tlx) once into ~/.cache/cladefs/tla.
 check-tla:
 	scripts/check-tla.sh
 
