@@ -261,6 +261,9 @@ pub trait SharedLargeUploader: Send + Sync + 'static {
         uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
     ) -> BoxFuture<'static, Result<(), Failure>>;
 
+    /// cladefs: the keys of its cell's epochs (doc-33, Keys), its large extents' among them.
+    fn paths(&self) -> layout::Paths;
+
     /// Queries the cell's authoritative cold head to determine whether this cell no longer needs
     /// `(host_incarnation, stream_epoch)` (deleted, removed, or `head.fast_wal.active` moved away
     /// after takeover/reactivation). Used when the cell's local sink has stopped or failed.
@@ -293,6 +296,10 @@ pub trait SharedLargeUploader: Send + Sync + 'static {
     /// reactivation would only return the cached terminal error, `#4075`).
     fn is_writer_stopped(&self) -> bool {
         false
+    }
+
+    fn paths(&self) -> layout::Paths {
+        Writer::paths(self)
     }
 }
 
@@ -336,10 +343,10 @@ impl<C: Bucket> SharedLargeUploader for WriterLargeUploader<C> {
         let cell = self.writer.cell();
         let wal_epoch = self.writer.epoch();
         async move {
-            let key = layout::head(cell);
-            match cold_bucket.get(&key).await {
-                Ok(obj) => {
-                    let head = Head::decode(cell, &obj.bytes).map_err(Failure::from)?;
+            // cladefs: the cell's head as it stands, of either layout: of 39, its record and newest
+            // state, which names the fast WAL active (doc-33).
+            match bucket_cell::head::get(&*cold_bucket, cell).await {
+                Ok(Some(head)) => {
                     if head.deleted() {
                         return Ok(true);
                     }
@@ -353,7 +360,7 @@ impl<C: Bucket> SharedLargeUploader for WriterLargeUploader<C> {
                         });
                     Ok(!still_pointing)
                 }
-                Err(bucket::Error::NotFound) => Ok(true),
+                Ok(None) => Ok(true),
                 Err(err) => Err(Failure::msg(format!("reading cold head for {cell}: {err}"))),
             }
         }
@@ -388,6 +395,10 @@ impl<C: Bucket> SharedLargeUploader for WriterLargeUploader<C> {
 
     fn is_writer_stopped(&self) -> bool {
         self.writer.stopped().is_some()
+    }
+
+    fn paths(&self) -> layout::Paths {
+        self.writer.paths()
     }
 }
 

@@ -10,13 +10,15 @@
 use bucket_cell::bucket::{Bucket, PutMode};
 use bucket_cell::bucket_kms::BucketKms;
 use bucket_cell::cell::Kind;
+use bucket_cell::gates;
 use bucket_cell::keys::CachingKms;
 use bucket_cell::layout::{self, CellId};
-use bucket_cell::testing::{Direct, SimBucket};
+use bucket_cell::record::Made;
+use bucket_cell::testing::{Direct, SimBucket, ratchet_at};
 use bucket_cell::{Writer, identity, lifecycle};
 use cladefs_wasm::{
     CladefsCell, GatewayBucketKms, MemoryPartCache, classify_key, decode_kernel_snapshot_header,
-    inspect_head,
+    inspect_head, validate_head_transition,
 };
 use extent_keys::kms::master::MasterKeys;
 use futures::executor::block_on;
@@ -25,13 +27,160 @@ use storage_device::ExtentId;
 
 const MASTER_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/// A bucket formatted at storage 5 (bucket layout 38), the newest whose cells the browser client
+/// writes: from 6 on, cells are of layout 39, which it refuses by name until board 16391
+/// (`browser_client_refuses_layout_39_by_name`).
 fn init_bucket() -> (Arc<Direct>, MasterKeys) {
-    let sim = SimBucket::new();
-    let bucket = Arc::new(Direct(sim));
-    // Format bucket (writes identity, buckets registry, and current format gates).
+    init_bucket_at(layout::STORAGE_SHARED_FAST_WAL)
+}
+
+/// A bucket formatted at `storage`: its gates object written first, then its identity and
+/// registry, read by hosts gated there.
+fn init_bucket_at(storage: u32) -> (Arc<Direct>, MasterKeys) {
+    let bucket = Arc::new(Direct(SimBucket::new().with_ratchet(ratchet_at(storage))));
+    let gates = gates::Gates { storage, removed_fxfs: gates::Gates::current().removed_fxfs };
+    block_on(bucket.put(layout::FORMATS, gates.encode().into(), PutMode::Create)).unwrap();
     block_on(identity::format(&*bucket, &identity::Details::default())).unwrap();
     let master = MasterKeys::parse(MASTER_HEX, "test").unwrap();
     (bucket, master)
+}
+
+/// Board 16378: the browser client writes no states, so it makes no cell where its bucket's gate
+/// is 6 (a cell of layout 39), takes none there (a take converts a cell of 38 to a record of 39),
+/// takes no record of 39, and forks none's versions nor into one, each refused by name before
+/// anything is written (board 16391 writes layout 39 here).
+#[test]
+fn browser_client_refuses_layout_39_by_name() {
+    let (old, master) = init_bucket();
+    let kms = GatewayBucketKms::new(old.clone(), master);
+    let cache = || Arc::new(MemoryPartCache::new(16 << 20));
+    let of_38 = CellId { tenant: 0, id: (1u64 << 48) | 30 };
+    let made =
+        CladefsCell::create_and_open(old.clone(), &kms, cache(), of_38, Kind::Disk, 4096, 1, 1);
+    let made = block_on(made).unwrap();
+    block_on(async {
+        made.write(0, &[0x38u8; 4096]).await.unwrap();
+        made.flush().await.unwrap();
+    });
+    let version = block_on(made.make_version(None)).unwrap().raw_id_u64();
+    block_on(made.share_version(version, true)).unwrap();
+    block_on(made.close()).unwrap();
+
+    // The same objects, read by hosts of a bucket ratcheted to 6.
+    let gates = gates::Gates { storage: 6, ..gates::Gates::current() };
+    block_on(old.put(layout::FORMATS, gates.encode().into(), PutMode::Overwrite)).unwrap();
+    let bucket = Arc::new(Direct(old.0.with_ratchet(ratchet_at(layout::STORAGE_EPOCH_STATES))));
+    let master = MasterKeys::parse(MASTER_HEX, "test").unwrap();
+    let kms = GatewayBucketKms::new(bucket.clone(), master);
+    let refused = |result: Result<_, anyhow::Error>| {
+        let message = result.err().expect("refused").to_string();
+        assert!(
+            message.contains("bucket layout 39") && message.contains("board 16391"),
+            "{message}"
+        );
+    };
+    let head_of = |cell| block_on(bucket.get(&layout::head(cell))).map(|object| object.bytes).ok();
+
+    // The gateway, at the bucket's gate of 6, makes and takes no head of 38, but lets a writer that
+    // took one before swap it, and judges an end (a fork given up, a deletion) as at 5.
+    let at_5 = gates::Gates { storage: layout::STORAGE_SHARED_FAST_WAL, ..gates }.encode();
+    let at_6 = gates.encode();
+    let held = head_of(of_38).unwrap();
+    let head = layout::Head::decode(of_38, &held).unwrap();
+    let encoded = |head: &layout::Head| head.encode_for_storage(5).unwrap().1;
+    let at = |formats: &[u8], cell, prev: Option<&[u8]>, next: &[u8]| {
+        validate_head_transition(cell, Some(formats), prev, next).is_ok()
+    };
+    let birth =
+        encoded(&layout::Head { kind: Some(Kind::Disk), ..layout::Head::of(Made::Root, 9) });
+    let fresh = CellId { tenant: 0, id: (1u64 << 48) | 34 };
+    assert_eq!(
+        [&at_5, &at_6].map(|f| at(f.as_slice(), fresh, None, &birth)),
+        [true, false],
+        "made"
+    );
+    let swaps = head.swaps + 1;
+    let taken = encoded(&layout::Head { epoch: head.epoch + 1, holder: 5, swaps, ..head.clone() });
+    let taking = [&at_5, &at_6].map(|f| at(f.as_slice(), of_38, Some(held.as_slice()), &taken));
+    assert_eq!(taking, [true, false], "taken");
+    let swapped = encoded(&layout::Head { swaps, ..head.clone() });
+    assert_eq!(
+        [&at_5, &at_6].map(|f| at(f.as_slice(), of_38, Some(held.as_slice()), &swapped)),
+        [true, true],
+        "swap"
+    );
+    let ended = encoded(&layout::Head { epoch: layout::Head::FINAL, swaps, ..head.clone() });
+    let ending = [&at_5, &at_6].map(|f| at(f.as_slice(), of_38, Some(held.as_slice()), &ended));
+    assert_eq!(ending[0], ending[1], "ended");
+
+    // Its cell of 38 is not taken: the take would convert it.
+    let before = head_of(of_38);
+    refused(
+        block_on(CladefsCell::open_writable(
+            bucket.clone(),
+            &kms,
+            cache(),
+            of_38,
+            Kind::Disk,
+            2,
+            2,
+        ))
+        .map(drop),
+    );
+    assert_eq!(head_of(of_38), before, "nothing taken");
+
+    // No cell made, none left half made.
+    let new = CellId { tenant: 0, id: (1u64 << 48) | 31 };
+    refused(
+        block_on(CladefsCell::create_and_open(
+            bucket.clone(),
+            &kms,
+            cache(),
+            new,
+            Kind::Disk,
+            4096,
+            3,
+            1,
+        ))
+        .map(drop),
+    );
+    assert_eq!(head_of(new), None, "no head made");
+
+    // No fork into a cell of 39.
+    let child = CellId { tenant: 0, id: (1u64 << 48) | 32 };
+    refused(
+        block_on(CladefsCell::<Direct, MemoryPartCache>::fork_version(
+            &bucket, &kms, of_38, version, child,
+        ))
+        .map(drop),
+    );
+    assert_eq!(head_of(child), None, "no child made");
+
+    // A record of 39, made by a host: neither inspected as a head, taken, nor forked from.
+    let of_39 = CellId { tenant: 0, id: (1u64 << 48) | 33 };
+    block_on(lifecycle::create(&*bucket, of_39, 4)).unwrap();
+    let before = head_of(of_39);
+    let inspected = inspect_head(of_39, before.as_deref().unwrap());
+    refused(inspected.map(drop).map_err(anyhow::Error::from));
+    let grandchild = CellId { tenant: 0, id: (1u64 << 48) | 35 };
+    let forked = CladefsCell::<Direct, MemoryPartCache>::fork_version(
+        &bucket, &kms, of_39, version, grandchild,
+    );
+    refused(block_on(forked).map(drop));
+    assert_eq!(head_of(grandchild), None, "no child made");
+    refused(
+        block_on(CladefsCell::open_writable(
+            bucket.clone(),
+            &kms,
+            cache(),
+            of_39,
+            Kind::Disk,
+            4,
+            4,
+        ))
+        .map(drop),
+    );
+    assert_eq!(head_of(of_39), before, "nothing taken");
 }
 
 #[test]
@@ -308,11 +457,11 @@ fn memory_cell_kernel_snapshot_save_version_fork_and_restore() {
 #[test]
 fn gateway_classify_key_and_inspect_head_enforce_immutability_and_bounds() {
     let cell = CellId { tenant: 7, id: (1u64 << 48) | 5 };
-    let seg = classify_key(&layout::segment(cell, 3, 2));
+    let seg = classify_key(&layout::flat::segment(cell, 3, 2));
     assert!(seg.immutable && seg.browser_readable && seg.browser_writable && seg.create_only);
     assert_eq!(seg.cell.as_deref(), Some(cell.to_string().as_str()));
 
-    let ext = classify_key(&layout::extent(cell, 2, 3, ExtentId::new(cell.id, 42)));
+    let ext = classify_key(&layout::flat::extent(cell, 2, 3, ExtentId::new(cell.id, 42)));
     assert!(ext.immutable && ext.create_only && ext.browser_readable);
 
     let head_cls = classify_key(&layout::head(cell));
@@ -339,14 +488,14 @@ fn gateway_classify_key_and_inspect_head_enforce_immutability_and_bounds() {
     assert!(!summary.deleted);
 
     // Ensure `PutMode::Create` rejects duplicate segment writes in SimBucket as in R2.
-    let seg_key = layout::segment(cell, 0, 1);
+    let seg_key = layout::flat::segment(cell, 0, 1);
     block_on(bucket.put(&seg_key, vec![1, 2, 3].into(), PutMode::Create)).unwrap();
     assert!(block_on(bucket.put(&seg_key, vec![4, 5, 6].into(), PutMode::Create)).is_err());
 }
 
 #[test]
 fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_device_contracts() {
-    use cladefs_wasm::{PartCache as _, validate_head_transition, verify_head_kek};
+    use cladefs_wasm::{PartCache as _, verify_head_kek};
     use storage_device::{Device as _, WriteFlags, WriteOptions};
 
     let (bucket, master) = init_bucket();
@@ -527,7 +676,7 @@ fn review_514_regression_checks_fast_wal_default_tenant_fork_lifecycle_and_devic
     let bad_check = verify_head_kek(dev_cell, &raw_head, b"wrong-wrapped-kek", None).unwrap();
     assert!(!bad_check.present);
     // Reject regressed token transition.
-    let formats_bytes = bucket_cell::gates::Gates::current().encode();
+    let formats_bytes = block_on(bucket.get(layout::FORMATS)).unwrap().bytes;
     let mut regressed = decoded_head.clone();
     regressed.token = 0;
     let (_, regressed_raw) = regressed.encode_for_storage(4).unwrap();

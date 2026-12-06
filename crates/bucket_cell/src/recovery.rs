@@ -25,7 +25,7 @@
 
 use crate::bucket::{self, Bucket, BucketFuture, ByteRange, Meta};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, Contents, Footer, Head, Location, Origin};
+use crate::layout::{self, CellId, Contents, Footer, Head, Keys as _, Location, Origin};
 use crate::{Error, head, object};
 use extent_frame::spent::Spent;
 use extent_frame::table::TableFooter;
@@ -259,10 +259,12 @@ impl State {
 }
 
 impl<P: Places> State<P> {
-    /// Applies `footer`'s segment, the next its head names, its data `len` bytes long.
-    pub fn apply(&mut self, footer: &Footer, len: u64) {
+    /// Applies `footer`'s segment, the next its head names, its data `len` bytes long, at the keys
+    /// `paths`, its cell's, give it (doc-33, Keys).
+    pub fn apply(&mut self, footer: &Footer, len: u64, paths: layout::Paths) {
         self.through = Some(footer.segment);
-        let key = self.apply_contents_interned(footer.segment, footer.epoch, &footer.contents);
+        let key =
+            self.apply_contents_interned(footer.segment, footer.epoch, &footer.contents, paths);
         if P::TRACK_METADATA {
             self.lengths.insert(key, len);
         }
@@ -277,9 +279,16 @@ impl<P: Places> State<P> {
     /// runs of a commit the segments before began ([`Begun`]), if this one ends it, or holding them
     /// on if it goes on with it; then, after its own, holding those of the commit it goes on with,
     /// if any (TASK-92.41).
-    pub fn apply_contents(&mut self, segment: u64, epoch: u64, contents: &Contents) {
+    /// cladefs: its objects at the keys `paths`, its cell's, give its epoch (doc-33, Keys).
+    pub fn apply_contents(
+        &mut self,
+        segment: u64,
+        epoch: u64,
+        contents: &Contents,
+        paths: layout::Paths,
+    ) {
         // The segment's key, interned, is for the callers that keep it; no error.
-        let _ = self.apply_contents_interned(segment, epoch, contents);
+        let _ = self.apply_contents_interned(segment, epoch, contents, paths);
     }
 
     fn apply_contents_interned(
@@ -287,8 +296,9 @@ impl<P: Places> State<P> {
         segment: u64,
         epoch: u64,
         contents: &Contents,
+        paths: layout::Paths,
     ) -> Arc<str> {
-        let key: Arc<str> = Arc::from(layout::segment(self.cell, segment, epoch));
+        let key: Arc<str> = Arc::from(paths.segment(self.cell, segment, epoch));
         match self.begun.take() {
             Some(begun) if contents.ends(begun.commit) => {
                 for (extent, location) in begun.runs {
@@ -301,7 +311,7 @@ impl<P: Places> State<P> {
             Some(_) | None => {}
         }
         self.extents.seal_segment(&key, &contents.extents);
-        for (extent, location) in contents.own_at(self.cell, epoch, segment) {
+        for (extent, location) in contents.own_at(self.cell, epoch, segment, paths) {
             self.extents.seal(extent, Seal::Own(location));
         }
         for &extent in &contents.frees {
@@ -752,26 +762,60 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
     /// cladefs: the checkpoints of `cell`, in the order of their keys, for a recovery of it, or of
     /// the state of it as of its segment `at` a pass keeps: as the listing of its cell shows them,
     /// the first time one of that is asked, if it has one; listed now otherwise.
-    async fn list(&self, cell: CellId, at: Option<u64>) -> Result<Vec<Meta>, bucket::Refused> {
-        let prefix = layout::checkpoints(cell);
+    /// cladefs: of both layouts `paths`, the cell's, give its epochs (doc-33, Keys), sorted by
+    /// their places, not by their keys ([`crate::epochs::checkpoints`]).
+    async fn list(
+        &self,
+        cell: CellId,
+        paths: layout::Paths,
+        at: Option<u64>,
+    ) -> Result<Vec<Meta>, bucket::Refused> {
         match self.listed {
             Some(listed) if self.served.lock().unwrap().insert((cell, at)) => {
-                Ok(bucket::under(listed, &prefix))
+                // Its checkpoints alone cloned out of the cell's listing, not the whole cell's
+                // (review 721): the keyless Worker's heap holds one listing.
+                let prefix = cell.prefix();
+                let range = listed.range::<str, _>((
+                    std::ops::Bound::Included(&*prefix),
+                    std::ops::Bound::Unbounded,
+                ));
+                let mut placed: Vec<((u64, u64), Meta)> = range
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .filter_map(|(key, meta)| match layout::kind(key) {
+                        layout::Kind::Checkpoint { cell: of, segment, epoch } if of == cell => {
+                            Some(((epoch, segment), meta.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                placed.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Ok(placed.into_iter().map(|(_, meta)| meta).collect())
             }
-            _ => bucket::list(self.bucket, &prefix).await,
+            _ => crate::epochs::checkpoints(self.bucket, cell, paths).await,
         }
     }
 
     /// The state the checkpoint `listed` of `cell` holds, if it is there
     /// ([`Checkpoints::read_key`]).
-    async fn read(&self, listed: &Meta, cell: CellId) -> Result<Option<Arc<State>>, Error> {
-        self.read_key(&listed.key, cell).await
+    async fn read(
+        &self,
+        listed: &Meta,
+        cell: CellId,
+        paths: layout::Paths,
+    ) -> Result<Option<Arc<State>>, Error> {
+        self.read_key(&listed.key, cell, paths).await
     }
 
     /// The state the checkpoint at `key` of `cell` holds, if it is there: read now, or by the read
     /// of it in flight or kept, or as the bucket decoded it before ([`Bucket::decoded`]), by its
     /// key alone, written once (TASK-407). One gone, or that failed, is read anew the next time.
-    async fn read_key(&self, key: &str, cell: CellId) -> Result<Option<Arc<State>>, Error> {
+    /// cladefs: its segments at the keys `paths`, its cell's, give them (doc-33, Keys).
+    async fn read_key(
+        &self,
+        key: &str,
+        cell: CellId,
+        paths: layout::Paths,
+    ) -> Result<Option<Arc<State>>, Error> {
         let flight = {
             let mut read = self.read.lock().unwrap();
             match read.flights.get(key) {
@@ -795,7 +839,7 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
                         let Some(object) = bucket::get(bucket, &key).await? else {
                             return Ok(None);
                         };
-                        let (state, auth_key) = checkpoint(&key, &object.bytes, cell, keys)?;
+                        let (state, auth_key) = checkpoint(&key, &object.bytes, cell, keys, paths)?;
                         let auth = CachedAuth::from_decode(cell, &reader, auth_key);
                         Ok(Some(match decoded {
                             Some(decoded) => decoded.keep(&key, state, cell, &reader, auth),
@@ -1420,6 +1464,12 @@ pub async fn recover_on(
 ) -> Result<Recovered, Error> {
     let Recovered { state, head: was, touched, layer, freed } = before;
     let cell = state.cell;
+    // cladefs: what `before` named a prefix of what `head` names, or recovered anew: a view walked
+    // past its newest state's end (doc-33) may have counted segments a take since froze out,
+    // which `head` names not, or names another epoch's (board 16447).
+    if was.as_ref().is_some_and(|was| head.as_ref().is_none_or(|head| !names_prefix(was, head))) {
+        return recover_from(bucket, cell, origin, head, ring).await;
+    }
     let from = was.as_ref().map_or(0, |was| was.end);
     // A checkpoint since, covering what it would follow on from: the collector, going by it, may
     // have deleted those segments, and it recovers anew.
@@ -1435,6 +1485,23 @@ pub async fn recover_on(
     }
 }
 
+/// cladefs: whether the segments `was` names are named by `head` too, each of the same epoch's:
+/// its end not past `head`'s, each of its runs' first segments and its last of their epochs as
+/// `head` says (board 16447).
+///
+/// And keyed alike: an epoch moved since to its own path changes the keys of what `was` named
+/// (doc-33, Keys; review 728).
+fn names_prefix(was: &Head, head: &Head) -> bool {
+    let last = was.end.checked_sub(1);
+    (was.paths, was.origin_paths) == (head.paths, head.origin_paths)
+        && was.end <= head.end
+        && was
+            .runs
+            .iter()
+            .all(|&(from, epoch)| from >= was.end || head.epoch_of(from) == Some(epoch))
+        && last.is_none_or(|last| head.epoch_of(last) == was.epoch_of(last))
+}
+
 /// The state `head`, `cell`'s, forked from `origin`, names: its checkpoint, or its origin's
 /// state, then its segments after. Something it names gone, it starts again if the head changed.
 async fn attempt<B: Bucket>(
@@ -1446,10 +1513,11 @@ async fn attempt<B: Bucket>(
     let bucket = checkpoints.bucket;
     let mut touched = BTreeSet::new();
     let checkpoint = head.as_ref().and_then(|head| head.checkpoint(cell));
+    let paths = head.as_ref().map_or(layout::Paths::FLAT, |head| head.paths);
     let mut layer = None;
     let state = match checkpoint {
         Some(key) => {
-            let Some(state) = checkpoints.read_key(&key, cell).await? else {
+            let Some(state) = checkpoints.read_key(&key, cell, paths).await? else {
                 return Err(moved(bucket, cell, head.as_ref()).await);
             };
             touched.insert(key.clone());
@@ -1463,7 +1531,8 @@ async fn attempt<B: Bucket>(
         None => match origin {
             None => Layered::of(State::new(cell)),
             Some(origin) => {
-                let at = state_of_origin(checkpoints, origin, cell, &mut touched).await;
+                let paths = head.as_ref().and_then(|head| head.origin_paths);
+                let at = state_of_origin(checkpoints, (origin, paths), cell, &mut touched).await;
                 match at {
                     Ok(at) => {
                         layer = Some(at.clone());
@@ -1503,11 +1572,11 @@ async fn follow<B: Bucket>(
 ) -> Result<(), Attempt> {
     let Recovered { state, head, touched, freed, .. } = recovered;
     let Some(named) = head.as_ref() else { return Ok(()) };
-    let cell = state.cell;
+    let (cell, paths) = (state.cell, named.paths);
     let mut footers = futures::stream::iter(named.segments(from))
         .map(|(segment, epoch)| async move {
-            let key = layout::segment(cell, segment, epoch);
-            let footer = segment_footer((bucket, keys), cell, segment, epoch).await?;
+            let key = paths.segment(cell, segment, epoch);
+            let footer = segment_footer((bucket, keys), cell, (segment, epoch), paths).await?;
             Ok::<_, Error>((key, footer))
         })
         .buffered(AT_ONCE);
@@ -1519,7 +1588,7 @@ async fn follow<B: Bucket>(
         if !footer.contents.frees.is_empty() {
             *freed = (*freed).max(Some(footer.segment));
         }
-        state.apply(&footer, len);
+        state.apply(&footer, len, paths);
         touched.insert(key);
     }
     Ok(())
@@ -1542,10 +1611,10 @@ async fn moved(bucket: &impl Bucket, cell: CellId, head: Option<&Head>) -> Attem
 pub(crate) async fn segment_footer(
     (bucket, keys): (&impl Bucket, &Ring),
     cell: CellId,
-    segment: u64,
-    epoch: u64,
+    (segment, epoch): (u64, u64),
+    paths: layout::Paths,
 ) -> Result<Option<(Footer, u64)>, Error> {
-    let key = layout::segment(cell, segment, epoch);
+    let key = paths.segment(cell, segment, epoch);
     let Some(tail) = object::tail(bucket, &key).await? else { return Ok(None) };
     if !keys.is_empty() {
         tail.open(&keys.of(cell.id))?;
@@ -1585,8 +1654,10 @@ fn checkpoint(
     bytes: &[u8],
     cell: CellId,
     keys: &Ring,
+    paths: layout::Paths,
 ) -> Result<(State, extent_frame::KeyId), Error> {
-    let (state, auth_key) = crate::checkpoint::decode_under_with_key(bytes, &keys.of(cell.id))?;
+    let (state, auth_key) =
+        crate::checkpoint::decode_under_with_key(bytes, &keys.of(cell.id), paths)?;
     if state.cell != cell {
         return Err(Error::Corrupt(format!("{key} holds a checkpoint of {}", state.cell)));
     }
@@ -1623,9 +1694,12 @@ fn newest_to<'a>(listed: &'a [Meta], head: &Head, at: u64) -> Option<&'a Meta> {
 /// cladefs: recovers the state of `origin` for a child `from`: when crossing cells
 /// (`origin.parent != from`), GETs `checkpoint(origin.parent, origin.at, origin.epoch)` directly
 /// without touching `origin.parent`'s head (board 6017).
+///
+/// cladefs: at the keys `paths`, those its child's record says its parent's epochs have
+/// ([`at_origin`]).
 async fn state_of_origin<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
-    origin: Origin,
+    (origin, paths): (Origin, Option<layout::Paths>),
     from: CellId,
     touched: &mut BTreeSet<String>,
 ) -> Result<Arc<State>, Attempt> {
@@ -1634,16 +1708,58 @@ async fn state_of_origin<B: Bucket>(
     if origin.parent == from {
         return Err(own_origin(from));
     }
-    let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
-    match checkpoints.read_key(&key, origin.parent).await? {
-        Some(state) if state.through != Some(origin.at) => {
+    let read =
+        |key: String, paths| async move { checkpoints.read_key(&key, origin.parent, paths).await };
+    match at_origin(checkpoints.bucket, origin, paths, read).await? {
+        (key, Some(state)) if state.through != Some(origin.at) => {
             Err(Attempt::Failed(Error::Corrupt(format!("{key} holds another state"))))
         }
-        Some(state) => {
+        (key, Some(state)) => {
             touched.insert(key);
             Ok(state)
         }
-        None => Err(Attempt::Failed(Error::Lost(key))),
+        (key, None) => Err(Attempt::Failed(Error::Lost(key))),
+    }
+}
+
+/// cladefs: the key of the checkpoint of `origin`'s version, and what `read` finds there (doc-33,
+/// Keys; hotbed question 694): at the keys `paths`, those its child's record says its parent's
+/// epochs have; none known (a child of 38, its parent's bucket maybe gated apart), at format 38's
+/// flat key, then at the version's epoch's own path. Read with no read of the parent's bucket, so
+/// that a child of a version mirrored here opens with nothing of it. Finding nothing, its parent's
+/// record read again, whose `paths_from` an offline move of the version's epoch may have lowered
+/// since the fork (board 16396), and the key it gives read, if not tried yet. A parent of no
+/// record leaves the first key: nothing else names one. A miss at the first of two keys tried,
+/// its version mirrored here, is read on from its parent's bucket (board 16424).
+async fn at_origin<T, Read, Found>(
+    bucket: &impl Bucket,
+    origin: Origin,
+    paths: Option<layout::Paths>,
+    read: Read,
+) -> Result<(String, Option<T>), Error>
+where
+    Read: Fn(String, layout::Paths) -> Found,
+    Found: std::future::Future<Output = Result<Option<T>, Error>>,
+{
+    let key_at = |paths: layout::Paths| paths.checkpoint(origin.parent, origin.at, origin.epoch);
+    let tried = match paths {
+        Some(paths) => vec![paths],
+        None => vec![layout::Paths::FLAT, layout::Paths { from: origin.epoch }],
+    };
+    for &paths in &tried {
+        if let Some(found) = read(key_at(paths), paths).await? {
+            return Ok((key_at(paths), Some(found)));
+        }
+    }
+    let first = key_at(paths.unwrap_or(layout::Paths::FLAT));
+    match crate::head::paths(bucket, origin.parent).await {
+        Ok(now) if tried.iter().all(|&paths| key_at(paths) != key_at(now)) => {
+            let found = read(key_at(now), now).await?;
+            Ok((key_at(now), found))
+        }
+        // Its record naming a key tried, or gone: the first key, not there.
+        Ok(_) | Err(Error::Lost(_)) => Ok((first, None)),
+        Err(error) => Err(error),
     }
 }
 
@@ -1700,8 +1816,8 @@ fn state_at_with_head<'a, B: Bucket>(
                     at = base32_id::Short(at)
                 ))));
             };
-            let key = layout::checkpoint(cell, at, epoch);
-            match checkpoints.read_key(&key, cell).await? {
+            let key = head.paths.checkpoint(cell, at, epoch);
+            match checkpoints.read_key(&key, cell, head.paths).await? {
                 Some(state) if state.through != Some(at) => {
                     let corrupt = Error::Corrupt(format!("{key} holds another state"));
                     return Err(Attempt::Failed(corrupt));
@@ -1715,7 +1831,7 @@ fn state_at_with_head<'a, B: Bucket>(
         } else {
             None
         };
-        let listed = checkpoints.list(cell, kept.then_some(at)).await?;
+        let listed = checkpoints.list(cell, head.paths, kept.then_some(at)).await?;
         let state =
             walk(checkpoints, cell, head, newest_to(&listed, head, at), at, touched).await?;
         let exact_checkpoint =
@@ -1737,7 +1853,7 @@ async fn walk<B: Bucket>(
     let bucket = checkpoints.bucket;
     let mut state = match start {
         Some(meta) => {
-            let Some(state) = checkpoints.read(meta, cell).await? else {
+            let Some(state) = checkpoints.read(meta, cell, head.paths).await? else {
                 return Err(Attempt::Restart);
             };
             touched.insert(meta.key.clone());
@@ -1751,7 +1867,10 @@ async fn walk<B: Bucket>(
             touched.insert(layout::head(cell));
             let inherited = match head.origin() {
                 None => Ok(None),
-                Some(origin) => state_of_origin(checkpoints, origin, cell, touched).await.map(Some),
+                Some(origin) => {
+                    let origin = (origin, head.origin_paths);
+                    state_of_origin(checkpoints, origin, cell, touched).await.map(Some)
+                }
             };
             match inherited {
                 Ok(None) => Layered::of(State::new(cell)),
@@ -1766,20 +1885,22 @@ async fn walk<B: Bucket>(
             Attempt::Failed(Error::Corrupt(format!("{cell}: checkpoint through segment overflow")))
         })?,
     };
+    let paths = head.paths;
     let mut footers =
         futures::stream::iter(head.segments(from).take_while(|&(segment, _)| segment <= at))
             .map(|(segment, epoch)| async move {
-                let key = layout::segment(cell, segment, epoch);
+                let key = paths.segment(cell, segment, epoch);
                 Ok::<_, Error>((
                     key,
-                    segment_footer((bucket, checkpoints.keys), cell, segment, epoch).await?,
+                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch), paths)
+                        .await?,
                 ))
             })
             .buffered(AT_ONCE);
     while let Some((key, footer)) = footers.try_next().await? {
         // A segment the head names goes only once a checkpoint covers it.
         let Some((footer, len)) = footer else { return Err(Attempt::Restart) };
-        state.apply(&footer, len);
+        state.apply(&footer, len, paths);
         touched.insert(key);
     }
     drop(footers);
@@ -1840,7 +1961,7 @@ pub(crate) async fn checkpoint_at_with(
     let Some(epoch) = head.epoch_of(at) else {
         return Err(Error::Lost(format!("segment {at} of {cell}", at = base32_id::Short(at))));
     };
-    let key = layout::checkpoint(cell, at, epoch);
+    let key = head.paths.checkpoint(cell, at, epoch);
     if bucket::head(bucket, &key).await?.is_some() {
         return Ok(());
     }
@@ -1909,7 +2030,7 @@ async fn unless_checkpointed(
     }) else {
         return failed;
     };
-    let listed = match bucket::list(bucket, &layout::checkpoints(cell)).await {
+    let listed = match crate::epochs::checkpoints(bucket, cell, head.paths).await {
         Ok(listed) => listed,
         Err(refused) => return Attempt::Failed(refused.into()),
     };
@@ -1936,8 +2057,14 @@ impl RecoveredKeys {
         self.head.as_ref().and_then(|head| head.checkpoint)
     }
 
+    /// The epoch whose segments past its end the cell may yet name: its head's; cladefs: of a
+    /// record of 39, the one opened, its newest state's (doc-33, the spec's `CollectView`), the
+    /// record's own but where a take is mid-way, which a pass acts on only by a rule turned off.
     pub fn epoch(&self) -> u64 {
-        self.head.as_ref().map_or(0, |head| head.epoch)
+        self.head.as_ref().map_or(0, |head| match head.of_states() {
+            true => head.opened_epoch().unwrap_or(head.epoch),
+            false => head.epoch,
+        })
     }
 }
 
@@ -2276,11 +2403,24 @@ async fn checkpoint_live_keys(
 /// finds what its head names gone and its head changed; reading its base checkpoint's tail alone,
 /// and its parts, a ranged read each, only if a segment since frees or seals again an extent it
 /// names ([`checkpoint_live_keys`]).
+///
+/// cladefs: of a record of 39, from `view` alone, the head the pass read trusted (doc-33, the
+/// spec's `CollectView`): to its newest state's end, as the pass decided to act on it. Something
+/// it names gone, and the cell's head changed since, the pass gives up on the cell
+/// ([`crate::Left::Reread`]) rather than read it anew, untrusted.
 pub(crate) async fn recover_keys<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     origin: Option<Origin>,
+    view: Option<&Head>,
 ) -> Result<RecoveredKeys, Error> {
+    if let Some(view) = view {
+        return match attempt_keys(checkpoints, cell, origin, Some(view.clone())).await {
+            Ok(recovered) => Ok(recovered),
+            Err(Attempt::Restart) => Err(Error::Left(crate::Left::Reread)),
+            Err(Attempt::Failed(error)) => Err(error),
+        };
+    }
     for _ in 0..RESTARTS {
         let head = head::get(checkpoints.bucket, cell).await?;
         match attempt_keys(checkpoints, cell, origin, head).await {
@@ -2331,8 +2471,11 @@ async fn attempt_keys<B: Bucket>(
         (None, None) => {}
         (None, Some(origin)) if origin.parent == cell => return Err(own_origin(cell)),
         (None, Some(origin)) => {
-            let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
-            match checkpoint_tail(bucket, &key, origin.parent).await? {
+            let paths = head.as_ref().and_then(|head| head.origin_paths);
+            let read =
+                |key: String, _| async move { checkpoint_tail(bucket, &key, origin.parent).await };
+            let (key, tail) = at_origin(bucket, origin, paths, read).await?;
+            match tail {
                 Some((tail, footer, cp_state)) if cp_state.through == Some(origin.at) => {
                     touched.insert(key.clone());
                     replay_state = State::of(cell, KeyReplay::new(cell, true));
@@ -2354,11 +2497,13 @@ async fn attempt_keys<B: Bucket>(
     }
 
     if let Some(named_head) = head.as_ref() {
+        let paths = named_head.paths;
         let mut footers = futures::stream::iter(named_head.segments(from))
             .map(|(segment, epoch)| async move {
-                let key = layout::segment(cell, segment, epoch);
+                let key = paths.segment(cell, segment, epoch);
                 let footer =
-                    segment_footer((bucket, checkpoints.keys), cell, segment, epoch).await?;
+                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch), paths)
+                        .await?;
                 Ok::<_, Error>((key, footer))
             })
             .buffered(AT_ONCE);
@@ -2367,7 +2512,7 @@ async fn attempt_keys<B: Bucket>(
                 drop(footers);
                 return Err(moved(bucket, cell, head.as_ref()).await);
             };
-            replay_state.apply(&footer, len);
+            replay_state.apply(&footer, len, paths);
             touched.insert(key);
         }
     }
@@ -2392,28 +2537,42 @@ async fn attempt_keys<B: Bucket>(
 /// its head names, a pass keeps (its versions', the origins its references name): the keys of the
 /// objects holding the extents any of them names, read in one walk where they share a checkpoint,
 /// and what reading them read, as [`recover_at`] has each. [`Error::Lost`] if any is.
+///
+/// cladefs: of a record of 39, by `view`, the head the pass read trusted (doc-33), never one read
+/// anew, which may be a late state of a writer taken over since, its runs another taker's.
 pub(crate) async fn keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
     ats: &BTreeSet<u64>,
+    view: Option<&Head>,
 ) -> Result<(FxHashSet<String>, BTreeSet<String>), Error> {
     retry_recovery!(
-        |touched| attempt_keys_at(checkpoints, cell, ats, touched),
+        |touched| attempt_keys_at(checkpoints, cell, (ats, view), touched),
         format!("cell {cell} at {ats:x?}: what its recovery starts from keeps going")
     )
 }
 
 /// [`keys_at`]'s attempt: the checkpoint at each of `ats`, by its exact key, its tail alone; the
-/// rest walked from the newest checkpoint up to them ([`walk_keys`]).
+/// rest walked from the newest checkpoint up to them ([`walk_keys`]). By `view`, if given, walked
+/// past its newest state's end only for an origin there ([`crate::states::walked_to`]).
 async fn attempt_keys_at<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
-    ats: &BTreeSet<u64>,
+    (ats, view): (&BTreeSet<u64>, Option<&Head>),
     touched: &mut BTreeSet<String>,
 ) -> Result<FxHashSet<String>, Attempt> {
     let bucket = checkpoints.bucket;
     let mut named = FxHashSet::default();
-    let Some(head) = head::get(bucket, cell).await? else {
+    let head = match (view, ats.last()) {
+        (Some(view), Some(&last)) => {
+            let walked =
+                crate::states::walked_to(bucket, cell, view.clone(), last, checkpoints.keys);
+            Some(walked.await?)
+        }
+        (Some(view), None) => Some(view.clone()),
+        (None, _) => head::get(bucket, cell).await?,
+    };
+    let Some(head) = head else {
         return Err(Attempt::Failed(Error::Lost(layout::head(cell))));
     };
 
@@ -2425,7 +2584,7 @@ async fn attempt_keys_at<B: Bucket>(
                 at = base32_id::Short(at)
             ))));
         };
-        keys.push((at, layout::checkpoint(cell, at, epoch)));
+        keys.push((at, head.paths.checkpoint(cell, at, epoch)));
     }
     let mut reads = futures::stream::iter(keys)
         .map(|(at, key)| async move {
@@ -2448,7 +2607,7 @@ async fn attempt_keys_at<B: Bucket>(
     }
 
     let Some(&first) = unread.first() else { return Ok(named) };
-    let listed = checkpoints.list(cell, Some(first)).await?;
+    let listed = checkpoints.list(cell, head.paths, Some(first)).await?;
     // The states sharing their newest checkpoint up to them, in order: the newest only grows.
     let mut walks: Vec<(Option<&Meta>, Vec<u64>)> = Vec::new();
     for at in unread {
@@ -2534,8 +2693,11 @@ async fn walk_keys<B: Bucket>(
                 None => {}
                 Some(origin) if origin.parent == cell => return Err(own_origin(cell)),
                 Some(origin) => {
-                    let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
-                    match checkpoint_tail(bucket, &key, origin.parent).await? {
+                    let read = |key: String, _| async move {
+                        checkpoint_tail(bucket, &key, origin.parent).await
+                    };
+                    let (key, tail) = at_origin(bucket, origin, head.origin_paths, read).await?;
+                    match tail {
                         Some((tail, footer, cp_state)) if cp_state.through == Some(origin.at) => {
                             touched.insert(key.clone());
                             replay_state = State::of(cell, KeyReplay::new(cell, true));
@@ -2556,20 +2718,22 @@ async fn walk_keys<B: Bucket>(
         }
     }
 
+    let paths = head.paths;
     let mut footers =
         futures::stream::iter(head.segments(from).take_while(|&(segment, _)| segment <= last))
             .map(|(segment, epoch)| async move {
-                let key = layout::segment(cell, segment, epoch);
+                let key = paths.segment(cell, segment, epoch);
                 Ok::<_, Error>((
                     key,
-                    segment_footer((bucket, checkpoints.keys), cell, segment, epoch).await?,
+                    segment_footer((bucket, checkpoints.keys), cell, (segment, epoch), paths)
+                        .await?,
                 ))
             })
             .buffered(AT_ONCE);
 
     while let Some((key, footer)) = footers.try_next().await? {
         let Some((footer, len)) = footer else { return Err(Attempt::Restart) };
-        replay_state.apply(&footer, len);
+        replay_state.apply(&footer, len, paths);
         touched.insert(key);
         if ats_iter.next_if_eq(&footer.segment).is_some() {
             replay_state.extents.extend_named(named);
@@ -2598,6 +2762,8 @@ async fn walk_keys<B: Bucket>(
 mod tests {
     use super::*;
     use crate::batch::{Commit, SegmentBuilder};
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
     use crate::layout::{Continued, Segment};
     use crate::lifecycle;
@@ -2632,7 +2798,12 @@ mod tests {
         let replayed = decoded.as_ref().ok().map(|footer| {
             let footer = footer.clone();
             std::panic::catch_unwind(move || {
-                State::new(cell).apply_contents(footer.segment, footer.epoch, &footer.contents)
+                State::new(cell).apply_contents(
+                    footer.segment,
+                    footer.epoch,
+                    &footer.contents,
+                    crate::testing::paths(),
+                )
             })
             .is_err()
         });
@@ -2683,7 +2854,12 @@ mod tests {
                 assert_eq!(decoded.is_ok(), should_succeed, "seg={seg} seq={seq}: {decoded:?}");
                 if let Ok(decoded) = decoded {
                     let mut state = State::new(cell);
-                    state.apply_contents(decoded.segment, decoded.epoch, &decoded.contents);
+                    state.apply_contents(
+                        decoded.segment,
+                        decoded.epoch,
+                        &decoded.contents,
+                        crate::testing::paths(),
+                    );
                     let chain = layout::Chain::new(cell, 1, decoded.segment, 0);
                     assert!(chain.admit(&decoded).is_ok());
                 }
@@ -2692,7 +2868,7 @@ mod tests {
 
         // `segment_footer` refuses a segment whose run extends past its frame `data_len`.
         let bucket = crate::testing::Direct(SimBucket::new());
-        let key = layout::segment(cell, 0, 1);
+        let key = crate::testing::paths().segment(cell, 0, 1);
         let bad_oob = layout::Footer {
             cell,
             segment: 0,
@@ -2706,8 +2882,12 @@ mod tests {
             .encode(crate::testing::encrypting(cell));
         futures::executor::block_on(bucket.put(&key, bytes.into(), crate::bucket::PutMode::Create))
             .unwrap();
-        let res =
-            futures::executor::block_on(segment_footer((&bucket, &Ring::keyless()), cell, 0, 1));
+        let res = futures::executor::block_on(segment_footer(
+            (&bucket, &Ring::keyless()),
+            cell,
+            (0, 1),
+            crate::testing::paths(),
+        ));
         assert!(matches!(res, Err(Error::Corrupt(_))), "expected Corrupt for OOB run, got {res:?}");
     }
 
@@ -2723,7 +2903,7 @@ mod tests {
         // segment's key, 64 extents a segment, a string of its own.
         let extent = |sequence: u64| ExtentId::new(cell.id, sequence);
         let at = |sequence: u64, epoch: u64| Location {
-            key: Arc::from(crate::layout::segment(cell, sequence / 128 + 1, epoch)),
+            key: Arc::from(crate::testing::paths().segment(cell, sequence / 128 + 1, epoch)),
             offset: sequence % 128 * 4096,
             len: 4096,
         };
@@ -2780,7 +2960,7 @@ mod tests {
         let cell = test_cell(3);
         let mut base = State::new(cell);
         for seq in 0..2048u64 {
-            let key: Arc<str> = Arc::from(layout::segment(cell, seq, 1));
+            let key: Arc<str> = Arc::from(crate::testing::paths().segment(cell, seq, 1));
             base.extents.insert(
                 ExtentId::new(cell.id, seq),
                 Location { key: Arc::clone(&key), offset: 0, len: 4096 },
@@ -2801,14 +2981,14 @@ mod tests {
         let before = crate::heap::held();
         let kept_a = decoded.keep(
             "cp/a",
-            crate::checkpoint::decode(&enc_a).unwrap(),
+            crate::checkpoint::decode(&enc_a, crate::testing::paths()).unwrap(),
             cell,
             &no_keys,
             CachedAuth::Unauthenticated,
         );
         let kept_b = decoded.keep(
             "cp/b",
-            crate::checkpoint::decode(&enc_b).unwrap(),
+            crate::checkpoint::decode(&enc_b, crate::testing::paths()).unwrap(),
             cell,
             &no_keys,
             CachedAuth::Unauthenticated,
@@ -2834,7 +3014,7 @@ mod tests {
         let enc_fork = crate::checkpoint::encode(&fork, crate::testing::encrypting(fork_cell));
         let kept_fork = decoded.keep(
             "cp/fork",
-            crate::checkpoint::decode(&enc_fork).unwrap(),
+            crate::checkpoint::decode(&enc_fork, crate::testing::paths()).unwrap(),
             fork_cell,
             &no_keys,
             CachedAuth::Unauthenticated,
@@ -2845,7 +3025,7 @@ mod tests {
         let enc_c = crate::checkpoint::encode(&root_only_c, crate::testing::encrypting(cell));
         let kept_c = decoded.keep(
             "cp/c",
-            crate::checkpoint::decode(&enc_c).unwrap(),
+            crate::checkpoint::decode(&enc_c, crate::testing::paths()).unwrap(),
             cell,
             &no_keys,
             CachedAuth::Unauthenticated,
@@ -2872,7 +3052,7 @@ mod tests {
         let before2 = crate::heap::held();
         let kept_f = decoded2.keep(
             "cp/f",
-            crate::checkpoint::decode(&enc_fork).unwrap(),
+            crate::checkpoint::decode(&enc_fork, crate::testing::paths()).unwrap(),
             fork_cell,
             &no_keys,
             CachedAuth::Unauthenticated,
@@ -2880,13 +3060,15 @@ mod tests {
         let mut p1 = State::new(test_cell(5));
         p1.extents = base.extents.clone();
         for seq in 0..2048u64 {
-            p1.lengths.insert(Arc::from(layout::segment(test_cell(5), seq, 1)), 4096);
+            p1.lengths
+                .insert(Arc::from(crate::testing::paths().segment(test_cell(5), seq, 1)), 4096);
         }
         p1.through = Some(10);
         let mut p2 = State::new(test_cell(6));
         p2.extents = base.extents.clone();
         for seq in 0..2048u64 {
-            p2.lengths.insert(Arc::from(layout::segment(test_cell(6), seq, 1)), 4096);
+            p2.lengths
+                .insert(Arc::from(crate::testing::paths().segment(test_cell(6), seq, 1)), 4096);
         }
         p2.through = Some(11);
         let kept_p1 =
@@ -2931,7 +3113,7 @@ mod tests {
         for tag in tag..tag + count {
             let objects = SegmentBuilder::from(Commit { tag, ..Commit::default() })
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting());
+                .frame_as(writer.keys().encrypting(), writer.framing());
             let segment = writer.add_segment(objects).unwrap();
             bucket.served(writer.upload(segment)).0.unwrap();
             bucket.served(writer.acknowledge()).0.unwrap();
@@ -2955,7 +3137,7 @@ mod tests {
                 .map(|segment| {
                     format!(
                         "get {} last {}",
-                        layout::segment(test_cell(1), segment, 1),
+                        layout::Paths::FLAT.segment(test_cell(1), segment, 1),
                         object::TAIL
                     )
                 })
@@ -2967,7 +3149,7 @@ mod tests {
         assert_eq!((recovered.end(), recovered.state.last_commit), (5, Some(5)));
         assert_eq!(rounds, [head.clone(), tails(0..5)]);
         let keys: Vec<_> =
-            (0..5).map(|segment| layout::segment(test_cell(1), segment, 1)).collect();
+            (0..5).map(|segment| layout::Paths::FLAT.segment(test_cell(1), segment, 1)).collect();
         assert_eq!(recovered.touched.iter().cloned().collect::<Vec<_>>(), keys);
 
         committed(&bucket, &writer, 6, 2);
@@ -3003,9 +3185,14 @@ mod tests {
             (on.checkpoint(), on.end(), on.state.last_commit),
             (Some((segment, 1)), 4, Some(4))
         );
-        let checkpoint = vec![format!("get {}", layout::checkpoint(test_cell(1), segment, 1))];
+        let checkpoint =
+            vec![format!("get {}", layout::Paths::FLAT.checkpoint(test_cell(1), segment, 1))];
         let tail = |segment| {
-            format!("get {} last {}", layout::segment(test_cell(1), segment, 1), object::TAIL)
+            format!(
+                "get {} last {}",
+                layout::Paths::FLAT.segment(test_cell(1), segment, 1),
+                object::TAIL
+            )
         };
         assert_eq!(rounds, [checkpoint, vec![tail(3)]]);
     }
@@ -3062,7 +3249,7 @@ mod tests {
             let (ends, acked) = landed(&writer, ending).await;
             assert_eq!(acked, Some(ends));
             let at = |segment, offset| Location {
-                key: Arc::from(layout::segment(test_cell(1), segment, 1)),
+                key: Arc::from(crate::testing::paths().segment(test_cell(1), segment, 1)),
                 offset,
                 len: 4096,
             };
@@ -3109,8 +3296,9 @@ mod tests {
                 writer.acknowledge().await.unwrap();
                 segment
             };
-            let forked =
-                resize(1, 1 << 20).close(&mut parent.chain()).frame(parent.keys().encrypting());
+            let forked = resize(1, 1 << 20)
+                .close(&mut parent.chain())
+                .frame_as(parent.keys().encrypting(), parent.framing());
             let forked = Origin {
                 parent: test_cell(1),
                 at: landed(&parent, forked).await,
@@ -3119,7 +3307,7 @@ mod tests {
             crate::testing::forked_at(&*bucket, test_cell(2), forked).await;
             let pointed = SegmentBuilder::default()
                 .close(&mut parent.chain())
-                .frame(parent.keys().encrypting());
+                .frame_as(parent.keys().encrypting(), parent.framing());
             let pointed = Origin {
                 parent: test_cell(1),
                 at: landed(&parent, pointed).await,
@@ -3128,7 +3316,9 @@ mod tests {
             crate::testing::forked_at(&*bucket, test_cell(3), pointed).await;
             landed(
                 &parent,
-                resize(2, 2 << 20).close(&mut parent.chain()).frame(parent.keys().encrypting()),
+                resize(2, 2 << 20)
+                    .close(&mut parent.chain())
+                    .frame_as(parent.keys().encrypting(), parent.framing()),
             )
             .await;
             let capacity = async |cell, origin| {
@@ -3146,7 +3336,9 @@ mod tests {
             assert_eq!(child.state().capacity, Some(1 << 20));
             landed(
                 &child,
-                resize(3, 4 << 20).close(&mut child.chain()).frame(child.keys().encrypting()),
+                resize(3, 4 << 20)
+                    .close(&mut child.chain())
+                    .frame_as(child.keys().encrypting(), child.framing()),
             )
             .await;
             child.checkpoint().await.unwrap();
@@ -3169,7 +3361,11 @@ mod tests {
             let extents = vec![(extent, b"one".to_vec())];
             let batch = SegmentBuilder::from(Commit { tag: 1, extents, ..Commit::default() });
             let at = parent
-                .add_segment(batch.close(&mut parent.chain()).frame(parent.keys().encrypting()))
+                .add_segment(
+                    batch
+                        .close(&mut parent.chain())
+                        .frame_as(parent.keys().encrypting(), parent.framing()),
+                )
                 .unwrap();
             parent.upload(at).await.unwrap();
             parent.acknowledge().await.unwrap();
@@ -3187,7 +3383,11 @@ mod tests {
             assert_eq!(child.checkpoint().await, Ok(None));
             let commit = SegmentBuilder::from(Commit { tag: 2, ..Commit::default() });
             let segment = child
-                .add_segment(commit.close(&mut child.chain()).frame(child.keys().encrypting()))
+                .add_segment(
+                    commit
+                        .close(&mut child.chain())
+                        .frame_as(child.keys().encrypting(), child.framing()),
+                )
                 .unwrap();
             child.upload(segment).await.unwrap();
             child.acknowledge().await.unwrap();
@@ -3199,11 +3399,14 @@ mod tests {
 
             // The parent's checkpoint, at the key the fork's head names, as a bucket corrupting it.
             let parents = parent.checkpoint().await.unwrap().unwrap();
-            let object = bucket::get(&*bucket, &layout::checkpoint(test_cell(1), parents, 1))
-                .await
-                .unwrap()
-                .unwrap();
-            let key = layout::checkpoint(test_cell(2), segment, child.epoch());
+            let object = bucket::get(
+                &*bucket,
+                &crate::testing::paths().checkpoint(test_cell(1), parents, 1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let key = child.paths().checkpoint(test_cell(2), segment, child.epoch());
             let overwrite = crate::bucket::PutMode::Overwrite;
             crate::bucket::Bucket::put(&*bucket, &key, object.bytes.into(), overwrite)
                 .await
@@ -3362,7 +3565,7 @@ mod tests {
                 vec![(ext_aborted, b"aborted-ep1".to_vec())],
                 &mut chain1,
             )
-            .frame(w1.keys().encrypting());
+            .frame_as(w1.keys().encrypting(), w1.framing());
             let s0 = w1.add_segment(seg0_ep1).unwrap();
             let seg1_ep1 = SegmentBuilder::from(Commit {
                 tag: tag1,
@@ -3372,7 +3575,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain1)
-            .frame(w1.keys().encrypting());
+            .frame_as(w1.keys().encrypting(), w1.framing());
             let s1 = w1.add_segment(seg1_ep1).unwrap();
             assert_eq!((s0, s1), (0, 1));
             w1.upload(s0).await.unwrap();
@@ -3387,7 +3590,10 @@ mod tests {
                 Err(Error::Fenced)
             );
             assert!(
-                bucket::head(&*bucket, &layout::checkpoint(cell, 1, 1)).await.unwrap().is_some(),
+                bucket::head(&*bucket, &crate::testing::paths().checkpoint(cell, 1, 1))
+                    .await
+                    .unwrap()
+                    .is_some(),
                 "fenced attempt 1 left unacknowledged checkpoints/1.1 in the bucket"
             );
 
@@ -3403,7 +3609,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain2)
-            .frame(w2.keys().encrypting());
+            .frame_as(w2.keys().encrypting(), w2.framing());
             let s0_ep2 = w2.add_segment(seg0_ep2).unwrap();
             assert_eq!(s0_ep2, 0);
             w2.upload(s0_ep2).await.unwrap();
@@ -3424,7 +3630,7 @@ mod tests {
             });
             let seg1_ep2 = batch
                 .cut(NewVersion { id: 1, keep_last: None }, &mut chain2)
-                .frame(w2.keys().encrypting());
+                .frame_as(w2.keys().encrypting(), w2.framing());
             let s1_ep2 = w2.add_segment(seg1_ep2).unwrap();
             assert_eq!(s1_ep2, 1);
             w2.upload(s1_ep2).await.unwrap();
@@ -3469,7 +3675,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain)
-            .frame(writer.keys().encrypting());
+            .frame_as(writer.keys().encrypting(), writer.framing());
             let at = writer.add_segment(seg0).unwrap();
             writer.upload(at).await.unwrap();
             writer.acknowledge().await.unwrap();
@@ -3486,7 +3692,7 @@ mod tests {
             })
             .close(&mut forged_chain)
             .frame((&fake_dek, fake_key));
-            let seg_key = layout::segment(cell, at, writer.epoch());
+            let seg_key = writer.paths().segment(cell, at, writer.epoch());
             crate::bucket::Bucket::put(
                 &*bucket,
                 &seg_key,
@@ -3511,7 +3717,7 @@ mod tests {
                 res.is_err(),
                 "checkpoint_at must verify segment MACs before signing a checkpoint; \
                  instead it succeeded and laundered forged state into {}",
-                layout::checkpoint(cell, at, writer.epoch())
+                writer.paths().checkpoint(cell, at, writer.epoch())
             );
         });
     }
@@ -3536,13 +3742,13 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain)
-            .frame(writer.keys().encrypting());
+            .frame_as(writer.keys().encrypting(), writer.framing());
             let at = writer.add_segment(seg0).unwrap();
             writer.upload(at).await.unwrap();
             writer.acknowledge().await.unwrap();
             assert_eq!(writer.checkpoint().await.unwrap(), Some(at));
             let head = crate::head::get(&*setup, cell).await.unwrap().unwrap();
-            let cp_key = layout::checkpoint(cell, at, writer.epoch());
+            let cp_key = writer.paths().checkpoint(cell, at, writer.epoch());
 
             // Tamper the checkpoint in the bucket: valid CRC32C, wrong DEK (invalid MAC).
             let mut forged = State::new(cell);
@@ -3605,7 +3811,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain)
-            .frame(writer.keys().encrypting());
+            .frame_as(writer.keys().encrypting(), writer.framing());
             let at = writer.add_segment(seg0).unwrap();
             writer.upload(at).await.unwrap();
             writer.acknowledge().await.unwrap();
@@ -3625,7 +3831,7 @@ mod tests {
             })
             .close(&mut forged_chain)
             .frame((&attacker_dek, unheld_key));
-            let seg_key = layout::segment(cell, at, writer.epoch());
+            let seg_key = writer.paths().segment(cell, at, writer.epoch());
             crate::bucket::Bucket::put(
                 &*bucket,
                 &seg_key,
@@ -3661,7 +3867,7 @@ mod tests {
             let mut state = State::new(cell);
             state.through = Some(u64::MAX);
             let cp_bytes = crate::checkpoint::encode(&state, crate::testing::encrypting(cell));
-            let cp_key = layout::checkpoint(cell, u64::MAX, 1);
+            let cp_key = crate::testing::paths().checkpoint(cell, u64::MAX, 1);
             crate::bucket::Bucket::put(
                 &bucket,
                 &cp_key,
@@ -3684,7 +3890,7 @@ mod tests {
             .unwrap();
 
             let checkpoints = Checkpoints::new(&bucket, 1);
-            let res = recover_keys(&checkpoints, cell, None).await;
+            let res = recover_keys(&checkpoints, cell, None, None).await;
             assert!(
                 matches!(res, Err(Error::Corrupt(_))),
                 "recover_keys must reject an untrusted checkpoint with through == Some(u64::MAX) \
@@ -3726,12 +3932,13 @@ mod tests {
 
                 let checkpoints = Checkpoints::new(&bucket, 1);
                 let direct =
-                    state_of_origin(&checkpoints, self_origin, cell, &mut BTreeSet::new()).await;
+                    state_of_origin(&checkpoints, (self_origin, None), cell, &mut BTreeSet::new())
+                        .await;
                 assert!(
                     matches!(direct, Err(Attempt::Failed(Error::Corrupt(_)))),
                     "state_of_origin must reject self-origin without recursing"
                 );
-                let recovered = recover_keys(&checkpoints, cell, None).await;
+                let recovered = recover_keys(&checkpoints, cell, None, None).await;
                 assert!(
                     matches!(recovered, Err(Error::Corrupt(_))),
                     "recover_keys must reject self-origin head as Corrupt (got {:?})",
@@ -3759,7 +3966,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain)
-            .frame(writer.keys().encrypting());
+            .frame_as(writer.keys().encrypting(), writer.framing());
             let at = writer.add_segment(seg0).unwrap();
             writer.upload(at).await.unwrap();
             writer.acknowledge().await.unwrap();
@@ -3887,7 +4094,7 @@ mod tests {
             });
             let seg0 = batch
                 .cut(layout::NewVersion { id: version_id, keep_last: None }, &mut chain)
-                .frame(writer1.keys().encrypting());
+                .frame_as(writer1.keys().encrypting(), writer1.framing());
             let at = writer1.add_segment(seg0).unwrap();
             let v1_epoch = writer1.epoch();
             writer1.upload(at).await.unwrap();
@@ -3900,8 +4107,8 @@ mod tests {
             assert!(writer2.epoch() > v1_epoch);
             let ckpt_seg = writer2.checkpoint().await.unwrap();
             assert_eq!(ckpt_seg, Some(at));
-            let wrong_epoch_key = layout::checkpoint(parent, at, writer2.epoch());
-            let exact_epoch_key = layout::checkpoint(parent, at, v1_epoch);
+            let wrong_epoch_key = writer2.paths().checkpoint(parent, at, writer2.epoch());
+            let exact_epoch_key = crate::testing::paths().checkpoint(parent, at, v1_epoch);
             assert!(crate::bucket::head(&*bucket, &wrong_epoch_key).await.unwrap().is_some());
             assert!(crate::bucket::head(&*bucket, &exact_epoch_key).await.unwrap().is_none());
 
@@ -3972,7 +4179,7 @@ mod tests {
                 ..layout::Contents::default()
             },
         };
-        state.apply(&footer0, 8 * 1024 * 1024 + 4096);
+        state.apply(&footer0, 8 * 1024 * 1024 + 4096, crate::testing::paths());
 
         assert_eq!(
             state.extents.key_ids.len(),
@@ -4005,7 +4212,7 @@ mod tests {
                 ..layout::Contents::default()
             },
         };
-        state.apply(&footer1, 2 * 1024 * 1024);
+        state.apply(&footer1, 2 * 1024 * 1024, crate::testing::paths());
 
         // seg0's key must be reclaimed immediately once all 2,001 of its extents are freed
         // (review 437 #2767).
@@ -4034,7 +4241,7 @@ mod tests {
                     ..layout::Contents::default()
                 },
             };
-            state.apply(&seal_footer, 4096);
+            state.apply(&seal_footer, 4096, crate::testing::paths());
             let free_footer = layout::Footer {
                 cell,
                 segment: 3 + round * 2,
@@ -4046,7 +4253,7 @@ mod tests {
                     ..layout::Contents::default()
                 },
             };
-            state.apply(&free_footer, 4096);
+            state.apply(&free_footer, 4096, crate::testing::paths());
         }
         assert_eq!(
             state.extents.key_ids.len(),
@@ -4063,13 +4270,9 @@ mod tests {
         let shadowed = state.extents.into_named_and_shadowed(&mut named);
         assert!(!shadowed.is_empty());
         assert!(shadowed.contains(&ExtentId { cell: foreign.id, sequence: 7 }));
-        let expected_seg1 = layout::segment(cell, 1, 1);
-        let expected_own = extent_frame::segment::extent_key(
-            cell,
-            1,
-            1,
-            ExtentId { cell: cell.id, sequence: 9_999 },
-        );
+        let expected_seg1 = crate::testing::paths().segment(cell, 1, 1);
+        let expected_own =
+            crate::testing::paths().extent(cell, 1, 1, ExtentId { cell: cell.id, sequence: 9_999 });
         assert_eq!(
             named.len(),
             2,
@@ -4102,7 +4305,7 @@ mod tests {
                     ..layout::Contents::default()
                 },
             };
-            state.apply(&footer, 16 * 1024 * 1024);
+            state.apply(&footer, 16 * 1024 * 1024, crate::testing::paths());
         }
         assert_eq!(state.extents.own_local.len(), 500_000);
         assert!(state.extents.own_other.is_empty());

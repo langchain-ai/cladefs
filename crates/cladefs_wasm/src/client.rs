@@ -20,7 +20,7 @@ use bucket_cell::checkpoint;
 use bucket_cell::evidence::Unit;
 use bucket_cell::head::{self, Given, Taking};
 use bucket_cell::keys::{self, FIRST, Kek, wrap_dek};
-use bucket_cell::layout::{self, CellId, Head, Origin};
+use bucket_cell::layout::{self, CellId, Head, Keys as _, Origin};
 use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
 use extent_keys::Secret;
@@ -170,6 +170,39 @@ pub struct CladefsCell<B: Bucket + 'static, C: PartCache + 'static> {
     closed: AtomicBool,
 }
 
+/// cladefs: refuses, by name, to make or take `cell` where its bucket's storage gate is 6 or more,
+/// or its head, if it has one, is a taking record of format 39 (doc-33): a cell made there is of
+/// 39, and a take there writes a record of 39, converting a cell of 38. Its writer opens a claim
+/// with a state and acknowledges its commits by GETs of the record; this client writes no state and
+/// acknowledges by swaps of the head, which a record refuses (board 16378, until board 16391 writes
+/// layout 39 here). Checked before anything is made or taken, so that nothing is left half made.
+fn writes_layout(cell: CellId, storage: u32, head: Option<&Head>) -> Result<(), AnyError> {
+    if let Some(head) = head {
+        reads_layout(cell, head)?;
+    }
+    if storage >= layout::STORAGE_EPOCH_STATES {
+        return Err(layout_39(cell, format_args!("its bucket's storage gate {storage}")));
+    }
+    Ok(())
+}
+
+/// cladefs: refuses, by name, a cell whose head is a taking record of format 39 (doc-33), which
+/// this client neither writes nor reads trusted, as a fork of one of its versions must (doc-33,
+/// Readers; board 16391).
+fn reads_layout(cell: CellId, head: &Head) -> Result<(), AnyError> {
+    if head.of_states() {
+        return Err(layout_39(cell, "its head a taking record"));
+    }
+    Ok(())
+}
+
+fn layout_39(cell: CellId, why: impl std::fmt::Display) -> AnyError {
+    anyhow!(
+        "cell {cell} is of bucket layout 39 ({why}), which this browser client neither writes \
+         nor forks yet (doc-33, board 16391); open it on a host"
+    )
+}
+
 impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
     fn block_options() -> Options {
         Options { max_extent_blocks: BROWSER_MAX_EXTENT_BLOCKS }
@@ -203,6 +236,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         probe.kind = Some(kind);
         probe.encode_for_storage(storage_version).map_err(|e| anyhow!("{e}"))?;
 
+        writes_layout(cell, storage_version, None)?;
         let existing = head::get(&*bucket, cell).await.map_err(|e| anyhow!("{e}"))?;
         let prewrapped_keys = match existing {
             Some(ref head_val) => {
@@ -301,6 +335,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         mut prewrapped_keys: Option<Given>,
     ) -> Result<Self, AnyError> {
         let storage_version = bucket.storage_for(cell).await.map_err(|e| anyhow!("{e}"))?;
+        // Before the head's read, which of a record reads its states, refused to the browser.
+        writes_layout(cell, storage_version, None)?;
         let held = loop {
             let found = head::read(&*bucket, cell).await.map_err(|e| anyhow!("{e}"))?;
             let Some(head_val) = found.head().map_err(|e| anyhow!("{e}"))? else {
@@ -308,6 +344,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             };
             head::check_takeable(cell, &head_val, token, Some(kind), false)
                 .map_err(|e| anyhow!("{e}"))?;
+            writes_layout(cell, storage_version, Some(&head_val))?;
             // Reject heads with an active Linux fast WAL before unwrapping keys or taking
             // ownership — AND enforce the same check on every CAS retry inside `head::take` via
             // `taking.fast_wal_allowed` (review 514 #3253).
@@ -345,11 +382,16 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                          replay it on a Linux host before browser takeover"
                     ))
                 })),
+                // A claim of a record of 39 refused on every attempt, its retries included.
+                without_states: true,
                 ..Taking::default()
             };
             match head::take(&*bucket, cell, found, &taking).await {
                 Ok(held) => break held,
                 Err(Error::Raced) => continue,
+                Err(Error::Format { format, .. }) if format == layout::FORMAT.current => {
+                    return Err(layout_39(cell, "a claim of a record"));
+                }
                 Err(err) => return Err(anyhow!("{err}")),
             }
         };
@@ -401,6 +443,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let Some(head_val) = head::get(&*bucket, cell).await.map_err(|e| anyhow!("{e}"))? else {
             return Err(anyhow!(Error::NoCell));
         };
+        let paths = head_val.paths;
         // Enforce native cell lifecycle visibility checks BEFORE unwrapping keys (review 514
         // #3287).
         if head_val.deleted() {
@@ -438,7 +481,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 // Peek the version checkpoint's signing DEK generation before unwrapping KEKs so
                 // foreign shared-version readers never request newer post-share KEKs after a
                 // parent KEK rotation (review 522 #3336).
-                let ckpt_key = layout::checkpoint(cell, ver.at, ver.epoch);
+                let ckpt_key = head_val.paths.checkpoint(cell, ver.at, ver.epoch);
                 let existing_ckpt =
                     bucket::get(&*bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
                 let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
@@ -450,8 +493,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                     .await
                     .map_err(|e| anyhow!("{e}"))?;
                 let state = if let Some(obj) = existing_ckpt {
-                    let decoded = checkpoint::decode_under(&obj.bytes, &ring.of(cell.id))
-                        .map_err(|e| anyhow!("{e}"))?;
+                    let decoded =
+                        checkpoint::decode_under(&obj.bytes, &ring.of(cell.id), head_val.paths)
+                            .map_err(|e| anyhow!("{e}"))?;
                     ensure!(
                         decoded.through == Some(ver.at),
                         "version checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -488,7 +532,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             cell,
             state,
             ring,
-            storage_version,
+            (storage_version, paths),
             evidence_origin,
         ));
         let holder_dev = DeviceHolder::new(DeviceRef(Arc::clone(&device)));
@@ -519,6 +563,10 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             parent.id != child.id,
             "fork child {child} must have a distinct numeric cell ID from parent {parent}"
         );
+        // A child made of 39, its bucket's gate 6, refused before anything is read or written:
+        // a parent of 39, whose states the browser reads none of, is of a bucket gated so too.
+        let child_storage = bucket.storage_for(child).await.map_err(|e| anyhow!("{e}"))?;
+        writes_layout(child, child_storage, None)?;
         let Some(parent_head) = head::get(&**bucket, parent).await.map_err(|e| anyhow!("{e}"))?
         else {
             return Err(anyhow!(Error::NoCell));
@@ -535,6 +583,8 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         if parent_head.promoting.is_some() {
             bail!("parent cell {parent} is mid-promotion");
         }
+        // Nor a parent of format 39, whose versions a fork reads trusted (doc-33, Readers).
+        reads_layout(parent, &parent_head)?;
         let Some(ver) = parent_head.version(version_id).copied() else {
             return Err(anyhow!(Error::Lost(format!("version {} not found", Short(version_id)))));
         };
@@ -547,7 +597,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         // Read any existing checkpoint first so we can cap KEK unwraps to the version's signing
         // DEK generation (review 522 #3336) AND authenticate `through == Some(ver.at)` instead of
         // trusting HEAD presence alone (review 522 #3355).
-        let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
+        let ckpt_key = parent_head.paths.checkpoint(parent, ver.at, ver.epoch);
         let existing_ckpt = bucket::get(&**bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
         let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
             extent_frame::Frame::of(&obj.bytes).ok().map(|f| f.encryption.keyed().0.generation)
@@ -558,8 +608,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 .map_err(|e| anyhow!("{e}"))?;
 
         if let Some(existing) = existing_ckpt {
-            let decoded = checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
-                .map_err(|e| anyhow!("{e}"))?;
+            let decoded = checkpoint::decode_under(
+                &existing.bytes,
+                &parent_ring.of(parent.id),
+                parent_head.paths,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             ensure!(
                 decoded.through == Some(ver.at),
                 "existing parent checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -584,9 +638,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             {
                 Created::Created(_) => {}
                 Created::Exists(existing) => {
-                    let decoded =
-                        checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
-                            .map_err(|e| anyhow!("{e}"))?;
+                    let decoded = checkpoint::decode_under(
+                        &existing.bytes,
+                        &parent_ring.of(parent.id),
+                        parent_head.paths,
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
                     ensure!(
                         decoded.through == Some(ver.at),
                         "existing parent checkpoint {ckpt_key} has mismatched through {:?}",

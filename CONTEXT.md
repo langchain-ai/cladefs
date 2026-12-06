@@ -364,7 +364,7 @@ A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what m
 _Avoid_: head (for the object alone, from 39 on), lease
 
 **State** (of an epoch):
-What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions, versions dropped and fast WAL (`layout::EpochState`, `<C>state/<epoch>.<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
+What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions, versions dropped and fast WAL (`layout::EpochState`, `<C>e/<epoch>/state/<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
 _Avoid_: snapshot, checkpoint (recovery's)
 
 **Zonal made record**:
@@ -374,6 +374,9 @@ _Avoid_: made marker, zonal head
 **Stream key**:
 The 32 random bytes K a host draws for each `(host_incarnation, stream_epoch)` of its shared fast WAL stream (`fast wal` v3, doc-33), every record of the stream MAC'd under a key derived from it; each cell on the stream names it wrapped under its own DEK (`SharedWal::key`), so that the cell's taker unwraps it.
 _Avoid_: stream secret, WAL key
+**Epoch path**:
+`<C>e/<E>/`, where a cell's objects of an epoch at or past its taking record's **paths from** live: its segments, checkpoints, extents stored on their own, states and fast WAL (`layout::Paths`, doc-33 Keys), so that a bucket of such cells lists only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. An epoch before it keeps format 38's flat keys (`layout::flat`). **Paths from** is 1 for a cell made of 39, and the epoch of the take that converted a cell of 38; a child's record names its origin's (**origin paths**), so that its recovery reads nothing of its parent's but the version's checkpoint.
+_Avoid_: directory (for an epoch path), folder
 
 **Writer**:
 The one holder of a cell's head, which alone commits to it and makes and drops its versions.

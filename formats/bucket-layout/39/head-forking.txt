@@ -26,4 +26,8 @@ Record {
     promoting: None,
     opened: None,
     legacy: None,
+    paths_from: 1,
+    origin_paths_from: Some(
+        1,
+    ),
 }

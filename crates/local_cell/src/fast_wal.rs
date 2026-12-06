@@ -37,7 +37,9 @@ use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::bucket::{self, Appended, Bucket};
 use bucket_cell::fetch::Priority;
 use bucket_cell::keys::Ring;
-use bucket_cell::layout::{self, ActiveWal, CellId, FastWal, Kind, NewVersion, epoch_of};
+use bucket_cell::layout::{
+    self, ActiveWal, CellId, FastWal, Keys as _, Kind, NewVersion, epoch_of,
+};
 use bucket_cell::{Bytes, Writer, rules};
 use event_listener::Event;
 use extent_keys::{Aead, Salt};
@@ -1416,7 +1418,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         let mut large_uploads = Vec::new();
         for commit in &mut commits {
             for large in &mut commit.large_extents {
-                let key = layout::extent(
+                let key = self.cold_writer.paths().extent(
                     self.cell,
                     self.epoch,
                     large.bucket_segment,
@@ -1540,7 +1542,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         last_epoch: u64,
     ) -> Result<bool, Failure> {
         let open = self.open.as_mut().expect("open segment");
-        let key = self.cold_writer.wal_keys().key(self.cell, self.epoch, open.segment);
+        let key = self.cold_writer.paths().wal(self.cell, self.epoch, open.segment);
         let mut transient_failures = 0u32;
         // Refusals in a row at the segment's end, unchanged and unfenced: a write in progress.
         let mut in_progress = 0u32;
@@ -1747,7 +1749,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             if !reclaimable(max_epoch, acked) {
                 break;
             }
-            let key = self.cold_writer.wal_keys().key(self.cell, self.epoch, seg);
+            let key = self.cold_writer.paths().wal(self.cell, self.epoch, seg);
             let tombstone = match wire::encode_tombstone(
                 self.cell,
                 self.epoch,
@@ -2061,7 +2063,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     loop {
         let key = match old_active.shared {
             Some(shared) => layout::shared_wal(shared.host_incarnation, shared.stream_epoch, seg),
-            None => forms[form].key(cell, old_epoch, seg),
+            None => writer.paths().wal(cell, old_epoch, seg),
         };
         // Check object existence and size BEFORE downloading so an oversized object cannot
         // exhaust daemon memory (Hotbed review 118), bound the download to the observed `meta.size`
@@ -2357,8 +2359,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 .sum::<usize>()
                 .saturating_add(256);
             if !builder.is_empty() && builder_bytes + inline_bytes > RECOVERY_SEGMENT_BYTES {
-                let objects =
-                    builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
+                let objects = builder.close(&mut chain).frame_as(&encrypting, writer.framing());
                 let seg_num = writer.add_segment(objects)?;
                 writer.upload(seg_num).await?;
                 last_uploaded_seg = Some(seg_num);
@@ -2372,7 +2373,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
             let mut own_preframed = Vec::with_capacity(commit.large_refs.len());
             for lr in &commit.large_refs {
                 let extent = ExtentId::new(cell.id, lr.sequence);
-                let old_key = layout::extent(cell, old_epoch, lr.bucket_segment, extent);
+                let old_key = writer.paths().extent(cell, old_epoch, lr.bucket_segment, extent);
                 let meta = bucket::head(&**cold_bucket, &old_key).await?.ok_or_else(|| {
                     bucket_cell::Error::Lost(format!(
                         "fast WAL large extent {old_key} missing during recovery"
@@ -2416,7 +2417,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 // Stream directly to `new_epoch`'s cold own-extent key under `writer.budget()`,
                 // leaving 0 bytes buffered in `own_preframed` (`writer.upload` skips keys already
                 // recorded in `preuploaded_own`).
-                let new_key = layout::extent(cell, new_epoch, target_seg, extent);
+                let new_key = writer.paths().extent(cell, new_epoch, target_seg, extent);
                 writer.put_large_extent(&new_key, frame_bytes).await?;
                 own_preframed.push((lr.sequence, lr.logical_len, Vec::new()));
             }
@@ -2437,7 +2438,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
             if !versions.is_empty() {
                 let objects = builder
                     .close_with_versions(&mut chain, versions)
-                    .frame_as(&encrypting, writer.bucket_format());
+                    .frame_as(&encrypting, writer.framing());
                 let seg_num = writer.add_segment(objects)?;
                 writer.upload(seg_num).await?;
                 last_uploaded_seg = Some(seg_num);
@@ -2458,7 +2459,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     }
 
     if !builder.is_empty() {
-        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
+        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.framing());
         let seg_num = writer.add_segment(objects)?;
         writer.upload(seg_num).await?;
         last_uploaded_seg = Some(seg_num);
@@ -2534,6 +2535,8 @@ pub async fn sweep_superseded<F: Bucket>(
 mod tests {
     use super::*;
     use bucket_cell::layout::Fsync;
+    #[allow(unused_imports)]
+    use bucket_cell::layout::Keys as _;
     use bucket_cell::lifecycle;
     use bucket_cell::object_bucket::ObjectBucket;
     use object_store::memory::InMemory;
@@ -2701,8 +2704,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // Note: max_writer_appends = 1 rolled seg 0 -> seg 1 before commit 2!
-            assert!(fast.head(&w1.wal_keys().key(cell, w1.epoch(), 0)).await.is_ok());
-            assert!(fast.head(&w1.wal_keys().key(cell, w1.epoch(), 1)).await.is_ok());
+            assert!(fast.head(&w1.paths().wal(cell, w1.epoch(), 0)).await.is_ok());
+            assert!(fast.head(&w1.paths().wal(cell, w1.epoch(), 1)).await.is_ok());
 
             // Simulate writer 1 crash without cold upload: cold bucket head still has end == 0.
             sink.stop();
@@ -2743,7 +2746,7 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(swept, 2);
-            let tomb = fast.get(&w1.wal_keys().key(cell, w1.epoch(), 1)).await.unwrap();
+            let tomb = fast.get(&w1.paths().wal(cell, w1.epoch(), 1)).await.unwrap();
             assert_eq!(tomb.bytes.len(), TOMBSTONE_LEN);
             assert_eq!(
                 wire::decode_tombstone(&tomb.bytes, cell, w1.epoch(), 1, w2.keys()).unwrap(),
@@ -2751,13 +2754,13 @@ mod tests {
             );
             // Delayed zombie append at offset 0 or offset >= HEADER_LEN is rejected forever!
             assert_eq!(
-                fast.append(&w1.wal_keys().key(cell, w1.epoch(), 1), 0, Bytes::from_static(b"z"))
+                fast.append(&w1.paths().wal(cell, w1.epoch(), 1), 0, Bytes::from_static(b"z"))
                     .await,
                 Err(bucket::Error::Precondition)
             );
             assert_eq!(
                 fast.append(
-                    &w1.wal_keys().key(cell, w1.epoch(), 1),
+                    &w1.paths().wal(cell, w1.epoch(), 1),
                     HEADER_LEN as u64,
                     Bytes::from_static(b"z"),
                 )
@@ -2822,7 +2825,7 @@ mod tests {
                 };
                 // Writer 1's create of segment 0, which lands: its bytes, tried again later.
                 assert!(writer.append_record(&batch(1), 1).await.unwrap());
-                let key = w1.wal_keys().key(cell, w1.epoch(), 0);
+                let key = w1.paths().wal(cell, w1.epoch(), 0);
                 let create = fast.get(&key).await.unwrap().bytes;
 
                 // Writer 2 takes the cell, fences and recovers segment 0, and sweeps it.
@@ -3717,9 +3720,7 @@ mod tests {
             .unwrap();
             let mut obj = hdr_bytes.to_vec();
             obj.extend_from_slice(&r0);
-            fast.append(&w1.wal_keys().key(cell, w1.epoch(), 0), 0, Bytes::from(obj))
-                .await
-                .unwrap();
+            fast.append(&w1.paths().wal(cell, w1.epoch(), 0), 0, Bytes::from(obj)).await.unwrap();
 
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let target = Some(FastWal {
@@ -3760,7 +3761,7 @@ mod tests {
                 tokio_clock(),
             );
             let seg = OpenSegment::new(cell, w1.epoch(), 0, w1.keys()).unwrap();
-            let key = w1.wal_keys().key(cell, w1.epoch(), 0);
+            let key = w1.paths().wal(cell, w1.epoch(), 0);
 
             // Simulate batch A (seq=0) timing out locally while landing late on the fast bucket:
             // the writer advanced next_record_seq to 1 before sealing A, then dropped A after cold
@@ -4026,7 +4027,7 @@ mod tests {
             }]);
             let landed = writer.append_record(&record, 1).await;
             assert!(matches!(landed, Ok(true)), "{landed:?}");
-            let key = w1.wal_keys().key(cell, w1.epoch(), 0);
+            let key = w1.paths().wal(cell, w1.epoch(), 0);
             let obj = inner.get(&key).await.unwrap();
             let (_, _, recs) =
                 wire::decode_segment(&obj.bytes, cell, w1.epoch(), 0, w1.keys()).unwrap();
@@ -4067,7 +4068,7 @@ mod tests {
             );
 
             // 1. Pre-upload rejects the damaged frame before creating it in the cold bucket.
-            let old_key = layout::extent(cell, w1.epoch(), 0, extent);
+            let old_key = w1.paths().extent(cell, w1.epoch(), 0, extent);
             let err = w1.put_large_extent(&old_key, damaged.clone()).await.unwrap_err();
             assert!(matches!(err, bucket_cell::Error::Corrupt(_)), "expected Corrupt, got {err:?}");
             assert!(bucket::get(&*cold, &old_key).await.unwrap().is_none());
@@ -4107,7 +4108,7 @@ mod tests {
             .unwrap();
             let mut seg_bytes = hdr_bytes.to_vec();
             seg_bytes.extend_from_slice(&rec);
-            fast.append(&w1.wal_keys().key(cell, w1.epoch(), 0), 0, Bytes::from(seg_bytes))
+            fast.append(&w1.paths().wal(cell, w1.epoch(), 0), 0, Bytes::from(seg_bytes))
                 .await
                 .unwrap();
 
@@ -4158,7 +4159,7 @@ mod tests {
                     shared: None,
                 }),
             });
-            let wal_key = w1.wal_keys().key(cell, w1.epoch(), 0);
+            let wal_key = w1.paths().wal(cell, w1.epoch(), 0);
 
             // 1. Forged 36-byte tombstone (bad MAC).
             let forged = vec![0xaa; TOMBSTONE_LEN];
@@ -4237,7 +4238,7 @@ mod tests {
                     shared: None,
                 }),
             });
-            let wal_key = w1.wal_keys().key(cell, w1.epoch(), 0);
+            let wal_key = w1.paths().wal(cell, w1.epoch(), 0);
 
             // 1. Newer opener `w3` wrote `EmptyFence { by_epoch: w3.epoch() }` -> `w2` is Fenced.
             let newer_empty = wire::encode_tombstone(
@@ -5134,7 +5135,7 @@ mod tests {
                 "recovery must emit 3 segments covering rollover, version-cut, and final flush (#1327)"
             );
             for seg_num in 0..head.end {
-                let seg_key = layout::segment(cell, seg_num, w2.epoch());
+                let seg_key = w2.paths().segment(cell, seg_num, w2.epoch());
                 let seg_obj = bucket::get(&*cold, &seg_key).await.unwrap().unwrap();
                 let footer_raw =
                     extent_frame::footer(&seg_obj.bytes, &w2.keys().of(cell.id)).unwrap();
@@ -5252,7 +5253,7 @@ mod tests {
                 &[0x11u8; 4096],
                 w_blocker.keys().try_encrypting().unwrap(),
             );
-            let blocker_key = layout::extent(blocker_cell, w_blocker.epoch(), 0, blocker_ext);
+            let blocker_key = w_blocker.paths().extent(blocker_cell, w_blocker.epoch(), 0, blocker_ext);
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let release_rx = std::sync::Mutex::new(release_rx);
@@ -5298,7 +5299,7 @@ mod tests {
             .expect("fast WAL commit should become durable once upload budget frees up");
 
             assert_eq!(reads.load(Ordering::Acquire), 1, "deferred extent should be read once");
-            let own_key = layout::extent(cell, w1.epoch(), 0, extent);
+            let own_key = w1.paths().extent(cell, w1.epoch(), 0, extent);
             assert!(bucket::head(&*cold, &own_key).await.unwrap().is_some());
 
             sink.stop();
@@ -5336,7 +5337,7 @@ mod tests {
                 capacity: None,
                 next_sequence: seq0 + 1,
             });
-            let objects = builder.close(&mut chain).frame_as(&encrypting, w1.bucket_format());
+            let objects = builder.close(&mut chain).frame_as(&encrypting, w1.framing());
             let seg0 = w1.add_segment(objects).unwrap();
             assert_eq!(seg0, 0);
             w1.upload(seg0).await.unwrap();
@@ -5346,7 +5347,7 @@ mod tests {
             // removed from `preuploaded_own`, matching the window where `LocalCell` unlinks the
             // local own-extent file. A late deferred Fast WAL upload for segment 0 must skip
             // calling `body.read()` altogether instead of hitting `ENOENT` and poisoning `w1`.
-            let own_key0 = layout::extent(cell, w1.epoch(), seg0, ext0);
+            let own_key0 = w1.paths().extent(cell, w1.epoch(), seg0, ext0);
             let reads0 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let reads0_body = reads0.clone();
             let unlinked_body = bucket_cell::writer::Body::new(8192, move || {
@@ -5366,7 +5367,7 @@ mod tests {
             let seq1 = seq0 + 1;
             let ext1 = ExtentId::new(cell.id, seq1);
             let framed1 = layout::own_extent(ext1, &[0x77u8; 8192], encrypting);
-            let own_key1 = layout::extent(cell, w1.epoch(), seg0 + 1, ext1);
+            let own_key1 = w1.paths().extent(cell, w1.epoch(), seg0 + 1, ext1);
             let reads1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let reads1_body = reads1.clone();
             let framed1_body = framed1.clone();
@@ -5394,7 +5395,7 @@ mod tests {
             lifecycle::create(&*cold, cell, 0).await.unwrap();
             let _w1 = Writer::open(cold.clone(), cell, 10, 0).await.unwrap();
             let w2 = Writer::open(cold.clone(), cell, 20, 0).await.unwrap();
-            let superseded = layout::wal(cell, 1, 0);
+            let superseded = bucket_cell::testing::paths().wal(cell, 1, 0);
             let body = Bytes::from(vec![7u8; 4 * TOMBSTONE_LEN]);
             fast.put(&superseded, body, bucket::PutMode::Create).await.unwrap();
             // A later claim, its taker yet to open: a take mid-way.

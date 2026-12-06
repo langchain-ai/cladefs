@@ -263,13 +263,14 @@ impl Unframed {
     /// the bucket's storage-gated format, board 15048).
     #[cfg(any(test, feature = "testing"))]
     pub fn frame(self, encrypting: impl layout::KeyArg) -> Objects {
-        self.frame_as(encrypting, layout::FORMAT.current)
+        self.frame_as(encrypting, layout::Framing::current())
     }
 
-    /// Like [`Unframed::frame`], tagging segment and own-extent footers with bucket layout version
-    /// `format` (doc-28, board 15048) and moving the unframed buffer without cloning it.
-    pub fn frame_as(self, encrypting: impl layout::KeyArg, format: u32) -> Objects {
-        self.data.into_frame_as(self.footer, encrypting.as_key(), format)
+    /// Like [`Unframed::frame`], tagging segment and own-extent footers with the bucket layout
+    /// version `framing` says (doc-28, board 15048), its extents stored on their own at its paths'
+    /// keys (doc-33), and moving the unframed buffer without cloning it.
+    pub fn frame_as(self, encrypting: impl layout::KeyArg, framing: layout::Framing) -> Objects {
+        self.data.into_frame_as(self.footer, encrypting.as_key(), framing)
     }
 }
 
@@ -296,19 +297,19 @@ impl Data {
     /// [`Data::frame_as`] with the bucket's storage-gated format, board 15048).
     #[cfg(any(test, feature = "testing"))]
     pub fn frame(&self, footer: &Footer, encrypting: impl layout::KeyArg) -> Objects {
-        self.frame_as(footer, encrypting, layout::FORMAT.current)
+        self.frame_as(footer, encrypting, layout::Framing::current())
     }
 
-    /// Like [`Data::frame`], tagging segment and own-extent footers with bucket layout version
-    /// `format` (doc-28, board 15048).
+    /// Like [`Data::frame`], tagging segment and own-extent footers with the bucket layout version
+    /// `framing` says (doc-28, board 15048), its extents stored on their own at its paths' keys.
     pub fn frame_as(
         &self,
         footer: &Footer,
         encrypting: impl layout::KeyArg,
-        format: u32,
+        framing: layout::Framing,
     ) -> Objects {
-        let encrypting = encrypting.as_key();
-        let own = (footer.own())
+        let (encrypting, format) = (encrypting.as_key(), framing.format);
+        let own = (footer.own(framing.paths))
             .map(|(extent, location)| {
                 let framed = match self.own_preframed.get(&extent.sequence) {
                     Some(framed) => framed.clone(),
@@ -336,10 +337,10 @@ impl Data {
         mut self,
         footer: Footer,
         encrypting: impl layout::KeyArg,
-        format: u32,
+        framing: layout::Framing,
     ) -> Objects {
-        let encrypting = encrypting.as_key();
-        let own = (footer.own())
+        let (encrypting, format) = (encrypting.as_key(), framing.format);
+        let own = (footer.own(framing.paths))
             .map(|(extent, location)| {
                 let framed = match self.own_preframed.remove(&extent.sequence) {
                     Some(framed) => framed,
@@ -362,6 +363,8 @@ impl Data {
 mod tests {
     use super::*;
     use crate::layout::Footer;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
 
     /// The next sequence number the footer of `commit`'s segment, closed on `chain`, names.
@@ -423,9 +426,9 @@ mod tests {
         assert_eq!((footer.segment, footer.epoch), (0, 2));
         assert_eq!(footer.contents.commits, [7, 8, 9]);
         assert_eq!(footer.contents.extents, [(small, 0, 5)]);
-        let key = layout::extent(layout::TEST_CELL, 2, footer.segment, large);
+        let key = crate::testing::paths().extent(layout::TEST_CELL, 2, footer.segment, large);
         assert_eq!(
-            footer.own().collect::<Vec<_>>(),
+            footer.own(crate::testing::paths()).collect::<Vec<_>>(),
             [(large, layout::Location { key: key.as_str().into(), offset: 0, len: 5 })]
         );
         let contents = footer.contents;
@@ -465,9 +468,9 @@ mod tests {
         let objects = batch.close(&mut chain).frame(crate::testing::encrypting(test_cell(1)));
         let footer = objects.footer;
         assert_eq!(footer.contents.extents, [(kept, 5, 4)]);
-        let key = layout::extent(layout::TEST_CELL, 2, 0, other);
+        let key = crate::testing::paths().extent(layout::TEST_CELL, 2, 0, other);
         assert_eq!(
-            footer.own().collect::<Vec<_>>(),
+            footer.own(crate::testing::paths()).collect::<Vec<_>>(),
             [(other, layout::Location { key: key.as_str().into(), offset: 0, len: 5 })]
         );
         assert_eq!(footer.contents.frees, [small, large, inherited]);

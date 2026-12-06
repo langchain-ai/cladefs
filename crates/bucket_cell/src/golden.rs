@@ -14,8 +14,8 @@ use crate::identity::{self, Details, Entry, Identity, Registry};
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{
     self, ActiveWal, CellId, Configuration, Contents, Continued, EpochState, FORMAT, FastWal,
-    Footer, Fsync, Head, Kind, Location, Member, Mirror, NewVersion, Origin, Record, Reference,
-    Replication, Retired, Version, Wish,
+    Footer, Fsync, Head, Keys as _, Kind, Location, Member, Mirror, NewVersion, Origin, Paths,
+    Record, Reference, Replication, Retired, Version, Wish,
 };
 use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
@@ -436,10 +436,17 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
     }
 }
 
-/// A record of 39 a claim converted a 38 head into: its progress kept whole as its legacy.
+/// A record of 39 a claim converted a 38 head into: its progress kept whole as its legacy, its
+/// epochs from the claim's under their own paths (doc-33, Keys).
 fn head_legacy() -> Head {
     let head = head_root();
-    Head { epoch: 5, holder: 0x9a, legacy: Some(EpochState::of(&head, 4, 0)), ..head }
+    let legacy = Some(EpochState::of(&head, 4, 0));
+    Head { epoch: 5, holder: 0x9a, legacy, paths: Paths { from: 5 }, ..head }
+}
+
+/// The record of `head`, a cell made of 39: every epoch's objects under its own path.
+fn record(head: Head) -> Vec<u8> {
+    Record::of(&Head { paths: Paths::NEW, origin_paths: Some(Paths::NEW), ..head }).encode()
 }
 
 fn head_disk() -> Head {
@@ -546,12 +553,15 @@ fn checkpoint_table_footer() -> TableFooter {
         commit: layout::tag(4, 13),
         runs: vec![(
             ExtentId::new(CELL.id, 14),
-            Location { key: layout::segment(CELL, 9, 4).into(), offset: 4096, len: 8192 },
+            Location { key: layout::flat::segment(CELL, 9, 4).into(), offset: 4096, len: 8192 },
         )],
     });
     TableFooter {
         rest: layout::encode_versioned(&state),
-        keys: vec![layout::segment(CELL, 8, 4).into(), layout::segment(CELL, 9, 4).into()],
+        keys: vec![
+            layout::flat::segment(CELL, 8, 4).into(),
+            layout::flat::segment(CELL, 9, 4).into(),
+        ],
         blocks: vec![Block {
             first: ExtentId::new(CELL.id, 5),
             offset: 0,
@@ -581,9 +591,9 @@ fn evidence_units() -> Vec<Unit> {
 /// grammar including base-32 bucket numbers (doc-28, board 10038).
 fn grammar_keys() -> Vec<String> {
     vec![
-        layout::segment(CELL, 7, 2),
-        layout::extent(CELL, 2, 4, ExtentId::new(CELL.id, 9)),
-        layout::checkpoint(CELL, 7, 2),
+        layout::flat::segment(CELL, 7, 2),
+        layout::flat::extent(CELL, 2, 4, ExtentId::new(CELL.id, 9)),
+        layout::flat::checkpoint(CELL, 7, 2),
         layout::head(CELL),
         layout::objectid_block(0x2a),
         layout::IDENTITY.to_owned(),
@@ -602,10 +612,14 @@ fn grammar_keys() -> Vec<String> {
         layout::ephemeral_index(0x2a, CELL, 7, CHILD),
         layout::decommissioned(0x1234, 0x2a),
         evidence_key(),
-        layout::wal(CELL, 2, 7),
+        layout::flat::wal(CELL, 2, 7),
         layout::state(CELL, 4, 2),
         layout::made(CELL),
-        layout::epoch_wal(CELL, 2, 7),
+        // cladefs: an epoch's objects under its own path (doc-33, Keys).
+        Paths::NEW.segment(CELL, 7, 2),
+        Paths::NEW.extent(CELL, 2, 4, ExtentId::new(CELL.id, 9)),
+        Paths::NEW.checkpoint(CELL, 7, 2),
+        Paths::NEW.wal(CELL, 2, 7),
         "unknown/key".to_owned(),
     ]
 }
@@ -615,11 +629,11 @@ impl formats::golden::Family for BucketLayout {
 
     fn write() -> Vec<(&'static str, Vec<u8>)> {
         vec![
-            ("head-root", Record::of(&Head { opened: Some(1), ..head_root() }).encode()),
-            ("head-forking", Record::of(&head_forking()).encode()),
-            ("head-clone", Record::of(&head_clone()).encode()),
-            ("head-promoting", Record::of(&head_promoting()).encode()),
-            ("head-disk", Record::of(&Head { opened: Some(1), ..head_disk() }).encode()),
+            ("head-root", record(Head { opened: Some(1), ..head_root() })),
+            ("head-forking", record(head_forking())),
+            ("head-clone", record(head_clone())),
+            ("head-promoting", record(head_promoting())),
+            ("head-disk", record(Head { opened: Some(1), ..head_disk() })),
             ("head-legacy", Record::of(&head_legacy()).encode()),
             ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),

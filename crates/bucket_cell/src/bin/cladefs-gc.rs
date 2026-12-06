@@ -127,6 +127,8 @@ use bucket_cell::gc_metrics::{self, Shared, SweepReport};
 use bucket_cell::layout;
 use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
+#[allow(unused_imports)]
+use bucket_cell::layout::Keys as _;
 use bucket_cell::object_bucket::{Request, RoutedBucket, probe};
 use bucket_cell::passed::{self, Sum, Usage};
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};
@@ -416,7 +418,7 @@ async fn say_cells(
         if held.contains(&cell) || foreign_bucket(own_num, cell).is_some() {
             continue;
         }
-        let found = bucket_cell::head::live(bucket, cell).await;
+        let found = bucket_cell::head::live_record(bucket, cell).await;
         if let Some(record) = found.map_err(|err| format!("cell {cell}: {err}"))? {
             write!(out, "{}", listed(cell, &record)).map_err(|err| err.to_string())?;
         }
@@ -1022,12 +1024,16 @@ fn did(report: &Report) -> String {
 /// What a sweep says of `swept`: what its passes did, and the requests it made; then how long it
 /// took, and its slowest passes.
 fn swept_lines(swept: &Swept) -> (String, String) {
-    let Swept { visited, held, swept: since, failed, report, requests, slowest, took, .. } = swept;
+    let Swept {
+        visited, held, swept: since, reread, failed, report, requests, slowest, took, ..
+    } = swept;
     let did = did(report);
     let did = format!(
-        "cladefs-gc: {did}, over {visited} cells ({} unchanged), {held} held by other passes, \
-         {since} swept by them since, {failed} failed; requests: {}",
+        "cladefs-gc: {did}, over {visited} cells ({} unchanged, {} mid-take), {held} held by other \
+         passes, {since} swept by them since, {reread} changing as read, {failed} failed; \
+         requests: {}",
         report.skipped,
+        report.taking,
         requests_text(requests)
     );
     let slowest: Vec<String> = (slowest.iter())
@@ -1131,6 +1137,8 @@ fn metrics(
         ("failed", swept.failed),
         ("held", swept.held),
         ("swept", swept.swept),
+        ("taking", swept.report.taking),
+        ("reread", swept.reread),
     ];
     let labelled = |label: &str, samples: &[(&str, String)]| -> Vec<(String, String)> {
         (samples.iter())
@@ -1812,6 +1820,8 @@ cladefs_gc_sweep_cells{outcome=\"skipped\"} 0
 cladefs_gc_sweep_cells{outcome=\"failed\"} 1
 cladefs_gc_sweep_cells{outcome=\"held\"} 1
 cladefs_gc_sweep_cells{outcome=\"swept\"} 0
+cladefs_gc_sweep_cells{outcome=\"taking\"} 0
+cladefs_gc_sweep_cells{outcome=\"reread\"} 0
 # HELP cladefs_gc_sweep_stopped Why its last sweep stopped before it went over every cell, if it did: 1 for the reason.
 # TYPE cladefs_gc_sweep_stopped gauge
 cladefs_gc_sweep_stopped{reason=\"unlisted\"} 0
@@ -2150,12 +2160,12 @@ allowed_buckets = ["memory:///gc-fast-az2", "memory:///gc-fast-az1"]
             let cell = CellId { tenant: 1, id: 144620 };
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             lifecycle::delete(&*cold, cell, 2, 1).await.unwrap();
-            let wal_key = layout::wal(cell, 1, 0);
+            let wal_key = bucket_cell::testing::paths().wal(cell, 1, 0);
             fast.put(&wal_key, vec![0xAA; 72].into(), bucket::PutMode::Create).await.unwrap();
 
             // Zombie WAL object whose cold cell already has no head.
             let gone = CellId { tenant: 1, id: 144621 };
-            let zombie_key = layout::wal(gone, 1, 0);
+            let zombie_key = bucket_cell::testing::paths().wal(gone, 1, 0);
             fast.put(&zombie_key, vec![0xBB; 48].into(), bucket::PutMode::Create).await.unwrap();
 
             let fast_buckets = vec![("memory:///gc-fast-az1".to_owned(), fast.clone())];

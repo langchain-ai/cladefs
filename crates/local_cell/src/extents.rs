@@ -69,8 +69,8 @@ pub(crate) struct Extents {
 /// in any more, once counted, is forgotten: its key is written once, and no extent goes back
 /// into it.
 pub(crate) struct Density {
-    /// The prefix of the keys of the cell's own segments (`bucket_cell::layout::segments`).
-    prefix: String,
+    /// The cell, whose own segments it counts.
+    cell: CellId,
     /// The length of each one's data, of those known.
     lens: HashMap<String, u64>,
     /// The bytes held in each one it holds anything in, once counted.
@@ -98,13 +98,16 @@ impl Sparse {
 
 impl Density {
     fn new(cell: CellId) -> Self {
-        let prefix = bucket_cell::layout::segments(cell);
-        Self { prefix, lens: HashMap::new(), live: None }
+        Self { cell, lens: HashMap::new(), live: None }
     }
 
-    /// Whether `key` is of one of the cell's own segments.
+    /// Whether `key` is of one of the cell's own segments, of either layout its epochs' keys have
+    /// (doc-33, Keys).
     fn counts(&self, key: &str) -> bool {
-        key.starts_with(&self.prefix)
+        matches!(
+            bucket_cell::layout::kind(key),
+            bucket_cell::layout::Kind::Segment { cell, .. } if cell == self.cell
+        )
     }
 
     /// An extent held is at `at`.
@@ -587,6 +590,8 @@ fn remote(location: &Location) -> Extent {
 mod tests {
     use super::*;
     use crate::layout::{Piece, SegmentId};
+    #[allow(unused_imports)]
+    use bucket_cell::layout::Keys as _;
 
     /// The cell the tests' extents are of, whose segments the bucket holds them in.
     fn cell() -> CellId {
@@ -595,7 +600,8 @@ mod tests {
 
     /// Where the bucket holds an extent: in a segment of the base's, at `offset`.
     fn at(offset: u64) -> Location {
-        let key = bucket_cell::layout::segment(bucket_cell::layout::test_cell(1), 1, 1).into();
+        let key =
+            bucket_cell::testing::paths().segment(bucket_cell::layout::test_cell(1), 1, 1).into();
         Location { key, offset, len: 4096 }
     }
 
@@ -652,7 +658,7 @@ mod tests {
         assert_eq!(one.remove(&extent(4)), Some(remote(&at(40))));
         assert_eq!(one.remove(&extent(4)), None);
         one.insert(extent(5), pieces(2));
-        let key = bucket_cell::layout::segment(bucket_cell::layout::test_cell(1), 3, 1);
+        let key = bucket_cell::testing::paths().segment(bucket_cell::layout::test_cell(1), 3, 1);
         let moved = Location { key: key.into(), offset: 0, len: 4096 };
         one.place(&extent(6), Data::Bucket(moved.clone()));
         assert_eq!(one.remove(&extent(20)), Some(pieces(1)));

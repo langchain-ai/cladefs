@@ -2236,6 +2236,9 @@ impl World {
                 })
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
+            // cladefs: which passes left their cells mid-take, the bucket can't tell either
+            // (doc-33).
+            taking: reported.taking,
         };
         match report {
             Some(Ok(report)) if report == expected(&report) => {}
@@ -2289,7 +2292,7 @@ impl World {
                     footer.epoch,
                     footer.contents.commits,
                     short(&mut footer.contents.extents.iter().map(|e| e.0)),
-                    short(&mut footer.own().map(|e| e.0)),
+                    short(&mut footer.own_extents()),
                     short(&mut footer.contents.frees.iter().copied()),
                 );
             }
@@ -2448,11 +2451,12 @@ impl World {
         let mut footers = self.footers.borrow_mut();
         let mut applied = Vec::new();
         let from = recovered.checkpoint().map_or(0, |(segment, _)| segment + 1);
+        let paths = recovered.head.as_ref().map_or(layout::Paths::FLAT, |head| head.paths);
         for (segment, epoch) in recovered.head.iter().flat_map(|head| head.segments(from)) {
             let commits = match footers.entry((cell.id, segment, epoch)) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(unknown) => {
-                    let key = layout::segment(cell, segment, epoch);
+                    let key = layout::Keys::segment(paths, cell, segment, epoch);
                     let got = block_on(bucket_cell::bucket::get(direct, &key));
                     let Some(object) = got.map_err(|err| err.to_string())? else {
                         return Err(format!(

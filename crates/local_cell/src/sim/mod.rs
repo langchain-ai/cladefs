@@ -454,18 +454,20 @@ test_holds!(versions_mirrored_across_regions, mirrors());
 /// cladefs: the mirrors' runs reach mirrors (TASK-633.10): versions forked into other regions'
 /// buckets mirrored there, some by a second host as one is under way, others dropped first, their
 /// mirrors finding them unnamed, and copies collected once nothing needs them, as a site no run
-/// reaches makes no run test it.
+/// reaches makes no run test it. A mirror under way is reached about once in ten seeds, eager
+/// takes or lazy (board 16161): 40 seeds, not 20, which the lazy take open's schedule left it
+/// unreached in; a profile reaching it more often is board 16479.
 #[test]
 fn mirrors_are_reached_across_regions() {
     let mut reached = std::collections::BTreeMap::<&str, usize>::new();
-    for seed in 0..20 {
+    for seed in 0..40 {
         let mut world = World::new(seed, mirrors());
         world.run();
         for (outcome, count) in world.mirrored {
             *reached.entry(outcome).or_default() += count;
         }
     }
-    println!("mirrors of 20 seeds: {reached:?}");
+    println!("mirrors of 40 seeds: {reached:?}");
     for outcome in ["done", "unnamed", "under way", "collected"] {
         assert!(reached.get(outcome).is_some_and(|&n| n > 0), "no mirror {outcome}: {reached:?}");
     }

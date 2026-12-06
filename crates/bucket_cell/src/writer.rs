@@ -36,12 +36,18 @@
 //! acknowledged, the versions cut, dropped and shared, its checkpoints and its fast WAL, it names
 //! in its states, written lazily, one at a time, each built on the one before, each counted by a
 //! GET.
+//!
+//! cladefs: a take with something to carry may open lazily ([`Open::Lazy`], doc-33 Take steps 3-5,
+//! board 16161): open once it froze and recovered, serving and committing with no state and no GET
+//! on the open's path; its first state's PUT starts in the background ([`Writer::settle`] drives
+//! it), and nothing is acknowledged, nor any other state written, before a GET of the record sent
+//! after that PUT returned finds the claim still (rule `state_before_ack`).
 
 use crate::bucket::{self, Bucket, Created};
 use crate::fetch::{Budget, Limits, Priority};
 use crate::head::{self, Held};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, Chain, Footer, Location};
+use crate::layout::{self, CellId, Chain, Footer, Keys as _, Location};
 use crate::recovery::{self, Recovered, State};
 use crate::states;
 use crate::wal::TakenCell;
@@ -61,6 +67,43 @@ const OWN_AT_ONCE: usize = 32;
 /// them, with nothing else to name (doc-33): so that a take's walk past the newest state's end
 /// stays short.
 const STATE_EVERY: u64 = 256;
+
+/// cladefs: how a writer of a claim of a record of layout 39 with something to carry opens its
+/// taking (doc-33, Take steps 3-5; specs/bucket's `openLazy`). A first claim, which opened the cell
+/// at once, and a head of 38 open as they did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Open {
+    /// Its first state written, then the record read, before it serves: what a host whose WAL
+    /// holds some of the cell needs, as its open acknowledges and trims that WAL's prefix the cell
+    /// holds (rule `wal_acks_after_state`), and a cell with an active fast WAL (FastWal.tla's
+    /// `stateFirst`), whose takeover the lazy open is not modelled against.
+    Eager,
+    /// Open once recovered, its first state's PUT in the background, counted by its first
+    /// acknowledgement's GET or by one of its own ([`Writer::settle`]): what a take on another
+    /// host, holding no WAL of the cell, the migration, saves two round trips by. A cell with an
+    /// active fast WAL opens eagerly though.
+    Lazy,
+}
+
+/// cladefs: a lazy open's first state ([`Open::Lazy`]): its PUT, begun at the open, and whether a
+/// GET of the record sent after it returned found the claim still.
+struct First {
+    put: futures::future::Shared<futures::future::BoxFuture<'static, Result<(), Error>>>,
+    counted: std::sync::atomic::AtomicBool,
+    /// The versions its claim found named, by the newest state, with no take mid-way:
+    /// acknowledged, unlike those its take's walk found cut past that state's end, until the first
+    /// state counts.
+    named: Vec<layout::Version>,
+}
+
+/// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names, its
+/// number, the versions it names that its writer cut, and whether it crosses the fast WAL switch.
+struct Prepared {
+    next: layout::Head,
+    n: u64,
+    named: BTreeSet<u64>,
+    switched: bool,
+}
 
 /// The bytes of an object a writer uploads, read only as its upload goes, within the writer's
 /// budget, and held only while it does.
@@ -131,6 +174,10 @@ pub struct Writer<B: Bucket> {
     states: bool,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
+    /// cladefs: the keys of its cell's epochs (doc-33, Keys), its own's among them.
+    paths: layout::Paths,
+    /// cladefs: its lazy open's first state, until a GET counted it ([`Open::Lazy`]).
+    first: Option<First>,
 }
 
 struct Inner {
@@ -204,7 +251,24 @@ impl<B: Bucket> Writer<B> {
         let taking = head::Taking { holder, token, ..head::Taking::default() };
         let (held, keys) = crate::keys::taking(&*bucket, kms, cell, read, taking).await?;
         let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
-        Self::holding(bucket, cell, held, None, ring).await
+        Self::holding(bucket, cell, held, None, ring, Open::Eager).await
+    }
+
+    /// [`Writer::open_under`], opening lazily ([`Open::Lazy`]): its first state, written in the
+    /// background, counted by its first acknowledgement or [`Writer::settle`].
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn open_lazily(
+        bucket: Arc<B>,
+        cell: CellId,
+        holder: u64,
+        token: u64,
+    ) -> Result<Self, Error> {
+        let kms = crate::keys::testing::host_kms();
+        let read = head::read(&*bucket, cell).await?;
+        let taking = head::Taking { holder, token, ..head::Taking::default() };
+        let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
+        let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
+        Self::holding(bucket, cell, held, None, ring, Open::Lazy).await
     }
 
     /// [`Writer::open_under`] the tests' KMS (`keys::testing`): every test's writer encrypts
@@ -234,7 +298,7 @@ impl<B: Bucket> Writer<B> {
             head::Taking { holder, token: 0, for_promotion: true, ..head::Taking::default() };
         let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
         let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
-        Self::holding(bucket, cell, held, None, ring).await
+        Self::holding(bucket, cell, held, None, ring, Open::Eager).await
     }
 
     /// The writer of `cell`, whose head its taking took, `held`, holding `keys`, its cell's ring
@@ -246,17 +310,32 @@ impl<B: Bucket> Writer<B> {
     /// first: freezes where the epoch it goes on from ends ([`states::freeze`]), recovers to there,
     /// writes its first state, carrying what it froze, and reads the record, which must be its
     /// claim still; it acknowledges nothing before. A first claim, which opened the cell at once,
-    /// has nothing to freeze.
+    /// has nothing to freeze. Opening lazily (`open`, [`Open::Lazy`]), it is open once recovered,
+    /// its first state's PUT begun but not awaited.
     pub async fn holding(
         bucket: Arc<B>,
         cell: CellId,
         mut held: Held,
         before: Option<Recovered>,
         keys: Arc<Ring>,
+        open: Open,
     ) -> Result<Self, Error> {
+        // Its take's steps boxed, the freeze, the recovery and the first state (board 16360): each
+        // holds a walk or a recovery of the cell's objects, which inline would make this future,
+        // and every future up an opening's chain holding it, as large, each copied two or three
+        // times into its poll's frame in a debug build: past a madsim test thread's stack.
         let opening = held.opening.take();
+        // The versions its claim's read found named, acknowledged if no take was mid-way then: the
+        // newest state its predecessor's, the epoch before its own, or the 38 head this claim
+        // converted. Else a newer predecessor's state may land yet, naming versions another
+        // take loses (review 739): none listed until its first state counts.
+        let trusted = match held.head.state {
+            Some((of, _)) => of.checked_add(1) == Some(held.head.epoch),
+            None => held.head.legacy.is_some() && held.head.paths.from == held.head.epoch,
+        };
+        let claimed_versions = if trusted { held.head.versions.clone() } else { Vec::new() };
         if let Some(opening) = &opening {
-            let frozen = states::freeze(&*bucket, cell, &held.head, &keys).await?;
+            let frozen = Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
             let mut frozen = opening.apply(cell, frozen)?;
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
@@ -267,18 +346,25 @@ impl<B: Bucket> Writer<B> {
         let epoch = held.head.epoch;
         let (origin, named) = (held.head.origin(), Some(held.head.clone()));
         let recovered = match before {
-            None => recovery::recover_from(&*bucket, cell, origin, named, &keys).await,
-            Some(before) => recovery::recover_on(&*bucket, origin, before, named, &keys).await,
+            None => Box::pin(recovery::recover_from(&*bucket, cell, origin, named, &keys)).await,
+            Some(before) => {
+                Box::pin(recovery::recover_on(&*bucket, origin, before, named, &keys)).await
+            }
         };
         let Recovered { state, layer, freed: recovered_freed, .. } = recovered?;
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
         let storage = bucket.storage_for(cell).await?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
-        let (states, holder) = (held.head.of_states(), held.head.holder);
+        let (states, holder, paths) = (held.head.of_states(), held.head.holder, held.head.paths);
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
-        let writer = Self {
+        // A cell with an active fast WAL opens eagerly (doc-33, Take: its takeover's replay is
+        // not modelled against the lazy open).
+        let fast_wal =
+            held.head.fast_wal.as_ref().is_some_and(|fast_wal| fast_wal.active.is_some());
+        let lazy = open == Open::Lazy && !fast_wal;
+        let mut writer = Self {
             bucket,
             cell,
             epoch,
@@ -306,12 +392,81 @@ impl<B: Bucket> Writer<B> {
             storage: std::sync::atomic::AtomicU32::new(storage),
             states,
             holder,
+            paths,
+            first: None,
         };
-        if opening.is_some() {
+        match (opening.is_some(), lazy) {
+            (false, _) => {}
+            // Its first state's PUT begun, counted before anything is acknowledged.
+            (true, true) => writer.first = Some(writer.first_state(claimed_versions).await?),
             // Its first state, then the GET: open, or taken over since, opened nothing.
-            writer.write_state(true, |head| head).await?;
+            (true, false) => Box::pin(writer.write_state(true, |head| head)).await?,
         }
         Ok(writer)
+    }
+
+    /// cladefs: a lazy open's first state ([`Open::Lazy`], doc-33 Take step 4): what it froze
+    /// and carries, its `end` the frozen one, as an eager open's would be; its PUT begun in the
+    /// background, the writer holding it as written, its next state numbered after it.
+    async fn first_state(&self, named: Vec<layout::Version>) -> Result<First, Error> {
+        let mut held = self.held.lock().await;
+        let prepared = self.prepare_state(&held, |head| head)?;
+        let state = layout::EpochState::of(&prepared.next, self.epoch, prepared.n);
+        let (bucket, cell) = (self.bucket.clone(), self.cell);
+        let put = async move {
+            failpoint!("writer::first_state");
+            states::create(&*bucket, cell, &state).await
+        };
+        let put =
+            futures::FutureExt::shared(Box::pin(put) as futures::future::BoxFuture<'static, _>);
+        self.landed_state(&mut held, prepared)?;
+        Ok(First { put, counted: std::sync::atomic::AtomicBool::new(false), named })
+    }
+
+    /// cladefs: whether its taking counts: opened eagerly, or its lazy open's first state counted
+    /// by a GET ([`Writer::settle`]). Until then nothing it recovered may be told uploaded: the
+    /// segments its take walked past the newest state's end may yet be lost to a take going on
+    /// from a late state of an earlier epoch.
+    pub fn counted(&self) -> bool {
+        self.uncounted().is_none()
+    }
+
+    /// cladefs: its lazy open's first state, if no GET counted it yet.
+    fn uncounted(&self) -> Option<&First> {
+        let first = self.first.as_ref()?;
+        (!first.counted.load(std::sync::atomic::Ordering::Acquire)).then_some(first)
+    }
+
+    /// cladefs: counts its lazy open's first state ([`Open::Lazy`], doc-33 Take step 5): its PUT
+    /// awaited, then a GET of the record, which must find the claim still; a writer taken over
+    /// stops, having acknowledged nothing. What a writer with nothing to commit counts it by, its
+    /// host driving it at the open, so that a cell opened only to be read is not left mid-take.
+    /// Nothing to do for one that opened eagerly, or whose first acknowledgement counted it.
+    pub async fn settle(&self) -> Result<(), Error> {
+        let Some(first) = self.uncounted() else { return Ok(()) };
+        if let Some(error) = &self.inner().stopped {
+            return Err(error.clone());
+        }
+        if let Err(error) = first.put.clone().await {
+            return Err(self.stop(error));
+        }
+        if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
+        {
+            return Err(self.stop(error));
+        }
+        self.count_first(first)
+    }
+
+    /// cladefs: `first`, counted by a GET that found the claim still: unless the writer stopped
+    /// meanwhile, another of its GETs finding it taken over, whose answer then came first (review
+    /// 739; specs/bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
+    fn count_first(&self, first: &First) -> Result<(), Error> {
+        let inner = self.inner();
+        if let Some(error) = &inner.stopped {
+            return Err(error.clone());
+        }
+        first.counted.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     /// Uploads within `budget`, which it shares with other writers, a host's: each object read only
@@ -339,6 +494,18 @@ impl<B: Bucket> Writer<B> {
     /// The upload memory budget shared by this writer and its fast WAL path (doc-29).
     pub fn budget(&self) -> &Arc<Budget> {
         &self.budget
+    }
+
+    /// cladefs: the keys of its cell's epochs (doc-33, Keys): where its own objects go, and its
+    /// cell's earlier ones are.
+    pub fn paths(&self) -> layout::Paths {
+        self.paths
+    }
+
+    /// cladefs: how it frames its segments' objects: its bucket's format and its cell's paths
+    /// ([`layout::Framing`]).
+    pub fn framing(&self) -> layout::Framing {
+        layout::Framing { format: self.bucket_format(), paths: self.paths }
     }
 
     /// The active storage format ratchet version for this writer's cell's owning bucket
@@ -445,7 +612,7 @@ impl<B: Bucket> Writer<B> {
         }
         let chain = inner.chain.admit(&footer)?;
         let keys: BTreeSet<&str> = own.iter().map(|(key, _)| key.as_str()).collect();
-        for (extent, location) in footer.own() {
+        for (extent, location) in footer.own(self.paths) {
             if !keys.contains(&*location.key) {
                 return Err(Error::Corrupt(format!("{extent:?} is stored at {}", location.key)));
             }
@@ -527,7 +694,7 @@ impl<B: Bucket> Writer<B> {
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
         }
-        let key = layout::segment(self.cell, segment, self.epoch);
+        let key = self.paths.segment(self.cell, segment, self.epoch);
         let taken = |bytes: &[u8]| {
             let keys = self.keys.of(self.cell.id);
             match layout::Segment::footer_under(bytes, &keys)? == footer {
@@ -848,26 +1015,33 @@ impl<B: Bucket> Writer<B> {
             }
             through
         };
-        self.retire(through);
+        self.retire(through)?;
         failpoint!("writer::acknowledged");
         Ok(self.inner().state.through)
     }
 
-    /// cladefs: lets go of the segments to `through`, acknowledged, applying them to its state.
-    fn retire(&self, through: u64) {
+    /// cladefs: lets go of the segments to `through`, acknowledged, applying them to its state;
+    /// none once it stopped, its error then: an acknowledgement's GET answered after another of
+    /// its GETs found it taken over applies nothing (specs/bucket's `AckApplyWith`, `Ready`;
+    /// review 738).
+    fn retire(&self, through: u64) -> Result<(), Error> {
         let mut inner = self.inner();
+        if let Some(error) = &inner.stopped {
+            return Err(error.clone());
+        }
         let inner = &mut *inner;
         while let Some(entry) = inner.pending.first_entry() {
             if *entry.key() > through {
                 break;
             }
             let Pending { footer, data_len, .. } = entry.remove();
-            for (_, location) in footer.own() {
+            for (_, location) in footer.own(self.paths) {
                 inner.preuploaded_own.remove(&*location.key);
             }
-            inner.state.apply(&footer, data_len);
+            inner.state.apply(&footer, data_len, self.paths);
             inner.since_state = inner.since_state.saturating_add(1);
         }
+        Ok(())
     }
 
     /// cladefs: [`Writer::acknowledge`] of a writer of layout 39 (doc-33, Acknowledge): the
@@ -879,12 +1053,26 @@ impl<B: Bucket> Writer<B> {
     /// checkpoint landed, or every [`STATE_EVERY`] segments.
     async fn acknowledge_by_get(&self) -> Result<Option<u64>, Error> {
         let Some(Naming { through, cuts, .. }) = self.naming()? else {
+            // Nothing new: what it recovered is acknowledged only once its lazy open's first
+            // state counts (review 739).
+            self.settle().await?;
             return Ok(self.inner().state.through);
         };
         failpoint!("writer::acknowledge");
+        // A lazy open's first state returned first, so that this GET counts it with the prefix
+        // (rule `state_before_ack`; specs/bucket's `MayAck`, `CountsFirst`).
+        let first = self.uncounted().filter(|_| rules().state_before_ack);
+        if let Some(first) = first
+            && let Err(error) = first.put.clone().await
+        {
+            return Err(self.stop(error));
+        }
         if let Err(error) = states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
         {
             return Err(self.stop(error));
+        }
+        if let Some(first) = first {
+            self.count_first(first)?;
         }
         failpoint!("writer::counted");
         // Without the rule, as specs/bucket's NoPrefixBeforeGet shows it needed: what was uploaded
@@ -900,7 +1088,7 @@ impl<B: Bucket> Writer<B> {
             // The versions cut by the segments this acknowledgement lets go of, those another
             // let go of first left to it.
             let before = self.inner().state.through;
-            self.retire(through);
+            self.retire(through)?;
             let mut inner = self.inner();
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
             let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
@@ -921,13 +1109,40 @@ impl<B: Bucket> Writer<B> {
     /// if acknowledged past, unless it changes nothing (or `force`, its taking's first): one at a
     /// time, under the head, each built on the one before, so that a drop, a checkpoint and a
     /// switch written at once lose no change counted. Created, then counted by a GET of the record
-    /// ([`states::count`]); a writer taken over stops.
+    /// ([`states::count`]); a writer taken over stops. Never before its lazy open's first state
+    /// counted ([`Writer::settle`]; specs/bucket's `WriteState`, `~s.lazy`).
     async fn write_state(
         &self,
         force: bool,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<(), Error> {
+        self.settle().await?;
         let mut held = self.held.lock().await;
+        let prepared = self.prepare_state(&held, change)?;
+        if !force && prepared.next == held.head {
+            return Ok(());
+        }
+        let state = layout::EpochState::of(&prepared.next, self.epoch, prepared.n);
+        failpoint!("writer::state");
+        let written = async {
+            states::create(&*self.bucket, self.cell, &state).await?;
+            states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
+        };
+        if let Err(error) = written.await {
+            return Err(self.stop(error));
+        }
+        self.landed_state(&mut held, prepared)
+    }
+
+    /// cladefs: the writer's next state ([`Writer::write_state`]), what `change` makes of `held`'s
+    /// head: with the segments acknowledged since, the versions they cut but those dropped, its
+    /// newest checkpoint landed, its fast WAL switch if acknowledged past, and the drops its `end`
+    /// covers not; its `state` still the one counted, so that one changing nothing is `held`'s.
+    fn prepare_state(
+        &self,
+        held: &Held,
+        change: impl FnOnce(layout::Head) -> layout::Head,
+    ) -> Result<Prepared, Error> {
         let (mut next, n, named, switched) = {
             let inner = self.inner();
             if let Some(error) = &inner.stopped {
@@ -968,21 +1183,22 @@ impl<B: Bucket> Writer<B> {
             false => Vec::new(),
         };
         next.state = held.head.state;
-        if !force && next == held.head {
-            return Ok(());
+        Ok(Prepared { next, n, named, switched })
+    }
+
+    /// cladefs: `prepared`, written, the writer's newest state: `held`'s head, its next state
+    /// numbered after it, what it named let go of. None once the writer stopped, its error then:
+    /// a state counted by a GET answered after another GET found it taken over names nothing
+    /// done (review 740; specs/bucket's `Ready` where a GET's answer applies).
+    fn landed_state(&self, held: &mut Held, prepared: Prepared) -> Result<(), Error> {
+        let mut inner = self.inner();
+        if let Some(error) = &inner.stopped {
+            return Err(error.clone());
         }
-        let state = layout::EpochState::of(&next, self.epoch, n);
-        failpoint!("writer::state");
-        let written = async {
-            states::create(&*self.bucket, self.cell, &state).await?;
-            states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
-        };
-        if let Err(error) = written.await {
-            return Err(self.stop(error));
-        }
+        let Prepared { mut next, n, named, switched } = prepared;
+        let end = next.end;
         next.state = Some((self.epoch, n));
         held.head = next;
-        let mut inner = self.inner();
         inner.next_state = n.saturating_add(1);
         inner.cuts.retain(|(_, cut)| !named.contains(&cut.id));
         inner.since_state = 0;
@@ -1060,7 +1276,7 @@ impl<B: Bucket> Writer<B> {
             let inner = self.inner();
             let mut state = inner.state.clone();
             for pending in inner.pending.range(..=through).map(|(_, p)| p) {
-                state.apply(&pending.footer, pending.data_len);
+                state.apply(&pending.footer, pending.data_len, self.paths);
             }
             for (start, end) in extra_spent.runs() {
                 state.spent.insert_run(start, end);
@@ -1070,7 +1286,7 @@ impl<B: Bucket> Writer<B> {
                 crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
             (state, checkpoint_bytes)
         };
-        let key = layout::checkpoint(self.cell, through, self.epoch);
+        let key = self.paths.checkpoint(self.cell, through, self.epoch);
         match bucket::create(&*self.bucket, &key, checkpoint_bytes).await {
             Err(error) => return Err(self.stop(Error::from(error))),
             Ok(Created::Created(_)) => {}
@@ -1143,7 +1359,7 @@ impl<B: Bucket> Writer<B> {
                     break;
                 }
                 let Pending { footer, .. } = entry.remove();
-                for (_, location) in footer.own() {
+                for (_, location) in footer.own(self.paths) {
                     inner.preuploaded_own.remove(&*location.key);
                 }
             }
@@ -1177,7 +1393,7 @@ impl<B: Bucket> Writer<B> {
                     break;
                 }
                 let Pending { footer, .. } = entry.remove();
-                for (_, location) in footer.own() {
+                for (_, location) in footer.own(self.paths) {
                     inner.preuploaded_own.remove(&*location.key);
                 }
             }
@@ -1236,16 +1452,30 @@ impl<B: Bucket> Writer<B> {
 
     /// cladefs: the cell's versions, as its head names them, as this writer last swapped it
     /// (doc-18, TASK-476): those its acknowledgements named, and those named before it took the
-    /// cell, but those dropped.
+    /// cell, but those dropped. cladefs: of a lazy open whose first state no GET counted yet, only
+    /// those its claim found named, by the newest state, acknowledged: a version cut by a segment
+    /// its take walked past that state's end is uploaded only once its first state counts
+    /// (doc-33 Take step 5, review 738).
     pub async fn versions(&self) -> Vec<layout::Version> {
-        self.held.lock().await.head.versions.clone()
+        let versions = self.held.lock().await.head.versions.clone();
+        self.counted_of(versions)
+    }
+
+    /// cladefs: `versions`, the writer's head's, but those not yet uploaded while its lazy open's
+    /// first state is uncounted ([`Writer::versions`]).
+    fn counted_of(&self, mut versions: Vec<layout::Version>) -> Vec<layout::Version> {
+        if let Some(first) = self.uncounted() {
+            versions.retain(|version| first.named.iter().any(|named| named.id == version.id));
+        }
+        versions
     }
 
     /// cladefs: [`Writer::versions`], unless what it holds is busy this instant: what a test reads
     /// of it without awaiting, its daemon's state taken at one instant (board 15001).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<Vec<layout::Version>> {
-        Some(self.held.try_lock()?.head.versions.clone())
+        let versions = self.held.try_lock()?.head.versions.clone();
+        Some(self.counted_of(versions))
     }
 
     /// cladefs: drops the versions `ids` names, those the cell's head names of them, and those of
@@ -1302,6 +1532,18 @@ impl<B: Bucket> Writer<B> {
     /// yet name ([`crate::Rules::collector_epochs`]), so that naming it late loses nothing.
     /// cladefs: in a span of its own, `upload.checkpoint`, its bucket's requests children of it
     /// (`crate::trace`, TASK-258).
+    /// cladefs: writes the writer's next state now, naming all it acknowledged (layout 39, doc-33),
+    /// as it does lazily every [`STATE_EVERY`] segments, unless it would name nothing new: so that a test's collector, which goes by
+    /// a cell's newest state alone, finds them named, as a head of 38 named each one acknowledged.
+    /// A writer of 38 swaps its head as it acknowledges: nothing to do.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn state_now(&self) -> Result<(), Error> {
+        match self.states {
+            true => self.write_state(false, |head| head).await,
+            false => Ok(()),
+        }
+    }
+
     pub async fn checkpoint(&self) -> Result<Option<u64>, Error> {
         let span = trace::Span::start("upload.checkpoint");
         span.set_cell(self.cell);
@@ -1329,7 +1571,7 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::SEGMENT, segment);
         span.set_count(trace::EXTENTS, state.extents.len() as u64);
         failpoint!("writer::checkpoint");
-        let key = layout::checkpoint(self.cell, segment, self.epoch);
+        let key = self.paths.checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
         let storage = self.bucket.storage_for(self.cell).await?;
@@ -1432,12 +1674,17 @@ mod tests {
     use super::*;
     use crate::Rules;
     use crate::batch::{Commit, SegmentBuilder};
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
     use crate::layout::{Contents, NewVersion, Segment};
     use crate::lifecycle;
     use crate::object_bucket::{ObjectBucket, Request};
     use object_store::memory::InMemory;
 
+    /// A bucket of memory at the tests' storage gate: this build's current, or what
+    /// `CLADEFS_TEST_STORAGE` names ([`crate::object_bucket::default_ratchet`]), so that what is
+    /// of every layout runs at each.
     fn memory() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
     }
@@ -1449,12 +1696,22 @@ mod tests {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet))
     }
 
+    /// A bucket of memory ratcheted to layout 39 (storage 6), whatever `CLADEFS_TEST_STORAGE`
+    /// says, whose writers state their progress and count it by GETs of the record: what the
+    /// tests of states are of (`epoch_states`; board 16382). Listing as a directory bucket does,
+    /// in no order and with no StartAfter, as its cells' keys must take (doc-33, Keys).
+    fn ratcheted() -> Arc<ObjectBucket> {
+        let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+        let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet);
+        Arc::new(bucket.as_directory())
+    }
+
     /// Adds a segment of `commit` alone to `writer`, closed on its chain: returns its number.
     fn add(writer: &Writer<ObjectBucket>, commit: Commit) -> Result<u64, Error> {
         writer.add_segment(
             SegmentBuilder::from(commit)
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting()),
+                .frame_as(writer.keys().encrypting(), writer.framing()),
         )
     }
 
@@ -1482,7 +1739,7 @@ mod tests {
         writer.add_segment(
             SegmentBuilder::from(commit)
                 .cut(cut, &mut writer.chain())
-                .frame(writer.keys().encrypting()),
+                .frame_as(writer.keys().encrypting(), writer.framing()),
         )
     }
 
@@ -1630,7 +1887,7 @@ mod tests {
             let writer = Writer::open(bucket.clone(), test_cell(1), 10, 0).await.unwrap();
             let first = writer.chain().next_sequence();
             let (again, other) = (ExtentId::new(1, first), ExtentId::new(1, first + 1));
-            let again_key = layout::extent(
+            let again_key = writer.paths().extent(
                 layout::TEST_CELL,
                 writer.epoch(),
                 writer.chain().next_segment(),
@@ -1639,7 +1896,7 @@ mod tests {
             let own = vec![(again.sequence, b"again".to_vec())];
             let objects = SegmentBuilder::from(Commit { tag: 1, own, ..Commit::default() })
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting());
+                .frame_as(writer.keys().encrypting(), writer.framing());
             // Its bytes, as this writer uploads them, there before: its own, landed though its
             // answer was lost (each framing encrypted under a salt of its own, TASK-411.28).
             let [(key, again_bytes)] = &objects.own[..] else { panic!("one of its own") };
@@ -1649,7 +1906,7 @@ mod tests {
             assert_eq!(writer.upload(segment).await, Ok(()));
             assert_eq!(writer.acknowledge().await, Ok(Some(segment)));
 
-            let other_key = layout::extent(
+            let other_key = writer.paths().extent(
                 layout::TEST_CELL,
                 writer.epoch(),
                 writer.chain().next_segment(),
@@ -1680,7 +1937,7 @@ mod tests {
     #[test]
     fn checkpoints_read_nothing() {
         // cladefs: of layout 39 (doc-33), but the GET of the record counting the state naming it.
-        for (bucket, counted) in [(swapped(), 0), (memory(), 1)] {
+        for (bucket, counted) in [(swapped(), 0), (ratcheted(), 1)] {
             checkpoints_read_nothing_but(bucket, counted);
         }
     }
@@ -1756,7 +2013,7 @@ mod tests {
         let segment = writer.add_segment(
             SegmentBuilder::from(commit)
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting()),
+                .frame_as(writer.keys().encrypting(), writer.framing()),
         );
         let mut upload = std::pin::pin!(writer.upload(segment.unwrap()));
         let mut context = Context::from_waker(futures::task::noop_waker_ref());
@@ -1789,7 +2046,7 @@ mod tests {
             let commit = Commit { tag, ..Commit::default() };
             let Objects { footer, segment, own, data_len } = SegmentBuilder::from(commit)
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting());
+                .frame_as(writer.keys().encrypting(), writer.framing());
             let reads = reads.clone();
             let segment = Body::new(10, move || {
                 reads.lock().unwrap().push(tag);
@@ -1827,12 +2084,12 @@ mod tests {
                 let commit = Commit { tag, ..Commit::default() };
                 SegmentBuilder::from(commit)
                     .close(&mut writer.chain())
-                    .frame(writer.keys().encrypting())
+                    .frame_as(writer.keys().encrypting(), writer.framing())
             };
             let Objects { footer, own, data_len, .. } = close(1);
             let objects = Objects { footer, segment: close(2).segment, own, data_len };
             let segment = writer.add_segment(objects).unwrap();
-            let key = layout::segment(test_cell(1), segment, 1);
+            let key = crate::testing::paths().segment(test_cell(1), segment, 1);
             let corrupt = Error::Corrupt(format!("{key} ends with another footer than taken"));
             assert_eq!(writer.upload(segment).await, Err(corrupt.clone()));
             assert_eq!(writer.stopped(), Some(corrupt));
@@ -1855,7 +2112,7 @@ mod tests {
         let commit = |tag| {
             let objects = SegmentBuilder::from(Commit { tag, ..Commit::default() })
                 .close(&mut first.chain())
-                .frame(first.keys().encrypting());
+                .frame_as(first.keys().encrypting(), first.framing());
             let segment = first.add_segment(objects).unwrap();
             bucket.served(first.upload(segment)).0.unwrap();
             bucket.served(first.acknowledge()).0.unwrap();
@@ -1869,7 +2126,15 @@ mod tests {
         let opening = async {
             let read = head::read(&*bucket, test_cell(1)).await.unwrap();
             let held = head::take(&*bucket, test_cell(1), read, &taking(11)).await?;
-            Writer::holding(bucket.clone(), test_cell(1), held, Some(before), keys).await
+            Writer::holding(
+                bucket.clone(),
+                test_cell(1),
+                held,
+                Some(before),
+                keys,
+                crate::writer::Open::Eager,
+            )
+            .await
         };
         let (second, rounds) = bucket.served_in_rounds(opening);
         let second = second.unwrap();
@@ -1877,7 +2142,7 @@ mod tests {
         let tail = |segment| {
             format!(
                 "get {} last {}",
-                layout::segment(test_cell(1), segment, 1),
+                layout::Paths::FLAT.segment(test_cell(1), segment, 1),
                 crate::object::TAIL
             )
         };
@@ -1919,7 +2184,15 @@ mod tests {
             let (bucket, keys) = (bucket.clone(), first.keys().clone());
             async move {
                 let held = head::take(&*bucket, test_cell(1), read, &taking(holder)).await?;
-                Writer::holding(bucket, test_cell(1), held, Some(before), keys).await
+                Writer::holding(
+                    bucket,
+                    test_cell(1),
+                    held,
+                    Some(before),
+                    keys,
+                    crate::writer::Open::Eager,
+                )
+                .await
             }
         };
         let head = layout::head(test_cell(1));
@@ -1966,7 +2239,7 @@ mod tests {
             let chain = writer.chain();
             let segment = chain.next_segment();
             let (small, large) = (ExtentId::new(1, 2), ExtentId::new(1, 3));
-            let own_key = layout::extent(layout::TEST_CELL, writer.epoch(), segment, large);
+            let own_key = writer.paths().extent(layout::TEST_CELL, writer.epoch(), segment, large);
             let footer = Footer {
                 cell: test_cell(1),
                 segment,
@@ -1994,7 +2267,12 @@ mod tests {
                 let data_len = extent_frame::Frame::of(&segment).unwrap().data_len;
                 Objects { footer: footer.clone(), segment: segment.into(), own, data_len }
             };
-            let elsewhere = layout::extent(layout::TEST_CELL, writer.epoch() + 1, segment, large);
+            let elsewhere = crate::testing::paths().extent(
+                layout::TEST_CELL,
+                writer.epoch() + 1,
+                segment,
+                large,
+            );
             // Its chain's next place: segment 0 of epoch 1, the head's end.
             assert_eq!((writer.epoch(), segment), (1, 0));
             let wanted = format!("{:?}", (test_cell(1), 0, 1));
@@ -2025,7 +2303,9 @@ mod tests {
             writer.upload(segment).await.unwrap();
             assert_eq!(writer.acknowledge().await, Ok(Some(segment)));
             let object =
-                bucket::get(&*bucket, &layout::segment(test_cell(1), segment, 1)).await.unwrap();
+                bucket::get(&*bucket, &crate::testing::paths().segment(test_cell(1), segment, 1))
+                    .await
+                    .unwrap();
             assert_eq!(object.map(|object| object.bytes), Some(ours));
             let object = bucket::get(&*bucket, &own_key).await.unwrap();
             assert_eq!(object.map(|object| object.bytes), Some(own));
@@ -2060,7 +2340,13 @@ mod tests {
                 ..crate::recovery::State::new(cell)
             };
             let cp_bytes = crate::checkpoint::encode(&state, &encrypting);
-            bucket::create(&*bucket, &layout::checkpoint(cell, cp_seg, 1), cp_bytes).await.unwrap();
+            bucket::create(
+                &*bucket,
+                &crate::testing::paths().checkpoint(cell, cp_seg, 1),
+                cp_bytes,
+            )
+            .await
+            .unwrap();
 
             let read = head::read(&*bucket, cell).await.unwrap();
             let mut crafted = read.head().unwrap().unwrap();
@@ -2187,7 +2473,7 @@ mod tests {
             // Build a valid framed own-extent object and a segment referencing it.
             let seg_num = writer.chain().next_segment();
             let ext = ExtentId::new(cell.id, writer.chain().next_sequence());
-            let own_key = layout::extent(cell, writer.epoch(), seg_num, ext);
+            let own_key = writer.paths().extent(cell, writer.epoch(), seg_num, ext);
             let own_bytes = layout::with_footer(b"own-extent-payload", &(), encrypting.as_key());
             let own_len = own_bytes.len() as u64;
             let emfile_left = Arc::new(AtomicU32::new(3));
@@ -2235,7 +2521,7 @@ mod tests {
             // Permanent EIO past `MAX_BODY_EIO_RETRIES` must still fail cleanly (bounded).
             let seg_num2 = writer.chain().next_segment();
             let ext2 = ExtentId::new(cell.id, writer.chain().next_sequence());
-            let own_key2 = layout::extent(cell, writer.epoch(), seg_num2, ext2);
+            let own_key2 = writer.paths().extent(cell, writer.epoch(), seg_num2, ext2);
             let eio_calls = Arc::new(AtomicU32::new(0));
             let eio_calls_clone = Arc::clone(&eio_calls);
             let eio_body = Body::new(own_len, move || {
@@ -2410,13 +2696,39 @@ mod tests {
     /// writer's progress its states, its commits acknowledged by GETs.
     mod epoch_states {
         use super::*;
-        use crate::layout::{EpochState, Record};
+        use crate::layout::{EpochState, Keys, Paths, Record};
         use object_store::ObjectStore;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
         const CELL: CellId = layout::test_cell(1);
 
-        /// A bucket of memory gated at `storage`, over `backend`.
+        /// `CELL`'s newest state as a reader reads it: its record, then its states, read anew while
+        /// a take lands between.
+        async fn newest(bucket: &ObjectBucket) -> Result<Option<EpochState>, Error> {
+            for _ in 0..4 {
+                let object = bucket::get(bucket, &layout::head(CELL)).await?.unwrap();
+                let record = Record::decode(CELL, &object.bytes)?;
+                let read = crate::states::newest(bucket, CELL, (&object.meta.version, &record));
+                if let crate::states::Newest::Found(state) = read.await? {
+                    return Ok(state);
+                }
+            }
+            panic!("a take landed in each read of the states");
+        }
+
+        /// A claim of `epoch`, `CELL`'s record written to it alone, read by none of the states (as
+        /// [`claim`], a take's, does): a failpoint's take, landing in a read of them.
+        async fn claim_record(bucket: &ObjectBucket, epoch: u64) {
+            let key = layout::head(CELL);
+            let object = bucket::get(bucket, &key).await.unwrap().unwrap();
+            let record = Record::decode(CELL, &object.bytes).unwrap();
+            let next = Record { epoch, swaps: record.swaps + 1, ..record };
+            let written = bucket::update(bucket, &key, next.encode(), &object.meta.version).await;
+            assert!(matches!(written.unwrap(), bucket::Updated::Updated(_)));
+        }
+
+        /// A bucket of memory gated at `storage`, over `backend`: from 6 on, listing as a
+        /// directory bucket does ([`ObjectBucket::as_directory`]).
         fn at(backend: &Arc<InMemory>, storage: u32) -> Arc<ObjectBucket> {
             let gates = formats::gates::Gates {
                 storage,
@@ -2424,7 +2736,11 @@ mod tests {
             };
             let ratchet = formats::Ratchet::from_gates(gates).unwrap();
             let backend: Arc<dyn ObjectStore> = backend.clone();
-            Arc::new(ObjectBucket::new(backend, "").with_ratchet(Arc::new(ratchet)))
+            let bucket = ObjectBucket::new(backend, "").with_ratchet(Arc::new(ratchet));
+            match storage >= layout::STORAGE_EPOCH_STATES {
+                true => Arc::new(bucket.as_directory()),
+                false => Arc::new(bucket),
+            }
         }
 
         /// The record of `cell`, as a GET finds it.
@@ -2435,7 +2751,7 @@ mod tests {
 
         /// `cell`'s states, by their epochs and numbers.
         async fn states(bucket: &ObjectBucket) -> Vec<EpochState> {
-            let listed = bucket::list(bucket, &layout::states(CELL)).await.unwrap();
+            let listed = crate::testing::states(bucket, CELL).await;
             let mut states = Vec::new();
             for meta in listed {
                 let layout::Kind::State { epoch, n, .. } = layout::kind(&meta.key) else {
@@ -2478,7 +2794,7 @@ mod tests {
         #[test]
         fn acknowledgements_are_gets_of_the_record() {
             futures::executor::block_on(async {
-                let bucket = memory();
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 let found = record(&bucket).await;
@@ -2503,13 +2819,169 @@ mod tests {
             });
         }
 
+        /// A cell of `CELL` whose first writer, holder 10, cut version 0xa, acknowledged and named
+        /// by a state, then a segment past it acknowledged with none: what a take carries.
+        async fn carried() -> Arc<ObjectBucket> {
+            let bucket = ratcheted();
+            lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+            let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+            cutting(&first, 1, 0xa).await;
+            first.acknowledge().await.unwrap();
+            uploaded(&first, 2).await;
+            first.acknowledge().await.unwrap();
+            bucket
+        }
+
+        /// doc-33 Take steps 3-5 (board 16161): a lazy take opens with no state PUT and no GET of
+        /// the record after its claim, two round trips fewer than an eager one; its first state,
+        /// the one an eager open writes, is PUT and counted by [`Writer::settle`].
+        #[test]
+        fn lazy_takes_open_without_waiting_for_their_first_state() {
+            futures::executor::block_on(async {
+                let made = |bucket: &ObjectBucket, before: &crate::object_bucket::Stats| {
+                    let after = bucket.stats();
+                    [Request::Create, Request::Get].map(|r| after.requests(r) - before.requests(r))
+                };
+                let (eager, lazy) = (carried().await, carried().await);
+                let before = eager.stats();
+                let opened = Writer::open(eager.clone(), CELL, 11, 0).await.unwrap();
+                let [eager_creates, eager_gets] = made(&eager, &before);
+                let before = lazy.stats();
+                let writer = Writer::open_lazily(lazy.clone(), CELL, 11, 0).await.unwrap();
+                let [lazy_creates, lazy_gets] = made(&lazy, &before);
+                assert_eq!((eager_creates, lazy_creates), (1, 0), "the first state's PUT");
+                assert_eq!(eager_gets, lazy_gets + 1, "the GET counting it");
+                assert_eq!(states(&lazy).await.len(), 1, "no state of its epoch yet: mid-take");
+
+                let before = lazy.stats();
+                writer.settle().await.unwrap();
+                assert_eq!(made(&lazy, &before), [1, 1], "its PUT, then a GET of the record");
+                let of = async |bucket: &ObjectBucket| -> Vec<_> {
+                    let states = states(bucket).await.into_iter();
+                    states
+                        .map(|state| (state.epoch, state.n, state.end, state.closed_end))
+                        .collect()
+                };
+                assert_eq!(of(&lazy).await, of(&eager).await, "the state an eager open wrote");
+                let of = |head: layout::Head| (head.end, head.state, ids(&head));
+                assert_eq!(of(writer.head().await), of(opened.head().await));
+                let before = lazy.stats();
+                writer.settle().await.unwrap();
+                assert_eq!(made(&lazy, &before), [0, 0], "counted once");
+            });
+        }
+
+        /// Review 738: a lazy writer lists as uploaded only the versions its claim found named by
+        /// the newest state until its first state counts; one cut by a segment its take walked
+        /// past that state's end, never acknowledged, is listed once it does.
+        #[test]
+        fn lazy_writers_list_walked_cuts_once_their_first_state_counts() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&first, 1, 0xa).await;
+                first.acknowledge().await.unwrap();
+                cutting(&first, 2, 0xb).await;
+                let lazy = Writer::open_lazily(bucket.clone(), CELL, 11, 0).await.unwrap();
+                assert_eq!(ids(&lazy.head().await), vec![0xa, 0xb], "the walk found 0xb cut");
+                let listed = |versions: Vec<layout::Version>| -> Vec<u64> {
+                    versions.iter().map(|version| version.id).collect()
+                };
+                assert!(!lazy.counted());
+                assert_eq!(listed(lazy.versions().await), vec![0xa], "0xb not yet uploaded");
+                lazy.settle().await.unwrap();
+                assert!(lazy.counted());
+                assert_eq!(listed(lazy.versions().await), vec![0xa, 0xb]);
+            });
+        }
+
+        /// Review 739: a lazy writer whose claim found a take mid-way, the newest state's epoch
+        /// not the one before its own, lists no version until its first state counts, a newer
+        /// predecessor's state yet to land maybe naming versions another take loses; and an
+        /// acknowledgement with nothing new counts that state before it returns.
+        #[test]
+        fn lazy_writers_after_a_take_mid_way_list_versions_once_counted() {
+            futures::executor::block_on(async {
+                let bucket = carried().await;
+                claim(&bucket, 11).await;
+                let lazy = Writer::open_lazily(bucket.clone(), CELL, 12, 0).await.unwrap();
+                assert_eq!(ids(&lazy.head().await), vec![0xa]);
+                assert_eq!(lazy.versions().await, vec![], "none acknowledged for sure yet");
+                assert!(lazy.acknowledge().await.is_ok());
+                assert!(lazy.counted(), "counted by the acknowledgement, with nothing new");
+                let listed: Vec<u64> = lazy.versions().await.iter().map(|v| v.id).collect();
+                assert_eq!(listed, vec![0xa]);
+            });
+        }
+
+        /// Rule `state_before_ack` (doc-33 Take step 5): a lazy writer's first acknowledgement's
+        /// GET is sent once its first state's PUT returned, and counts it. Without the rule, it
+        /// acknowledges with no state of its epoch; a taker after it goes on from the epoch before
+        /// and loses what it acknowledged.
+        #[test]
+        fn lazy_writers_acknowledge_nothing_before_their_first_state_counts() {
+            let kept = |rules: Rules| {
+                crate::set_rules(rules);
+                let kept = futures::executor::block_on(async {
+                    let bucket = carried().await;
+                    let lazy = Writer::open_lazily(bucket.clone(), CELL, 11, 0).await.unwrap();
+                    let extent = ExtentId::new(CELL.id, lazy.chain().next_sequence());
+                    let extents = vec![(extent, b"lazy".to_vec())];
+                    let commit = Commit { tag: 3, extents, ..Commit::default() };
+                    let segment = add(&lazy, commit).unwrap();
+                    lazy.upload(segment).await.unwrap();
+                    assert_eq!(lazy.acknowledge().await, Ok(Some(segment)), "told uploaded");
+                    let next = Writer::open(bucket.clone(), CELL, 12, 0).await.unwrap();
+                    next.location(extent).is_some()
+                });
+                crate::set_rules(Rules::ALL);
+                kept
+            };
+            assert!(kept(Rules::ALL), "what the lazy writer acknowledged, its taker holds");
+            let unordered = Rules { state_before_ack: false, ..Rules::ALL };
+            assert!(!kept(unordered), "acknowledged with no state of its epoch, then lost");
+        }
+
+        /// doc-33 Take step 5 (specs/bucket's BucketLazyOpenRace): a lazy taker's first state
+        /// landing after a later take froze the cell is a late state; its writer, its GET finding
+        /// the later claim, acknowledges nothing, and every commit acknowledged before stays the
+        /// cell's, for the later taker and for one after it.
+        #[test]
+        fn lazy_first_states_racing_a_later_take_lose_nothing_acknowledged() {
+            futures::executor::block_on(async {
+                let bucket = carried().await;
+                let acknowledged = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                let lazy = Writer::open_lazily(bucket.clone(), CELL, 11, 0).await.unwrap();
+                let (segment, through) = (uploaded(&lazy, 3).await, lazy.state().through);
+                let later = Writer::open(bucket.clone(), CELL, 12, 0).await.unwrap();
+                assert_eq!(later.taken().head.end, acknowledged.end + 1, "the walked segment too");
+                assert_eq!(
+                    lazy.acknowledge().await,
+                    Err(Error::Fenced),
+                    "its GET, the later claim"
+                );
+                assert_eq!(lazy.state().through, through, "nothing acknowledged");
+                let landed = states(&bucket).await;
+                assert!(
+                    landed.iter().any(|state| (state.epoch, state.n) == (2, 0)),
+                    "its first state landed, late: {landed:?}"
+                );
+                assert!(lazy.settle().await.is_err(), "stopped");
+                let last = Writer::open(bucket.clone(), CELL, 13, 0).await.unwrap();
+                let head = last.head().await;
+                assert_eq!(head.end, segment, "on from the later take's end, past nothing lazy");
+                assert_eq!(ids(&head), vec![0xa], "the version acknowledged, named still");
+            });
+        }
+
         /// A take freezes where the epoch it goes on from ends: its newest state, then its
         /// segments acknowledged past it, walked; its first state carries what it froze, and the
         /// writer taken over acknowledges nothing after.
         #[test]
         fn takes_freeze_recover_and_open_with_their_first_state() {
             futures::executor::block_on(async {
-                let bucket = memory();
+                let bucket = ratcheted();
                 lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                 let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 cutting(&first, 1, 0xa).await;
@@ -2565,6 +3037,286 @@ mod tests {
             });
         }
 
+        /// Board 16447: a host's state recovered from a view walked past the newest state's end,
+        /// counting a segment landed and not acknowledged, recovered on to a head a take froze
+        /// before it, names what that head names alone, never the segment walked (which a taker's
+        /// first state would then name as its own epoch's).
+        #[test]
+        fn recoveries_on_from_views_walked_past_a_takes_end_keep_to_its_head() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                let a = uploaded(&writer, 1).await;
+                writer.acknowledge().await.unwrap();
+                let b = uploaded(&writer, 2).await;
+                let keys = Ring::keyless();
+                let view = states::view(&*bucket, CELL, &keys).await.unwrap().unwrap();
+                assert_eq!(view.end, b + 1, "the view walks what landed");
+                let before =
+                    recovery::recover_from(&*bucket, CELL, None, Some(view.clone()), &keys);
+                let before = before.await.unwrap();
+                assert_eq!(before.state.through, Some(b));
+                let frozen = layout::Head { end: a + 1, ..view };
+                let on = recovery::recover_on(&*bucket, None, before, Some(frozen), &keys).await;
+                assert_eq!(on.unwrap().state.through, Some(a), "what the take's head names");
+            });
+        }
+
+        /// Review 721: the newest state is read by two listings, the epochs then an epoch's
+        /// states; a state of a newer epoch landing between, and a pass deleting the older
+        /// epoch's then, leaves the epochs listed holding none: the epochs are listed again, and
+        /// the newer state found, never none (which a take would open at the first segment).
+        #[test]
+        fn newest_states_landing_between_the_listings_are_found() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&writer, 1, 0xa).await;
+                writer.acknowledge().await.unwrap();
+                let older = states(&bucket).await;
+                assert_eq!(older.iter().map(|state| state.epoch).collect::<Vec<_>>(), [1]);
+                let head = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                let (landing, once) = (bucket.clone(), AtomicBool::new(false));
+                fail::cfg_callback("states::epochs_listed", move || {
+                    if once.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let (bucket, head) = (landing.clone(), head.clone());
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            claim_record(&bucket, 2).await;
+                            let newer = EpochState::of(&head, 2, 0);
+                            crate::states::create(&*bucket, CELL, &newer).await.unwrap();
+                            for state in crate::testing::states(&*bucket, CELL).await {
+                                if matches!(
+                                    layout::kind(&state.key),
+                                    layout::Kind::State { epoch: 1, .. }
+                                ) {
+                                    bucket::delete(&*bucket, &state.key).await.unwrap();
+                                }
+                            }
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let newest = newest(&bucket).await;
+                fail::remove("states::epochs_listed");
+                assert_eq!(newest.unwrap().map(|state| state.epoch), Some(2));
+            });
+        }
+
+        /// Review 728: an epoch listed before it wrote its first state, read with none, writes it
+        /// before the epoch under it is read, and a pass deletes that epoch's: the newest is still
+        /// the new epoch's, never none.
+        #[test]
+        fn first_states_landing_while_older_epochs_are_read_are_found() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&writer, 1, 0xa).await;
+                writer.acknowledge().await.unwrap();
+                let head = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                claim_record(&bucket, 2).await;
+                let listed = format!("{}{}listed", Paths::epoch(CELL, 2), layout::SEGMENTS);
+                bucket::create(&*bucket, &listed, b"x".to_vec()).await.unwrap();
+                let (landing, once) = (bucket.clone(), AtomicBool::new(false));
+                fail::cfg_callback("states::epoch_read", move || {
+                    if once.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let (bucket, head) = (landing.clone(), head.clone());
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            let newer = EpochState::of(&head, 2, 0);
+                            crate::states::create(&*bucket, CELL, &newer).await.unwrap();
+                            for state in crate::testing::states(&*bucket, CELL).await {
+                                if matches!(
+                                    layout::kind(&state.key),
+                                    layout::Kind::State { epoch: 1, .. }
+                                ) {
+                                    bucket::delete(&*bucket, &state.key).await.unwrap();
+                                }
+                            }
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let newest = newest(&bucket).await;
+                fail::remove("states::epoch_read");
+                assert_eq!(newest.unwrap().map(|state| state.epoch), Some(2));
+            });
+        }
+
+        /// doc-33, Keys (the user, 2026-12-06): a claim converting a cell of 38 names its own
+        /// epoch the first under its own path; what its writer and those after write goes there,
+        /// what the 38 writer wrote keeps its flat keys, read where it is, and no take after moves
+        /// the line.
+        #[test]
+        fn converted_cells_write_new_epochs_under_their_paths() {
+            futures::executor::block_on(async {
+                let backend = Arc::new(InMemory::new());
+                let before = at(&backend, 5);
+                lifecycle::create(&*before, CELL, 0).await.unwrap();
+                let old = Writer::open(before.clone(), CELL, 10, 0).await.unwrap();
+                let a = ExtentId::new(CELL.id, old.chain().next_sequence());
+                let extents = vec![(a, b"old".to_vec())];
+                let first = add(&old, Commit { tag: 1, extents, ..Commit::default() }).unwrap();
+                old.upload(first).await.unwrap();
+                old.acknowledge().await.unwrap();
+
+                let after = at(&backend, 6);
+                let next = Writer::open(after.clone(), CELL, 11, 0).await.unwrap();
+                assert_eq!((record(&after).await.paths_from, next.paths()), (2, Paths { from: 2 }));
+                let b = ExtentId::new(CELL.id, next.chain().next_sequence());
+                let extents = vec![(b, b"new".to_vec())];
+                let second = add(&next, Commit { tag: 2, extents, ..Commit::default() }).unwrap();
+                next.upload(second).await.unwrap();
+                next.acknowledge().await.unwrap();
+                next.checkpoint().await.unwrap();
+                let keys: Vec<String> = (bucket::list(&*after, &CELL.prefix()).await.unwrap())
+                    .into_iter()
+                    .map(|meta| meta.key)
+                    .collect();
+                let (flat, own) = (layout::flat::segment(CELL, first, 1), Paths::epoch(CELL, 2));
+                assert!(keys.contains(&flat), "the 38 writer's segment where it was: {keys:?}");
+                let new = Keys::segment(next.paths(), CELL, second, 2);
+                assert!(new.starts_with(&own) && keys.contains(&new), "{keys:?}");
+                let checkpoint = Keys::checkpoint(next.paths(), CELL, second, 2);
+                assert!(checkpoint.starts_with(&own) && keys.contains(&checkpoint), "{keys:?}");
+
+                let third = Writer::open(after.clone(), CELL, 12, 0).await.unwrap();
+                assert_eq!((record(&after).await.paths_from, third.paths().from), (2, 2));
+                let state = recovery::recover(&*after, CELL, None).await.unwrap().state;
+                for (extent, held) in [(a, &b"old"[..]), (b, &b"new"[..])] {
+                    let location = state.extents.get(&extent).unwrap();
+                    let read = crate::testing::read(&after, extent, location).await.unwrap();
+                    assert_eq!(read, held, "{extent:?} at {}", location.key);
+                }
+            });
+        }
+
+        /// Review 731: takes one after another, each landing its first state while the newest is
+        /// read and a pass then deleting the state before, leave each read of the epochs finding
+        /// none: none found twice is still not none, the epochs above read again find the newest.
+        #[test]
+        fn first_states_of_takes_one_after_another_are_found() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&writer, 1, 0xa).await;
+                writer.acknowledge().await.unwrap();
+                let head = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                let (landing, taken) = (bucket.clone(), AtomicU64::new(1));
+                fail::cfg_callback("states::epochs_listed", move || {
+                    let before = taken.fetch_add(1, Ordering::SeqCst);
+                    if before > 2 {
+                        return;
+                    }
+                    let (bucket, head) = (landing.clone(), head.clone());
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            claim_record(&bucket, before + 1).await;
+                            let newer = EpochState::of(&head, before + 1, 0);
+                            crate::states::create(&*bucket, CELL, &newer).await.unwrap();
+                            for state in crate::testing::states(&*bucket, CELL).await {
+                                if matches!(
+                                    layout::kind(&state.key),
+                                    layout::Kind::State { epoch, .. } if epoch <= before
+                                ) {
+                                    bucket::delete(&*bucket, &state.key).await.unwrap();
+                                }
+                            }
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let newest = newest(&bucket).await;
+                fail::remove("states::epochs_listed");
+                assert!(newest.unwrap().is_some_and(|state| state.epoch >= 2));
+            });
+        }
+
+        /// Review 728: recovery on from a view keeps what it read only while the take's head keys
+        /// it alike; an epoch moved since to its own path (doc-33, Keys: the record's line
+        /// lowered) is read anew where it now is, never by the flat keys it left.
+        #[test]
+        fn recoveries_on_across_an_epochs_move_read_it_where_it_is() {
+            futures::executor::block_on(async {
+                let backend = Arc::new(InMemory::new());
+                let before = at(&backend, 5);
+                lifecycle::create(&*before, CELL, 0).await.unwrap();
+                let old = Writer::open(before.clone(), CELL, 10, 0).await.unwrap();
+                let a = ExtentId::new(CELL.id, old.chain().next_sequence());
+                let extents = vec![(a, b"old".to_vec())];
+                let first = add(&old, Commit { tag: 1, extents, ..Commit::default() }).unwrap();
+                old.upload(first).await.unwrap();
+                old.acknowledge().await.unwrap();
+                let after = at(&backend, 6);
+                drop(Writer::open(after.clone(), CELL, 11, 0).await.unwrap());
+                let was = recovery::recover(&*after, CELL, None).await.unwrap();
+                assert!(was.state.extents[&a].key.starts_with(&layout::flat::segments(CELL)));
+
+                for meta in bucket::list(&*after, &layout::flat::segments(CELL)).await.unwrap() {
+                    let layout::Kind::Segment { segment, epoch, .. } = layout::kind(&meta.key)
+                    else {
+                        continue;
+                    };
+                    let bytes = bucket::get(&*after, &meta.key).await.unwrap().unwrap().bytes;
+                    let moved = Keys::segment(Paths::NEW, CELL, segment, epoch);
+                    bucket::create(&*after, &moved, bytes).await.unwrap();
+                    bucket::delete(&*after, &meta.key).await.unwrap();
+                }
+                let head = head::get(&*after, CELL).await.unwrap().unwrap();
+                let moved = layout::Head { paths: Paths::NEW, ..head };
+                let keys = Ring::keyless();
+                let on = recovery::recover_on(&*after, None, was, Some(moved), &keys).await;
+                let state = on.unwrap().state;
+                let location = &state.extents[&a];
+                assert!(location.key.starts_with(&Paths::epoch(CELL, 1)), "{}", location.key);
+                let read = crate::testing::read(&after, a, location).await.unwrap();
+                assert_eq!(read, b"old");
+            });
+        }
+
+        /// doc-33, Keys: a fork of a version a cell of 38 cut before a take converted it reads
+        /// the parent's flat keys of that epoch, by the parent's record; the child, a new cell,
+        /// has every epoch under its own path.
+        #[test]
+        fn forks_of_versions_cut_before_a_conversion_read_their_flat_keys() {
+            futures::executor::block_on(async {
+                let backend = Arc::new(InMemory::new());
+                let before = at(&backend, 5);
+                let extent = ExtentId::new(CELL.id, 1);
+                let extents = vec![(extent, b"kept".to_vec())];
+                let (old, origin) = crate::testing::versioned(&before, CELL, extents).await;
+                drop(old);
+
+                let after = at(&backend, 6);
+                let next = Writer::open(after.clone(), CELL, 11, 0).await.unwrap();
+                assert!(!next.paths().per_epoch(origin.epoch), "the version's epoch is flat");
+                let child = layout::test_cell(2);
+                let version = crate::testing::VERSION;
+                crate::testing::fork_version(&*after, child, version, origin, 42).await.unwrap();
+                let made = bucket::get(&*after, &layout::head(child)).await.unwrap().unwrap();
+                assert_eq!(Record::decode(child, &made.bytes).unwrap().paths_from, 1);
+                let state = recovery::recover(&*after, child, Some(origin)).await.unwrap().state;
+                let location = state.extents.get(&extent).unwrap();
+                assert!(location.key.starts_with(&layout::flat::segments(CELL)), "{location:?}");
+                let read = crate::testing::read(&after, extent, location).await.unwrap();
+                assert_eq!(read, b"kept");
+            });
+        }
+
         /// Rule `prefix_before_get`: the segments an acknowledgement names are fixed before its GET
         /// is sent. Without it, one landing between the GET and its answer, after a take froze the
         /// cell, is told uploaded, though the taker holds it not.
@@ -2573,7 +3325,7 @@ mod tests {
             let acks = |rules: Rules| {
                 crate::set_rules(rules);
                 let told = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Arc::new(Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap());
                     let a = uploaded(&writer, 1).await;
@@ -2620,7 +3372,7 @@ mod tests {
             let reads = |rules: Rules| {
                 crate::set_rules(rules);
                 let read = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     cutting(&writer, 1, 0xa).await;
@@ -2648,7 +3400,7 @@ mod tests {
                 crate::set_rules(rules);
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
                 let read = runtime.unwrap().block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Arc::new(Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap());
                     cutting(&writer, 1, 0xa).await;
@@ -2683,6 +3435,100 @@ mod tests {
             assert_eq!(reads(once), (true, false), "a drop never counted, trusted");
         }
 
+        /// board 16361: a take landing between a read's GET of the record and its listing of the
+        /// states, its claim and its taker's first state, leaves a state of an epoch past the
+        /// record read. A race, not corruption: the read reads the record again, and the take it
+        /// was for goes on from the take that landed.
+        #[test]
+        fn takes_landing_between_a_reads_record_and_states_are_read_again() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                let a = cutting(&first, 1, 0xa).await;
+                first.acknowledge().await.unwrap();
+                let (bucket2, once) = (bucket.clone(), AtomicBool::new(false));
+                // The failpoint is the process's: this test's read alone, on this thread, lands
+                // the take, never another test's running beside it.
+                let reader = std::thread::current().id();
+                fail::cfg_callback("head::record_read", move || {
+                    if std::thread::current().id() != reader || once.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let bucket = bucket2.clone();
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            let landed = Writer::open(bucket, CELL, 11, 0).await.unwrap();
+                            assert_eq!(landed.epoch(), 2);
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let opened = Writer::open(bucket.clone(), CELL, 12, 0).await;
+                fail::remove("head::record_read");
+                let opened = opened.unwrap();
+                let taken = &opened.taken().head;
+                assert_eq!((opened.epoch(), taken.end, ids(taken)), (3, a + 1, vec![0xa]));
+                let newest = states(&bucket).await.pop().unwrap();
+                assert_eq!((newest.epoch, newest.n, newest.closed_end), (3, 0, a + 1));
+            });
+        }
+
+        /// board 16361 (review 700): a state of an epoch past its record, the record read again
+        /// unchanged, is no take's that landed between the reads, as no record before the claim
+        /// of a state's epoch stands after it: corrupt, never read again without end.
+        #[test]
+        fn states_past_a_record_no_take_changed_are_corrupt() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                assert_eq!(first.epoch(), 1);
+                let past = EpochState { epoch: 9, n: 0, ..EpochState::default() };
+                states::create(&*bucket, CELL, &past).await.unwrap();
+                let read = head::get(&*bucket, CELL).await;
+                assert!(matches!(read, Err(Error::Corrupt(_))), "head::get: {read:?}");
+                let trusted = states::trusted(&*bucket, CELL).await;
+                assert!(matches!(trusted, Err(Error::Corrupt(_))), "states::trusted: {trusted:?}");
+            });
+        }
+
+        /// board 16361: a taker whose claim another's take followed, that taker opening with its
+        /// first state before this one freezes, finds a state of an epoch past its claim's: it was
+        /// taken over ([`Error::Fenced`]), its cell not corrupt, and writes no state.
+        #[test]
+        fn takers_taken_over_before_they_freeze_are_fenced() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&first, 1, 0xa).await;
+                first.acknowledge().await.unwrap();
+                let kms = crate::keys::testing::host_kms();
+                let read = head::read(&*bucket, CELL).await.unwrap();
+                let taking = head::Taking { holder: 11, ..head::Taking::default() };
+                let (held, keys) =
+                    crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
+                let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await;
+                let after = Writer::open(bucket.clone(), CELL, 12, 0).await.unwrap();
+                assert_eq!(after.epoch(), 3);
+                let late = Writer::holding(
+                    bucket.clone(),
+                    CELL,
+                    held,
+                    None,
+                    ring.unwrap(),
+                    crate::writer::Open::Eager,
+                )
+                .await;
+                assert_eq!(late.map(drop), Err(Error::Fenced));
+                let epochs: Vec<_> = states(&bucket).await.iter().map(|s| s.epoch).collect();
+                assert_eq!(epochs, [1, 3], "the late taker wrote no state");
+            });
+        }
+
         /// Rule `contiguous_prefix`: a take's walk stops at the first segment missing. Without it,
         /// it counts a segment past a gap, never acknowledged, and its recovery finds the gap.
         #[test]
@@ -2690,7 +3536,7 @@ mod tests {
             let opens = |rules: Rules| {
                 crate::set_rules(rules);
                 let opened = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     let a = uploaded(&writer, 1).await;
@@ -2716,7 +3562,7 @@ mod tests {
             let carries = |rules: Rules| {
                 crate::set_rules(rules);
                 let carried = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     cutting(&writer, 1, 0xa).await;
@@ -2739,7 +3585,7 @@ mod tests {
             let ends = |rules: Rules| {
                 crate::set_rules(rules);
                 let end = futures::executor::block_on(async {
-                    let bucket = memory();
+                    let bucket = ratcheted();
                     lifecycle::create(&*bucket, CELL, 0).await.unwrap();
                     let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                     cutting(&writer, 1, 0xa).await;

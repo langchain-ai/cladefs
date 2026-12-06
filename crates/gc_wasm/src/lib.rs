@@ -47,6 +47,8 @@ pub struct CollectResult {
     pub retired: usize,
     pub skipped: usize,
     pub removed: usize,
+    /// cladefs: 1 when the pass left the cell whole, a take of it mid-way (doc-33).
+    pub taking: usize,
     /// Present when another pass holds the cell (`"held"`) or swept it since `sweep_since_ms`
     /// (`"swept"`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -517,6 +519,7 @@ mod wasm_api {
                 retired: report.retired,
                 skipped: report.skipped,
                 removed: report.removed,
+                taking: report.taking,
                 left: None,
                 metrics: Some(shared.take()),
             },
@@ -525,6 +528,8 @@ mod wasm_api {
                 left: Some(match left {
                     Left::Held => "held",
                     Left::Swept => "swept",
+                    // cladefs: doc-33's collector, the cell's record changing as it read it.
+                    Left::Reread => "reread",
                 }),
                 ..CollectResult::default()
             },
@@ -607,7 +612,7 @@ mod wasm_api {
     pub async fn live_cell(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
-        let record = head::live(&bucket, cell).await.map_err(err_to_js)?;
+        let record = head::live_record(&bucket, cell).await.map_err(err_to_js)?;
         let (live, origin_parent, origin_at) = match record {
             Some(head) => match head.origin() {
                 Some(o) => (true, Some(o.parent.to_string()), Some(Short(o.at).to_string())),

@@ -2181,7 +2181,7 @@ mod tests {
             let commit = Commit { tag, ..Commit::default() };
             let objects = SegmentBuilder::from(commit)
                 .close(&mut before.chain())
-                .frame(before.keys().encrypting());
+                .frame_as(before.keys().encrypting(), before.framing());
             segments.push(before.add_segment(objects).unwrap());
         }
         // An open cell takes the cell over, opening, its fence after the writer's.
@@ -2209,9 +2209,9 @@ mod tests {
     fn footers(bucket: &RoutedBucket, cell: crate::CellId) -> Vec<bucket_cell::layout::Footer> {
         use bucket_cell::layout;
         futures::executor::block_on(async {
-            let listed = bucket_cell::Bucket::list(bucket, &layout::segments(cell)).await;
+            let listed = bucket_cell::testing::objects(bucket, cell, "segment").await;
             let mut footers = Vec::new();
-            for meta in listed.unwrap() {
+            for meta in listed {
                 let object = bucket_cell::Bucket::get(bucket, &meta.key).await.unwrap();
                 footers.push(layout::Segment::footer(&object.bytes).unwrap());
             }
@@ -2958,9 +2958,9 @@ mod tests {
             files
         };
         // The bucket's objects under `prefix`.
-        let objects = |prefix: String| -> Vec<Vec<u8>> {
+        let objects = |kind: &str| -> Vec<Vec<u8>> {
             futures::executor::block_on(async {
-                let listed = bucket_cell::Bucket::list(&*bucket, &prefix).await.unwrap();
+                let listed = bucket_cell::testing::objects(&*bucket, cell, kind).await;
                 let mut objects = Vec::new();
                 for meta in listed {
                     let object = bucket_cell::Bucket::get(&*bucket, &meta.key).await.unwrap();
@@ -2970,13 +2970,13 @@ mod tests {
             })
         };
         // The cell's segments but its writer's fence, which holds no commit.
-        let mut segments: Vec<_> = objects(layout::segments(cell))
+        let mut segments: Vec<_> = objects("segment")
             .into_iter()
             .filter(|bytes| !layout::Segment::footer(bytes).unwrap().contents.commits.is_empty())
             .collect();
         segments.sort();
         assert_eq!(segments.len(), 2);
-        let mut own = objects(layout::extents(cell));
+        let mut own = objects("extent");
         own.sort();
         assert_eq!(own.len(), 1);
         assert_eq!((files("segments"), files("extents")), (Vec::new(), Vec::new()));
@@ -3015,7 +3015,6 @@ mod tests {
     /// storage under the CRC it fails (TASK-153.11).
     #[tokio::test(flavor = "multi_thread")]
     async fn files_with_flipped_bytes_are_not_uploaded() {
-        use bucket_cell::layout;
         let dir = tempfile::tempdir().unwrap();
         let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
         let open_cell = kept_in(dir.path().join("store"), (1 << 30, None), &bucket.clone(), idle())
@@ -3041,11 +3040,11 @@ mod tests {
         // goes, so that its reads read the disk (TASK-433).
         local_cell::pages::shared().evict_to(0);
         assert_eq!(open_cell.commit(None).await, Err(crate::error::Errno::EIO));
-        let listed = |prefix: String| -> Vec<String> {
-            let listed = bucket_cell::Bucket::list(&*bucket, &prefix);
-            futures::executor::block_on(listed).unwrap().into_iter().map(|meta| meta.key).collect()
+        let listed = |kind: &str| -> Vec<String> {
+            let listed = bucket_cell::testing::objects(&*bucket, cell, kind);
+            futures::executor::block_on(listed).into_iter().map(|meta| meta.key).collect()
         };
-        assert_eq!(listed(layout::extents(cell)), Vec::<String>::new());
+        assert_eq!(listed("extent"), Vec::<String>::new());
     }
 
     /// A commit waits for its upload no longer than it takes: once another writer has the cell,
@@ -3830,9 +3829,8 @@ mod tests {
             assert_eq!(commit.await.unwrap(), Ok(()));
         }
         // The open cell's segments closed, in the bucket: those of the commits waiting.
-        let prefix = bucket_cell::layout::segments(cell);
-        let closed = futures::executor::block_on(bucket_cell::Bucket::list(&*bucket, &prefix));
-        let closed = closed.unwrap();
+        let closed =
+            futures::executor::block_on(bucket_cell::testing::objects(&*bucket, cell, "segment"));
         assert_eq!(closed.len(), local_cell::upload::IN_FLIGHT);
         open_cell.wait_uploaded().await.unwrap();
         let (extents, _) = uploaded(&bucket, cell);
@@ -4147,7 +4145,10 @@ mod tests {
                 .map(|meta| (meta.key, meta.size))
                 .collect();
         let tails: u64 = (0..4)
-            .map(|segment| sizes[&layout::segment(cell, segment, 1)].min(bucket_cell::object::TAIL))
+            .map(|segment| {
+                let key = layout::Keys::segment(bucket_cell::testing::paths(), cell, segment, 1);
+                sizes[&key].min(bucket_cell::object::TAIL)
+            })
             .sum();
         // Its head, read once, the recovery starting from it, then
         // swapped to take it (TASK-449, TASK-515). The segments' tails it names, all at once: no
@@ -4979,7 +4980,8 @@ mod tests {
         write(&parent, 1, &pattern(1, BLOCK)).await;
         parent.commit(Some(b"root")).await.unwrap();
         // The fork's segment, after the commit's, lands after the next.
-        let segment = |number| bucket_cell::layout::segment(cell, number, 1);
+        let paths = bucket_cell::testing::paths();
+        let segment = |number| bucket_cell::layout::Keys::segment(paths, cell, number, 1);
         let (forking, next) = (segment(1), segment(2));
         gated.hold.send_replace(Hold::Key(forking));
         let child = crate::host_cell::fork_child(cell);
@@ -5525,7 +5527,7 @@ mod tests {
             let footer = Chain::new(cell, 1, 0, 0).close(contents);
             let encoded =
                 Segment { data: payload.clone(), footer }.encode(ring.encrypting().as_key());
-            let key = layout::segment(cell, 1, 1);
+            let key = layout::flat::segment(cell, 1, 1);
             bucket.put(&key, encoded.into(), PutMode::Create).await.unwrap();
             let loc = Location { key: key.into(), offset: 0, len: payload.len() as u64 };
             let read =

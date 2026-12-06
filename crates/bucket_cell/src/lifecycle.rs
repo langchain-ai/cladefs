@@ -207,8 +207,10 @@ pub async fn create_fork_head(
         Ok(())
     };
 
+    // cladefs: read trusted (doc-33, Readers): of a parent of 39, a late state of a writer taken
+    // over, never counted, may name a version or a share its cell no longer has (review 706).
     if crosses {
-        let parent = head::get(bucket, origin.parent).await?;
+        let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
         check_parent(parent.as_ref())?;
     }
 
@@ -258,10 +260,15 @@ pub async fn create_fork_head(
     // Re-read parent head AFTER the reference is durable to linearize with concurrent
     // drop_versions / unshare / delete / shred (or abandon cleanly if reference creation itself
     // failed so `child` is never left stranded in `Made::Forking`; review 522 #3343).
+    // cladefs: and the keys its epochs have, which the child's record names (doc-33, Keys).
+    let mut origin_paths = None;
     let refused = match ref_err {
         Some(err) => Some(err),
-        None => match head::get(bucket, origin.parent).await {
-            Ok(parent) => check_parent(parent.as_ref()).err(),
+        None => match crate::states::trusted_waiting(bucket, origin.parent).await {
+            Ok(parent) => {
+                origin_paths = parent.as_ref().map(|parent| parent.paths);
+                check_parent(parent.as_ref()).err()
+            }
             Err(err) => Some(err),
         },
     };
@@ -290,6 +297,7 @@ pub async fn create_fork_head(
         Some(h) if h.deleted() => Err(Error::Deleted),
         Some(mut h) if h.forking().is_some() => {
             h.made = Made::Clone(origin);
+            h.origin_paths = origin_paths;
             Ok(Step::Write(h, ()))
         }
         Some(_) => Ok(Step::Stop(())),
@@ -718,17 +726,22 @@ mod full_ops {
         if check_decommissioned().await? {
             return Err(Error::Decommissioned(incarnation));
         }
+        // cladefs: and the keys its parent's epochs have, which the child's record names (doc-33,
+        // Keys).
+        let mut origin_paths = None;
         if let Some(origin) = origin
             && let Some(parent) = head::get(bucket, origin.parent).await?
-            && parent.shredded
         {
-            return Err(crate::keys::shredded(origin.parent));
+            if parent.shredded {
+                return Err(crate::keys::shredded(origin.parent));
+            }
+            origin_paths = Some(parent.paths);
         }
         let made = match origin {
             Some(origin) => Made::Clone(origin),
             None => Made::Root,
         };
-        let mut head = Head::of(made, keys.owner);
+        let mut head = Head { origin_paths, ..Head::of(made, keys.owner) };
         head.promoting = Some(incarnation);
         head.kind = Some(kind);
         head.keks.extend(keys.kek.clone());
@@ -1452,13 +1465,19 @@ mod full_ops {
             }
         }
         failpoint!("version::checked");
+        // cladefs: the keys its parent's record gives its epochs, as read for the version, which
+        // the child's names, so that its recovery reads nothing of its parent's but the version's
+        // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
+        // recovery tries either layout's key.
+        let origin_paths = parent_head.as_ref().map(|head| head.paths);
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
         let (made, left) = change_leaving(bucket, child, start, |found| match found {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
-                Ok(Step::Write(Head { made: Made::Clone(origin), ..found }, true))
+                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),
         })
@@ -1745,6 +1764,8 @@ pub async fn delete_fork(
 #[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
     use crate::testing::{Direct, SimBucket};
     use futures::executor::block_on;
@@ -1808,7 +1829,11 @@ mod tests {
         let cut = NewVersion { id: 0xa, keep_last: None };
         let batch = SegmentBuilder::from(Commit { tag: 1, ..Commit::default() });
         let at = writer
-            .add_segment(batch.cut(cut, &mut writer.chain()).frame(writer.keys().encrypting()))
+            .add_segment(
+                batch
+                    .cut(cut, &mut writer.chain())
+                    .frame_as(writer.keys().encrypting(), writer.framing()),
+            )
             .unwrap();
         block_on(writer.upload(at)).unwrap();
         block_on(writer.acknowledge()).unwrap();
@@ -1819,7 +1844,7 @@ mod tests {
             block_on(fork_version(&*bucket, child, id, origin, child.id, Parents::Kms(&kms, None)))
         };
         let record = |cell| read(&*bucket, cell);
-        let checkpoint = layout::checkpoint(cell, at, writer.epoch());
+        let checkpoint = writer.paths().checkpoint(cell, at, writer.epoch());
         let checkpointed = || block_on(bucket::get(&*bucket, &checkpoint)).unwrap().is_some();
 
         assert_eq!(restore(celled(1, 3), 0xb), Err(Error::Deleted), "no such version");
@@ -1902,8 +1927,21 @@ mod tests {
         assert_eq!((ended.epoch, ended.made, ended.owner), (Head::FINAL, Made::Root, 0x33));
         assert!(matches!(take(&bucket, test_cell(3), 3), Err(Error::Deleted)));
         block_on(delete(&bucket, test_cell(4), 2, 0)).unwrap();
-        let deleted =
-            Head { epoch: Head::FINAL, holder: 2, token: u64::MAX, ..Head::of(Made::Own, 2) };
+        // Of the format its bucket's gate writes: a record of 39 once ratcheted, 38 before
+        // (board 16382).
+        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let paths = match format >= 39 {
+            true => layout::Paths::NEW,
+            false => layout::Paths::FLAT,
+        };
+        let deleted = Head {
+            format,
+            paths,
+            epoch: Head::FINAL,
+            holder: 2,
+            token: u64::MAX,
+            ..Head::of(Made::Own, 2)
+        };
         assert_eq!(read(&bucket, test_cell(4)), Some(deleted));
         let taking = head::Taking { holder: 5, token: 7, ..head::Taking::default() };
         block_on(create(&bucket, test_cell(5), 0x55)).unwrap();
@@ -2054,7 +2092,7 @@ mod tests {
             });
             let objects = batch
                 .cut(NewVersion { id: 0x10, keep_last: None }, &mut pwriter.chain())
-                .frame(pwriter.keys().encrypting());
+                .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let seg = pwriter.add_segment(objects).unwrap();
             pwriter.upload(seg).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -2123,7 +2161,7 @@ mod tests {
                 vec![(c_ext1, b"own-1".to_vec()), (c_precopied_freed, b"gone".to_vec())],
                 &mut chain,
             )
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let s0 = cwriter.add_segment(seg0).unwrap();
             cwriter.upload(s0).await.unwrap();
             // Head has not advanced yet while commit is continued.
@@ -2139,7 +2177,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain)
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let s1 = cwriter.add_segment(seg1).unwrap();
             cwriter.upload(s1).await.unwrap();
             let mut extra_spent = Spent::default();
@@ -2336,7 +2374,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let s = pwriter.add_segment(pseg).unwrap();
             pwriter.upload(s).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -2401,7 +2439,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut chain_a)
-            .frame(w_a.keys().encrypting());
+            .frame_as(w_a.keys().encrypting(), w_a.framing());
             let sa = w_a.add_segment(seg_a).unwrap();
             w_a.upload(sa).await.unwrap();
             w_a.acknowledge_with_checkpoint(&Spent::default(), u64::MAX).await.unwrap();
@@ -2433,10 +2471,10 @@ mod tests {
                 vec![(ExtentId::new(solo.id, 1), b"staged-solo".to_vec())],
                 &mut chain_solo,
             )
-            .frame(w_solo.keys().encrypting());
+            .frame_as(w_solo.keys().encrypting(), w_solo.framing());
             let seg_solo = w_solo.add_segment(staged).unwrap();
             w_solo.upload(seg_solo).await.unwrap();
-            let seg_key = layout::segment(solo, seg_solo, w_solo.epoch());
+            let seg_key = w_solo.paths().segment(solo, seg_solo, w_solo.epoch());
             assert!(bucket::head(&*bucket, &seg_key).await.unwrap().is_some());
             // Collector sweep before decommission keeps the staged segment and leaves cell unsettled.
             collector.collect_cell(&*bucket, solo, 201).await.unwrap();
@@ -2626,7 +2664,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let s = pwriter.add_segment(pseg).unwrap();
             pwriter.upload(s).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -2694,7 +2732,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut cchain)
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let cs = cwriter.add_segment(cseg).unwrap();
             cwriter.upload(cs).await.unwrap();
             cwriter.acknowledge_with_checkpoint(&Spent::default(), 5).await.unwrap();
@@ -2819,7 +2857,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut cchain)
-            .frame(cw.keys().encrypting());
+            .frame_as(cw.keys().encrypting(), cw.framing());
             let cs = cw.add_segment(cseg).unwrap();
             cw.upload(cs).await.unwrap();
             cw.acknowledge().await.unwrap();
@@ -2837,7 +2875,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let seg_key = layout::segment(corrupt_cell, cs, cw.epoch());
+            let seg_key = cw.paths().segment(corrupt_cell, cs, cw.epoch());
             bucket
                 .put(&layout::head(corrupt_cell), bad_bytes.into(), bucket::PutMode::Overwrite)
                 .await
@@ -2875,7 +2913,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut ch1)
-            .frame_as(w1.keys().encrypting(), layout::FORMAT_STORAGE_V1);
+            .frame_as(w1.keys().encrypting(), layout::Framing::flat(layout::FORMAT_STORAGE_V1));
             let seg_bytes = obj1.segment.read().unwrap();
             let footer_raw = extent_frame::footer(&seg_bytes, &extent_frame::NoKeys).unwrap();
             let footer_ver: u32 = layout::decode(&footer_raw[..4]).unwrap();
@@ -2891,7 +2929,7 @@ mod tests {
             )
             .await
             .unwrap();
-            let cp_key = layout::checkpoint(v1_cell, s1, w1.epoch());
+            let cp_key = w1.paths().checkpoint(v1_cell, s1, w1.epoch());
             let cp_obj = bucket::get(&*v1_bucket, &cp_key).await.unwrap().unwrap();
             let cp_decoded = extent_frame::table::decode(
                 &cp_obj.bytes,
@@ -2996,7 +3034,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pch54)
-            .frame(pw54.keys().encrypting());
+            .frame_as(pw54.keys().encrypting(), pw54.framing());
             let ps54 = pw54.add_segment(pseg54).unwrap();
             pw54.upload(ps54).await.unwrap();
             pw54.acknowledge().await.unwrap();
@@ -3046,7 +3084,7 @@ mod tests {
             );
             Collector::new().collect_cell(&*bucket, p54, 12).await.unwrap();
             assert!(
-                bucket::head(&*bucket, &layout::segment(p54, ps54, pw54.epoch()))
+                bucket::head(&*bucket, &pw54.paths().segment(p54, ps54, pw54.epoch()))
                     .await
                     .unwrap()
                     .is_none(),
@@ -3248,7 +3286,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pch75)
-            .frame(pw75.keys().encrypting());
+            .frame_as(pw75.keys().encrypting(), pw75.framing());
             let ps75 = pw75.add_segment(pseg75).unwrap();
             pw75.upload(ps75).await.unwrap();
             pw75.acknowledge().await.unwrap();
@@ -3292,6 +3330,7 @@ mod tests {
                     fast_wal: None,
                     fast_wal_allowed: None,
                     for_promotion: false,
+                    without_states: false,
                 },
             )
             .await
@@ -3361,7 +3400,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut ch78)
-            .frame(w78.keys().encrypting());
+            .frame_as(w78.keys().encrypting(), w78.framing());
             let obj78_b = SegmentBuilder::from(Commit {
                 tag: ch78.tag(2),
                 extents: vec![(ExtentId::new(c78.id, 2), b"b".to_vec())],
@@ -3370,11 +3409,11 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut ch78)
-            .frame(w78.keys().encrypting());
+            .frame_as(w78.keys().encrypting(), w78.framing());
             let s78_a = w78.add_segment(obj78_a).unwrap();
             let s78_b = w78.add_segment(obj78_b).unwrap();
             // Pre-populate segment 0 with corrupt bytes so uploading `s78_a` stops the writer.
-            let conflict_key = layout::segment(c78, s78_a, w78.epoch());
+            let conflict_key = w78.paths().segment(c78, s78_a, w78.epoch());
             bucket::create(&*bucket, &conflict_key, b"corrupt".to_vec()).await.unwrap();
             assert!(w78.upload(s78_a).await.is_err());
             assert!(
@@ -3462,7 +3501,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: ver, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let ps0 = pwriter.add_segment(pseg).unwrap();
             pwriter.upload(ps0).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -3534,7 +3573,7 @@ mod tests {
                 ..Commit::default()
             })
             .close(&mut cchain)
-            .frame(cwriter.keys().encrypting());
+            .frame_as(cwriter.keys().encrypting(), cwriter.framing());
             let cs0 = cwriter.add_segment(cseg).unwrap();
             cwriter.upload(cs0).await.unwrap();
             assert_eq!(
@@ -3673,7 +3712,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let seg0 = pwriter.add_segment(s0).unwrap();
             pwriter.upload(seg0).await.unwrap();
             pwriter.acknowledge().await.unwrap();
@@ -3686,7 +3725,7 @@ mod tests {
                 ..Commit::default()
             })
             .cut(layout::NewVersion { id: 2, keep_last: None }, &mut pchain)
-            .frame(pwriter.keys().encrypting());
+            .frame_as(pwriter.keys().encrypting(), pwriter.framing());
             let seg1 = pwriter.add_segment(s1).unwrap();
             pwriter.upload(seg1).await.unwrap();
             pwriter.acknowledge().await.unwrap();

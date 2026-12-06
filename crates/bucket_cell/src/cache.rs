@@ -3487,6 +3487,8 @@ fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     mod audit_tests;
 
     use super::*;
@@ -4792,7 +4794,7 @@ mod tests {
         let (writer, origin) =
             block_on(crate::testing::versioned(&bucket, cell, vec![(extent, data.clone())]));
         let location = writer.state().extents.get(&extent).unwrap().clone();
-        let seg_key = crate::layout::segment(cell, origin.at, origin.epoch);
+        let seg_key = crate::testing::paths().segment(cell, origin.at, origin.epoch);
 
         // First read populates the single-shard part cache.
         let limits = Limits { requests: 16, bytes: 64 << 20 };

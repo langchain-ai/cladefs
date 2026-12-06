@@ -64,7 +64,7 @@
 //! A fork into B refers in B once the marker is there ([`Here`], [`crate::lifecycle`]).
 
 use crate::bucket::{self, Bucket, Created, Meta, Refused, Updated, Version};
-use crate::layout::{self, CellId, Kind, Mirror, Reference};
+use crate::layout::{self, CellId, Keys as _, Kind, Mirror, Reference};
 use crate::recovery::{self, Checkpoints};
 use crate::{Error, lifecycle};
 use futures::future::BoxFuture;
@@ -616,6 +616,8 @@ async fn copy(
         head.versions.iter().any(|version| version.at == at).then(|| head.epoch_of(at)).flatten()
     });
     let Some(epoch) = named else { return Ok(Copied::Unnamed) };
+    // The keys its parent's record gives its epochs (doc-33, Keys).
+    let head_paths = head.as_ref().map_or(layout::Paths::FLAT, |head| head.paths);
     failpoint!("mirror::checked");
     // Budget the checkpoint recovery download under the same host-wide limiter and build the key
     // list inside the permit scope so both `Checkpoints` (which caches the decoded `Arc<State>`)
@@ -636,7 +638,7 @@ async fn copy(
         };
         // The checkpoint at the version, which a fork of it here reads first: none yet in the
         // parent's bucket, the mirror is short of it, before it copies anything (board 16402).
-        let checkpoint = layout::checkpoint(parent, at, epoch);
+        let checkpoint = head_paths.checkpoint(parent, at, epoch);
         if !touched.contains(&checkpoint) {
             return Ok(Copied::Short(format!("{checkpoint}: not in its bucket")));
         }
@@ -769,6 +771,8 @@ mod tests {
     use super::*;
     use crate::bucket::PutMode;
     use crate::head;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::testing::{Direct, Fault, SimBucket};
     use futures::executor::block_on;
     use std::future::Future;
@@ -826,7 +830,7 @@ mod tests {
     /// bytes of what is there already, a HEAD telling it is.
     #[test]
     fn copies_come_to_what_is_gone_whatever_order_they_end_in() {
-        let key = |n| layout::segment(PARENT, n, 1);
+        let key = |n| crate::testing::paths().segment(PARENT, n, 1);
         let keys = [key(1), key(2), key(3)];
         for (gone, first) in [(Some(key(2)), true), (Some(key(2)), false), (None, true)] {
             let sim = SimBucket::new();
@@ -887,7 +891,8 @@ mod tests {
         assert_eq!(refresh(&mut pin), (Ok(true), vec![written.clone()]), "not refreshed on time");
 
         let bucket = sim.at(1);
-        let keys: Vec<String> = (1..=3).map(|n| layout::segment(PARENT, n, 1)).collect();
+        let keys: Vec<String> =
+            (1..=3).map(|n| crate::testing::paths().segment(PARENT, n, 1)).collect();
         for key in &keys {
             let bytes = bytes::Bytes::from(key.as_bytes().to_vec());
             block_on(Direct(sim.at(2)).put(key, bytes, PutMode::Create)).unwrap();
@@ -1292,7 +1297,9 @@ mod tests {
         // Advance all non-segment-GET requests (heads, lists, pins, holds, checkpoints, dst HEADs)
         // while leaving `@2 get .../segments/...` requests in flight to measure peak concurrent
         // full-object downloads across mirrors.
-        let is_seg_get = |d: &str| d.starts_with("@2 get ") && d.contains("/segments/");
+        // Of either layout's keys (doc-33, Keys).
+        let is_seg_get =
+            |d: &str| d.starts_with("@2 get ") && (d.contains("/segments/") || d.contains("/seg/"));
         let mut context = Context::from_waker(futures::task::noop_waker_ref());
         loop {
             for fut in &mut futs {

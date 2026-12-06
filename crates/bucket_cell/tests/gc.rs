@@ -6,6 +6,7 @@
 //! (TASK-411.28) by writers holding the bucket KMS over the tests' master key ([`host_kms`]), and
 //! the program given no key: it collects by metadata alone (doc-27).
 
+use bucket_cell::layout::{Keys as _, Paths};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ fn write_and_free(url: &str, cell: bucket_cell::layout::CellId) {
         for commit in [written, freed] {
             let framed = SegmentBuilder::from(commit)
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting());
+                .frame_as(writer.keys().encrypting(), writer.framing());
             let segment = writer.add_segment(framed).unwrap();
             writer.upload(segment).await.unwrap();
             writer.acknowledge().await.unwrap();
@@ -102,8 +103,8 @@ fn said(out: &std::process::Output) -> String {
 /// took, and its slowest, `slowest`.
 fn swept(deleted: usize, bytes: u64, cells: usize, slowest: &str) -> String {
     format!(
-        "cladefs-gc: deleted {deleted} ({bytes} bytes), retired 0 references, over {cells} cells (0 unchanged), 0 held by other passes, 0 swept by them since, 0 \
-         failed; requests: R\ncladefs-gc: took T s; slowest: {slowest}\n"
+        "cladefs-gc: deleted {deleted} ({bytes} bytes), retired 0 references, over {cells} cells (0 unchanged, 0 mid-take), 0 held by other passes, 0 swept by them since, \
+         0 changing as read, 0 failed; requests: R\ncladefs-gc: took T s; slowest: {slowest}\n"
     )
 }
 
@@ -210,10 +211,9 @@ fn collects_a_file_bucket() {
     futures::executor::block_on(lifecycle::create(&bucket, test_cell(1), 0)).unwrap();
     write_and_free(&url, test_cell(1));
     // The two segments a pass deletes, and their bytes.
-    let at = "tenants/0000000000001/cells/0000000000001";
-    let doomed = [0, 1].map(|segment| {
-        format!("{at}/segments/0000000000001.{segment}", segment = base32_id::Padded(segment))
-    });
+    let paths = bucket_cell::layout::Paths::NEW;
+    let doomed =
+        [0, 1].map(|segment| bucket_cell::layout::Keys::segment(paths, test_cell(1), segment, 1));
     let bytes: u64 = futures::executor::block_on(async {
         use bucket_cell::Bucket as _;
         let listed = ObjectBucket::from_url(&url).unwrap().list("").await.unwrap();
@@ -244,15 +244,19 @@ fn collects_a_file_bucket() {
             .collect::<Vec<_>>()
     });
     let left: Vec<&str> = left.iter().map(String::as_str).collect();
-    let at = "tenants/0000000000001/cells/0000000000001";
-    // Its head, which names its checkpoint (TASK-407) and keeps its KEK; and its tenant's KEK
-    // object, the bucket KMS's (TASK-411.28).
+    // Its head, which keeps its KEK, and its state, which names its checkpoint (TASK-407; layout
+    // 39, doc-33); and its tenant's KEK object, the bucket KMS's (TASK-411.28).
     let cell = bucket_cell::layout::CellId { tenant: 1, id: 1 };
-    let kept: Vec<String> = vec![
-        format!("{at}/checkpoints/0000000000001.0000000000001"),
+    // A cell made at the bucket's current gate: its epoch's objects under its own path (doc-33,
+    // Keys), listed in their keys' order.
+    let checkpoint = bucket_cell::layout::Keys::checkpoint(Paths::NEW, cell, 1, 1);
+    let mut kept: Vec<String> = vec![
+        checkpoint,
         bucket_cell::layout::head(cell),
+        bucket_cell::layout::state(cell, 1, 0),
         "tenants/0000000000001/kek".to_owned(),
     ];
+    kept.sort();
     assert_eq!(left, kept);
     let out = gc(&[&url, "--cells"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1/1\n");
@@ -288,13 +292,10 @@ fn dry_runs_delete_nothing() {
     };
     let before = files();
     let out = gc(&[&url, "--dry-run"]);
-    let cell = "0000000000001";
-    let segment = |number: u64| {
-        format!(
-            "tenants/{cell}/cells/{cell}/segments/0000000000001.{number}",
-            number = base32_id::Padded(number)
-        )
-    };
+    // A cell made at the bucket's current gate: its epochs' objects under their own paths
+    // (doc-33, Keys).
+    let paths = bucket_cell::layout::Paths::NEW;
+    let segment = |number: u64| bucket_cell::layout::Keys::segment(paths, test_cell(1), number, 1);
     let (holding, freeing) = (segment(0), segment(1));
     let listed = String::from_utf8_lossy(&out.stdout).into_owned();
     let sizes: Vec<&str> = listed.lines().map(|line| line.split(' ').nth(2).unwrap()).collect();
@@ -332,12 +333,14 @@ fn dry_runs_delete_nothing() {
         .filter(|name| !name.starts_with(bucket_cell::local::LOCK))
         .collect();
     let cell = bucket_cell::layout::CellId { tenant: 1, id: 1 };
-    let kept: Vec<String> = vec![
-        format!("{at}/checkpoints/0000000000001.0000000000001"),
+    let mut kept: Vec<String> = vec![
+        bucket_cell::layout::Keys::checkpoint(Paths::NEW, cell, 1, 1),
         format!("{at}/gc/lease"),
         bucket_cell::layout::head(cell),
+        bucket_cell::layout::state(cell, 1, 0),
         "tenants/0000000000001/kek".to_owned(),
     ];
+    kept.sort();
     assert_eq!(names, kept);
 }
 
@@ -393,8 +396,9 @@ fn usage_says_what_each_files_cell_and_tenant_takes_as_passes_found() {
     assert_eq!(
         did,
         "cladefs-gc: cell 1/1: deleted 2 (596 bytes), retired 0 references, in T s; requests: \
-         R\ncladefs-gc: deleted 2 (596 bytes), retired 0 references, over 3 cells (0 unchanged), \
-         0 held by other passes, 0 swept by them since, 0 failed; requests: R\n"
+         R\ncladefs-gc: deleted 2 (596 bytes), retired 0 references, over 3 cells (0 unchanged, \
+         0 mid-take), 0 held by other passes, 0 swept by them since, 0 changing as read, 0 \
+         failed; requests: R\n"
     );
     assert!(slowest.starts_with("cladefs-gc: took T s; slowest: "), "{slowest}");
     let after = now().as_millis() as u64;
@@ -700,8 +704,8 @@ fn sweeps_run_once_that_fail_fail_the_run() {
     assert_eq!(
         rest,
         "cladefs-gc: deleted 0 (0 bytes), retired 0 references, over 1 \
-         cells (0 unchanged), 0 held by other passes, 0 swept by them since, 1 failed; requests: \
-         R\ncladefs-gc: took T s; slowest: 1/1 T s\nError: \"the sweep did not go through: 1 \
+         cells (0 unchanged, 0 mid-take), 0 held by other passes, 0 swept by them since, 0 \
+         changing as read, 1 failed; requests: R\ncladefs-gc: took T s; slowest: 1/1 T s\nError: \"the sweep did not go through: 1 \
          passes failed\"\n"
     );
     assert_eq!(out.status.code(), Some(1));
@@ -908,7 +912,7 @@ fn bucket_b_commands_stay_on_b_and_collect_copies_locally() {
                 let cut = NewVersion { id: (idx + 1) as u64, keep_last: None };
                 let framed = SegmentBuilder::from(commit)
                     .cut(cut, &mut writer.chain())
-                    .frame(writer.keys().encrypting());
+                    .frame_as(writer.keys().encrypting(), writer.framing());
                 let seg = writer.add_segment(framed).unwrap();
                 writer.upload(seg).await.unwrap();
                 writer.acknowledge().await.unwrap();
@@ -1142,7 +1146,7 @@ fn collect_with_own_on_bucket_2_reads_shredded_tenants_from_root_bucket_1() {
             ..Commit::default()
         })
         .close(&mut writer.chain())
-        .frame(writer.keys().encrypting());
+        .frame_as(writer.keys().encrypting(), writer.framing());
         let seg = writer.add_segment(framed).unwrap();
         writer.upload(seg).await.unwrap();
         writer.acknowledge().await.unwrap();
@@ -1188,8 +1192,8 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
     let fast = Arc::new(ObjectBucket::from_url(&fast_url).unwrap());
     let cell = test_cell(144630);
     let zombie_cell = test_cell(144631);
-    let wal_key = layout::wal(cell, 1, 0);
-    let zombie_key = layout::wal(zombie_cell, 1, 0);
+    let wal_key = bucket_cell::testing::paths().wal(cell, 1, 0);
+    let zombie_key = bucket_cell::testing::paths().wal(zombie_cell, 1, 0);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
@@ -1211,7 +1215,10 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
         .await
         .unwrap();
         let ring = keys::ring(&*cold, &k, cell, &held.head, true).await.unwrap();
-        let writer = Writer::holding(cold.clone(), cell, held, None, ring).await.unwrap();
+        let writer =
+            Writer::holding(cold.clone(), cell, held, None, ring, bucket_cell::writer::Open::Eager)
+                .await
+                .unwrap();
         writer
             .activate_fast_wal(Some(layout::FastWal {
                 fsync: layout::Fsync::FastWal,

@@ -14,10 +14,10 @@ use crate::kms::{KmsBridge, resolve_ring};
 use base32_id::Short;
 use bucket_cell::bucket::{self, Bucket, BucketFuture, Created};
 use bucket_cell::checkpoint;
-use bucket_cell::layout::{self, CellId, Head};
+use bucket_cell::layout::{self, CellId, Head, Keys as _};
 use bucket_cell::object;
 use bucket_cell::record::Made;
-use bucket_cell::{Error, gates, head, identity, keys, recovery};
+use bucket_cell::{Error, gates, head, identity, keys, recovery, states};
 use extent_frame::KeyId;
 use extent_keys::kms::bucket::{self as kms_bucket, KekObject, TenantKek};
 use extent_keys::kms::master::MasterKeys;
@@ -284,7 +284,17 @@ pub struct HeadSummary {
 /// Decodes raw `head` bytes for `cell` and returns a JSON-safe [`HeadSummary`] (all 64-bit
 /// identifiers/tokens encoded as decimal/base32 strings so JS IEEE-754 never truncates them).
 pub fn inspect_head(cell: CellId, bytes: &[u8]) -> Result<HeadSummary, Error> {
-    let head = Head::decode(cell, bytes)?;
+    let head = match Head::decode(cell, bytes) {
+        // cladefs: a format this build reads, refused as a head: a taking record of 39, whose
+        // progress is in states the browser reads none of (doc-33; review 709).
+        Err(Error::Format { format, .. }) if layout::FORMAT.check(format).is_ok() => {
+            return Err(Error::Read(format!(
+                "cell {cell} is of bucket layout {format}, which the browser client neither \
+                 writes nor forks yet (doc-33, board 16391); open it on a host"
+            )));
+        }
+        head => head?,
+    };
     Ok(HeadSummary::from_head(cell, &head))
 }
 
@@ -494,7 +504,8 @@ pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
 
     let kms = GatewayBucketKms::new(Arc::clone(&bucket), master_keys);
     let ring = resolve_ring(&*bucket, &kms, target_cell, &target_head, false).await?;
-    let state = checkpoint::decode_under(checkpoint_bytes, &ring.of(target_cell.id))?;
+    let state =
+        checkpoint::decode_under(checkpoint_bytes, &ring.of(target_cell.id), target_head.paths)?;
     if state.through != Some(expected_at) {
         return Err(Error::Corrupt(format!(
             "checkpoint through {:?} does not match expected cut {expected_at}",
@@ -693,8 +704,25 @@ pub fn validate_head_transition(
         });
     }
     let _ = next.encode_for_storage(storage)?;
+    // cladefs: from storage 6 on, a cell is made, and a take claims it, as a record of 39 (doc-33),
+    // which the browser client writes none of (board 16391): a head of 38 is neither made nor
+    // taken there, only swapped by a writer that took it before, or ended (a fork given up, a
+    // deletion), as the checks below allow (reviews 706, 709).
+    let prev = prev_bytes.map(|prev| Head::decode(cell, prev)).transpose()?;
+    if storage >= layout::STORAGE_EPOCH_STATES
+        && next.format < layout::FORMAT.current
+        && !next.deleted()
+        && prev.as_ref().is_none_or(|prev| prev.epoch != next.epoch)
+    {
+        return Err(Error::Corrupt(format!(
+            "{cell}: a head of format {} made or taken at storage gate {storage}, where cells are \
+             made and taken as records of {} (doc-33)",
+            next.format,
+            layout::FORMAT.current
+        )));
+    }
 
-    match prev_bytes {
+    match prev {
         None => {
             if next.deleted() || next.shredded {
                 return Err(Error::Corrupt(
@@ -785,8 +813,7 @@ pub fn validate_head_transition(
                 fork_check,
             })
         }
-        Some(prev_raw) => {
-            let prev = Head::decode(cell, prev_raw)?;
+        Some(prev) => {
             if prev.deleted() {
                 return Err(Error::Deleted);
             }
@@ -1027,7 +1054,9 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
     version_id: u64,
     allow_unshared: bool,
 ) -> Result<MaterializedCheckpoint, Error> {
-    let Some(parent_head) = head::get(&*bucket, parent).await? else {
+    // cladefs: read trusted (doc-33, Readers): of a parent of format 39, a late state of a writer
+    // taken over, never counted, would share a version its cell no longer has.
+    let Some(parent_head) = states::trusted_waiting(&*bucket, parent).await? else {
         return Err(Error::NoCell);
     };
     if parent_head.deleted() {
@@ -1065,9 +1094,10 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
 
     // Authenticate any already-present checkpoint instead of trusting HEAD existence (review 522
     // #3355).
-    let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
+    let ckpt_key = parent_head.paths.checkpoint(parent, ver.at, ver.epoch);
     if let Some(existing) = bucket::get(&*bucket, &ckpt_key).await? {
-        let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+        let decoded =
+            checkpoint::decode_under(&existing.bytes, &ring.of(parent.id), parent_head.paths)?;
         if decoded.through != Some(ver.at) {
             return Err(Error::Corrupt(format!(
                 "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -1132,7 +1162,8 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
             epoch: ver.epoch,
         }),
         Created::Exists(existing) => {
-            let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+            let decoded =
+                checkpoint::decode_under(&existing.bytes, &ring.of(parent.id), parent_head.paths)?;
             if decoded.through != Some(ver.at) {
                 return Err(Error::Corrupt(format!(
                     "existing checkpoint {ckpt_key} has mismatched through {:?}",

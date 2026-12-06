@@ -211,6 +211,17 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
             check_no_deleted_fast_wal(&healed.bucket, fast).await?;
         }
     }
+    // cladefs: the cell's head a taking record of layout 39, its progress per-epoch states (doc-33,
+    // board 16342): what the sweeps went over.
+    let bucket = healed.bucket.clone();
+    let reading =
+        async move { bucket_cell::head::get(&*bucket, CellId { tenant: 0, id: cell }).await };
+    let head = node.spawn(reading).await.unwrap();
+    let format = head.map_err(|error| format!("reading cell {cell}'s head: {error}"))?;
+    let format = format.map(|head| head.format);
+    if format != Some(bucket_cell::layout::FORMAT.current) {
+        return Err(format!("cell {cell}'s head is of layout {format:?}, not the current"));
+    }
     // Read again, on the cell's host, as it is now: what the sweeps just made were not the last
     // the attrition's own checks saw.
     let handle = madsim::runtime::Handle::current();

@@ -4658,6 +4658,8 @@ impl<B: Bucket> Fetching<B> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     mod audit_tests;
 
     use super::*;
@@ -4901,7 +4903,7 @@ mod tests {
         let _full = enter(&per.of(&head(two)), 1).ok().unwrap();
         assert!(enter(&per.of(&head(one)), 1).is_ok(), "bucket 1's GET waited for bucket 2's");
         assert!(enter(&per.of(&head(two)), 1).is_err(), "bucket 2's budget let two GETs go");
-        assert!(Arc::ptr_eq(&per.of(&head(two)), &per.of(&crate::layout::segments(two))));
+        assert!(Arc::ptr_eq(&per.of(&head(two)), &per.of(&crate::layout::flat::segments(two))));
         assert!(Arc::ptr_eq(&per.of("identity"), &per.of(&head(CellId { tenant: 1, id: 7 }))));
         let shared = Budgets::from(Budget::new(limits));
         let _full = enter(&shared.of(&head(two)), 1).ok().unwrap();
@@ -5155,7 +5157,7 @@ mod tests {
     fn tails_read_ahead_go_behind_demand_until_a_read_waits_for_them() {
         for waited in [false, true] {
             let data = noise(2 * PART);
-            let other = layout::segment(test_cell(1), 2, 1);
+            let other = crate::testing::paths().segment(test_cell(1), 2, 1);
             let bucket = bucket(&data);
             let direct = Direct(bucket.clone());
             block_on(direct.put(&other, whole(&data).into(), PutMode::Create)).unwrap();
@@ -5592,7 +5594,7 @@ mod tests {
         let mut state = crate::recovery::State::new(test_cell(1));
         let location = Location { key: KEY.into(), offset: 7, len: 9 };
         state.extents.insert(EXTENT, location.clone());
-        let checkpoint = layout::checkpoint(test_cell(1), 3, 1);
+        let checkpoint = crate::testing::paths().checkpoint(test_cell(1), 3, 1);
         let bytes =
             crate::checkpoint::encode(&state, crate::testing::encrypting(layout::test_cell(1)));
         let bucket = SimBucket::new();
@@ -5706,7 +5708,7 @@ mod tests {
     fn tails_are_kept_for_each_object() {
         let data = noise(100);
         let bucket = bucket(&data);
-        let other = &layout::segment(test_cell(1), 1, 1);
+        let other = &crate::testing::paths().segment(test_cell(1), 1, 1);
         block_on(Direct(bucket.clone()).put(other, whole(&data).into(), PutMode::Create)).unwrap();
         let fetcher = Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), None));
         let mut reads = Reads::new();
@@ -5729,7 +5731,7 @@ mod tests {
         // last; then another read in flight: the other's tail, used least recently, goes, then
         // the first read in flight.
         let kept = |key: &str| fetcher.shared.memory.tails.lock().unwrap().kept.peek(key).is_some();
-        let key = |number: u64| layout::segment(test_cell(2), number as u64, 1);
+        let key = |number: u64| crate::testing::paths().segment(test_cell(2), number as u64, 1);
         let reading = TAILS / TAIL;
         for number in 0..reading - 1 {
             drop(fetcher.shared.tail(&key(number)));
@@ -5902,7 +5904,7 @@ mod tests {
         const OBJECTS: u64 = 4097;
         let data = noise(100);
         let bucket = SimBucket::new();
-        let key = |object: u64| layout::segment(test_cell(1), object as u64, 1);
+        let key = |object: u64| crate::testing::paths().segment(test_cell(1), object as u64, 1);
         for object in 0..OBJECTS {
             block_on(Direct(bucket.clone()).put(
                 &key(object),
@@ -6016,7 +6018,7 @@ mod tests {
         const PARTS: u64 = 24;
         let data = noise(PARTS * PART);
         let bucket = SimBucket::new();
-        let key = |object: u64| layout::segment(test_cell(1), object as u64, 1);
+        let key = |object: u64| crate::testing::paths().segment(test_cell(1), object as u64, 1);
         for object in 0..4 {
             block_on(Direct(bucket.clone()).put(
                 &key(object),
@@ -6052,7 +6054,11 @@ mod tests {
         let fetchers = host(&SimBucket::new(), &cache, 2);
         for (fetcher, cell) in fetchers.iter().zip(2..) {
             for number in 0..TAILS / TAIL {
-                drop(fetcher.shared.tail(&layout::segment(test_cell(cell), number as u64, 1)));
+                drop(fetcher.shared.tail(&crate::testing::paths().segment(
+                    test_cell(cell),
+                    number as u64,
+                    1,
+                )));
             }
         }
         let (_, tails) = held(&fetchers);
@@ -6278,7 +6284,7 @@ mod tests {
         let fetcher =
             Fetcher::new(bucket, limits(8), memory(), Some(cache)).reading_ahead(reads.spawn());
         let streams = || fetcher.streams.lock().unwrap().len();
-        let key = |number: usize| layout::segment(test_cell(1), number as u64, 1);
+        let key = |number: usize| crate::testing::paths().segment(test_cell(1), number as u64, 1);
         for number in 0..STREAMS {
             fetcher.read_ahead(&key(number), 0, 0);
         }
@@ -7182,7 +7188,7 @@ mod tests {
         assert_eq!(reads.result(read), Some(Ok(data[5 * PART as usize + 123..][..256].to_vec())));
 
         // 4. A corrupt part in a whole-object GET is rejected before writing anything to cache.
-        let bad_key = layout::segment(test_cell(1), 99, 1);
+        let bad_key = crate::testing::paths().segment(test_cell(1), 99, 1);
         let mut corrupt = whole(&data);
         corrupt[42] ^= 0xff;
         block_on(Direct(bucket.clone()).put(&bad_key, corrupt.into(), PutMode::Create)).unwrap();
@@ -7321,7 +7327,7 @@ mod tests {
         complete_all(&bucket, &mut reads);
 
         // Second key hydrated whole by two concurrent callers -> Whole kind + Hydrate coalesce.
-        let key2 = layout::segment(test_cell(1), 77, 1);
+        let key2 = crate::testing::paths().segment(test_cell(1), 77, 1);
         block_on(Direct(bucket.clone()).put(&key2, whole(&data).into(), PutMode::Create)).unwrap();
         let (f_h1, k1) = (fetcher.clone(), key2.clone());
         let _h1 = reads.spawned(async move { f_h1.hydrate_object(&k1).await });

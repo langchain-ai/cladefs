@@ -38,7 +38,7 @@
 use crate::bucket::{self, Bucket, Created, PutMode, Version};
 use crate::cell::Kind;
 use crate::keys::{Dek, InheritedDek, Kek};
-use crate::layout::{self, CellId, Head, Record};
+use crate::layout::{self, CellId, Head, Joined, Record};
 use crate::lifecycle::{Start, Step};
 use crate::{Error, rules};
 use bytes::Bytes;
@@ -51,12 +51,16 @@ pub struct Held {
     version: Version,
     /// cladefs: of a claim of a record of 39 whose writer is yet to open it (doc-33, Take): what
     /// the opening needs of the taking. None once open, for a head of 38, a first claim (which
-    /// opens at once), and a promotion's claim (whose first state is its cutover's).
+    /// opens at once), and a promotion's claim (whose first state is its cutover's). The writer's
+    /// alone ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
+    /// (board 16378).
+    #[cfg(feature = "full")]
     pub(crate) opening: Option<Opening>,
 }
 
 /// cladefs: what a claim's writer opens its taking with (doc-33, Take steps 2-5): the fast WAL its
 /// taking asks for, and the check of a WAL's bucket, applied once it froze what it goes on from.
+#[cfg(feature = "full")]
 #[derive(Clone)]
 pub(crate) struct Opening {
     pub(crate) fast_wal: Option<Option<layout::Fsync>>,
@@ -69,12 +73,14 @@ pub(crate) struct Opening {
 /// cladefs: the check a taking applies to the bucket of a fast WAL it finds ([`Taking`]).
 pub type WalAllowed = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+#[cfg(feature = "full")]
 impl std::fmt::Debug for Opening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Opening").field("fast_wal", &self.fast_wal).finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "full")]
 impl Opening {
     /// `head`, frozen, with what the taking asks of its fast WAL; refused if the WAL it names is in
     /// a bucket the taking doesn't allow.
@@ -119,6 +125,19 @@ fn taken_fast_wal(
     }
 }
 
+/// cladefs: the keys of `cell`'s epochs, as its head object says (doc-33, Keys): format 38's flat
+/// ones for a head of 38 or older, else its record's `paths_from`; one GET, its states read none.
+/// What a reader of another cell's objects (a child's of its parent's version) keys them by.
+/// [`Error::Lost`] if the cell has no head.
+pub async fn paths(bucket: &impl Bucket, cell: CellId) -> Result<layout::Paths, Error> {
+    let key = layout::head(cell);
+    let Some(object) = bucket::get(bucket, &key).await? else { return Err(Error::Lost(key)) };
+    match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
+        true => Ok(layout::Paths { from: Record::decode(cell, &object.bytes)?.paths_from }),
+        false => Head::decode(cell, &object.bytes).map(|head| head.paths),
+    }
+}
+
 impl Held {
     /// cladefs: of a claim whose writer is yet to open it, the WAL the cell's zonal made record
     /// names ([`layout::made`], doc-33): the WAL of the epoch it opens from, if that epoch has no
@@ -134,6 +153,12 @@ impl Held {
     /// ([`crate::lifecycle::Start::Found`]), a read less.
     pub fn read(&self) -> Read {
         Read { version: Some(self.version.clone()), head: Ok(Some(self.head.clone())) }
+    }
+
+    /// The version of the head object its write left: what a read after finds while no other
+    /// write landed since.
+    pub(crate) fn version(&self) -> &Version {
+        &self.version
     }
 }
 
@@ -151,29 +176,6 @@ impl Read {
     /// No head: where a maker makes one.
     pub(crate) fn none() -> Self {
         Self { version: None, head: Ok(None) }
-    }
-
-    /// What `object`, the head's if found, says of `cell`'s head: of a record of 39, joined with
-    /// its newest state, read now ([`Head::joined`]).
-    async fn of(
-        bucket: &impl Bucket,
-        cell: CellId,
-        object: Option<bucket::Object>,
-    ) -> Result<Self, bucket::Refused> {
-        let Some(object) = object else { return Ok(Self::none()) };
-        let version = Some(object.meta.version.clone());
-        let head = match crate::states::format_of(&object.bytes) {
-            Some(format) if format >= 39 => match Record::decode(cell, &object.bytes) {
-                Err(error) => Err(error),
-                Ok(record) => match crate::states::newest(bucket, cell).await {
-                    Ok(state) => Head::joined(cell, record, state).map(Some),
-                    Err(Error::Refused(refused)) => return Err(refused),
-                    Err(error) => Err(error),
-                },
-            },
-            _ => Head::decode(cell, &object.bytes).map(Some),
-        };
-        Ok(Self { version, head })
     }
 
     /// The head read, if there was one: [`Error::Format`] if it is of another format than this
@@ -204,10 +206,79 @@ impl Read {
     }
 }
 
+/// cladefs: how many times a read of a record of 39 reads it again, a take having landed between
+/// its read of the record and its listing of the states ([`Joined::Behind`]), before it gives up,
+/// [`Error::Raced`]: each time, another take landed in that window, the record changed.
+const BEHIND_REREADS: u32 = 8;
+
+/// cladefs: the longest BUGGIFY holds a read's listing of the states back after its read of the
+/// record ([`read`]): past a take's claim, freeze, recovery and first state.
+#[cfg(feature = "full")]
+const BEHIND_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Reads `cell`'s head, one GET, for a taking of it after ([`take`]), as with other reads a taking
-/// needs, at once (TASK-165.11). cladefs: refused, [`bucket::Refused`] (board 5861).
+/// needs, at once (TASK-165.11). cladefs: refused, [`bucket::Refused`] (board 5861). Of a record of
+/// 39, joined with its newest state, read after it (doc-33): the record read again while a take
+/// landing between the two leaves a state past it ([`Joined::Behind`], board 16361). A state past
+/// a record read again unchanged is no take's: corrupt, as no record before the claim of a state's
+/// epoch stands after it.
 pub async fn read(bucket: &impl Bucket, cell: CellId) -> Result<Read, bucket::Refused> {
-    Read::of(bucket, cell, bucket::get(bucket, &layout::head(cell)).await?).await
+    // The version of the record last found behind its states, and how many times it was.
+    let (mut behind, mut rereads) = (None, 0);
+    loop {
+        let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
+            return Ok(Read::none());
+        };
+        let version = object.meta.version.clone();
+        let head = match of_object(bucket, cell, &object).await {
+            Ok(Joined::Head(head)) => Ok(Some(head)),
+            Ok(Joined::Behind) if behind.as_ref() == Some(&version) => Err(Error::Corrupt(
+                format!("{cell}: a state of an epoch past its record, which no take changed"),
+            )),
+            Ok(Joined::Behind) if rereads < BEHIND_REREADS => {
+                // Read again at once: the state found landed after its claim, which a read of the
+                // record now finds. Behind again, another take landed between: paused first.
+                if rereads > 0 {
+                    bucket.pause(rereads).await;
+                }
+                (behind, rereads) = (Some(version), rereads + 1);
+                continue;
+            }
+            Ok(Joined::Behind) => Err(Error::Raced),
+            Err(Error::Refused(refused)) => return Err(refused),
+            Err(error) => Err(error),
+        };
+        return Ok(Read { version: Some(version), head });
+    }
+}
+
+/// What `bytes`, `cell`'s head object's, say of its head: of a record of 39, joined with its newest
+/// state, read now ([`Head::joined`]).
+async fn of_object(
+    bucket: &impl Bucket,
+    cell: CellId,
+    object: &bucket::Object,
+) -> Result<Joined, Error> {
+    let bytes = &object.bytes;
+    match crate::states::format_of(bytes) {
+        Some(format) if format >= 39 => {
+            let record = Record::decode(cell, bytes)?;
+            failpoint!("head::record_read");
+            // cladefs: BUGGIFY (board 16361, doc-24): the states listed long after the record was
+            // read, as a slow network or a paused process lists them, so that a take, its claim
+            // and its taker's first state, lands between ([`Joined::Behind`]).
+            #[cfg(feature = "full")]
+            if crate::buggify!(0.3) {
+                crate::buggify::hold(BEHIND_HOLD).await;
+            }
+            match crate::states::newest(bucket, cell, (&object.meta.version, &record)).await? {
+                crate::states::Newest::Found(state) => Head::joined(cell, record, state),
+                // A take landed while the states were read: read anew, as a state past the record.
+                crate::states::Newest::Taken => Ok(Joined::Behind),
+            }
+        }
+        _ => Head::decode(cell, bytes).map(Joined::Head),
+    }
 }
 
 /// `cell`'s head, if it has one: [`Error::Format`] if it is of another format than this one,
@@ -222,13 +293,32 @@ pub async fn live(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Er
     Ok(get(bucket, cell).await?.filter(|head| !head.deleted()))
 }
 
+/// cladefs: [`live`], of what its head object alone says: its making, its origin, its taking,
+/// with no progress of a record of 39's, whose states it reads none of (doc-33): one GET a cell,
+/// for a look over many (`cladefs-gc --cells`, the Worker's `liveCell`). A head of 38 whole.
+pub async fn live_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
+    let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else { return Ok(None) };
+    let head = match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
+        false => Head::decode(cell, &object.bytes)?,
+        true => match Head::joined(cell, Record::decode(cell, &object.bytes)?, None)? {
+            Joined::Head(head) => head,
+            // No state read: none past the record.
+            Joined::Behind => return Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+        },
+    };
+    Ok(Some(head).filter(|head| !head.deleted()))
+}
+
 /// cladefs: whether `now`, a head read now, is still `was` as a recovery from `was` needs it: the
 /// same object, of a head of 38 or older; of a record of 39 (doc-33), the same taking and the same
 /// newest state, as `was` may be a view walked past that state's end, which a read of the head
-/// alone never is.
+/// alone never is; and the same paths, an epoch moved since to its own path changing the keys of
+/// what it names (doc-33, Keys; review 721).
 pub fn unchanged(now: Option<&Head>, was: Option<&Head>) -> bool {
-    let of =
-        |head: &Head| (head.epoch, head.holder, head.shredded, head.state, head.legacy.clone());
+    let of = |head: &Head| {
+        let taking = (head.epoch, head.holder, head.shredded);
+        (taking, head.state, head.legacy.clone(), head.paths, head.origin_paths)
+    };
     match (now, was) {
         (Some(now), Some(was)) if was.of_states() => of(now) == of(was),
         (now, was) => now == was,
@@ -264,6 +354,10 @@ pub struct Taking {
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
     /// and sets the real placement token.
     pub for_promotion: bool,
+    /// cladefs: true for a taker that writes no states (the browser client, without `full`): a
+    /// claim of a record of 39 is refused it, [`Error::Format`], on every attempt, its CAS retries
+    /// included, before anything is written (board 16378, review 706).
+    pub without_states: bool,
 }
 
 impl std::fmt::Debug for Taking {
@@ -275,6 +369,8 @@ impl std::fmt::Debug for Taking {
             .field("keys", &self.keys)
             .field("fast_wal", &self.fast_wal)
             .field("fast_wal_allowed", &self.fast_wal_allowed.is_some())
+            .field("for_promotion", &self.for_promotion)
+            .field("without_states", &self.without_states)
             .finish()
     }
 }
@@ -367,35 +463,52 @@ pub async fn take(
         // head one already.
         let storage = bucket.storage_for(cell).await?;
         let claim = storage >= layout::STORAGE_EPOCH_STATES || head.of_states();
-        let mut opening = None;
+        if claim && taking.without_states {
+            return Err(Error::Format { cell, format: layout::FORMAT.current });
+        }
+        // Whether its writer opens the taking after the claim ([`Opening`]).
+        let mut opens_later = false;
         if claim {
             next.format = layout::FORMAT.current;
-            // What a 38 head named, kept whole in the record until a state of 39 lands.
+            // What a 38 head named, kept whole in the record until a state of 39 lands; its
+            // epochs before the claim's keep their flat keys, the claim's on are under their own
+            // paths (doc-33, Keys).
             if !head.of_states() {
                 next.legacy =
                     head.opened_epoch().map(|opened| layout::EpochState::of(&head, opened, 0));
+                next.paths = layout::Paths { from: epoch };
             } else if head.state.is_some() {
                 next.legacy = None;
             }
             let first = head.opened_epoch().is_none() && !taking.for_promotion;
+            // A record taken before names the epoch it opened, its legacy, or a state: none of
+            // them, its states are gone, never a cell to open at its first segment (review 721).
+            if first && head.of_states() && head.epoch > 0 {
+                return Err(Error::Corrupt(format!(
+                    "{cell}: a record of epoch {} naming no epoch opened, nor any state",
+                    head.epoch
+                )));
+            }
             if first {
                 // A cell never opened, nothing to carry: its first claim opens it at once.
                 next.opened = Some(epoch);
-            } else if !taking.for_promotion {
-                opening = Some(Opening {
-                    fast_wal: taking.fast_wal,
-                    fast_wal_allowed: taking.fast_wal_allowed.clone(),
-                    made_wal: None,
-                });
+            } else {
+                opens_later = !taking.for_promotion;
             }
         }
+        #[cfg(feature = "full")]
+        let opening = opens_later.then(|| Opening {
+            fast_wal: taking.fast_wal,
+            fast_wal_allowed: taking.fast_wal_allowed.clone(),
+            made_wal: None,
+        });
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,
         // TASK-476); without the rule, as a test shows it needed, none.
         if !rules().versions_carried {
             next.versions.clear();
         }
         if let Some(fast_wal) = taking.fast_wal
-            && opening.is_none()
+            && !opens_later
         {
             // cladefs: kept until the taker's activation replaces it (`wal_kept_on_take`).
             next.fast_wal = taken_fast_wal(next.fast_wal.take(), fast_wal);
@@ -416,7 +529,11 @@ pub async fn take(
             }
         }
         match write(bucket, cell, &found, next).await {
-            Ok(held) => return Ok(Held { opening, ..held }),
+            Ok(held) => {
+                #[cfg(feature = "full")]
+                let held = Held { opening, ..held };
+                return Ok(held);
+            }
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),
@@ -545,6 +662,16 @@ async fn write(
             {
                 unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
             }
+            // A record names the paths of its epochs: a claim converting a head of 38 gave them;
+            // only an offline move of an epoch's objects lowers them (board 16396), nothing
+            // raises them.
+            let raised = found_head
+                .is_some_and(|found| found.of_states() && next.paths.from > found.paths.from);
+            if next.paths == layout::Paths::FLAT || raised {
+                return Err(Unwritten::FormatGated(Error::Corrupt(format!(
+                    "{cell}: a record of 39 naming no paths of its epochs (doc-33, Keys)"
+                ))));
+            }
             next.format = layout::FORMAT.current;
             Record::of(&next).encode()
         }
@@ -567,7 +694,12 @@ async fn write(
         }
         false => overwrite(bucket, &key, Bytes::from(bytes)).await?,
     };
-    Ok(Held { head: next, version, opening: None })
+    Ok(Held {
+        head: next,
+        version,
+        #[cfg(feature = "full")]
+        opening: None,
+    })
 }
 
 /// cladefs: whether `next`, written over `found`, if any, is a record of 39 (doc-33): a record
@@ -608,7 +740,9 @@ pub(crate) async fn birth(
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
     let bytes = match as_record(&head, None, storage) {
         true => {
+            // A cell made of 39: every epoch's objects under its own path (doc-33, Keys).
             head.format = layout::FORMAT.current;
+            head.paths = layout::Paths::NEW;
             born_record(&head)
         }
         false => {
@@ -619,15 +753,21 @@ pub(crate) async fn birth(
         }
     };
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
-        Created::Created(version) => Ok(Held { head, version, opening: None }),
+        Created::Created(version) => Ok(Held {
+            head,
+            version,
+            #[cfg(feature = "full")]
+            opening: None,
+        }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
 }
 
 /// cladefs: the bytes of the record a cell's making creates of `head` at layout 39 ([`birth`]): what
-/// its zonal made record holds too, unchanged (doc-33, [`layout::made`]).
+/// its zonal made record holds too, unchanged (doc-33, [`layout::made`]); every epoch's objects
+/// under its own path (doc-33, Keys).
 pub fn born_record(head: &Head) -> Vec<u8> {
-    Record::of(&Head { swaps: 0, ..head.clone() }).encode()
+    Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() }).encode()
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes

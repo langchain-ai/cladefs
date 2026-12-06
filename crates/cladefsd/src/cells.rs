@@ -840,7 +840,19 @@ async fn check_capacity_readonly(
 /// `delete_unmade_child` before descriptor-bound local directory removal. If the local filesystem
 /// became read-only after `UNMADE` had already been settled, still attempts holder-bound
 /// `delete_unmade_child` directly using `daemon.host`'s token.
-pub(super) async fn delete_held_bucket_cell(
+///
+/// Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360):
+/// `Connection::open_held` awaits it at several places.
+pub(super) fn delete_held_bucket_cell<'a>(
+    daemon: &'a Arc<Daemon>,
+    path: &'a Path,
+    expected: bucket_cell::lifecycle::UnmadeHead,
+) -> futures::future::BoxFuture<'a, ()> {
+    Box::pin(held_deleted(daemon, path, expected))
+}
+
+/// [`delete_held_bucket_cell`]'s deletion, unboxed.
+async fn held_deleted(
     daemon: &Arc<Daemon>,
     path: &Path,
     expected: bucket_cell::lifecycle::UnmadeHead,
@@ -938,10 +950,18 @@ pub(super) async fn delete_held_bucket_cell(
 /// removing the local directory ensures restarts and retries never orphan a published bucket child
 /// or its inherited references, while unmarked `unmade` directories from interrupted `Taken`
 /// attaches are removed locally without touching the existing bucket cell.
-pub(super) async fn remove_unmade_bucket_cell(
-    daemon: &Arc<Daemon>,
-    path: &Path,
-) -> Result<(), Errno> {
+///
+/// Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360):
+/// `Connection::open_held` awaits it at several places.
+pub(super) fn remove_unmade_bucket_cell<'a>(
+    daemon: &'a Arc<Daemon>,
+    path: &'a Path,
+) -> futures::future::BoxFuture<'a, Result<(), Errno>> {
+    Box::pin(unmade_removed(daemon, path))
+}
+
+/// [`remove_unmade_bucket_cell`]'s removal, unboxed.
+async fn unmade_removed(daemon: &Arc<Daemon>, path: &Path) -> Result<(), Errno> {
     enum UnmadeBucket {
         Skip,
         LocalOnly {
@@ -1367,17 +1387,29 @@ pub(super) struct New {
 /// The cell at `path` on `daemon`, made as `new` says if given and it doesn't exist, keeping it in
 /// the daemon's bucket, and its own extents' pages in `arena`, which it holds, or in the default
 /// arena, without one ([`OpenCell::open_in`]).
-pub(super) async fn open_cell_at(
+///
+/// Its future boxed, made in a frame of its own (board 16360): an opening's future holds a cell's
+/// whole take and recovery, and each place awaiting it inline held it in its poll's frame too, in
+/// a debug build, `Connection::open_held` at six places, 746 KB in all, past a madsim test thread's
+/// stack. Awaited, it costs its callers a pointer.
+pub(super) fn open_cell_at<'a>(
+    daemon: &'a Arc<Daemon>,
+    path: &'a Path,
+    new: Option<New>,
+    arena: Option<&Arc<Arena>>,
+) -> futures::future::BoxFuture<'a, Result<OpenCell, Errno>> {
+    let arena = arena.cloned();
+    Box::pin(opened_at(daemon, path, new, arena))
+}
+
+/// [`open_cell_at`]'s opening, unboxed.
+async fn opened_at(
     daemon: &Arc<Daemon>,
     path: &Path,
     new: Option<New>,
-    arena: Option<&Arc<Arena>>,
+    arena: Option<Arc<Arena>>,
 ) -> Result<OpenCell, Errno> {
-    let arena = arena.cloned();
-    // Boxed (board 16379): a cell's opening is a large future, which a VM process's opening
-    // (`server::Connection::open_held`) waits on at each of its kinds' arms, each its own slot of
-    // its caller's stack in a debug build: inline, they overflowed cladefsd's runtime threads.
-    let opening = attached(daemon, path, async |keeping| {
+    attached(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(arena);
         // A stat that fails is no answer: nothing made over what may be there (board 14795).
         let there = match new {
@@ -1386,23 +1418,35 @@ pub(super) async fn open_cell_at(
             None => true,
         };
         bucket_cell::buggify::maybe_yield("cells::open_cell_at").await;
-        match new {
-            Some(New { capacity, kind, tenant, ephemeral: true, .. }) if !there => {
-                OpenCell::create_ephemeral_kind_with(path, capacity, (tenant, kind), opening).await
-            }
-            Some(New { capacity, kind, tenant, cell, ephemeral: false }) if !there => {
-                // cladefs: a cell named here is one its bucket's allocator just gave
-                // ([`new_managed_cell`]): no head of it anywhere (board 16305).
-                let of = match cell {
-                    Some(minted) => CellOf::Minted(minted),
-                    None => CellOf::New(tenant),
-                };
-                OpenCell::create_kind_with(path, capacity, (of, kind), opening).await
-            }
-            _ => OpenCell::open_with(path, opening).await,
+        opening_at(path, new.filter(|_| !there), opening).await
+    })
+    .await
+}
+
+/// The cell at `path` opened by `opening`, made as `new` says if given: its future boxed, made in a
+/// frame of its own (board 16360), so that [`attached`]'s and its closure's, which await it, hold a
+/// pointer rather than a cell's whole opening each, copied into each of their polls' frames in a
+/// debug build.
+fn opening_at(
+    path: &Path,
+    new: Option<New>,
+    opening: Opening,
+) -> futures::future::BoxFuture<'_, Result<OpenCell, cladefs_core::Error>> {
+    match new {
+        Some(New { capacity, kind, tenant, ephemeral: true, .. }) => {
+            Box::pin(OpenCell::create_ephemeral_kind_with(path, capacity, (tenant, kind), opening))
         }
-    });
-    Box::pin(opening).await
+        Some(New { capacity, kind, tenant, cell, ephemeral: false }) => {
+            // cladefs: a cell named here is one its bucket's allocator just gave
+            // ([`new_managed_cell`]): no head of it anywhere (board 16305).
+            let of = match cell {
+                Some(minted) => CellOf::Minted(minted),
+                None => CellOf::New(tenant),
+            };
+            Box::pin(OpenCell::create_kind_with(path, capacity, (of, kind), opening))
+        }
+        None => Box::pin(OpenCell::open_with(path, opening)),
+    }
 }
 
 /// Maximum per-cell uploader interval accepted by control APIs (24 hours, hotbed question 534).
@@ -1576,19 +1620,34 @@ pub(super) fn errno_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) 
 /// cladefs: made as [`OpenCell::create_placed_on`] makes it, its head taken with `token`, not the
 /// daemon's, so that a kept cell placed later than the one on another host that took the cell last
 /// takes it over (TASK-266: `ESTALE`, its head taken with the daemon's token before it was
-/// placed).
-pub(super) async fn create(
+/// placed). Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360).
+pub(super) fn create(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
     cell: CellId,
-    (token, kind, fast_wal, upload_interval, ephemeral): (
-        Option<u64>,
-        Kind,
-        Option<Option<bucket_cell::layout::Fsync>>,
-        Option<std::time::Duration>,
-        bool,
-    ),
+    making: Making,
+) -> futures::future::BoxFuture<'_, Result<CellId, CellError>> {
+    Box::pin(made_cell(daemon, path, capacity, cell, making))
+}
+
+/// How [`create`] makes a cell: placed at a token, of a kind, with its fast WAL mode and uploader
+/// interval, ephemeral or not.
+type Making = (
+    Option<u64>,
+    Kind,
+    Option<Option<bucket_cell::layout::Fsync>>,
+    Option<std::time::Duration>,
+    bool,
+);
+
+/// [`create`]'s making, unboxed.
+async fn made_cell(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    capacity: u64,
+    cell: CellId,
+    (token, kind, fast_wal, upload_interval, ephemeral): Making,
 ) -> Result<CellId, CellError> {
     // Let go of once the work is done.
     let _held = hold(daemon, &path).await?;
@@ -1869,9 +1928,12 @@ async fn take_cell_detailed(
         })?,
     };
     bucket_cell::buggify::maybe_yield("cells::take_cell").await;
-    attached_detailed(daemon, path, async |keeping| {
+    // The take boxed, made in this closure's frame alone (board 16360): awaited inline, it would be
+    // held by [`attached_detailed`]'s future and every one up a fork's chain, each copied into its
+    // poll's frame in a debug build.
+    attached_detailed(daemon, path, |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
-        OpenCell::take_with_head(path, (capacity, cell, None), opening, initial_head).await
+        Box::pin(OpenCell::take_with_head(path, (capacity, cell, None), opening, initial_head))
     })
     .await
 }
@@ -2306,19 +2368,34 @@ async fn fork_version_detailed(
 }
 
 /// Forks the version `version` of `cell` on `daemon`, a VM snapshot's, to a new cell at `path`.
-pub(super) async fn fork_version(
-    daemon: &Arc<Daemon>,
+/// Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360).
+pub(super) fn fork_version<'a>(
+    daemon: &'a Arc<Daemon>,
     (cell, version): (CellId, u64),
     capacity: u64,
-    (path, tenant, named): (&Path, Option<u64>, Option<CellId>),
-) -> Result<(), Errno> {
-    fork_version_detailed(daemon, (cell, version), capacity, (path, tenant, named))
-        .await
-        .map_err(|err| err.errno)
+    (path, tenant, named): (&'a Path, Option<u64>, Option<CellId>),
+) -> futures::future::BoxFuture<'a, Result<(), Errno>> {
+    Box::pin(async move {
+        fork_version_detailed(daemon, (cell, version), capacity, (path, tenant, named))
+            .await
+            .map_err(|err| err.errno)
+    })
 }
 
-/// Like [`kept_version`], preserving detailed [`CellError`] reasons (review 487 #3072).
-async fn kept_version_detailed(
+/// Like [`kept_version`], preserving detailed [`CellError`] reasons (review 487 #3072). Its future
+/// boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360): every use of a version,
+/// a fork's, a warming's, a pin's, awaits it, some twice.
+fn kept_version_detailed(
+    daemon: &Arc<Daemon>,
+    version: (CellId, u64),
+    capacity: u64,
+    tenant: Option<u64>,
+) -> futures::future::BoxFuture<'_, Result<(PathBuf, Arc<HeldCell>, Opened), CellError>> {
+    Box::pin(version_kept(daemon, version, capacity, tenant))
+}
+
+/// [`kept_version_detailed`]'s keeping, unboxed.
+async fn version_kept(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     capacity: u64,
@@ -2711,8 +2788,22 @@ pub(super) async fn fork_ephemeral_of_version(
 /// `version` of `cell` does ([`OpenCell::holds_what`], or its exact pure-grown `Kind::Disk` image
 /// for a retried growing restore, review 421 #2619) and satisfies any nonzero requested `capacity`.
 /// Authorizes cross-tenant restores via `tenant` before opening or recovering the version
-/// (TASK-664, board 2770, review 417 #2590).
-pub(super) async fn at_version(
+/// (TASK-664, board 2770, review 417 #2590). Its future boxed, made in a frame of its own, as
+/// [`open_cell_at`]'s (board 16360).
+pub(super) fn at_version<'a>(
+    daemon: &'a Arc<Daemon>,
+    version: (CellId, u64),
+    capacity: u64,
+    tenant: Option<u64>,
+    path: &'a Path,
+    open_cell: &'a Arc<OpenCell>,
+    read_only: bool,
+) -> futures::future::BoxFuture<'a, Result<(), Errno>> {
+    Box::pin(held_at_version(daemon, version, capacity, tenant, path, open_cell, read_only))
+}
+
+/// [`at_version`]'s check, unboxed.
+async fn held_at_version(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     capacity: u64,

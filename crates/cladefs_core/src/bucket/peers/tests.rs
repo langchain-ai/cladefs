@@ -38,7 +38,7 @@ pub fn noise(len: u64) -> Vec<u8> {
 pub fn holding(data: &[u8]) -> (Arc<RoutedBucket>, Location) {
     let bucket =
         Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
-    let key = layout::segment(test_cell(1), 1, 1);
+    let key = layout::flat::segment(test_cell(1), 1, 1);
     let contents =
         Contents { extents: vec![(EXTENT, 0, data.len() as u64)], ..Contents::default() };
     let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
@@ -321,7 +321,7 @@ fn a_peer_without_the_part_stays_up() {
 /// share, from the others, and no part moves among those that stay.
 #[test]
 fn ownership_moves_only_with_the_hosts_added() {
-    let key = layout::segment(test_cell(1), 1, 1);
+    let key = layout::flat::segment(test_cell(1), 1, 1);
     let three = ["10.0.0.1:7070", "10.0.0.2:7070", "10.0.0.3:7070"];
     let four = ["10.0.0.4:7070", "10.0.0.3:7070", "10.0.0.2:7070", "10.0.0.1:7070"];
     let mut moved = 0;
@@ -375,7 +375,7 @@ fn peers_set_again_stay_as_they_were() {
 fn hosts_ask_peers_only_for_framed_objects_they_dont_own() {
     let me = "10.0.0.1:7070";
     let peers = Peers::new(me, |_: &str| -> Arc<dyn Link> { panic!("no link made") });
-    let segment = layout::segment(test_cell(1), 1, 1);
+    let segment = layout::flat::segment(test_cell(1), 1, 1);
     assert!(peers.owner(&segment, 0).is_none(), "asked with no peers");
     peers.set([me]);
     assert!(peers.owner(&segment, 0).is_none(), "asked itself");

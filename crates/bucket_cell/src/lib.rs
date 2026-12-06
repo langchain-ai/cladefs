@@ -83,6 +83,7 @@ pub mod clouds;
 pub mod collector;
 #[cfg(feature = "full")]
 pub mod direct;
+pub mod epochs;
 pub mod events;
 pub mod evidence;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
@@ -531,9 +532,12 @@ pub enum Error {
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]
     OtherKind(&'static str),
-    /// cladefs: a taking found the head's keys changed from those it made what it gives for
-    /// ([`head::Given`]): another's taking gave them first. Its keys are made anew.
-    #[error("another taking gave the cell its keys first")]
+    /// cladefs: another's taking raced this: it found the head's keys changed from those it made
+    /// what it gives for ([`head::Given`]), another's taking giving them first, and its keys are
+    /// made anew; a trusted read found its cell's take mid-way still ([`states::trusted_waiting`]);
+    /// or a read of the head found takes landing between its reads of the record and its states,
+    /// time after time ([`head::read`], board 16361).
+    #[error("another's taking of the cell raced this")]
     Raced,
     /// cladefs: a fork of a version to a cell of another tenant's than the version's cell's, which
     /// its head doesn't say is shared ([`layout::Version::shared`], TASK-395.7), nor is the default
@@ -616,6 +620,11 @@ pub enum Left {
     /// Another pass over the cell ended since the pass's sweep began.
     #[error("went over it since this sweep began")]
     Swept,
+    /// cladefs: the cell's record changed between the pass's reads of it, before and after its
+    /// states (doc-33, rule `collector_reread`): a take, a deletion or a shred landed meanwhile,
+    /// and what the pass read of its states may be a late state of a writer taken over.
+    #[error("reads it once its record holds still")]
+    Reread,
 }
 
 impl From<extent_frame::Corrupt> for Error {
@@ -863,9 +872,24 @@ pub struct Rules {
     /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
     /// past the newest state's (doc-33, `statesTrusted` for the zonal sweep and the cold GC): a
     /// superseded taker's state, landed, may be the newest then, naming its own WAL and extents it
-    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`).
+    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`). The
+    /// collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents of
+    /// their own by this rule alone where that one is off (FastWal.tla's `GcCold`).
     /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
     pub trusted_cleanup: bool,
+    /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
+    /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
+    /// with the prefix ([`writer::Open::Lazy`], doc-33 Take step 5): without it, a lazy writer
+    /// acknowledges with no state of its epoch, and a taker after it goes on from the epoch before,
+    /// past the end this one froze and built on.
+    /// TLA+: `specs/bucket/mutations/NoStateBeforeAck.cfg`.
+    pub state_before_ack: bool,
+    /// cladefs: only a taker whose host's WAL holds nothing of the cell opens lazily; one holding
+    /// some (it wrote the cell before) opens eagerly, as its open acknowledges and trims that WAL's
+    /// prefix the cell holds (doc-33 Take step 5): without it, a late state of the epoch before is
+    /// the newest, and a taker going on from it lacks those commits, told uploaded.
+    /// TLA+: `specs/bucket/mutations/NoWalAcksAfterState.cfg`.
+    pub wal_acks_after_state: bool,
 }
 
 impl Rules {
@@ -914,6 +938,8 @@ impl Rules {
         collector_to_state_end: true,
         record_before_upload: true,
         trusted_cleanup: true,
+        state_before_ack: true,
+        wal_acks_after_state: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -966,6 +992,8 @@ impl Rules {
             "collector_to_state_end" => rules.collector_to_state_end = false,
             "record_before_upload" => rules.record_before_upload = false,
             "trusted_cleanup" => rules.trusted_cleanup = false,
+            "state_before_ack" => rules.state_before_ack = false,
+            "wal_acks_after_state" => rules.wal_acks_after_state = false,
             _ => return false,
         }
         true

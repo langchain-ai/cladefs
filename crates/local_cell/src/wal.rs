@@ -1270,7 +1270,7 @@ fn recover_mode<D: Dir>(
     if !read_only && ephemeral.is_none() {
         for (footer, number) in gone {
             remove(dir, &segment_path(SegmentId { cell: cell.id, number }))?;
-            for (extent, _) in footer.own() {
+            for extent in footer.own_extents() {
                 remove(dir, &extent_path(extent))?;
             }
         }
