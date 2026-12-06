@@ -121,11 +121,14 @@ jobs:
           rm guest.tar
           cat "$WORK/artifacts/artifacts.txt"
       # The host's memory, swap, I/O and CPU every minute, in this log, which outlives a runner
-      # that runs out of them.
+      # that runs out of them. Stopped with the step: left running, it holds the step's output
+      # open, and hotbed's runner waited on it for hours (ci-27488aeb).
       - name: The guest suites, part ${{ env.SHARD }}
         timeout-minutes: 300
         run: |
           vmstat -w -t 60 &
+          vmstat=$!
+          trap 'kill "$vmstat"' EXIT
           sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" "TMPDIR=$WORK/tmp" \
             "CLADEFS_E2E_PREBUILT=$WORK/artifacts" "CLADEFS_GUEST_KERNEL=$WORK/vmlinux" \
             CLADEFS_FIRECRACKER_JAIL=1 CLADEFS_FIRECRACKER_SECCOMP=real \
