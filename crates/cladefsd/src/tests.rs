@@ -5394,6 +5394,21 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         daemon.disk_pool().unwrap().find_cell(their_cell).unwrap().expect("victim cell path");
     control(crate::cells::share_version(daemon, their_path, version.version, true)).unwrap();
     assert_eq!((restored(&same), restored(&other)), (Ok(()), Err(Some(Errno::EEXIST))));
+
+    // Hotbed review 701 #4343: the version's cell shredded by another host, whose word of it this
+    // daemon has not had yet, the version kept open here: a ForkCell of it into a cell of tenant
+    // 2's is refused before its child opens on this host's copy of the version (a local fork,
+    // board 16305), its protocol's check of the head too late for what the child read meanwhile.
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    control(bucket_cell::keys::shred(&*bucket, their_cell)).unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let forked = control(crate::cells::fork_local(
+        daemon,
+        (their_cell, version.version, Some(2)),
+        (&disk, 2),
+        (None, 0),
+    ));
+    assert_eq!(forked.map(drop).map_err(|err| err.errno), Err(Errno::EACCES));
     drop(theirs);
 }
 
@@ -6070,6 +6085,104 @@ fn restores_over_what_a_failed_cleanup_left_fork_anew() {
     assert_eq!((forked, restored.exists()), (Err(Some(Errno::EIO)), false));
     let ours = CellClient::connect_forked(&socket, &restored, version, 0).unwrap();
     assert_eq!(read(&ours, extent, 0, BLOCK), Ok(pattern(4, BLOCK)));
+}
+
+/// Hotbed review 701 #4352: a ForkCell of a version whose child, made on its host, fails as it
+/// opens after its making began leaves no child behind: no directory of it, and no head of it live
+/// in the bucket once its making is done, nothing to pin the version, as no ID was answered.
+/// Before, the child was left, its making going on, its head made, unreachable.
+#[test]
+fn local_forks_failing_as_their_children_open_leave_none() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let socket = serve_tenant_at(dir.path(), 1);
+    let made = CellClient::connect(&socket, "0/0", 1 << 24).unwrap();
+    made.commit(Some(b"root")).unwrap();
+    let version = made.make_version().unwrap();
+    let cell = cladefs_core::CellId { tenant: version.tenant, id: version.cell };
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let fork = || {
+        let forking = crate::cells::fork_local(
+            daemon,
+            (cell, version.version, None),
+            (&disk, version.tenant),
+            (None, 0),
+        );
+        control(forking).map(drop).map_err(|err| err.errno)
+    };
+    // The cells of tenant 1 whose heads are live in the bucket, once no making is under way and
+    // the daemon's background work is done.
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let live = || {
+        control(async {
+            daemon.host.local().makings_settled().await;
+            daemon.cleanup_work.done().await;
+            let mut live = std::collections::BTreeSet::new();
+            for meta in bucket_cell::bucket::list(&*bucket, "").await.unwrap() {
+                let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key)
+                else {
+                    continue;
+                };
+                let head = bucket_cell::head::get(&*bucket, cell).await.unwrap();
+                if cell.tenant == 1 && head.is_some_and(|head| !head.deleted()) {
+                    live.insert(cell);
+                }
+            }
+            live
+        })
+    };
+    // The version kept open by a first fork, so that the failure is the child's opening's.
+    assert_eq!(fork(), Ok(()));
+    let tenant_dir = crate::disks::DiskPool::cell_path(&disk, cell).parent().unwrap().to_owned();
+    let cells = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(&tenant_dir).unwrap().map(|entry| entry.unwrap().file_name()).collect()
+    };
+    let (before, heads) = (cells(), live());
+    let failing = fail::FailGuard::new("open_cell::assembling", "1*return").unwrap();
+    assert!(fork().is_err(), "the fork whose child failed to open answered made");
+    drop(failing);
+    assert_eq!(cells(), before, "the failed fork left its child's directory");
+    assert_eq!(live(), heads, "the failed fork left its child's head live");
+    drop(made);
+}
+
+/// Hotbed review 704 #4367: a version of the default tenant's, whose versions fork into any
+/// tenant's cells unshared, kept open here, its cell then shredded by another host whose word of
+/// it this daemon has not had: a ForkCell of it into a cell of another tenant's is refused before
+/// its child opens on this host's copy of the version.
+#[test]
+fn shredded_default_tenant_versions_fork_into_no_other_tenant() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let socket = serve_tenant_at(dir.path(), cladefs_core::host_cell::DEFAULT_TENANT);
+    let made = CellClient::connect(&socket, "0/0", 1 << 24).unwrap();
+    made.commit(Some(b"base")).unwrap();
+    let version = made.make_version().unwrap();
+    let cell = cladefs_core::CellId { tenant: version.tenant, id: version.cell };
+    assert_eq!(cell.tenant, cladefs_core::host_cell::DEFAULT_TENANT);
+    // Named in its cell's head, uploaded: another tenant forks only a version its head names.
+    let path = daemon.disk_pool().unwrap().find_cell(cell).unwrap().expect("the base's path");
+    control(crate::cells::sync(daemon, path)).unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let fork = || {
+        let forking = crate::cells::fork_local(
+            daemon,
+            (cell, version.version, Some(2)),
+            (&disk, 2),
+            (None, 0),
+        );
+        control(forking).map(drop).map_err(|err| err.errno)
+    };
+    // Kept open by a fork into tenant 2's cell, as the version is not shredded yet.
+    assert_eq!(fork(), Ok(()));
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    control(bucket_cell::keys::shred(&*bucket, cell)).unwrap();
+    assert_eq!(fork(), Err(Errno::EACCES));
+    drop(made);
 }
 
 /// How many requests of `kind` the daemon has served, as its metrics count them.

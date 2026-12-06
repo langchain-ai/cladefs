@@ -87,16 +87,17 @@ impl Host {
         self.takings.on_unuploaded(told);
     }
 
-    /// cladefs: `cell`, made here, its head's making not done as its last opening here closed,
-    /// given up on, as its deletion does (board 16305): no opening adopts it after. Returns what its
-    /// making made once done, the token its head carries, none if it made nothing; none at all if
-    /// no opening left it so.
+    /// cladefs: `cell`, of the bucket `bucket` names, made here, its head's making not done as its
+    /// last opening here closed, given up on, as its deletion does (board 16305): no opening adopts
+    /// it after. Returns what its making made once done, the token its head carries, none if it
+    /// made nothing; none at all if no opening left it so.
     pub fn give_up_unborn(
         &self,
         cell: bucket_cell::layout::CellId,
+        bucket: Option<&str>,
     ) -> Option<futures::future::BoxFuture<'static, Option<u64>>> {
         use futures::FutureExt as _;
-        let making = self.takings.give_up(cell)?;
+        let making = self.takings.give_up(cell, bucket)?;
         Some(making.map(|made| made.ok().map(|held| held.head.token)).boxed())
     }
 
@@ -603,11 +604,16 @@ pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
     unmade_host_on(Host::process(), path)
 }
 
-/// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681).
+/// cladefs: places the cell at `path` on `host` (TASK-39.7, TASK-681): a cell made here whose
+/// head's making is not done, as its last opening here left it, takes `token` for its head
+/// (board 16305, `Takings::place`; hotbed review 701 #4346).
 pub fn place_host_on(host: &Arc<Host>, path: &Path, token: u64, force: bool) -> Result<(), Error> {
     let placed =
         HostDir::new_on(host, path).map_err(Error::new).and_then(|dir| place(&dir, token, force));
-    placed.with_context(|| format!("placing {}", path.display()))
+    placed.with_context(|| format!("placing {}", path.display()))?;
+    let file = cell_file(path)?;
+    host.takings.place(file.cell, file.bucket.as_deref(), token);
+    Ok(())
 }
 
 /// cladefs: writes the `PROMOTE_PREPARED_MARKER` durably in `path` on `host` so deleting an

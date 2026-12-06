@@ -1621,9 +1621,13 @@ impl Cladefsd for Control {
         };
         let path = commit_staged(&self.daemon, disk, forked, staging).await?;
         // cladefs: placed as asked, in the same call: the fork and its PlaceCell one (board 16305),
-        // its first opening taking it at that token.
-        if let Some(token) = token {
-            cells::place(&self.daemon, path, token).await.map_err(cell_status)?;
+        // its first opening taking it at that token. Placed not, the child is retired: a call
+        // answered with no ID leaves no cell (hotbed review 701 #4354).
+        if let Some(token) = token
+            && let Err(err) = cells::place(&self.daemon, path.clone(), token).await
+        {
+            cells::retire_failed_fork(&self.daemon, forked, path, &err).await;
+            return Err(cell_status(err));
         }
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
     }

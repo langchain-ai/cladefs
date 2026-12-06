@@ -1393,8 +1393,8 @@ pub(super) async fn open_cell_at(
             }
             _ => OpenCell::open_with(path, opening).await,
         }
-    })
-    .await
+    });
+    Box::pin(opening).await
 }
 
 /// Maximum per-cell uploader interval accepted by control APIs (24 hours, hotbed question 534).
@@ -1985,35 +1985,51 @@ pub(super) fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result
 /// Authorizes a cross-tenant restore/fork against the immutable bucket head BEFORE touching any
 /// kept cache entry, syncing victim writers, waiting for victim closes, allocating a child ID, or
 /// mutating host directories (TASK-664, board 2770, review 417 #2594). Returns `Ok(None)` for
-/// same-tenant requests, `Ok(Some(head))` for an authorized shared cross-tenant version, and
-/// `Err(Errno::EACCES)` for any missing cell, un-uploaded local version, or unshared version.
-/// Like [`authorize_cross_tenant_version`], preserving storage error reasons in [`CellError`]
-/// (review 488 #3083).
+/// same-tenant requests, and for a version of the default tenant's (which forks into any
+/// tenant's cells) its cell's head names, the cell live and not shredded; `Ok(Some(head))` for an authorized shared
+/// cross-tenant version; and `Err(Errno::EACCES)` for any missing, deleted or shredded cell's
+/// version into another tenant's cell, un-uploaded local version, or unshared version. Like
+/// [`authorize_cross_tenant_version`], preserving storage error reasons in [`CellError`] (review
+/// 488 #3083).
 async fn authorize_cross_tenant_version_detailed(
     daemon: &Arc<Daemon>,
     cell: CellId,
     version: u64,
     tenant: Option<u64>,
 ) -> Result<Option<bucket_cell::layout::Head>, CellError> {
-    if !tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant)) {
+    let Some(tenant) = tenant.filter(|&tenant| tenant != cell.tenant) else {
         return Ok(None);
-    }
+    };
+    let crosses = bucket_cell::layout::crosses(cell, tenant);
     let bucket = daemon_bucket_on(daemon)?;
     let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
         .await
         .ok_or(Errno::ECONNABORTED)?;
-    let Some(object) = found.map_err(|err| {
+    let found = found.map_err(|err| {
         log::warn!("cladefsd: reading head of {cell}: {err}");
         let failure = local_cell::upload::Failure::Bucket(err);
         let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
         CellError { errno, reason: Some(failure.to_string()) }
-    })?
-    else {
+    })?;
+    // A cell gone (no head, or its head ended) or shredded has no versions another tenant may
+    // fork, shared or not, the default tenant's too: a shredded cell's versions stay named in its
+    // head, its KEKs gone, and a deleted one's head may be collected since. A local fork opens its
+    // child on this host's copy of the version, its keys perhaps not forgotten here yet, before
+    // its protocol checks the head again (board 16305), so the refusal is here, before anything of
+    // the version reaches another tenant (hotbed review 701 #4343, review 704 #4367, review 707
+    // #4398; one head GET for a default-tenant version: hotbed question 692).
+    let Some(object) = found.filter(|head| !head.shredded && !head.deleted()) else {
         return Err(Errno::EACCES.into());
     };
+    // A version its head names no more is no other tenant's to fork, the default tenant's too:
+    // this host may hold it open still (hotbed review 710 #4410).
     let Some(named) = object.version(version) else {
         return Err(Errno::EACCES.into());
     };
+    // The default tenant's versions fork into any tenant's cells unshared.
+    if !crosses {
+        return Ok(None);
+    }
     if !named.shared {
         return Err(Errno::EACCES.into());
     }
@@ -2356,6 +2372,17 @@ pub(super) async fn fork_local(
             return Err(errno.into());
         }
     };
+    // Whether nothing is at the child's path as this call holds it: what is there after, if the
+    // call fails, is this call's child, none other's, to retire (hotbed review 704 #4365).
+    let at = path.clone();
+    let fresh = blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await;
+    let fresh = match fresh {
+        Ok(there) => !there,
+        Err(errno) => {
+            release_held(kept).await;
+            return Err(errno.into());
+        }
+    };
     let forked = async {
         let source_capacity = kept.open_cell.info()?.capacity;
         if capacity > 0 {
@@ -2394,6 +2421,13 @@ pub(super) async fn fork_local(
             if cell_at_fault(err.errno) {
                 let_go_failed(daemon, &cell_dir_key(&from), failed).await;
             }
+            // Its child, whose making may have begun as it opened (its opening failing after),
+            // retired: no ID answered, none of it left to pin the version (hotbed review 701
+            // #4352). Only one this call made: a directory there before it is another's.
+            drop(held);
+            if fresh {
+                retire_failed_fork(daemon, child, path, &err).await;
+            }
             return Err(err);
         }
     };
@@ -2408,12 +2442,33 @@ pub(super) async fn fork_local(
     drop(held);
     if let Err(errno) = sized {
         log::warn!("cladefsd: sizing the fork {child} of version {version:x} of {cell}: {errno}");
-        if let Err(err) = delete_result(daemon, path).await.outcome {
-            log::warn!("cladefsd: deleting the fork {child}, which could not be sized: {err}");
-        }
-        return Err(errno.into());
+        let err = CellError::from(errno);
+        retire_failed_fork(daemon, child, path, &err).await;
+        return Err(err);
     }
     Ok((child, path))
+}
+
+/// cladefs: deletes `child`, at `path`, the new cell of a ForkCell that failed after making it,
+/// `failed` (board 16305; hotbed review 701 #4352, #4354): its directory here, and its head in the
+/// bucket, as DeleteCell would, so that a call answered with no ID leaves no cell behind to pin the
+/// version it forked. A child never made (the call failing before its directory was) is none to
+/// delete.
+pub(super) async fn retire_failed_fork(
+    daemon: &Arc<Daemon>,
+    child: CellId,
+    path: PathBuf,
+    failed: &CellError,
+) {
+    match delete_result(daemon, path).await.outcome {
+        Ok(_) => {}
+        Err(err) if err.errno == Errno::ENOENT => {}
+        Err(err) => {
+            log::warn!(
+                "cladefsd: deleting the fork {child}, as its making failed ({failed}): {err}"
+            );
+        }
+    }
 }
 
 /// Best-effort control hook: opens (or reuses) the kept version store for `(cell, version)` on
@@ -3102,7 +3157,11 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
 
 /// cladefs: uploads, in the background, the commits of `cell`, made on `daemon`'s host, which its
 /// last opening here left as it closed before its head was made, made since with no opening of it
-/// (board 16305, `local_cell`'s takings): as [`sync`] does, the drain waiting for it.
+/// (board 16305, `local_cell`'s takings): as [`sync`] does, the drain waiting for it. Tried again
+/// on any failure that may pass, the drain waiting still, so that a drain that ends well leaves no
+/// commit of the cell here alone (hotbed review 701 #4348, review 704 #4368): not once its
+/// directory is gone here (deleted), nor once the bucket refuses for good what this host may upload
+/// no more ([`unuploadable`]: review 707 #4401, #4402).
 pub(super) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
     let Some(pool) = daemon.disk_pool().cloned() else {
         log::warn!("cladefsd: cell {cell}'s commits left not uploaded: no disks to find it on");
@@ -3112,16 +3171,55 @@ pub(super) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
     let cleanup = daemon.cleanup_work.track();
     drop(daemon.spawn(async move {
         let _cleanup = cleanup;
-        let synced = match managed_cell_dir(&pool, cell).await {
-            Ok(path) => sync(&syncing, path).await,
-            Err(errno) => Err(errno),
-        };
-        // Its commits stay in its local log, which its next opening uploads.
-        if let Err(errno) = synced {
-            log::warn!("cladefsd: uploading cell {cell}'s commits, its head made: {errno}");
+        let mut pause = UNUPLOADED_RETRY_FIRST;
+        loop {
+            let errno = match managed_cell_dir(&pool, cell).await {
+                Ok(path) => match sync(&syncing, path).await {
+                    Ok(()) => return,
+                    Err(errno) if unuploadable(&syncing, cell, errno).await => {
+                        log::warn!("cladefsd: cell {cell}'s commits left here: {errno}");
+                        return;
+                    }
+                    Err(errno) => errno,
+                },
+                // Deleted here since: its commits with it.
+                Err(Errno::ENOENT) => return,
+                Err(errno) => errno,
+            };
+            log::warn!(
+                "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
+                 {pause:?}"
+            );
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
         }
     }));
 }
+
+/// Whether `errno`, what a sync of `cell` on `daemon` failed with, says its commits are this host's
+/// to upload no more, whatever passes: its head another writer's or ended (`EROFS`: fenced or
+/// deleted, a fork given up; `ESTALE`); or, of `EACCES`, which a KMS out of reach answers too, its
+/// head shredded or ended, as the bucket says. Not no head of it (`ENOENT`): a cell whose making
+/// failed before its head was created holds commits told done here alone, which the drain must not
+/// say are safe (hotbed review 710 #4409; their making tried again: review 707 #4401's task).
+async fn unuploadable(daemon: &Arc<Daemon>, cell: CellId, errno: Errno) -> bool {
+    match errno {
+        Errno::EROFS | Errno::ESTALE => true,
+        Errno::EACCES => {
+            // No bucket, or a head not read, is no answer: tried again.
+            let Ok(bucket) = daemon_bucket_on(daemon) else { return false };
+            match bucket_cell::head::get(&*bucket, cell).await {
+                Ok(head) => head.is_some_and(|head| head.shredded || head.deleted()),
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// How long [`sync_unuploaded`] waits before trying a failed upload again, at first, and at most.
+const UNUPLOADED_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+const UNUPLOADED_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Result of deleting or dropping a cell on the daemon, preserving whether the local cell
 /// directory was already unlinked even when a subsequent parent-directory sync failed (hotbed
@@ -3246,9 +3344,13 @@ async fn unborn_ended_behind(
     let bucket = Arc::clone(bucket?);
     let described = path.to_owned();
     // Not described (a deletion resumed, a cell never made): not one.
-    let cell = blocking(move || local_cell::host_cell(&described).map_err(|_| Errno::ENOENT));
-    let cell = cell.await.ok()?;
-    let making = daemon.host.local().give_up_unborn(cell)?;
+    let described = blocking(move || {
+        let cell = local_cell::host_cell(&described).map_err(|_| Errno::ENOENT)?;
+        let of = local_cell::host_bucket(&described).map_err(|_| Errno::ENOENT)?;
+        Ok::<_, Errno>((cell, of))
+    });
+    let (cell, of) = described.await.ok()?;
+    let making = daemon.host.local().give_up_unborn(cell, of.as_deref())?;
     let cleanup = daemon.cleanup_work.track();
     drop(daemon.spawn(async move {
         let _cleanup = cleanup;

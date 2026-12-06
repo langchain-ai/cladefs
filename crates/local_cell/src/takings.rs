@@ -36,6 +36,10 @@ pub(crate) type Making = Shared<BoxFuture<'static, Result<head::Held, Failure>>>
 /// what any opening of it here opens on, with no request, and the making its uploading waits for.
 pub(crate) struct Unborn {
     pub(crate) cell: CellId,
+    /// The URL of the bucket its cell is kept in, as its directory's description names it: an
+    /// opening of a cell of the same ID in another bucket adopts it never (hotbed review 701
+    /// #4353).
+    pub(crate) bucket: Option<String>,
     /// Its head as planned, in the form its making creates it in, claimed by its first writer
     /// (epoch, holder, kind, keys), its token as of its planning.
     pub(crate) head: Head,
@@ -54,15 +58,22 @@ pub(crate) struct Unborn {
     unuploaded: AtomicBool,
 }
 
+/// What an unborn cell opens on, as its maker planned it ([`Unborn`]'s fields but its making).
+pub(crate) struct Plan {
+    pub(crate) cell: CellId,
+    pub(crate) bucket: Option<String>,
+    pub(crate) head: Head,
+    pub(crate) keys: Arc<Ring>,
+    pub(crate) state: State,
+    pub(crate) layer: Option<Arc<State>>,
+    pub(crate) token: Arc<AtomicU64>,
+}
+
 impl Unborn {
-    pub(crate) fn new(
-        (cell, head, keys): (CellId, Head, Arc<Ring>),
-        (state, layer): (State, Option<Arc<State>>),
-        token: Arc<AtomicU64>,
-        making: Making,
-    ) -> Self {
+    pub(crate) fn new(plan: Plan, making: Making) -> Self {
+        let Plan { cell, bucket, head, keys, state, layer, token } = plan;
         let unuploaded = AtomicBool::new(false);
-        Self { cell, head, keys, state, layer, token, making, unuploaded }
+        Self { cell, bucket, head, keys, state, layer, token, making, unuploaded }
     }
 }
 
@@ -74,10 +85,20 @@ enum Left {
     Unborn(Arc<Unborn>),
 }
 
+/// What a [`Takings`] keeps what an opening left under: the cell, and the URL of the bucket it is
+/// kept in, as its directory's description names it, so that cells of one ID in two buckets a host
+/// serves never stand for each other (hotbed review 701 #4353, review 704 #4370).
+pub(crate) type Key = (CellId, Option<String>);
+
+/// The [`Key`] of `cell` of the bucket `bucket` names.
+fn key(cell: CellId, bucket: Option<&str>) -> Key {
+    (cell, bucket.map(str::to_owned))
+}
+
 /// What this host's openings left of its cells, for their next openings here (the module's docs).
 #[derive(Default)]
 pub(crate) struct Takings {
-    left: Mutex<HashMap<CellId, Left>>,
+    left: Mutex<HashMap<Key, Left>>,
     /// What the host's daemon does with a cell whose head was made with no opening of it here, its
     /// commits left not uploaded: opens it to upload them.
     unuploaded: Mutex<Option<Arc<dyn Fn(CellId) + Send + Sync>>>,
@@ -103,84 +124,132 @@ impl Takings {
     /// thousands. Unborn cells are never let go of: their commits are in no other's hands.
     const MOST: usize = 4096;
 
-    /// Keeps `held`, the head of `cell` as its writer, taken with `token`, left it.
-    pub(crate) fn keep(&self, cell: CellId, token: u64, held: head::Held) {
+    /// Keeps `held`, the head of `cell`, of the bucket `bucket` names, as its writer, taken with
+    /// `token`, left it.
+    pub(crate) fn keep(
+        &self,
+        (cell, bucket): (CellId, Option<&str>),
+        token: u64,
+        held: head::Held,
+    ) {
+        let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if left.len() >= Self::MOST && !left.contains_key(&cell) {
-            let evicted = left.iter().find(|(_, left)| matches!(left, Left::Taken(..)));
-            if let Some(&evicted) = evicted.map(|(cell, _)| cell) {
-                left.remove(&evicted);
-            }
-        }
-        if !matches!(left.get(&cell), Some(Left::Unborn(_))) {
-            left.insert(cell, Left::Taken(token, held));
+        if !matches!(left.get(&key), Some(Left::Unborn(_))) {
+            Self::kept(&mut left, key, token, held);
         }
     }
 
-    /// The taking of `cell` kept, if one is, taken with `token`, and `read` found the head as it
-    /// left it: once, whatever it finds, its next opening's to keep again.
-    pub(crate) fn take(&self, cell: CellId, token: u64, read: &head::Read) -> Option<head::Held> {
+    /// `left` keeping `held`, `key`'s cell's taking with `token`, in place of what it kept of it:
+    /// another taking let go of to make room, if it keeps [`Takings::MOST`] already, so that the
+    /// takings kept stay bounded however many cells this host's openings closed, a settled unborn
+    /// cell's among them (hotbed review 701 #4351). Unborn cells are let go of never.
+    fn kept(left: &mut HashMap<Key, Left>, key: Key, token: u64, held: head::Held) {
+        left.insert(key.clone(), Left::Taken(token, held));
+        while left.len() > Self::MOST {
+            let taken = |(other, left): (&Key, &Left)| {
+                (*other != key && matches!(left, Left::Taken(..))).then(|| other.clone())
+            };
+            let Some(evicted) = left.iter().find_map(taken) else { break };
+            left.remove(&evicted);
+        }
+    }
+
+    /// The taking of `cell`, of the bucket `bucket` names, kept, if one is, taken with `token`, and
+    /// `read` found the head as it left it: once, whatever it finds, its next opening's to keep
+    /// again.
+    pub(crate) fn take(
+        &self,
+        (cell, bucket): (CellId, Option<&str>),
+        token: u64,
+        read: &head::Read,
+    ) -> Option<head::Held> {
+        let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(Left::Taken(..)) = left.get(&cell) else { return None };
-        let Some(Left::Taken(kept_token, held)) = left.remove(&cell) else { return None };
+        let Some(Left::Taken(..)) = left.get(&key) else { return None };
+        let Some(Left::Taken(kept_token, held)) = left.remove(&key) else { return None };
         (kept_token == token && read.left_by(&held)).then_some(held)
     }
 
-    /// `cell`, unborn, as an opening here left it, for the opening adopting it now: none if no
-    /// opening left it so.
-    pub(crate) fn adopt(&self, cell: CellId) -> Option<Arc<Unborn>> {
+    /// `cell`, of the bucket `bucket` names, unborn, as an opening here left it, for the opening
+    /// adopting it now: none if no opening left it so.
+    pub(crate) fn adopt(&self, cell: CellId, bucket: Option<&str>) -> Option<Arc<Unborn>> {
+        let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(Left::Unborn(_)) = left.get(&cell) else { return None };
-        let Some(Left::Unborn(unborn)) = left.remove(&cell) else { return None };
+        let Some(Left::Unborn(_)) = left.get(&key) else { return None };
+        let Some(Left::Unborn(unborn)) = left.remove(&key) else { return None };
         Some(unborn)
     }
 
-    /// `cell`, unborn as an opening here left it, given up on, as its deletion does: adopted by
-    /// no opening after; its making, which its deleter waits for to end what it made.
-    pub(crate) fn give_up(&self, cell: CellId) -> Option<Making> {
-        self.adopt(cell).map(|unborn| unborn.making.clone())
+    /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, given up on, as
+    /// its deletion does: adopted by no opening after; its making, which its deleter waits for to
+    /// end what it made.
+    pub(crate) fn give_up(&self, cell: CellId, bucket: Option<&str>) -> Option<Making> {
+        self.adopt(cell, bucket).map(|unborn| unborn.making.clone())
+    }
+
+    /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, placed at `token`
+    /// (PlaceCell): its head is created carrying it if its making reads it after, or raised to it
+    /// as an opening adopting the cell takes it (doc-33: PlaceCell sets the token the cell's head
+    /// is created or next claimed with; hotbed review 701 #4346). A placement after its making read
+    /// its token reaches the head at its next claim, as any closed cell's does (review 704 #4366).
+    pub(crate) fn place(&self, cell: CellId, bucket: Option<&str>, token: u64) {
+        let left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(Left::Unborn(unborn)) = left.get(&key(cell, bucket)) {
+            unborn.token.fetch_max(token, Ordering::AcqRel);
+        }
     }
 
     /// Leaves `unborn` to the next opening here, as an opening closing before its head was made
     /// does, `unuploaded` if it left commits not uploaded; settled at once if its making is done.
     pub(crate) fn leave(&self, unborn: Arc<Unborn>, unuploaded: bool) {
-        let cell = unborn.cell;
+        let key = key(unborn.cell, unborn.bucket.as_deref());
         if unuploaded {
             unborn.unuploaded.store(true, Ordering::Release);
         }
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        left.insert(cell, Left::Unborn(unborn));
+        left.insert(key.clone(), Left::Unborn(unborn));
         drop(left);
-        self.settle(cell);
+        self.settle(key);
     }
 
-    /// `cell`, if left unborn and its making is done: its taking kept, if made, for the next
+    /// `key`'s cell, if left unborn and its making is done: its taking kept, if made, for the next
     /// opening here, which goes on from it with no take; nothing kept, if its making failed. Its
     /// commits left not uploaded, the daemon is told to upload them.
-    pub(crate) fn settle(&self, cell: CellId) {
+    pub(crate) fn settle(&self, key: Key) {
+        let cell = key.0;
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(Left::Unborn(unborn)) = left.get(&cell) else { return };
+        let Some(Left::Unborn(unborn)) = left.get(&key) else { return };
         let Some(made) = unborn.making.peek().cloned() else { return };
+        // Its making failed or not: a fork given up has its head ended, which the daemon's upload
+        // finds, and a head made whose token's raise failed is the daemon's to upload to, or to
+        // find another's (hotbed review 704 #4369).
         let unuploaded = unborn.unuploaded.load(Ordering::Acquire);
         match made {
             Ok(held) => {
                 let token = held.head.token;
-                left.insert(cell, Left::Taken(token, held));
+                Self::kept(&mut left, key, token, held);
             }
             Err(_) => {
-                left.remove(&cell);
+                left.remove(&key);
             }
         }
         drop(left);
         if unuploaded {
-            let told = self.unuploaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match told.clone() {
-                Some(told) => told(cell),
-                None => log::warn!(
-                    "cladefs: cell {cell}'s head made, its commits left not uploaded until its \
-                     next opening here: no daemon to upload them"
-                ),
-            }
+            self.tell_unuploaded(cell);
+        }
+    }
+
+    /// Tells the host's daemon `cell` holds commits not uploaded that no opening of it here will
+    /// upload, its making done: the daemon uploads them, or finds why it may not, its drain waiting
+    /// meanwhile.
+    pub(crate) fn tell_unuploaded(&self, cell: CellId) {
+        let told = self.unuploaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match told.clone() {
+            Some(told) => told(cell),
+            None => log::warn!(
+                "cladefs: cell {cell}'s commits left not uploaded until its next opening here: \
+                 no daemon to upload them"
+            ),
         }
     }
 

@@ -403,6 +403,9 @@ impl OpenCell {
             .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
         let made = local_cell::upload::blocking(|| -> Result<_, Error> {
+            // An opening failing once its uploader started, a fork's making perhaps begun (hotbed
+            // review 701 #4352).
+            fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
             opening.host.cache().relieve_pressure();
             let public = cell_dir::public_cells(path)?;
             let forked_from = Arc::new(cell_dir::ancestry(path)?);
