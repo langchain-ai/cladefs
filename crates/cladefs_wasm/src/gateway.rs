@@ -221,6 +221,8 @@ pub fn classify_key(key: &str) -> KeyClassification {
         // cladefs: a writer's per-epoch state (doc-33): not the browser's until the gateway
         // validates each state create against the one before (doc-33, Readers).
         | layout::Kind::State { .. }
+        // cladefs: a zonal made record (doc-33): in a zonal bucket, never the browser's.
+        | layout::Kind::Made { .. }
         | layout::Kind::Former { .. }
         | layout::Kind::Unknown => (false, false, false, false),
     };

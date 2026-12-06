@@ -363,6 +363,14 @@ _Avoid_: head (for the object alone, from 39 on), lease
 What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions, versions dropped and fast WAL (`layout::EpochState`, `<C>state/<epoch>.<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
 _Avoid_: snapshot, checkpoint (recovery's)
 
+**Zonal made record**:
+A cell's taking record as its maker made it, created once in the maker's zonal fast WAL bucket (`<C>made`, `layout::made`, doc-33) before a Fast WAL CreateCell returns, ahead of its cold record: the bytes its cold record holds, naming by where it is the per-cell WAL of its first epoch there. A taker finding no cold record goes by it, creating the cold record at its own epoch; deleted once the cold record and a state naming that WAL exist.
+_Avoid_: made marker, zonal head
+
+**Stream key**:
+The 32 random bytes K a host draws for each `(host_incarnation, stream_epoch)` of its shared fast WAL stream (`fast wal` v3, doc-33), every record of the stream MAC'd under a key derived from it; each cell on the stream names it wrapped under its own DEK (`SharedWal::key`), so that the cell's taker unwraps it.
+_Avoid_: stream secret, WAL key
+
 **Writer**:
 The one holder of a cell's head, which alone commits to it and makes and drops its versions.
 _Avoid_: owner, leader, primary

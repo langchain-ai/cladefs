@@ -1063,8 +1063,15 @@ pub async fn create_unmade_with_kind_on(
         let mut opened = match (initial_head, root) {
             (Some(read), _) => {
                 let first = upload::First::Read(Some(read));
-                opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder)
-                    .await?
+                // Boxed, as each opening's large futures are (board 16216).
+                let opening = opened_with_head_and_holder_on(
+                    host,
+                    recovering,
+                    keeping,
+                    first,
+                    intended_holder,
+                );
+                Box::pin(opening).await?
             }
             (None, first) => {
                 let first = first.unwrap_or(upload::First::Read(None));
@@ -1075,7 +1082,7 @@ pub async fn create_unmade_with_kind_on(
                     first,
                     intended_holder,
                 );
-                crate::caller::finish_to_end(opening).await?
+                crate::caller::finish_to_end(Box::pin(opening)).await?
             }
         };
         opened.owned_bucket_child = owned_bucket_child;
@@ -1341,7 +1348,9 @@ async fn opened_with_head_and_holder_on(
         first,
         crate::caller::cancelled(),
     );
-    let (local, uploader) = opening.await?;
+    // Boxed, as each opening's large futures are (board 16216): its uploader's, a cell's head of
+    // layout 39 among what it holds, overflowed the request threads' stacks inline.
+    let (local, uploader) = Box::pin(opening).await?;
     Ok(Opened {
         local,
         bucket,

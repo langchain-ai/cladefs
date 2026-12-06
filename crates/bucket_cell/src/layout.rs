@@ -243,6 +243,10 @@ const READS: &str = "reads/";
 const WAL: &str = "wal/";
 /// cladefs: under a cell's prefix, its per-epoch states ([`state`], doc-33).
 const STATES: &str = "state/";
+/// cladefs: under a cell's prefix in a zonal bucket, its zonal made record ([`made`], doc-33).
+const MADE: &str = "made";
+/// cladefs: under a format-39 cell's prefix, its epochs' paths ([`epoch_prefix`], doc-33).
+const EPOCHS: &str = "e/";
 /// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
 /// ([`shared_wal`], `storage` v5).
 const HOSTS: &str = "hosts/";
@@ -343,6 +347,53 @@ pub fn wal_epoch_prefix(cell: CellId, epoch: u64) -> String {
 /// offset-checked appends until rolled or fenced.
 pub fn wal(cell: CellId, epoch: u64, segment: u64) -> String {
     format!("{}{}", wal_epoch_prefix(cell, epoch), Padded(segment))
+}
+
+/// cladefs: under a cell's prefix, a format-39 cell's objects of one epoch (doc-33, Layout: Keys):
+/// `<C>e/<epoch>/`.
+pub fn epoch_prefix(cell: CellId, epoch: u64) -> String {
+    format!("{}{EPOCHS}{}/", cell.prefix(), Padded(epoch))
+}
+
+/// cladefs: fast WAL segment `segment` of a format-39 cell's writer of `epoch` (doc-33, Layout:
+/// Keys): `<C>e/<epoch>/wal/<segment>`, every object of an epoch under one path, as S3 Express
+/// directory buckets and GCS Rapid buckets list them.
+pub fn epoch_wal(cell: CellId, epoch: u64, segment: u64) -> String {
+    format!("{}{WAL}{}", epoch_prefix(cell, epoch), Padded(segment))
+}
+
+/// cladefs: the prefixes, each ending in `/`, under which `cell`'s per-cell fast WAL segments are
+/// in a zonal bucket, of either format's keys ([`wal`], [`epoch_wal`]): what a listing of them
+/// lists, its order unrelied on.
+pub fn wal_prefixes(cell: CellId) -> [String; 2] {
+    [wal_prefix(cell), format!("{}{EPOCHS}", cell.prefix())]
+}
+
+/// cladefs: which keys a per-cell fast WAL is at: format 38's ([`wal`]) or 39's ([`epoch_wal`]),
+/// as its writer's cell's format says (doc-33, Layout: Keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalKeys {
+    Cell,
+    Epoch,
+}
+
+impl WalKeys {
+    /// Segment `segment` of `cell`'s WAL of `epoch`.
+    pub fn key(self, cell: CellId, epoch: u64, segment: u64) -> String {
+        match self {
+            Self::Cell => wal(cell, epoch, segment),
+            Self::Epoch => epoch_wal(cell, epoch, segment),
+        }
+    }
+}
+
+/// cladefs: `cell`'s zonal made record (doc-33, "Cells made off the bucket path", board 16305): in
+/// the appendable zonal bucket of its maker's fast WAL, created once, before its cold record, holding
+/// its taking record's bytes unchanged ([`Record::encode`]), so that a cell made at the Fast WAL
+/// level outlives its host; its epoch's WAL is the per-cell one of that bucket ([`wal`]). Deleted
+/// once its cold record and a state naming that WAL exist.
+pub fn made(cell: CellId) -> String {
+    format!("{}{MADE}", cell.prefix())
 }
 
 /// cladefs: prefix of a host's shared multi-cell fast WAL stream (`hosts/<incarnation>/wal/<stream_epoch>/`,
@@ -787,6 +838,11 @@ pub enum Kind {
         epoch: u64,
         n: u64,
     },
+    /// cladefs: a cell's zonal made record, in a zonal bucket ([`made`], doc-33): never the cold
+    /// collector's, its maker's or its taker's to delete.
+    Made {
+        cell: CellId,
+    },
     Unknown,
 }
 
@@ -815,6 +871,7 @@ impl Kind {
             Self::Evidence { .. } => "evidence",
             Self::Wal { .. } => "wal",
             Self::State { .. } => "state",
+            Self::Made { .. } => "made",
             Self::Unknown => "unknown",
         }
     }
@@ -831,6 +888,7 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::Head { cell, .. }
         | Kind::Wal { cell, .. }
         | Kind::State { cell, .. }
+        | Kind::Made { cell }
         | Kind::Reference { parent: cell, .. }
         | Kind::Retired { parent: cell, .. }
         | Kind::Pin { parent: cell, .. }
@@ -943,6 +1001,9 @@ pub fn kind(key: &str) -> Kind {
         if rest == "head" {
             return Some(Kind::Head { cell });
         }
+        if rest == MADE {
+            return Some(Kind::Made { cell });
+        }
         // A segment's or a checkpoint's key: its writer's epoch, then its number.
         let numbered = |rest: &str| -> Option<(u64, u64)> {
             let (epoch, segment) = rest.split_once('.')?;
@@ -965,6 +1026,11 @@ pub fn kind(key: &str) -> Kind {
         }
         if let Some(rest) = rest.strip_prefix(WAL) {
             let (epoch, segment) = rest.split_once('/')?;
+            return Some(Kind::Wal { cell, epoch: number(epoch)?, segment: number(segment)? });
+        }
+        if let Some(rest) = rest.strip_prefix(EPOCHS) {
+            let (epoch, rest) = rest.split_once('/')?;
+            let segment = rest.strip_prefix(WAL)?;
             return Some(Kind::Wal { cell, epoch: number(epoch)?, segment: number(segment)? });
         }
         if let Some(rest) = rest.strip_prefix(STATES) {
@@ -1139,6 +1205,72 @@ pub struct SharedWal {
     pub host_incarnation: u64,
     pub stream_epoch: u64,
     pub start_seg: u64,
+    /// cladefs (format 39, `fast wal` v3, board 16189, doc-33 "Fast WAL v3"): the stream's key K,
+    /// wrapped under this cell's DEK, which authenticates everything of the stream a recovery
+    /// trusts; none for a stream of `fast wal` v2, which a 38 head named, or a 39 state carrying
+    /// what one named (its first state since the ratchet).
+    pub key: Option<SharedWalKey>,
+}
+
+/// cladefs: a host-shared fast WAL stream's key K (`fast wal` v3, doc-33): 32 random bytes the
+/// host drew for its `(host_incarnation, stream_epoch)`, wrapped with AES-KW (RFC 3394) under the
+/// cell's DEK of generation `dek_generation`, as KEKs wrap DEKs (doc-16).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+pub struct SharedWalKey {
+    pub dek_generation: u32,
+    #[serde(with = "wrapped_key")]
+    pub wrapped: [u8; extent_keys::WRAPPED_LEN],
+}
+
+impl std::fmt::Debug for SharedWalKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedWalKey")
+            .field("dek_generation", &self.dek_generation)
+            .field("wrapped", &self.wrapped.as_slice())
+            .finish()
+    }
+}
+
+/// cladefs: a wrapped key's 40 bytes as serde writes a fixed array, one after another, with no
+/// length (serde's own arrays stop at 32).
+mod wrapped_key {
+    use serde::de::{Error as _, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple as _;
+    use serde::{Deserializer, Serializer};
+
+    const LEN: usize = extent_keys::WRAPPED_LEN;
+
+    /// Its layout, as `fprint` fingerprints a field serialized through it: the array's.
+    pub(super) fn fingerprint<T: fprint::TypeFingerprint>() -> String {
+        T::fingerprint()
+    }
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8; LEN], to: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = to.serialize_tuple(LEN)?;
+        for byte in bytes {
+            tuple.serialize_element(byte)?;
+        }
+        tuple.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<[u8; LEN], D::Error> {
+        struct Bytes;
+        impl<'de> Visitor<'de> for Bytes {
+            type Value = [u8; LEN];
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{LEN} bytes")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = [0; LEN];
+                for (at, byte) in bytes.iter_mut().enumerate() {
+                    *byte =
+                        seq.next_element()?.ok_or_else(|| A::Error::invalid_length(at, &self))?;
+                }
+                Ok(bytes)
+            }
+        }
+        from.deserialize_tuple(LEN, Bytes)
+    }
 }
 
 /// cladefs: the currently active fast WAL epoch, bucket URL, and optional host-shared stream
@@ -1665,9 +1797,70 @@ pub(crate) mod v37 {
 /// taking [`Record`] and per-epoch [`EpochState`]s, written still on buckets whose `storage` ratchet
 /// is at version 5, and read through [`Head`].
 pub mod v38 {
-    use super::{FastWal, Replication, Version};
+    use super::{Fsync, Replication, Version};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
+
+    /// Format 38's host-shared stream coordinates: a stream of `fast wal` v2, with no key.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct SharedWal {
+        pub host_incarnation: u64,
+        pub stream_epoch: u64,
+        pub start_seg: u64,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct ActiveWal {
+        pub epoch: u64,
+        pub bucket: String,
+        pub shared: Option<SharedWal>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct FastWal {
+        pub fsync: Fsync,
+        pub active: Option<ActiveWal>,
+    }
+
+    impl FastWal {
+        pub(crate) fn into_current(self) -> super::FastWal {
+            super::FastWal {
+                fsync: self.fsync,
+                active: self.active.map(|active| super::ActiveWal {
+                    epoch: active.epoch,
+                    bucket: active.bucket,
+                    shared: active.shared.map(|shared| super::SharedWal {
+                        host_incarnation: shared.host_incarnation,
+                        stream_epoch: shared.stream_epoch,
+                        start_seg: shared.start_seg,
+                        key: None,
+                    }),
+                }),
+            }
+        }
+
+        /// `fw` as 38 holds it: none if it names a stream of `fast wal` v3, by its key, which only
+        /// 39 holds.
+        pub(crate) fn of(fw: &super::FastWal) -> Option<Self> {
+            let active = match &fw.active {
+                Some(active) => Some(ActiveWal {
+                    epoch: active.epoch,
+                    bucket: active.bucket.clone(),
+                    shared: match active.shared {
+                        Some(shared) if shared.key.is_some() => return None,
+                        Some(shared) => Some(SharedWal {
+                            host_incarnation: shared.host_incarnation,
+                            stream_epoch: shared.stream_epoch,
+                            start_seg: shared.start_seg,
+                        }),
+                        None => None,
+                    },
+                }),
+                None => None,
+            };
+            Some(Self { fsync: fw.fsync, active })
+        }
+    }
 
     #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
     pub struct Head {
@@ -1712,15 +1905,20 @@ pub mod v38 {
                 checkpoint: self.checkpoint,
                 versions: self.versions,
                 replication: self.replication,
-                fast_wal: self.fast_wal,
+                fast_wal: self.fast_wal.map(FastWal::into_current),
                 promoting: self.promoting,
                 ..super::Head::default()
             }
         }
 
-        /// `head` as format 38 holds it: what a head of an older format, or one of 38, holds.
-        pub fn of(head: &super::Head) -> Self {
-            Self {
+        /// `head` as format 38 holds it: what a head of an older format, or one of 38, holds; none
+        /// if it names a stream of `fast wal` v3, which only 39 holds.
+        pub fn try_of(head: &super::Head) -> Option<Self> {
+            let fast_wal = match &head.fast_wal {
+                Some(fw) => Some(FastWal::of(fw)?),
+                None => None,
+            };
+            Some(Self {
                 format: super::FORMAT_STORAGE_V5,
                 owner: head.owner,
                 made: head.made,
@@ -1738,9 +1936,9 @@ pub mod v38 {
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
                 replication: head.replication.clone(),
-                fast_wal: head.fast_wal.clone(),
+                fast_wal,
                 promoting: head.promoting,
-            }
+            })
         }
     }
 }
@@ -2151,7 +2349,12 @@ impl Head {
     /// `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         if storage >= STORAGE_SHARED_FAST_WAL {
-            return Ok((FORMAT_STORAGE_V5, encode(&v38::Head::of(self))));
+            let head = v38::Head::try_of(self).ok_or(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_EPOCH_STATES,
+                gated: storage,
+            })?;
+            return Ok((FORMAT_STORAGE_V5, encode(&head)));
         }
         if self
             .fast_wal
@@ -2524,7 +2727,7 @@ impl Retired {
 /// progress ([`v38::Head`]): what tests write raw.
 #[cfg(any(test, feature = "testing"))]
 pub fn encode_head(head: &Head) -> Vec<u8> {
-    encode(&v38::Head::of(head))
+    encode(&v38::Head::try_of(head).expect("a head of 38 names no fast WAL v3 stream"))
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {

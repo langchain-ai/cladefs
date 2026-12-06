@@ -321,6 +321,21 @@ impl<B: Bucket> Writer<B> {
         Self { budget, ..self }
     }
 
+    /// cladefs: the keys of its own per-cell fast WAL (doc-33, Layout: Keys): a writer of format
+    /// 39's, `<C>e/<E>/wal/<seg>`; of format 38's, `<C>wal/<E>/<seg>`. The WAL of an epoch before
+    /// it may be of either, its cell converted by a take since ([`Writer::of_states`]).
+    pub fn wal_keys(&self) -> layout::WalKeys {
+        match self.states {
+            true => layout::WalKeys::Epoch,
+            false => layout::WalKeys::Cell,
+        }
+    }
+
+    /// cladefs: whether it is a writer of format 39, its progress in states (doc-33).
+    pub fn of_states(&self) -> bool {
+        self.states
+    }
+
     /// The upload memory budget shared by this writer and its fast WAL path (doc-29).
     pub fn budget(&self) -> &Arc<Budget> {
         &self.budget
@@ -657,6 +672,16 @@ impl<B: Bucket> Writer<B> {
             }
             Err(error) => Err(self.stop(error)),
         }
+    }
+
+    /// cladefs: writes its first state, naming what its head holds, counted by a GET of the record
+    /// (doc-33): of a writer whose head was made holding its progress, a cell made here at the
+    /// Fast WAL level, whose WAL its making named. Fails, fenced, if a take claimed the record since.
+    pub async fn write_first_state(&self) -> Result<(), Error> {
+        if !self.states {
+            return Ok(());
+        }
+        self.write_state(true, |head| head).await
     }
 
     /// cladefs: schedules `head.fast_wal = fast_wal` to land atomically in the same head CAS that

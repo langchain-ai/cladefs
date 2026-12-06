@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Host-shared multi-cell fast WAL group commit (`fast wal` v2, `bucket layout` v38, `storage` v5).
+//! Host-shared multi-cell fast WAL group commit (`fast wal` v2, `bucket layout` v38, `storage` v5;
+//! `fast wal` v3, `bucket layout` v39, `storage` v6: [`v3`], every record authenticated under the
+//! stream's key).
 //!
 //! Multiplexes durable commits from all active fast-WAL cells on a compute host into a single
 //! sequential appendable stream `hosts/<host_incarnation>/wal/<stream_epoch>/<segment>` so N
@@ -19,6 +21,8 @@ use crate::upload::{Clock, Failure};
 use bucket_cell::any_bucket::AnyBucket;
 use bucket_cell::bucket::{self, Appended, Bucket};
 use bucket_cell::keys::Ring;
+#[cfg(test)]
+use bucket_cell::layout::SharedWalKey;
 use bucket_cell::layout::{self, CellId, SharedWal};
 use bucket_cell::{Bytes, Writer, rules};
 use futures::future::BoxFuture;
@@ -28,6 +32,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage_device::ExtentId;
+
+pub(crate) mod v3;
 
 /// Format version written in `CFWAL002` shared headers and tombstones.
 pub const FORMAT_V2: u32 = 2;
@@ -77,6 +83,165 @@ pub struct DecodedSharedSegment {
     pub commits: Vec<FastWalCommit>,
     pub ended_by_roll: bool,
     pub ended_by_fence: bool,
+}
+
+/// cladefs: the format of a host's shared streams (doc-33, board 16189): `fast wal` v2 for cells of
+/// buckets whose `storage` ratchet is at 5, v3, authenticated under each stream's key, for those at
+/// 6 or later. A host runs a hub of each, each its own incarnation's streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamVersion {
+    V2,
+    V3,
+}
+
+impl StreamVersion {
+    /// The version a cell of a bucket whose `storage` ratchet is at `storage` names its stream of:
+    /// none below 5, which names none.
+    pub fn for_storage(storage: u32) -> Option<Self> {
+        if storage >= bucket_cell::layout::STORAGE_EPOCH_STATES {
+            Some(Self::V3)
+        } else if storage >= bucket_cell::layout::STORAGE_SHARED_FAST_WAL {
+            Some(Self::V2)
+        } else {
+            None
+        }
+    }
+}
+
+/// cladefs: how one stream's records are written and read: by `fast wal` v2's wire, or by v3's
+/// under the stream's key K ([`v3::StreamKey`]).
+#[derive(Clone, Debug)]
+pub(crate) enum StreamCodec {
+    V2,
+    V3(Arc<v3::StreamKey>),
+}
+
+impl StreamCodec {
+    /// The codec of the stream `shared` names, as `cell`'s state names it: v3, its key unwrapped
+    /// under the cell's DEK, if it names a key; else v2.
+    pub(crate) fn of(
+        shared: &SharedWal,
+        cell: CellId,
+        keys: &Ring,
+    ) -> Result<Self, bucket_cell::Error> {
+        match &shared.key {
+            Some(key) => Ok(Self::V3(Arc::new(v3::StreamKey::unwrap(key, cell, keys)?))),
+            None => Ok(Self::V2),
+        }
+    }
+
+    pub(crate) fn header_len(&self) -> usize {
+        match self {
+            Self::V2 => SHARED_HEADER_LEN,
+            Self::V3(_) => v3::HEADER_LEN,
+        }
+    }
+
+    pub(crate) fn tombstone_len(&self) -> usize {
+        match self {
+            Self::V2 => SHARED_TOMBSTONE_LEN,
+            Self::V3(_) => v3::TOMBSTONE_LEN,
+        }
+    }
+
+    /// The tombstone `tombstone` of segment `segment` of stream `stream_epoch`.
+    pub(crate) fn encode_tombstone(
+        &self,
+        tombstone: SharedTombstone,
+        stream_epoch: u64,
+        segment: u64,
+    ) -> Vec<u8> {
+        match self {
+            Self::V2 => wire::encode_shared_tombstone(tombstone).to_vec(),
+            Self::V3(key) => v3::encode_tombstone(tombstone, stream_epoch, segment, key).to_vec(),
+        }
+    }
+
+    /// The tombstone `bytes` hold, of the segment `at` names.
+    pub(crate) fn decode_tombstone(
+        &self,
+        bytes: &[u8],
+        at: &SharedWalHeader,
+    ) -> Result<SharedTombstone, bucket_cell::Error> {
+        match self {
+            Self::V2 => wire::decode_shared_tombstone(bytes, at.host_incarnation, at.segment),
+            Self::V3(key) => v3::decode_tombstone(bytes, at, key),
+        }
+    }
+
+    /// The segment `bytes` hold, of the segment `at` names, its commits of `target` decrypted
+    /// under `target_keys`: read by the format its header's magic says, which must be this
+    /// stream's (a stream named with a key is v3's, and no v2 segment is read for one).
+    pub(crate) fn decode_segment(
+        &self,
+        bytes: &[u8],
+        at: &SharedWalHeader,
+        target: (CellId, u64),
+        target_keys: &Ring,
+    ) -> Result<DecodedSharedSegment, bucket_cell::Error> {
+        let magic = bytes.get(..8);
+        match self {
+            Self::V2 if magic == Some(&SHARED_HEADER_MAGIC[..]) => wire::decode_shared_segment(
+                bytes,
+                at.host_incarnation,
+                at.stream_epoch,
+                at.segment,
+                target.0,
+                target.1,
+                target_keys,
+            ),
+            Self::V3(key) if magic == Some(&v3::HEADER_MAGIC[..]) => {
+                v3::decode_segment(bytes, at, target, target_keys, key)
+            }
+            _ => Err(bucket_cell::Error::Corrupt(format!(
+                "shared fast WAL segment {at:?} begins {magic:?}, not a {} header",
+                match self {
+                    Self::V2 => "v2",
+                    Self::V3(_) => "v3",
+                }
+            ))),
+        }
+    }
+
+    /// A batch record at `start_offset` of the segment `header` names, its header before it when
+    /// `start_offset` is 0.
+    pub(crate) fn encode_batch(
+        &self,
+        header: &SharedWalHeader,
+        start_offset: u64,
+        entries: &[wire::SharedBatchInput<'_>],
+    ) -> Result<Vec<u8>, bucket_cell::Error> {
+        match self {
+            Self::V2 => wire::encode_shared_batch(header, start_offset, entries),
+            Self::V3(key) => v3::encode_batch(header, start_offset, entries, key),
+        }
+    }
+
+    /// The marker at `offset` ending the segment `header` names, rolled to the next.
+    pub(crate) fn encode_rolled(
+        &self,
+        header: &SharedWalHeader,
+        offset: u64,
+    ) -> Result<Vec<u8>, bucket_cell::Error> {
+        match self {
+            Self::V2 => wire::encode_shared_rolled(header),
+            Self::V3(key) => v3::encode_rolled(header, offset, key),
+        }
+    }
+
+    /// The fence at `offset` of the segment `header` names, by `by_cell`'s taker at `by_epoch`.
+    pub(crate) fn encode_fence(
+        &self,
+        header: &SharedWalHeader,
+        offset: u64,
+        (by_cell, by_epoch): (CellId, u64),
+        keys: &Ring,
+    ) -> Result<Vec<u8>, bucket_cell::Error> {
+        match self {
+            Self::V2 => wire::encode_shared_fence(header, offset, by_cell, by_epoch, keys),
+            Self::V3(key) => Ok(v3::encode_fence(header, offset, by_cell, by_epoch, key)),
+        }
+    }
 }
 
 /// Type-erased per-cell cold-bucket uploader for `StagedLargeExtent`s (`largeBeforeWal`).
@@ -713,6 +878,8 @@ struct RegisteredCell {
 
 struct HubState {
     stream_epoch: u64,
+    /// The codec of `stream_epoch`'s stream: of v3, its key, drawn as the stream epoch began.
+    codec: StreamCodec,
     cur_seg: u64,
     next_reg_id: u64,
     cells: BTreeMap<u64, RegisteredCell>,
@@ -723,6 +890,7 @@ struct HubState {
 /// appendable stream (`hosts/<host_incarnation>/wal/<stream_epoch>/<segment>`).
 pub struct SharedFastWalHub {
     host_incarnation: u64,
+    version: StreamVersion,
     bucket_url: String,
     max_writer_appends: u32,
     max_segment_bytes: u64,
@@ -752,11 +920,32 @@ impl Drop for SharedCellRegistration {
     }
 }
 
+impl HubState {
+    /// Moves on to stream epoch `stream_epoch`, its first segment, and, of v3, a key of its own: a
+    /// stream's key never outlives its stream epoch.
+    fn begin(&mut self, stream_epoch: u64, version: StreamVersion) {
+        self.stream_epoch = stream_epoch;
+        self.cur_seg = 0;
+        self.codec = StreamCodec::new(version);
+    }
+}
+
+impl StreamCodec {
+    /// A new stream's codec: of v3, under a key drawn for it.
+    fn new(version: StreamVersion) -> Self {
+        match version {
+            StreamVersion::V2 => Self::V2,
+            StreamVersion::V3 => Self::V3(Arc::new(v3::StreamKey::random())),
+        }
+    }
+}
+
 impl SharedFastWalHub {
-    /// Creates a new host-shared fast WAL hub and its single background [`SharedFastWalDriver`].
-    /// `host_incarnation` must be non-zero.
+    /// Creates a new host-shared fast WAL hub and its single background [`SharedFastWalDriver`],
+    /// writing streams of `version`. `host_incarnation` must be non-zero.
     pub fn new(
         host_incarnation: u64,
+        version: StreamVersion,
         bucket_url: String,
         fast_bucket: Arc<AnyBucket>,
         max_writer_appends: u32,
@@ -765,14 +954,18 @@ impl SharedFastWalHub {
     ) -> (Arc<Self>, SharedFastWalDriver) {
         assert!(host_incarnation != 0, "shared fast WAL host_incarnation must be non-zero");
         let wake_writer = Arc::new(tokio::sync::Notify::new());
+        let codec = StreamCodec::new(version);
+        let header_len = codec.header_len() as u64;
         let hub = Arc::new(Self {
             host_incarnation,
+            version,
             bucket_url,
             max_writer_appends: max_writer_appends.max(1),
-            max_segment_bytes: max_segment_bytes.max(SHARED_HEADER_LEN as u64 + 4096),
+            max_segment_bytes: max_segment_bytes.max(header_len + 4096),
             wake_writer: wake_writer.clone(),
             state: Mutex::new(HubState {
                 stream_epoch: 1,
+                codec: codec.clone(),
                 cur_seg: 0,
                 next_reg_id: 1,
                 cells: BTreeMap::new(),
@@ -783,6 +976,7 @@ impl SharedFastWalHub {
             hub: hub.clone(),
             fast_bucket,
             active_stream_epoch: 1,
+            codec,
             open: None,
             next_segment: 0,
             rolled: VecDeque::new(),
@@ -800,15 +994,24 @@ impl SharedFastWalHub {
         self.host_incarnation
     }
 
-    /// Returns the shared stream coordinates to record in a cell's cold `<C>head.fast_wal.active`
-    /// before attaching the cell to this hub.
-    pub fn current_stream(&self) -> SharedWal {
-        let s = self.state.lock().unwrap();
-        SharedWal {
-            host_incarnation: self.host_incarnation,
-            stream_epoch: s.stream_epoch,
-            start_seg: s.cur_seg,
-        }
+    /// The format of the streams it writes.
+    pub fn version(&self) -> StreamVersion {
+        self.version
+    }
+
+    /// Returns the shared stream coordinates to record in a cell's `fast_wal.active` before
+    /// attaching the cell to this hub: of v3, the stream's key wrapped under the cell's DEK, which
+    /// `keys` holds (doc-33, board 16189).
+    pub fn current_stream(&self, keys: &Ring) -> Result<SharedWal, bucket_cell::Error> {
+        let (stream_epoch, start_seg, codec) = {
+            let s = self.state.lock().unwrap();
+            (s.stream_epoch, s.cur_seg, s.codec.clone())
+        };
+        let key = match codec {
+            StreamCodec::V2 => None,
+            StreamCodec::V3(key) => Some(key.wrap(keys)?),
+        };
+        Ok(SharedWal { host_incarnation: self.host_incarnation, stream_epoch, start_seg, key })
     }
 
     /// Advances the hub past `fenced_stream_epoch` before same-host takeover/reopen fences that
@@ -822,8 +1025,7 @@ impl SharedFastWalHub {
                 return;
             }
             let next_stream = fenced_stream_epoch.saturating_add(1);
-            s.stream_epoch = next_stream;
-            s.cur_seg = 0;
+            s.begin(next_stream, self.version);
             s.cells
                 .values()
                 .filter(|r| r.stream_epoch <= fenced_stream_epoch)
@@ -893,6 +1095,7 @@ struct OpenSharedSegment {
 
 struct RolledSharedSegment {
     stream_epoch: u64,
+    codec: StreamCodec,
     segment: u64,
     deps: Vec<(u64, Arc<FastWalSink>)>,
 }
@@ -912,6 +1115,8 @@ pub struct SharedFastWalDriver {
     hub: Arc<SharedFastWalHub>,
     fast_bucket: Arc<AnyBucket>,
     active_stream_epoch: u64,
+    /// The codec of `active_stream_epoch`'s stream, as the hub began it.
+    codec: StreamCodec,
     open: Option<OpenSharedSegment>,
     next_segment: u64,
     rolled: VecDeque<RolledSharedSegment>,
@@ -963,11 +1168,15 @@ impl SharedFastWalDriver {
             let Some(front) = self.rolled.front() else { break };
             let key =
                 layout::shared_wal(self.hub.host_incarnation, front.stream_epoch, front.segment);
-            let tomb = wire::encode_shared_tombstone(SharedTombstone::Rolled {
-                host_incarnation: self.hub.host_incarnation,
-                segment: front.segment,
-            });
-            match bucket::overwrite(&*self.fast_bucket, &key, Bytes::from(tomb.to_vec())).await {
+            let tomb = front.codec.encode_tombstone(
+                SharedTombstone::Rolled {
+                    host_incarnation: self.hub.host_incarnation,
+                    segment: front.segment,
+                },
+                front.stream_epoch,
+                front.segment,
+            );
+            match bucket::overwrite(&*self.fast_bucket, &key, Bytes::from(tomb)).await {
                 Ok(_) => {
                     self.rolled.pop_front();
                     self.reclaim_failures = 0;
@@ -988,10 +1197,11 @@ impl SharedFastWalDriver {
     }
 
     fn sync_stream_epoch(&mut self) {
-        let cur = self.hub.state.lock().unwrap().stream_epoch;
-        if cur > self.active_stream_epoch {
+        let state = self.hub.state.lock().unwrap();
+        if state.stream_epoch > self.active_stream_epoch {
             self.open = None;
-            self.active_stream_epoch = cur;
+            self.active_stream_epoch = state.stream_epoch;
+            self.codec = state.codec.clone();
             self.next_segment = 0;
         }
     }
@@ -1291,7 +1501,7 @@ impl SharedFastWalDriver {
                 commits,
             })
             .collect();
-        let payload = match wire::encode_shared_batch(&header, start_offset, &inputs) {
+        let payload = match self.codec.encode_batch(&header, start_offset, &inputs) {
             Ok(bytes) => Bytes::from(bytes),
             Err(err) => {
                 log::error!("cladefs: encoding shared fast WAL batch failed: {err}");
@@ -1367,7 +1577,7 @@ impl SharedFastWalDriver {
         };
         let offset = open.offset;
         let key = layout::shared_wal(header.host_incarnation, header.stream_epoch, header.segment);
-        let rolled_bytes = match wire::encode_shared_rolled(&header) {
+        let rolled_bytes = match self.codec.encode_rolled(&header, offset) {
             Ok(b) => Bytes::from(b),
             Err(err) => {
                 log::error!("cladefs: encoding shared fast WAL roll failed: {err}");
@@ -1402,6 +1612,7 @@ impl SharedFastWalDriver {
         let deps: Vec<(u64, Arc<FastWalSink>)> = closed.cell_max_epochs.into_values().collect();
         self.rolled.push_back(RolledSharedSegment {
             stream_epoch: closed.stream_epoch,
+            codec: self.codec.clone(),
             segment: closed.segment,
             deps,
         });
@@ -1415,9 +1626,9 @@ impl SharedFastWalDriver {
             let mut s = self.hub.state.lock().unwrap();
             let target = s.stream_epoch.max(next_stream);
             if target > s.stream_epoch {
-                s.stream_epoch = target;
-                s.cur_seg = 0;
+                s.begin(target, self.hub.version);
             }
+            self.codec = s.codec.clone();
             let affected = s
                 .cells
                 .values()
@@ -1536,6 +1747,12 @@ mod tests {
 
     #[test]
     fn shared_fast_wal_multiplexes_cells_and_recovers_independently_on_crash() {
+        for version in [StreamVersion::V2, StreamVersion::V3] {
+            multiplexes_cells_and_recovers_independently_on_crash(version);
+        }
+    }
+
+    fn multiplexes_cells_and_recovers_independently_on_crash(version: StreamVersion) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let cold = mem_bucket();
@@ -1545,6 +1762,7 @@ mod tests {
 
             let (hub, driver) = SharedFastWalHub::new(
                 host_incarnation,
+                version,
                 "memory:///fast".into(),
                 fast.clone(),
                 64,
@@ -1564,7 +1782,8 @@ mod tests {
             for &cell in &cells {
                 lifecycle::create(&*cold, cell, 1).await.unwrap();
                 let w = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
-                let shared_coords = hub.current_stream();
+                let shared_coords = hub.current_stream(w.keys()).unwrap();
+                assert_eq!(shared_coords.key.is_some(), version == StreamVersion::V3);
                 let active = ActiveWal {
                     epoch: w.epoch(),
                     bucket: "memory:///fast".into(),
@@ -1653,6 +1872,12 @@ mod tests {
 
     #[test]
     fn shared_fast_wal_rolled_segment_reclaimed_only_after_all_cells_ack() {
+        for version in [StreamVersion::V2, StreamVersion::V3] {
+            rolled_segment_reclaimed_only_after_all_cells_ack(version);
+        }
+    }
+
+    fn rolled_segment_reclaimed_only_after_all_cells_ack(version: StreamVersion) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let cold = mem_bucket();
@@ -1663,6 +1888,7 @@ mod tests {
             // Roll after 1 append so segment 0 holds both cells' batch 1 and segment 1 holds batch 2.
             let (hub, driver) = SharedFastWalHub::new(
                 host_incarnation,
+                version,
                 "memory:///fast".into(),
                 fast.clone(),
                 1,
@@ -1677,7 +1903,10 @@ mod tests {
             lifecycle::create(&*cold, c2, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), c1, 10, 1).await.unwrap());
             let w2 = Arc::new(Writer::open(cold.clone(), c2, 10, 1).await.unwrap());
-            let coords = hub.current_stream();
+            let (coords, coords2) =
+                (hub.current_stream(w1.keys()).unwrap(), hub.current_stream(w2.keys()).unwrap());
+            let codec = StreamCodec::of(&coords2, c2, w2.keys()).unwrap();
+            let tombstone_len = codec.tombstone_len();
             let active1 = ActiveWal {
                 epoch: w1.epoch(),
                 bucket: "memory:///fast".into(),
@@ -1686,7 +1915,7 @@ mod tests {
             let active2 = ActiveWal {
                 epoch: w2.epoch(),
                 bucket: "memory:///fast".into(),
-                shared: Some(coords),
+                shared: Some(coords2),
             };
             w1.activate_fast_wal(Some(FastWal { fsync: Fsync::FastWal, active: Some(active1) }))
                 .await
@@ -1745,25 +1974,25 @@ mod tests {
 
             let seg0_key = layout::shared_wal(host_incarnation, 1, 0);
             let before_ack = bucket::get(&*fast_raw, &seg0_key).await.unwrap().unwrap();
-            assert!(before_ack.bytes.len() > SHARED_TOMBSTONE_LEN);
+            assert!(before_ack.bytes.len() > tombstone_len);
 
             // Acknowledge ONLY c1's cold head: seg 0 MUST NOT be reclaimed yet (`sharedReclaimAllCells`).
             s1.head_acknowledged(1);
             tokio::time::sleep(Duration::from_millis(20)).await;
             let after_c1_only = bucket::get(&*fast_raw, &seg0_key).await.unwrap().unwrap();
             assert!(
-                after_c1_only.bytes.len() > SHARED_TOMBSTONE_LEN,
+                after_c1_only.bytes.len() > tombstone_len,
                 "rolled shared segment must not be reclaimed while c2 is still unacked"
             );
 
-            // Acknowledge c2's cold head through epoch 1: seg 0 MUST now become a 24-byte `CFTT` tombstone!
+            // Acknowledge c2's cold head through epoch 1: seg 0 MUST now become a `CFTT` tombstone!
             s2.head_acknowledged(1);
             let mut reclaimed = false;
+            let seg0 = SharedWalHeader { host_incarnation, stream_epoch: 1, segment: 0 };
             for _ in 0..50 {
                 let obj = bucket::get(&*fast_raw, &seg0_key).await.unwrap().unwrap();
-                if obj.bytes.len() == SHARED_TOMBSTONE_LEN {
-                    let tomb =
-                        wire::decode_shared_tombstone(&obj.bytes, host_incarnation, 0).unwrap();
+                if obj.bytes.len() == tombstone_len {
+                    let tomb = codec.decode_tombstone(&obj.bytes, &seg0).unwrap();
                     assert_eq!(tomb, SharedTombstone::Rolled { host_incarnation, segment: 0 });
                     reclaimed = true;
                     break;
@@ -1786,6 +2015,295 @@ mod tests {
                 w2_next.state().root.as_deref(),
                 Some(format!("root-{}-2", c2.id).as_bytes())
             );
+        });
+    }
+
+    /// A v3 stream of two cells' (doc-33, board 16189): what its tests flip and move.
+    struct V3Stream {
+        key: v3::StreamKey,
+        ring: Arc<Ring>,
+        a: CellId,
+        b: CellId,
+        hdr: SharedWalHeader,
+        /// The header and a batch of both cells', then a second batch of `a`'s alone, where `b`'s
+        /// entry of the first lies.
+        body: Vec<u8>,
+        b_entry: std::ops::Range<usize>,
+    }
+
+    fn v3_commit(cell: CellId, seq: u64) -> FastWalCommit {
+        make_commit(cell, 2, seq, format!("data-{seq}").as_bytes()).into_wire_commit()
+    }
+
+    fn v3_stream() -> V3Stream {
+        let key = v3::StreamKey::of(extent_keys::Secret::from_bytes(&[0x5a; 32]));
+        let (a, b) =
+            (CellId { tenant: 7, id: (1 << 48) | 9 }, CellId { tenant: 8, id: (1 << 48) | 10 });
+        let ring = bucket_cell::testing::ring([a, b]);
+        let hdr = SharedWalHeader { host_incarnation: 42, stream_epoch: 3, segment: 1 };
+        let commits = [[v3_commit(a, 1)], [v3_commit(b, 1)], [v3_commit(a, 2)]];
+        let inputs =
+            |of: &[(CellId, &[FastWalCommit], u8)]| -> Vec<(CellId, Vec<FastWalCommit>, u8)> {
+                of.iter().map(|(cell, commits, salt)| (*cell, commits.to_vec(), *salt)).collect()
+            };
+        let sealed = |offset: u64, of: Vec<(CellId, Vec<FastWalCommit>, u8)>| {
+            let batch: Vec<wire::SharedBatchInput<'_>> = of
+                .iter()
+                .map(|(cell, commits, salt)| wire::SharedBatchInput {
+                    cell: *cell,
+                    cell_epoch: 2,
+                    keys: &ring,
+                    salt: Salt([*salt; 32]),
+                    commits,
+                })
+                .collect();
+            v3::encode_batch(&hdr, offset, &batch, &key).unwrap()
+        };
+        let mut body = sealed(0, inputs(&[(a, &commits[0], 1), (b, &commits[1], 2)]));
+        // `b`'s entry: the batch's last bytes.
+        use bincode::Options as _;
+        let b_len = 36
+            + bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .serialized_size(&[v3_commit(b, 1)][..])
+                .unwrap() as usize;
+        let b_entry = body.len() - b_len..body.len();
+        let second = sealed(body.len() as u64, inputs(&[(a, &commits[2], 3)]));
+        body.extend_from_slice(&second);
+        V3Stream { key, ring, a, b, hdr, body, b_entry }
+    }
+
+    impl V3Stream {
+        fn decode(
+            &self,
+            bytes: &[u8],
+            cell: CellId,
+        ) -> Result<DecodedSharedSegment, bucket_cell::Error> {
+            v3::decode_segment(bytes, &self.hdr, (cell, 2), &self.ring, &self.key)
+        }
+
+        /// Its body ended by `terminal`, a roll's or a fence's.
+        fn ended(&self, terminal: &[u8]) -> Vec<u8> {
+            let mut bytes = self.body.clone();
+            bytes.extend_from_slice(terminal);
+            bytes
+        }
+    }
+
+    /// Board 16189 (review 624 #3932, #3933): a bit flipped anywhere in a v3 segment, in its header,
+    /// a batch's directory or MAC, an entry, a roll or a fence (another cell's taker's among them),
+    /// fails its recovery as corruption: never a commit skipped nor the stream taken as ended. A bit
+    /// of another cell's entry fails that cell's recovery, whose DEK it is under; a tombstone's, the
+    /// tombstone's.
+    #[test]
+    fn v3_a_flipped_bit_in_each_record_kind_fails_recovery() {
+        let stream = v3_stream();
+        let (a, b) = (stream.a, stream.b);
+        let at = stream.body.len() as u64;
+        let roll = v3::encode_rolled(&stream.hdr, at, &stream.key).unwrap();
+        let fence = v3::encode_fence(&stream.hdr, at, b, 3, &stream.key);
+        for terminal in [&[][..], &roll, &fence] {
+            let bytes = stream.ended(terminal);
+            let whole = stream.decode(&bytes, a).unwrap();
+            assert_eq!(whole.commits, vec![v3_commit(a, 1), v3_commit(a, 2)]);
+            assert_eq!(stream.decode(&bytes, b).unwrap().commits, vec![v3_commit(b, 1)]);
+            assert_eq!(
+                (whole.ended_by_roll, whole.ended_by_fence),
+                (terminal == roll, terminal == fence)
+            );
+            for byte in 0..bytes.len() {
+                for bit in [0x01, 0x80] {
+                    let mut flipped = bytes.clone();
+                    flipped[byte] ^= bit;
+                    // Corrupt, or, of an entry's DEK generation flipped, no such key: refused.
+                    let fails = |cell| stream.decode(&flipped, cell).is_err();
+                    let owner = if stream.b_entry.contains(&byte) { b } else { a };
+                    assert!(fails(owner), "byte {byte} ^ {bit:#x} of {} recovered", bytes.len());
+                }
+            }
+        }
+        for tombstone in [
+            SharedTombstone::EmptyFence { host_incarnation: 42, by_epoch: 3 },
+            SharedTombstone::Rolled { host_incarnation: 42, segment: 1 },
+        ] {
+            let bytes = v3::encode_tombstone(tombstone, 3, 1, &stream.key);
+            assert_eq!(v3::decode_tombstone(&bytes, &stream.hdr, &stream.key).unwrap(), tombstone);
+            for byte in 0..bytes.len() {
+                let mut flipped = bytes;
+                flipped[byte] ^= 0x01;
+                assert!(
+                    v3::decode_tombstone(&flipped, &stream.hdr, &stream.key).is_err(),
+                    "byte {byte}"
+                );
+            }
+        }
+    }
+
+    /// Board 16189: a v3 record copied to another offset, segment or stream fails, its MAC binding
+    /// where it was written; and under another stream's key.
+    #[test]
+    fn v3_a_record_replayed_elsewhere_fails() {
+        let stream = v3_stream();
+        let a = stream.a;
+        let at = stream.body.len() as u64;
+        let fence = v3::encode_fence(&stream.hdr, at, stream.b, 3, &stream.key);
+        let roll = v3::encode_rolled(&stream.hdr, at, &stream.key).unwrap();
+        // Elsewhere in the same segment: the second batch, or a terminal, written twice.
+        let second = stream.body[v3::HEADER_LEN..].to_vec();
+        for again in [&second[..], &fence[..], &roll[..]] {
+            let mut moved = stream.body.clone();
+            moved.extend_from_slice(again);
+            moved.extend_from_slice(&fence);
+            assert!(stream.decode(&moved, a).is_err());
+        }
+        // The whole segment, read as another segment's, or another stream's, or another host's.
+        let bytes = stream.ended(&fence);
+        for other in [
+            SharedWalHeader { segment: 2, ..stream.hdr },
+            SharedWalHeader { stream_epoch: 4, ..stream.hdr },
+            SharedWalHeader { host_incarnation: 43, ..stream.hdr },
+        ] {
+            let read = v3::decode_segment(&bytes, &other, (a, 2), &stream.ring, &stream.key);
+            assert!(matches!(read, Err(bucket_cell::Error::Corrupt(_))), "{other:?}");
+            // Its records under that segment's own header: each MAC names where it was.
+            let mut spliced = v3::encode_header(&other, &stream.key).to_vec();
+            spliced.extend_from_slice(&bytes[v3::HEADER_LEN..]);
+            let read = v3::decode_segment(&spliced, &other, (a, 2), &stream.ring, &stream.key);
+            assert!(matches!(read, Err(bucket_cell::Error::Corrupt(_))), "{other:?} spliced");
+        }
+        // A tombstone of another segment or stream.
+        let tomb = v3::encode_tombstone(
+            SharedTombstone::EmptyFence { host_incarnation: 42, by_epoch: 3 },
+            3,
+            1,
+            &stream.key,
+        );
+        for other in [
+            SharedWalHeader { segment: 2, ..stream.hdr },
+            SharedWalHeader { stream_epoch: 4, ..stream.hdr },
+        ] {
+            assert!(v3::decode_tombstone(&tomb, &other, &stream.key).is_err());
+        }
+        // Another stream's key.
+        let other_key = v3::StreamKey::of(extent_keys::Secret::from_bytes(&[0xa5; 32]));
+        assert!(v3::decode_segment(&bytes, &stream.hdr, (a, 2), &stream.ring, &other_key).is_err());
+        assert!(v3::decode_tombstone(&tomb, &stream.hdr, &other_key).is_err());
+    }
+
+    /// Board 16189: a stream named with a key is read as v3 alone, one named without as v2 alone,
+    /// dispatched on the header's magic: no v2 segment stands in for a v3 stream's. The key, wrapped
+    /// under a cell's DEK, unwraps under that DEK alone.
+    #[test]
+    fn v3_streams_dispatch_on_their_magic_and_keys_unwrap_under_their_dek() {
+        let stream = v3_stream();
+        let (a, b) = (stream.a, stream.b);
+        let wrapped = stream.key.wrap(&stream.ring).unwrap();
+        let shared =
+            SharedWal { host_incarnation: 42, stream_epoch: 3, start_seg: 1, key: Some(wrapped) };
+        let keyed = StreamCodec::of(&shared, a, &stream.ring).unwrap();
+        let v3_bytes = stream.ended(&[]);
+        assert!(keyed.decode_segment(&v3_bytes, &stream.hdr, (a, 2), &stream.ring).is_ok());
+        let v2_bytes = wire::encode_shared_batch(
+            &stream.hdr,
+            0,
+            &[wire::SharedBatchInput {
+                cell: a,
+                cell_epoch: 2,
+                keys: &stream.ring,
+                salt: Salt([1; 32]),
+                commits: &[v3_commit(a, 1)],
+            }],
+        )
+        .unwrap();
+        assert!(keyed.decode_segment(&v2_bytes, &stream.hdr, (a, 2), &stream.ring).is_err());
+        let unkeyed = StreamCodec::of(&SharedWal { key: None, ..shared }, a, &stream.ring).unwrap();
+        assert!(unkeyed.decode_segment(&v2_bytes, &stream.hdr, (a, 2), &stream.ring).is_ok());
+        assert!(unkeyed.decode_segment(&v3_bytes, &stream.hdr, (a, 2), &stream.ring).is_err());
+        // Under a DEK of a generation the cell has not: no key; tampered: refused.
+        let unknown =
+            SharedWal { key: Some(SharedWalKey { dek_generation: 99, ..wrapped }), ..shared };
+        assert!(matches!(
+            StreamCodec::of(&unknown, a, &stream.ring),
+            Err(bucket_cell::Error::NoKey(_))
+        ));
+        let _ = b;
+        let mut tampered = wrapped;
+        tampered.wrapped[0] ^= 1;
+        let tampered = SharedWal { key: Some(tampered), ..shared };
+        assert!(StreamCodec::of(&tampered, a, &stream.ring).is_err());
+    }
+
+    /// Board 16189: a v3 stream's take of a cell fails loudly on a bit flipped in what the take
+    /// reads, rather than recovering less: the take's error, never its success with a commit lost.
+    #[test]
+    fn v3_a_take_over_a_flipped_bit_fails() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = mem_bucket();
+            let fast_raw = mem_bucket();
+            let fast = Arc::new(AnyBucket::new(fast_raw.clone()));
+            let (hub, driver) = SharedFastWalHub::new(
+                0x99,
+                StreamVersion::V3,
+                "memory:///fast".into(),
+                fast.clone(),
+                64,
+                32 << 20,
+                test_clock(),
+            );
+            let driver_task = tokio::spawn(driver.run());
+            let cell = CellId { tenant: 5, id: (1 << 48) | 5 };
+            lifecycle::create(&*cold, cell, 1).await.unwrap();
+            let w = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
+            let coords = hub.current_stream(w.keys()).unwrap();
+            let active = ActiveWal {
+                epoch: w.epoch(),
+                bucket: "memory:///fast".into(),
+                shared: Some(coords),
+            };
+            w.activate_fast_wal(Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(active.clone()),
+            }))
+            .await
+            .unwrap();
+            let changed = Arc::new(Event::new());
+            let sink = FastWalSink::new_with_wake(
+                "memory:///fast".into(),
+                0,
+                changed.clone(),
+                Arc::new(|| {}),
+                None,
+                hub.wake_handle(),
+            );
+            let reg = hub.register_cell(
+                cell,
+                w.epoch(),
+                coords.stream_epoch,
+                w.keys().clone(),
+                sink.clone(),
+                Arc::new(WriterLargeUploader(w.clone())),
+            );
+            sink.push(vec![make_commit(cell, w.epoch(), 1, b"durable")], 1);
+            wait_durable(&sink, &changed, 1).await;
+            drop(reg);
+            hub.stop();
+            driver_task.await.unwrap();
+
+            let key = layout::shared_wal(0x99, coords.stream_epoch, coords.start_seg);
+            let written = bucket::get(&*fast_raw, &key).await.unwrap().unwrap().bytes.to_vec();
+            // A bit of the header, of the batch's directory, of its entry.
+            for byte in [3, v3::HEADER_LEN + 10, written.len() - 1] {
+                let mut flipped = written.clone();
+                flipped[byte] ^= 0x10;
+                bucket::overwrite(&*fast_raw, &key, Bytes::from(flipped)).await.unwrap();
+                let taker = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
+                let taken = fence_and_recover(&taker, &cold, &fast, &active, None).await;
+                assert!(taken.is_err(), "byte {byte} flipped: the take recovered {taken:?}");
+            }
+            bucket::overwrite(&*fast_raw, &key, Bytes::from(written)).await.unwrap();
+            let taker = Arc::new(Writer::open(cold.clone(), cell, 30, 3).await.unwrap());
+            assert_eq!(fence_and_recover(&taker, &cold, &fast, &active, None).await.unwrap(), 1);
         });
     }
 
@@ -1867,6 +2385,137 @@ mod tests {
         assert!(wire::decode_shared_tombstone(&t_rolled, 42, 2).is_err());
     }
 
+    /// doc-28's upgrade boundary (board 16189): a cell committing through a stream of `fast wal`
+    /// v2 on a bucket at `storage` 5, its host lost, the bucket ratcheted to 6 since; its taker,
+    /// on the ratcheted bucket, recovers every commit told durable from the v2 stream (its 38 head's,
+    /// carried as its record's legacy state), then moves the cell to a stream of v3, keyed.
+    #[test]
+    fn shared_fast_wal_v2_stream_is_taken_over_after_the_ratchet_to_v6() {
+        use crate::{Description, LocalCell, MemDir, upload};
+        use bucket_cell::fetch::{Budget, Limits};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let host = upload::Runtime {
+                handle: tokio::runtime::Handle::current(),
+                uploads: Budget::new(Limits::UNBOUNDED),
+                keys: bucket_cell::keys::testing::host(),
+            };
+            let objects = Arc::new(InMemory::new());
+            let at = |storage| {
+                let gates =
+                    formats::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+                let ratchet = Arc::new(formats::Ratchet::from_gates(gates).unwrap());
+                Arc::new(
+                    ObjectBucket::new(objects.clone(), "cold").with_ratchet(ratchet).unrouted(),
+                )
+            };
+            let fast = Arc::new(AnyBucket::new(mem_bucket()));
+            let hubs = |v2, v3| {
+                let url = || "memory:///fast".to_owned();
+                let (hub2, drv2) = SharedFastWalHub::new(
+                    v2,
+                    StreamVersion::V2,
+                    url(),
+                    fast.clone(),
+                    64,
+                    32 << 20,
+                    test_clock(),
+                );
+                let (hub3, drv3) = SharedFastWalHub::new(
+                    v3,
+                    StreamVersion::V3,
+                    url(),
+                    fast.clone(),
+                    64,
+                    32 << 20,
+                    test_clock(),
+                );
+                let drivers = [tokio::spawn(drv2.run()), tokio::spawn(drv3.run())];
+                let config = FastWalConfig::new(url(), fast.clone(), Arc::new(UnusedOpener))
+                    .with_shared(hub2.clone())
+                    .with_shared(hub3.clone());
+                (config, [hub2, hub3], drivers)
+            };
+            let cell = layout::test_cell(0x5_6);
+            let cold5 = at(5);
+            lifecycle::create(&*cold5, cell, 1).await.unwrap();
+            let desc = Description { block_size: 4096, capacity: 1 << 30, cell };
+            let open = |cold: Arc<_>, (holder, token), config| {
+                let dir = MemDir::new();
+                LocalCell::make(
+                    &dir,
+                    desc,
+                    Some("memory:///cold"),
+                    Some(bucket_cell::cell::Kind::Disk),
+                )
+                .unwrap();
+                let opts = upload::Options {
+                    interval: Duration::MAX,
+                    upload_closed: false,
+                    token,
+                    fast_wal: Some(Some(Fsync::FastWal)),
+                    fast_wal_config: Some(config),
+                    ..upload::Options::default()
+                };
+                let recovering = LocalCell::recover_unmade(dir).unwrap();
+                upload::open(recovering, crate::Options::default(), cold, (holder, opts), &host)
+            };
+
+            // At storage 5: a stream of v2, the first host's.
+            let (config, hubs5, drivers5) = hubs(0x51, 0x52);
+            let (made, up) = open(cold5.clone(), (10, 1), config).await.unwrap();
+            made.made().unwrap();
+            let named = bucket_cell::head::get(&*cold5, cell).await.unwrap().unwrap();
+            let shared = named.fast_wal.and_then(|fw| fw.active).and_then(|active| active.shared);
+            assert_eq!(
+                shared.map(|shared| (shared.host_incarnation, shared.key.is_some())),
+                Some((0x51, false))
+            );
+            let extent = ExtentId::new(cell.id, up.next_sequence());
+            made.write(extent, 0, &[0x77; 4096]).await.unwrap();
+            made.commit_ordered(Some(b"v2-root")).await.unwrap();
+            made.flush().await.unwrap();
+            up.fast_wal(made.last_commit().unwrap()).await.unwrap();
+            assert_eq!(up.last_uploaded(), 0, "durable in the v2 stream alone");
+            // Its host lost.
+            up.cut_short()();
+            drop(made);
+            up.close().await;
+            for hub in hubs5 {
+                hub.stop();
+            }
+            for driver in drivers5 {
+                driver.await.unwrap();
+            }
+
+            // The bucket ratcheted to 6; another host takes the cell.
+            let cold6 = at(6);
+            let (config, hubs6, drivers6) = hubs(0x61, 0x62);
+            let (taken, up2) = open(cold6.clone(), (20, 2), config).await.unwrap();
+            taken.made().unwrap();
+            assert_eq!(taken.root().unwrap(), b"v2-root");
+            let head = bucket_cell::head::get(&*cold6, cell).await.unwrap().unwrap();
+            assert_eq!((head.format, head.epoch), (layout::FORMAT.current, 2));
+            let shared = head.fast_wal.and_then(|fw| fw.active).and_then(|active| active.shared);
+            assert_eq!(
+                shared.map(|shared| (shared.host_incarnation, shared.key.is_some())),
+                Some((0x62, true))
+            );
+            up2.close().await;
+            for hub in hubs6 {
+                hub.stop();
+            }
+            for driver in drivers6 {
+                driver.await.unwrap();
+            }
+        });
+    }
+
     #[test]
     fn shared_fast_wal_mixed_version_storage_v4_stays_per_cell() {
         use crate::{Description, LocalCell, MemDir, upload};
@@ -1883,7 +2532,8 @@ mod tests {
                 uploads: Budget::new(Limits::UNBOUNDED),
                 keys: bucket_cell::keys::testing::host(),
             };
-            for (storage, expect_shared) in [(4u32, false), (5u32, true)] {
+            for (storage, expect_shared) in [(4u32, None), (5u32, Some(false)), (6u32, Some(true))]
+            {
                 let ratchet = Arc::new(
                     formats::Ratchet::from_gates(formats::Gates {
                         storage,
@@ -1897,21 +2547,28 @@ mod tests {
                         .unrouted(),
                 );
                 let fast = Arc::new(AnyBucket::new(mem_bucket()));
-                let (hub, driver) = SharedFastWalHub::new(
-                    0x55,
-                    "memory:///fast".into(),
-                    fast.clone(),
-                    64,
-                    32 << 20,
-                    test_clock(),
-                );
-                let drv = tokio::spawn(driver.run());
+                let hub = |incarnation, version| {
+                    let url = "memory:///fast".into();
+                    let made = SharedFastWalHub::new(
+                        incarnation,
+                        version,
+                        url,
+                        fast.clone(),
+                        64,
+                        32 << 20,
+                        test_clock(),
+                    );
+                    (made.0, tokio::spawn(made.1.run()))
+                };
+                let (hub2, drv2) = hub(0x55, StreamVersion::V2);
+                let (hub3, drv3) = hub(0x56, StreamVersion::V3);
                 let cfg = FastWalConfig::new(
                     "memory:///fast".into(),
                     fast.clone(),
                     Arc::new(UnusedOpener),
                 )
-                .with_shared(hub.clone());
+                .with_shared(hub2.clone())
+                .with_shared(hub3.clone());
 
                 let cell = layout::test_cell(50 + storage as u64);
                 lifecycle::create(&*cold, cell, 1).await.unwrap();
@@ -1943,19 +2600,25 @@ mod tests {
                 .unwrap();
                 let head = bucket_cell::head::get(&*cold, cell).await.unwrap().unwrap();
                 let active = head.fast_wal.unwrap().active.unwrap();
+                // A stream of v3, by its key, for a bucket at 6; of v2 at 5, the v2 hub's; none
+                // below.
                 assert_eq!(
-                    active.shared.is_some(),
+                    active.shared.map(|shared| shared.key.is_some()),
                     expect_shared,
-                    "storage={storage} expected shared={expect_shared}"
+                    "storage={storage} expected keyed={expect_shared:?}"
                 );
+                let incarnation = active.shared.map(|shared| shared.host_incarnation);
+                assert_eq!(incarnation, expect_shared.map(|keyed| if keyed { 0x56 } else { 0x55 }));
                 assert_eq!(
                     head.format,
                     layout::format_for_storage(storage),
                     "storage={storage} wrote wrong head format"
                 );
                 up.stop().await;
-                hub.stop();
-                drv.await.unwrap();
+                hub2.stop();
+                hub3.stop();
+                drv2.await.unwrap();
+                drv3.await.unwrap();
             }
         });
     }
@@ -1975,6 +2638,7 @@ mod tests {
             let fast = Arc::new(AnyBucket::new(mem_bucket()));
             let (hub, driver) = SharedFastWalHub::new(
                 0x55AA,
+                StreamVersion::V3,
                 "memory:///fast".to_owned(),
                 fast.clone(),
                 64,
@@ -2108,6 +2772,7 @@ mod tests {
                 let (hub_opt, drv_opt) = if use_shared {
                     let (h, d) = SharedFastWalHub::new(
                         0x9001,
+                        StreamVersion::V3,
                         fast_url.clone(),
                         fast.clone(),
                         5_000,
@@ -2132,7 +2797,7 @@ mod tests {
                     let w = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
                     let changed = Arc::new(Event::new());
                     let sink = if let Some(ref hub) = hub_opt {
-                        let coords = hub.current_stream();
+                        let coords = hub.current_stream(w.keys()).unwrap();
                         let s = FastWalSink::new_with_wake(
                             fast_url.clone(),
                             0,

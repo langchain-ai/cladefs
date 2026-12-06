@@ -510,14 +510,9 @@ impl Collector {
                 );
             }
         }
-        let prefix = layout::wal_prefix(cell);
         let mut buckets = Vec::new();
         for (url, fast) in self.fast_buckets.iter().cloned().chain(extra) {
-            let listed = bucket::list(&*fast, &prefix).await?;
-            let wal: Vec<Meta> = listed
-                .into_iter()
-                .filter(|meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell))
-                .collect();
+            let wal = Self::list_cell_wal_in(&*fast, cell).await?;
             if !wal.is_empty() {
                 buckets.push((url, fast, wal));
             }
@@ -525,17 +520,18 @@ impl Collector {
         Ok(FastWalCandidates { buckets, active_reachable })
     }
 
-    /// Lists `Kind::Wal` objects of `cell` in `fast` (board 14460).
+    /// Lists `Kind::Wal` objects of `cell` in `fast` (board 14460), at either format's keys
+    /// ([`layout::wal_prefixes`], doc-33).
     #[cfg(feature = "full")]
     async fn list_cell_wal_in(fast: &impl Bucket, cell: CellId) -> Result<Vec<Meta>, Error> {
-        let prefix = layout::wal_prefix(cell);
-        let listed = bucket::list(fast, &prefix).await?;
-        Ok(listed
-            .into_iter()
-            .filter(
+        let mut wal = Vec::new();
+        for prefix in layout::wal_prefixes(cell) {
+            let listed = bucket::list(fast, &prefix).await?;
+            wal.extend(listed.into_iter().filter(
                 |meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell),
-            )
-            .collect())
+            ));
+        }
+        Ok(wal)
     }
 
     /// Deletes a pre-listed set `wal` of `Kind::Wal` objects in `fast`, respecting `self.budget`
@@ -2627,6 +2623,9 @@ impl Pass {
                 | Kind::Buckets
                 | Kind::Kek { .. }
                 | Kind::Wal { .. }
+                // cladefs: a zonal made record (doc-33): in a zonal bucket, its maker's or its
+                // taker's to delete once the cell's cold record names its WAL.
+                | Kind::Made { .. }
                 | Kind::Unknown => Fate::Stays,
                 Kind::Evidence { .. } => goes(evidence.contains(key)),
             };

@@ -12,6 +12,7 @@ use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
 use cladefs_core::Errno;
 use futures::future::{BoxFuture, FutureExt as _};
 use local_cell::fast_wal::{DEFAULT_LARGE_EXTENT, FastWalConfig, FastWalOpener};
+use local_cell::fast_wal_shared::StreamVersion;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -161,6 +162,10 @@ impl FastWalOpener for UrlFastWalOpener {
         ))
     }
 
+    fn allowed(&self) -> Vec<String> {
+        self.allowed.clone()
+    }
+
     fn open(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>> {
         if let Err(msg) = self.is_allowed(url) {
             return async move { Err(msg) }.boxed();
@@ -230,22 +235,25 @@ pub(super) async fn open_fast_wal(
         .await
         .map_err(|err| format!("fast_wal.bucket: {url}: {err}"))?;
     let bucket = Arc::new(AnyBucket::new(bucket));
-    let mut incarnation: u64 = rand::random();
-    if incarnation == 0 {
-        incarnation = 1;
+    let mut config =
+        FastWalConfig::new(url.clone(), bucket.clone(), Arc::new(UrlFastWalOpener { allowed }));
+    // cladefs: a hub of each stream format, `fast wal` v2 for the cells of buckets at `storage` 5,
+    // v3 for those at 6 (doc-33, board 16189), each its own incarnation's streams.
+    for version in [StreamVersion::V2, StreamVersion::V3] {
+        let incarnation = rand::random::<u64>().max(1);
+        let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
+        let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
+            incarnation,
+            version,
+            url.clone(),
+            bucket.clone(),
+            local_cell::fast_wal::DEFAULT_MAX_WRITER_APPENDS,
+            local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
+            clock,
+        );
+        tokio::spawn(shared_driver.run());
+        config = config.with_shared(shared_hub);
     }
-    let clock: local_cell::upload::Clock = Arc::new(|d| Box::pin(tokio::time::sleep(d)));
-    let (shared_hub, shared_driver) = local_cell::fast_wal_shared::SharedFastWalHub::new(
-        incarnation,
-        url.clone(),
-        bucket.clone(),
-        local_cell::fast_wal::DEFAULT_MAX_WRITER_APPENDS,
-        local_cell::fast_wal::DEFAULT_MAX_SEGMENT_BYTES,
-        clock,
-    );
-    tokio::spawn(shared_driver.run());
-    let config = FastWalConfig::new(url, bucket, Arc::new(UrlFastWalOpener { allowed }))
-        .with_shared(shared_hub);
     let mut slot = daemon.fast_wal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(slot.get_or_insert(Some((config, large_extent))).clone())
 }

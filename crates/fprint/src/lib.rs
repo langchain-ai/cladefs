@@ -73,6 +73,8 @@ impl_fprint_array!(29);
 impl_fprint_array!(30);
 impl_fprint_array!(31);
 impl_fprint_array!(32);
+// cladefs: a key wrapped by AES-KW (RFC 3394): the key's 32 bytes and 8 (fast WAL v3's stream key).
+impl_fprint_array!(40);
 
 macro_rules! impl_fprint_one_generic {
     ($($($type: ident)::*),*) => {

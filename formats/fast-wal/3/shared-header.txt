@@ -1,0 +1,5 @@
+SharedWalHeader {
+    host_incarnation: 66,
+    stream_epoch: 1,
+    segment: 0,
+}

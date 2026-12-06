@@ -61,6 +61,9 @@ pub struct Held {
 pub(crate) struct Opening {
     pub(crate) fast_wal: Option<Option<layout::Fsync>>,
     pub(crate) fast_wal_allowed: Option<WalAllowed>,
+    /// cladefs: the WAL of the epoch the cell's zonal made record names ([`layout::made`], doc-33),
+    /// if its taker found one: the epoch opened's WAL while that epoch has no state.
+    pub(crate) made_wal: Option<layout::ActiveWal>,
 }
 
 /// cladefs: the check a taking applies to the bucket of a fast WAL it finds ([`Taking`]).
@@ -76,6 +79,17 @@ impl Opening {
     /// `head`, frozen, with what the taking asks of its fast WAL; refused if the WAL it names is in
     /// a bucket the taking doesn't allow.
     pub(crate) fn apply(&self, cell: CellId, mut head: Head) -> Result<Head, Error> {
+        // cladefs: a cell made at the Fast WAL level, its maker's epoch with no state yet: its WAL
+        // is the one its zonal made record names (doc-33, specs/fast-wal's `zonalMade`).
+        if let Some(made) = &self.made_wal
+            && head.state.is_none()
+            && head.legacy.is_none()
+            && head.opened == Some(made.epoch)
+            && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
+        {
+            let active = Some(made.clone());
+            head.fast_wal = Some(layout::FastWal { fsync: layout::Fsync::FastWal, active });
+        }
         if let Some(fast_wal) = self.fast_wal {
             head.fast_wal = taken_fast_wal(head.fast_wal.take(), fast_wal);
         }
@@ -106,6 +120,16 @@ fn taken_fast_wal(
 }
 
 impl Held {
+    /// cladefs: of a claim whose writer is yet to open it, the WAL the cell's zonal made record
+    /// names ([`layout::made`], doc-33): the WAL of the epoch it opens from, if that epoch has no
+    /// state yet ([`Opening::apply`]).
+    pub fn made_at(mut self, wal: layout::ActiveWal) -> Self {
+        if let Some(opening) = &mut self.opening {
+            opening.made_wal = Some(wal);
+        }
+        self
+    }
+
     /// The head as its write left it: what a later change of it starts from
     /// ([`crate::lifecycle::Start::Found`]), a read less.
     pub fn read(&self) -> Read {
@@ -169,7 +193,7 @@ impl Read {
     /// write of its child's head is the child writer's taking).
     pub fn into_held(self) -> Result<Option<Held>, Error> {
         Ok(match (self.head?, self.version) {
-            (Some(head), Some(version)) => Some(Held { head, version }),
+            (Some(head), Some(version)) => Some(Held { head, version, opening: None }),
             _ => None,
         })
     }
@@ -356,6 +380,7 @@ pub async fn take(
                 opening = Some(Opening {
                     fast_wal: taking.fast_wal,
                     fast_wal_allowed: taking.fast_wal_allowed.clone(),
+                    made_wal: None,
                 });
             }
         }
@@ -391,6 +416,57 @@ pub async fn take(
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),
         }
+    }
+}
+
+/// cladefs: claims `cell`, which has no cold record, as its zonal made record `made` says it was
+/// made (doc-33, "Cells made off the bucket path"; specs/fast-wal's `zonalMade`): its cold record
+/// created by this taker at the epoch after its maker's, create-if-absent, holding all `made` holds
+/// but the taking; its writer then opens it from the maker's epoch, whose WAL is `wal`, fencing the
+/// maker and replaying that WAL as any take ([`crate::Writer::holding`]). None if a record is
+/// there, the maker's or another taker's, which a [`take`] then claims as any. The maker's own
+/// create, after, finds the key taken, and its writer is fenced.
+pub async fn claim_made(
+    bucket: &impl Bucket,
+    cell: CellId,
+    made: Head,
+    taking: &Taking,
+    wal: layout::ActiveWal,
+) -> Result<Option<Held>, Error> {
+    let storage = bucket.storage_for(cell).await?;
+    if storage < layout::STORAGE_EPOCH_STATES {
+        return Err(Error::FormatGated {
+            family: "storage",
+            needed: layout::STORAGE_EPOCH_STATES,
+            gated: storage,
+        });
+    }
+    let opened = made.opened.filter(|&opened| opened == made.epoch && opened == wal.epoch);
+    if opened.is_none() || made.deleted() || wal.shared.is_some() {
+        return Err(Error::Corrupt(format!(
+            "{cell}'s zonal made record: opened {:?} at epoch {}, its WAL {wal:?}",
+            made.opened, made.epoch
+        )));
+    }
+    let kind = check_takeable(cell, &made, taking.token, taking.kind, taking.for_promotion)?;
+    let epoch = made
+        .epoch
+        .checked_add(1)
+        .filter(|&next_epoch| next_epoch < Head::FINAL)
+        .ok_or_else(|| Error::Corrupt(format!("{cell}: head epoch exhausted")))?;
+    let (holder, token) = (taking.holder, taking.token);
+    let format = layout::FORMAT.current;
+    let next = Head { format, epoch, holder, token, kind, swaps: 0, ..made };
+    match bucket::create(bucket, &layout::head(cell), Record::of(&next).encode()).await? {
+        Created::Created(version) => {
+            let opening = Opening {
+                fast_wal: taking.fast_wal,
+                fast_wal_allowed: taking.fast_wal_allowed.clone(),
+                made_wal: Some(wal),
+            };
+            Ok(Some(Held { head: next, version, opening: Some(opening) }))
+        }
+        Created::Exists(_) => Ok(None),
     }
 }
 
@@ -528,7 +604,7 @@ pub(crate) async fn birth(
     let bytes = match as_record(&head, None, storage) {
         true => {
             head.format = layout::FORMAT.current;
-            Record::of(&head).encode()
+            born_record(&head)
         }
         false => {
             let (format, bytes) =
@@ -541,6 +617,12 @@ pub(crate) async fn birth(
         Created::Created(version) => Ok(Held { head, version, opening: None }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
+}
+
+/// cladefs: the bytes of the record a cell's making creates of `head` at layout 39 ([`birth`]): what
+/// its zonal made record holds too, unchanged (doc-33, [`layout::made`]).
+pub fn born_record(head: &Head) -> Vec<u8> {
+    Record::of(&Head { swaps: 0, ..head.clone() }).encode()
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes

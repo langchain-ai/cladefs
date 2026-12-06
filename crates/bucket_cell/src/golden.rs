@@ -284,7 +284,7 @@ fn v36_heads_convert_and_disk_kind_is_gated_until_storage_v3() {
     // `Head::decode` because `KindV1` has only 3 variants (`Fxfs`, `Sqlite`, `Memory`).
     let disk_head = head_disk();
     for older in [35u32, 36u32] {
-        let mut forged = layout::encode(&layout::v38::Head::of(&disk_head));
+        let mut forged = layout::encode(&layout::v38::Head::try_of(&disk_head).unwrap());
         forged[..4].copy_from_slice(&older.to_le_bytes());
         assert!(
             matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))),
@@ -346,11 +346,38 @@ fn head_shared_fast_wal() -> Head {
                     host_incarnation: 0x42,
                     stream_epoch: 3,
                     start_seg: 7,
+                    key: None,
                 }),
             }),
         }),
         ..Head::default()
     }
+}
+
+/// A state of 39 naming a stream of `fast wal` v3 (doc-33, board 16189): its key K wrapped under
+/// the cell's DEK.
+fn head_keyed_shared_fast_wal() -> Head {
+    let mut head = head_shared_fast_wal();
+    let active = head.fast_wal.as_mut().and_then(|fw| fw.active.as_mut()).expect("its WAL");
+    let shared = active.shared.as_mut().expect("its stream");
+    let wrapped = std::array::from_fn(|at| u8::try_from(at).expect("40 bytes") ^ 0xa5);
+    shared.key = Some(layout::SharedWalKey { dek_generation: 2, wrapped });
+    head
+}
+
+/// A stream of `fast wal` v3 names a key, which only 39 holds: 38's writers refuse it rather than
+/// drop it (doc-33, board 16189).
+#[test]
+fn a_keyed_stream_is_gated_until_storage_v6() {
+    let keyed = head_keyed_shared_fast_wal();
+    assert!(layout::v38::Head::try_of(&keyed).is_none());
+    assert!(matches!(
+        keyed.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_EPOCH_STATES, .. })
+    ));
+    let state = EpochState::of(&keyed, 4, 1);
+    let decoded = EpochState::decode(CELL, 4, 1, &state.encode()).unwrap();
+    assert_eq!(decoded.fast_wal, keyed.fast_wal);
 }
 
 /// Checks format 37 heads convert cleanly into format 38 heads (`shared: None`), enforces
@@ -371,7 +398,7 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
 
     let shared_head = head_shared_fast_wal();
     // Tampering a v38 shared-WAL head's format version down to v37 must fail decode.
-    let mut forged = layout::encode(&layout::v38::Head::of(&shared_head));
+    let mut forged = layout::encode(&layout::v38::Head::try_of(&shared_head).unwrap());
     forged[..4].copy_from_slice(&37u32.to_le_bytes());
     assert!(matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))));
 
@@ -395,13 +422,13 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
 
     // Illegal SharedWal coordinates must be rejected at decode.
     for bad in [
-        layout::SharedWal { host_incarnation: 0, stream_epoch: 1, start_seg: 0 },
-        layout::SharedWal { host_incarnation: 1, stream_epoch: 0, start_seg: 0 },
-        layout::SharedWal { host_incarnation: 1, stream_epoch: 1, start_seg: u64::MAX },
+        layout::SharedWal { host_incarnation: 0, stream_epoch: 1, start_seg: 0, key: None },
+        layout::SharedWal { host_incarnation: 1, stream_epoch: 0, start_seg: 0, key: None },
+        layout::SharedWal { host_incarnation: 1, stream_epoch: 1, start_seg: u64::MAX, key: None },
     ] {
         let mut h = shared_head.clone();
         h.fast_wal.as_mut().unwrap().active.as_mut().unwrap().shared = Some(bad);
-        let raw = layout::encode(&layout::v38::Head::of(&h));
+        let raw = layout::encode(&layout::v38::Head::try_of(&h).unwrap());
         assert!(
             matches!(Head::decode(CELL, &raw), Err(crate::Error::Corrupt(_))),
             "illegal shared WAL {bad:?} must be refused"
@@ -577,6 +604,8 @@ fn grammar_keys() -> Vec<String> {
         evidence_key(),
         layout::wal(CELL, 2, 7),
         layout::state(CELL, 4, 2),
+        layout::made(CELL),
+        layout::epoch_wal(CELL, 2, 7),
         "unknown/key".to_owned(),
     ]
 }
@@ -596,6 +625,10 @@ impl formats::golden::Family for BucketLayout {
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
             ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
             ("state-shared-fast-wal", EpochState::of(&head_shared_fast_wal(), 4, 1).encode()),
+            (
+                "state-keyed-shared-fast-wal",
+                EpochState::of(&head_keyed_shared_fast_wal(), 4, 1).encode(),
+            ),
             ("collector-lease", layout::encode(&collector_lease())),
             ("identity", layout::encode(&identity_obj())),
             ("registry", layout::encode(&registry_obj())),
@@ -797,7 +830,11 @@ impl BucketLayout {
                 Some(39..) => fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}"))),
                 _ => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
             },
-            "state-root" | "state-first" | "state-fast-wal" | "state-shared-fast-wal" => {
+            "state-root"
+            | "state-first"
+            | "state-fast-wal"
+            | "state-shared-fast-wal"
+            | "state-keyed-shared-fast-wal" => {
                 let state: EpochState = layout::decode(bytes).map_err(|err| err.to_string())?;
                 fmt(EpochState::decode(CELL, state.epoch, state.n, bytes)
                     .map(|state| format!("{state:#?}")))
@@ -876,8 +913,11 @@ impl BucketLayout {
                 }
                 if version.is_some_and(|v| v >= 39) {
                     let state = Kind::State { cell: CELL, epoch: 0, n: 0 }.name();
-                    if !seen.contains(&state) {
-                        return Err(format!("missing key kind {state:?}"));
+                    let made = Kind::Made { cell: CELL }.name();
+                    for required in [state, made] {
+                        if !seen.contains(&required) {
+                            return Err(format!("missing key kind {required:?}"));
+                        }
                     }
                 }
                 Ok(lines.join("\n") + "\n")
