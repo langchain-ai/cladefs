@@ -4156,7 +4156,7 @@ pub(crate) mod tests {
     /// TASK-633.4: a bucket routing by the registry sends the requests of a cell of another bucket
     /// there, and keeps those of its own cells, of the cells tests name, and of no cell's: reads,
     /// writes, listings, and each bucket's share of a batch of deletions. A number no registry
-    /// records is unavailable to its request, not answered here.
+    /// records is refused its request for good, naming it, not answered here (board 14543).
     #[test]
     fn requests_go_to_the_bucket_of_their_cell() {
         use crate::identity::{self, Details};
@@ -4219,7 +4219,8 @@ pub(crate) mod tests {
             assert_eq!(by_bucket[1].1.requests(Request::Create), 1, "bucket 2's one write");
 
             let unrecorded = layout::head(layout::CellId { tenant: 1, id: 9 << 48 | 1 });
-            assert_eq!(routed.get(&unrecorded).await.map(drop), Err(Error::Unavailable));
+            let refused = Err(Error::Refused(Refusal::NoBucket(9)));
+            assert_eq!(routed.get(&unrecorded).await.map(drop), refused);
             assert_eq!(routed.numbered(9).await.map(drop), Err(crate::Error::NoBucket(9)));
         });
     }
