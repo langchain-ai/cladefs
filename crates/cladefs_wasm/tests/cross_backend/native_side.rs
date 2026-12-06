@@ -88,7 +88,7 @@ impl NativeWriterDevice {
         };
         let batch = SegmentBuilder::from(commit);
         let closed = batch.close(&mut self.writer.chain());
-        let objects = closed.frame_as(self.writer.keys().encrypting(), self.writer.bucket_format());
+        let objects = closed.frame_as(self.writer.keys().encrypting(), self.writer.framing());
         let segment = self.writer.add_segment(objects).map_err(|e| anyhow!("{e}"))?;
         self.writer.upload(segment).await.map_err(|e| anyhow!("{e}"))?;
         self.writer.acknowledge().await.map_err(|e| anyhow!("{e}"))?;
@@ -280,12 +280,14 @@ fn main() {
             assert!(recovered.state.root.is_some(), "native recovery must see pure_side root");
 
             // Also verify pure_side's written checkpoint decodes cleanly under aws-lc-rs!
-            let ckpt_key = layout::checkpoint(BASE_CELL, base_ver.at, base_ver.epoch);
+            let ckpt_key =
+                layout::Keys::checkpoint(base_head.paths, BASE_CELL, base_ver.at, base_ver.epoch);
             let ckpt_obj = block_on(bucket::get(&*bucket, &ckpt_key))
                 .unwrap()
                 .expect("pure_side checkpoint");
             let ckpt_state =
-                checkpoint::decode_under(&ckpt_obj.bytes, &base_ring.of(BASE_CELL.id)).unwrap();
+                checkpoint::decode_under(&ckpt_obj.bytes, &base_ring.of(BASE_CELL.id), base_head.paths)
+                    .unwrap();
             assert_eq!(ckpt_state.through, Some(base_ver.at));
 
             // 2. Native bucket_cell::lifecycle forks BASE_CELL -> FORK_CELL using native aws-lc-rs
@@ -343,12 +345,14 @@ fn main() {
             let fork_ring =
                 block_on(bucket_cell::keys::ring(&*bucket, &fork_keys, FORK_CELL, &fork_head, false))
                     .unwrap();
-            let ckpt_key = layout::checkpoint(FORK_CELL, fork_ver.at, fork_ver.epoch);
+            let ckpt_key =
+                layout::Keys::checkpoint(fork_head.paths, FORK_CELL, fork_ver.at, fork_ver.epoch);
             let ckpt_obj = block_on(bucket::get(&*bucket, &ckpt_key))
                 .unwrap()
                 .expect("pure_side fork checkpoint");
             let ckpt_state =
-                checkpoint::decode_under(&ckpt_obj.bytes, &fork_ring.of(FORK_CELL.id)).unwrap();
+                checkpoint::decode_under(&ckpt_obj.bytes, &fork_ring.of(FORK_CELL.id), fork_head.paths)
+                    .unwrap();
             assert_eq!(ckpt_state.through, Some(fork_ver.at));
             let last_commit = ckpt_state.last_commit.expect("pure_side commit tag");
             assert_eq!(

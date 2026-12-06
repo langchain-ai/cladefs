@@ -457,11 +457,11 @@ fn memory_cell_kernel_snapshot_save_version_fork_and_restore() {
 #[test]
 fn gateway_classify_key_and_inspect_head_enforce_immutability_and_bounds() {
     let cell = CellId { tenant: 7, id: (1u64 << 48) | 5 };
-    let seg = classify_key(&layout::segment(cell, 3, 2));
+    let seg = classify_key(&layout::flat::segment(cell, 3, 2));
     assert!(seg.immutable && seg.browser_readable && seg.browser_writable && seg.create_only);
     assert_eq!(seg.cell.as_deref(), Some(cell.to_string().as_str()));
 
-    let ext = classify_key(&layout::extent(cell, 2, 3, ExtentId::new(cell.id, 42)));
+    let ext = classify_key(&layout::flat::extent(cell, 2, 3, ExtentId::new(cell.id, 42)));
     assert!(ext.immutable && ext.create_only && ext.browser_readable);
 
     let head_cls = classify_key(&layout::head(cell));
@@ -488,7 +488,7 @@ fn gateway_classify_key_and_inspect_head_enforce_immutability_and_bounds() {
     assert!(!summary.deleted);
 
     // Ensure `PutMode::Create` rejects duplicate segment writes in SimBucket as in R2.
-    let seg_key = layout::segment(cell, 0, 1);
+    let seg_key = layout::flat::segment(cell, 0, 1);
     block_on(bucket.put(&seg_key, vec![1, 2, 3].into(), PutMode::Create)).unwrap();
     assert!(block_on(bucket.put(&seg_key, vec![4, 5, 6].into(), PutMode::Create)).is_err());
 }

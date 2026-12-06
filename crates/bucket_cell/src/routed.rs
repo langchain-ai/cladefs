@@ -770,6 +770,8 @@ impl Resolve<ObjectBucket> for Registered {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::testing::{Direct, SimBucket};
     use futures::executor::block_on;
     use std::collections::VecDeque;
@@ -885,7 +887,7 @@ mod tests {
     /// nothing, the cross-region request and its egress never paid for this bucket's failure.
     #[test]
     fn mirrored_reads_go_to_their_cells_bucket_only_for_what_is_not_here() {
-        let key = layout::segment(PARENT, 1, 1);
+        let key = crate::testing::paths().segment(PARENT, 1, 1);
         let (home, member) = (Arc::new(Scripted::new(&key)), Arc::new(Scripted::new(&key)));
         block_on(async {
             let details = crate::identity::Details::default();
@@ -1700,12 +1702,12 @@ mod tests {
             };
             let objects = crate::batch::SegmentBuilder::from(commit)
                 .close(&mut chain)
-                .frame_as(encrypting, layout::FORMAT_STORAGE_V1);
+                .frame_as(encrypting, layout::Framing::flat(layout::FORMAT_STORAGE_V1));
             let seg = writer.add_segment(objects).unwrap();
             writer.upload(seg).await.unwrap();
             writer.acknowledge().await.unwrap();
             let ckpt_seg = writer.checkpoint().await.unwrap().expect("checkpoint written");
-            let ckpt_key = layout::checkpoint(PARENT, ckpt_seg, writer.epoch());
+            let ckpt_key = writer.paths().checkpoint(PARENT, ckpt_seg, writer.epoch());
             let ckpt_obj =
                 member.objects.get(&ckpt_key).await.expect("checkpoint written in bucket 2");
             let ckpt_footer =

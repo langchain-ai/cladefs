@@ -767,8 +767,12 @@ impl<F: File> State<F> {
     /// state holds nothing open nor changed since its last commit, which the footer names last,
     /// panics unless the state is what the replay says: its extents and their lengths, its root,
     /// what it spent and its capacity (TASK-165.9's AC #5).
-    pub fn closed(&mut self, footer: &extent_frame::segment::Footer) {
-        self.replay.apply_contents(footer.segment, footer.epoch, &footer.contents);
+    pub fn closed(
+        &mut self,
+        footer: &extent_frame::segment::Footer,
+        paths: bucket_cell::layout::Paths,
+    ) {
+        self.replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
         // cladefs: nor a commit begun in the footers, which the open segment's ends (TASK-92.41).
         if !self.uncommitted.is_empty() || self.replay.begun.is_some() {
             return;

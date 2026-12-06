@@ -532,10 +532,13 @@ mod tests {
             assert_eq!(get(&bucket).await, Ok(None));
             let details = at("memory:///root", "here");
             let made = format(&bucket, &details).await.unwrap();
-            assert_eq!((made.format, made.number), (layout::FORMAT.current, ROOT));
+            // Of the format its gate writes: this build's, as the tests' knob says it
+            // (`CLADEFS_TEST_STORAGE`, board 16382).
+            let storage = crate::object_bucket::default_ratchet().storage();
+            let format_now = layout::format_for_storage(storage);
+            assert_eq!((made.format, made.number), (format_now, ROOT));
             let entry = Entry { number: ROOT, id: made.id, details: details.clone() };
-            let expected =
-                Registry { format: layout::FORMAT.current, version: 1, buckets: vec![entry] };
+            let expected = Registry { format: format_now, version: 1, buckets: vec![entry] };
             assert_eq!(registry(&bucket).await, Ok(Some(expected.clone())));
             assert_eq!(format(&bucket, &at("memory:///other", "there")).await, Ok(made));
             assert_eq!(registry(&bucket).await, Ok(Some(expected)));

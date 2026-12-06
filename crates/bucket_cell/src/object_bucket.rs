@@ -89,6 +89,9 @@ pub struct ObjectBucket {
     parts: std::sync::Mutex<std::collections::HashMap<Path, u32>>,
     /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
     ratchet: Arc<formats::Ratchet>,
+    /// cladefs: whether it lists as S3 Express One Zone's and GCS Rapid's directory buckets do
+    /// (doc-33, Keys; [`ObjectBucket::as_directory`]): tests' alone.
+    directory: bool,
     /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
     origin_endpoint: String,
     /// Pre-board-16098 legacy endpoint string used solely to recognize and upgrade existing
@@ -654,6 +657,14 @@ impl Drop for Timed<'_> {
     }
 }
 
+/// cladefs: an order of keys of no key's (FNV-1a of their bytes): how a directory bucket lists
+/// ([`ObjectBucket::as_directory`]), the same each run.
+fn scrambled(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// cladefs: the ratchet a bucket made here holds until given its host's
 /// ([`ObjectBucket::with_ratchet`]): this build's current; in this crate's own tests, the storage
 /// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over the layouts before it too
@@ -712,6 +723,7 @@ impl ObjectBucket {
             max_parts: None,
             parts: Default::default(),
             ratchet: Arc::new(default_ratchet()),
+            directory: false,
             origin_endpoint: String::new(),
             legacy_origin_endpoint: String::new(),
         }
@@ -766,6 +778,33 @@ impl ObjectBucket {
     /// (board 6023).
     pub fn routed(self, resolve: Arc<dyn Resolve<ObjectBucket>>) -> RoutedBucket<ObjectBucket> {
         RoutedBucket::new(Arc::new(self), resolve)
+    }
+
+    /// cladefs: it, listing as a directory bucket does (S3 Express One Zone, GCS Rapid; doc-33,
+    /// Keys): a prefix it lists ends with `/` (or is the root), refused else; what it lists comes
+    /// in no order of their keys; a level by delimiter comes whole, and a page after a key (S3's
+    /// StartAfter) is refused. So that tests of layout 39's cells find any reliance on what these
+    /// buckets don't give: its files' and memory's own listings are sorted.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn as_directory(self) -> Self {
+        Self { directory: true, ..self }
+    }
+
+    /// cladefs: `prefix`, refused unless a directory bucket lists it ([`ObjectBucket::as_directory`]).
+    fn directory_prefix(&self, prefix: &str) -> Result<(), Error> {
+        match !self.directory || prefix.is_empty() || prefix.ends_with('/') {
+            true => Ok(()),
+            false => Err(Error::Refused(crate::bucket::Refusal::Request)),
+        }
+    }
+
+    /// cladefs: `listed`, as a directory bucket lists: in an order of no key's, though one of its
+    /// own for each set of keys, as a run of the tests repeats.
+    fn directory_order(&self, mut listed: Vec<Meta>) -> Vec<Meta> {
+        if self.directory {
+            listed.sort_by_key(|meta| scrambled(&meta.key));
+        }
+        listed
     }
 
     /// cladefs: it, its in-process appends refused past `parts` to an object, as S3 Express refuses
@@ -2582,7 +2621,10 @@ impl Bucket for ObjectBucket {
     }
 
     fn list(&self, prefix: &str) -> impl Future<Output = Result<Vec<Meta>, Error>> + Send {
-        self.object_list(prefix)
+        async move {
+            self.directory_prefix(prefix)?;
+            Ok(self.directory_order(self.object_list(prefix).await?))
+        }
     }
 
     fn list_delimited(
@@ -2590,7 +2632,31 @@ impl Bucket for ObjectBucket {
         prefix: &str,
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + Send {
-        self.object_list_delimited(prefix, page)
+        async move {
+            if !self.directory {
+                return self.object_list_delimited(prefix, page).await;
+            }
+            self.directory_prefix(prefix)?;
+            if page.after.is_some() {
+                return Err(Error::Refused(crate::bucket::Refusal::Request));
+            }
+            let mut whole = Listing::default();
+            let mut after: Option<String> = None;
+            loop {
+                let page = Page { after: after.as_deref(), max: crate::bucket::LIST_PAGE };
+                let Listing { prefixes, objects, next } =
+                    self.object_list_delimited(prefix, page).await?;
+                whole.prefixes.extend(prefixes);
+                whole.objects.extend(objects);
+                match next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            whole.prefixes.sort_by_key(|prefix| scrambled(prefix));
+            whole.objects = self.directory_order(whole.objects);
+            Ok(whole)
+        }
     }
 
     fn list_any<'a>(
@@ -2935,6 +3001,8 @@ pub mod test_hooks {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
 
     /// TASK-633.8: a version of a cell of another bucket forked into this one, mirrored here: its
@@ -3621,6 +3689,8 @@ pub(crate) mod tests {
             let origin = Origin { parent, at, epoch };
             let child = test_cell(1 << 48 | 2);
             block_on(fork_version(&*bucket, child, VERSION, origin, 7)).unwrap();
+            // The keys its parent's epochs have, its bucket's gate's (doc-33, Keys).
+            let parent_paths = block_on(crate::head::paths(&*bucket, parent)).unwrap();
 
             if !step.is_empty() {
                 fail::cfg(step, "panic").unwrap();
@@ -3652,7 +3722,7 @@ pub(crate) mod tests {
                 let state = recovery::recover(&*fresh, child, Some(origin)).await.unwrap().state;
                 let location = &state.extents[&extent];
                 assert_eq!(read(&fresh, extent, location).await.unwrap(), b"versioned", "{step}");
-                let checkpoint = layout::checkpoint(parent, at, epoch);
+                let checkpoint = parent_paths.checkpoint(parent, at, epoch);
                 let there = two.other.object_get(&checkpoint).await.is_ok();
                 let here = two.home.object_get(&checkpoint).await.is_ok();
                 assert_eq!((there, here), (true, marked), "{step}: where the version is");
@@ -3690,8 +3760,10 @@ pub(crate) mod tests {
             let two = Two::new(dir.path()).await;
             let (home, other) = (&two.home, &two.other);
             let parent = test_cell(2 << 48 | 1);
-            let (copied, only_there) =
-                (layout::segment(parent, 1, 2), layout::segment(parent, 2, 2));
+            let (copied, only_there) = (
+                crate::testing::paths().segment(parent, 1, 2),
+                crate::testing::paths().segment(parent, 2, 2),
+            );
             async fn put(bucket: &ObjectBucket, key: &str, bytes: &[u8]) {
                 bucket.object_put(key, bytes.to_vec().into(), PutMode::Overwrite).await.unwrap();
             }
@@ -3739,9 +3811,9 @@ pub(crate) mod tests {
             put_head(other, parent, named).await;
             // And a version a mirror copied and never marked, its per-run hold left.
             let copied = [
-                layout::checkpoint(parent, 3, 1),
-                layout::checkpoint(parent, 5, 1),
-                layout::segment(parent, 1, 2),
+                crate::testing::paths().checkpoint(parent, 3, 1),
+                crate::testing::paths().checkpoint(parent, 5, 1),
+                crate::testing::paths().segment(parent, 1, 2),
             ];
             let unmarked = layout::hold(parent, 5, 1, 0x11);
             put(other, &unmarked, layout::encode(&layout::Reference::of(0))).await;
@@ -4131,7 +4203,7 @@ pub(crate) mod tests {
             put_head(other, parent, ended).await;
             let copy = || async {
                 for (key, bytes) in [
-                    (layout::checkpoint(parent, 3, 1), b"copied".to_vec()),
+                    (crate::testing::paths().checkpoint(parent, 3, 1), b"copied".to_vec()),
                     (layout::mirror(parent, 3), layout::encode(&Mirror::NOW)),
                 ] {
                     home.object_put(&key, bytes.into(), PutMode::Overwrite).await.unwrap();
@@ -4150,6 +4222,34 @@ pub(crate) mod tests {
             copy().await;
             let collected = Collector::new().collect_with_own(&*routed, Some(&*own), 9).await;
             assert_eq!((collected.unwrap().deleted, left().await), (2, 0), "collected");
+        });
+    }
+
+    /// doc-33, Keys: a bucket listing as a directory bucket does (S3 Express One Zone, GCS Rapid)
+    /// refuses a prefix not ending in `/` and a page after a key (StartAfter), lists in an order
+    /// of no key's, and a level by delimiter whole: what layout 39's tests run over.
+    #[test]
+    fn directory_buckets_list_by_paths_alone() {
+        futures::executor::block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "").as_directory();
+            let keys: Vec<String> = (0..40).map(|n| format!("c/e/{n:02}/x")).collect();
+            for key in &keys {
+                bucket.put(key, b"x".to_vec().into(), PutMode::Create).await.unwrap();
+            }
+            let refused = Err(Error::Refused(crate::bucket::Refusal::Request));
+            assert_eq!(bucket.list("c/e/0").await.map(drop), refused);
+            let listed: Vec<String> =
+                bucket.list("c/e/").await.unwrap().into_iter().map(|meta| meta.key).collect();
+            let mut sorted = listed.clone();
+            sorted.sort();
+            assert_eq!(sorted, keys, "all of them");
+            assert_ne!(listed, keys, "in no order of their keys");
+            let page = Page { after: None, max: 1 };
+            let level = bucket.list_delimited("c/e/", page).await.unwrap();
+            assert_eq!((level.prefixes.len(), level.next), (40, None), "the level whole");
+            let after = Page { after: Some("c/e/05/"), max: 10 };
+            assert_eq!(bucket.list_delimited("c/e/", after).await.map(drop), refused);
+            assert_eq!(bucket.list_delimited("c/e", Page::FIRST).await.map(drop), refused);
         });
     }
 
@@ -4459,7 +4559,8 @@ pub(crate) mod tests {
         let start = tokio::time::Instant::now();
         let creates: Vec<_> = (0..48)
             .map(|segment| {
-                let (bucket, key) = (bucket.clone(), layout::segment(test_cell(1), segment, 1));
+                let (bucket, key) =
+                    (bucket.clone(), crate::testing::paths().segment(test_cell(1), segment, 1));
                 tokio::spawn(async move {
                     let created =
                         crate::bucket::create(&*bucket, &key, vec![1, 2, 3]).await.unwrap();
@@ -4505,7 +4606,7 @@ pub(crate) mod tests {
         let faulty = Arc::new(Faulty::new(objects, faults.clone()));
         let bucket = Arc::new(ObjectBucket::new(faulty, ""));
         faults.set(Fault { failing: Failing::NoSpace, ..Fault::default() });
-        let key = layout::segment(test_cell(1), 0, 1);
+        let key = crate::testing::paths().segment(test_cell(1), 0, 1);
         let creating = tokio::spawn({
             let (bucket, key) = (bucket.clone(), key.clone());
             async move { crate::bucket::create(&*bucket, &key, vec![1, 2, 3]).await }
@@ -4606,25 +4707,35 @@ pub(crate) mod tests {
     fn counts_requests_and_bytes() {
         let bucket = memory();
         futures::executor::block_on(async {
-            let segment = layout::segment(test_cell(1), 0, 1);
+            let segment = crate::testing::paths().segment(test_cell(1), 0, 1);
             let version = bucket.put(&segment, vec![1; 100].into(), PutMode::Create).await.unwrap();
             assert!(bucket.put(&segment, vec![2; 7].into(), PutMode::Create).await.is_err());
             bucket.put(&segment, vec![3; 50].into(), PutMode::Update(version)).await.unwrap();
             bucket
-                .put(&layout::checkpoint(test_cell(1), 0, 1), vec![4; 30].into(), PutMode::Create)
+                .put(
+                    &crate::testing::paths().checkpoint(test_cell(1), 0, 1),
+                    vec![4; 30].into(),
+                    PutMode::Create,
+                )
                 .await
                 .unwrap();
             bucket
                 .put(&layout::head(test_cell(1)), vec![5; 9].into(), PutMode::Overwrite)
                 .await
                 .unwrap();
-            let extent =
-                layout::extent(layout::TEST_CELL, 1, 0, storage_device::ExtentId::new(1, 5));
+            let extent = crate::testing::paths().extent(
+                layout::TEST_CELL,
+                1,
+                0,
+                storage_device::ExtentId::new(1, 5),
+            );
             bucket.put(&extent, vec![6; 11].into(), PutMode::Create).await.unwrap();
             assert_eq!(bucket.get(&segment).await.unwrap().bytes.len(), 50);
             let range = ByteRange::Bounded(10..30);
             assert_eq!(bucket.get_range(&segment, range).await.unwrap().len(), 20);
-            assert!(bucket.get(&layout::segment(test_cell(1), 9, 1)).await.is_err());
+            assert!(
+                bucket.get(&crate::testing::paths().segment(test_cell(1), 9, 1)).await.is_err()
+            );
             bucket.head(&segment).await.unwrap();
             bucket.list("segments/").await.unwrap();
             bucket.list_delimited("segments/", crate::bucket::Page::FIRST).await.unwrap();
@@ -4805,7 +4916,7 @@ pub(crate) mod tests {
             .add_segment(
                 SegmentBuilder::from(commit)
                     .close(&mut writer.chain())
-                    .frame(writer.keys().encrypting()),
+                    .frame_as(writer.keys().encrypting(), writer.framing()),
             )
             .unwrap()
     }
@@ -4856,7 +4967,9 @@ pub(crate) mod tests {
             writer.upload(segment).await.unwrap();
             writer.acknowledge().await.unwrap();
             let forking = SegmentBuilder::default().close(&mut writer.chain());
-            let fork = writer.add_segment(forking.frame(writer.keys().encrypting())).unwrap();
+            let fork = writer
+                .add_segment(forking.frame_as(writer.keys().encrypting(), writer.framing()))
+                .unwrap();
             writer.upload(fork).await.unwrap();
             writer.acknowledge().await.unwrap();
             let origin = Origin { parent, at: fork, epoch: writer.epoch() };
@@ -4936,7 +5049,9 @@ pub(crate) mod tests {
         first.upload(segment).await.unwrap();
         assert_eq!(first.acknowledge().await, Ok(Some(segment)));
         let forking = SegmentBuilder::default().close(&mut first.chain());
-        let fork = first.add_segment(forking.frame(first.keys().encrypting())).unwrap();
+        let fork = first
+            .add_segment(forking.frame_as(first.keys().encrypting(), first.framing()))
+            .unwrap();
         first.upload(fork).await.unwrap();
         first.acknowledge().await.unwrap();
         let origin = Origin { parent: test_cell(root), at: fork, epoch: first.epoch() };
@@ -4946,7 +5061,7 @@ pub(crate) mod tests {
         first.acknowledge().await.unwrap();
         assert_eq!(first.checkpoint().await, Ok(Some(segment)));
         // Looked up a block at a time, by ranged reads, by a host's fetcher.
-        let checkpoint = crate::layout::checkpoint(test_cell(root), segment, 1);
+        let checkpoint = crate::testing::paths().checkpoint(test_cell(root), segment, 1);
         let tail = crate::object::tail(&*bucket, &checkpoint).await.unwrap().unwrap();
         let table = crate::checkpoint::Table::decode(tail.footer()).unwrap();
         assert_eq!(table.state().last_commit, Some(2));
@@ -5918,7 +6033,8 @@ pub(crate) mod tests {
 
             let home_host = ObjectBucket::from_url(&home_url).unwrap();
             crate::gates::load_for_host(&home_host, home_host.ratchet()).await.unwrap();
-            assert_eq!(home_host.ratchet().storage(), formats::gates::CURRENT_STORAGE);
+            // This build's, as the tests' knob says it (`CLADEFS_TEST_STORAGE`, board 16382).
+            assert_eq!(home_host.ratchet().storage(), default_ratchet().storage());
             let resolve = Arc::new(Registered::new(Vec::<(String, String)>::new()));
             let routed = Arc::new(home_host.routed(resolve));
 

@@ -241,8 +241,12 @@ const READS: &str = "reads/";
 /// cladefs: under a cell's prefix, fast WAL segments in an appendable zonal bucket ([`wal`],
 /// doc-29).
 const WAL: &str = "wal/";
-/// cladefs: under a cell's prefix, its per-epoch states ([`state`], doc-33).
-const STATES: &str = "state/";
+/// cladefs: under an epoch's path, its states ([`state`], doc-33).
+pub const STATES: &str = "state/";
+/// cladefs: under an epoch's path, its segments ([`Keys::segment`], doc-33).
+pub const SEGMENTS: &str = "seg/";
+/// cladefs: under an epoch's path, its checkpoints ([`Keys::checkpoint`], doc-33).
+pub const CHECKPOINTS: &str = "ckpt/";
 /// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
 /// ([`shared_wal`], `storage` v5).
 const HOSTS: &str = "hosts/";
@@ -263,43 +267,67 @@ pub const EVENTS: &str = "events";
 /// monotonically by `cladefsctl ratchet`. No cell's, and no candidate of any pass.
 pub const FORMATS: &str = "formats";
 
-pub fn segments(cell: CellId) -> String {
-    format!("{}segments/", cell.prefix())
-}
-
-/// Segment `segment` of `cell` by the writer of epoch `epoch`: `segment` counts from 0 without
-/// gaps, and a writer writes each of its numbers once, so that no key is written twice; the segment
-/// is the cell's once its head names it ([`Head`], TASK-407). The epoch first, as an extent's
-/// key has it: a writer's keys share all but their numbers, which a checkpoint's table, keeping
-/// keys front-coded, stores once.
-pub fn segment(cell: CellId, segment: u64, epoch: u64) -> String {
-    format!("{}{}.{}", segments(cell), Padded(keyed(epoch)), Padded(segment))
-}
-
 /// The epoch a key names: its writer's (rule `epoch_keys`); without the rule, none, every writer's
 /// objects of one number at one key, as a test shows it needed.
 fn keyed(epoch: u64) -> u64 {
     if crate::rules().epoch_keys { epoch } else { 0 }
 }
 
-pub fn extents(cell: CellId) -> String {
-    format!("{}extents/", cell.prefix())
-}
+/// cladefs: format 38's flat keys of a cell's objects (doc-7): every epoch's of a cell of 38, and
+/// the epochs before [`Paths::from`] of a cell a take converted (doc-33, Keys). Read them through
+/// [`Keys`], of the cell's paths, unless the cell is known to be of 38.
+pub mod flat {
+    use super::*;
 
-/// The object of an extent of `cell`'s stored on its own, uploaded by the writer of epoch `epoch`
-/// before its segment `segment`, which names it.
-pub fn extent(cell: CellId, epoch: u64, segment: u64, extent: ExtentId) -> String {
-    extent_frame::segment::extent_key(cell, epoch, segment, extent)
-}
+    pub fn segments(cell: CellId) -> String {
+        format!("{}segments/", cell.prefix())
+    }
 
-pub fn checkpoints(cell: CellId) -> String {
-    format!("{}checkpoints/", cell.prefix())
-}
+    /// Segment `segment` of `cell` by the writer of epoch `epoch`: `segment` counts from 0 without
+    /// gaps, and a writer writes each of its numbers once, so that no key is written twice; the segment
+    /// is the cell's once its head names it ([`Head`], TASK-407). The epoch first, as an extent's
+    /// key has it: a writer's keys share all but their numbers, which a checkpoint's table, keeping
+    /// keys front-coded, stores once.
+    pub fn segment(cell: CellId, segment: u64, epoch: u64) -> String {
+        format!("{}{}.{}", segments(cell), Padded(keyed(epoch)), Padded(segment))
+    }
 
-/// The checkpoint of `cell` as of its segment `segment`, by the writer of epoch `epoch`: the
-/// cell's newest once its head names it ([`Head::checkpoint`], TASK-407).
-pub fn checkpoint(cell: CellId, segment: u64, epoch: u64) -> String {
-    format!("{}{}.{}", checkpoints(cell), Padded(keyed(epoch)), Padded(segment))
+    pub fn extents(cell: CellId) -> String {
+        format!("{}extents/", cell.prefix())
+    }
+
+    /// The object of an extent of `cell`'s stored on its own, uploaded by the writer of epoch `epoch`
+    /// before its segment `segment`, which names it.
+    pub fn extent(cell: CellId, epoch: u64, segment: u64, extent: ExtentId) -> String {
+        extent_frame::segment::extent_key(cell, epoch, segment, extent)
+    }
+
+    pub fn checkpoints(cell: CellId) -> String {
+        format!("{}checkpoints/", cell.prefix())
+    }
+
+    /// The checkpoint of `cell` as of its segment `segment`, by the writer of epoch `epoch`: the
+    /// cell's newest once its head names it ([`Head::checkpoint`], TASK-407).
+    pub fn checkpoint(cell: CellId, segment: u64, epoch: u64) -> String {
+        format!("{}{}.{}", checkpoints(cell), Padded(keyed(epoch)), Padded(segment))
+    }
+
+    /// cladefs: the prefix of `cell`'s fast WAL objects in its appendable zonal bucket (doc-29).
+    pub fn wal_prefix(cell: CellId) -> String {
+        format!("{}{WAL}", cell.prefix())
+    }
+
+    /// cladefs: the prefix of `cell`'s fast WAL segments for writer epoch `epoch` (doc-29).
+    pub fn wal_epoch_prefix(cell: CellId, epoch: u64) -> String {
+        format!("{}{}/", wal_prefix(cell), Padded(epoch))
+    }
+
+    /// cladefs: fast WAL segment `segment` of `cell` for writer epoch `epoch` (doc-29):
+    /// `tenants/<T>/cells/<C>/wal/<epoch>/<segment>`, created at byte offset 0 and appended to via
+    /// offset-checked appends until rolled or fenced.
+    pub fn wal(cell: CellId, epoch: u64, segment: u64) -> String {
+        format!("{}{}", wal_epoch_prefix(cell, epoch), Padded(segment))
+    }
 }
 
 /// The head of `cell` ([`Head`]): what made the cell, its keys, its writer's taking, the segments
@@ -309,40 +337,101 @@ pub fn head(cell: CellId) -> String {
     format!("{}head", cell.prefix())
 }
 
-/// cladefs: the prefix of every per-epoch state of `cell` ([`EpochState`], doc-33): listed in the
-/// order of their epochs, then of their numbers.
-pub fn states(cell: CellId) -> String {
-    format!("{}{STATES}", cell.prefix())
-}
-
-/// cladefs: the prefix of the states of `cell`'s writer of epoch `epoch` ([`state`]).
+/// cladefs: the path of the states of `cell`'s writer of epoch `epoch` ([`state`]):
+/// `<C>e/<E>/state/`. A state is of an epoch of format 39, at or past [`Paths::from`], so always
+/// under its epoch's path.
 pub fn states_of(cell: CellId, epoch: u64) -> String {
-    format!("{}{}.", states(cell), Padded(epoch))
+    format!("{}{STATES}", Paths::epoch(cell, epoch))
 }
 
-/// cladefs: state `n` of `cell`'s writer of epoch `epoch` ([`EpochState`], doc-33): written once,
-/// by that writer alone, each built on the one before (`n` from 0 up), never conditional on
-/// another object; it counts once a GET of the record after it finds the record that writer's
-/// taking still ([`crate::states`]).
+/// cladefs: state `n` of `cell`'s writer of epoch `epoch` ([`EpochState`], doc-33):
+/// `<C>e/<E>/state/<n>`, written once, by that writer alone, each built on the one before (`n`
+/// from 0 up), never conditional on another object; it counts once a GET of the record after it
+/// finds the record that writer's taking still ([`crate::states`]).
 pub fn state(cell: CellId, epoch: u64, n: u64) -> String {
-    format!("{}{}.{}", states(cell), Padded(epoch), Padded(n))
+    format!("{}{}", states_of(cell, epoch), Padded(n))
 }
 
-/// cladefs: the prefix of `cell`'s fast WAL objects in its appendable zonal bucket (doc-29).
-pub fn wal_prefix(cell: CellId) -> String {
-    format!("{}{WAL}", cell.prefix())
+pub use extent_frame::segment::Paths;
+
+/// cladefs: how a writer frames a segment's objects: the format its bucket's gate writes (doc-28),
+/// and its cell's paths, which key its extents stored on their own (doc-33, Keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Framing {
+    pub format: u32,
+    pub paths: Paths,
 }
 
-/// cladefs: the prefix of `cell`'s fast WAL segments for writer epoch `epoch` (doc-29).
-pub fn wal_epoch_prefix(cell: CellId, epoch: u64) -> String {
-    format!("{}{}/", wal_prefix(cell), Padded(epoch))
+impl Framing {
+    /// This build's format, of a cell made at the tests' storage gate ([`crate::testing::paths`]):
+    /// what tests frame with unless their writer's framing says other
+    /// ([`crate::Writer::framing`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn current() -> Self {
+        Self { format: FORMAT.current, paths: crate::testing::paths() }
+    }
+
+    /// Format `format`'s, of a cell of 38's flat keys: what tests of the formats before 39 frame
+    /// with.
+    #[cfg(any(test, feature = "testing"))]
+    pub const fn flat(format: u32) -> Self {
+        Self { format, paths: Paths::FLAT }
+    }
 }
 
-/// cladefs: fast WAL segment `segment` of `cell` for writer epoch `epoch` (doc-29):
-/// `tenants/<T>/cells/<C>/wal/<epoch>/<segment>`, created at byte offset 0 and appended to via
-/// offset-checked appends until rolled or fenced.
-pub fn wal(cell: CellId, epoch: u64, segment: u64) -> String {
-    format!("{}{}", wal_epoch_prefix(cell, epoch), Padded(segment))
+/// cladefs: the keys of a cell's objects of each epoch as its [`Paths`] give them (doc-33, Keys):
+/// format 38's flat ones before [`Paths::from`] ([`flat`]), and under
+/// `<C>e/<E>/` from it. Every writer and reader of a cell's segments, checkpoints and fast WAL
+/// builds their keys here, of the paths its record names.
+pub trait Keys {
+    /// Segment `segment` of `cell` by the writer of epoch `epoch`: `<C>e/<E>/seg/<segment>`.
+    fn segment(self, cell: CellId, segment: u64, epoch: u64) -> String;
+    /// The checkpoint of `cell` as of its segment `segment` by the writer of epoch `epoch`:
+    /// `<C>e/<E>/ckpt/<segment>`.
+    fn checkpoint(self, cell: CellId, segment: u64, epoch: u64) -> String;
+    /// The path of `cell`'s fast WAL segments of writer epoch `epoch` in its zonal bucket:
+    /// `<C>e/<E>/wal/`.
+    fn wal_epoch(self, cell: CellId, epoch: u64) -> String;
+    /// Fast WAL segment `segment` of `cell` of writer epoch `epoch` (doc-29):
+    /// `<C>e/<E>/wal/<segment>`.
+    fn wal(self, cell: CellId, epoch: u64, segment: u64) -> String;
+    /// The path a listing of `cell`'s segments of epoch `epoch` lists: `<C>e/<E>/seg/`; format
+    /// 38's flat `segments/`, every flat epoch's, else.
+    fn segments(self, cell: CellId, epoch: u64) -> String;
+}
+
+impl Keys for Paths {
+    fn segment(self, cell: CellId, at: u64, epoch: u64) -> String {
+        match self.per_epoch(epoch) {
+            false => flat::segment(cell, at, epoch),
+            true => format!("{}{SEGMENTS}{}", Paths::epoch(cell, keyed(epoch)), Padded(at)),
+        }
+    }
+
+    fn checkpoint(self, cell: CellId, at: u64, epoch: u64) -> String {
+        match self.per_epoch(epoch) {
+            false => flat::checkpoint(cell, at, epoch),
+            true => format!("{}{CHECKPOINTS}{}", Paths::epoch(cell, keyed(epoch)), Padded(at)),
+        }
+    }
+
+    fn wal_epoch(self, cell: CellId, epoch: u64) -> String {
+        match self.per_epoch(epoch) {
+            false => flat::wal_epoch_prefix(cell, epoch),
+            true => format!("{}{WAL}", Paths::epoch(cell, epoch)),
+        }
+    }
+
+    fn wal(self, cell: CellId, epoch: u64, segment: u64) -> String {
+        format!("{}{}", self.wal_epoch(cell, epoch), Padded(segment))
+    }
+
+    fn segments(self, cell: CellId, epoch: u64) -> String {
+        match self.per_epoch(epoch) {
+            false => flat::segments(cell),
+            true => format!("{}{SEGMENTS}", Paths::epoch(cell, keyed(epoch))),
+        }
+    }
 }
 
 /// cladefs: prefix of a host's shared multi-cell fast WAL stream (`hosts/<incarnation>/wal/<stream_epoch>/`,
@@ -967,9 +1056,28 @@ pub fn kind(key: &str) -> Kind {
             let (epoch, segment) = rest.split_once('/')?;
             return Some(Kind::Wal { cell, epoch: number(epoch)?, segment: number(segment)? });
         }
-        if let Some(rest) = rest.strip_prefix(STATES) {
-            let (epoch, n) = rest.split_once('.')?;
-            return Some(Kind::State { cell, epoch: number(epoch)?, n: number(n)? });
+        // cladefs: an object of an epoch at or past its cell's paths' `from`, under its path
+        // (doc-33, Keys).
+        if let Some(rest) = rest.strip_prefix(extent_frame::segment::EPOCHS) {
+            let (epoch, rest) = rest.split_once('/')?;
+            let epoch = number(epoch)?;
+            if let Some(n) = rest.strip_prefix(STATES) {
+                return Some(Kind::State { cell, epoch, n: number(n)? });
+            }
+            if let Some(segment) = rest.strip_prefix(SEGMENTS) {
+                return Some(Kind::Segment { cell, segment: number(segment)?, epoch });
+            }
+            if let Some(segment) = rest.strip_prefix(CHECKPOINTS) {
+                return Some(Kind::Checkpoint { cell, segment: number(segment)?, epoch });
+            }
+            if let Some(rest) = rest.strip_prefix(extent_frame::segment::EXTENTS) {
+                let (segment, sequence) = rest.split_once('/')?;
+                let (segment, sequence) = (number(segment)?, number(sequence)?);
+                return Some(Kind::Extent { cell, epoch, segment, sequence });
+            }
+            if let Some(segment) = rest.strip_prefix(WAL) {
+                return Some(Kind::Wal { cell, epoch, segment: number(segment)? });
+            }
         }
         None
     };
@@ -1127,6 +1235,14 @@ pub struct Head {
     /// cladefs (format 39): the state the progress is read from, by its epoch and number; none if
     /// from [`Head::legacy`], from no state, or of a head of an older format.
     pub state: Option<(u64, u64)>,
+    /// cladefs: the keys of each epoch's objects (doc-33, Keys): its record's
+    /// [`Record::paths_from`]; every epoch's flat for a head of 38 or older ([`Paths::FLAT`]).
+    pub paths: Paths,
+    /// cladefs: the keys of its origin's epochs, its parent's paths as its fork read them
+    /// ([`Record::origin_paths_from`]); none known of a head of 38 or older, nor of a record a take
+    /// converted from one: its parent's bucket may be gated apart, and its origin's checkpoint
+    /// at either layout's key (doc-33, Keys).
+    pub origin_paths: Option<Paths>,
 }
 
 /// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
@@ -1775,6 +1891,19 @@ pub struct Record {
     /// Format and ratchet): read as its epoch's state until a state of a 39 epoch lands, so that a
     /// taker crashing before its first state leaves the next one all the 38 head named.
     pub legacy: Option<EpochState>,
+    /// The first epoch whose objects are under `<C>e/<E>/` (doc-33, Keys; [`Paths`]): 1 for a cell
+    /// made of 39, the claim's epoch for a cell of 38 that a take converted, whose epochs before it
+    /// keep format 38's flat keys. Only an offline move of an epoch's objects lowers it, by a CAS
+    /// of the record keeping its epoch and holder (board 16396); nothing raises it.
+    pub paths_from: u64,
+    /// Of a cell with an origin, its parent's `paths_from` as the fork read it (doc-33, Keys; the
+    /// user, 2026-12-06, hotbed question 694): what its recovery keys the parent's checkpoint at
+    /// its version by, with no read of the parent's bucket; `u64::MAX` for a parent of 38. A
+    /// recovery finding that checkpoint gone, its parent's epoch moved since, reads the parent's
+    /// record again. None for a cell of no origin, and where not known: a cell of 38 a take
+    /// converted, whose parent's bucket may be gated apart, its origin's checkpoint at either
+    /// layout's key, tried in turn.
+    pub origin_paths_from: Option<u64>,
 }
 
 /// cladefs: what a cell's writer of `epoch` acknowledged, as of its `n`th state, format 39
@@ -1824,6 +1953,8 @@ impl Record {
             promoting: head.promoting,
             opened: head.opened,
             legacy: head.legacy.clone(),
+            paths_from: head.paths.from,
+            origin_paths_from: head.origin().and(head.origin_paths).map(|paths| paths.from),
         }
     }
 
@@ -1866,6 +1997,23 @@ impl Record {
         }
         if record.made.origin().is_some_and(|origin| origin.parent == cell) {
             return corrupt("names the cell itself as its origin".into());
+        }
+        // Its first epoch under its own path: 1, or a converting claim's, never past the record's
+        // epoch (a deleted record keeps the one it had).
+        if record.paths_from == 0
+            || (!record.deleted() && record.paths_from > record.epoch.max(1))
+            || record.paths_from >= Head::FINAL.saturating_sub(1)
+        {
+            return corrupt(format!("paths from {} at epoch {}", record.paths_from, record.epoch));
+        }
+        // Its origin's paths, a cell's of an origin alone, from 1 on.
+        if (record.origin_paths_from.is_some() && record.made.origin().is_none())
+            || record.origin_paths_from == Some(0)
+        {
+            return corrupt(format!(
+                "origin paths {:?} of {:?}",
+                record.origin_paths_from, record.made
+            ));
         }
         Ok(record)
     }
@@ -2278,6 +2426,8 @@ impl Head {
             dropped: progress.dropped,
             legacy: record.legacy,
             state: from,
+            paths: Paths { from: record.paths_from },
+            origin_paths: record.origin_paths_from.map(|from| Paths { from }),
         }))
     }
 
@@ -2354,12 +2504,12 @@ impl Head {
 
     /// The key of segment `segment` of `cell`, if the head names it.
     pub fn segment(&self, cell: CellId, segment: u64) -> Option<String> {
-        self.epoch_of(segment).map(|epoch| self::segment(cell, segment, epoch))
+        self.epoch_of(segment).map(|epoch| self.paths.segment(cell, segment, epoch))
     }
 
     /// The key of `cell`'s newest checkpoint, if it has one.
     pub fn checkpoint(&self, cell: CellId) -> Option<String> {
-        self.checkpoint.map(|(segment, epoch)| checkpoint(cell, segment, epoch))
+        self.checkpoint.map(|(segment, epoch)| self.paths.checkpoint(cell, segment, epoch))
     }
 
     /// The head with the segments of the writer of `epoch` to `end` named too: the next ones its
@@ -2751,6 +2901,7 @@ impl Segment {
 
 #[cfg(all(test, feature = "full"))]
 mod tests {
+    use super::flat::*;
     use super::*;
 
     /// TASK-395.2: a delimiter listing of a cell's references gives the parents with forks, and one
@@ -2944,6 +3095,59 @@ mod tests {
         assert_eq!(cell_of_prefix(&cell.prefix()), Some(cell));
         assert_eq!(cell_of_prefix(&head(cell)), None);
         assert_eq!(cell_of_prefix(""), None);
+    }
+
+    /// doc-33, Keys: an epoch at or past its cell's paths' `from` keeps every object under
+    /// `<C>e/<E>/`, one before format 38's flat keys; either way a key's kind names its cell,
+    /// epoch and number, and a per-epoch key malformed names nothing.
+    #[test]
+    fn epochs_keys_follow_their_paths() {
+        let cell = CellId { tenant: 0xa, id: 0xc };
+        let paths = Paths { from: 3 };
+        let id = ExtentId::new(0xc, 9);
+        for epoch in [2, 3] {
+            let keys = [
+                Keys::segment(paths, cell, 7, epoch),
+                Keys::checkpoint(paths, cell, 7, epoch),
+                paths.extent(cell, epoch, 4, id),
+                Keys::wal(paths, cell, epoch, 7),
+            ];
+            let under = keys.iter().all(|key| key.starts_with(&Paths::epoch(cell, epoch)));
+            assert_eq!(under, epoch >= 3, "{keys:?}");
+            assert_eq!(kind(&keys[0]), Kind::Segment { cell, segment: 7, epoch });
+            assert_eq!(kind(&keys[1]), Kind::Checkpoint { cell, segment: 7, epoch });
+            assert_eq!(kind(&keys[2]), Kind::Extent { cell, epoch, segment: 4, sequence: 9 });
+            assert_eq!(kind(&keys[3]), Kind::Wal { cell, epoch, segment: 7 });
+            assert!(keys.iter().all(|key| owner(key) == Some(cell)), "{keys:?}");
+            let listed = Keys::segments(paths, cell, epoch);
+            assert!(listed.ends_with('/') && keys[0].starts_with(&listed), "{listed}");
+        }
+        assert_eq!(kind(&state(cell, 3, 2)), Kind::State { cell, epoch: 3, n: 2 });
+        assert!(state(cell, 3, 2).starts_with(&states_of(cell, 3)));
+        assert!(states_of(cell, 3).starts_with(&Paths::epoch(cell, 3)));
+        assert!(!Paths::FLAT.per_epoch(Head::FINAL - 2) && Paths::NEW.per_epoch(1));
+        for bad in ["e/x/seg/0000000000007", "e/0000000000003/seg/x", "e/0000000000003/x/7", "e/3"]
+        {
+            assert_eq!(kind(&format!("{}{bad}", cell.prefix())), Kind::Unknown, "{bad}");
+        }
+    }
+
+    /// doc-33, Keys: a record names its first epoch under its own path, 1 or a converting
+    /// claim's, never 0 nor past its epoch; refused as corrupt else.
+    #[test]
+    fn records_name_paths_their_epochs_can_have() {
+        let made = Head { format: FORMAT.current, epoch: 4, paths: Paths::NEW, ..Head::default() };
+        let decoded = |from: u64| {
+            let record = Record { paths_from: from, ..Record::of(&made) };
+            Record::decode(TEST_CELL, &record.encode()).map(|record| record.paths_from)
+        };
+        assert_eq!([1, 4].map(decoded), [Ok(1), Ok(4)]);
+        for from in [0, 5, Head::FINAL - 1, Head::FINAL] {
+            assert!(matches!(decoded(from), Err(crate::Error::Corrupt(_))), "from {from}");
+        }
+        let deleted = Head { epoch: Head::FINAL, ..made };
+        let record = Record { paths_from: 4, ..Record::of(&deleted) };
+        assert_eq!(Record::decode(TEST_CELL, &record.encode()).map(|r| r.paths_from), Ok(4));
     }
 
     /// TASK-394, TASK-395.2: every kind of a cell's objects is the cell's, the head slots of

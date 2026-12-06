@@ -5,6 +5,8 @@
 use super::*;
 use crate::{Description, MemDir, Sparse};
 use bucket_cell::fetch::Limits;
+#[allow(unused_imports)]
+use bucket_cell::layout::Keys as _;
 use storage_device::ExtentId;
 
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
@@ -210,7 +212,7 @@ impl Doc27 {
 
 /// cladefs: segment `segment` of [`CELL`]'s first writer's.
 fn segment_key(segment: u64) -> String {
-    bucket_cell::layout::segment(CELL, segment, 1)
+    bucket_cell::testing::paths().segment(CELL, segment, 1)
 }
 
 /// cladefs: doc-27 (board 6214): a cell opened again on what its bucket holds knows the length
@@ -237,9 +239,11 @@ async fn cells_opened_again_know_their_segments_lengths() {
     }
     assert_eq!(checkpoint, Some((2, 1)), "the checkpoint of the first three");
     let block = BLOCK as u64;
-    let key = bucket_cell::layout::checkpoint(CELL, 2, 1);
+    let key = bucket_cell::testing::paths().checkpoint(CELL, 2, 1);
     let checkpoint = bucket_cell::bucket::get(&*cell.bucket, &key).await.unwrap().unwrap();
-    let lengths = bucket_cell::checkpoint::decode(&checkpoint.bytes).unwrap().lengths;
+    let lengths = bucket_cell::checkpoint::decode(&checkpoint.bytes, bucket_cell::testing::paths())
+        .unwrap()
+        .lengths;
     let named = [
         (std::sync::Arc::from(segment_key(0)), 8 * block),
         (std::sync::Arc::from(segment_key(2)), block),
@@ -295,7 +299,13 @@ async fn rounds_relocate_out_of_sparse_segments_no_kept_state_reads() {
     cell.uploader.uploaded(cell.cell.last_commit().unwrap()).await.unwrap();
     for sequence in [6, 7] {
         let key = cell.in_bucket(sequence).expect("in the bucket");
-        assert!(key != segment_key(0) && key.starts_with(&bucket_cell::layout::segments(CELL)));
+        assert!(
+            key != segment_key(0)
+                && matches!(
+                    bucket_cell::layout::kind(&key),
+                    bucket_cell::layout::Kind::Segment { .. }
+                )
+        );
         assert_eq!(cell.read_in_bucket(sequence).await, [sequence as u8; BLOCK]);
     }
     let cell = cell.reopen(options).await;
@@ -1072,7 +1082,10 @@ impl object_store::ObjectStore for GatedSegments {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            if location.as_ref().contains("/segments/") {
+            if matches!(
+                bucket_cell::layout::kind(location.as_ref()),
+                bucket_cell::layout::Kind::Segment { .. }
+            ) {
                 self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let gate = self.gates.lock().unwrap().pop_front();
                 if let Some(gate) = gate {
@@ -1433,8 +1446,8 @@ async fn adv_clean_close_skips_checkpoint_for_in_flight_named_version_after_peri
     struct GateSegments {
         inner: Arc<object_store::memory::InMemory>,
         enabled: Arc<AtomicBool>,
-        seg_a_suffix: String,
-        seg_b_suffix: String,
+        seg_a: u64,
+        seg_b: u64,
         seg_b_started: Arc<tokio::sync::Notify>,
         release_a: Arc<tokio::sync::Notify>,
         release_b: Arc<tokio::sync::Notify>,
@@ -1462,16 +1475,25 @@ async fn adv_clean_close_skips_checkpoint_for_in_flight_named_version_after_peri
             Box::pin(async move {
                 let key = location.as_ref().to_owned();
                 let enabled = self.enabled.load(Ordering::SeqCst);
-                if enabled && key.contains("/segments/") {
-                    if key.ends_with(&self.seg_a_suffix) {
+                // A segment's number, of either layout's keys (doc-33, Keys).
+                if enabled
+                    && let bucket_cell::layout::Kind::Segment { segment, .. } =
+                        bucket_cell::layout::kind(&key)
+                {
+                    if segment == self.seg_a {
                         self.release_a.notified().await;
-                    } else if key.ends_with(&self.seg_b_suffix) {
+                    } else if segment == self.seg_b {
                         self.seg_b_started.notify_one();
                         self.release_b.notified().await;
                     }
                 }
                 let res = self.inner.put_opts(location, payload, opts).await;
-                if enabled && key.contains("/checkpoints/") {
+                if enabled
+                    && matches!(
+                        bucket_cell::layout::kind(&key),
+                        bucket_cell::layout::Kind::Checkpoint { .. }
+                    )
+                {
                     self.cp_put_done.notify_one();
                 }
                 res
@@ -1563,8 +1585,8 @@ async fn adv_clean_close_skips_checkpoint_for_in_flight_named_version_after_peri
     let store = Arc::new(GateSegments {
         inner: inner.clone(),
         enabled: enabled.clone(),
-        seg_a_suffix: format!(".{}", base32_id::Padded(1)),
-        seg_b_suffix: format!(".{}", base32_id::Padded(3)),
+        seg_a: 1,
+        seg_b: 3,
         seg_b_started: seg_b_started.clone(),
         release_a: release_a.clone(),
         release_b: release_b.clone(),
@@ -1697,8 +1719,10 @@ async fn adv_clean_close_skips_checkpoint_when_periodic_checkpoint_failed_for_na
             Self: 'async_trait,
         {
             Box::pin(async move {
-                if location.as_ref().contains("/checkpoints/")
-                    && self.fail_active.load(Ordering::SeqCst)
+                if matches!(
+                    bucket_cell::layout::kind(location.as_ref()),
+                    bucket_cell::layout::Kind::Checkpoint { .. }
+                ) && self.fail_active.load(Ordering::SeqCst)
                 {
                     self.failed_notify.notify_one();
                     return Err(object_store::Error::PermissionDenied {

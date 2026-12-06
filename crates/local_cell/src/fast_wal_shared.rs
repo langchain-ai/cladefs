@@ -85,6 +85,9 @@ pub trait SharedLargeUploader: Send + Sync + 'static {
         &self,
         uploads: Vec<(String, u64, bucket_cell::writer::Body)>,
     ) -> BoxFuture<'static, Result<(), Failure>>;
+
+    /// cladefs: the keys of its cell's epochs (doc-33, Keys), its large extents' among them.
+    fn paths(&self) -> layout::Paths;
 }
 
 impl<C: Bucket> SharedLargeUploader for Writer<C> {
@@ -95,6 +98,10 @@ impl<C: Bucket> SharedLargeUploader for Writer<C> {
         // Note: callers wrap `Arc<Writer<C>>`; see impl below.
         let _ = uploads;
         async { Ok(()) }.boxed()
+    }
+
+    fn paths(&self) -> layout::Paths {
+        Writer::paths(self)
     }
 }
 
@@ -108,6 +115,10 @@ impl<C: Bucket> SharedLargeUploader for WriterLargeUploader<C> {
     ) -> BoxFuture<'static, Result<(), Failure>> {
         let writer = self.0.clone();
         async move { put_large(&writer, uploads).await }.boxed()
+    }
+
+    fn paths(&self) -> layout::Paths {
+        self.0.paths()
     }
 }
 
@@ -1165,7 +1176,7 @@ impl SharedFastWalDriver {
                 let mut uploads = Vec::new();
                 for commit in &mut cb.commits {
                     for large in &mut commit.large_extents {
-                        let key = layout::extent(
+                        let key = cb.large_uploader.paths().extent(
                             cb.cell,
                             cb.wal_epoch,
                             large.bucket_segment,

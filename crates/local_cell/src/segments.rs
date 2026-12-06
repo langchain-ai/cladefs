@@ -1676,7 +1676,7 @@ impl<F: File> Unframed<F> {
         // several at once: synced by path so a segment naming many large extents never holds
         // unbounded open FDs at once (board 12887).
         let mut own = Syncs::default();
-        for (extent, _) in self.footer.own() {
+        for extent in self.footer.own_extents() {
             own.own_file(extent_path(extent), std::sync::Weak::new());
             own.dir(cell_dir(EXTENTS, self.number.cell));
         }

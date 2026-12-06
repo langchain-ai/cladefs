@@ -127,6 +127,8 @@ use bucket_cell::gc_metrics::{self, Shared, SweepReport};
 use bucket_cell::layout;
 use bucket_cell::layout::CellId;
 use bucket_cell::layout::Head;
+#[allow(unused_imports)]
+use bucket_cell::layout::Keys as _;
 use bucket_cell::object_bucket::{Request, RoutedBucket, probe};
 use bucket_cell::passed::{self, Sum, Usage};
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};
@@ -416,7 +418,7 @@ async fn say_cells(
         if held.contains(&cell) || foreign_bucket(own_num, cell).is_some() {
             continue;
         }
-        let found = bucket_cell::head::live(bucket, cell).await;
+        let found = bucket_cell::head::live_record(bucket, cell).await;
         if let Some(record) = found.map_err(|err| format!("cell {cell}: {err}"))? {
             write!(out, "{}", listed(cell, &record)).map_err(|err| err.to_string())?;
         }
@@ -2125,12 +2127,12 @@ allowed_buckets = ["memory:///gc-fast-az2", "memory:///gc-fast-az1"]
             let cell = CellId { tenant: 1, id: 144620 };
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             lifecycle::delete(&*cold, cell, 2, 1).await.unwrap();
-            let wal_key = layout::wal(cell, 1, 0);
+            let wal_key = bucket_cell::testing::paths().wal(cell, 1, 0);
             fast.put(&wal_key, vec![0xAA; 72].into(), bucket::PutMode::Create).await.unwrap();
 
             // Zombie WAL object whose cold cell already has no head.
             let gone = CellId { tenant: 1, id: 144621 };
-            let zombie_key = layout::wal(gone, 1, 0);
+            let zombie_key = bucket_cell::testing::paths().wal(gone, 1, 0);
             fast.put(&zombie_key, vec![0xBB; 48].into(), bucket::PutMode::Create).await.unwrap();
 
             let fast_buckets = vec![("memory:///gc-fast-az1".to_owned(), fast.clone())];

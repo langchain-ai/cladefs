@@ -936,6 +936,8 @@ impl<B: Bucket> Bucket for Counted<B> {
 mod tests {
     use super::*;
     use crate::batch::{Commit, SegmentBuilder};
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::{self, CellId};
     use crate::object_bucket::ObjectBucket;
     use crate::testing::{Direct, Fault, SimBucket};
@@ -972,7 +974,7 @@ mod tests {
             for commit in commits {
                 let framed = SegmentBuilder::from(commit)
                     .close(&mut writer.chain())
-                    .frame(writer.keys().encrypting());
+                    .frame_as(writer.keys().encrypting(), writer.framing());
                 let segment = writer.add_segment(framed).unwrap();
                 writer.upload(segment).await.unwrap();
                 writer.acknowledge().await.unwrap();
@@ -1467,7 +1469,7 @@ mod tests {
                     };
                     let framed = SegmentBuilder::from(commit)
                         .close(&mut writer.chain())
-                        .frame(writer.keys().encrypting());
+                        .frame_as(writer.keys().encrypting(), writer.framing());
                     let segment = writer.add_segment(framed).unwrap();
                     writer.upload(segment).await.unwrap();
                     writer.acknowledge().await.unwrap();
@@ -1735,7 +1737,6 @@ mod tests {
     fn fast_wal_passes_pace_and_count_requests_and_stop_between_orphans() {
         use crate::any_bucket::AnyBucket;
         use crate::bucket::{self, PutMode};
-        use crate::layout;
         use object_store::memory::InMemory;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1746,7 +1747,7 @@ mod tests {
         let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         let fast_inner = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         let dead = CellId { tenant: 1, id: 500 };
-        let wal_key = layout::wal(dead, 1, 0);
+        let wal_key = crate::testing::paths().wal(dead, 1, 0);
 
         runtime.block_on(async {
             crate::lifecycle::create(&*cold, dead, 1).await.unwrap();
@@ -1801,8 +1802,8 @@ mod tests {
         // bucket scan before visiting subsequent orphan cells.
         let orphan1 = CellId { tenant: 1, id: 601 };
         let orphan2 = CellId { tenant: 1, id: 602 };
-        let wal1 = layout::wal(orphan1, 1, 0);
-        let wal2 = layout::wal(orphan2, 1, 0);
+        let wal1 = crate::testing::paths().wal(orphan1, 1, 0);
+        let wal2 = crate::testing::paths().wal(orphan2, 1, 0);
         let cold2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         let fast2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         runtime.block_on(async {
@@ -1902,7 +1903,7 @@ mod tests {
         let fast3_inner = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
         runtime.block_on(async {
             for id in 701..=704u64 {
-                let key = layout::wal(CellId { tenant: 1, id }, 1, 0);
+                let key = crate::testing::paths().wal(CellId { tenant: 1, id }, 1, 0);
                 fast3_inner.put(&key, vec![0xEE; 32].into(), PutMode::Create).await.unwrap();
             }
         });

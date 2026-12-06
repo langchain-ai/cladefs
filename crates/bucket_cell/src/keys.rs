@@ -2589,6 +2589,8 @@ impl std::fmt::Display for Scope {
 mod tests {
     use super::*;
     use crate::cell;
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::{Origin, TEST_CELL, test_cell};
     use crate::record::Made;
     use crate::testing::{Direct, SimBucket};
@@ -2647,7 +2649,7 @@ mod tests {
         assert!(!Ring::keyless().of(7).encrypted());
         assert_eq!(ring.encrypting().1, one);
         assert!(ring.encrypts() && !Ring::keyless().encrypts());
-        assert!(of_key(&ring, &layout::segment(test_cell(8), 3, 1)).encrypted());
+        assert!(of_key(&ring, &crate::testing::paths().segment(test_cell(8), 3, 1)).encrypted());
         assert!(of_key(&ring, &layout::head(TEST_CELL)).encrypted());
 
         let host = HostRing::new();
@@ -2675,9 +2677,14 @@ mod tests {
         let state = crate::State::new(test_cell(8));
         let forged = crate::checkpoint::encode(&state, (&Secret::random(), made_up));
         let ring = Ring::encrypting_for_tests(7, 1, Secret::random(), []);
-        let read = crate::checkpoint::decode_under(&forged, &ring.of(8));
+        let read = crate::checkpoint::decode_under(&forged, &ring.of(8), crate::testing::paths());
         assert!(matches!(read, Err(crate::Error::NoKey(key)) if key == made_up), "{read:?}");
-        let marked = crate::checkpoint::decode_under(&forged, &Ring::keyless().of(8)).unwrap();
+        let marked = crate::checkpoint::decode_under(
+            &forged,
+            &Ring::keyless().of(8),
+            crate::testing::paths(),
+        )
+        .unwrap();
         assert_eq!(marked.cell, test_cell(8));
     }
 

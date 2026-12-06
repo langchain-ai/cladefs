@@ -26,7 +26,7 @@
 
 use crate::bucket::{self, Bucket};
 use crate::keys::Ring;
-use crate::layout::{self, CellId, EpochState, Head, Joined, Kind, Record};
+use crate::layout::{self, CellId, EpochState, Head, Joined, Keys as _, Kind, Record};
 use crate::{Error, rules};
 
 /// How many times a trusted read waits out a take mid-way ([`trusted_waiting`]) before it gives
@@ -44,9 +44,76 @@ pub(crate) fn format_of(bytes: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(*format))
 }
 
-/// `cell`'s newest state, of any epoch, if it has one: a LIST of its states, a GET of the newest.
-pub async fn newest(bucket: &impl Bucket, cell: CellId) -> Result<Option<EpochState>, Error> {
-    newest_under(bucket, cell, &layout::states(cell)).await
+/// What [`newest`] found of a cell's states, read under the record it was given.
+#[derive(Debug)]
+pub enum Newest {
+    /// The newest state, if the cell has one.
+    Found(Option<EpochState>),
+    /// The record changed while its states were read: a take landed, and the record is read anew.
+    Taken,
+}
+
+/// `cell`'s newest state, of any epoch, if it has one, its `record` read first, at its object's
+/// `version`. cladefs: its epochs' paths listed, then each epoch's states from the newest epoch
+/// down, the first with any holding it: no order a listing gives is relied on (doc-33, Keys).
+///
+/// No listing is a snapshot (unordered, paged, its objects coming and going between pages), and an
+/// epoch read with none may write its first state just after, a pass then deleting the states of
+/// the epochs read after it (`states_fates`): what those hold is then none, or older than any state
+/// was (reviews 721, 728, 731, 734). A pass deletes a state only once a newer one stands, of a
+/// later epoch or a later one of its own (which a read of its epoch's states finds); and a state
+/// of an epoch past the record's stands only after a claim, a write of the record. So where an
+/// epoch above the one found showed none, every epoch above it through the record's (none before
+/// its first path) is read again by its key, oldest first, the newest found kept, no listing
+/// between; then the record again, by a GET: unchanged, no state past it was written, and what
+/// the pass found is the newest; changed, [`Newest::Taken`].
+pub async fn newest(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, &Record),
+) -> Result<Newest, Error> {
+    let epochs = crate::epochs::of(bucket, cell).await?;
+    failpoint!("states::epochs_listed");
+    let (mut found, skipped) = newest_down(bucket, cell, &epochs).await?;
+    if !skipped {
+        return Ok(Newest::Found(found));
+    }
+    // A deleted cell's record names no epoch: its last is the newest with a path.
+    let through = match record.deleted() {
+        true => epochs.last().copied().unwrap_or(0),
+        false => record.epoch,
+    };
+    let above = found.as_ref().map_or(0, |state| state.epoch.saturating_add(1));
+    for epoch in above.max(record.paths_from)..=through {
+        if let Some(state) = newest_of(bucket, cell, epoch).await? {
+            found = Some(state);
+        }
+    }
+    let again = bucket::get(bucket, &layout::head(cell)).await?;
+    if again.is_none_or(|again| again.meta.version != *version) {
+        return Ok(Newest::Taken);
+    }
+    Ok(Newest::Found(found))
+}
+
+/// `cell`'s newest state among `epochs`' ([`newest`]): each epoch's states read from the newest
+/// epoch down, the first holding any; and whether an epoch above it showed none.
+async fn newest_down(
+    bucket: &impl Bucket,
+    cell: CellId,
+    epochs: &[u64],
+) -> Result<(Option<EpochState>, bool), Error> {
+    let mut skipped = false;
+    for &epoch in epochs.iter().rev() {
+        match newest_of(bucket, cell, epoch).await? {
+            Some(state) => return Ok((Some(state), skipped)),
+            None => {
+                skipped = true;
+                failpoint!("states::epoch_read");
+            }
+        }
+    }
+    Ok((None, skipped))
 }
 
 /// The newest state of `cell`'s writer of `epoch`, if it wrote one.
@@ -166,7 +233,9 @@ pub(crate) async fn trusted_after(
     (version, record): (&bucket::Version, Record),
 ) -> Result<Option<Head>, Error> {
     failpoint!("states::record_read");
-    let state = newest(bucket, cell).await?;
+    let Newest::Found(state) = newest(bucket, cell, (version, &record)).await? else {
+        return Ok(None);
+    };
     let reread = rules().collector_reread;
     if reread {
         let again = bucket::get(bucket, &layout::head(cell)).await?;
@@ -214,7 +283,7 @@ pub async fn trusted_waiting(bucket: &impl Bucket, cell: CellId) -> Result<Optio
 /// cell's, though none is acknowledged.
 async fn past_state_end(bucket: &impl Bucket, cell: CellId, head: Head) -> Result<Head, Error> {
     let Some(opened) = head.opened_epoch() else { return Ok(head) };
-    let listed = bucket::list(bucket, &layout::segments(cell)).await?;
+    let listed = bucket::list(bucket, &head.paths.segments(cell, opened)).await?;
     let landed: std::collections::BTreeSet<u64> = (listed.iter())
         .filter_map(|meta| match layout::kind(&meta.key) {
             Kind::Segment { cell: of, segment, epoch } if of == cell && epoch == opened => {
@@ -287,7 +356,7 @@ pub async fn walked(
         return Ok(head);
     }
     let Some(from) = head.opened_epoch() else { return Ok(head) };
-    let (end, cuts) = walk(bucket, cell, (from, head.end), keys).await?;
+    let (end, cuts) = walk(bucket, cell, (from, head.end), head.paths, keys).await?;
     let kept: Vec<_> = (cuts.iter())
         .filter(|(_, cut)| !head.dropped.contains(&cut.id))
         .map(|(at, cut)| (*at, cut))
@@ -301,18 +370,37 @@ pub async fn walked(
 /// F's newest state, read now, walked past its end ([`walked`]). F is the newest epoch with a
 /// state; else that of the 38 head the claim converted, with no walk; else the epoch the cell's
 /// first claim opened, from its first segment. [`Error::Fenced`] if a state of an epoch past the
-/// claim's stands: another's take since, whose taker opened with it (board 16361).
+/// claim's stands, or the record names another taking: another's take since, whose taker opened
+/// with it (board 16361). The record written meanwhile but its taking the claim's, the states are
+/// read again under it.
 pub async fn freeze(
     bucket: &impl Bucket,
     cell: CellId,
-    claimed: &Head,
+    claimed: &crate::head::Held,
     keys: &Ring,
 ) -> Result<Head, Error> {
-    let newest = newest(bucket, cell).await?;
-    let Joined::Head(base) = Head::joined(cell, Record::of(claimed), newest)? else {
-        return Err(Error::Fenced);
-    };
-    walked(bucket, cell, base, keys).await
+    let taking = |record: &Record| (record.epoch, record.holder);
+    let (mut version, mut record) = (claimed.version().clone(), Record::of(&claimed.head));
+    for _ in 0..RELISTS {
+        let newest = match newest(bucket, cell, (&version, &record)).await? {
+            Newest::Found(newest) => newest,
+            Newest::Taken => {
+                let object = bucket::get(bucket, &layout::head(cell)).await?;
+                let Some(object) = object else { return Err(Error::Fenced) };
+                let now = Record::decode(cell, &object.bytes)?;
+                if taking(&now) != taking(&record) {
+                    return Err(Error::Fenced);
+                }
+                (version, record) = (object.meta.version, now);
+                continue;
+            }
+        };
+        let Joined::Head(base) = Head::joined(cell, record, newest)? else {
+            return Err(Error::Fenced);
+        };
+        return walked(bucket, cell, base, keys).await;
+    }
+    Err(Error::Raced)
 }
 
 /// The end of `cell`'s segments of `epoch` from `start` on, and the versions those cut: walked by
@@ -323,12 +411,13 @@ async fn walk(
     bucket: &impl Bucket,
     cell: CellId,
     (epoch, start): (u64, u64),
+    paths: layout::Paths,
     keys: &Ring,
 ) -> Result<(u64, Vec<(u64, layout::NewVersion)>), Error> {
     if rules().contiguous_prefix {
-        return walk_contiguous(bucket, cell, (epoch, start), keys).await;
+        return walk_contiguous(bucket, cell, (epoch, start), paths, keys).await;
     }
-    let listed = bucket::list(bucket, &layout::segments(cell)).await?;
+    let listed = bucket::list(bucket, &paths.segments(cell, epoch)).await?;
     let last = (listed.iter())
         .filter_map(|meta| match layout::kind(&meta.key) {
             Kind::Segment { cell: of, segment, epoch: by }
@@ -353,6 +442,7 @@ async fn walk_contiguous(
     bucket: &impl Bucket,
     cell: CellId,
     (epoch, start): (u64, u64),
+    paths: layout::Paths,
     keys: &Ring,
 ) -> Result<(u64, Vec<(u64, layout::NewVersion)>), Error> {
     use futures::StreamExt as _;
@@ -361,7 +451,7 @@ async fn walk_contiguous(
     loop {
         let to = segment.saturating_add(WALK_AT_ONCE);
         let footers: Vec<_> = futures::stream::iter(segment..to)
-            .map(|at| crate::recovery::segment_footer((bucket, keys), cell, at, epoch))
+            .map(|at| crate::recovery::segment_footer((bucket, keys), cell, (at, epoch), paths))
             .buffered(usize::try_from(WALK_AT_ONCE).unwrap_or(1))
             .collect()
             .await;

@@ -1420,12 +1420,14 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     let cell3 = bucket_cell::layout::CellId { tenant: made3.tenant, id: made3.cell };
     // Epoch 1 (from `create_cell`) was empty and fenced by epoch 2 with the 36-byte `CFTF`
     // tombstone; epoch 2's segment 0 must already contain the committed record before returning.
-    let wal_ep1 = fast_wal_dir.join(bucket_cell::layout::wal(cell3, 1, 0));
+    // A cell made at the bucket's current gate, every epoch's keys under its own path (doc-33).
+    let paths = bucket_cell::layout::Paths::NEW;
+    let wal_ep1 = fast_wal_dir.join(bucket_cell::layout::Keys::wal(paths, cell3, 1, 0));
     assert_eq!(
         std::fs::metadata(&wal_ep1).unwrap().len(),
         local_cell::fast_wal::TOMBSTONE_LEN as u64
     );
-    let wal_ep2 = fast_wal_dir.join(bucket_cell::layout::wal(cell3, 2, 0));
+    let wal_ep2 = fast_wal_dir.join(bucket_cell::layout::Keys::wal(paths, cell3, 2, 0));
     let wal_len = std::fs::metadata(&wal_ep2)
         .expect("FSYNC_LEVEL_FAST_WAL must append to fast WAL before returning")
         .len();

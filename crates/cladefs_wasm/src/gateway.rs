@@ -14,7 +14,7 @@ use crate::kms::{KmsBridge, resolve_ring};
 use base32_id::Short;
 use bucket_cell::bucket::{self, Bucket, BucketFuture, Created};
 use bucket_cell::checkpoint;
-use bucket_cell::layout::{self, CellId, Head};
+use bucket_cell::layout::{self, CellId, Head, Keys as _};
 use bucket_cell::object;
 use bucket_cell::record::Made;
 use bucket_cell::{Error, gates, head, identity, keys, recovery, states};
@@ -501,7 +501,8 @@ pub async fn inspect_authenticated_checkpoint_scope<B: Bucket + 'static>(
 
     let kms = GatewayBucketKms::new(Arc::clone(&bucket), master_keys);
     let ring = resolve_ring(&*bucket, &kms, target_cell, &target_head, false).await?;
-    let state = checkpoint::decode_under(checkpoint_bytes, &ring.of(target_cell.id))?;
+    let state =
+        checkpoint::decode_under(checkpoint_bytes, &ring.of(target_cell.id), target_head.paths)?;
     if state.through != Some(expected_at) {
         return Err(Error::Corrupt(format!(
             "checkpoint through {:?} does not match expected cut {expected_at}",
@@ -974,9 +975,10 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
 
     // Authenticate any already-present checkpoint instead of trusting HEAD existence (review 522
     // #3355).
-    let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
+    let ckpt_key = parent_head.paths.checkpoint(parent, ver.at, ver.epoch);
     if let Some(existing) = bucket::get(&*bucket, &ckpt_key).await? {
-        let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+        let decoded =
+            checkpoint::decode_under(&existing.bytes, &ring.of(parent.id), parent_head.paths)?;
         if decoded.through != Some(ver.at) {
             return Err(Error::Corrupt(format!(
                 "existing checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -1041,7 +1043,8 @@ pub async fn materialize_shared_checkpoint<B: Bucket + 'static>(
             epoch: ver.epoch,
         }),
         Created::Exists(existing) => {
-            let decoded = checkpoint::decode_under(&existing.bytes, &ring.of(parent.id))?;
+            let decoded =
+                checkpoint::decode_under(&existing.bytes, &ring.of(parent.id), parent_head.paths)?;
             if decoded.through != Some(ver.at) {
                 return Err(Error::Corrupt(format!(
                     "existing checkpoint {ckpt_key} has mismatched through {:?}",

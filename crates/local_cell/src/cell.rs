@@ -42,6 +42,7 @@ use base32_id::Short;
 use bucket_cell::cache::Cache;
 use bucket_cell::cell::Kind;
 use bucket_cell::keys::Ring;
+use bucket_cell::layout::Keys as _;
 use bucket_cell::recovery::{Places, Seal};
 use bucket_cell::trace;
 use bucket_cell::wal::{Rebased, Wal};
@@ -222,6 +223,10 @@ type Opened<D> = Option<(Claim<D>, Arc<TakenDir<D>>)>;
 pub struct LocalCell<D: Dir> {
     /// Its directory, which its framings share.
     dir: Arc<D>,
+    /// cladefs: the keys its cell's epochs have in the bucket (doc-33, Keys), its writer's
+    /// taking's: what its segments and extents stored on their own upload and are acknowledged
+    /// at. Format 38's flat for an ephemeral cell's local keys, which are never the bucket's.
+    paths: bucket_cell::layout::Paths,
     block_size: u32,
     cell: CellId,
     /// cladefs: its cell's kind, if its description names one (TASK-364, doc-20).
@@ -1414,7 +1419,7 @@ impl<D: Dir> Recovering<D> {
 
     /// Removes the files at `paths`, and those of the extents stored on their own `footer` names.
     fn remove_files(&self, paths: impl IntoIterator<Item = String>, footer: &Footer) {
-        let own = footer.own().map(|(extent, _)| extent_path(extent));
+        let own = footer.own_extents().map(extent_path);
         for path in paths.into_iter().chain(own) {
             if let Err(err) = self.dir.remove(&path)
                 && !not_found(&err)
@@ -1437,6 +1442,10 @@ impl<D: Dir> Recovering<D> {
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
+        // cladefs: the keys its writer's taking gives its epochs (doc-33, Keys); a version's cell,
+        // taken by none, holds no segment of its own to key.
+        let paths =
+            found.as_ref().map_or(bucket_cell::layout::Paths::FLAT, |found| found.head.paths);
         // cladefs: the segments its recovery closed again framed, first, under its keys, as nothing
         // before them is (TASK-411.9).
         recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
@@ -1477,10 +1486,11 @@ impl<D: Dir> Recovering<D> {
         let mut leaving = Vec::new();
         for (footer, number) in landed {
             let segment = SegmentId { cell: cell.id, number };
-            let key = bucket_cell::layout::segment(cell, footer.segment, footer.epoch);
+            let key = paths.segment(cell, footer.segment, footer.epoch);
             leaving.push((segment_path(segment), Some(key)));
             leaving.extend(
-                footer.own().map(|(extent, at)| (extent_path(extent), Some(at.key.to_string()))),
+                (footer.own(paths))
+                    .map(|(extent, at)| (extent_path(extent), Some(at.key.to_string()))),
             );
         }
         leave(&*dir, cache.as_deref(), leaving);
@@ -1493,10 +1503,10 @@ impl<D: Dir> Recovering<D> {
         });
         let mut named_own = BTreeSet::new();
         for (footer, number) in wal.segments() {
-            let key = bucket_cell::layout::segment(cell, footer.segment, footer.epoch);
+            let key = paths.segment(cell, footer.segment, footer.epoch);
             replay.extents.segments.insert(key, SegmentId { cell: cell.id, number: *number });
-            replay.apply_contents(footer.segment, footer.epoch, &footer.contents);
-            named_own.extend(footer.own().map(|(extent, _)| extent));
+            replay.apply_contents(footer.segment, footer.epoch, &footer.contents, paths);
+            named_own.extend(footer.own_extents());
         }
         // cladefs: a log ends with no commit unended (`wal::recover`, TASK-92.41).
         ensure!(replay.begun.is_none(), "cell {cell}'s log ends inside a commit");
@@ -1607,6 +1617,7 @@ impl<D: Dir> Recovering<D> {
             ephemeral: None,
             checkpoint_bytes: 0,
             bucket_storage,
+            paths,
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -1642,6 +1653,8 @@ struct Assembled<D: Dir> {
     ephemeral: Option<ephemeral::Ephemeral>,
     checkpoint_bytes: u64,
     bucket_storage: Option<u32>,
+    /// cladefs: its cell's paths ([`LocalCell::paths`]).
+    paths: bucket_cell::layout::Paths,
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -1680,6 +1693,7 @@ impl<D: Dir> LocalCell<D> {
             ephemeral,
             checkpoint_bytes,
             bucket_storage,
+            paths,
         } = assembled;
         // cladefs: its footprint reserves for its own work as it frames and seals: in place, if it
         // is ephemeral (doc-22, board 14868), plus its local checkpoint rewrite (board 14993).
@@ -1714,6 +1728,7 @@ impl<D: Dir> LocalCell<D> {
         let snapshot = Arc::new(StateSnapshot::new(queue.bytes() + segments.open_bytes(), epoch));
         LocalCell {
             dir,
+            paths,
             block_size,
             cell,
             bucket,
@@ -4394,7 +4409,7 @@ impl<D: Dir> LocalCell<D> {
     /// stored on their own its footer names.
     fn enqueue(&self, state: &mut State<D::File>, unframed: &Unframed<D::File>) {
         #[cfg(any(test, feature = "audit"))]
-        state.closed(&unframed.footer);
+        state.closed(&unframed.footer, self.paths);
         let own: u64 = unframed.footer.contents.own.iter().map(|(_, len)| len).sum();
         let bytes = unframed.len() + own;
         state.wal.push(unframed.number().number, unframed.footer.clone(), bytes);
@@ -4914,7 +4929,7 @@ impl<D: Dir> LocalCell<D> {
                     let segment = SegmentId { cell: self.cell.id, number };
                     let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
                     let mut own = Vec::with_capacity(footer.contents.own.len());
-                    for (extent, location) in footer.own() {
+                    for (extent, location) in footer.own(self.paths) {
                         let path = extent_path(extent);
                         let size = match state.own_files.size(extent) {
                             Some(size) => size,
@@ -5036,7 +5051,7 @@ impl<D: Dir> LocalCell<D> {
                     let segment = SegmentId { cell: self.cell.id, number };
                     let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
                     let mut own = Vec::with_capacity(footer.contents.own.len());
-                    for (extent, location) in footer.own() {
+                    for (extent, location) in footer.own(self.paths) {
                         let path = extent_path(extent);
                         let size = match state.own_files.size(extent) {
                             Some(size) => size,
@@ -5206,9 +5221,8 @@ impl<D: Dir> LocalCell<D> {
                     }
                     for queued in whole {
                         let footer = &queued.footer;
-                        let key =
-                            bucket_cell::layout::segment(self.cell, footer.segment, footer.epoch);
-                        let own: Vec<_> = footer.own().collect();
+                        let key = self.paths.segment(self.cell, footer.segment, footer.epoch);
+                        let own: Vec<_> = footer.own(self.paths).collect();
                         let segment = SegmentId { cell: self.cell.id, number: queued.number };
                         let at = (key.as_str(), !queued.restamped);
                         leaving.extend(state.acknowledge(segment, at, &own, queued.data_len()));

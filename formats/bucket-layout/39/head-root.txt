@@ -60,4 +60,6 @@ Record {
         1,
     ),
     legacy: None,
+    paths_from: 1,
+    origin_paths_from: None,
 }

@@ -612,7 +612,7 @@ mod wasm_api {
     pub async fn live_cell(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
-        let record = head::live(&bucket, cell).await.map_err(err_to_js)?;
+        let record = head::live_record(&bucket, cell).await.map_err(err_to_js)?;
         let (live, origin_parent, origin_at) = match record {
             Some(head) => match head.origin() {
                 Some(o) => (true, Some(o.parent.to_string()), Some(Short(o.at).to_string())),

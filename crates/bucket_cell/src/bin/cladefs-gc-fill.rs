@@ -420,7 +420,7 @@ async fn write(
             None => batch.close(&mut writer.chain()),
         };
         let segment = writer
-            .add_segment(closed.frame_as(writer.keys().encrypting(), writer.bucket_format()))
+            .add_segment(closed.frame_as(writer.keys().encrypting(), writer.framing()))
             .map_err(failed)?;
         writer.upload(segment).await.map_err(failed)?;
         writer.acknowledge().await.map_err(failed)?;

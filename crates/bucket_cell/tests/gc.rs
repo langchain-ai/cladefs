@@ -6,6 +6,7 @@
 //! (TASK-411.28) by writers holding the bucket KMS over the tests' master key ([`host_kms`]), and
 //! the program given no key: it collects by metadata alone (doc-27).
 
+use bucket_cell::layout::{Keys as _, Paths};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ fn write_and_free(url: &str, cell: bucket_cell::layout::CellId) {
         for commit in [written, freed] {
             let framed = SegmentBuilder::from(commit)
                 .close(&mut writer.chain())
-                .frame(writer.keys().encrypting());
+                .frame_as(writer.keys().encrypting(), writer.framing());
             let segment = writer.add_segment(framed).unwrap();
             writer.upload(segment).await.unwrap();
             writer.acknowledge().await.unwrap();
@@ -210,10 +211,9 @@ fn collects_a_file_bucket() {
     futures::executor::block_on(lifecycle::create(&bucket, test_cell(1), 0)).unwrap();
     write_and_free(&url, test_cell(1));
     // The two segments a pass deletes, and their bytes.
-    let at = "tenants/0000000000001/cells/0000000000001";
-    let doomed = [0, 1].map(|segment| {
-        format!("{at}/segments/0000000000001.{segment}", segment = base32_id::Padded(segment))
-    });
+    let paths = bucket_cell::layout::Paths::NEW;
+    let doomed =
+        [0, 1].map(|segment| bucket_cell::layout::Keys::segment(paths, test_cell(1), segment, 1));
     let bytes: u64 = futures::executor::block_on(async {
         use bucket_cell::Bucket as _;
         let listed = ObjectBucket::from_url(&url).unwrap().list("").await.unwrap();
@@ -244,16 +244,19 @@ fn collects_a_file_bucket() {
             .collect::<Vec<_>>()
     });
     let left: Vec<&str> = left.iter().map(String::as_str).collect();
-    let at = "tenants/0000000000001/cells/0000000000001";
     // Its head, which keeps its KEK, and its state, which names its checkpoint (TASK-407; layout
     // 39, doc-33); and its tenant's KEK object, the bucket KMS's (TASK-411.28).
     let cell = bucket_cell::layout::CellId { tenant: 1, id: 1 };
-    let kept: Vec<String> = vec![
-        format!("{at}/checkpoints/0000000000001.0000000000001"),
+    // A cell made at the bucket's current gate: its epoch's objects under its own path (doc-33,
+    // Keys), listed in their keys' order.
+    let checkpoint = bucket_cell::layout::Keys::checkpoint(Paths::NEW, cell, 1, 1);
+    let mut kept: Vec<String> = vec![
+        checkpoint,
         bucket_cell::layout::head(cell),
         bucket_cell::layout::state(cell, 1, 0),
         "tenants/0000000000001/kek".to_owned(),
     ];
+    kept.sort();
     assert_eq!(left, kept);
     let out = gc(&[&url, "--cells"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "1/1\n");
@@ -289,13 +292,10 @@ fn dry_runs_delete_nothing() {
     };
     let before = files();
     let out = gc(&[&url, "--dry-run"]);
-    let cell = "0000000000001";
-    let segment = |number: u64| {
-        format!(
-            "tenants/{cell}/cells/{cell}/segments/0000000000001.{number}",
-            number = base32_id::Padded(number)
-        )
-    };
+    // A cell made at the bucket's current gate: its epochs' objects under their own paths
+    // (doc-33, Keys).
+    let paths = bucket_cell::layout::Paths::NEW;
+    let segment = |number: u64| bucket_cell::layout::Keys::segment(paths, test_cell(1), number, 1);
     let (holding, freeing) = (segment(0), segment(1));
     let listed = String::from_utf8_lossy(&out.stdout).into_owned();
     let sizes: Vec<&str> = listed.lines().map(|line| line.split(' ').nth(2).unwrap()).collect();
@@ -333,13 +333,14 @@ fn dry_runs_delete_nothing() {
         .filter(|name| !name.starts_with(bucket_cell::local::LOCK))
         .collect();
     let cell = bucket_cell::layout::CellId { tenant: 1, id: 1 };
-    let kept: Vec<String> = vec![
-        format!("{at}/checkpoints/0000000000001.0000000000001"),
+    let mut kept: Vec<String> = vec![
+        bucket_cell::layout::Keys::checkpoint(Paths::NEW, cell, 1, 1),
         format!("{at}/gc/lease"),
         bucket_cell::layout::head(cell),
         bucket_cell::layout::state(cell, 1, 0),
         "tenants/0000000000001/kek".to_owned(),
     ];
+    kept.sort();
     assert_eq!(names, kept);
 }
 
@@ -911,7 +912,7 @@ fn bucket_b_commands_stay_on_b_and_collect_copies_locally() {
                 let cut = NewVersion { id: (idx + 1) as u64, keep_last: None };
                 let framed = SegmentBuilder::from(commit)
                     .cut(cut, &mut writer.chain())
-                    .frame(writer.keys().encrypting());
+                    .frame_as(writer.keys().encrypting(), writer.framing());
                 let seg = writer.add_segment(framed).unwrap();
                 writer.upload(seg).await.unwrap();
                 writer.acknowledge().await.unwrap();
@@ -1145,7 +1146,7 @@ fn collect_with_own_on_bucket_2_reads_shredded_tenants_from_root_bucket_1() {
             ..Commit::default()
         })
         .close(&mut writer.chain())
-        .frame(writer.keys().encrypting());
+        .frame_as(writer.keys().encrypting(), writer.framing());
         let seg = writer.add_segment(framed).unwrap();
         writer.upload(seg).await.unwrap();
         writer.acknowledge().await.unwrap();
@@ -1191,8 +1192,8 @@ fn fast_wal_cli_dry_run_and_sweep_reclaim_dead_wal_objects() {
     let fast = Arc::new(ObjectBucket::from_url(&fast_url).unwrap());
     let cell = test_cell(144630);
     let zombie_cell = test_cell(144631);
-    let wal_key = layout::wal(cell, 1, 0);
-    let zombie_key = layout::wal(zombie_cell, 1, 0);
+    let wal_key = bucket_cell::testing::paths().wal(cell, 1, 0);
+    let zombie_key = bucket_cell::testing::paths().wal(zombie_cell, 1, 0);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {

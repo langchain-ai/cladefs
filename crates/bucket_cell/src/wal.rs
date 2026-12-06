@@ -167,6 +167,8 @@ impl<T> Wal<T> {
 mod tests {
     use super::*;
     use crate::batch::{Commit, Data, SegmentBuilder, Unframed};
+    #[allow(unused_imports)]
+    use crate::layout::Keys as _;
     use crate::layout::test_cell;
     use crate::layout::{self, Contents, Continued};
     use crate::object_bucket::ObjectBucket;
@@ -219,7 +221,9 @@ mod tests {
         batch: impl Into<SegmentBuilder>,
     ) -> u64 {
         let Unframed { footer, data } = batch.into().close(&mut writer.chain());
-        let segment = writer.add_segment(data.frame(&footer, writer.keys().encrypting())).unwrap();
+        let segment = writer
+            .add_segment(data.frame_as(&footer, writer.keys().encrypting(), writer.framing()))
+            .unwrap();
         wal.push(footer, data);
         segment
     }
@@ -236,8 +240,9 @@ mod tests {
     async fn rebase(writer: &Writer<ObjectBucket>, wal: &mut Wal<Data>) -> Result<Vec<u64>, Error> {
         let Rebased { landed } = wal.rebase(writer.taken())?;
         for (footer, data) in wal.segments() {
-            let segment =
-                writer.add_segment(data.frame(footer, writer.keys().encrypting())).unwrap();
+            let segment = writer
+                .add_segment(data.frame_as(footer, writer.keys().encrypting(), writer.framing()))
+                .unwrap();
             land(writer, segment).await;
         }
         wal.acknowledge(writer.state().through.unwrap());
@@ -252,7 +257,7 @@ mod tests {
         let named = named.unwrap_or_default();
         let mut commits = Vec::new();
         for (segment, epoch) in named.segments(0) {
-            let key = layout::segment(test_cell(1), segment, epoch);
+            let key = named.paths.segment(test_cell(1), segment, epoch);
             let object = crate::bucket::get(&**bucket, &key).await.unwrap().unwrap();
             commits.extend(layout::Segment::footer(&object.bytes).unwrap().contents.commits);
         }
@@ -374,8 +379,9 @@ mod tests {
                     .unwrap_or(0) as usize;
                 let footer = first.chain().close(contents);
                 let data = Data::with_segment(vec![0; data_len]);
-                let segment =
-                    first.add_segment(data.frame(&footer, first.keys().encrypting())).unwrap();
+                let segment = first
+                    .add_segment(data.frame_as(&footer, first.keys().encrypting(), first.framing()))
+                    .unwrap();
                 wal.push(footer, data);
                 segment
             };
@@ -421,8 +427,9 @@ mod tests {
                     .unwrap_or(0) as usize;
                 let footer = first.chain().close(contents);
                 let data = Data::with_segment(vec![0; data_len]);
-                let segment =
-                    first.add_segment(data.frame(&footer, first.keys().encrypting())).unwrap();
+                let segment = first
+                    .add_segment(data.frame_as(&footer, first.keys().encrypting(), first.framing()))
+                    .unwrap();
                 wal.push(footer, data);
                 segment
             };
@@ -488,9 +495,12 @@ mod tests {
             let second = open(&bucket, 11).await;
             assert_eq!(wal.rebase(second.taken()).map(|rebased| rebased.landed.len()), Ok(0));
             let (footer, _) = wal.segments().next().unwrap();
-            let key = layout::extent(layout::TEST_CELL, second.epoch(), footer.segment, own);
+            let key = second.paths().extent(layout::TEST_CELL, second.epoch(), footer.segment, own);
             assert_eq!(
-                footer.own().map(|(_, location)| location.key.to_string()).collect::<Vec<_>>(),
+                footer
+                    .own(crate::testing::paths())
+                    .map(|(_, location)| location.key.to_string())
+                    .collect::<Vec<_>>(),
                 [key]
             );
             assert_eq!(footer.contents.next_sequence, second.chain().next_sequence());

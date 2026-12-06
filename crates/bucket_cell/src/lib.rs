@@ -83,6 +83,7 @@ pub mod clouds;
 pub mod collector;
 #[cfg(feature = "full")]
 pub mod direct;
+pub mod epochs;
 pub mod events;
 pub mod evidence;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]

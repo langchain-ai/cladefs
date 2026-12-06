@@ -725,11 +725,11 @@ async fn upload_continued_batch(
     let batch_bytes: u64 = batch.iter().map(|(_, b)| b.len() as u64).sum();
     let encrypting =
         writer.keys().try_encrypting().map_err(|err| format!("getting encrypting key: {err}"))?;
-    let bucket_format = writer.bucket_format();
+    let framing = writer.framing();
     let objects = {
         let mut chain = active.chain.lock().await;
         let unframed = SegmentBuilder::continued(active.commit_tag, batch, &mut chain);
-        unframed.frame_as(encrypting, bucket_format)
+        unframed.frame_as(encrypting, framing)
     };
     let segment =
         writer.add_segment(objects).map_err(|err| format!("staging pre-copy segment: {err}"))?;
@@ -918,7 +918,7 @@ async fn precopy_live_pass(
         .keys()
         .try_encrypting()
         .map_err(|err| bucket_err_status("getting encrypting key", err))?;
-    let bucket_format = staged.writer.bucket_format();
+    let framing = staged.writer.framing();
 
     for chunk in chunks {
         let est_bytes: u64 = chunk.iter().map(|(_, len)| *len).sum();
@@ -958,7 +958,7 @@ async fn precopy_live_pass(
         let batch_ids: Vec<ExtentId> = batch.iter().map(|(id, _)| *id).collect();
         let batch_bytes: u64 = batch.iter().map(|(_, b)| b.len() as u64).sum();
         let objects = SegmentBuilder::continued(staged.commit_tag, batch, &mut staged.chain)
-            .frame_as(&encrypting, bucket_format);
+            .frame_as(&encrypting, framing);
         let seg = staged
             .writer
             .add_segment(objects)
@@ -1068,7 +1068,7 @@ async fn finish_cutover(
                     .keys()
                     .try_encrypting()
                     .map_err(|err| bucket_err_status("getting encrypting key", err))?;
-                let bucket_format = writer.bucket_format();
+                let framing = writer.framing();
 
                 // Partition `remaining` into budget-bounded segment chunks. Every chunk except the
                 // last is an intermediate `Continued` segment; the last chunk (even if empty) ends
@@ -1111,7 +1111,7 @@ async fn finish_cutover(
                     let chunk_extents = extents.len() as u64;
                     let chunk_bytes: u64 = extents.iter().map(|(_, b)| b.len() as u64).sum();
                     let objects = SegmentBuilder::continued(commit_tag, extents, &mut chain)
-                        .frame_as(&encrypting, bucket_format);
+                        .frame_as(&encrypting, framing);
                     let seg = match writer.add_segment(objects) {
                         Ok(seg) => seg,
                         Err(err) => {
@@ -1181,7 +1181,7 @@ async fn finish_cutover(
                 };
                 let objects = SegmentBuilder::from(final_commit)
                     .close(&mut chain)
-                    .frame_as(encrypting, bucket_format);
+                    .frame_as(encrypting, framing);
                 let last_seg = match writer.add_segment(objects) {
                     Ok(seg) => seg,
                     Err(err) => {

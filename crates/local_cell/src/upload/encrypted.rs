@@ -1645,7 +1645,7 @@ async fn encrypted_cells_open_through_the_bucket_kms_on_two_hosts() {
     let cell_kek = first_kms.unwrap(TENANT, &kek.wrapped).await.unwrap();
     let objects = world.objects().await;
     let segments: Vec<_> =
-        objects.iter().filter(|(key, _)| key.starts_with(&layout::segments(cell))).collect();
+        objects.iter().filter(|(key, _)| matches!(layout::kind(key), layout::Kind::Segment { cell: of, .. } if of == cell)).collect();
     assert!(!segments.is_empty(), "no segment of {cell}");
     for (key, segment) in segments {
         // Noise: framed in place, its raw file's sectors, or in a copy, encrypted with AES-GCM.
@@ -1727,7 +1727,7 @@ async fn local_kms_encrypted_cells_open_through_aws_kms() {
     // Every segment of the cell encrypted, whatever its number and its writer's epoch (TASK-407).
     let objects = world.objects().await;
     let segments: Vec<_> =
-        objects.iter().filter(|(key, _)| key.starts_with(&layout::segments(cell))).collect();
+        objects.iter().filter(|(key, _)| matches!(layout::kind(key), layout::Kind::Segment { cell: of, .. } if of == cell)).collect();
     assert!(!segments.is_empty(), "no segment of {cell}");
     for (key, segment) in segments {
         assert_eq!(segment_key(key, segment), KeyId { cell: cell.id, generation: 1 });

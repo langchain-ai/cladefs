@@ -6249,7 +6249,8 @@ fn cells_whose_vm_went_open_again_while_their_uploads_wait() {
     client.commit(None).unwrap();
     wait_uploaded(&path).unwrap();
     // The next segment's upload, held: the bucket out of reach for what the cell has in flight.
-    let segments = format!("cells/{}", bucket_cell::layout::segments(cell_at(&path)));
+    // Its epochs' paths (doc-33, Keys): a cell made at the current gate's segments are under them.
+    let segments = format!("cells/{}", bucket_cell::layout::Paths::epochs(cell_at(&path)));
     gated.hold_next_write(&segments);
     write(&client, 2);
     client.commit_ordered(None).unwrap();

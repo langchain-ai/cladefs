@@ -20,7 +20,7 @@ use bucket_cell::checkpoint;
 use bucket_cell::evidence::Unit;
 use bucket_cell::head::{self, Given, Taking};
 use bucket_cell::keys::{self, FIRST, Kek, wrap_dek};
-use bucket_cell::layout::{self, CellId, Head, Origin};
+use bucket_cell::layout::{self, CellId, Head, Keys as _, Origin};
 use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
 use extent_keys::Secret;
@@ -443,6 +443,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         let Some(head_val) = head::get(&*bucket, cell).await.map_err(|e| anyhow!("{e}"))? else {
             return Err(anyhow!(Error::NoCell));
         };
+        let paths = head_val.paths;
         // Enforce native cell lifecycle visibility checks BEFORE unwrapping keys (review 514
         // #3287).
         if head_val.deleted() {
@@ -480,7 +481,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 // Peek the version checkpoint's signing DEK generation before unwrapping KEKs so
                 // foreign shared-version readers never request newer post-share KEKs after a
                 // parent KEK rotation (review 522 #3336).
-                let ckpt_key = layout::checkpoint(cell, ver.at, ver.epoch);
+                let ckpt_key = head_val.paths.checkpoint(cell, ver.at, ver.epoch);
                 let existing_ckpt =
                     bucket::get(&*bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
                 let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
@@ -492,8 +493,9 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                     .await
                     .map_err(|e| anyhow!("{e}"))?;
                 let state = if let Some(obj) = existing_ckpt {
-                    let decoded = checkpoint::decode_under(&obj.bytes, &ring.of(cell.id))
-                        .map_err(|e| anyhow!("{e}"))?;
+                    let decoded =
+                        checkpoint::decode_under(&obj.bytes, &ring.of(cell.id), head_val.paths)
+                            .map_err(|e| anyhow!("{e}"))?;
                     ensure!(
                         decoded.through == Some(ver.at),
                         "version checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -530,7 +532,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             cell,
             state,
             ring,
-            storage_version,
+            (storage_version, paths),
             evidence_origin,
         ));
         let holder_dev = DeviceHolder::new(DeviceRef(Arc::clone(&device)));
@@ -595,7 +597,7 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
         // Read any existing checkpoint first so we can cap KEK unwraps to the version's signing
         // DEK generation (review 522 #3336) AND authenticate `through == Some(ver.at)` instead of
         // trusting HEAD presence alone (review 522 #3355).
-        let ckpt_key = layout::checkpoint(parent, ver.at, ver.epoch);
+        let ckpt_key = parent_head.paths.checkpoint(parent, ver.at, ver.epoch);
         let existing_ckpt = bucket::get(&**bucket, &ckpt_key).await.map_err(|e| anyhow!("{e}"))?;
         let max_dek_gen = existing_ckpt.as_ref().and_then(|obj| {
             extent_frame::Frame::of(&obj.bytes).ok().map(|f| f.encryption.keyed().0.generation)
@@ -606,8 +608,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 .map_err(|e| anyhow!("{e}"))?;
 
         if let Some(existing) = existing_ckpt {
-            let decoded = checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
-                .map_err(|e| anyhow!("{e}"))?;
+            let decoded = checkpoint::decode_under(
+                &existing.bytes,
+                &parent_ring.of(parent.id),
+                parent_head.paths,
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             ensure!(
                 decoded.through == Some(ver.at),
                 "existing parent checkpoint {ckpt_key} has mismatched through {:?} (expected {})",
@@ -632,9 +638,12 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
             {
                 Created::Created(_) => {}
                 Created::Exists(existing) => {
-                    let decoded =
-                        checkpoint::decode_under(&existing.bytes, &parent_ring.of(parent.id))
-                            .map_err(|e| anyhow!("{e}"))?;
+                    let decoded = checkpoint::decode_under(
+                        &existing.bytes,
+                        &parent_ring.of(parent.id),
+                        parent_head.paths,
+                    )
+                    .map_err(|e| anyhow!("{e}"))?;
                     ensure!(
                         decoded.through == Some(ver.at),
                         "existing parent checkpoint {ckpt_key} has mismatched through {:?}",
