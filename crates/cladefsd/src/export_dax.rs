@@ -16,10 +16,11 @@ use block_device::{BlockDevice, Contents};
 use cladefs_core::cache::CachedExtent;
 use cladefs_core::dax::Source as _;
 use cladefs_core::{CellId, Errno, OpenCell, slabs};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::os::fd::AsRawFd as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -31,6 +32,32 @@ use unkernel_host::{
 use v8_wasm::{DaxOptions, Isolate, WasmMemory};
 
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
+/// Maximum bytes of shared slab arena pages pinned concurrently by one in-process export VM
+/// before older clean/dirty host pages are reclaimed or privatized (review 686 #4308).
+const MAX_PINNED_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct PinTable {
+    map: HashMap<u64, Vec<Arc<PlacedGuard>>>,
+    order: VecDeque<u64>,
+}
+
+impl PinTable {
+    fn insert(&mut self, hp: u64, guard: Arc<PlacedGuard>) {
+        if !self.map.contains_key(&hp) {
+            self.order.push_back(hp);
+        }
+        self.map.entry(hp).or_default().push(guard);
+    }
+
+    fn remove(&mut self, hp: u64) {
+        self.map.remove(&hp);
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
 
 struct PlacedGuard {
     cached: Arc<CachedExtent>,
@@ -52,11 +79,13 @@ struct InProcessDaxState {
     phys_base: u64,
     disk_size: u64,
     host_ps: u64,
+    is_shared: bool,
+    max_pinned_host_pages: usize,
     state_table: Box<[AtomicU8]>,
     dirty_list: Box<[AtomicU32]>,
     dirty_count: Box<AtomicU32>,
     dirty_cap: u32,
-    pins: Mutex<HashMap<u64, Vec<Arc<PlacedGuard>>>>,
+    pins: Mutex<PinTable>,
     fault_lock: Mutex<()>,
     fatal_err: Mutex<Option<String>>,
 }
@@ -154,7 +183,7 @@ impl InProcessDaxState {
                 Some(Contents::Zeros) => {
                     self.map_anon_zero(run_start, len)?;
                     for hp in (run_start..run_end).step_by(host_ps as usize) {
-                        pins.remove(&hp);
+                        pins.remove(hp);
                         self.set_host_page_clean(hp);
                         handled[((hp - hp_start) / host_ps) as usize] = true;
                     }
@@ -206,14 +235,151 @@ impl InProcessDaxState {
         Ok(())
     }
 
+    /// Evicts or privatizes previously pinned arena host pages until `pins.len() <= target_len`,
+    /// releasing their slab `PlacedGuard`s immediately without losing dirty writes (review 686 #4308).
+    fn evict_pinned_pages(&self, pins: &mut PinTable, target_len: usize, exclude: Range<u64>) {
+        if self.is_shared || pins.len() <= target_len {
+            return;
+        }
+        let host_ps = self.host_ps;
+        let sub_pages = host_ps / DAX_PAGE_SIZE;
+        let mut deferred = Vec::new();
+        let mut scratch = Vec::new();
+
+        while pins.len() > target_len {
+            let Some(victim_hp) = pins.order.pop_front() else {
+                break;
+            };
+            if !pins.map.contains_key(&victim_hp) {
+                continue;
+            }
+            if victim_hp >= exclude.start && victim_hp < exclude.end {
+                deferred.push(victim_hp);
+                continue;
+            }
+
+            let mut all_clean = true;
+            let mut any_mapped = false;
+            for i in 0..sub_pages {
+                let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE) else {
+                    all_clean = false;
+                    break;
+                };
+                let st = self.state_table[pfn].load(Ordering::Acquire);
+                if st != 0 {
+                    any_mapped = true;
+                }
+                if st != 1 {
+                    all_clean = false;
+                }
+            }
+
+            if !any_mapped {
+                pins.remove(victim_hp);
+                continue;
+            }
+
+            let dst = (self.phys_base + victim_hp) as usize;
+            if all_clean {
+                // Clean host page: clear state_table 1 -> 0, remap PROT_NONE, drop slab pin.
+                let mut cleared = 0u64;
+                for i in 0..sub_pages {
+                    let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE) else {
+                        break;
+                    };
+                    if self.state_table[pfn]
+                        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cleared += 1;
+                }
+                if cleared == sub_pages {
+                    // SAFETY: Single-threaded non-shared memory; all sub-pages are state 0 and
+                    // inside our exclusive DAX window.
+                    let mapped = unsafe {
+                        libc::mmap(
+                            self.base_ptr.add(dst).cast::<c_void>(),
+                            host_ps as usize,
+                            libc::PROT_NONE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                            -1,
+                            0,
+                        )
+                    };
+                    if mapped != libc::MAP_FAILED {
+                        pins.remove(victim_hp);
+                        continue;
+                    }
+                }
+                for i in 0..cleared {
+                    if let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE) {
+                        self.state_table[pfn].store(1, Ordering::Release);
+                    }
+                }
+                deferred.push(victim_hp);
+            } else {
+                // Dirty (or partially dirty) host page: copy into private anonymous RW page so
+                // dirty bytes and `state_table` stay intact while releasing the slab arena pin.
+                scratch.resize(host_ps as usize, 0);
+                // SAFETY: `victim_hp` is currently mapped RW inside our exclusive DAX window.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.base_ptr.add(dst),
+                        scratch.as_mut_ptr(),
+                        host_ps as usize,
+                    );
+                }
+                // SAFETY: Replacing file-backed MAP_PRIVATE mapping with anonymous RW page at the
+                // same fixed address on a single-threaded non-shared Wasm memory.
+                let mapped = unsafe {
+                    libc::mmap(
+                        self.base_ptr.add(dst).cast::<c_void>(),
+                        host_ps as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                if mapped != libc::MAP_FAILED {
+                    // SAFETY: Newly mapped anonymous RW page of `host_ps` bytes.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            scratch.as_ptr(),
+                            self.base_ptr.add(dst),
+                            host_ps as usize,
+                        );
+                    }
+                    pins.remove(victim_hp);
+                } else {
+                    deferred.push(victim_hp);
+                }
+            }
+        }
+
+        for hp in deferred {
+            pins.order.push_back(hp);
+        }
+    }
+
     fn try_map_arena_extent(
         &self,
-        pins: &mut HashMap<u64, Vec<Arc<PlacedGuard>>>,
+        pins: &mut PinTable,
         extent: storage_device::ExtentId,
         ext_off: u64,
         disk_at: u64,
         len: u64,
     ) -> Result<bool> {
+        if pins.len() >= self.max_pinned_host_pages {
+            if self.is_shared {
+                return Ok(false);
+            }
+            let target = (self.max_pinned_host_pages * 3) / 4;
+            self.evict_pinned_pages(pins, target, disk_at..disk_at + len);
+        }
+
         let host_ps = self.host_ps;
         let open_cell = self.embedded.open_cell();
         // Real host V8 DAX fault callback runs synchronously on the VM thread, outside the simulation.
@@ -227,10 +393,25 @@ impl InProcessDaxState {
 
         let pages = ext_off / host_ps..(ext_off + len) / host_ps;
         // Real host V8 DAX fault callback, outside the simulation.
-        let placements = self
-            .daemon
-            .block_on(cached.place_pinned(pages.clone()))
-            .map_err(|errno| anyhow::anyhow!("place_pinned({extent:?}, {pages:?}): {errno}"))?;
+        let placements = match self.daemon.block_on(cached.place_pinned(pages.clone())) {
+            Ok(p) => p,
+            Err(errno) => {
+                // Release our own arena pins and retry once; if the shared arena is still under
+                // pressure, fall back to anonymous `blocks.read` instead of failing the guest
+                // (review 686 #4308). Real host V8 DAX fault callback, outside the simulation.
+                self.evict_pinned_pages(pins, 0, disk_at..disk_at + len);
+                match self.daemon.block_on(cached.place_pinned(pages.clone())) {
+                    Ok(p) => p,
+                    Err(retry_errno) => {
+                        log::debug!(
+                            "cladefsd: DAX place_pinned({extent:?}, {pages:?}) failed \
+                             ({errno}, retry {retry_errno}); falling back to anonymous read copy"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+        };
         let guard = Arc::new(PlacedGuard { cached: cached.clone(), pages: pages.clone() });
 
         let mut fetches = Vec::new();
@@ -295,7 +476,7 @@ impl InProcessDaxState {
         }
 
         for hp in (disk_at..disk_at + len).step_by(host_ps as usize) {
-            pins.entry(hp).or_default().push(Arc::clone(&guard));
+            pins.insert(hp, Arc::clone(&guard));
         }
         Ok(true)
     }
@@ -316,9 +497,19 @@ impl InProcessDaxState {
                 ptr::copy_nonoverlapping(tmp.as_ptr(), self.base_ptr.add(dst), got);
             }
         }
-        self.pins.lock().unwrap_or_else(|e| e.into_inner()).remove(&disk_hp);
+        self.pins.lock().unwrap_or_else(|e| e.into_inner()).remove(disk_hp);
         self.set_host_page_clean(disk_hp);
         Ok(())
+    }
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
     }
 }
 
@@ -333,12 +524,27 @@ unsafe extern "C" fn on_dax_fault(
     }
     // SAFETY: `ctx` is a valid `&InProcessDaxState` live until `mem.detach_dax()` completes.
     let state = unsafe { &*ctx.cast::<InProcessDaxState>() };
-    if let Err(err) = state.handle_fault(dax_offset) {
-        let msg = format!("DAX demand fault failed at {dax_offset:#x}: {err:#}");
-        log::error!("cladefsd: {msg}");
-        let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-        if fatal.is_none() {
-            *fatal = Some(msg);
+    // Never unwind across `extern "C"` into V8 (review 686 #4310).
+    match catch_unwind(AssertUnwindSafe(|| state.handle_fault(dax_offset))) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let msg = format!("DAX demand fault failed at {dax_offset:#x}: {err:#}");
+            log::error!("cladefsd: {msg}");
+            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+            if fatal.is_none() {
+                *fatal = Some(msg);
+            }
+        }
+        Err(payload) => {
+            let detail = format_panic_payload(payload.as_ref());
+            let msg = format!("panic in DAX demand fault at {dax_offset:#x}: {detail}");
+            log::error!("cladefsd: {msg}");
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+                if fatal.is_none() {
+                    *fatal = Some(msg);
+                }
+            }));
         }
     }
 }
@@ -515,6 +721,7 @@ impl DaxDevice for InProcessDaxDisk {
         let dirty_cap =
             ((layout.window_len / DAX_PAGE_SIZE) * 2).clamp(1024, u32::MAX as u64) as u32;
 
+        let max_pinned_host_pages = (MAX_PINNED_BYTES / self.host_ps).max(16) as usize;
         let state = Arc::new(InProcessDaxState {
             daemon: Arc::clone(&self.daemon),
             embedded: Arc::clone(embedded),
@@ -524,11 +731,13 @@ impl DaxDevice for InProcessDaxDisk {
             phys_base: layout.phys_base,
             disk_size: self.disk_size,
             host_ps: self.host_ps,
+            is_shared: span.is_shared,
+            max_pinned_host_pages,
             state_table: (0..state_len).map(|_| AtomicU8::new(0)).collect(),
             dirty_list: (0..dirty_cap as usize).map(|_| AtomicU32::new(0)).collect(),
             dirty_count: Box::new(AtomicU32::new(0)),
             dirty_cap,
-            pins: Mutex::new(HashMap::new()),
+            pins: Mutex::new(PinTable::default()),
             fault_lock: Mutex::new(()),
             fatal_err: Mutex::new(None),
         });
@@ -718,7 +927,7 @@ impl DaxDevice for InProcessDaxDisk {
             }
             let mut pins = state.pins.lock().unwrap_or_else(|e| e.into_inner());
             for hp in (full_start..full_end).step_by(host_ps as usize) {
-                pins.remove(&hp);
+                pins.remove(hp);
             }
         }
 

@@ -913,7 +913,9 @@ mod real {
                 });
 
             let health_vm = Arc::clone(&vm);
+            let probe_errors = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let health_check: Arc<dyn Fn() -> Option<Errno> + Send + Sync> = Arc::new(move || {
+                const MAX_CONSECUTIVE_PROBE_ERRORS: u32 = 5;
                 if let Some(ex) = health_vm.exit_result() {
                     log::error!(
                         "cladefsd: in-process unkernel {:?} guest exited unexpectedly ({:?}: {})",
@@ -923,32 +925,57 @@ mod real {
                     );
                     return Some(Errno::EIO);
                 }
-                if !guest_pid_alive(&health_vm, guest_pid) {
-                    let log_file = match protocol {
-                        Protocol::NineP => "/tmp/cladefs-9pd.log",
-                        Protocol::Nfs4 => "/tmp/cladefs-nfsd.log",
-                    };
-                    let tail = health_vm
-                        .exec(
-                            "sh",
-                            &["-c", &format!("tail -n 20 {log_file} 2>/dev/null || true")],
-                            None,
-                            Duration::from_secs(2),
-                        )
-                        .map(|o| o.stdout_lossy())
-                        .unwrap_or_default();
-                    log::error!(
-                        "cladefsd: in-process unkernel {:?} helper pid {guest_pid} exited unexpectedly{}",
-                        protocol,
-                        if tail.trim().is_empty() {
-                            String::new()
+                match probe_guest_pid(&health_vm, guest_pid, Duration::from_secs(5)) {
+                    GuestPidState::Alive => {
+                        probe_errors.store(0, Ordering::Relaxed);
+                        None
+                    }
+                    GuestPidState::Dead => {
+                        let log_file = match protocol {
+                            Protocol::NineP => "/tmp/cladefs-9pd.log",
+                            Protocol::Nfs4 => "/tmp/cladefs-nfsd.log",
+                        };
+                        let tail = health_vm
+                            .exec(
+                                "sh",
+                                &["-c", &format!("tail -n 20 {log_file} 2>/dev/null || true")],
+                                None,
+                                Duration::from_secs(2),
+                            )
+                            .map(|o| o.stdout_lossy())
+                            .unwrap_or_default();
+                        log::error!(
+                            "cladefsd: in-process unkernel {:?} helper pid {guest_pid} exited unexpectedly{}",
+                            protocol,
+                            if tail.trim().is_empty() {
+                                String::new()
+                            } else {
+                                format!(":\n{}", tail.trim())
+                            }
+                        );
+                        Some(Errno::EIO)
+                    }
+                    GuestPidState::ProbeError(err) => {
+                        // Distinguish transient kwtty timeouts under heavy single-vCPU load from
+                        // definite helper exit (review 686 #4309).
+                        let count = probe_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                        log::warn!(
+                            "cladefsd: in-process unkernel {:?} health probe for pid {guest_pid} \
+                             failed ({count}/{MAX_CONSECUTIVE_PROBE_ERRORS}): {err:#}",
+                            protocol
+                        );
+                        if count >= MAX_CONSECUTIVE_PROBE_ERRORS {
+                            log::error!(
+                                "cladefsd: in-process unkernel {:?} guest unresponsive after \
+                                 {count} consecutive health probe failures",
+                                protocol
+                            );
+                            Some(Errno::EIO)
                         } else {
-                            format!(":\n{}", tail.trim())
+                            None
                         }
-                    );
-                    return Some(Errno::EIO);
+                    }
                 }
-                None
             });
 
             let runtime = Box::new(InProcessVmRuntime { vm: Arc::clone(&vm), protocol, guest_pid });
@@ -1094,9 +1121,18 @@ mod real {
         Ok(out)
     }
 
-    fn guest_pid_alive(vm: &UnkernelVm, pid: u32) -> bool {
-        vm.exec("sh", &["-c", &format!("kill -0 {pid} 2>/dev/null")], None, Duration::from_secs(2))
-            .is_ok_and(|o| o.success())
+    enum GuestPidState {
+        Alive,
+        Dead,
+        ProbeError(anyhow::Error),
+    }
+
+    fn probe_guest_pid(vm: &UnkernelVm, pid: u32, timeout: Duration) -> GuestPidState {
+        match vm.exec("sh", &["-c", &format!("kill -0 {pid} 2>/dev/null")], None, timeout) {
+            Ok(o) if o.success() => GuestPidState::Alive,
+            Ok(_) => GuestPidState::Dead,
+            Err(err) => GuestPidState::ProbeError(err),
+        }
     }
 
     fn read_guest_log(vm: &UnkernelVm, path: &str) -> String {
@@ -1150,7 +1186,12 @@ mod real {
                 Err(err) => {
                     last_err = Some(err);
                     attempts += 1;
-                    if attempts.is_multiple_of(5) && !guest_pid_alive(vm, pid) {
+                    if attempts.is_multiple_of(5)
+                        && matches!(
+                            probe_guest_pid(vm, pid, Duration::from_secs(3)),
+                            GuestPidState::Dead
+                        )
+                    {
                         let log = read_guest_log(vm, "/tmp/cladefs-9pd.log");
                         anyhow::bail!(
                             "cladefs-9pd exited prematurely before becoming ready: {log}"
@@ -1194,7 +1235,10 @@ mod real {
                 );
                 if check.is_ok_and(|o| o.success()) {
                     logged_ready = true;
-                } else if !guest_pid_alive(vm, pid) {
+                } else if matches!(
+                    probe_guest_pid(vm, pid, Duration::from_secs(3)),
+                    GuestPidState::Dead
+                ) {
                     let log = read_guest_log(vm, "/tmp/cladefs-nfsd.log");
                     anyhow::bail!("cladefs-nfsd exited prematurely before becoming ready: {log}");
                 }

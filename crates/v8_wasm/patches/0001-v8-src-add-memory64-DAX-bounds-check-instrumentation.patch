@@ -1,3 +1,7 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
 diff --git a/include/v8-wasm.h b/include/v8-wasm.h
 index 5483421f..fbc72af0 100644
 --- a/include/v8-wasm.h

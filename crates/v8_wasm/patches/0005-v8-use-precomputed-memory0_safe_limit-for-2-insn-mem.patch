@@ -1,3 +1,7 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
 diff --git a/src/compiler/backend/arm64/code-generator-arm64.cc b/src/compiler/backend/arm64/code-generator-arm64.cc
 index 10f7e592..a2c35865 100644
 --- a/src/compiler/backend/arm64/code-generator-arm64.cc
