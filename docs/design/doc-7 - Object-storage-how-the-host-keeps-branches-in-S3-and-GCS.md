@@ -1694,8 +1694,9 @@ extent_store's and their uploaders `extent_store::upload`'s, on its own clock.
   read, and what holds each extent it names, or the moves saying where that went. Nothing writes a
   point: no segment, checkpoint or head of one exists.
 - **Each case** the survey found is a profile that makes it likely, run over hundreds of seeds:
-  1. frees before and after a fork, by parent and child (`forks_and_frees`);
-  2. chains of generations, with branches in the middle deleted (`forks_and_frees`);
+  1. frees before and after a fork, by parent and child (the madsim world's `workloads::forks`,
+     its `Generations` step, board 14567);
+  2. chains of generations, with branches in the middle deleted (`Generations`);
   3. a fork racing collection and compaction (the madsim world's `workloads::collector`, board
      14568);
   4. a takeover while the old writer is still uploading (the madsim world's

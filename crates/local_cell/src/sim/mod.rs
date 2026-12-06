@@ -369,10 +369,6 @@ fn forks() -> Profile {
     })
 }
 
-// cladefs: kept until the madsim world frees blocks of restored children and deletes a generation
-// between a grandchild and its base (hotbed review 758): `workloads::forks` does neither.
-test_holds!(forks_and_frees, forks);
-
 /// Bases deleted while the cells restored from their versions live (TASK-39.4): those write, cut
 /// versions, are restored and taken over, and collectors run, keeping what they need of the bases.
 fn deleted_bases() -> Profile {
