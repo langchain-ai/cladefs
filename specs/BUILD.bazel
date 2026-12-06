@@ -17,6 +17,7 @@ _DEEP_CFGS = [
     "ephemeral/EphemeralDeep.cfg",
     "fast-wal/FastWalDeep.cfg",
     "part-slabs/PartSlabsWide.cfg",
+    "shared-fast-wal/SharedFastWalReopenDeep.cfg",
 ]
 
 _SPECS = [

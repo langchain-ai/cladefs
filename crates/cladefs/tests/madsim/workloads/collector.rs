@@ -306,7 +306,9 @@ async fn sweep_until_quiet(
 
 /// Checks that no fast WAL bucket still holds `Kind::Wal` objects of any deleted or absent cell,
 /// nor any `Kind::SharedWal` objects whose `(host_incarnation, stream_epoch)` is no longer named
-/// by any live cell's cold head (board 14460, board 16165, review 483 #3049, review 624 #3940).
+/// by any live cell's cold head (board 14460, board 16165, review 483 #3049, review 624 #3940),
+/// but the fences the sweep keeps: a v2 stream's 24-byte `CFTX`, and a v3 stream's fenced tail
+/// ([`kept_v3_fence`], board 16490).
 async fn check_no_deleted_fast_wal(
     cold: &RoutedBucket,
     fast: &crate::FastBuckets,
@@ -330,6 +332,24 @@ async fn check_no_deleted_fast_wal(
         let listed = bucket_cell::bucket::list(&*bucket, "")
             .await
             .map_err(|err| format!("listing fast bucket {url}: {err}"))?;
+        // Of each host incarnation's shared streams, the newest listed, and of each stream, its
+        // highest segment.
+        let mut newest: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut tails: std::collections::BTreeMap<(u64, u64), u64> =
+            std::collections::BTreeMap::new();
+        for meta in &listed {
+            if let bucket_cell::layout::Kind::SharedWal {
+                host_incarnation,
+                stream_epoch,
+                segment,
+            } = bucket_cell::layout::kind(&meta.key)
+            {
+                let at = newest.entry(host_incarnation).or_default();
+                *at = (*at).max(stream_epoch);
+                let tail = tails.entry((host_incarnation, stream_epoch)).or_default();
+                *tail = (*tail).max(segment);
+            }
+        }
         for meta in listed {
             match bucket_cell::layout::kind(&meta.key) {
                 bucket_cell::layout::Kind::Wal { cell, .. } => {
@@ -344,8 +364,22 @@ async fn check_no_deleted_fast_wal(
                         ));
                     }
                 }
-                bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } => {
-                    if !live_shared.contains(&(host_incarnation, stream_epoch)) {
+                bucket_cell::layout::Kind::SharedWal {
+                    host_incarnation,
+                    stream_epoch,
+                    segment,
+                } => {
+                    let stream = (host_incarnation, stream_epoch);
+                    // A v3 stream's fenced tail, its host's newest stream's, the barrier the sweep
+                    // keeps (board 16490).
+                    if !live_shared.contains(&stream)
+                        && newest.get(&host_incarnation) == Some(&stream_epoch)
+                        && tails.get(&stream) == Some(&segment)
+                        && kept_v3_fence(&bucket, &meta).await?
+                    {
+                        continue;
+                    }
+                    if !live_shared.contains(&stream) {
                         // A 24-byte `CFTX` empty fence MUST be retained to block late offset-0
                         // writer appends (review 649 `#4056`); any data segment or `CFTT` rolled
                         // tombstone on a dead fenced stream must be reclaimed.
@@ -373,6 +407,27 @@ async fn check_no_deleted_fast_wal(
         }
     }
     Ok(())
+}
+
+/// cladefs: whether `meta`, of a v3 shared stream (`CFWAL003`, board 16490), is a fence the sweep
+/// keeps as its stream's barrier: a 48-byte v3 `CFTX`, or a segment ending in a 44-byte `CFWX`
+/// record. Its framing unchecked: the oracle's question is only what the sweep left.
+async fn kept_v3_fence(
+    bucket: &bucket_cell::any_bucket::AnyBucket,
+    meta: &bucket_cell::bucket::Meta,
+) -> Result<bool, String> {
+    let Some(obj) = bucket_cell::bucket::get(bucket, &meta.key)
+        .await
+        .map_err(|err| format!("reading {}: {err}", meta.key))?
+    else {
+        return Ok(false);
+    };
+    let bytes = &obj.bytes;
+    let cftx = bytes.len() == 48 && bytes.starts_with(b"CFTX") && bytes[4..8] == 3u32.to_le_bytes();
+    let fenced = bytes.starts_with(b"CFWAL003")
+        && bytes.len() >= 56 + 44
+        && &bytes[bytes.len() - 44..bytes.len() - 40] == b"CFWX";
+    Ok(cftx || fenced)
 }
 
 /// cladefs: board 14460, review 483 #3041/#3049: deleting a fast WAL cell written across zones by
@@ -486,10 +541,26 @@ async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
 /// Board 16165 / review 624 `#3940`: restarting a daemon with host-shared fast WAL cells gives it
 /// a new random `host_incarnation`; once the reopened cells activate on the new incarnation,
 /// production `Sweep` deletes every `hosts/<old_incarnation>/wal/...` object while keeping the
-/// live incarnation's stream intact.
+/// live incarnation's stream intact: of a bucket at `storage` 5, fast WAL v2.
 #[madsim::test]
 async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
+    restart_sweeps_old_incarnation_streams(5).await;
+}
+
+/// Board 16490: [`shared_fast_wal_restart_sweeps_old_incarnation_streams`] of a bucket at
+/// `storage` 6, fast WAL v3, whose records the collector cannot write: the old incarnation's
+/// superseded streams go whole, its newest loses the segments before its fenced tail, which stays
+/// as it was, and nothing is written into any of them.
+#[madsim::test]
+async fn shared_fast_wal_v3_restart_sweeps_old_incarnation_streams() {
+    restart_sweeps_old_incarnation_streams(6).await;
+}
+
+/// The restart and sweep of the tests above, of a bucket at `storage`.
+async fn restart_sweeps_old_incarnation_streams(storage: u32) {
     let (bucket, faults) = crate::world();
+    let gates = formats::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::gates::spread(gates, &*bucket).await.unwrap();
     let fast = crate::fast_buckets();
     let (nodes, _roots) = crate::hosts_keeping(2, &bucket, crate::Kept::NONE, Some(fast.clone()));
     let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
@@ -515,7 +586,7 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .as_ref()
         .and_then(|fw| fw.active.as_ref())
         .and_then(|a| a.shared)
-        .expect("cell must run on host-shared fast WAL (storage v5)")
+        .expect("cell must run on host-shared fast WAL (storage v5 or later)")
         .host_incarnation;
 
     // Kill and restart host 1 -> boots with a fresh random `host_incarnation`, reopens cell.
@@ -540,9 +611,41 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .host_incarnation;
     assert_ne!(old_inc, new_inc, "restarted daemon must mint a new host_incarnation");
 
-    // Run production Sweep with exclusive fast buckets: old incarnation's fenced stream MUST be
-    // compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0 appends
-    // still blocked, `#4056`), while the new incarnation's stream remains intact.
+    // The old incarnation's shared WAL objects, by key, and its streams' newest and tails.
+    let old_objects = || async {
+        let mut found = std::collections::BTreeMap::new();
+        for (_, fb) in fast.named_buckets() {
+            for meta in
+                bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
+                    .await
+                    .unwrap()
+            {
+                if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
+                    bucket_cell::layout::kind(&meta.key)
+                    && host_incarnation == old_inc
+                {
+                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
+                    found.insert(meta.key.clone(), obj.bytes.to_vec());
+                }
+            }
+        }
+        found
+    };
+    let before = old_objects().await;
+    let v3 = |bytes: &[u8]| {
+        bytes.starts_with(b"CFWAL003") || (bytes.len() == 48 && bytes[4..8] == 3u32.to_le_bytes())
+    };
+    assert!(!before.is_empty(), "old incarnation {old_inc} wrote no shared WAL");
+    assert!(
+        before.values().all(|bytes| v3(bytes) == (storage >= 6)),
+        "storage {storage}'s streams are of fast WAL {}",
+        if storage >= 6 { "v3" } else { "v2" }
+    );
+
+    // Run production Sweep with exclusive fast buckets: of v2, the old incarnation's fenced stream
+    // MUST be compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0
+    // appends still blocked, `#4056`); of v3, its superseded streams deleted and its newest down
+    // to its fenced tail, untouched (board 16490); the new incarnation's stream intact.
     let gc_node = collector_node(&bucket, HEALED_AT);
     let sweep_bucket = bucket.clone();
     let fast_buckets = fast.named_buckets();
@@ -553,39 +656,87 @@ async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
         .unwrap();
 
     check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
-    let mut old_data_left = 0usize;
-    let mut old_cftx_by_stream: std::collections::BTreeMap<u64, usize> =
-        std::collections::BTreeMap::new();
+    let after = old_objects().await;
     let mut new_present = 0usize;
     for (_, fb) in fast.named_buckets() {
         for meta in bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
             .await
             .unwrap()
         {
-            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, stream_epoch, .. } =
+            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
                 bucket_cell::layout::kind(&meta.key)
+                && host_incarnation == new_inc
             {
-                if host_incarnation == old_inc {
-                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
-                    if obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX" {
-                        *old_cftx_by_stream.entry(stream_epoch).or_default() += 1;
-                    } else {
-                        old_data_left += 1;
-                    }
-                } else if host_incarnation == new_inc {
-                    new_present += 1;
-                }
+                new_present += 1;
             }
         }
     }
-    assert_eq!(old_data_left, 0, "old incarnation {old_inc} shared WAL data must be reclaimed");
-    for (stream_epoch, count) in &old_cftx_by_stream {
+    assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
+    let mut by_stream: std::collections::BTreeMap<u64, Vec<&[u8]>> =
+        std::collections::BTreeMap::new();
+    for (key, bytes) in &after {
+        if let bucket_cell::layout::Kind::SharedWal { stream_epoch, .. } =
+            bucket_cell::layout::kind(key)
+        {
+            by_stream.entry(stream_epoch).or_default().push(bytes);
+        }
+    }
+    for (stream_epoch, left) in &by_stream {
         assert!(
-            *count <= 1,
-            "at most one 24-byte CFTX fence may remain per retired stream ({old_inc}, {stream_epoch}): {count}"
+            left.len() <= 1,
+            "at most one fence may remain per retired stream ({old_inc}, {stream_epoch}): {}",
+            left.len()
         );
     }
-    assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
+    if storage >= 6 {
+        // What stays is the newest stream's fenced tail, as it was: nothing written into v3.
+        let newest = before.keys().filter_map(|key| match bucket_cell::layout::kind(key) {
+            bucket_cell::layout::Kind::SharedWal { stream_epoch, .. } => Some(stream_epoch),
+            _ => None,
+        });
+        let newest = newest.max();
+        // The newest old stream's tail, a fence before the sweep (the reopening take's), stays:
+        // its host's barrier (TLA+: `sweepKeepsFence`, `sweepSupersededWhole`).
+        let fenced_tail = before
+            .iter()
+            .filter(|(key, _)| {
+                matches!(bucket_cell::layout::kind(key),
+                    bucket_cell::layout::Kind::SharedWal { stream_epoch, .. }
+                        if Some(stream_epoch) == newest)
+            })
+            .max_by_key(|(key, _)| match bucket_cell::layout::kind(key) {
+                bucket_cell::layout::Kind::SharedWal { segment, .. } => segment,
+                _ => 0,
+            })
+            .filter(|(_, bytes)| {
+                (bytes.len() == 48 && bytes.starts_with(b"CFTX"))
+                    || (bytes.len() >= 100 && &bytes[bytes.len() - 44..bytes.len() - 40] == b"CFWX")
+            });
+        if let Some((key, _)) = fenced_tail {
+            assert!(after.contains_key(key), "the newest old stream's fenced tail {key} must stay");
+        }
+        for (key, bytes) in &after {
+            assert_eq!(before.get(key), Some(bytes), "{key} must stay as it was");
+            assert!(
+                matches!(bucket_cell::layout::kind(key),
+                    bucket_cell::layout::Kind::SharedWal { stream_epoch, .. }
+                        if Some(stream_epoch) == newest),
+                "only the newest old stream's fence may stay: {key}"
+            );
+        }
+        assert!(
+            before.len() < 2 || after.len() < before.len(),
+            "the sweep reclaimed none of the old incarnation's {} objects",
+            before.len()
+        );
+    } else {
+        for (key, bytes) in &after {
+            assert!(
+                bytes.len() == 24 && &bytes[..4] == b"CFTX",
+                "old incarnation {old_inc} shared WAL data must be reclaimed: {key}"
+            );
+        }
+    }
 }
 
 /// cladefs: doc-24, board 14568: the attrition profile, its writers freeing blocks and making
