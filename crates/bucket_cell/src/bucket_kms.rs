@@ -487,7 +487,9 @@ async fn shred_buckets_inner(
         },
     };
     let (own, home_known) = match own {
-        Ok(own) => (own, true),
+        // Its registry unread, the KMS its entry pins is unknown, whatever its identity says
+        // (review 687 #4306): its failure said above, nothing destroyed in it.
+        Ok(own) => (own, home_registry.is_ok()),
         Err(why) => {
             shredded.failed.push((NAMED, why));
             (None, false)
