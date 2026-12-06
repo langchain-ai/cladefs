@@ -388,7 +388,14 @@ impl Gcs {
         let answer = self.moving(self.client().list_objects(request)).await?;
         let answer = answer.map_err(|status| failed(status, &Path::from(prefix)))?;
         self.hear(answer.metadata());
-        Ok(answer.into_inner())
+        // Its own staging area none of the bucket's keys (`write::STAGING`): a bucket listed
+        // whole, its prefix "", never finds it, as a new bucket's formatting, which takes any
+        // object for a bucket of an older build, must not (`gates::found`).
+        let mut page = answer.into_inner();
+        let staging = format!("{}/", write::STAGING);
+        page.objects.retain(|object| !object.name.starts_with(&staging));
+        page.prefixes.retain(|listed| *listed != staging);
+        Ok(page)
     }
 
     /// Every page of a listing under `prefix`, by `delimiter` if any, from after `offset` if any:

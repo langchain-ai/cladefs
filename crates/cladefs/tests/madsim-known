@@ -13,7 +13,9 @@
 16476 workloads::zombies::fast_wal_takes_needs_the_old_wal_named no seed of 2000 of .* lost what it was told
 16476 workloads::zombies::fast_wal_degraded_writers_needs_contiguous_batches no seed of 2000 of .* lost what it was told
 16515 workloads::collector::deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep called `Result::unwrap\(\)` on an `Err` value: "fast bucket \S+ still holds unreclaimed shared WAL hosts/
-16546 gcs_buckets_keep_what_was_told_over_the_network host \d+ taking cell \d+: corrupt: shared fast WAL shorter than header
-16546 zonal_gcs_buckets_keep_what_was_told host \d+ taking cell \d+: corrupt: shared fast WAL shorter than header
+16546 gcs_buckets_keep_what_was_told_over_the_network host \d+ taking cell \d+: corrupt: (shared )?fast WAL (segment )?shorter than header
+16546 zonal_gcs_buckets_keep_what_was_told host \d+ taking cell \d+: corrupt: (shared )?fast WAL (segment )?shorter than header
+16546 gcs_buckets_keep_what_was_told_over_the_network host \d+ taking cell \d+: corrupt: shared fast WAL segment .* begins None, not a v3 header
+16546 zonal_gcs_buckets_keep_what_was_told host \d+ taking cell \d+: corrupt: shared fast WAL segment .* begins None, not a v3 header
 16572 gcs_buckets_keep_what_was_told_over_the_network non-determinism detected
 16572 zonal_gcs_buckets_keep_what_was_told non-determinism detected
