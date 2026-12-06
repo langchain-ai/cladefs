@@ -1165,6 +1165,9 @@ fn recover_mode<D: Dir>(
     // stay until the commit is durable: the commit is not.
     let mut segments: Vec<(Footer, u64)> = Vec::new();
     let mut closing = BTreeMap::new();
+    // cladefs: the segments kept framed whole, whose raw files and logs go once what is kept is
+    // known (below), as one may yet be closed again from them (board 16487).
+    let mut framed_whole = Vec::new();
     for (at, (number, found_here)) in found.iter().enumerate() {
         let number = *number;
         let segment = SegmentId { cell: cell.id, number };
@@ -1198,7 +1201,7 @@ fn recover_mode<D: Dir>(
                     (log_records(dir, segment, None)?.records, true)
                 }
                 _ => {
-                    settled(number)?;
+                    framed_whole.push(number);
                     segments.push((footer.clone(), number));
                     continue;
                 }
@@ -1261,6 +1264,46 @@ fn recover_mode<D: Dir>(
         closing.insert(number, records);
         if !whole {
             break;
+        }
+    }
+    // cladefs: and what is kept ends inside no commit, which an opening refuses: the last kept
+    // going on with a commit whose ending segment went, after it went on with another no segment
+    // ends and its log held nothing to close it again from, is closed again without it, from its
+    // own log, or goes, and so on back (board 16487). A cache-only directory's (a fast WAL cell's,
+    // doc-29) logs hold no record: a segment framed whole ending one commit and going on with the
+    // next, the next's segment lost, went, and the one before it, going on with the first, was
+    // kept, its raw file and log gone already.
+    while let Some((footer, number)) = segments.last()
+        && footer.contents.continued.is_some()
+        && !acknowledged(footer)
+    {
+        let number = *number;
+        let segment = SegmentId { cell: cell.id, number };
+        // Its log's records hold only with its raw data, as those of a segment found (above): a
+        // crash may keep a cache-only directory's log, its raw file's removal kept too.
+        let mut records = match closing.remove(&number) {
+            Some(records) => records,
+            None if raw.contains(&number) => log_records(dir, segment, None)?.records,
+            None => Vec::new(),
+        };
+        if records.last().is_some_and(|record| record.continued.is_some()) {
+            records.pop();
+        }
+        segments.pop();
+        if !after_start(&records) {
+            gone(number)?;
+            continue;
+        }
+        if !read_only && framed.contains(&number) {
+            remove(dir, &segment_path(segment))?;
+        }
+        let previous = segments.last().map(|(footer, _)| footer);
+        segments.push((closed_again(cell, previous, &records)?, number));
+        closing.insert(number, records);
+    }
+    for number in framed_whole {
+        if !closing.contains_key(&number) && segments.iter().any(|&(_, kept)| kept == number) {
+            settled(number)?;
         }
     }
     // Those acknowledged by the start, whose files' removal a crash undid, are the bucket's: they

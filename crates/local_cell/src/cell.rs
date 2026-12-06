@@ -283,8 +283,9 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: of a fast WAL cell's writer, what stages each flush's commits for appendable zonal
     /// object storage with zero local disk fsyncs (doc-29).
     fast_wal: std::sync::Mutex<Option<Arc<crate::fast_wal::FastWalSink>>>,
-    /// cladefs: true when local disk files are cache-only (fast WAL mode, doc-29) so `Framer`
-    /// skips local disk `fsync`s/barriers in `segments::make_durable`.
+    /// cladefs: true when local disk files are cache-only (fast WAL mode, doc-29): its flushes
+    /// sync nothing locally, and `segments::make_durable`, on the framings' thread, orders its
+    /// framed files without its raw files' and logs' entries (board 16487).
     cache_only: Arc<std::sync::atomic::AtomicBool>,
     /// Set when the cell is closing or its uploader is stopping so background framing retries
     /// terminate instead of holding up shutdown (board 15015, review 245).

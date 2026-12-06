@@ -5654,4 +5654,161 @@ mod tests {
         let untrusting = bucket_cell::Rules { trusted_cleanup: false, ..bucket_cell::Rules::ALL };
         assert_eq!(swept(untrusting).await, 1);
     }
+
+    /// Board 16487: a fast WAL cell's directory is a cache (doc-29, Hotbed review 118), which its
+    /// flushes sync nothing of. Crashed at each step of a random workload, what the crash keeps of
+    /// the writes since their files' last syncs torn or garbage at times (`crash_corrupting`), it
+    /// opens again, to exactly what one of its commits began with: never refused, as one whose
+    /// framed file a crash tore under its segment's name, its raw file and log gone, was ("a
+    /// framed file of another build"), nor holding a segment's commits past one it lost. Its
+    /// framings run on the test's thread ([`crate::MemDir::serial`]), so each crash, a function of
+    /// its seed, lands between the steps of the cell's I/O the workload's step made.
+    /// Its first round to fail without each half of the fix: a framed file renamed unsynced and
+    /// torn, its raw file gone (`segments::make_durable`), and a segment kept going on with a
+    /// commit whose ending segment went (`wal::recover`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cache_directories_open_again_to_a_commit_through_torn_crashes() {
+        use crate::{Description, LocalCell, MemDir, Opening, Options};
+        use rand::{RngExt as _, SeedableRng as _};
+        use std::collections::BTreeMap;
+
+        /// What a cell holds: its extents' contents, and its root.
+        type Model = (BTreeMap<ExtentId, Vec<u8>>, Vec<u8>);
+        const ROUNDS: u64 = 40;
+        const STEPS: u64 = 120;
+        const BLOCK: usize = 4096;
+        // Small segments, and large extents, so that segments fill and frame between commits and
+        // commits name extents stored on their own (as the crash tests' rounds have them).
+        const OPTIONS: Options = Options {
+            max_extent: 48 << 10,
+            segment_size: 16 << 10,
+            segment_age: Duration::from_secs(3600),
+            large_extent: 24 << 10,
+            open_files: 3,
+            held_most: 8 << 10,
+        };
+        let cell_id = layout::test_cell(31);
+        let description =
+            Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: cell_id };
+        let contents = |cell: &LocalCell<MemDir>| -> anyhow::Result<Model> {
+            let mut extents = BTreeMap::new();
+            for (extent, len) in cell.extents()? {
+                let mut data = vec![0; len as usize];
+                cell.read(extent, 0, &mut data)?;
+                extents.insert(extent, data);
+            }
+            Ok((extents, cell.root()?))
+        };
+        let (mut framed, mut reopened) = (0u64, 0u64);
+        for round in 0..ROUNDS {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(round);
+            let blocks = |rng: &mut rand::rngs::StdRng, most: usize| -> Vec<u8> {
+                let byte: u8 = rng.random();
+                let len = rng.random_range(1..=most) * BLOCK;
+                (0..len).map(|i| byte ^ (i / BLOCK) as u8 ^ (i as u8)).collect()
+            };
+            // Its page cache writing back what is dirty past a few pages to a few hundred, as a
+            // host's flusher writes back what no sync asked for: the framed files on the disk,
+            // unsynced, as the crash finds them. Under the directory's own, whose 256 KiB this
+            // workload never dirties, they were on it only once a sync wrote them back.
+            let hard = [8 << 10, 64 << 10, 1 << 20][rng.random_range(0..3)];
+            let cache = crate::pages::PageCache::without_flusher(crate::pages::Options {
+                background: hard / 2,
+                hard,
+                most: 4 << 20,
+                ..crate::pages::Options::default()
+            });
+            let dir = MemDir::on(crate::mem::MemDisk::serial(), cache);
+            let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+            let changed = Arc::new(Event::new());
+            cell.fast_wal_to(FastWalSink::new(
+                "memory:///fast".into(),
+                0,
+                changed,
+                Arc::new(|| {}),
+                None,
+            ));
+            let mut model = Model::default();
+            let mut epochs = vec![model.clone()];
+            let mut open: Vec<ExtentId> = Vec::new();
+            let mut next = cell.info().unwrap().next_sequence;
+            for step in 0..STEPS {
+                let mut write_new = |model: &mut Model, data: Vec<u8>| {
+                    let extent = ExtentId::new(cell_id.id, next);
+                    next += 1;
+                    model.0.insert(extent, data.clone());
+                    (extent, data)
+                };
+                match rng.random_range(0..12) {
+                    // A new extent, held in the open segment or stored on its own.
+                    0..=3 => {
+                        let (extent, data) = write_new(&mut model, blocks(&mut rng, 8));
+                        cell.write(extent, 0, &data).await.unwrap();
+                        open.push(extent);
+                    }
+                    // More of an extent written since the last commit, past what it holds.
+                    4 if !open.is_empty() => {
+                        let extent = open[rng.random_range(0..open.len())];
+                        let held = model.0[&extent].len();
+                        let data = blocks(&mut rng, 2);
+                        if (held + data.len()) as u64 <= OPTIONS.max_extent {
+                            cell.write(extent, held as u64, &data).await.unwrap();
+                            model.0.get_mut(&extent).unwrap().extend_from_slice(&data);
+                        }
+                    }
+                    5 if !model.0.is_empty() => {
+                        let extents: Vec<_> = model.0.keys().copied().collect();
+                        let extent = extents[rng.random_range(0..extents.len())];
+                        cell.free(extent).unwrap();
+                        model.0.remove(&extent);
+                        open.retain(|open| *open != extent);
+                    }
+                    // A commit, staged for the fast WAL at once or by a flush, setting the root or
+                    // not; or a burst of extents filling segments, and its commit.
+                    6..=9 => {
+                        if rng.random_ratio(1, 3) {
+                            for _ in 0..6 {
+                                let (extent, data) = write_new(&mut model, blocks(&mut rng, 5));
+                                cell.write(extent, 0, &data).await.unwrap();
+                            }
+                        }
+                        let root = rng.random_bool(0.5).then(|| format!("root {round}.{step}"));
+                        if let Some(root) = &root {
+                            model.1 = root.clone().into_bytes();
+                        }
+                        epochs.push(model.clone());
+                        open.clear();
+                        let root = root.as_deref().map(str::as_bytes);
+                        match rng.random_bool(0.5) {
+                            true => cell.commit(root).await.unwrap(),
+                            false => cell.commit_ordered(root).await.unwrap(),
+                        }
+                    }
+                    10 => cell.flush().await.unwrap(),
+                    // The open segment closed between commits, as an uploader has it closed.
+                    _ => {
+                        cell.close_now().await.unwrap();
+                    }
+                }
+                let crashed = dir.crash_corrupting(round << 16 | step);
+                let found = crate::wal::recover_read_only(&crashed, cell_id, None);
+                framed += found.is_ok_and(|found| !found.segments.is_empty()) as u64;
+                let opened = LocalCell::recover(crashed)
+                    .and_then(|recovering| recovering.open(OPTIONS, Opening::new(cell_id)));
+                let opened = opened.unwrap_or_else(|err| {
+                    panic!("round {round} step {step}: the crashed cache opens not: {err:#}")
+                });
+                let found = contents(&opened).unwrap_or_else(|err| {
+                    panic!("round {round} step {step}: the crashed cache reads not: {err:#}")
+                });
+                assert!(
+                    epochs.contains(&found),
+                    "round {round} step {step}: the crashed cache opened to no commit's contents"
+                );
+                reopened += 1;
+            }
+        }
+        // Most crashes found segments framed, which the workload's commits left in the cache.
+        assert!(framed > reopened / 2, "{framed} of {reopened} crashes found segments framed");
+    }
 }

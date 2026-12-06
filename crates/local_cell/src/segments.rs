@@ -1724,6 +1724,19 @@ impl<F: File> Unframed<F> {
 /// own name or its segment's: an opening removes the first, and reads one whole only while those
 /// before it are whole too, checking each whose raw file is still there, and closes again from its
 /// raw file and log any after the first that isn't (`wal::recover`).
+///
+/// cladefs: of a `cache_only` directory, a fast WAL cell's (doc-29, Hotbed review 118), whose
+/// commits no flush syncs, logs nor raw data nor entries: its framed files alike, each synced
+/// before it is renamed its segment's, the directory of framed files synced between one rename and
+/// the next and after the last, before their raw files and logs go, so that what `wal::recover`
+/// reads of such a directory after a crash holds still (board 16487). Its logs hold no record a
+/// crash must keep, so it takes no segment as made durable by them: of its segments framed, the
+/// crash keeps a run from the first, each framed file whole, never a later one without an earlier
+/// one, nor one torn, its raw file and log gone (a torn one was refused as another build's frame,
+/// and one lost left a hole its next one was read across). The entries of raw files and logs it
+/// leaves unsynced: recovery takes nothing from them. All of it on the framings' thread, off the
+/// commit path, which syncs nothing locally still: a framing's end waits for it, as the cold
+/// uploader's recording of an acknowledgement does, never a commit's acknowledgement.
 pub(crate) fn make_durable<D: Dir>(
     dir: &D,
     cell: u64,
@@ -1736,18 +1749,7 @@ pub(crate) fn make_durable<D: Dir>(
     fail::fail_point!("segments::making_durable");
     let mut timing = Timing::since(since);
     timing.took(durable::WAIT);
-    if cache_only {
-        // cladefs: fast WAL cells treat local disk as cache-only (doc-29, Hotbed review 118):
-        // rename framed files into place with zero local disk fsyncs or barriers so cold fallback
-        // and background acknowledgement never stall on local disk sync.
-        for &(number, _) in framed {
-            let (from, to) = (framing_path(number), segment_path(number));
-            rename_framed(dir, &from, &to)?;
-        }
-        timings::made_durable(cell, framed.len(), timing.end());
-        return Ok(());
-    }
-    if entries {
+    if entries && !cache_only {
         let mut opened = Syncs::default();
         opened.dir(cell_dir(OPEN_SEGMENTS, cell));
         opened.sync_dirs(dir)?;
@@ -1790,8 +1792,10 @@ pub(crate) fn make_durable<D: Dir>(
         // cladefs: wal::recover detects a missing earlier framed segment via `raw && own` (a
         // durable log file). When either adjacent segment in a multi-segment batch has no durable
         // log yet (lazy log creation, board 11709), flush `SEGMENTS` between renames so the later
-        // framed segment can never survive a crash without the earlier one.
-        if i + 1 < framed.len() && (!logged[i] || !logged[i + 1]) {
+        // framed segment can never survive a crash without the earlier one. A cache-only
+        // directory's logs are no such logs, durable or not: every rename but the last is flushed.
+        let unlogged = |at: usize| cache_only || !logged[at];
+        if i + 1 < framed.len() && (unlogged(i) || unlogged(i + 1)) {
             syncs.sync_dirs(dir)?;
             dir.barrier()?;
         }
