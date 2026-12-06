@@ -489,4 +489,80 @@ fn paused_host_kill_start_and_exit_restart_do_not_deadlock() {
         );
         node_local::resume(node.id());
     });
+
+    // 5. Replacement starting mid-way through `exit_and_restart`'s 1 s drain window must NOT be
+    // killed or rebooted when `kill(id).await` returns `false` (review 699). Measure the exact
+    // deterministic backoff on seed 0, then replay seed 0 and start the replacement 500 ms into
+    // `kill`'s 1 s drain.
+    let measure = || {
+        let rt = madsim::runtime::Runtime::new();
+        rt.block_on(async {
+            let boots = Arc::new(AtomicU64::new(0));
+            let boots_init = boots.clone();
+            let _node = node_local::build_node(
+                |b| b.name("mid-drain").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+                move || {
+                    let boots = boots_init.clone();
+                    async move {
+                        node_local::starting();
+                        if boots.fetch_add(1, Ordering::Relaxed) == 0 {
+                            node_local::exit_and_restart();
+                        }
+                        std::future::pending::<()>().await
+                    }
+                },
+            );
+            let start = madsim::time::Instant::now();
+            while boots.load(Ordering::Relaxed) < 2 {
+                madsim::time::sleep(Duration::from_millis(10)).await;
+            }
+            start.elapsed()
+        })
+    };
+    let total = measure();
+    assert!(total >= Duration::from_secs(2), "delay (1..10s) + DRAINED (1s): {total:?}");
+    let mid_drain = total - Duration::from_millis(500);
+
+    let rt = madsim::runtime::Runtime::new();
+    rt.block_on(async {
+        let handle = madsim::runtime::Handle::current();
+        let boots = Arc::new(AtomicU64::new(0));
+        let boots_init = boots.clone();
+        let node = node_local::build_node(
+            |b| b.name("mid-drain").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            move || {
+                let boots = boots_init.clone();
+                async move {
+                    node_local::starting();
+                    if boots.fetch_add(1, Ordering::Relaxed) == 0 {
+                        node_local::exit_and_restart();
+                    }
+                    std::future::pending::<()>().await
+                }
+            },
+        );
+        // Sleep into the exact middle of the supervisor's 1 s `kill` drain window.
+        madsim::time::sleep(mid_drain).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 1, "supervisor must still be draining");
+        node_local::start(node.id());
+        madsim::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(boots.load(Ordering::Relaxed), 2);
+        let live_inc = handle
+            .get_node(node.id())
+            .unwrap()
+            .spawn(async { node_local::Incarnation::now() })
+            .await
+            .unwrap();
+        // Wait well past the end of the supervisor's drain window.
+        madsim::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !live_inc.is_gone(),
+            "supervisor must not kill a replacement started during its drain window"
+        );
+        assert_eq!(
+            boots.load(Ordering::Relaxed),
+            2,
+            "supervisor must not double-boot a replacement started during its drain window"
+        );
+    });
 }

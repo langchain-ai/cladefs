@@ -509,7 +509,13 @@ pub fn exit_and_restart() {
             if starts(key) != before_starts || generation_of(key) != before_gen {
                 return;
             }
-            restart(id).await;
+            // If another start occurred during `kill`'s drain window, `kill` returns `false`;
+            // abort immediately instead of calling `start` and killing the healthy replacement
+            // (review 699).
+            if !kill(id).await {
+                return;
+            }
+            start(id);
         }));
     }
     handle.kill(id);
