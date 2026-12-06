@@ -7825,6 +7825,265 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
     );
 }
 
+/// Review 690 #4319: when a `LocalUpload` pack's key is replaced in the bucket while its batched
+/// `write_manifest` PUT is in flight, repacking the local blobs under a new key MUST also publish
+/// a corrective manifest for the original key so a cold reader discovers the replacement pack's
+/// blobs instead of trusting the stale manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_upload_repack_after_manifest_publishes_corrective_manifest() {
+    let cluster = Cluster::new();
+    let blob_a = noise(0x4319_01, 2048);
+    let blob_b = noise(0x4319_02, 2048);
+    let writer = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+
+    writer.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer.cas.counts.packs_uploaded.load(Ordering::Relaxed) >= 1).await,
+        "writer must upload initial pack before manifest write"
+    );
+    let orig_key: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+
+    // Pause the first batched manifest PUT (advertising `orig_key -> [blob_a]`) right after
+    // pre-PUT validation so `orig_key` is replaced while `write_manifest` is in flight.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/index/",
+        1,
+        Act::Hold(Arc::clone(&gate), Arc::clone(&held)),
+    );
+
+    let flush_task = tokio::spawn({
+        let cas = Arc::clone(&writer.cas);
+        async move { cas.flush().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), held.notified())
+        .await
+        .expect("write_manifests must reach batched manifest PUT");
+
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    cluster.raw.put(&orig_key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    let q_gen = writer.cas.quarantine_gen();
+    assert!(writer.cas.replace_pack_entries_if_current(&orig_key, &table_b, q_gen));
+
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), flush_task)
+        .await
+        .expect("flush must finish after corrective manifest and repack")
+        .unwrap()
+        .unwrap();
+
+    let packs = cluster.keys("_cas/packs/").await;
+    assert!(
+        packs.len() >= 2 && packs.iter().any(|k| k.as_str() != &*orig_key),
+        "blob_a must be repacked under a new key distinct from {orig_key}, got {packs:?}"
+    );
+    let manifests = cluster.keys("_cas/index/").await;
+    assert!(
+        manifests.len() >= 2,
+        "stale manifest must be followed by a durable corrective manifest (#4319), got {manifests:?}"
+    );
+
+    let cold = cluster.node(
+        "cold-reader",
+        Settings {
+            index_entries: 16,
+            memory_bytes: 0,
+            flush: NEVER,
+            manifest_every: NEVER,
+            ..settings()
+        },
+        false,
+    );
+    cold.cas.indexed().await;
+    assert!(
+        cold.cas.find_missing(&[digest(&blob_b), digest(&blob_a)], false).await.unwrap().is_empty(),
+        "cold reader must discover both replacement blob_b and repacked blob_a (#4319)"
+    );
+    assert_eq!(cold.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+    assert_eq!(cold.get(&blob_a).await.as_deref(), Ok(&blob_a[..]));
+}
+
+/// Review 690 #4320: a later pack's manifest-driven retry must not block an earlier `Flush` once
+/// every pack covered by that earlier `Flush` is uploaded and manifested, while a later `Flush`
+/// covering the retrying pack must keep waiting until its retry and manifest complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn later_pack_manifest_reupload_does_not_block_earlier_flush() {
+    let cluster = Cluster::new();
+    let blob_1 = noise(0x4320_01, 2048);
+    let blob_2 = noise(0x4320_02, 2048);
+    let writer = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+
+    // Put blob_1, hold pack 1's upload PUT, and start `flush1` so `flush1` records `packs == 1`.
+    writer.put(&[&blob_1]).await;
+    let p1_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let p1_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        "_cas/packs/",
+        1,
+        Act::Hold(Arc::clone(&p1_gate), Arc::clone(&p1_held)),
+    );
+    let flush1 = tokio::spawn({
+        let cas = Arc::clone(&writer.cas);
+        async move { cas.flush().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), p1_held.notified())
+        .await
+        .expect("pack 1 upload must be in flight after flush1 seals it");
+
+    // Put blob_2 and seal it as pack 2 (`seq == 2`); it uploads immediately because the single
+    // `Op::Put` hold was already consumed by pack 1.
+    writer.put(&[&blob_2]).await;
+    writer.cas.writer.seal().await.unwrap();
+    assert!(
+        eventually(|| writer.cas.counts.packs_uploaded.load(Ordering::Relaxed) >= 1).await,
+        "pack 2 must upload while pack 1 is held"
+    );
+    let key2: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+
+    // Delete pack 2 in the bucket, retire it on `writer`, and hold pack 2's re-upload PUT so
+    // `write_manifests` must requeue pack 2 while manifesting pack 1.
+    cluster.raw.delete(&key2).await.unwrap();
+    let sha2 = format::sha256(&blob_2);
+    let remote2 = {
+        let idx = writer.cas.index.lock().unwrap();
+        idx.peek(&sha2).and_then(|e| e.remote.clone()).expect("pack 2 remote location")
+    };
+    let q_gen = writer.cas.quarantine_gen();
+    assert!(writer.cas.retire_pack_and_coord_if_current(&key2, &sha2, &remote2, q_gen));
+    let p2_retry_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let p2_retry_held = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::Put,
+        &key2,
+        1,
+        Act::Hold(Arc::clone(&p2_retry_gate), Arc::clone(&p2_retry_held)),
+    );
+
+    // Release pack 1: `flush1` MUST complete promptly even though pack 2's re-upload is stalled!
+    p1_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), p2_retry_held.notified())
+        .await
+        .expect("pack 2 re-upload must be scheduled and stalled on retry gate");
+    tokio::time::timeout(Duration::from_secs(5), flush1)
+        .await
+        .expect("earlier flush1 must not be blocked by later pack 2 re-upload (#4320)")
+        .unwrap()
+        .unwrap();
+
+    // A second flush covering pack 2 MUST still wait until pack 2's retry finishes.
+    let mut flush2 = tokio::spawn({
+        let cas = Arc::clone(&writer.cas);
+        async move { cas.flush().await }
+    });
+    tokio::select! {
+        res = &mut flush2 => panic!("flush2 must wait for pack 2 retry, finished early: {res:?}"),
+        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    p2_retry_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), flush2)
+        .await
+        .expect("flush2 must finish once pack 2 retry is released")
+        .unwrap()
+        .unwrap();
+    assert_eq!(writer.get(&blob_2).await.as_deref(), Ok(&blob_2[..]));
+}
+
+/// Review 690 #4318: manifest-driven retries must re-enter the bounded `AT_ONCE` (4) upload queue
+/// rather than launching unbounded concurrent upload futures directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manifest_reuploads_respect_at_once_concurrency_limit() {
+    let cluster = Cluster::new();
+    let writer = cluster.node(
+        "writer",
+        Settings { flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+
+    let mut blobs = Vec::new();
+    for i in 0u64..5 {
+        let b = noise(0x4318_00 + i, 2048);
+        writer.put(&[&b]).await;
+        writer.cas.writer.seal().await.unwrap();
+        blobs.push(b);
+    }
+    assert!(
+        eventually(|| writer.cas.counts.packs_uploaded.load(Ordering::Relaxed) >= 5).await,
+        "all 5 initial packs must upload before manifest write"
+    );
+
+    // Delete and retire all 5 packs so one `write_manifests` pass requeues all 5 at once.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut forwarders = Vec::new();
+    for (idx, b) in blobs.iter().enumerate() {
+        let sha = format::sha256(b);
+        let remote = {
+            let idx = writer.cas.index.lock().unwrap();
+            idx.peek(&sha).and_then(|e| e.remote.clone()).expect("remote location")
+        };
+        cluster.raw.delete(&remote.key).await.unwrap();
+        let q_gen = writer.cas.quarantine_gen();
+        assert!(writer.cas.retire_pack_and_coord_if_current(&remote.key, &sha, &remote, q_gen));
+        let held = Arc::new(tokio::sync::Notify::new());
+        cluster.objects.rule(
+            Op::Put,
+            &remote.key,
+            1,
+            Act::Hold(Arc::clone(&gate), Arc::clone(&held)),
+        );
+        let tx = tx.clone();
+        forwarders.push(tokio::spawn(async move {
+            held.notified().await;
+            let _ = tx.send(idx);
+        }));
+    }
+    drop(tx);
+
+    let flush = tokio::spawn({
+        let cas = Arc::clone(&writer.cas);
+        async move { cas.flush().await }
+    });
+
+    // Wait for AT_ONCE (4) concurrent re-uploads to reach their PUT gates; the 5th MUST remain
+    // queued until one of the first 4 finishes.
+    for _ in 0..4 {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("4 concurrent re-uploads must start within 5s")
+            .expect("forwarder channel open");
+    }
+    tokio::select! {
+        extra = rx.recv() => {
+            panic!("5th manifest re-upload bypassed AT_ONCE = 4 concurrency limit (#4318): {extra:?}")
+        }
+        () = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+
+    gate.add_permits(5);
+    tokio::time::timeout(Duration::from_secs(5), flush)
+        .await
+        .expect("flush must complete once re-upload gate is released")
+        .unwrap()
+        .unwrap();
+    for handle in forwarders {
+        let _ = handle.await;
+    }
+}
+
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint
 /// format must preserve existing dirty `.pack` and `.up` files and atomically upgrade `.origin`,
 /// whereas an unformatted bucket with a mismatched `.origin` still refuses dirty `.pack` files.
