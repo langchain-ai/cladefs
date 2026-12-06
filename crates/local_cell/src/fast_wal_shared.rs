@@ -866,6 +866,7 @@ pub(crate) mod wire {
             expected.segment,
         )?;
         let _ = header;
+        // An offset past usize is past `bytes`: not there.
         let matches_at_offset = usize::try_from(start_offset)
             .ok()
             .and_then(|start| start.checked_add(expected_payload.len()).map(|end| (start, end)))
@@ -1215,7 +1216,7 @@ impl SharedFastWalHub {
             };
             let mut urge_now = false;
             if stale && rules().wal_shared_degrade_on_fence {
-                let _ = sink.set_degraded_flag(true);
+                sink.set_degraded_flag(true);
                 urge_now = true;
             }
             s.cells.insert(
@@ -1506,7 +1507,7 @@ impl SharedFastWalDriver {
                             let last_ep = outcome.commits.last().map_or(0, |c| c.epoch);
                             if last_ep > reg.sink.head_acked() {
                                 reg.halted_until = reg.halted_until.max(last_ep);
-                                let _ = reg.sink.set_degraded_flag(true);
+                                reg.sink.set_degraded_flag(true);
                                 urge = true;
                             }
                         }
@@ -1518,7 +1519,7 @@ impl SharedFastWalDriver {
                             let last_ep = outcome.commits.last().map_or(0, |c| c.epoch);
                             if last_ep > reg.sink.head_acked() {
                                 reg.halted_until = reg.halted_until.max(last_ep);
-                                let _ = reg.sink.set_degraded_flag(true);
+                                reg.sink.set_degraded_flag(true);
                                 urge = true;
                             }
                         }
@@ -1533,7 +1534,7 @@ impl SharedFastWalDriver {
                         if last_ep > reg.sink.head_acked() {
                             reg.halted_until = reg.halted_until.max(last_ep);
                         }
-                        let _ = reg.sink.set_degraded_flag(true);
+                        reg.sink.set_degraded_flag(true);
                         urge = true;
                     }
                 }
@@ -1570,7 +1571,7 @@ impl SharedFastWalDriver {
                     let last_ep = commits.last().map_or(0, |c| c.epoch);
                     if last_ep > reg.sink.head_acked() {
                         reg.halted_until = reg.halted_until.max(last_ep);
-                        let _ = reg.sink.set_degraded_flag(true);
+                        reg.sink.set_degraded_flag(true);
                         urge.push(reg.sink.clone());
                     }
                 }
@@ -1632,7 +1633,7 @@ impl SharedFastWalDriver {
                     if cur_stream == outcome.target_stream
                         && (reg.sink.head_acked() >= reg.halted_until || !rules().wal_contiguous)
                     {
-                        let _ = reg.sink.set_degraded_flag(false);
+                        reg.sink.set_degraded_flag(false);
                     }
                 }
             }
@@ -2219,7 +2220,7 @@ impl SharedFastWalDriver {
                 if last_ep > sink.head_acked() {
                     reg.halted_until = reg.halted_until.max(last_ep);
                 }
-                let _ = sink.set_degraded_flag(true);
+                sink.set_degraded_flag(true);
                 urge = true;
             }
         }
@@ -2454,6 +2455,7 @@ impl SharedFastWalDriver {
                 Err(err @ (bucket::Error::Refused(_) | bucket::Error::Unsupported)) => {
                     return Err(err);
                 }
+                // Any other answer, credentials still expired among them: probe again.
                 Err(_) => {}
             }
         }
@@ -2560,8 +2562,8 @@ impl SharedFastWalDriver {
                     let new_offset = match self.fast_bucket.head(&key).await {
                         Ok(meta) => meta.size,
                         Err(bucket::Error::NotFound) => 0,
-                        Err(_) => {
-                            self.abort_stream_without_overwrite();
+                        Err(err) => {
+                            self.abort_stream_on(&key, &err);
                             return false;
                         }
                     };
@@ -2573,8 +2575,8 @@ impl SharedFastWalDriver {
                             payload_holding.hold(cap);
                             payload = bytes;
                         }
-                        Err(_) => {
-                            self.abort_stream_without_overwrite();
+                        Err(err) => {
+                            self.abort_stream_on(&key, &err);
                             return false;
                         }
                     }
@@ -2639,7 +2641,12 @@ impl SharedFastWalDriver {
                                                     payload = bytes;
                                                     continue;
                                                 }
-                                                Err(_) => return false,
+                                                Err(err) => {
+                                                    log::error!(
+                                                        "cladefs: shared fast WAL {key}: encoding its batch: {err}"
+                                                    );
+                                                    return false;
+                                                }
                                             }
                                         }
                                         self.halt_uncovered_cells(&encoded_cells);
@@ -2783,7 +2790,10 @@ impl SharedFastWalDriver {
                                             payload_holding.hold(cap);
                                             payload = bytes;
                                         }
-                                        Err(_) => {
+                                        Err(err) => {
+                                            log::error!(
+                                                "cladefs: shared fast WAL {key}: encoding its batch: {err}"
+                                            );
                                             for ec in &encoded_cells {
                                                 self.halt_cell_on_drop(
                                                     ec.reg_id, &ec.sink, ec.last_ep,
@@ -2844,7 +2854,12 @@ impl SharedFastWalDriver {
                                                 payload = bytes;
                                                 continue;
                                             }
-                                            Err(_) => return false,
+                                            Err(err) => {
+                                                log::error!(
+                                                    "cladefs: shared fast WAL {key}: encoding its batch: {err}"
+                                                );
+                                                return false;
+                                            }
                                         }
                                     }
                                     self.halt_uncovered_cells(&encoded_cells);
@@ -3071,7 +3086,7 @@ impl SharedFastWalDriver {
                         && reg.stream_epoch == batch_stream_epoch
                         && (ec.sink.head_acked() >= reg.halted_until || !rules().wal_contiguous)
                     {
-                        let _ = ec.sink.set_degraded_flag(false);
+                        ec.sink.set_degraded_flag(false);
                     }
                 }
             }
@@ -3281,8 +3296,8 @@ impl SharedFastWalDriver {
                                 {
                                     Ok(true) => continue,
                                     Ok(false) => return false,
-                                    Err(_) => {
-                                        self.abort_stream_without_overwrite();
+                                    Err(err) => {
+                                        self.abort_stream_on(&key, &err);
                                         return false;
                                     }
                                 }
@@ -3319,8 +3334,8 @@ impl SharedFastWalDriver {
                         {
                             Ok(true) => continue,
                             Ok(false) => return false,
-                            Err(_) => {
-                                self.abort_stream_without_overwrite();
+                            Err(err) => {
+                                self.abort_stream_on(&key, &err);
                                 return false;
                             }
                         }
@@ -3374,6 +3389,7 @@ impl SharedFastWalDriver {
             for reg in s.cells.values_mut() {
                 if reg.stream_epoch <= old_stream {
                     if degrade {
+                        // Cancel any in-flight large upload on the outgoing stream (`#4064`).
                         let _ = reg.large_cancel.take();
                         let mut dropped_uncovered = false;
                         if let Some((commits, _holdings)) = reg.ready_large.take() {
@@ -3414,6 +3430,12 @@ impl SharedFastWalDriver {
     /// for `CFTX` overwrite so evidence is preserved (`#4067`).
     fn abort_stream_without_overwrite(&mut self) {
         self.rotate_stream_on_driver(true, false);
+    }
+
+    /// Ends the stream on `err`, said in the log, rotating without overwriting.
+    fn abort_stream_on(&mut self, key: &str, err: &dyn std::fmt::Display) {
+        log::warn!("cladefs: shared fast WAL {key}: {err}; rotating without overwriting");
+        self.abort_stream_without_overwrite();
     }
 }
 

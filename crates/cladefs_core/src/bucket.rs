@@ -5773,13 +5773,14 @@ mod tests {
                 super::publish_peers_on(&routed, vec!["127.0.0.1:9100".into()]).await.unwrap();
             assert_eq!(generation, 1);
 
-            // Expect exactly 2 GETs on `home`: 1 for `identity` (via `resolve_authority`) + 1 for
-            // `events` (inside `events::publish`), never 2 `identity` reads.
+            // Expect exactly 3 GETs on `home`: 1 for `identity` (via `resolve_authority`), 1 for
+            // `formats` (`gates::ensure_formatted`, board 16149) and 1 for `events` (inside
+            // `events::publish`), never 2 `identity` reads.
             let gets_after = home.stats().requests(Request::Get);
             assert_eq!(
                 gets_after - gets_before,
-                2,
-                "publish_peers_on should read identity once plus events once (got {} GETs)",
+                3,
+                "publish_peers_on should read identity, formats and events once each (got {} GETs)",
                 gets_after - gets_before
             );
             let update = bucket_cell::events::Poller::new()

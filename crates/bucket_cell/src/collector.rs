@@ -361,6 +361,7 @@ async fn walk_shared_wal_framing<F: Bucket>(
         pos: u64,
         need: usize,
     ) -> Result<Option<Vec<u8>>, Error> {
+        // A need past u64 is past the object's end, as one past `total_size` is: none.
         let Some(need_u64) = u64::try_from(need).ok() else { return Ok(None) };
         let Some(end) = pos.checked_add(need_u64) else { return Ok(None) };
         if end > total_size {
@@ -1158,7 +1159,7 @@ impl Collector {
                         refused_in_a_row += 1;
                     }
                     failed_count += 1;
-                    let _ = failed.get_or_insert(err);
+                    failed = failed.or(Some(err));
                 }
             }
         }

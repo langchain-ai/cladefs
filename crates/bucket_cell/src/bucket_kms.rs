@@ -472,6 +472,7 @@ async fn shred_buckets_inner(
     let own = match (found, &home_registry) {
         (Ok(Some(found)), _) => Ok(Some(found.number)),
         (Err(why), _) => Err(format!("the host's bucket's identity: {why}")),
+        // The registry's error is in `failed` already, from its read above.
         (Ok(None), Err(_)) => Err("the host's bucket's identity: none, its registry unread".into()),
         (Ok(None), Ok(None)) => Ok(None),
         (Ok(None), Ok(Some(registry))) => match identity::formatting(registry) {

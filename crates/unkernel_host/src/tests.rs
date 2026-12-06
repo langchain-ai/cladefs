@@ -80,8 +80,7 @@ fn boot_real_unkernel_exec_and_dax_roundtrip() {
         let initrd = base.join("base.cpio");
         (k, initrd.exists().then_some(initrd))
     } else {
-        let candidates =
-            ["gpl/unkernel/js/unkernel.wasm", "../../gpl/unkernel/js/unkernel.wasm"];
+        let candidates = ["gpl/unkernel/js/unkernel.wasm", "../../gpl/unkernel/js/unkernel.wasm"];
         let Some(p) = candidates.iter().map(std::path::PathBuf::from).find(|p| p.exists()) else {
             eprintln!(
                 "skipping boot_real_unkernel_exec_and_dax_roundtrip: set UNKERNEL_KERNEL or UNKERNEL_E2E_DIR"
