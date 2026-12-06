@@ -1026,9 +1026,8 @@ pub fn remove_verified_unmade_dir_on(
             anyhow::bail!("{} already carries a deletion tombstone", cell_dir.display());
         }
 
-        crate::deferral::forget_on(host, cell_dir);
         let mut local_removed = false;
-        let removed: Result<(), Error> = crate::footprint::removing_on(host, cell_dir, || {
+        let removed: Result<(), Error> = (|| {
             unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
             // SAFETY: `dir_fd` is a valid open directory descriptor.
             if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
@@ -1040,7 +1039,12 @@ pub fn remove_verified_unmade_dir_on(
                 if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
                     return Ok(false);
                 }
-                unlinkat_rmdir(parent_fd, name)
+                let removed = unlinkat_rmdir(parent_fd, name)?;
+                if removed {
+                    crate::deferral::forget_on(host, cell_dir);
+                    host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+                }
+                Ok(removed)
             })?;
             local_removed = unlinked;
             if unlinked {
@@ -1048,10 +1052,14 @@ pub fn remove_verified_unmade_dir_on(
                     .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
             }
             Ok(())
-        });
+        })();
+        // Discharge the pinned `expected_inode` footprint only when we actually unlinked it, while
+        // `dir_fd` still keeps that inode pinned against reuse so a skipped unlink can never
+        // discharge a live replacement directory (review 680 #4291, board 16304).
         if local_removed {
-            host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+            crate::footprint::forget_pinned_id_on(host, expected_inode);
         }
+        drop(dir_fd);
         removed
     }
     #[cfg(not(all(unix, not(madsim))))]
@@ -1139,9 +1147,8 @@ pub fn discard_created_unmade_dir_on(
             return;
         }
 
-        crate::deferral::forget_on(host, cell_dir);
         let mut local_removed = false;
-        let removed: Result<(), Error> = crate::footprint::removing_on(host, cell_dir, || {
+        let removed: Result<(), Error> = (|| {
             unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"store", 0)?;
             // SAFETY: `dir_fd` is a valid open directory descriptor.
             if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
@@ -1153,7 +1160,12 @@ pub fn discard_created_unmade_dir_on(
                 if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
                     return Ok(false);
                 }
-                unlinkat_rmdir(parent_fd, name)
+                let removed = unlinkat_rmdir(parent_fd, name)?;
+                if removed {
+                    crate::deferral::forget_on(host, cell_dir);
+                    host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+                }
+                Ok(removed)
             })?;
             local_removed = unlinked;
             if unlinked {
@@ -1161,9 +1173,12 @@ pub fn discard_created_unmade_dir_on(
                     .map_err(|err| Error::new(RemovedAfterSyncError(err)))?;
             }
             Ok(())
-        });
+        })();
+        // Discharge the pinned `expected_inode` footprint only when we actually unlinked it, while
+        // `dir_fd` still keeps that inode pinned against reuse so a skipped unlink can never
+        // discharge a live replacement directory (review 680 #4291, board 16304).
         if local_removed {
-            host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
+            crate::footprint::forget_pinned_id_on(host, expected_inode);
         }
         if let Err(err) = removed {
             log::warn!("cladefs: removing {}, which a making left: {err:#}", cell_dir.display());

@@ -861,7 +861,7 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
         while uploading.len() < AT_ONCE
             && let Some((seq, pack)) = queue.pop_front()
         {
-            uploading.push(upload(Arc::clone(&cas), seq, pack));
+            uploading.push(upload(Arc::clone(&cas), seq, pack, false));
         }
         tokio::select! {
             received = handed.recv(), if handed_open => match received {
@@ -869,8 +869,11 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                 None => handed_open = false,
             },
             Some(done) = uploading.next(), if !uploading.is_empty() => {
-                uploaded(&cas, done);
-                check_actions(&cas, false).await;
+                if let Some((seq, pack, force_repack)) = uploaded(&cas, done) {
+                    uploading.push(upload(Arc::clone(&cas), seq, pack, force_repack));
+                } else {
+                    check_actions(&cas, false).await;
+                }
             }
             _ = actions.tick() => {
                 check_actions(&cas, true).await;
@@ -1039,13 +1042,17 @@ struct Uploaded {
     /// Whether an immediate manifest was already published for this pack inside `upload` (for
     /// old-dated packs outside the recent-day window; board 15987).
     manifested: bool,
+    /// Generation fence captured right before `put_pack` so `uploaded()` refuses to confirm or
+    /// allow eviction if a newer 404/retirement/replacement intervened (review 685 #4304, board
+    /// 16309).
+    fence: Option<super::UploadFence>,
     /// How many of its blobs were dropped, damaged on the host's disk, and why.
     lost: Option<(u64, String)>,
 }
 
 /// Uploads pack `seq`, tried again until the bucket has it: the pack uploaded, which is another
 /// made of its blobs if it couldn't be as it was, or none if none of its blobs was whole.
-async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
+async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>, mut force_repack: bool) -> Uploaded {
     let mut failures = 0u32;
     let mut failed = |why: String, key: &str| {
         failures = failures.saturating_add(1);
@@ -1060,42 +1067,74 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
         let checked = local_cell::upload::blocking(|| check(&cas, &pack));
         let (records, pending_damage) = match checked {
             Ok(Checked::Whole(bytes)) => {
-                let bytes = bucket_cell::Bytes::from(bytes);
-                match put_pack(&cas, &key, &bytes).await {
-                    Put::Uploaded => {
-                        // If a recovered/delayed pack's creation date falls outside the
-                        // today/yesterday on-demand pack discovery window, publish a current-day
-                        // manifest BEFORE marking the pack `.up` on disk so a restart before the
-                        // manifest lands re-advertises it on recovery (review 517 #3322, review
-                        // 526 #3386).
-                        let mut manifested = false;
-                        if !super::remote::is_recent_day(&cas, pack.date()) {
-                            let listed =
-                                [Listed { key: Arc::from(key.as_str()), table: pack.table() }];
-                            if let Err(why) = super::remote::write_manifest(&cas, &listed).await {
-                                let failures = failed(
-                                    format!("advertising old-dated pack in manifest: {why}"),
-                                    &key,
-                                );
-                                cas.bucket.pause(failures).await;
-                                continue;
+                let table = pack.table();
+                if force_repack {
+                    (whole_records(&bytes, &table), None)
+                } else {
+                    let fence = cas.pack_upload_fence(&key, &table.entries);
+                    let bytes = bucket_cell::Bytes::from(bytes);
+                    match put_pack(&cas, &key, &bytes).await {
+                        Put::Uploaded => {
+                            // If a recovered/delayed pack's creation date falls outside the
+                            // today/yesterday on-demand pack discovery window, publish a
+                            // current-day manifest BEFORE marking the pack `.up` on disk so a
+                            // restart before the manifest lands re-advertises it on recovery
+                            // (review 517 #3322, review 526 #3386).
+                            let mut manifested = false;
+                            if !super::remote::is_recent_day(&cas, pack.date()) {
+                                let listed =
+                                    [Listed { key: Arc::from(key.as_str()), table: table.clone() }];
+                                if let Err(why) = super::remote::write_manifest(&cas, &listed).await
+                                {
+                                    let failures = failed(
+                                        format!("advertising old-dated pack in manifest: {why}"),
+                                        &key,
+                                    );
+                                    cas.bucket.pause(failures).await;
+                                    continue;
+                                }
+                                cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
+                                manifested = true;
                             }
-                            cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
-                            manifested = true;
+                            match cas.check_upload_fence(&key, &table.entries, &fence) {
+                                super::ConfirmUpload::Confirmed => {
+                                    return Uploaded {
+                                        seq,
+                                        pack: Some(pack),
+                                        manifested,
+                                        fence: Some(fence),
+                                        lost,
+                                    };
+                                }
+                                super::ConfirmUpload::Retry => {
+                                    let failures = failed(
+                                        "pack retired or quarantined during upload".to_owned(),
+                                        &key,
+                                    );
+                                    cas.bucket.pause(failures).await;
+                                    continue;
+                                }
+                                super::ConfirmUpload::Repack => {
+                                    log::warn!(
+                                        "cladefsd: CAS: {key}: pack key invalidated during \
+                                         upload: its blobs uploaded under another key"
+                                    );
+                                    (whole_records(&bytes, &table), None)
+                                }
+                            }
                         }
-                        return Uploaded { seq, pack: Some(pack), manifested, lost };
-                    }
-                    Put::Taken => {
-                        log::error!(
-                            "cladefsd: CAS: {key}: another object is there: its blobs uploaded \
-                             under another key"
-                        );
-                        (whole_records(&bytes, &pack.table()), None)
-                    }
-                    Put::Failed(why) => {
-                        let failures = failed(why, &key);
-                        cas.bucket.pause(failures).await;
-                        continue;
+                        Put::Taken => {
+                            log::error!(
+                                "cladefsd: CAS: {key}: another object is there: its blobs \
+                                 uploaded under another key"
+                            );
+                            (whole_records(&bytes, &table), None)
+                        }
+                        Put::Failed(why) => {
+                            let failures = failed(why, &key);
+                            cas.bucket.pause(failures).await;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1115,6 +1154,7 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
         };
         match local_cell::upload::blocking(|| repack(&cas, &pack, &records)) {
             Ok(repacked) => {
+                force_repack = false;
                 // Only record corruption and lost-blob counts once `repack` has actually retired
                 // the damaged pack so failed repack retries never overcount the same damaged blobs
                 // (review 509 finding 3218, review 571 #3678).
@@ -1132,7 +1172,9 @@ async fn upload(cas: Arc<Cas>, seq: u64, mut pack: Arc<Pack>) -> Uploaded {
                         bucket_cell::buggify::probe("cas_pack_repacked");
                         pack = again;
                     }
-                    None => return Uploaded { seq, pack: None, manifested: false, lost },
+                    None => {
+                        return Uploaded { seq, pack: None, manifested: false, fence: None, lost };
+                    }
                 }
             }
             Err(err) => {
@@ -1169,11 +1211,23 @@ fn manifest_pressure(cas: &Cas, listed: &[PendingManifest]) -> bool {
 /// `.pack` file to `.up` and allow eviction now; otherwise keep `.pack` non-evictable on disk
 /// until `write_manifests` durably publishes its batched manifest so a crash before manifest
 /// publication re-publishes it on recovery (board 15987).
-fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
-    let Uploaded { seq, pack, manifested, lost } = done;
+///
+/// Returns `Some((seq, pack, force_repack))` if a concurrent 404/retirement/replacement intervened
+/// between `put_pack` and confirmation, leaving the local `.pack` intact and non-evictable so the
+/// uploader retries or repacks before confirming outputs (review 685 #4304, board 16309).
+fn uploaded(cas: &Arc<Cas>, done: Uploaded) -> Option<(u64, Arc<Pack>, bool)> {
+    let Uploaded { seq, pack, manifested, fence, lost } = done;
     let mut should_evict = false;
     if let Some(pack) = pack {
         let key: Arc<str> = pack.key(&cas.settings).into();
+        let table = pack.table();
+        if let Some(fence) = fence {
+            match cas.try_confirm_uploaded_pack(&key, &table.entries, &fence) {
+                super::ConfirmUpload::Confirmed => {}
+                super::ConfirmUpload::Retry => return Some((seq, pack, false)),
+                super::ConfirmUpload::Repack => return Some((seq, pack, true)),
+            }
+        }
         if manifested {
             if let Err(err) = local_cell::upload::blocking(|| cas.store.manifested(&pack)) {
                 log::warn!(
@@ -1184,7 +1238,6 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
         } else {
             cas.store.in_bucket(&pack);
         }
-        let table = pack.table();
         bucket_cell::buggify::probe("cas_pack_uploaded");
         cas.counts.packs_uploaded.fetch_add(1, Ordering::Relaxed);
         cas.counts.bytes_uploaded.fetch_add(pack.size(), Ordering::Relaxed);
@@ -1197,7 +1250,6 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
                 told.push((*sha, peer::location(&digest, Some(&remote), None)));
             }
         }
-        cas.confirm_uploaded_pack(&key, &table.entries);
         if !manifested {
             let entry_count = table.entries.len() as u64;
             let kick = {
@@ -1224,6 +1276,7 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
     if should_evict {
         cas.evict_soon(cas.settings.disk_bytes);
     }
+    None
 }
 
 /// Looks at the action results waiting: each whose outputs are all in the bucket, as the bucket

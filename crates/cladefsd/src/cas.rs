@@ -993,6 +993,26 @@ impl ConflictQuarantine {
     }
 }
 
+/// Generation snapshot captured before `put_pack` so a concurrent 404, corruption retirement,
+/// quarantine, or replacement during upload or inline manifest publication is detected before
+/// confirming outputs or allowing local eviction (review 685 #4304, board 16309).
+pub(crate) struct UploadFence {
+    pack_gen: u64,
+    coord_gens: Vec<u64>,
+}
+
+/// Result of attempting to atomically publish an uploaded pack's coordinates under [`UploadFence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmUpload {
+    /// No conflicting retirement/replacement intervened; all entries are now confirmed.
+    Confirmed,
+    /// A concurrent 404, coordinate retirement, quarantine, or reconciliation intervened; caller
+    /// must re-validate/re-upload without confirming outputs or allowing local eviction.
+    Retry,
+    /// The pack key is invalidated by `replaced_packs`; caller must repack under a fresh key.
+    Repack,
+}
+
 /// Metadata-commit outcome of [`Cas::confirm_remote_if_current`] (review 680 #4288).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConfirmOutcome {
@@ -2090,16 +2110,87 @@ impl Cas {
         }
     }
 
+    /// Captures the pack and per-coordinate mutation generations BEFORE `put_pack` begins so a
+    /// concurrent post-PUT 404, corruption retirement, quarantine, or replacement cannot be
+    /// silently erased by delayed upload confirmation (review 685 #4304, board 16309).
+    pub(crate) fn pack_upload_fence(
+        &self,
+        pack_key: &str,
+        entries: &[(Sha, format::Stored)],
+    ) -> UploadFence {
+        let key: Arc<str> = Arc::from(pack_key);
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        let pack_gen = quarantined.pack_gen(pack_key);
+        let coord_gens = entries
+            .iter()
+            .map(|&(sha, stored)| {
+                let remote = Remote { key: Arc::clone(&key), stored };
+                quarantined.coord_gen(sha, &remote)
+            })
+            .collect();
+        UploadFence { pack_gen, coord_gens }
+    }
+
+    /// Read-only pre-check of [`UploadFence`] used inside `upload()` after `put_pack` (and any
+    /// inline manifest write) to detect intervening retirements or replacements immediately before
+    /// returning to the uploader loop (board 16309).
+    pub(crate) fn check_upload_fence(
+        &self,
+        pack_key: &str,
+        entries: &[(Sha, format::Stored)],
+        fence: &UploadFence,
+    ) -> ConfirmUpload {
+        let key: Arc<str> = Arc::from(pack_key);
+        let replaced = self.replaced_packs.lock().unwrap();
+        let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
+        Self::upload_fence_status(&replaced, &pending_reconcile, &quarantined, &key, entries, fence)
+    }
+
+    fn upload_fence_status(
+        replaced: &ReplacedPacks,
+        pending_reconcile: &HashSet<Arc<str>>,
+        quarantined: &ConflictQuarantine,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+        fence: &UploadFence,
+    ) -> ConfirmUpload {
+        if replaced.is_reject_all(pack_key)
+            || entries.iter().any(|&(sha, stored)| {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                replaced.rejects(sha, &remote)
+            })
+        {
+            return ConfirmUpload::Repack;
+        }
+        if pending_reconcile.contains(pack_key.as_ref())
+            || quarantined.keys.contains_key(pack_key.as_ref())
+            || quarantined.pack_gen(pack_key) != fence.pack_gen
+            || fence.coord_gens.len() != entries.len()
+        {
+            return ConfirmUpload::Retry;
+        }
+        for (&(sha, stored), &expected_coord_gen) in entries.iter().zip(fence.coord_gens.iter()) {
+            let remote = Remote { key: Arc::clone(pack_key), stored };
+            if quarantined.coord_gen(sha, &remote) != expected_coord_gen {
+                return ConfirmUpload::Retry;
+            }
+        }
+        ConfirmUpload::Confirmed
+    }
+
     /// Atomically publishes every entry of a pack this host just uploaded to the bucket under one
-    /// lock acquisition and a single pack-epoch bump (`quarantined.bump_pack`), so pre-upload 404s
-    /// are fenced out while a post-upload 404 or corruption failure on one record can never be
-    /// masked or undone by confirming a sibling record of the same PUT (review 680 #4290, review
-    /// 683 #4302).
-    pub(crate) fn confirm_uploaded_pack(
+    /// lock acquisition and a single pack-epoch bump (`quarantined.bump_pack`), fenced against
+    /// `fence` captured before `put_pack` so pre-upload 404s are cleared while any concurrent
+    /// post-upload 404, corruption failure, quarantine, or replacement rejects publication and
+    /// forces revalidation/re-upload before confirming outputs or allowing local eviction (review
+    /// 680 #4290, review 683 #4302, review 685 #4304, board 16309).
+    pub(crate) fn try_confirm_uploaded_pack(
         &self,
         pack_key: &Arc<str>,
         entries: &[(Sha, format::Stored)],
-    ) {
+        fence: &UploadFence,
+    ) -> ConfirmUpload {
         let mut discovered: Vec<(Digest, Remote)> = Vec::new();
         {
             let mut index = self.index.lock().unwrap();
@@ -2108,17 +2199,22 @@ impl Cas {
             let replaced = self.replaced_packs.lock().unwrap();
             let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
             let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            if pending_reconcile.contains(pack_key.as_ref()) || replaced.is_reject_all(pack_key) {
-                return;
+            let status = Self::upload_fence_status(
+                &replaced,
+                &pending_reconcile,
+                &quarantined,
+                pack_key,
+                entries,
+                fence,
+            );
+            if status != ConfirmUpload::Confirmed {
+                return status;
             }
             retired_packs.remove(pack_key);
             quarantined.bump_pack(pack_key);
             discovered.reserve(entries.len());
             for &(sha, stored) in entries {
                 let remote = Remote { key: Arc::clone(pack_key), stored };
-                if replaced.rejects(sha, &remote) {
-                    continue;
-                }
                 retired.remove(&(sha, remote.clone()));
                 index.update(sha, |entry| {
                     if entry.is_retired_coord(&remote) {
@@ -2138,6 +2234,7 @@ impl Cas {
             self.refresher.note_bucket_digest(digest);
             self.refresher.capture_discovered(digest, &remote);
         }
+        ConfirmUpload::Confirmed
     }
 
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
@@ -3965,25 +4062,30 @@ impl Cas {
                             let mut checks = Vec::with_capacity(recovered.len());
                             for (digest, (remote, live_suffix_gen)) in recovered {
                                 checks.push(async move {
-                                    let res = match live_suffix_gen {
-                                        Some(suffix_gen) => {
-                                            remote::read_at_gen(self, &digest, &remote, suffix_gen)
-                                                .await
-                                        }
-                                        None => remote::read(self, &digest, &remote).await,
-                                    };
-                                    match res {
-                                        Ok(Some(outcome))
+                                    let seen_gen =
+                                        live_suffix_gen.unwrap_or_else(|| self.quarantine_gen());
+                                    match remote::read_at_gen(self, &digest, &remote, seen_gen)
+                                        .await
+                                    {
+                                        Ok(remote::ReadAtGen::Found(outcome))
                                             if outcome.confirmed
                                                 || (live_suffix_gen.is_some()
                                                     && outcome.verified_direct) =>
                                         {
                                             Ok((digest, Some(remote), false))
                                         }
-                                        Ok(Some(_)) if live_suffix_gen.is_some() => {
+                                        Ok(remote::ReadAtGen::Found(_))
+                                            if live_suffix_gen.is_some() =>
+                                        {
                                             Ok((digest, None, true))
                                         }
-                                        Ok(Some(_) | None) => Ok((digest, None, false)),
+                                        Ok(remote::ReadAtGen::Superseded) => {
+                                            Ok((digest, None, true))
+                                        }
+                                        Ok(
+                                            remote::ReadAtGen::Found(_)
+                                            | remote::ReadAtGen::Missing,
+                                        ) => Ok((digest, None, false)),
                                         Err(err) => Err(err),
                                     }
                                 });
@@ -4012,7 +4114,18 @@ impl Cas {
                                 verified.insert(d, r);
                             }
                         }
-                        if retry_stale.is_empty() || attempt == 1 {
+                        if retry_stale.is_empty() {
+                            break;
+                        }
+                        if attempt == 1 {
+                            // If a concurrent pack replacement superseded revalidation a second
+                            // time, surface a retriable UNAVAILABLE error rather than falsely
+                            // reporting a durable output as missing (review 685 #4305, board
+                            // 16310).
+                            refresh_err.get_or_insert_with(|| {
+                                "pack metadata superseded concurrently during revalidation"
+                                    .to_owned()
+                            });
                             break;
                         }
                         remaining = retry_stale;

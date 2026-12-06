@@ -2635,6 +2635,19 @@ impl Vm {
         if !lazy {
             vm.list_resolved()?;
         }
+        // Register in `daemon.memory_backends` after every handshake `Map`/`Mapped` exchange has
+        // completed (so a stalled handshake still fails fast with `EBUSY`; board 15775) and BEFORE
+        // sending `ToVmm::Ready` so any caller observing `ToVmm::Ready` is guaranteed to see the
+        // live backend registered instead of racing into the quiesced `hold_for_promote` `EBUSY`
+        // path (board 16182, comment 16211). If `send_within` fails, `vm` drops immediately and
+        // unregisters `_live_guard` and `swaps`.
+        vm._live_guard = Some(vm.tenant.daemon().memory_backends.register(
+            vm.tenant.daemon(),
+            cell_key,
+            swaps_tx,
+            vm.bell.clone(),
+            vm.tenant.memory_arena().clone(),
+        ));
         {
             let writer = vm.writer.lock().unwrap();
             send_within(
@@ -2646,15 +2659,6 @@ impl Vm {
                 vm.tenant.daemon(),
             )?;
         }
-        // Register in `daemon.memory_backends` only once handshake has completed and `Vm::run()`
-        // is about to start polling `self.swaps` (board 15775).
-        vm._live_guard = Some(vm.tenant.daemon().memory_backends.register(
-            vm.tenant.daemon(),
-            cell_key,
-            swaps_tx,
-            vm.bell.clone(),
-            vm.tenant.memory_arena().clone(),
-        ));
         vm.handshake_deadline = None;
         Ok(vm)
     }

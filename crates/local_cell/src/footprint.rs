@@ -1561,14 +1561,22 @@ fn forget_pinned_on(host: &crate::Host, pinned: Option<PinnedDir>) {
     let Some(pinned) = pinned else {
         return;
     };
+    forget_pinned_id_on(host, pinned.id);
+    drop(pinned);
+}
+
+/// Removes and forgets the footprint for a directory whose `(dev, ino)` is pinned open by the
+/// caller's directory descriptor (review 680 #4291, board 16304). The caller must keep that
+/// descriptor open across this call so the kernel cannot reuse `id` before the ledger entry is
+/// removed, and must only call this when the pinned directory itself was actually removed.
+pub(crate) fn forget_pinned_id_on(host: &crate::Host, id: (u64, u64)) {
     let footprint = {
         let mut ledger = host.footprints.ledger.lock().unwrap();
-        ledger.as_mut().and_then(|map| map.remove(&pinned.id))
+        ledger.as_mut().and_then(|map| map.remove(&id))
     };
     if let Some(footprint) = footprint {
         footprint.forget();
     }
-    drop(pinned);
 }
 
 /// [`removing_on`] for `io::Result`-returning directory removals (such as
@@ -2572,6 +2580,85 @@ mod tests {
         drop(pin_old);
         drop(live_repl_dir);
         crate::remove_dir_all_on(&host, &repl_path).unwrap();
+        assert_eq!(allot_a.bytes(), 0);
+
+        // 8. Review 680 #4291 (board 16304): `remove_verified_unmade_dir_on` and
+        //    `discard_created_unmade_dir_on` must use the pinned `expected_inode` and gate
+        //    footprint discharge on actual unlink so a skipped unlink never discharges a live
+        //    replacement directory at the same path, while an actual unlink does discharge the
+        //    unmade directory's footprint.
+        let unmade_path = tenant_a.join(".staging-verified-unmade");
+        host_fs::create_dir_all(&unmade_path).unwrap();
+        let unmade_inode = dir_id(&unmade_path).unwrap();
+        {
+            let d = HostDir::new_on(&host, &unmade_path).unwrap();
+            let f = d.create("partial", false).unwrap();
+            f.write_at(&vec![0x11; GRANULE as usize], 0).unwrap();
+        }
+        assert_eq!(allot_a.bytes(), GRANULE);
+        crate::host::remove_verified_unmade_dir_on(&host, &unmade_path, Some(unmade_inode), None)
+            .unwrap();
+        assert_eq!(
+            allot_a.bytes(),
+            0,
+            "actual unlink in remove_verified_unmade_dir_on must discharge footprint (#16304)"
+        );
+        host_fs::create_dir_all(&unmade_path).unwrap();
+        let discard_inode = dir_id(&unmade_path).unwrap();
+        {
+            let d = HostDir::new_on(&host, &unmade_path).unwrap();
+            let f = d.create("partial-discard", false).unwrap();
+            f.write_at(&vec![0x12; GRANULE as usize], 0).unwrap();
+        }
+        assert_eq!(allot_a.bytes(), GRANULE);
+        crate::host::discard_created_unmade_dir_on(
+            &host,
+            &unmade_path,
+            Some(discard_inode),
+            None,
+            None,
+        );
+        assert_eq!(
+            allot_a.bytes(),
+            0,
+            "actual unlink in discard_created_unmade_dir_on must discharge footprint (#16304)"
+        );
+        // Now put a live replacement directory at `unmade_path` and invoke both cleanups with a
+        // mismatched `expected_inode`: neither may unlink the replacement or forget its footprint.
+        host_fs::create_dir_all(&unmade_path).unwrap();
+        let replacement_inode = dir_id(&unmade_path).unwrap();
+        let stale_inode = (replacement_inode.0, replacement_inode.1.wrapping_add(1));
+        let live_after = HostDir::new_on(&host, &unmade_path).unwrap();
+        let live_after_file = live_after.create("live", false).unwrap();
+        live_after_file.write_at(&vec![0x22; 2 * GRANULE as usize], 0).unwrap();
+        assert_eq!(allot_a.bytes(), 2 * GRANULE);
+        crate::host::remove_verified_unmade_dir_on(&host, &unmade_path, Some(stale_inode), None)
+            .unwrap();
+        crate::host::discard_created_unmade_dir_on(
+            &host,
+            &unmade_path,
+            Some(stale_inode),
+            None,
+            None,
+        );
+        assert!(host_fs::exists(&unmade_path).unwrap());
+        assert_eq!(
+            allot_a.bytes(),
+            2 * GRANULE,
+            "skipped unlink must never discharge a live replacement directory's footprint (#16304)"
+        );
+        assert!(
+            host.footprints
+                .ledger
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&replacement_inode)),
+            "live replacement directory must remain in footprint ledger (#16304)"
+        );
+        drop(live_after_file);
+        drop(live_after);
+        crate::remove_dir_all_on(&host, &unmade_path).unwrap();
         assert_eq!(allot_a.bytes(), 0);
     }
 }

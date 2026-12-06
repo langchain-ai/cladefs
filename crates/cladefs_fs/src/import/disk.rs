@@ -225,10 +225,13 @@ pub async fn import_disk_keeping_on(
                  pre-built disk image on this host",
             ));
         }
-        // Fail fast on missing/unreadable or invalid source before allocating a cell directory or
-        // ID.
+        // Fail fast on missing/unreadable or invalid source before probing external tools or
+        // allocating a cell directory or ID (board 16213).
         if options.fs == DiskFs::Raw {
             validate_raw_image_source(source, reference, disk_size)?;
+        } else {
+            #[cfg(target_os = "linux")]
+            validate_fs_image_source(source, reference)?;
         }
         // And on an `mke2fs` that can't read the tar an ext4 import streams it (board 16112).
         #[cfg(target_os = "linux")]
@@ -2550,6 +2553,35 @@ fn apply_at_metadata(
         ));
     }
     Ok(())
+}
+
+/// Validates a caller-supplied ext4/XFS disk image source path before probing external tools or
+/// allocating a cell directory (board 16213).
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn validate_fs_image_source(source: &Path, reference: Option<&str>) -> Result<(), Error> {
+    let meta = std::fs::metadata(source).map_err(|err| {
+        let errno = match err.kind() {
+            std::io::ErrorKind::NotFound => Errno::ENOENT,
+            std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+            _ => Errno::EIO,
+        };
+        Error::new(anyhow::Error::new(errno).context(format!("{}: {err}", source.display())))
+    })?;
+    if meta.is_file() {
+        if reference.is_some() {
+            return Err(Error::new(refused(
+                "a tar layer holds one image, which no reference names",
+            )));
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        return Ok(());
+    }
+    Err(Error::new(refused(format!(
+        "{} is neither a regular file nor a directory",
+        source.display()
+    ))))
 }
 
 /// Validates a caller-supplied raw disk image source path before creating any cell directory.

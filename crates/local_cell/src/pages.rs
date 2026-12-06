@@ -1346,6 +1346,10 @@ impl<F: File> Shared<F> {
         if pages.dirty_pages == 0 {
             pages.dirtied = None;
             pages.first_dirty = u64::MAX;
+            // Dropping the last dirty page leaves no stuck write-back on this file; clear
+            // `pages.failing` and decrement `cache.failing_disks` immediately instead of leaving
+            // the disk permanently marked failing until `Shared::drop` (board 11675).
+            self.note_failing(&mut pages, None);
         }
         drop(pages);
         self.cache.frames.put_many(removed);
@@ -2383,6 +2387,51 @@ mod tests {
         let mut under = vec![1; PAGE as usize];
         file.file().read_at(&mut under, 0).unwrap();
         assert_eq!(under, vec![0; PAGE as usize]);
+    }
+
+    /// Board 11675: when write-back fails on a disk-backed file and `Cached::cancel` drops its
+    /// last dirty pages, `drop_pages` must clear `pages.failing` and decrement `failing_disks`
+    /// back to 0 immediately rather than leaving the disk stuck failing until `Shared::drop`.
+    #[test]
+    fn cancel_clears_failing_disk_state() {
+        struct FailingWriteFile;
+        impl File for FailingWriteFile {
+            fn read_at(&self, buf: &mut [u8], _offset: u64) -> io::Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_at(&self, _buf: &[u8], _offset: u64) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn size(&self) -> io::Result<u64> {
+                Ok(0)
+            }
+            fn sync(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let disk =
+            bucket_cell::host_disk::HostDisk::in_memory(bucket_cell::host_disk::Sample::default);
+        let cache = cache(Options { expire: Duration::from_secs(3600), ..Options::default() });
+        let file = Cached::on_disk(FailingWriteFile, &cache, Some(disk)).unwrap();
+        file.write_at(&pattern(9, PAGE as usize), 0).unwrap();
+        assert!(file.write_back_whole().is_err(), "write-back must fail with EIO");
+        assert_eq!(cache.failing_disks.lock().unwrap().len(), 1);
+        assert!(file.shared.failing().is_some());
+        assert_eq!(cache.stuck.load(Ordering::Relaxed), PAGE);
+
+        file.cancel();
+        assert!(
+            cache.failing_disks.lock().unwrap().is_empty(),
+            "cancel() must clear failing_disks while file is still open (board 11675)"
+        );
+        assert!(file.shared.failing().is_none());
+        assert_eq!(cache.usage().dirty, 0);
+        assert_eq!(cache.stuck.load(Ordering::Relaxed), 0);
+
+        drop(file);
+        assert!(cache.failing_disks.lock().unwrap().is_empty());
     }
 
     /// Writes from many threads, synced as they go, each read back as written, the file holding

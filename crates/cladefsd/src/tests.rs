@@ -11761,8 +11761,16 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
     // (hotbed review 406 #2484).
     host();
 
+    let started = Instant::now();
+    let step = Arc::new(std::sync::Mutex::new(("init", started)));
+    let step_worker = Arc::clone(&step);
+    let mark = move |label: &'static str| {
+        *step_worker.lock().unwrap() = (label, Instant::now());
+    };
+
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
+        mark("setup_tempdir");
         let dir = tempfile::tempdir().unwrap();
         let disk_root = dir.path().join("disk0");
         let grants_dir = dir.path().join("grants");
@@ -11780,11 +11788,13 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
         let fifo_str = fifo.to_string_lossy().into_owned();
 
+        mark("configure_disks");
         let daemon = crate::Daemon::new();
         daemon.configure_disks(&[disk_root]).unwrap();
 
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
+            mark("bind_and_connect");
             let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
             let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
             let serving = tokio::spawn(crate::control::serve_control_with(
@@ -11806,6 +11816,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
 
             // 1. Positive control: valid regular files succeed through both RPCs, proving
             //    `keeping(daemon)` passed and the importers are actually reached (#2484).
+            mark("import_memory_valid");
             let mem_ok = client
                 .import_memory(ImportMemoryRequest {
                     file: valid_str.clone(),
@@ -11817,6 +11828,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
                 .expect("valid ImportMemory must succeed so FIFO rejection is not an auth/token error");
             assert_ne!(mem_ok.into_inner().cell, 0);
 
+            mark("import_image_raw_valid");
             let raw_ok = client
                 .import_image(ImportImageRequest {
                     capacity: 4 << 20,
@@ -11832,6 +11844,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
             assert_ne!(raw_ok.into_inner().cell, 0);
 
             // 2. FIFO inputs are rejected immediately with `InvalidArgument` without blocking.
+            mark("import_memory_fifo");
             let mem_status = client
                 .import_memory(ImportMemoryRequest {
                     file: fifo_str.clone(),
@@ -11847,10 +11860,11 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
                 "ImportMemory on FIFO: {mem_status}"
             );
 
-            let mut filesystems = vec![ImportFilesystem::Raw];
+            let mut filesystems = vec![(ImportFilesystem::Raw, "import_image_raw_fifo")];
             #[cfg(target_os = "linux")]
-            filesystems.push(ImportFilesystem::Ext4);
-            for fs in filesystems {
+            filesystems.push((ImportFilesystem::Ext4, "import_image_ext4_fifo"));
+            for (fs, label) in filesystems {
+                mark(label);
                 let img_status = client
                     .import_image(ImportImageRequest {
                         capacity: 4 << 20,
@@ -11871,6 +11885,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
             }
             drop(client);
 
+            mark("drain_daemon");
             let drained = crate::drain::drain_daemon(&daemon, Duration::from_secs(5)).await;
             assert_eq!(
                 drained,
@@ -11881,15 +11896,27 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
             assert_eq!(daemon.cleanup_work.count(), 0);
 
             // Explicitly stop the owned control listener task during teardown (#2485).
+            mark("stop_serving");
             serving.abort();
             let _ = serving.await;
+            mark("done");
         });
 
         let _ = done_tx.send(());
     });
-    done_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("daemon FIFO import + drain test blocked past 10s watchdog");
+    // Bound by an independent OS-thread watchdog so a blocking FIFO `open(2)` fails fast while
+    // leaving headroom for two real ephemeral cell imports (with fsyncs) + 5s drain under heavy
+    // CI load (board 16213); on timeout, report the exact step and elapsed time.
+    let watchdog = Duration::from_secs(30);
+    if let Err(err) = done_rx.recv_timeout(watchdog) {
+        let (stuck_step, entered_at) = *step.lock().unwrap();
+        panic!(
+            "daemon FIFO import + drain test blocked past {watchdog:?} watchdog at step \
+             `{stuck_step}` (in step {:?}, total {:?}): {err}",
+            entered_at.elapsed(),
+            started.elapsed(),
+        );
+    }
     worker.join().unwrap();
 }
 

@@ -587,57 +587,82 @@ impl Refresher {
 /// to return to byte readers) from whether `confirm_remote_if_current` confirmed the coordinate as
 /// a current durable bucket location (`confirmed`) or validated it under direct live-suffix rules
 /// for `RejectAll` packs (`verified_direct`; review 678 #4263, review 680 #4288).
+#[derive(Debug)]
 pub(crate) struct ReadOutcome {
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) confirmed: bool,
     pub(crate) verified_direct: bool,
 }
 
-/// The blob `digest` from the bucket at `remote`, checked: none if it isn't there (its pack gone,
-/// or shorter than its range: review 509 finding 3223), or isn't the blob (counted as corrupt, and
-/// said), that place then forgotten (review 501 finding 3162); the place noted as the bucket's own
-/// say-so once the blob read there is checked. An error if the bucket doesn't answer, which says
-/// nothing of what it holds. The empty blob is read of no pack, nor any place of it noted (review
-/// 509 finding 3222): every host has it.
+/// Outcome of [`read_at_gen`], preserving whether a negative read (`404`, range past pack size,
+/// or checksum mismatch) was superseded by a newer pack/coordinate mutation so callers can retry
+/// discovery instead of treating a moved blob as absent (review 685 #4305, board 16310).
+#[derive(Debug)]
+pub(crate) enum ReadAtGen {
+    Found(ReadOutcome),
+    Missing,
+    Superseded,
+}
+
+/// Reads `digest` from `remote` in the bucket, checking its CRC and SHA-256: its uncompressed
+/// bytes plus whether `remote` was confirmed/verified at the current generation, or `None` if it
+/// isn't there or isn't `digest`, which forgets it (its whole pack if the pack is gone). On an I/O
+/// error, says so, forgetting nothing of what it holds. The empty blob is read of no pack, nor any
+/// place of it noted (review 509 finding 3222): every host has it.
 pub(crate) async fn read(
     cas: &Cas,
     digest: &Digest,
     remote: &Remote,
 ) -> Result<Option<ReadOutcome>, String> {
     let seen_gen = cas.quarantine_gen();
-    read_at_gen(cas, digest, remote, seen_gen).await
+    match read_at_gen(cas, digest, remote, seen_gen).await? {
+        ReadAtGen::Found(outcome) => Ok(Some(outcome)),
+        ReadAtGen::Missing | ReadAtGen::Superseded => Ok(None),
+    }
 }
 
 /// Like [`read`], fencing metadata confirmation/retirement against an earlier `seen_gen` captured
 /// by the caller (e.g., before reading a Phase 2 live pack suffix, so a replacement reconciled
-/// between suffix discovery and payload GET cannot combine two pack versions; review 683 #4303).
+/// between suffix discovery and payload GET cannot combine two pack versions; review 683 #4303),
+/// and surfacing [`ReadAtGen::Superseded`] when a negative read's retirement was rejected due to a
+/// newer pack/coordinate mutation (review 685 #4305, board 16310).
 pub(crate) async fn read_at_gen(
     cas: &Cas,
     digest: &Digest,
     remote: &Remote,
     seen_gen: u64,
-) -> Result<Option<ReadOutcome>, String> {
+) -> Result<ReadAtGen, String> {
     let stored = remote.stored;
     if stored.raw_len != digest.size {
-        return Ok(None);
+        return Ok(ReadAtGen::Missing);
     }
     if stored.len == 0 {
-        return Ok(stored.unpack(&digest.sha, &[]).ok().map(|bytes| ReadOutcome {
-            bytes: Arc::from(bytes),
-            confirmed: true,
-            verified_direct: true,
-        }));
+        return Ok(match stored.unpack(&digest.sha, &[]) {
+            Ok(bytes) => ReadAtGen::Found(ReadOutcome {
+                bytes: Arc::from(bytes),
+                confirmed: true,
+                verified_direct: true,
+            }),
+            Err(_) => ReadAtGen::Missing,
+        });
     }
-    let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
+    let Some(end) = stored.offset.checked_add(stored.len) else {
+        return Ok(ReadAtGen::Missing);
+    };
     let range = ByteRange::Bounded(stored.offset..end);
     let read = tokio::time::timeout(DEADLINE, cas.bucket.get_range(&remote.key, range)).await;
     let bytes = match read {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(Error::NotFound)) => {
             log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
-            let _ =
-                cas.retire_pack_and_coord_if_current(&remote.key, &digest.sha, remote, seen_gen);
-            return Ok(None);
+            return Ok(
+                if cas.retire_pack_and_coord_if_current(&remote.key, &digest.sha, remote, seen_gen)
+                {
+                    ReadAtGen::Missing
+                } else {
+                    ReadAtGen::Superseded
+                },
+            );
         }
         Ok(Err(err)) => {
             // Distinguish an out-of-range peer hint (HTTP 416 / range past EOF) or vanished pack
@@ -649,13 +674,18 @@ pub(crate) async fn read_at_gen(
                         "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
                         remote.key
                     );
-                    let _ = cas.retire_pack_and_coord_if_current(
-                        &remote.key,
-                        &digest.sha,
-                        remote,
-                        seen_gen,
+                    return Ok(
+                        if cas.retire_pack_and_coord_if_current(
+                            &remote.key,
+                            &digest.sha,
+                            remote,
+                            seen_gen,
+                        ) {
+                            ReadAtGen::Missing
+                        } else {
+                            ReadAtGen::Superseded
+                        },
                     );
-                    return Ok(None);
                 }
                 Ok(Ok(meta)) if end > meta.size => {
                     log::warn!(
@@ -665,8 +695,11 @@ pub(crate) async fn read_at_gen(
                         end,
                         meta.size
                     );
-                    let _ = cas.retire_if_current(&digest.sha, remote, seen_gen);
-                    return Ok(None);
+                    return Ok(if cas.retire_if_current(&digest.sha, remote, seen_gen) {
+                        ReadAtGen::Missing
+                    } else {
+                        ReadAtGen::Superseded
+                    });
                 }
                 _ => {
                     return Err(format!(
@@ -689,7 +722,7 @@ pub(crate) async fn read_at_gen(
             bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
             let outcome = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
-            Ok(Some(ReadOutcome {
+            Ok(ReadAtGen::Found(ReadOutcome {
                 bytes: blob.into(),
                 confirmed: outcome.confirmed,
                 verified_direct: outcome.verified_direct,
@@ -703,8 +736,11 @@ pub(crate) async fn read_at_gen(
                 format::hex(&digest.sha),
                 remote.key
             );
-            let _ = cas.retire_if_current(&digest.sha, remote, seen_gen);
-            Ok(None)
+            Ok(if cas.retire_if_current(&digest.sha, remote, seen_gen) {
+                ReadAtGen::Missing
+            } else {
+                ReadAtGen::Superseded
+            })
         }
     }
 }

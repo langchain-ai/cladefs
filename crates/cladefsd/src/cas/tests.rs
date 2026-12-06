@@ -7507,9 +7507,10 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
         "FindMissingBlobs after retirement overflow must still find live-suffix RejectAll blob (#4288)"
     );
 
-    // 10. Review 683 #4302: `confirm_uploaded_pack` publishes all siblings of an uploaded pack
-    //     under ONE pack-epoch bump, fencing pre-upload 404s while letting a post-upload 404 or
-    //     corrupt read succeed without being masked by sibling confirmation.
+    // 10. Review 683 #4302 & review 685 #4304 (board 16309): `try_confirm_uploaded_pack`
+    //     publishes all siblings under ONE pack-epoch bump while fencing against any post-PUT
+    //     404, single-record retirement, or `replaced_packs` invalidation that arrived after
+    //     `pack_upload_fence` was captured before `put_pack`.
     let key8: Arc<str> =
         Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004302.pack"));
     let blob8a = noise(0x4302, 256);
@@ -7520,38 +7521,169 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
     let stored8a = rec8a.stored_at(0);
     let stored8b = rec8b.stored_at(off8b);
     let remote8a = Remote { key: Arc::clone(&key8), stored: stored8a };
+    let entries8 = [(rec8a.sha, stored8a), (rec8b.sha, stored8b)];
     let gen_before_put = node.cas.quarantine_gen();
-    node.cas.confirm_uploaded_pack(&key8, &[(rec8a.sha, stored8a), (rec8b.sha, stored8b)]);
+    let fence_before_put = node.cas.pack_upload_fence(&key8, &entries8);
+    assert_eq!(
+        node.cas.try_confirm_uploaded_pack(&key8, &entries8, &fence_before_put),
+        super::ConfirmUpload::Confirmed,
+    );
     assert!(
         !node.cas.retire_pack_and_coord_if_current(&key8, &rec8a.sha, &remote8a, gen_before_put),
-        "pre-upload 404 must be rejected after confirm_uploaded_pack"
+        "pre-upload 404 must be rejected after try_confirm_uploaded_pack"
     );
+    // Simulate a delayed upload completion racing a newer post-PUT 404 (#4304 / board 16309):
+    // capture `fence_raced` before PUT, then a 404 retires `key8` before confirmation runs.
+    let fence_raced = node.cas.pack_upload_fence(&key8, &entries8);
     let gen_after_put = node.cas.quarantine_gen();
     assert!(
         node.cas.retire_pack_and_coord_if_current(&key8, &rec8a.sha, &remote8a, gen_after_put),
         "post-upload 404 must retire the whole uploaded pack cleanly (#4302)"
     );
     assert_eq!(
+        node.cas.check_upload_fence(&key8, &entries8, &fence_raced),
+        super::ConfirmUpload::Retry,
+        "delayed upload completion must detect newer post-PUT 404 (#4304)"
+    );
+    assert_eq!(
+        node.cas.try_confirm_uploaded_pack(&key8, &entries8, &fence_raced),
+        super::ConfirmUpload::Retry,
+        "delayed upload completion must NOT clear a newer post-PUT 404 retirement (#4304)"
+    );
+    assert_eq!(
         node.cas.find_missing(&[digest(&blob8a), digest(&blob8b)], false).await.unwrap(),
         vec![digest(&blob8a), digest(&blob8b)],
     );
+    // A fresh re-upload captures a fresh fence after the 404 and confirms cleanly.
+    let fence_retry = node.cas.pack_upload_fence(&key8, &entries8);
+    assert_eq!(
+        node.cas.try_confirm_uploaded_pack(&key8, &entries8, &fence_retry),
+        super::ConfirmUpload::Confirmed,
+    );
+    // A post-PUT single-record corruption retirement also rejects stale upload confirmation.
+    let fence_corrupt = node.cas.pack_upload_fence(&key8, &entries8);
+    let gen_corrupt = node.cas.quarantine_gen();
+    assert!(node.cas.retire_if_current(
+        &rec8b.sha,
+        &Remote { key: Arc::clone(&key8), stored: stored8b },
+        gen_corrupt
+    ));
+    assert_eq!(
+        node.cas.try_confirm_uploaded_pack(&key8, &entries8, &fence_corrupt),
+        super::ConfirmUpload::Retry,
+        "post-PUT single-record corruption must force revalidation (#4304)"
+    );
+    // A `replaced_packs` invalidation on `key8` forces repacking under a fresh key.
+    let fence_repack = node.cas.pack_upload_fence(&key8, &entries8);
+    let q8_rep = node.cas.quarantine_gen();
+    let other_blob8 = noise(0x4304, 128);
+    let other_rec8 = format::Record::of(format::sha256(&other_blob8), &other_blob8, 0);
+    let other_table8 = format::Table { entries: vec![(other_rec8.sha, other_rec8.stored_at(0))] };
+    assert!(node.cas.replace_pack_entries_if_current(&key8, &other_table8, q8_rep));
+    assert_eq!(
+        node.cas.try_confirm_uploaded_pack(&key8, &entries8, &fence_repack),
+        super::ConfirmUpload::Repack,
+        "invalidated pack key must trigger Repack instead of looping (#4304)"
+    );
 
-    // 11. Review 683 #4303: `remote::read_at_gen` with a `suffix_gen` captured BEFORE a newer
-    //     `RejectAll` replacement reconciled `key7` must report `verified_direct == false` even
-    //     when the bytes at the old offset still match `blob7`.
+    // 11. Review 683 #4303 & review 685 #4305 (board 16310): `remote::read_at_gen` with a
+    //     `suffix_gen` captured BEFORE a newer `RejectAll` replacement reconciled `key7` must
+    //     report `verified_direct == false` when bytes still match, AND `ReadAtGen::Superseded`
+    //     on checksum mismatch or range-past-EOF when the replacement moved `blob7` to a new
+    //     offset, so `find_missing` retries discovery instead of reporting a durable blob missing.
     let stale_suffix_gen = node.cas.quarantine_gen();
     let q7_new = node.cas.quarantine_gen();
     assert!(node.cas.replace_pack_entries_if_current(&key7, &table7, q7_new));
     let remote7 = Remote { key: Arc::clone(&key7), stored: stored7 };
     let stale_outcome =
-        super::remote::read_at_gen(&node.cas, &digest(&blob7), &remote7, stale_suffix_gen)
+        match super::remote::read_at_gen(&node.cas, &digest(&blob7), &remote7, stale_suffix_gen)
             .await
             .unwrap()
-            .expect("payload bytes still verify");
+        {
+            super::remote::ReadAtGen::Found(outcome) => outcome,
+            other => {
+                panic!("expected ReadAtGen::Found when payload bytes still match, got {other:?}")
+            }
+        };
     assert!(!stale_outcome.confirmed);
     assert!(
         !stale_outcome.verified_direct,
         "read_at_gen with pre-replacement suffix_gen must reject RejectAll direct verification (#4303)"
+    );
+
+    // Move `blob7` in `key7` from offset 0 to a shifted offset (after a prefix record) AND make
+    // a stale range-past-EOF check: both negative reads with `stale_move_gen` must return
+    // `ReadAtGen::Superseded` (not `Missing`) and `find_missing` must rediscover `blob7` at its
+    // new offset (#4305 / board 16310).
+    let stale_move_gen = node.cas.quarantine_gen();
+    let prefix7 = noise(0x4305, 512);
+    let prefix7_rec = format::Record::of(format::sha256(&prefix7), &prefix7, 0);
+    let mut moved_bytes = prefix7_rec.encode();
+    let moved_offset = moved_bytes.len() as u64;
+    moved_bytes.extend_from_slice(&rec7.encode());
+    let moved_stored7 = rec7.stored_at(moved_offset);
+    let mut moved_entries = Vec::with_capacity(65_538);
+    moved_entries.push((prefix7_rec.sha, prefix7_rec.stored_at(0)));
+    moved_entries.push((rec7.sha, moved_stored7));
+    let moved_base = moved_bytes.len() as u64;
+    for i in 0u64..65_536 {
+        let mut s = [0u8; 32];
+        s[..8].copy_from_slice(&i.to_le_bytes());
+        s[8] = 0x7E;
+        moved_entries.push((
+            s,
+            format::Stored {
+                offset: moved_base + i * stride + format::HEADER,
+                len: 1,
+                raw_len: 1,
+                encoding: format::Encoding::Raw,
+                crc: 0,
+            },
+        ));
+    }
+    let moved_table7 = Table { entries: moved_entries };
+    moved_bytes.resize((moved_base + 65_536 * stride) as usize, 0);
+    let moved_off = moved_bytes.len() as u64;
+    moved_bytes.extend_from_slice(&moved_table7.encode(moved_off));
+    cluster
+        .raw
+        .put(&key7, bucket_cell::Bytes::from(moved_bytes.clone()), PutMode::Overwrite)
+        .await
+        .unwrap();
+    let q7_move = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key7, &moved_table7, q7_move));
+    // Old offset 0 now holds `prefix7` bytes -> checksum mismatch with `stale_move_gen` -> Superseded.
+    assert!(
+        matches!(
+            super::remote::read_at_gen(&node.cas, &digest(&blob7), &remote7, stale_move_gen)
+                .await
+                .unwrap(),
+            super::remote::ReadAtGen::Superseded
+        ),
+        "checksum mismatch at obsolete offset after replacement must return ReadAtGen::Superseded (#4305)"
+    );
+    // A coordinate past the replacement pack's size with `stale_move_gen` -> Superseded.
+    let past_eof_remote = Remote {
+        key: Arc::clone(&key7),
+        stored: format::Stored { offset: moved_bytes.len() as u64 + 4096, ..stored7 },
+    };
+    assert!(
+        matches!(
+            super::remote::read_at_gen(
+                &node.cas,
+                &digest(&blob7),
+                &past_eof_remote,
+                stale_move_gen
+            )
+            .await
+            .unwrap(),
+            super::remote::ReadAtGen::Superseded
+        ),
+        "range past EOF after replacement must return ReadAtGen::Superseded (#4305)"
+    );
+    assert!(
+        node.cas.find_missing(&[digest(&blob7)], false).await.unwrap().is_empty(),
+        "find_missing must rediscover blob7 at its shifted offset in RejectAll replacement (#4305)"
     );
 }
 
