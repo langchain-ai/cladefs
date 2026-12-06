@@ -103,6 +103,7 @@ mod heap;
 pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
+pub mod states;
 #[cfg(target_arch = "wasm32")]
 use getrandom as _;
 #[cfg(feature = "full")]
@@ -798,6 +799,50 @@ pub struct Rules {
     /// next batch's durability covers.
     /// TLA+: `specs/fast-wal/mutations/WalSkipsUnacked.cfg`.
     pub wal_contiguous: bool,
+    /// cladefs: the segments an acknowledgement names are fixed before its GET of the record is
+    /// sent ([`writer::Writer::acknowledge`], doc-33): without it, a segment landing between the
+    /// GET and its answer, after a take froze the cell, is told uploaded, and lost.
+    /// TLA+: `specs/bucket/mutations/NoPrefixBeforeGet.cfg`.
+    pub prefix_before_get: bool,
+    /// cladefs: a reader acting on a cell's states (a fork authorising a child, a pass deleting)
+    /// does so only with no take mid-way, the record's epoch the newest state's
+    /// ([`layout::Head::trusted`], [`states::trusted`], doc-33): without it, a late state of the
+    /// epoch taken over (a share never counted) is acted on, newer than what its taker carries.
+    /// TLA+: `specs/bucket/mutations/NoStatesTrusted.cfg`.
+    pub states_trusted: bool,
+    /// cladefs: a trusted read reads the record again after the states, and starts again if it
+    /// changed ([`states::trusted`], doc-33): without it, a take landing between the record and the
+    /// states, then a late state of the epoch taken over, is read as the cell's.
+    /// TLA+: `specs/bucket/mutations/NoCollectorReread.cfg`.
+    pub collector_reread: bool,
+    /// cladefs: a take's walk of the epoch it goes on from stops at its first segment missing
+    /// ([`states::freeze`], doc-33): a segment past a gap was never acknowledged, its GET needing
+    /// the gap's segment returned first. Without it, the take counts what lies past the gap.
+    /// TLA+: `specs/bucket/mutations/NoContiguousPrefix.cfg`.
+    pub contiguous_prefix: bool,
+    /// cladefs: a state names the versions dropped whose cutting segments its `end` does not cover
+    /// ([`layout::EpochState::dropped`], doc-33): without it, a taker counting those segments past
+    /// `end` brings a version dropped, and told so, back from their footers.
+    /// TLA+: `specs/bucket/mutations/NoDroppedNamed.cfg`.
+    pub dropped_named: bool,
+    /// cladefs: a trusted reader takes a live cell's progress to its newest state's end, never
+    /// through segments landed past it ([`states::trusted`], doc-33): one landed there, not
+    /// acknowledged, relocating an extent, would otherwise make a pass delete what the writer's
+    /// state still reads.
+    /// TLA+: `specs/bucket/mutations/NoCollectorToStateEnd.cfg`.
+    pub collector_to_state_end: bool,
+    /// cladefs: a cell made off the bucket path uploads nothing before its record is made
+    /// (doc-33, Cells made off the bucket path; board 16305): without it, a host lost before the
+    /// record leaves objects no record names, which a pass deletes from under a later maker.
+    /// Nothing makes a cell off the bucket path yet: board 16305's local makes read it.
+    /// TLA+: `specs/bucket/mutations/NoRecordBeforeUpload.cfg`.
+    pub record_before_upload: bool,
+    /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
+    /// past the newest state's (doc-33, `statesTrusted` for the zonal sweep and the cold GC): a
+    /// superseded taker's state, landed, may be the newest then, naming its own WAL and extents it
+    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`).
+    /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
+    pub trusted_cleanup: bool,
 }
 
 impl Rules {
@@ -836,6 +881,14 @@ impl Rules {
         wal_sweep_tombstones: true,
         wal_rolled_tombstones: true,
         wal_contiguous: true,
+        prefix_before_get: true,
+        states_trusted: true,
+        collector_reread: true,
+        contiguous_prefix: true,
+        dropped_named: true,
+        collector_to_state_end: true,
+        record_before_upload: true,
+        trusted_cleanup: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -878,6 +931,14 @@ impl Rules {
             "wal_sweep_tombstones" => rules.wal_sweep_tombstones = false,
             "wal_rolled_tombstones" => rules.wal_rolled_tombstones = false,
             "wal_contiguous" => rules.wal_contiguous = false,
+            "prefix_before_get" => rules.prefix_before_get = false,
+            "states_trusted" => rules.states_trusted = false,
+            "collector_reread" => rules.collector_reread = false,
+            "contiguous_prefix" => rules.contiguous_prefix = false,
+            "dropped_named" => rules.dropped_named = false,
+            "collector_to_state_end" => rules.collector_to_state_end = false,
+            "record_before_upload" => rules.record_before_upload = false,
+            "trusted_cleanup" => rules.trusted_cleanup = false,
             _ => return false,
         }
         true

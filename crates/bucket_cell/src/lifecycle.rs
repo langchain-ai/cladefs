@@ -1137,7 +1137,9 @@ mod full_ops {
         // re-checks after the head and reference land.
         let crosses = layout::crosses(origin.parent, child.tenant);
         if crosses {
-            let parent = head::get(bucket, origin.parent).await?;
+            // cladefs: a trusted read (doc-33): a late share of a writer taken over, never
+            // counted, authorises no child of another tenant's.
+            let parent = crate::states::trusted_waiting(bucket, origin.parent).await?;
             if parent.as_ref().is_some_and(|head| head.shredded) {
                 return Err(crate::keys::shredded(origin.parent));
             }
@@ -1253,7 +1255,7 @@ mod full_ops {
             return Ok(());
         }
         let classify_lost = async |lost: Error| -> Error {
-            match head::get(bucket, origin.parent).await {
+            match crate::states::trusted_waiting(bucket, origin.parent).await {
                 Ok(Some(head)) if head.shredded => crate::keys::shredded(origin.parent),
                 Ok(head) => {
                     let named = head
@@ -1307,7 +1309,9 @@ mod full_ops {
         let crosses = layout::crosses(cell, child.tenant);
         let mut parent_head = None;
         if rules().forks_check_versions || crosses {
-            let head = head::get(bucket, cell).await?;
+            // cladefs: a trusted read (doc-33): the version named by the cell's history, not by a
+            // late state of a writer taken over.
+            let head = crate::states::trusted_waiting(bucket, cell).await?;
             // cladefs: a shredded cell's versions can never be forked into new cells, even on a host
             // that was never told of the shred (TASK-545, board 2486, board 2704).
             if head.as_ref().is_some_and(|head| head.shredded) {
@@ -1353,7 +1357,7 @@ mod full_ops {
                 Err(lost @ Error::Lost(_)) => {
                     let given_up =
                         head::get(bucket, child).await?.is_none_or(|head| head.deleted());
-                    let parent = head::get(bucket, cell).await?;
+                    let parent = crate::states::trusted_waiting(bucket, cell).await?;
                     let named = parent.as_ref().and_then(|head| head.version(version)).is_some();
                     return Err(if given_up && !named { Error::Deleted } else { lost });
                 }
@@ -2732,9 +2736,9 @@ mod tests {
             let cs = cw.add_segment(cseg).unwrap();
             cw.upload(cs).await.unwrap();
             cw.acknowledge().await.unwrap();
-            let mut bad_head = head::get(&*bucket, corrupt_cell).await.unwrap().unwrap();
+            let mut bad_head = cw.head().await;
             bad_head.promoting = Some(0xDEAD);
-            let bad_bytes = layout::encode(&bad_head);
+            let bad_bytes = layout::encode_head(&bad_head);
             assert!(
                 matches!(Head::decode(corrupt_cell, &bad_bytes), Err(Error::Corrupt(_))),
                 "Head::decode must reject promoting=Some with end>0 (#1258)"
