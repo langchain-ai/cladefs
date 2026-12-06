@@ -135,6 +135,7 @@ a key rotation changes, and is written only by those, with the condition every h
 | `swaps` | yes | kept: S3's ETag is the bytes' MD5, and record writes can repeat bytes (`transfer_promotion` A→B→A, a promotion resetting the token to 0) |
 | `runs` | moved | to the state (below): a record write per take would carry them, and no take writes the record but its claim |
 | `opened` | new | the epoch a cell's **first** claim opened (a cell never opened before, nothing to carry); later takes open by their first state alone, so readers take the opened epoch from the **newest state** (no open swap: the user's decision, 2026-12-05) |
+| `level` | new | the level its maker made the cell at, Ordered or Fast WAL (none: made without fast WAL), set by its making and carried by every record write after, as `made` is (board 16425; the user approved the field in conversation, 2026-12-06). While no state names a fast WAL, a cell made at a fast WAL level has its epoch 1's WAL named by its zonal made record alone: a taker that finds none (no Fast WAL configured, or an allowlist without the maker's zonal bucket) refuses the cell before any claim rather than open it at the Ordered level, where a commit told durable would be lost (`levelInRecord`: NoLevelInRecord, ReachesLevelRefused). Appended last: a record of 39 written before it is the same bytes less the field, and decodes naming none (`layout::v39_first`) |
 
 Gone from it: `end`, `checkpoint`, `versions`, `fast_wal`, and `replication` (doc-21 was removed,
 bf443870d9; a 38-or-older head naming it still decodes and is refused at take, as `head.rs` does
@@ -357,8 +358,9 @@ An Ordered cell promises nothing past the daemon's life, yet waits for the bucke
   `layout::epoch_wal`, `Writer::wal_keys`), a format-38 epoch's at `<C>wal/<E>/<seg>`; sweeps list
   both `/`-ended prefixes, relying on no order. The rest of Keys (states, segments, checkpoints and
   extents under `<C>e/<E>/`) is layout 39's own work (board 16319). ForkCell's zonal make is built too (board 16393, below), and
-  ServeMemory goes on from the making's taking at this level (board 16392, below). Not built: the sweep of `<C>made`, which the
-  user decided finishes a dead maker's making (2026-12-06, rule `madeCompleted` below; board 16393).
+  ServeMemory goes on from the making's taking at this level (board 16392, below). The sweep of `<C>made` finishes a dead maker's
+  making (the user's decision, 2026-12-06; `madeCompleted` below; board 16393), built in the
+  collector's sweep of its fast buckets (`Collector::sweep_made`, `lifecycle::complete_made`).
 - **ForkCell of a version.** The child is made as above, its writer recovering the parent's state
   at the version from the host's copy of the parent's versions (no request). The fork's protocol
   (the child's record, being made; its reference under the parent; the version read again after
@@ -423,15 +425,23 @@ lands before the child uploads anything, so a pass that lists references after t
 what the child inherits (as today). A cell's zonal `<C>made` is deleted once a state of the cell
 exists (its maker's first, or a taker's), or its cold record is deleted: a taker going by a record
 with no state reads it for the WAL of the epoch opened (`madeKeptForState`; TLC, ForgetMadeOnRecord:
-deleted once the cold record exists, a taker replays nothing of the maker's commits). A sweep keeps
-it while no cold record exists and its host incarnation lives. *Found unsafe* (board 16393,
-SweepDeletesMade): deleting the record of a maker gone, no cold record there, loses a cell told
-made, however well the sweep knows the maker gone; a taker may come at any time. Proposed, and
-modelled (`madeCompleted`, FastWalMakeSweep, ReachesSweptMade), with no format change: a sweep of
-one older than its maker's making timeout, by the bucket's clock, completes the making as its maker
-would (the cold record of its bytes, create-if-absent, then the maker's first state, then the zonal
-record deleted); safe whatever the maker's state, the age bound only sparing a live maker the fence.
-Awaiting the user's decision.
+deleted once the cold record exists, a taker replays nothing of the maker's commits). The first design
+here, a sweep keeping it while no cold record exists and its host incarnation lives, was *found
+unsafe* (board 16393, SweepDeletesMade): deleting the record of a maker gone, no cold record there,
+loses a cell told made, however well the sweep knows the maker gone; a taker may come at any time.
+*Decided* (the user, 2026-12-06) and *built* (`Collector::sweep_made`, run by the sweep of each fast
+bucket exclusively its cold bucket's; `lifecycle::complete_made`): a sweep of one older than a
+making takes (`collector::MADE_AGE`, 15 minutes by the zonal bucket's clock) completes the making as
+its maker would: the cold record of its bytes, create-if-absent (a cell with no record only in a
+cold bucket the sweep owns the cell in), then, the record its maker's taking still and its fork
+made, the maker's first state naming epoch 1's WAL in that zonal bucket, create-if-absent; then the
+zonal record goes. One of a cell with a state, or deleted, goes whatever its age. Safe whatever the
+maker's state, the age bound only sparing a live maker the fence (`madeCompleted`, FastWalMakeSweep,
+ReachesSweptMade). A deleted cell's `<C>made` goes with its WAL before its record does, and a deleted
+record naming a fast WAL level with no state stays while the collector can't look in its fast
+buckets: a record gone, a taker going by `<C>made`, or the sweep, would make the cell again. A
+DeleteCell of a cell whose making failed ends it as made, its planned record deleted
+(`lifecycle::delete_as_made`, board 16492).
 
 **Modelled** (specs/bucket, specs/fast-wal): `MakeLocal` (a writer open at epoch 1 before its
 record, `"makeLocal"`), `CreateRecord` (its record in final form, create-if-absent, in the

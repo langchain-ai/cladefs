@@ -3503,9 +3503,12 @@ pub(super) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, 
 /// cladefs: of the cell at `path` on `daemon`, deleted in `bucket`, if given and the cell is one made
 /// here whose head's making was not done as its last opening here closed (board 16305, doc-33:
 /// DeleteCell of a cell with no head yet is local): given up on, no opening adopting it after, and
-/// its head, once its making made it, ended in the background, the drain waiting for it, so that
-/// the deletion waits for no bucket write. Returns whether it was one, its directory then the
-/// caller's to delete here alone.
+/// its head, once its making is done, ended in the background, the drain waiting for it, so that
+/// the deletion waits for no bucket write. Ended whatever its making did: one that failed may have
+/// left a zonal made record a taker would make the cell again by (board 16492), or a create that
+/// landed unanswered (board 16429); its record as planned, deleted where none is, ends either,
+/// naming the level it was made at, which keeps it while its zonal made record may be there.
+/// Returns whether it was one, its directory then the caller's to delete here alone.
 async fn unborn_ended_behind(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -3524,9 +3527,11 @@ async fn unborn_ended_behind(
     let cleanup = daemon.cleanup_work.track();
     drop(daemon.spawn(async move {
         let _cleanup = cleanup;
-        let Some(token) = making.await else { return };
+        let (token, planned) = making.await;
         let holder = bucket.random_u64();
-        if let Err(err) = bucket_cell::lifecycle::delete(&*bucket, cell, holder, token).await {
+        let deleted =
+            bucket_cell::lifecycle::delete_as_made(&*bucket, cell, (holder, token), &planned);
+        if let Err(err) = deleted.await {
             log::warn!("cladefsd: ending the head of cell {cell}, deleted as it was made: {err}");
         }
     }));

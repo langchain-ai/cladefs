@@ -472,7 +472,7 @@ impl Sweep {
                         &cold_counted,
                         scoped_to_own,
                         own_number,
-                        &fast_counted,
+                        (url, &fast_counted),
                         refused_in_a_row,
                         check_halt,
                     )

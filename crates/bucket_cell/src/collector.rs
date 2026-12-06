@@ -651,7 +651,19 @@ pub struct Collector {
     /// unnumbered cell's WAL without positive deletion evidence (`Head::FINAL`).
     #[cfg(feature = "full")]
     exclusive_fast_buckets: bool,
+    /// cladefs: how old, by its zonal bucket's clock, in milliseconds, a zonal made record is before
+    /// its sweep completes its cell's making ([`MADE_AGE`], board 16393).
+    #[cfg(feature = "full")]
+    made_age: u64,
 }
+
+/// cladefs: how old a zonal made record is, by its bucket's clock, before a sweep of its zonal
+/// bucket completes its cell's making (doc-33, board 16393; [`lifecycle::complete_made`]): well
+/// past what a live maker's making takes, its cold record and first state written in the
+/// background as the cell opens, so that the sweep fences no maker that lives. Safety needs no
+/// bound: a maker the sweep beats is fenced, as by a take.
+#[cfg(feature = "full")]
+pub const MADE_AGE: u64 = 15 * 60 * 1000;
 
 impl Default for Collector {
     fn default() -> Self {
@@ -666,6 +678,8 @@ impl Default for Collector {
             fast_wal_opener: None,
             #[cfg(feature = "full")]
             exclusive_fast_buckets: false,
+            #[cfg(feature = "full")]
+            made_age: MADE_AGE,
         }
     }
 }
@@ -734,6 +748,13 @@ impl Collector {
         Self { exclusive_fast_buckets, ..self }
     }
 
+    /// cladefs: one whose sweeps of its fast buckets complete the making of a cell whose zonal made
+    /// record is `made_age` milliseconds old ([`MADE_AGE`] by default, board 16393).
+    #[cfg(feature = "full")]
+    pub fn made_age(self, made_age: u64) -> Self {
+        Self { made_age, ..self }
+    }
+
     /// cladefs: whether a pass may delete `objects` objects of `bytes` bytes, as its budget says,
     /// taking them from it if so (board 8529): always, without one.
     fn may_delete(&self, objects: usize, bytes: u64) -> bool {
@@ -800,8 +821,8 @@ impl Collector {
         }
         #[cfg(feature = "full")]
         if self.exclusive_fast_buckets {
-            for (_, fast) in &self.fast_buckets {
-                match self.sweep_fast_bucket(bucket, own.is_some(), number, &**fast).await {
+            for (url, fast) in &self.fast_buckets {
+                match self.sweep_fast_bucket(bucket, own.is_some(), number, url, &**fast).await {
                     Ok(done) => report += done,
                     Err(error) => drop(failed.get_or_insert(error)),
                 }
@@ -813,12 +834,14 @@ impl Collector {
     /// Gathers `<cell>wal/` deletion candidates in configured fast buckets (plus each of
     /// `active_urls`, named by the dead cell's head, cladefs: or its states (doc-33), and
     /// openable via `self.fast_wal_opener`) without deleting anything (board 14460, review 483
-    /// #3041, #3043, #3044).
+    /// #3041, #3043, #3044). cladefs: with `made`, of a cell its record says is deleted, its zonal
+    /// made record too, which goes before its record does ([`Collector::list_cell_wal_in`]).
     #[cfg(feature = "full")]
     async fn gather_cell_fast_wal(
         &self,
         cell: CellId,
         active_urls: &BTreeSet<String>,
+        made: bool,
     ) -> Result<FastWalCandidates, Error> {
         let mut active_reachable = true;
         let mut extra: Vec<(String, Arc<crate::any_bucket::AnyBucket>)> = Vec::new();
@@ -841,7 +864,7 @@ impl Collector {
         }
         let mut buckets = Vec::new();
         for (url, fast) in self.fast_buckets.iter().cloned().chain(extra) {
-            let wal = Self::list_cell_wal_in(&*fast, cell).await?;
+            let wal = Self::list_cell_wal_in(&*fast, cell, made).await?;
             if !wal.is_empty() {
                 buckets.push((url, fast, wal));
             }
@@ -850,15 +873,26 @@ impl Collector {
     }
 
     /// Lists `Kind::Wal` objects of `cell` in `fast` (board 14460), at either format's keys
-    /// ([`layout::wal_prefixes`], doc-33).
+    /// ([`layout::wal_prefixes`], doc-33). cladefs: with `made`, of a cell its record says is
+    /// deleted, its zonal made record too, if there ([`layout::made`]): deleted before the record
+    /// goes, so that no taker going by it, nor a sweep completing its making, finds no record and
+    /// makes the cell again (board 16492; specs/fast-wal's `ForgetMade`). Never of a cell with no
+    /// record, whose zonal made record is the cell, its making not done.
     #[cfg(feature = "full")]
-    async fn list_cell_wal_in(fast: &impl Bucket, cell: CellId) -> Result<Vec<Meta>, Error> {
+    async fn list_cell_wal_in(
+        fast: &impl Bucket,
+        cell: CellId,
+        made: bool,
+    ) -> Result<Vec<Meta>, Error> {
         let mut wal = Vec::new();
         for prefix in layout::wal_prefixes(cell) {
             let listed = bucket::list(fast, &prefix).await?;
             wal.extend(listed.into_iter().filter(
                 |meta| matches!(layout::kind(&meta.key), Kind::Wal { cell: of, .. } if of == cell),
             ));
+        }
+        if made {
+            wal.extend(bucket::head(fast, &layout::made(cell)).await?);
         }
         Ok(wal)
     }
@@ -974,8 +1008,13 @@ impl Collector {
         let Some(active_urls) = pass.left_wals() else {
             return Ok(FastWalCandidates::default());
         };
+        // cladefs: a deleted cell made at a fast WAL level with no state ever: its zonal made record
+        // may be in one of its zonal buckets still, which no state names, for a taker to go by,
+        // its record gone, making the cell again (board 16492). Its record stays while this
+        // collector can't look for it there, in its fast buckets, exclusively its bucket's.
+        let unstated = pass.record.as_ref().is_some_and(|record| record.unstated_level().is_some());
         if !self.exclusive_fast_buckets {
-            let has_active = !active_urls.is_empty();
+            let has_active = !active_urls.is_empty() || unstated;
             if has_active {
                 log::warn!(
                     "collector: cell {cell} names an active fast WAL bucket, but \
@@ -987,9 +1026,9 @@ impl Collector {
         match pass.record {
             Some(_) => {
                 if !active_urls.is_empty() || !self.fast_buckets.is_empty() {
-                    self.gather_cell_fast_wal(cell, &active_urls).await
+                    self.gather_cell_fast_wal(cell, &active_urls, true).await
                 } else {
-                    Ok(FastWalCandidates::default())
+                    Ok(FastWalCandidates { buckets: Vec::new(), active_reachable: !unstated })
                 }
             }
             None => {
@@ -1003,7 +1042,7 @@ impl Collector {
                 // List fast WAL candidates FIRST, then recheck the authoritative cold head so a
                 // cell created and committed concurrently after the first cold listing is never
                 // deleted (review 485 #3064).
-                let mut candidates = self.gather_cell_fast_wal(cell, &active_urls).await?;
+                let mut candidates = self.gather_cell_fast_wal(cell, &active_urls, false).await?;
                 if !candidates.buckets.is_empty()
                     && crate::head::get(cold, cell).await?.is_some_and(|head| !head.deleted())
                 {
@@ -1017,25 +1056,31 @@ impl Collector {
     /// Processes a single cell during a fast-bucket orphan sweep, updating nothing if
     /// `exclusive_fast_buckets` is unset or the cell is live or not authorized for deletion, and
     /// rechecking the authoritative head AFTER listing fast WAL whenever absence authorizes
-    /// deletion (review 485 #3062, #3063, #3064, #3065; review 486 #3067).
+    /// deletion (review 485 #3062, #3063, #3064, #3065; review 486 #3067). cladefs: a cell whose
+    /// zonal made record is in `fast`, at `url`, swept as [`Collector::sweep_made`] says.
     #[cfg(feature = "full")]
     async fn sweep_one_fast_cell<B: Bucket, F: Bucket>(
         &self,
         cold: &B,
         scoped_to_own: bool,
         own_number: Option<u16>,
-        fast: &F,
+        (url, fast): (&str, &F),
         cell: CellId,
     ) -> Result<(usize, u64, bool), Error> {
         if !self.exclusive_fast_buckets {
             return Ok((0, 0, true));
+        }
+        if let Some(made) = bucket::head(fast, &layout::made(cell)).await? {
+            let owned =
+                self.fast_sweep_absent_head_authoritative(cold, scoped_to_own, own_number, cell);
+            return self.sweep_made(cold, (url, fast), cell, &made, owned).await;
         }
         match crate::head::get(cold, cell).await? {
             Some(head) => {
                 if !head.deleted() {
                     return Ok((0, 0, true));
                 }
-                let wal = Self::list_cell_wal_in(fast, cell).await?;
+                let wal = Self::list_cell_wal_in(fast, cell, true).await?;
                 self.delete_listed_wal_in(fast, &wal).await
             }
             None => {
@@ -1045,7 +1090,7 @@ impl Collector {
                 }
                 // List fast WAL candidates FIRST, then recheck the authoritative cold head before
                 // deleting that fixed set (review 485 #3064).
-                let wal = Self::list_cell_wal_in(fast, cell).await?;
+                let wal = Self::list_cell_wal_in(fast, cell, false).await?;
                 if wal.is_empty() {
                     return Ok((0, 0, true));
                 }
@@ -1057,6 +1102,50 @@ impl Collector {
         }
     }
 
+    /// cladefs: sweeps `cell`'s zonal made record `made`, listed in `fast`, the zonal bucket at
+    /// `url` (doc-33, "Collector and readers"; the user's decision, 2026-12-06; board 16393): once
+    /// its cell's making is complete, a state of the cell existing or its record deleted, it goes
+    /// (`madeKeptForState`), with the WAL of a deleted cell; before, once it is
+    /// [`Collector::made_age`] old by `fast`'s clock, the sweep completes the making as its maker
+    /// would ([`lifecycle::complete_made`]: the cold record of its bytes, create-if-absent, then the
+    /// maker's first state naming its WAL), then it goes. A cell with no cold record is completed
+    /// only if `owned`, `cold` being authoritative for it ([`Self::fast_sweep_absent_head_authoritative`]):
+    /// a record created in a bucket not its own would be another bucket's cell, made again here.
+    #[cfg(feature = "full")]
+    async fn sweep_made<B: Bucket, F: Bucket>(
+        &self,
+        cold: &B,
+        (url, fast): (&str, &F),
+        cell: CellId,
+        made: &Meta,
+        owned: bool,
+    ) -> Result<(usize, u64, bool), Error> {
+        let head = crate::head::get(cold, cell).await?;
+        let deleted = head.as_ref().is_some_and(Head::deleted);
+        let complete = head.as_ref().is_some_and(|head| head.state.is_some() || head.deleted());
+        let aged = fast.now().saturating_sub(made.modified) >= self.made_age;
+        let gone = match complete {
+            true => true,
+            false if aged && (head.is_some() || owned) => {
+                // Gone since it was listed: its maker's, or a taker's, once its state exists.
+                let Some(object) = bucket::get(fast, &made.key).await? else {
+                    return Ok((0, 0, true));
+                };
+                lifecycle::complete_made(cold, cell, &object.bytes, url).await?
+            }
+            false => false,
+        };
+        if !gone {
+            return Ok((0, 0, true));
+        }
+        // A deleted cell's WAL with it; of a live cell, its zonal made record alone.
+        let wal = match deleted {
+            true => Self::list_cell_wal_in(fast, cell, true).await?,
+            false => vec![made.clone()],
+        };
+        self.delete_listed_wal_in(fast, &wal).await
+    }
+
     /// Sweeps a fast WAL bucket `fast`, removing `<cell>wal/` objects for any cell whose cold head
     /// in `cold` is deleted (`Head::FINAL` with fast WAL evidence) or, when
     /// `exclusive_fast_buckets` is set and `cold` owns `cell`, already removed (board 14460).
@@ -1066,10 +1155,13 @@ impl Collector {
         cold: &B,
         scoped_to_own: bool,
         own_number: Option<u16>,
+        url: &str,
         fast: &F,
     ) -> Result<Report, Error> {
         let out = self
-            .sweep_fast_bucket_controlled(cold, scoped_to_own, own_number, fast, 0, |_| false)
+            .sweep_fast_bucket_controlled(cold, scoped_to_own, own_number, (url, fast), 0, |_| {
+                false
+            })
             .await?;
         if let Some(refused) = out.unlisted {
             return Err(refused.into());
@@ -1086,7 +1178,7 @@ impl Collector {
         cold: &B,
         scoped_to_own: bool,
         own_number: Option<u16>,
-        fast: &F,
+        (url, fast): (&str, &F),
         mut refused_in_a_row: usize,
         mut halted: impl FnMut(usize) -> bool,
     ) -> Result<FastSweepOutcome, Error> {
@@ -1113,7 +1205,9 @@ impl Collector {
             if Self::fast_sweep_foreign_numbered(cold, scoped_to_own, own_number, cell) {
                 continue;
             }
-            match self.sweep_one_fast_cell(cold, scoped_to_own, own_number, fast, cell).await {
+            let swept =
+                self.sweep_one_fast_cell(cold, scoped_to_own, own_number, (url, fast), cell);
+            match swept.await {
                 Ok((deleted, deleted_bytes, within_budget)) => {
                     refused_in_a_row = 0;
                     report.deleted += deleted;
@@ -1808,7 +1902,12 @@ impl Collector {
             if !cold_page.objects.is_empty() || !cold_page.prefixes.is_empty() {
                 continue;
             }
-            let cell_wal: Vec<(String, Meta)> = Self::list_cell_wal_in(fast, cell)
+            // cladefs: a cell made at a fast WAL level with no cold record yet, which the sweep
+            // completes the making of rather than delete anything (board 16393).
+            if bucket::head(fast, &layout::made(cell)).await?.is_some() {
+                continue;
+            }
+            let cell_wal: Vec<(String, Meta)> = Self::list_cell_wal_in(fast, cell, false)
                 .await?
                 .into_iter()
                 .map(|meta| (fast_url.to_owned(), meta))
@@ -8252,7 +8351,7 @@ mod tests {
             // 2. With `scoped_to_own = true`, shared WAL sweep is skipped (`#4058`).
             let scoped_r = Collector::new()
                 .exclusive_fast_buckets(true)
-                .sweep_fast_bucket(&*cold, true, Some(crate::identity::ROOT), &*fast)
+                .sweep_fast_bucket(&*cold, true, Some(crate::identity::ROOT), "fast://az1", &*fast)
                 .await
                 .unwrap();
             assert_eq!(scoped_r.deleted, 0, "scoped_to_own sweep must skip shared WAL");
@@ -8376,7 +8475,7 @@ mod tests {
                 .unwrap();
             let r_multi = Collector::new()
                 .exclusive_fast_buckets(true)
-                .sweep_fast_bucket(&*root_mem, false, None, &*fast)
+                .sweep_fast_bucket(&*root_mem, false, None, "fast://az1", &*fast)
                 .await
                 .unwrap();
             assert_eq!(

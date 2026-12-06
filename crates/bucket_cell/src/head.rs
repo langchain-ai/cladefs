@@ -83,10 +83,12 @@ impl std::fmt::Debug for Opening {
 #[cfg(feature = "full")]
 impl Opening {
     /// `head`, frozen, with what the taking asks of its fast WAL; refused if the WAL it names is in
-    /// a bucket the taking doesn't allow.
+    /// a bucket the taking doesn't allow, or if it was made at a fast WAL level and its epoch
+    /// opened, with no state yet, has a WAL the taking found not.
     pub(crate) fn apply(&self, cell: CellId, mut head: Head) -> Result<Head, Error> {
         // cladefs: a cell made at the Fast WAL level, its maker's epoch with no state yet: its WAL
-        // is the one its zonal made record names (doc-33, specs/fast-wal's `zonalMade`).
+        // is the one its zonal made record names (doc-33, specs/fast-wal's `zonalMade`), at the
+        // level it was made at (board 16425).
         if let Some(made) = &self.made_wal
             && head.state.is_none()
             && head.legacy.is_none()
@@ -94,7 +96,20 @@ impl Opening {
             && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
         {
             let active = Some(made.clone());
-            head.fast_wal = Some(layout::FastWal { fsync: layout::Fsync::FastWal, active });
+            head.fast_wal = Some(layout::FastWal { fsync: head.made_level(), active });
+        }
+        // cladefs: its record says it was made at a fast WAL level, and no state names its WAL: one
+        // its zonal made record alone names, which this taking found not (specs/fast-wal's
+        // `levelInRecord`, board 16425). Opened without it, at the Ordered level, a commit told
+        // durable may be lost; a taker that can't serve the level refuses before its claim
+        // (`local_cell`'s opening), so that none gets here.
+        if let Some(level) = head.unstated_level()
+            && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
+        {
+            return Err(Error::Corrupt(format!(
+                "{cell}: made at the {level:?} level, its epoch opened has no state, and its \
+                 taking found no zonal made record naming its WAL"
+            )));
         }
         if let Some(fast_wal) = self.fast_wal {
             head.fast_wal = taken_fast_wal(head.fast_wal.take(), fast_wal);
