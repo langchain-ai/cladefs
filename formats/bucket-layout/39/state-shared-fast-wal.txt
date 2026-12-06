@@ -25,6 +25,7 @@ EpochState {
                             host_incarnation: 66,
                             stream_epoch: 3,
                             start_seg: 7,
+                            key: None,
                         },
                     ),
                 },
