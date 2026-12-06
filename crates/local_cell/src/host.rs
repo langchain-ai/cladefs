@@ -40,6 +40,9 @@ pub struct Host {
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
     pub(crate) flush_turns: tokio::sync::Semaphore,
+    /// cladefs: the takings its cells' openings left, which their next openings here go on from
+    /// (board 16305).
+    pub(crate) takings: crate::upload::Takings,
 }
 
 impl Host {
@@ -65,6 +68,7 @@ impl Host {
             unpacked,
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
+            takings: crate::upload::Takings::default(),
         })
     }
 

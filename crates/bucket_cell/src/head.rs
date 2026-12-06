@@ -81,6 +81,12 @@ impl Read {
     pub fn head(&self) -> Result<Option<Head>, Error> {
         self.head.clone()
     }
+
+    /// cladefs: whether it read the head as `held` left it, its object's version unchanged: no
+    /// write of it came since, its taking still `held`'s (board 16305).
+    pub fn left_by(&self, held: &Held) -> bool {
+        self.version.as_ref() == Some(&held.version)
+    }
 }
 
 /// Reads `cell`'s head, one GET, for a taking of it after ([`take`]), as with other reads a taking

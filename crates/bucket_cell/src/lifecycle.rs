@@ -140,6 +140,24 @@ pub async fn create(bucket: &impl Bucket, cell: CellId, owner: u64) -> Result<bo
     .await
 }
 
+/// cladefs: creates `cell`'s head `head` in its final form, already taken by its first writer
+/// (board 16305, doc-33 "Cells made off the bucket path"): one create of a new key, which no bucket
+/// spaces as it spaces a key's rewrites, and its own write landed though its answer was lost is
+/// its own ([`bucket::create`]). A head there already, another's, is [`Error::IdTaken`]. Returns
+/// the head as held, which its writer's next swap is conditional on.
+#[cfg(feature = "full")]
+pub async fn create_taken(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Head,
+) -> Result<head::Held, Error> {
+    head::birth(bucket, cell, head).await.map_err(|unwritten| match unwritten {
+        head::Unwritten::Changed => Error::IdTaken(cell),
+        head::Unwritten::Refused(refused) => refused.into(),
+        head::Unwritten::FormatGated(err) => err,
+    })
+}
+
 /// cladefs: creates `child` as a fork of `origin` (`parent`'s `version` at segment `at` / `epoch`)
 /// using pre-built `keks`, `deks`, `inherited` DEKs, and `kind` (for `wasm-client` browser/Worker
 /// callers that wrap keys via a remote KMS proxy; board 15939, review 514 #3254).

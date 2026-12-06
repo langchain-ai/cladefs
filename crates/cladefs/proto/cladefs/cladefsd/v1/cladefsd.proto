@@ -980,6 +980,10 @@ message ForkCellRequest {
   // disk-pressure and capacity guardrails; board 15656). Ignored when `version == 0` or no
   // PartCache is configured.
   optional bool warm = 12;
+  // Optional fencing token of the placement the new cell is placed at (board 16305): the fork and
+  // its PlaceCell in one call, its first opening taking it at that token. A persistent cell's
+  // alone (NOT_SUPPORTED for an ephemeral one, which no placement but its host's holds).
+  optional uint64 token = 13;
 }
 
 // Schedules best-effort background Stage 2 hydration of a version into this host's PartCache
