@@ -270,10 +270,13 @@ impl FastWalConfig {
         &self,
         host_incarnation: u64,
     ) -> Option<&Arc<crate::fast_wal_shared::SharedFastWalHub>> {
-        [&self.shared, &self.shared_v3]
-            .into_iter()
-            .flatten()
-            .find(|hub| hub.host_incarnation() == host_incarnation)
+        self.hubs().find(|hub| hub.host_incarnation() == host_incarnation)
+    }
+
+    /// cladefs: every hub this host runs, one of each stream format it has (doc-33, Fast WAL v3):
+    /// what its daemon stops, each hub's driver, when it stops its fast WAL.
+    pub fn hubs(&self) -> impl Iterator<Item = &Arc<crate::fast_wal_shared::SharedFastWalHub>> {
+        [&self.shared, &self.shared_v3].into_iter().flatten()
     }
 }
 
