@@ -2103,10 +2103,11 @@ pub(super) fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result
 /// Authorizes a cross-tenant restore/fork against the immutable bucket head BEFORE touching any
 /// kept cache entry, syncing victim writers, waiting for victim closes, allocating a child ID, or
 /// mutating host directories (TASK-664, board 2770, review 417 #2594). Returns `Ok(None)` for
-/// same-tenant requests, and for a version of the default tenant's (which forks into any
-/// tenant's cells) its cell's head names, the cell live and not shredded; `Ok(Some(head))` for an authorized shared
-/// cross-tenant version; and `Err(Errno::EACCES)` for any missing, deleted or shredded cell's
-/// version into another tenant's cell, un-uploaded local version, or unshared version. Like
+/// same-tenant requests, which read nothing; `Ok(Some(read))`, the head read trusted
+/// ([`read_trusted`]), for a version into another tenant's cell that its cell's head names, the
+/// cell live and not shredded, the default tenant's (which fork into any tenant's cells) or one
+/// shared; and `Err(Errno::EACCES)` for any missing, deleted or shredded cell's version into
+/// another tenant's cell, un-uploaded local version, or unshared version. Like
 /// [`authorize_cross_tenant_version`], preserving storage error reasons in [`CellError`] (review
 /// 488 #3083).
 async fn authorize_cross_tenant_version_detailed(
@@ -2114,21 +2115,15 @@ async fn authorize_cross_tenant_version_detailed(
     cell: CellId,
     version: u64,
     tenant: Option<u64>,
-) -> Result<Option<bucket_cell::layout::Head>, CellError> {
+) -> Result<Option<bucket_cell::head::Read>, CellError> {
     let Some(tenant) = tenant.filter(|&tenant| tenant != cell.tenant) else {
         return Ok(None);
     };
     let crosses = bucket_cell::layout::crosses(cell, tenant);
-    let bucket = daemon_bucket_on(daemon)?;
-    let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
-        .await
-        .ok_or(Errno::ECONNABORTED)?;
-    let found = found.map_err(|err| {
-        log::warn!("cladefsd: reading head of {cell}: {err}");
-        let failure = local_cell::upload::Failure::Bucket(err);
-        let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-        CellError { errno, reason: Some(failure.to_string()) }
-    })?;
+    // Read trusted (doc-33, Trusting a state: sharing a version with another tenant): a late state
+    // of a writer taken over, never counted, may name a version or a share its cell never kept.
+    let read = read_trusted(daemon, cell).await?;
+    let found = read_head(&read)?;
     // A cell gone (no head, or its head ended) or shredded has no versions another tenant may
     // fork, shared or not, the default tenant's too: a shredded cell's versions stay named in its
     // head, its KEKs gone, and a deleted one's head may be collected since. A local fork opens its
@@ -2145,13 +2140,34 @@ async fn authorize_cross_tenant_version_detailed(
         return Err(Errno::EACCES.into());
     };
     // The default tenant's versions fork into any tenant's cells unshared.
-    if !crosses {
-        return Ok(None);
-    }
-    if !named.shared {
+    if crosses && !named.shared {
         return Err(Errno::EACCES.into());
     }
-    Ok(Some(object))
+    Ok(Some(read))
+}
+
+/// cladefs: `cell`'s head on `daemon`'s bucket, read trusted ([`bucket_cell::states::read_trusted`]):
+/// what a version's fork decides by, and its opening is handed (board 16615).
+async fn read_trusted(
+    daemon: &Arc<Daemon>,
+    cell: CellId,
+) -> Result<bucket_cell::head::Read, CellError> {
+    let bucket = daemon_bucket_on(daemon)?;
+    let read = bucket_cell::states::read_trusted(&*bucket, cell);
+    let read = cladefs_core::caller::until_gone(read).await.ok_or(Errno::ECONNABORTED)?;
+    read.map_err(|err| {
+        log::warn!("cladefsd: reading head of {cell}: {err}");
+        let failure = local_cell::upload::Failure::Bucket(err);
+        let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
+        CellError { errno, reason: Some(failure.to_string()) }
+    })
+}
+
+/// cladefs: the head `read` found, if any: `EIO` if it is of a format this build reads none of.
+fn read_head(
+    read: &bucket_cell::head::Read,
+) -> Result<Option<bucket_cell::layout::Head>, CellError> {
+    read.head().map_err(|err| CellError { errno: Errno::EIO, reason: Some(err.to_string()) })
 }
 
 pub(super) async fn authorize_cross_tenant_version(
@@ -2159,9 +2175,10 @@ pub(super) async fn authorize_cross_tenant_version(
     cell: CellId,
     version: u64,
     tenant: Option<u64>,
-) -> Result<Option<bucket_cell::layout::Head>, Errno> {
+) -> Result<(), Errno> {
     authorize_cross_tenant_version_detailed(daemon, cell, version, tenant)
         .await
+        .map(drop)
         .map_err(|err| err.errno)
 }
 
@@ -2223,7 +2240,7 @@ async fn opened_version(
     }
     let held = close_kept_for_caller(daemon, held).await?;
     let (object, initial_head) = match preloaded_head {
-        Some(object) => (object, None),
+        Some(read) => (read_head(&read)?.ok_or(Errno::ENOENT)?, Some(read)),
         None => {
             // Their paths alone: a reference to a cell kept across its sync would keep it from
             // closing (TASK-648).
@@ -2262,20 +2279,10 @@ async fn opened_version(
                         CellError { errno: Errno::EBUSY, reason: Some(reason) }
                     })?;
             }
-            let bucket = daemon_bucket_on(daemon)?;
-            let read = cladefs_core::caller::until_gone(bucket_cell::head::read(&*bucket, cell))
-                .await
-                .ok_or(Errno::ECONNABORTED)?
-                .map_err(|err| {
-                    log::warn!("cladefsd: reading head of {cell}: {err}");
-                    let failure = local_cell::upload::Failure::Bucket(err.into());
-                    let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
-                    CellError { errno, reason: Some(failure.to_string()) }
-                })?;
-            let object = read
-                .head()
-                .map_err(|err| CellError { errno: Errno::EIO, reason: Some(err.to_string()) })?
-                .ok_or(Errno::ENOENT)?;
+            // Read trusted, as the version's opening decides by (doc-33, Trusting a state), and
+            // handed to it, which reads it no more (board 16615).
+            let read = read_trusted(daemon, cell).await?;
+            let object = read_head(&read)?.ok_or(Errno::ENOENT)?;
             let _named = object.version(version).ok_or(Errno::ENOENT)?;
             (object, Some(read))
         }

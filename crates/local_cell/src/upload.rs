@@ -3216,19 +3216,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         };
         if let Some(id) = recovering.version() {
-            // cladefs: whether the cell holds the version, decided by a trusted read alone (doc-33,
+            // cladefs: whether the cell holds the version, decided by a trusted read (doc-33,
             // "Trusting a state"; board 16480), as a fork of it decides: no take mid-way, its record
-            // read again. Not a reader's untrusted read first: mid-take, that joins the record with
-            // a predecessor's newest state, which may name a version the live take never carries,
-            // told uploaded here, then lost; and it would cost a reader's read more than doc-33's
-            // trusted reader asks (Readers: GET record, LIST states, GET state, GET record).
-            let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell);
-            let found = cancel.run(trusted).await?;
-            // A fork's child its fork is still making is no cell yet, as `first_read` says.
-            if found.as_ref().is_some_and(|found| !found.deleted() && found.forking().is_some()) {
-                return Err(bucket_cell::Error::NoCell.into());
-            }
-            let Some(found) = found else { return Err(Failure::VersionDropped) };
+            // read again. A head read untrusted joins the record with its newest state, which
+            // mid-take may be a predecessor's naming a version the live take never carries: told
+            // uploaded here, then lost. The opener's own read, if trusted, is that read: a version
+            // opened for a ForkCell is read once, by the call, not again here (board 16615).
+            let read = match initial_head.filter(head::Read::is_trusted) {
+                Some(read) => read,
+                None => cancel.run(bucket_cell::states::read_trusted(&**bucket, cell)).await?,
+            };
+            let found = match read.head()? {
+                // A fork whose restore never finished is no cell ([`first_read`]).
+                Some(found) if !found.deleted() && found.forking().is_some() => {
+                    return Err(bucket_cell::Error::NoCell.into());
+                }
+                Some(found) => found,
+                None => return Err(Failure::VersionDropped),
+            };
             let (Recovered { state, layer, .. }, keys) =
                 cancel.run(self.version(bucket, cell, found, id)).await?;
             cancel.check()?;

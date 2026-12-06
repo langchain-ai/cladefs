@@ -176,7 +176,11 @@ impl Held {
     /// The head as its write left it: what a later change of it starts from
     /// ([`crate::lifecycle::Start::Found`]), a read less.
     pub fn read(&self) -> Read {
-        Read { version: Some(self.version.clone()), head: Ok(Some(self.head.clone())) }
+        Read {
+            version: Some(self.version.clone()),
+            head: Ok(Some(self.head.clone())),
+            trusted: false,
+        }
     }
 
     /// The version of the head object its write left: what a read after finds while no other
@@ -194,12 +198,29 @@ pub struct Read {
     /// The head, if there is one; [`Error::Format`] if its object is of another format than this
     /// one, whose objects this reads none of.
     head: Result<Option<Head>, Error>,
+    /// cladefs: whether a trusted read found it ([`crate::states::read_trusted`]): no take mid-way,
+    /// a record of 39 read again after its states, unchanged (doc-33, Trusting a state).
+    trusted: bool,
 }
 
 impl Read {
     /// No head: where a maker makes one.
     pub(crate) fn none() -> Self {
-        Self { version: None, head: Ok(None) }
+        Self { version: None, head: Ok(None), trusted: false }
+    }
+
+    /// cladefs: what a trusted read found ([`crate::states::read_trusted`]): the head, and the
+    /// version of its object, read twice unchanged if it is a record of 39; none if it has none.
+    pub(crate) fn trusted(found: Option<(Version, Head)>) -> Self {
+        let (version, head) = found.unzip();
+        Self { version, head: Ok(head), trusted: true }
+    }
+
+    /// cladefs: whether a trusted read found it (doc-33, Trusting a state): a reader acting on its
+    /// states may act on it as read, with no read of its own; a [`read`]'s may be a take mid-way,
+    /// joined with a state of the epoch taken over that its taker never carries.
+    pub fn is_trusted(&self) -> bool {
+        self.trusted
     }
 
     /// The head read, if there was one: [`Error::Format`] if it is of another format than this
@@ -289,7 +310,7 @@ pub async fn read_unless(
             Err(Error::Refused(refused)) => return Err(refused),
             Err(error) => Err(error),
         };
-        return Ok(Read { version: Some(version), head });
+        return Ok(Read { version: Some(version), head, trusted: false });
     }
 }
 

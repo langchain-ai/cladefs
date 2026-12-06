@@ -93,8 +93,27 @@ pub async fn newest_listed(
     (version, record): (&bucket::Version, &Record),
 ) -> Result<Newest, Error> {
     let epochs = crate::epochs::of(bucket, cell).await?;
+    newest_among(bucket, cell, (version, record), epochs, None).await
+}
+
+/// [`newest`], `epochs` the cell's epochs with a path, listed; and, if `listed`, the newest state
+/// of one of them, listed already, its epoch's states not listed again ([`newest_trusting`]).
+async fn newest_among(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, &Record),
+    mut epochs: Vec<u64>,
+    mut listed: Option<(u64, Option<EpochState>)>,
+) -> Result<Newest, Error> {
     failpoint!("states::epochs_listed");
-    let (mut found, skipped) = newest_down(bucket, cell, &epochs).await?;
+    // An epoch whose states were listed holding one has a path, listed or not: its first object
+    // may have landed after the epochs were.
+    if let Some((epoch, Some(_))) = &listed
+        && let Err(at) = epochs.binary_search(epoch)
+    {
+        epochs.insert(at, *epoch);
+    }
+    let (mut found, skipped) = newest_down(bucket, cell, &epochs, &mut listed).await?;
     if !skipped {
         return Ok(Newest::Found(found));
     }
@@ -117,15 +136,21 @@ pub async fn newest_listed(
 }
 
 /// `cell`'s newest state among `epochs`' ([`newest`]): each epoch's states read from the newest
-/// epoch down, the first holding any; and whether an epoch above it showed none.
+/// epoch down, the first holding any, those of the epoch `listed` names as it found them; and
+/// whether an epoch above it showed none.
 async fn newest_down(
     bucket: &impl Bucket,
     cell: CellId,
     epochs: &[u64],
+    listed: &mut Option<(u64, Option<EpochState>)>,
 ) -> Result<(Option<EpochState>, bool), Error> {
     let mut skipped = false;
     for &epoch in epochs.iter().rev() {
-        match newest_of(bucket, cell, epoch).await? {
+        let newest = match listed.take_if(|(of, _)| *of == epoch) {
+            Some((_, newest)) => newest,
+            None => newest_of(bucket, cell, epoch).await?,
+        };
+        match newest {
             Some(state) => return Ok((Some(state), skipped)),
             None => {
                 skipped = true;
@@ -223,17 +248,26 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
 /// `collector_to_state_end`): those may be uploaded and not yet acknowledged, relocating what the
 /// writer's acknowledged state still reads.
 pub async fn trusted(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
+    Ok(trusted_found(bucket, cell).await?.map(|(_, head)| head))
+}
+
+/// [`trusted`], with the version of the head object it read: of a record of 39, read twice,
+/// unchanged across its states.
+async fn trusted_found(
+    bucket: &impl Bucket,
+    cell: CellId,
+) -> Result<Option<(bucket::Version, Head)>, Error> {
     let mut changed = 0;
     loop {
         let Some(first) = bucket::get(bucket, &layout::head(cell)).await? else {
             return Ok(None);
         };
         if format_of(&first.bytes).is_none_or(|format| format < 39) {
-            return Head::decode(cell, &first.bytes).map(Some);
+            return Ok(Some((first.meta.version, Head::decode(cell, &first.bytes)?)));
         }
         let record = Record::decode(cell, &first.bytes)?;
         match trusted_after(bucket, cell, (&first.meta.version, record)).await? {
-            Some(head) => return Ok(Some(head)),
+            Some(head) => return Ok(Some((first.meta.version, head))),
             None => {
                 changed += 1;
                 bucket.pause(changed).await;
@@ -253,10 +287,14 @@ pub(crate) async fn trusted_after(
     (version, record): (&bucket::Version, Record),
 ) -> Result<Option<Head>, Error> {
     failpoint!("states::record_read");
-    let Newest::Found(state) = newest(bucket, cell, (version, &record)).await? else {
+    let reread = rules().collector_reread;
+    let newest = match reread {
+        true => newest_trusting(bucket, cell, (version, &record)).await?,
+        false => newest(bucket, cell, (version, &record)).await?,
+    };
+    let Newest::Found(state) = newest else {
         return Ok(None);
     };
-    let reread = rules().collector_reread;
     if reread {
         let again = bucket::get(bucket, &layout::head(cell)).await?;
         if again.is_none_or(|again| again.meta.version != *version) {
@@ -281,14 +319,49 @@ pub(crate) async fn trusted_after(
     Ok(Some(head))
 }
 
+/// `cell`'s newest state for a trusted read ([`trusted_after`]), which reads the record again
+/// after it: [`newest`], the record's epoch E's states listed beside the epochs' paths rather than
+/// after them, so that the read waits for doc-33's four round trips in a row (Readers: GET record,
+/// LIST `<C>e/E/state/`, GET newest state, GET record), not five. Each waits for the one before:
+/// the states are listed after the record, which says E and which they are joined to; the newest
+/// is read once listed; the record is read again after it. The epochs' listing, beside E's, is
+/// what finds a state of an epoch past E (a take landed, or corruption, board 16361) and, E
+/// holding none, the newest of an epoch below it (a take mid-way). Listed in either order: while
+/// the record read again is unchanged, no claim came between, and a state of an epoch past E is
+/// written only after one; E's walk, its states listed once, is [`newest`]'s.
+async fn newest_trusting(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, &Record),
+) -> Result<Newest, Error> {
+    if record.deleted() {
+        return newest(bucket, cell, (version, record)).await;
+    }
+    let (epochs, of_record) = futures::future::join(
+        crate::epochs::of(bucket, cell),
+        newest_of(bucket, cell, record.epoch),
+    )
+    .await;
+    let listed = Some((record.epoch, of_record?));
+    newest_among(bucket, cell, (version, record), epochs?, listed).await
+}
+
 /// [`trusted`], waiting out a take mid-way, a few times: a version is not gone while its cell is
 /// mid-take, nor named for sure. Gives up with [`Error::Raced`], the take mid-way still.
 pub async fn trusted_waiting(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
+    read_trusted(bucket, cell).await?.head()
+}
+
+/// [`trusted_waiting`], as a [`head::Read`](crate::head::Read) marked trusted
+/// ([`crate::head::Read::is_trusted`]), with the version of the head object: what one reader read
+/// trusted and passes on to another, which then acts on it with no read of its own (a version
+/// opened for a fork after its ForkCell read it, board 16615).
+pub async fn read_trusted(bucket: &impl Bucket, cell: CellId) -> Result<crate::head::Read, Error> {
     let mut waits = 0;
     loop {
-        let head = trusted(bucket, cell).await?;
-        if head.as_ref().is_none_or(Head::trusted) {
-            return Ok(head);
+        let found = trusted_found(bucket, cell).await?;
+        if found.as_ref().is_none_or(|(_, head)| head.trusted()) {
+            return Ok(crate::head::Read::trusted(found));
         }
         waits += 1;
         if waits > MID_TAKE_WAITS {
