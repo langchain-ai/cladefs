@@ -87,13 +87,16 @@ pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_s
 /// away); a sync of it; its close, once no restore forked it for a while.
 const VERSION_WAIT: std::time::Duration = std::time::Duration::MAX;
 
-/// cladefs: how long `SyncCell` waits for a going connection's close upload/checkpoint or another
-/// daemon operation to release the cell before syncing it (board 16200): waiting only
-/// [`CLOSING_WAIT`] returned `EBUSY` whenever a closing connection's checkpoint PUT and head swap
-/// took more than 10 s under a slow bucket or simulated zombie hold, even though nobody else held
-/// the cell. Active non-going writers are synced directly, mounted cells fail `EBUSY` immediately,
-/// and caller disconnects still abort the RPC promptly via `until_gone`.
-const SYNC_WAIT: std::time::Duration = std::time::Duration::MAX;
+/// cladefs: how long control operations (`SyncCell`, `MakeVersion`, `DeleteCell`, `DropVersions`,
+/// `ShareVersion`, `Versions`, `StatCell`, `LogicalCapacity`, `ForkCell`, `PlaceCell`,
+/// `MakePublic`) wait for a going connection's close upload/checkpoint or another daemon operation
+/// to release the cell (board 16200, board 16427): waiting only [`CLOSING_WAIT`] returned `EBUSY`
+/// whenever a closing connection's segment upload / checkpoint PUT and head swap took more than
+/// 10 s over a slow uplink, even though nobody else held the cell. Live non-going writers are
+/// either used directly (where allowed) or refused `EBUSY` immediately (for exclusive ops like
+/// `DeleteCell`), mounted cells fail `EBUSY` immediately, and caller disconnects still abort the
+/// RPC promptly via `until_gone`.
+const CLOSE_WAIT: std::time::Duration = std::time::Duration::MAX;
 
 /// The path that names the cell at `path` in the daemon's [`table`]: whichever way a request
 /// names it.
@@ -160,11 +163,25 @@ pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result
 }
 
 async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
-    let hold = hold(daemon, path).await?;
+    hold_alone_within(daemon, path, CLOSING_WAIT).await
+}
+
+/// Holds `path` exclusively for a control operation (`DeleteCell`, `DropCell`, `PlaceCell`,
+/// `MakePublic`), waiting up to `wait` for a going connection's close or another daemon operation
+/// to finish (and for any lingering `Open::Closing` directory claim to release) while still
+/// failing `EBUSY` immediately when a live non-going writer holds the cell and aborting promptly
+/// on caller disconnect via `until_gone` (board 16427).
+async fn hold_alone_within(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    wait: std::time::Duration,
+) -> Result<Hold, Errno> {
+    let hold = hold_within(daemon, path, wait).await?;
     if let Some(cell) = hold.instance() {
         inspect(daemon, cell, |_| ());
         return Err(Errno::EBUSY);
     }
+    hold.wait_closed_async(wait).await?;
     Ok(hold)
 }
 
@@ -2787,7 +2804,7 @@ async fn fork_held(
                 .table
                 .fork_cell(
                     key,
-                    CLOSING_WAIT,
+                    CLOSE_WAIT,
                     |connection| async move {
                         let open_cell = connection.cell().ok_or(Errno::EBUSY)?.clone();
                         Ok(Ok(Forked { here: Here::of(daemon, open_cell, None), live: true }))
@@ -2799,6 +2816,9 @@ async fn fork_held(
                             // Opened by a restore that held it before.
                             Ok(Ok(Forked { here: Here::kept(daemon, kept), live: false }))
                         } else {
+                            if let Some(hold) = &hold {
+                                hold.wait_closed_async(CLOSE_WAIT).await?;
+                            }
                             let open_cell = match open_here_detailed(daemon, from).await {
                                 Ok(open_cell) => open_cell,
                                 Err(err) => return Ok(Err(err)),
@@ -2849,7 +2869,9 @@ async fn fork_held(
 }
 
 /// Like [`with_cell`], preserving detailed [`CellError`] reasons for control API calls (board
-/// 14314).
+/// 14314). Waits for a going connection's close upload/checkpoint via [`CLOSE_WAIT`] (aborting
+/// promptly on caller disconnect via `until_gone`, board 16427) and uses any live non-going writer
+/// directly.
 async fn with_cell_detailed<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -2862,12 +2884,25 @@ async fn with_cell_detailed<T>(
         }
         return done;
     }
-    let held = hold(daemon, path).await?;
+    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
+        cladefs_core::cell_table::Holding::Writer(writer) => {
+            let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
+            let done = work(&open_cell).await;
+            if let Err(aborted) = release_or_behind(daemon, open_cell).await {
+                return Err(aborted.into());
+            }
+            return done;
+        }
+        cladefs_core::cell_table::Holding::Held(hold) => {
+            close_kept_for_caller(daemon, hold).await?
+        }
+    };
     if let Some(open_cell) = held.instance() {
         let here = Here::of(daemon, open_cell, Some(held));
         let done = work(&here.held().open_cell).await;
         return finish_here_detailed(here, done).await;
     }
+    held.wait_closed_async(CLOSE_WAIT).await?;
     let here = Here::open_detailed(daemon, path, held).await?;
     let done = work(&here.held().open_cell).await;
     finish_here_detailed(here, done).await
@@ -2962,7 +2997,7 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
     let syncing = daemon.spawn(cladefs_core::caller::finish_to_end(async move {
         let _cleanup = cleanup;
         let held =
-            match daemon_bg.table.writer_or_hold_async(&cell_dir_key(&path), SYNC_WAIT).await? {
+            match daemon_bg.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
                 cladefs_core::cell_table::Holding::Writer(writer) => {
                     let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
                     let synced = uploaded(&open_cell).await;
@@ -2988,7 +3023,7 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
         // `OpenCell::close` in the background (`Open::Closing`), wait until `on_close` releases
         // the directory claim rather than racing `local_cell::closed_on`'s 10 s `CLOSING_WAIT`
         // (board 16200).
-        held.wait_closed_async(SYNC_WAIT).await?;
+        held.wait_closed_async(CLOSE_WAIT).await?;
         let here = Here::open(&daemon_bg, &path, held).await?;
         let synced = uploaded(here.held()).await;
         let closed = here.close_checked().await;
@@ -3132,7 +3167,7 @@ async fn delete_alone(
             Some(c) => Some(crate::migration::target::taking(daemon, c).await),
             None => None,
         };
-        let held = match hold_alone(daemon, &path).await {
+        let held = match hold_alone_within(daemon, &path, CLOSE_WAIT).await {
             Ok(held) => held,
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
         };
@@ -3422,7 +3457,7 @@ pub(super) async fn place(
     path: PathBuf,
     token: u64,
 ) -> Result<(), CellError> {
-    let held = hold_alone(daemon, &path).await?;
+    let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let key = cell_dir_key(&path);
     // Serialize against outgoing migrations and promotions in the same lock order as
     // `delete_alone` (`hold_alone` -> `migration::guard_delete` -> `promote::guard_delete`,
@@ -3456,7 +3491,7 @@ pub(super) async fn place(
 
 /// Makes the cell at `path` on `daemon` a public base.
 pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    let held = hold_alone(daemon, &path).await?;
+    let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
     let here = Here::open(daemon, &path, held).await?;
     let making = Arc::clone(here.held());
     let daemon_bg = Arc::clone(daemon);
@@ -3659,12 +3694,21 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
     if let Some(open_cell) = open_by_connection(daemon, &path) {
         return inspect(daemon, open_cell, logical_capacity_of);
     }
-    let held = hold(daemon, &path).await?;
+    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
+        cladefs_core::cell_table::Holding::Writer(writer) => {
+            let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
+            return inspect(daemon, open_cell, logical_capacity_of);
+        }
+        cladefs_core::cell_table::Holding::Held(hold) => {
+            close_kept_for_caller(daemon, hold).await?
+        }
+    };
     if let Some(open_cell) = held.instance() {
         let here = Here::of(daemon, open_cell, Some(held));
         let cap = logical_capacity_of(&here.held().open_cell);
         return finish_here(here, cap).await;
     }
+    held.wait_closed_async(CLOSE_WAIT).await?;
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
@@ -3686,7 +3730,15 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     if let Some(open_cell) = open_by_connection(daemon, &path) {
         return inspect(daemon, open_cell, |cell| state_of(daemon, cell, &path, true));
     }
-    let held = hold(daemon, &path).await?;
+    let held = match daemon.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
+        cladefs_core::cell_table::Holding::Writer(writer) => {
+            let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
+            return inspect(daemon, open_cell, |cell| state_of(daemon, cell, &path, true));
+        }
+        cladefs_core::cell_table::Holding::Held(hold) => {
+            close_kept_for_caller(daemon, hold).await?
+        }
+    };
     // Reuse a lingering `OpenCell` whose connection just released it instead of double-opening
     // the same directory, and close through `Here` + `finish_here` so cancellation never drops
     // `OpenCell` synchronously (board 15620, board 2730, board 2922).
@@ -3695,6 +3747,7 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
         let state = state_of(daemon, &here.held().open_cell, &path, false);
         return finish_here(here, state).await;
     }
+    held.wait_closed_async(CLOSE_WAIT).await?;
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }

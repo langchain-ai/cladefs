@@ -9609,6 +9609,136 @@ async fn manifest_for_replacement_pack_discards_stale_local_up() {
     assert_eq!(writer2.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
 }
 
+/// Board 16454 (review 732 #4477): startup `reconcile_unverified_up` encountering a corrupt remote
+/// pack must retire it as corrupt (preserving repair eligibility and honoring `q_gen`) rather than
+/// `NOT_FOUND`, so repairing the pack before bootstrap's first pack listing makes its blobs
+/// discoverable and readable on subsequent polls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_unverified_up_corrupt_pack_remains_repairable_before_first_listing() {
+    let cluster = Cluster::new();
+    let blob_a = noise(1645401, 2048);
+    let blob_b = noise(1645402, 2048);
+
+    let writer1 = cluster.node(
+        "writer",
+        Settings { flush: Duration::from_millis(20), manifest_every: NEVER, ..settings() },
+        false,
+    );
+    let cas_dir = writer1.dir.join("cas");
+    writer1.put(&[&blob_a]).await;
+    assert!(
+        eventually(|| writer1.cas.store.dirty() == 0).await
+            && !cluster.keys("_cas/packs/").await.is_empty()
+    );
+    let key: Arc<str> = Arc::from(cluster.keys("_cas/packs/").await.pop().unwrap());
+    drop(writer1);
+
+    // Leave local `.up` on disk and corrupt the remote pack in place (no manifest exists).
+    let mut up_path = None;
+    for entry in std::fs::read_dir(&cas_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("pack") {
+            let up = path.with_extension("up");
+            std::fs::rename(&path, &up).unwrap();
+            up_path = Some(up);
+        }
+    }
+    let up_path = up_path.expect("expected one .up file");
+    cluster.raw.put(&key, vec![0xFF; 64].into(), PutMode::Overwrite).await.unwrap();
+
+    // Pause bootstrap's first pack listing (`_cas/packs/`) right after `reconcile_unverified_up`
+    // retires the corrupt pack, then repair the object in place before releasing the listing.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let listed = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(
+        Op::List,
+        "_cas/packs",
+        1,
+        Act::Hold(Arc::clone(&gate), Arc::clone(&listed)),
+    );
+
+    let writer2 = cluster.node(
+        "writer",
+        Settings { memory_bytes: 0, flush: NEVER, manifest_every: NEVER, ..settings() },
+        false,
+    );
+    listed.notified().await;
+    assert!(!up_path.exists(), "corrupt recovered .up pack must be discarded on startup");
+    assert!(writer2.cas.is_pack_retired(&key), "corrupt remote pack must be retired");
+
+    // Repair `key` in place with a valid pack containing `blob_b` before releasing the first list.
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    gate.add_permits(1);
+
+    writer2.cas.indexed().await;
+    assert_eq!(
+        writer2.get(&blob_b).await.as_deref(),
+        Ok(&blob_b[..]),
+        "board 16454: pack repaired after startup .up corruption retirement must be discovered and readable"
+    );
+}
+
+/// Board 16455 (review 732 #4478): if a pack is overwritten in place with a same-sized replacement
+/// B between `LIST` (seeing version A) and the suffix range read (reading B), discovery must NOT
+/// certify B's table fingerprint under A's version hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_unlisted_packs_does_not_certify_replacement_under_listed_version() {
+    let cluster = Cluster::new();
+    let blob_a = noise(1645501, 2048);
+    let blob_b = noise(1645502, 2048);
+
+    let rec_a = format::Record::of(format::sha256(&blob_a), &blob_a, 0);
+    let mut pack_a = rec_a.encode();
+    let table_a = Table { entries: vec![(rec_a.sha, rec_a.stored_at(0))] };
+    pack_a.extend_from_slice(&table_a.encode(pack_a.len() as u64));
+
+    let rec_b = format::Record::of(format::sha256(&blob_b), &blob_b, 0);
+    let mut pack_b = rec_b.encode();
+    let table_b = Table { entries: vec![(rec_b.sha, rec_b.stored_at(0))] };
+    let fp_b = remote::table_fingerprint(&table_b);
+    pack_b.extend_from_slice(&table_b.encode(pack_b.len() as u64));
+    assert_eq!(pack_a.len(), pack_b.len(), "test packs must have identical byte length");
+
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000000001.pack"));
+    cluster.raw.put(&key, pack_a.into(), PutMode::Create).await.unwrap();
+    let meta_a = cluster.raw.head(&key).await.unwrap();
+    let mh_a = remote::meta_version_hash(&meta_a).expect("InMemory bucket must supply ETag");
+
+    // Pause the very first suffix GET on `key` (after `LIST` already saw version A) and overwrite
+    // `key` with same-sized `pack_b` before letting the suffix read proceed.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let reading = Arc::new(tokio::sync::Notify::new());
+    cluster.objects.rule(Op::Get, &key, 1, Act::Hold(Arc::clone(&gate), Arc::clone(&reading)));
+
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reading.notified().await;
+    cluster.raw.put(&key, pack_b.into(), PutMode::Overwrite).await.unwrap();
+    let meta_b = cluster.raw.head(&key).await.unwrap();
+    let mh_b = remote::meta_version_hash(&meta_b).expect("InMemory bucket must supply ETag");
+    assert_ne!(mh_a, mh_b, "replacement pack must carry a distinct object version hash");
+    gate.add_permits(1);
+
+    reader.cas.indexed().await;
+    assert!(
+        !reader.cas.refresher.is_pack_certified_at(&key, fp_b, mh_a),
+        "board 16455: replacement B's table fingerprint must NEVER be certified under listed version A's hash"
+    );
+    assert!(
+        reader.cas.refresher.is_pack_certified_at(&key, fp_b, mh_b),
+        "board 16455: replacement B's table fingerprint should be certified under its verified version B hash"
+    );
+    assert_eq!(reader.get(&blob_b).await.as_deref(), Ok(&blob_b[..]));
+}
+
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
 /// injector, so that its threads are filtered; the test's own thread exempt.
 #[cfg(target_os = "linux")]
