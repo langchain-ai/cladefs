@@ -65,6 +65,11 @@
 (*   (ClearWalOnTake: the claim writes the taker's state at once).         *)
 (* - activateAfterFlush: the take's first state and open come only after   *)
 (*   the old WAL's commits are flushed cold (ActivateBeforeFlush).         *)
+(* - trustedCleanup (doc-33's statesTrusted, for the zonal sweep and cold  *)
+(*   GC): nothing is deleted while a take is mid-way (the record's epoch   *)
+(*   past the newest state's): a superseded taker's state, landed, may be  *)
+(*   the newest then, naming its own WAL and extents it copied (NoTrusted- *)
+(*   Cleanup: GC deletes such an extent; ReachesSupersededNewest).         *)
 (* - zonalMade (doc-33, cells made off the bucket path): a cell made at the *)
 (*   Fast WAL level is told made once its zonal made record (`zmade`) is   *)
 (*   appended, before its cold record exists; a taker finding no cold      *)
@@ -126,7 +131,8 @@ AllRules == {
     "rolledTombstoneOnDelete",
     "walContiguous",
     "frozenEnd",
-    "zonalMade"
+    "zonalMade",
+    "trustedCleanup"
 }
 
 AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast"}
@@ -631,6 +637,7 @@ SweepWal(ep, seg) ==
     /\ walObj[ep][seg] # <<>>
     /\ ~IsTombstone(walObj[ep][seg])
     /\ ep < rec.epoch
+    /\ R("trustedCleanup") => rec.epoch = OpenedEp
     /\ ~R("sweepOnlySuperseded") \/ ep # ActiveWal
     /\ walObj' = [walObj EXCEPT ![ep][seg] =
                     IF R("tombstoneOnSweep")
@@ -646,6 +653,7 @@ GcCold(obj) ==
     /\ obj \in coldExt
     /\ obj \notin NamedExt
     /\ obj.ep < rec.epoch
+    /\ R("trustedCleanup") => rec.epoch = OpenedEp
     /\ ~R("protectWalEpoch") \/ obj.ep # ActiveWal
     /\ coldExt' = coldExt \ {obj}
     /\ UNCHANGED <<rec, states, coldVars, walObj, inFlight, doneReqs, ses, told, large, pred, next,
@@ -725,5 +733,9 @@ NoLateCold == ~lateCold
 \* Reachability (ReachesMakerFenced): a taker creates the cold record of a cell made zonally
 \* before its maker's background create.
 NoMakerFenced == ~makerFenced
+
+\* Reachability (ReachesSupersededNewest): a taker's state is the newest while the record has moved
+\* past it (trustedCleanup).
+NoSupersededNewest == ~\E x \in states : x.ep = OpenedEp /\ x.ep < rec.epoch /\ x.ep > 1
 
 =============================================================================
