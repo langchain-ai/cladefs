@@ -85,6 +85,14 @@
 (*   (`MakeTimeout`) only sparing a live maker the fence (SweepDeletesMade:*)
 (*   doc-33's first rule, deleting one whose maker is gone, loses a cell   *)
 (*   told made).                                                           *)
+(* - levelInRecord (board 16425): the taking record names the level the    *)
+(*   cell was made at, so that a host that can't serve the Fast WAL level  *)
+(*   (no Fast WAL configuration, or an allowlist without the maker's zonal *)
+(*   bucket: it finds no zonal made record) refuses the take, whatever     *)
+(*   states there are (NoLevelInRecord: a record whose opened epoch has no *)
+(*   state says nothing of the level; such a host takes it at the Ordered  *)
+(*   level, replaying no WAL and telling its commits from its memory: a    *)
+(*   commit told durable is lost; ReachesLevelRefused).                    *)
 (* - madeKeptForState: a zonal made record is deleted (its maker's, its    *)
 (*   taker's or the sweep's delete) only once a state of the cell exists:  *)
 (*   a taker going by a record with no state reads it for the WAL of the   *)
@@ -186,6 +194,7 @@ AllRules == {
     "zonalMade",
     "trustedCleanup",
     "madeCompleted",
+    "levelInRecord",
     "madeKeptForState",
     "madeReadBeforeClaim",
     "forkToldAfterMade",
@@ -196,7 +205,7 @@ AllRules == {
 }
 
 AllCan == {"upload", "large", "roll", "delete", "sweep", "gc", "skip", "makeFast", "stateFirst",
-          "sweepMade", "forkFast", "keep"}
+          "sweepMade", "forkFast", "keep", "unconfigured"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -253,7 +262,8 @@ NoSes == [
     made       |-> 0,
     recorded   |-> FALSE,
     forkWait   |-> FALSE,
-    resumed    |-> FALSE
+    resumed    |-> FALSE,
+    ordered    |-> FALSE
 ]
 
 VARIABLES
@@ -275,8 +285,9 @@ VARIABLES
                 \* deleted (ReachesMadeForgotten); "goneAtFreeze", a taker going by it at its
                 \* freeze, gone by then (ReachesGoneAtFreeze); "fork", the cell made is a fork's
                 \* child; "dropped", the version it forks dropped; "checkFailed", a check of the
-                \* version by a fork's protocol failed, its process yet to give the child up (all
-                \* for good)
+                \* version by a fork's protocol failed, its process yet to give the child up;
+                \* "levelRefused", a host unable to serve the Fast WAL level refused to take it
+                \* (ReachesLevelRefused) (all for good)
     coldExt,    \* set of [ep, c] large extents present in the cold regional bucket
     walObj,     \* [ep \in Epochs |-> [seg \in Segs |-> Seq(Entry)]] in the fast zonal bucket
     inFlight,   \* set of in-flight append/roll requests to the fast zonal bucket
@@ -403,18 +414,21 @@ Freeze(h) ==
         F == s.from
         S == {x \in states : x.ep = F}
         \* A cell made zonally, its maker's epoch F with no state: the zonal record names F's WAL,
-        \* as the taker read it before its claim.
-        made == IF R("madeReadBeforeClaim") THEN s.made ELSE zmade
+        \* as the taker read it before its claim; a taker at the Ordered level read none.
+        made == IF s.ordered THEN 0 ELSE IF R("madeReadBeforeClaim") THEN s.made ELSE zmade
         old == IF S # {} THEN StateOfEp(F).wal ELSE IF F = made THEN made ELSE 0
         base == StateOfEp(F).closed \o ColdOf(F)
+        \* A taker at the Ordered level finding a state of F naming a WAL since its claim, which it
+        \* can't fence: refused (the code's check of a WAL's bucket at the opening).
+        refused == s.ordered /\ old # 0
     IN
     /\ s.st = "freezing"
     /\ ~rec.deleted
     /\ R("takeMadeFork") => ~rec.forking
-    /\ states' = IF "stateFirst" \notin Can \/ \E x \in states : x.ep = s.ep THEN states
+    /\ states' = IF "stateFirst" \notin Can \/ refused \/ \E x \in states : x.ep = s.ep THEN states
                  ELSE states \cup {[ep |-> s.ep, n |-> 0, wal |-> old, closed |-> base]}
     /\ ses' = [ses EXCEPT ![h] =
-        IF "stateFirst" \in Can /\ rec.epoch # s.ep THEN NoSes
+        IF refused \/ ("stateFirst" \in Can /\ rec.epoch # s.ep) THEN NoSes
         ELSE IF ~R("activateAfterFlush")
         THEN [s EXCEPT !.st = "activating", !.base = base, !.log = IdsOf(base),
                        !.coldSent = Len(base), !.coldLanded = Len(base)]
@@ -486,15 +500,16 @@ RecoverAndFlush(h) ==
 \* Taker h writes its first state, naming its own WAL and the history closed: F's at the end it froze
 \* (frozenEnd; without, F's cold segments landed by now). Once it landed, a GET of the record finds
 \* the claim h's still: h is open, its history so far acknowledged; else h stops, its state left,
-\* a lower epoch's than the claim's.
+\* a lower epoch's than the claim's. A taker at the Ordered level names no WAL.
 Activate(h) ==
     LET s == ses[h]
         closed == IF s.from = 0 THEN <<>>
                   ELSE IF R("frozenEnd") THEN s.base
                   ELSE StateOfEp(s.from).closed \o ColdOf(s.from)
+        wal == IF s.ordered THEN 0 ELSE s.ep
     IN
     /\ s.st = "activating"
-    /\ states' = states \cup {[ep |-> s.ep, n |-> NextN(s.ep), wal |-> s.ep, closed |-> closed]}
+    /\ states' = states \cup {[ep |-> s.ep, n |-> NextN(s.ep), wal |-> wal, closed |-> closed]}
     /\ ses' = IF rec.epoch = s.ep
               THEN [ses EXCEPT ![h].st = "serving",
                                ![h].oldWal = 0,
@@ -506,6 +521,30 @@ Activate(h) ==
               ELSE [ses EXCEPT ![h] = NoSes]
     /\ UNCHANGED <<rec, coldVars, coldExt, walObj, inFlight, doneReqs, told, large, pred, next,
                    crashes>>
+
+\* A host that can't serve the Fast WAL level comes to take the cell (board 16425): one without Fast
+\* WAL configuration, or whose allowlist lacks the maker's zonal bucket; either finds no zonal made
+\* record (`Shared::zonal_made`), and fences no WAL. A cell with no cold record it finds none of
+\* (NoCell); one whose epoch opened has a state naming a WAL it refuses (the code's check of the
+\* state's fast WAL). By levelInRecord, the record names the level the cell was made at, Fast WAL,
+\* and it refuses that too. Without, the record of a cell whose epoch opened has no state says
+\* nothing of its level, and it takes it at the Ordered level, as the code took it before: a claim
+\* as any, its states naming no WAL, its commits told from its memory (`Commit`).
+TakeOrdered(h) ==
+    /\ "unconfigured" \in Can
+    /\ ses[h] = NoSes
+    /\ rec.epoch > 0 /\ rec.epoch < MaxTakes /\ ~rec.deleted /\ ~rec.forking
+    /\ ActiveWal = 0
+    /\ IF R("levelInRecord")
+       THEN /\ madeSeen' = madeSeen \cup {"levelRefused"}
+            /\ UNCHANGED <<rec, ses>>
+       ELSE /\ rec' = [rec EXCEPT !.epoch = @ + 1]
+            /\ ses' = [ses EXCEPT ![h] = [NoSes EXCEPT !.st = "freezing", !.ep = rec.epoch + 1,
+                                           !.from = OpenedEp, !.recorded = TRUE,
+                                           !.ordered = TRUE]]
+            /\ UNCHANGED madeSeen
+    /\ UNCHANGED <<states, cold, coldIF, lateCold, zmade, makerFenced, coldExt, walObj, inFlight,
+                   doneReqs, told, large, pred, next, crashes>>
 
 \* h makes the cell at the Fast WAL level (doc-33): its zonal made record appended (one zonal
 \* append), naming epoch 1's WAL, and it serves at once, no cold record yet. With "forkFast", the
@@ -654,7 +693,8 @@ ForgetMade ==
 (* Serving writer: commits, large extents, adaptive batching, rolling      *)
 (***************************************************************************)
 
-\* Guest issues a commit (small or large); ordered in writer's volatile memory only.
+\* Guest issues a commit (small or large); ordered in writer's volatile memory only. A writer at
+\* the Ordered level (`TakeOrdered`) tells it at once: its guest's fsync waits for no more.
 Commit(h) ==
     LET s == ses[h]
         id == next + 1
@@ -667,7 +707,8 @@ Commit(h) ==
         /\ large' = IF isLarge THEN large \cup {id} ELSE large
         /\ pred' = [pred EXCEPT ![id] = prev]
         /\ ses' = [ses EXCEPT ![h].log = Append(@, id)]
-    /\ UNCHANGED <<rec, states, coldVars, coldExt, walObj, inFlight, doneReqs, told, crashes>>
+    /\ told' = IF s.ordered THEN told \cup {id} ELSE told
+    /\ UNCHANGED <<rec, states, coldVars, coldExt, walObj, inFlight, doneReqs, crashes>>
 
 \* Large-write optimization: writer uploads a large commit's extent straight to the cold
 \* regional bucket before referencing it in the fast WAL.
@@ -688,7 +729,7 @@ SendBatch(h) ==
     LET s == ses[h]
         maxBatchOff == IF R("rollBeforeLimit") THEN MaxParts - 1 ELSE MaxParts
     IN
-    /\ s.st = "serving"
+    /\ s.st = "serving" /\ ~s.ordered
     /\ R("forkToldAfterMade") /\ IsFork => s.recorded
     /\ s.pendReq = NoReq
     /\ s.walSent < Len(s.log)
@@ -790,7 +831,7 @@ LearnFastWal(h) ==
 Close(h) ==
     LET s == ses[h] IN
     /\ "keep" \in Can
-    /\ s.st = "serving"
+    /\ s.st = "serving" /\ ~s.ordered
     \* Its taking the record's, opened: a clean close's last GET found it so.
     /\ rec.epoch = s.ep /\ OpenedEp = s.ep
     /\ s.pendReq = NoReq
@@ -939,7 +980,8 @@ CrashHost(h) ==
 
 Next ==
     \/ \E h \in Hosts :
-        \/ Take(h) \/ Freeze(h) \/ FenceStep(h) \/ RecoverAndFlush(h) \/ Activate(h)
+        \/ Take(h) \/ TakeOrdered(h) \/ Freeze(h) \/ FenceStep(h) \/ RecoverAndFlush(h)
+        \/ Activate(h)
         \/ Commit(h) \/ SendBatch(h) \/ SendRoll(h) \/ LearnFastWal(h)
         \/ ColdSend(h) \/ ColdAck(h) \/ CrashHost(h) \/ MakeFast(h) \/ ColdCreate(h)
         \/ MakerForked(h) \/ CellGone(h)
@@ -1024,6 +1066,10 @@ NoForgottenServed ==
 \* Reachability (ReachesGoneAtFreeze): a taker goes by the zonal made record it read before its
 \* claim, deleted by its freeze (madeReadBeforeClaim).
 NoGoneAtFreeze == "goneAtFreeze" \notin madeSeen
+
+\* Reachability (ReachesLevelRefused): a host unable to serve the Fast WAL level refuses a cell
+\* whose record names it, where the cell's states name no WAL (levelInRecord).
+NoLevelRefused == "levelRefused" \notin madeSeen
 
 \* Reachability (ReachesLateCold): a cold PUT lands after a later take claimed its cell.
 NoLateCold == ~lateCold

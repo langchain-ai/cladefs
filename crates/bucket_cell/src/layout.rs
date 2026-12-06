@@ -1299,6 +1299,10 @@ pub struct Head {
     /// converted from one: its parent's bucket may be gated apart, and its origin's checkpoint
     /// at either layout's key (doc-33, Keys).
     pub origin_paths: Option<Paths>,
+    /// cladefs (format 39): the level its maker made the cell at, as its record names it
+    /// ([`Record::level`], board 16425); none for a cell made without fast WAL, a record written
+    /// before it named it, and heads of older formats.
+    pub level: Option<Fsync>,
 }
 
 /// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
@@ -2092,6 +2096,71 @@ pub struct Record {
     /// converted, whose parent's bucket may be gated apart, its origin's checkpoint at either
     /// layout's key, tried in turn.
     pub origin_paths_from: Option<u64>,
+    /// The level its maker made the cell at (board 16425; the user, 2026-12-06, in conversation):
+    /// its fast WAL and its guest's fsync level, None for a cell made without fast WAL; set by its
+    /// making, and carried by every write of the record after, as `made` is. What a taker of the
+    /// epoch opened goes by while no state of the cell names a fast WAL ([`Head::unstated_level`]):
+    /// a cell made at the Fast WAL level, its epoch 1's WAL named by its zonal made record alone,
+    /// which a host that can't serve that level finds none of, and refuses rather than open it at
+    /// the Ordered level. A record of 39 written before it ([`v39_first::Record`]) decodes naming
+    /// none.
+    pub level: Option<Fsync>,
+}
+
+/// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
+/// cell's level ([`Record::level`], board 16425): its fields, in order, which a record's bytes
+/// begin with still; frozen, so that a record they wrote is read ([`Record::decode`]).
+pub mod v39_first {
+    use super::EpochState;
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct Record {
+        pub format: u32,
+        pub owner: u64,
+        pub made: crate::record::Made,
+        pub kind: Option<crate::cell::Kind>,
+        pub keks: Vec<crate::keys::Kek>,
+        pub shredded: bool,
+        pub deks: Vec<crate::keys::Dek>,
+        pub inherited: Vec<crate::keys::InheritedDek>,
+        pub epoch: u64,
+        pub holder: u64,
+        pub token: u64,
+        pub swaps: u64,
+        pub promoting: Option<u64>,
+        pub opened: Option<u64>,
+        pub legacy: Option<EpochState>,
+        pub paths_from: u64,
+        pub origin_paths_from: Option<u64>,
+    }
+
+    impl Record {
+        /// The record, naming `level`: none of a record its first writers wrote.
+        pub(crate) fn naming(self, level: Option<super::Fsync>) -> super::Record {
+            super::Record {
+                format: self.format,
+                owner: self.owner,
+                made: self.made,
+                kind: self.kind,
+                keks: self.keks,
+                shredded: self.shredded,
+                deks: self.deks,
+                inherited: self.inherited,
+                epoch: self.epoch,
+                holder: self.holder,
+                token: self.token,
+                swaps: self.swaps,
+                promoting: self.promoting,
+                opened: self.opened,
+                legacy: self.legacy,
+                paths_from: self.paths_from,
+                origin_paths_from: self.origin_paths_from,
+                level,
+            }
+        }
+    }
 }
 
 /// cladefs: what a cell's writer of `epoch` acknowledged, as of its `n`th state, format 39
@@ -2143,6 +2212,7 @@ impl Record {
             legacy: head.legacy.clone(),
             paths_from: head.paths.from,
             origin_paths_from: head.origin().and(head.origin_paths).map(|paths| paths.from),
+            level: head.level,
         }
     }
 
@@ -2159,7 +2229,7 @@ impl Record {
         if format < 39 {
             return Err(crate::Error::Format { cell, format });
         }
-        let record: Self = decode(bytes)?;
+        let record = Self::decode_fields(bytes)?;
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
         if record.epoch == Head::FINAL.saturating_sub(1) {
             return corrupt(format!("live epoch {} exhausted (adjacent to FINAL)", record.epoch));
@@ -2203,7 +2273,36 @@ impl Record {
                 record.origin_paths_from, record.made
             ));
         }
+        // Its level, its making's (board 16425): Ordered or Fast WAL, of a cell made at layout 39,
+        // which a making claims at epoch 1, opening it there; never of a 38 head a claim converted.
+        if let Some(level) = record.level
+            && (level == Fsync::Replicated || record.opened != Some(1) || record.legacy.is_some())
+        {
+            return corrupt(format!(
+                "level {level:?} of a cell opened at {:?}, legacy {}",
+                record.opened,
+                record.legacy.is_some()
+            ));
+        }
         Ok(record)
+    }
+
+    /// The fields `bytes` encode, unchecked: [`v39_first::Record`]'s, then, from the writers that
+    /// name it on, its level (board 16425): bytes ending with the first ones name none. Nothing
+    /// may follow.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn decode_fields(bytes: &[u8]) -> Result<Self, crate::Error> {
+        let options = bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes();
+        // A reader of a slice, which a read moves past what it read.
+        let mut rest = bytes;
+        let first: v39_first::Record = options
+            .deserialize_from(&mut rest)
+            .map_err(|error| crate::Error::Corrupt(error.to_string()))?;
+        let level = match rest.is_empty() {
+            true => None,
+            false => decode::<Option<Fsync>>(rest)?,
+        };
+        Ok(first.naming(level))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -2621,7 +2720,25 @@ impl Head {
             state: from,
             paths: Paths { from: record.paths_from },
             origin_paths: record.origin_paths_from.map(|from| Paths { from }),
+            level: record.level,
         }))
+    }
+
+    /// cladefs: the level of the epoch opened while no state names one (board 16425): of a record
+    /// of 39 with no state, nor a converted 38 head's progress, the level its maker made the cell
+    /// at ([`Head::level`]). A cell made at a fast WAL level then has its epoch 1's WAL named by its
+    /// zonal made record alone ([`layout::made`](made)), which a taker needs to open it; none once
+    /// a state of it exists, which names its fast WAL itself.
+    pub fn unstated_level(&self) -> Option<Fsync> {
+        self.level.filter(|_| self.of_states() && self.state.is_none() && self.legacy.is_none())
+    }
+
+    /// cladefs: the level a cell its zonal made record names the WAL of is opened at (doc-33, board
+    /// 16425): its record's; of a record written before it named one, Fast WAL, as every taker took
+    /// such a cell then: a zonal made record was written of a cell made with fast WAL alone, and the
+    /// stronger level keeps what its maker promised at either.
+    pub fn made_level(&self) -> Fsync {
+        self.level.unwrap_or(Fsync::FastWal)
     }
 
     /// cladefs: whether the head is a record of format 39 or later, its progress in states
@@ -3352,6 +3469,68 @@ mod tests {
         let deleted = Head { epoch: Head::FINAL, ..made };
         let record = Record { paths_from: 4, ..Record::of(&deleted) };
         assert_eq!(Record::decode(TEST_CELL, &record.encode()).map(|r| r.paths_from), Ok(4));
+    }
+
+    /// Board 16425: a record names the level its maker made the cell at, Ordered or Fast WAL, of a
+    /// cell made at layout 39 (opened at epoch 1 by its making, no 38 head's progress): the level
+    /// of a record of its first writers, which ends before it, none; refused as corrupt else, and
+    /// with anything past it.
+    #[test]
+    fn records_name_the_level_their_cells_were_made_at() {
+        let made = Head {
+            format: FORMAT.current,
+            epoch: 1,
+            opened: Some(1),
+            paths: Paths::NEW,
+            ..Head::default()
+        };
+        let decoded = |head: &Head, level: Option<Fsync>| {
+            let record = Record { level, ..Record::of(head) };
+            Record::decode(TEST_CELL, &record.encode()).map(|record| record.level)
+        };
+        for level in [None, Some(Fsync::Ordered), Some(Fsync::FastWal)] {
+            assert_eq!(decoded(&made, level), Ok(level), "{level:?}");
+            // Taken since, and deleted: the making's level carried.
+            let taken = Head { epoch: 2, ..made.clone() };
+            assert_eq!(decoded(&taken, level), Ok(level), "{level:?} taken");
+            let deleted = Head { epoch: Head::FINAL, ..made.clone() };
+            assert_eq!(decoded(&deleted, level), Ok(level), "{level:?} deleted");
+        }
+        let corrupt =
+            |head: &Head, level| matches!(decoded(head, level), Err(crate::Error::Corrupt(_)));
+        assert!(corrupt(&made, Some(Fsync::Replicated)), "a retired level");
+        let unopened = Head { opened: None, ..made.clone() };
+        assert!(corrupt(&unopened, Some(Fsync::FastWal)), "a level of a cell no making opened");
+        let claimed = Head { epoch: 3, opened: Some(3), ..made.clone() };
+        assert!(corrupt(&claimed, Some(Fsync::FastWal)), "a level of a cell a claim opened");
+        let legacy = Some(EpochState { epoch: 1, ..EpochState::default() });
+        let converted = Head { epoch: 2, legacy, paths: Paths { from: 2 }, ..made.clone() };
+        assert!(corrupt(&converted, Some(Fsync::FastWal)), "a level of a converted 38 head");
+        assert_eq!(decoded(&converted, None), Ok(None));
+
+        // A record of its first writers, its bytes ending with `origin_paths_from`: no level.
+        let first = v39_first::Record {
+            format: 39,
+            owner: 7,
+            epoch: 1,
+            opened: Some(1),
+            paths_from: 1,
+            ..v39_first::Record::default()
+        };
+        let bytes = encode(&first);
+        let read = Record::decode(TEST_CELL, &bytes).expect("a record of its first writers");
+        assert_eq!(read, first.clone().naming(None));
+        // Its fields are the record's first: a record naming none of a level is its bytes and one.
+        let named = Record::of(&Head { owner: 7, ..made.clone() }).encode();
+        assert_eq!(named.len(), bytes.len() + 1);
+        assert_eq!(named[..bytes.len()], bytes[..]);
+        // Anything past its level, or past its fields but no level, is refused.
+        let mut trailing = Record { level: Some(Fsync::FastWal), ..read.clone() }.encode();
+        trailing.push(0);
+        assert!(matches!(Record::decode(TEST_CELL, &trailing), Err(crate::Error::Corrupt(_))));
+        let mut unlevelled = bytes.clone();
+        unlevelled.push(9);
+        assert!(matches!(Record::decode(TEST_CELL, &unlevelled), Err(crate::Error::Corrupt(_))));
     }
 
     /// TASK-394, TASK-395.2: every kind of a cell's objects is the cell's, the head slots of

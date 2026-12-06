@@ -444,6 +444,12 @@ fn head_legacy() -> Head {
     Head { epoch: 5, holder: 0x9a, legacy, paths: Paths { from: 5 }, ..head }
 }
 
+/// The record of a cell made at the Fast WAL level (board 16425), as its maker creates it, in its
+/// zonal made record too: claimed at epoch 1, opened there, naming the level it was made at.
+fn head_made() -> Head {
+    Head { epoch: 1, opened: Some(1), level: Some(Fsync::FastWal), ..head_root() }
+}
+
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.
 fn record(head: Head) -> Vec<u8> {
     Record::of(&Head { paths: Paths::NEW, origin_paths: Some(Paths::NEW), ..head }).encode()
@@ -635,6 +641,7 @@ impl formats::golden::Family for BucketLayout {
             ("head-promoting", record(head_promoting())),
             ("head-disk", record(Head { opened: Some(1), ..head_disk() })),
             ("head-legacy", Record::of(&head_legacy()).encode()),
+            ("head-made", record(head_made())),
             ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
             ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
@@ -840,7 +847,8 @@ impl BucketLayout {
             | "head-shared-fast-wal"
             | "head-promoting"
             | "head-disk"
-            | "head-legacy" => match crate::states::format_of(bytes) {
+            | "head-legacy"
+            | "head-made" => match crate::states::format_of(bytes) {
                 Some(39..) => fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}"))),
                 _ => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
             },

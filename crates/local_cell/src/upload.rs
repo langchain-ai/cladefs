@@ -3263,6 +3263,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Box::pin(cancel.run(resumed)).await?;
             read = cancel.run(first_read(&**bucket, cell, None)).await?;
         }
+        // cladefs: a cell made at a fast WAL level, no state of it naming its WAL yet: its epoch 1's
+        // WAL is named by its zonal made record alone, which this host found in none of the zonal
+        // buckets it has or allows. Refused before any claim, never opened without that WAL at the
+        // Ordered level, where a commit told durable would be lost (board 16425, specs/fast-wal's
+        // `levelInRecord`). Its maker deletes the made record only once a state exists
+        // (`madeKeptForState`): one found since names the WAL itself, so the record is read again.
+        let unstated = |found: &Head| found.unstated_level().filter(|_| !found.deleted());
+        if made.is_none()
+            && recovering.version().is_none()
+            && read.head()?.as_ref().and_then(unstated).is_some()
+        {
+            read = cancel.run(first_read(&**bucket, cell, None)).await?;
+            if let Some(level) = read.head()?.as_ref().and_then(unstated) {
+                let why = match self.options.fast_wal_config {
+                    None => "[fast_wal].bucket is not configured",
+                    Some(_) => "its zonal made record is in no zonal bucket this host allows",
+                };
+                return Err(Failure::msg(format!(
+                    "cell {cell} was made at the {level:?} level and no state of it names its fast \
+                     WAL yet, but {why}"
+                )));
+            }
+        }
         // A cell with no head is none: its maker makes it before its cell first opens.
         let Some(found) = read.head()? else {
             return Err(match recovering.version() {
@@ -3512,13 +3535,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         let planned = head::as_made(planned, storage);
         let kms = &self.keys.kms;
-        let (mut head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
+        let (head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
         let zonal = storage >= layout::STORAGE_EPOCH_STATES;
-        head.fast_wal = match self.options.fast_wal {
-            Some(Some(fsync)) if zonal => Some(self.made_fast_wal(fsync)?),
-            Some(Some(fsync)) => Some(self.fast_wal_of(fsync, 1, storage, &keys)?),
-            Some(None) | None => None,
+        let head = match self.options.fast_wal {
+            Some(Some(fsync)) if zonal => self.made_at(head, fsync)?,
+            Some(Some(fsync)) => {
+                Head { fast_wal: Some(self.fast_wal_of(fsync, 1, storage, &keys)?), ..head }
+            }
+            Some(None) | None => Head { fast_wal: None, ..head },
         };
         if head.fast_wal.is_some() && !zonal {
             let held = lifecycle::create_taken(&**bucket, cell, head).await?;
@@ -3652,8 +3677,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             ..Head::of(bucket_cell::record::Made::Forking { origin, version }, child.owner)
         };
         let planned = head::as_made(planned, storage);
-        let (mut head, cell_keys) = inheriting.taken(planned)?;
-        head.fast_wal = fast.map(|fsync| self.made_fast_wal(fsync)).transpose()?;
+        let (head, cell_keys) = inheriting.taken(planned)?;
+        let head = match fast {
+            Some(fsync) => self.made_at(head, fsync)?,
+            None => Head { fast_wal: None, ..head },
+        };
         let made_fast = head.fast_wal.is_some();
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
         if made_fast {
@@ -3921,16 +3949,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         })
     }
 
-    /// cladefs: the fast WAL of a cell made here at the Fast WAL level, its zonal made record
-    /// beside it (doc-33): epoch 1's per-cell WAL in the host's zonal bucket, which the record
-    /// names by where it is.
-    fn made_fast_wal(
-        &self,
-        fsync: bucket_cell::layout::Fsync,
-    ) -> Result<bucket_cell::layout::FastWal, Failure> {
+    /// cladefs: `head`, of a cell made here with fast WAL at `fsync`, its zonal made record beside
+    /// it (doc-33): its fast WAL epoch 1's per-cell WAL in the host's zonal bucket, which the
+    /// record names by where it is, and its record naming the level it is made at, so that a taker
+    /// that can't serve it refuses it (board 16425).
+    fn made_at(&self, head: Head, fsync: bucket_cell::layout::Fsync) -> Result<Head, Failure> {
         let bucket = self.fast_wal_config()?.bucket_url.clone();
         let active = bucket_cell::layout::ActiveWal { epoch: 1, bucket, shared: None };
-        Ok(bucket_cell::layout::FastWal { fsync, active: Some(active) })
+        let fast_wal = Some(bucket_cell::layout::FastWal { fsync, active: Some(active) });
+        Ok(Head { fast_wal, level: Some(fsync), ..head })
     }
 
     /// cladefs: `cell`'s zonal made record, if one is in the host's zonal bucket or another it

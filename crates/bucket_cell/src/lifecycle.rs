@@ -1683,6 +1683,68 @@ fn ended(mut head: Head, holder: u64) -> Head {
     }
 }
 
+/// cladefs: completes the making of `cell`, made at a fast WAL level, as its maker would (doc-33,
+/// "Collector and readers"; the user's decision, 2026-12-06; specs/fast-wal's `madeCompleted`,
+/// board 16393): `made` the bytes of its zonal made record ([`layout::made`]), found in the zonal
+/// bucket at `url`, whose per-cell WAL of the maker's epoch is the cell's. Its cold record created
+/// of those bytes, create-if-absent; then, the record its maker's taking still, its fork made if it
+/// is a fork's child, its maker's first state, naming that WAL at the level it was made at,
+/// create-if-absent. Safe though its maker lives: its create finds the record, its own bytes or
+/// another's, and it goes on or is fenced as by a take, and a state there is the one it writes.
+/// Returns whether the made record may go: a state of the cell exists, or the cell is deleted
+/// (`madeKeptForState`). A fork's child whose fork no one made yet keeps it, for its taker to make
+/// the fork (`takeMadeFork`) or the collector to give it up; a take mid-way, for its taker's state.
+#[cfg(feature = "full")]
+pub async fn complete_made(
+    bucket: &impl Bucket,
+    cell: CellId,
+    made: &[u8],
+    url: &str,
+) -> Result<bool, Error> {
+    let record = layout::Record::decode(cell, made)?;
+    let layout::Joined::Head(maker) = Head::joined(cell, record, None)? else {
+        return Err(Error::Corrupt(format!("{cell}: its zonal made record past itself")));
+    };
+    if maker.deleted() || maker.opened != Some(maker.epoch) {
+        return Err(Error::Corrupt(format!(
+            "{cell}'s zonal made record: opened {:?} at epoch {}",
+            maker.opened, maker.epoch
+        )));
+    }
+    let storage = bucket.storage_for(cell).await?;
+    if storage < layout::STORAGE_EPOCH_STATES {
+        return Err(Error::FormatGated {
+            family: "storage",
+            needed: layout::STORAGE_EPOCH_STATES,
+            gated: storage,
+        });
+    }
+    let mut found = head::get(bucket, cell).await?;
+    if found.is_none() {
+        // Created, or found there: its maker's, a taker's, or a deleted one's.
+        bucket::create(bucket, &layout::head(cell), made.to_vec()).await?;
+        found = head::get(bucket, cell).await?;
+    }
+    // Created, then gone: a cell deleted and removed whole, which its collector does only once its
+    // zonal made records are gone, as this one is to go.
+    let Some(head) = found else { return Ok(true) };
+    if head.deleted() || head.state.is_some() || head.legacy.is_some() {
+        return Ok(true);
+    }
+    let maker_taking =
+        (head.epoch, head.holder, head.owner) == (maker.epoch, maker.holder, maker.owner);
+    if !maker_taking || head.forking().is_some() || head.shredded {
+        return Ok(false);
+    }
+    let active = layout::ActiveWal { epoch: maker.epoch, bucket: url.to_owned(), shared: None };
+    let fast_wal = Some(layout::FastWal { fsync: head.made_level(), active: Some(active) });
+    let state = layout::EpochState::of(&Head { fast_wal, ..head }, maker.epoch, 0);
+    // A state there already, the maker's, landed since the record was read: the one it writes.
+    let key = layout::state(cell, maker.epoch, 0);
+    bucket::create(bucket, &key, state.encode()).await?;
+    Ok(true)
+}
+
 /// Deletes `cell`, as `holder`, of the placement whose fencing token is `token`: one swap of its
 /// head to its final epoch, which no writer takes again, the one it has stopping at its next swap,
 /// and the collector reclaims what no other cell inherited from it. Deleting it again does
@@ -1698,7 +1760,24 @@ pub async fn delete(
     holder: u64,
     token: u64,
 ) -> Result<(), Error> {
-    delete_if(bucket, cell, (holder, token), holder, |_| true).await.map(drop)
+    let none = ended(Head::of(Made::Own, holder), holder);
+    delete_if(bucket, cell, (holder, token), none, |_| true).await.map(drop)
+}
+
+/// cladefs: deletes `cell`, made on its host as `made` plans its record, as [`delete`] does, but a
+/// cell with no record, its making not done or failed, gets `made`'s, ended (board 16492): of a
+/// cell made at a fast WAL level, it names that level, with no state, so that its collector keeps
+/// it while its zonal made record may be in a zonal bucket still, which a taker would make the cell
+/// again by, finding no record ([`layout::Head::unstated_level`]; specs/fast-wal's `ForgetMade`).
+#[cfg(feature = "full")]
+pub async fn delete_as_made(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (holder, token): (u64, u64),
+    made: &Head,
+) -> Result<(), Error> {
+    let none = ended(made.clone(), holder);
+    delete_if(bucket, cell, (holder, token), none, |_| true).await.map(drop)
 }
 
 /// cladefs: operator force-deletion of `cell` (used by `cladefs-gc --delete-cell`, board 15127,
@@ -1801,17 +1880,16 @@ pub async fn delete_existing(
 }
 
 /// Deletes `cell` as [`delete`] does, if `ours` says its head is one to delete, one with none
-/// getting a head of `owner`'s: returns whether it is deleted, now or before, whoever's; `false`
-/// for a head left as it is.
+/// getting `none`, ended: returns whether it is deleted, now or before, whoever's; `false` for a
+/// head left as it is.
 #[cfg(feature = "full")]
 async fn delete_if(
     bucket: &impl Bucket,
     cell: CellId,
     (holder, token): (u64, u64),
-    owner: u64,
+    none: Head,
     ours: impl Fn(&Head) -> bool,
 ) -> Result<bool, Error> {
-    let none = ended(Head::of(Made::Own, owner), holder);
     let deleted = change(bucket, cell, Start::Read, |found| match found {
         None => Ok(Step::Write(none.clone(), true)),
         Some(found) if found.deleted() => Ok(Step::Stop(true)),
@@ -1839,7 +1917,8 @@ pub async fn delete_fork(
     (holder, token): (u64, u64),
 ) -> Result<bool, Error> {
     let ours = |found: &Head| found.is_child_of(owner);
-    delete_if(bucket, child, (holder, token), owner, ours).await
+    let none = ended(Head::of(Made::Own, owner), holder);
+    delete_if(bucket, child, (holder, token), none, ours).await
 }
 
 /// cladefs: gives up `child`, the child of a fork of `version` whose fork failed (board 16393;
@@ -1856,7 +1935,8 @@ pub async fn give_up_fork(
     (holder, token): (u64, u64),
 ) -> Result<bool, Error> {
     let ours = |found: &Head| found.is_child_of(owner) && found.forking() == Some(version);
-    delete_if(bucket, child, (holder, token), owner, ours).await
+    let none = ended(Head::of(Made::Own, owner), holder);
+    delete_if(bucket, child, (holder, token), none, ours).await
 }
 
 /// cladefs: whether a fork's protocol failing with `err` can never make it, its child to be given
