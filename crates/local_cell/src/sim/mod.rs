@@ -170,37 +170,6 @@ macro_rules! test_needs {
     };
 }
 
-/// cladefs: a test that `$rule` keeps the bucket from holding for ever what no pass collects: that
-/// one of 20,000 seeds of `$profile` without it leaves a reference no record names
-/// ([`leaked`], TASK-395.10), a lesser failure than those [`test_needs`] finds.
-macro_rules! test_leaks {
-    ($name:ident, $rule:ident, $profile:expr) => {
-        test_leaks!($name, $rule, $profile, 0..20_000);
-    };
-    ($name:ident, $rule:ident, $profile:expr, $seeds:expr) => {
-        #[test]
-        fn $name() {
-            leaked(Rules { $rule: false, ..Rules::ALL }, $profile, $seeds);
-        }
-    };
-}
-
-/// Runs `seeds` with `rules`, expecting one of them to leave a reference behind, its child's
-/// record naming another origin or none, garbage no pass retires (TASK-395.10).
-fn leaked(rules: Rules, profile: Profile, seeds: Range<u64>) {
-    set_rules(rules);
-    let found = seeds.clone().find_map(|seed| {
-        let (found, _) = violations(seed, profile);
-        let leaked = found
-            .iter()
-            .any(|violation| violation.starts_with("garbage left") && violation.contains("/refs/"));
-        leaked.then_some((seed, found))
-    });
-    set_rules(Rules::ALL);
-    let (seed, found) = found.unwrap_or_else(|| panic!("no seed of {seeds:?} leaked a reference"));
-    println!("seed {seed}: {found:#?}");
-}
-
 fn weights(change: impl FnOnce(&mut Weights)) -> Profile {
     let mut profile = Profile::default();
     change(&mut profile.weights);
@@ -678,15 +647,6 @@ fn forgotten_restores() -> Profile {
     profile.forget = 0.5;
     profile
 }
-
-test_holds!(restores_forgotten_leave_nothing_behind, forgotten_restores);
-
-// Written first, a reference whose record never landed stays for ever.
-test_leaks!(forgotten_restores_need_clones_record_first, clones_record_first, forgotten_restores());
-
-// A slow host's reference, written after its retirement, stays for ever unmarked: no pass of its
-// child's cell, skipping it, looks at it again (TASK-395.13, TASK-395.14).
-test_leaks!(restores_need_retirements_marked, retirements_marked, restores());
 
 /// Restores as [`restores`] makes them, and pairs of them to one child, as guests may name any ID:
 /// whichever's record comes first takes it, the other refused (TASK-79.82, TASK-173).

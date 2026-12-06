@@ -145,11 +145,11 @@ needs!(versions_needs_takeovers_to_carry_them, versions_carried, CUTTING);
 // commits, one segment's acknowledgement naming those of later segments, a takeover or a fork
 // between that and theirs finding the head naming a version at a segment it does not hold.
 needs!(versions_needs_naming_with_their_segments, versions_acked, CUTTING);
-// No search of `clones_refer_first`, `references_held`, `clones_record_first` nor
-// `retirements_marked`: local_cell::sim found none of the first two either (`clones_refer_first`
-// by collector::tests' direct test, both by specs/bucket's mutations), and found the last two only
-// as leaks (`test_leaks!`), which a check of what is left over once every cell is deleted finds,
-// not this world's check of what was lost.
+// No search of `clones_refer_first` nor `references_held`: local_cell::sim found neither
+// (`clones_refer_first` by collector::tests' direct test, both by specs/bucket's mutations).
+// `clones_record_first` and `retirements_marked` leave garbage, not losses: the collector family's
+// last sweeps find it (`workloads::collector::abandoned_forks_needs_clones_record_first`,
+// `dying_collectors_needs_retirements_marked`, board 14567).
 
 /// A fork told made of a version of the writers' cell, or of a cell of the family's own: what its
 /// version held, which it reads.

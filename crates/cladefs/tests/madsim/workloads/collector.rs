@@ -258,6 +258,14 @@ pub(crate) const COLLECTOR_DIES: Profile = Profile { collector_dies: true, ..Pro
 /// (`collector_abandons`).
 pub(crate) const COLLECTOR_DIES_FORKING: Profile = Profile { forks: true, ..COLLECTOR_DIES };
 
+/// cladefs: [`COLLECTOR_DIES_FORKING`], hosts losing their disks as they are killed, which
+/// `workloads::forks` reads as forks abandoned as their records are made, their versions dropped
+/// (`Mix::Abandoning`): what such a fork wrote is the collector's alone, and the last sweeps leave
+/// none of it, a reference whose record never landed among it (`clones_record_first`,
+/// `retirements_marked`, board 14567).
+pub(crate) const COLLECTOR_DIES_ABANDONING: Profile =
+    Profile { lose: true, ..COLLECTOR_DIES_FORKING };
+
 /// cladefs: the collector killed midway, a fast WAL cell taken over by hosts of either zone, their
 /// disks lost at times: the collector keeps the large extents of the epoch the active fast WAL is
 /// of, past a take's bump of the head's (`protect_wal_epoch`). No frees or versions, as
@@ -607,6 +615,30 @@ needs!(dying_collectors_needs_epochs, collector_epochs, COLLECTOR_DIES);
 // leaves for the next. Depends on `workloads::forks` making restores that a version's drop
 // interrupts; not measured yet.
 needs!(dying_collectors_needs_abandoning_restores, collector_abandons, COLLECTOR_DIES_FORKING);
+/// cladefs: board 14567: [`COLLECTOR_DIES_FORKING`]: versions forked, dropped as they are, hosts
+/// killed as they fork, beside collectors killed midway: what every fork told made holds reads
+/// back, and the last sweeps leave nothing no live cell needs, no reference of a fork gone among
+/// it.
+#[madsim::test]
+async fn collectors_killed_midway_leave_no_forks_behind() {
+    crate::survives(COLLECTOR_DIES_FORKING).await;
+}
+
+/// cladefs: board 14567: [`COLLECTOR_DIES_ABANDONING`]: forks abandoned as their records are made,
+/// their hosts' disks lost, their versions dropped: the last sweeps leave nothing of them.
+#[madsim::test]
+async fn collectors_killed_midway_leave_no_abandoned_forks_behind() {
+    crate::survives(COLLECTOR_DIES_ABANDONING).await;
+}
+
+// A clone's record written before its reference (local_cell::sim's
+// `forgotten_restores_need_clones_record_first`, TASK-395.10): written first, a reference whose
+// record never landed, its fork abandoned, stays for ever, garbage no pass retires.
+leaks!(abandoned_forks_needs_clones_record_first, clones_record_first, COLLECTOR_DIES_ABANDONING);
+// A reference a pass retired marked so (local_cell::sim's `restores_need_retirements_marked`,
+// TASK-395.13): a slow host's, written after its retirement, stays for ever unmarked, no pass of
+// its child's cell looking at it again.
+leaks!(dying_collectors_needs_retirements_marked, retirements_marked, COLLECTOR_DIES_FORKING);
 // The collector keeps the large extents of the fast WAL's active epoch past a take's bump of the
 // head's, until the taker flushes. Not measured yet (local_cell::sim's search needed zombie
 // creates held to find it).
