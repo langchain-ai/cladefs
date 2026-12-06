@@ -1438,16 +1438,25 @@ fn dir_id(path: &Path) -> io::Result<DirId> {
     Ok((metadata.dev(), metadata.ino()))
 }
 
-/// The footprint of the cell whose directory is at `path` on `host`, on `disk`: the one counted
-/// already, if it was opened on `host` before.
+/// The footprint of the cell whose directory is at `path` (opened at `id`) on `host`, on `disk`:
+/// the one counted already, if it was opened on `host` before. Verifies under `ledger` that `path`
+/// still identifies `id` so a delayed opening whose directory was unlinked and replaced while
+/// `removing_on`/`removing_io_on` finished cleanup cannot register the dead `id` and double-charge
+/// the replacement directory by pathname (review 683 #4301).
 pub(crate) fn of_host_on(
     host: &crate::Host,
     path: &Path,
+    id: DirId,
     disk: &Arc<HostDisk>,
 ) -> io::Result<Arc<Footprint>> {
-    let id = dir_id(path)?;
-    let canonical = host_fs::canonicalize(path)?;
     let mut ledger = host.footprints.ledger.lock().unwrap();
+    let canonical = host_fs::canonicalize(path)?;
+    if dir_id(&canonical)? != id {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cell directory {} was replaced during open", path.display()),
+        ));
+    }
     let footprints = ledger.get_or_insert_with(HashMap::new);
     if let Some(existing) = footprints.get(&id) {
         // Reuse the ledger entry only if it matches this canonical path or still has live openings
@@ -2532,5 +2541,37 @@ mod tests {
         );
         drop(orphan_pledge);
         assert_eq!(disk.cells.pledged(), 0, "dropping stale Pledge must leave disk pledged at 0");
+
+        // 7. Review 683 #4301: a late `of_host_on` holding a dead directory's `DirId` after the
+        //    path was unlinked and replaced must fail with `NotFound` under `ledger` without
+        //    registering the dead ID or double-charging the replacement directory.
+        let repl_path = tenant_a.join(".staging-replaced-during-open");
+        host_fs::create_dir_all(&repl_path).unwrap();
+        let stale_open_id = dir_id(&repl_path).unwrap();
+        let pin_old = pin_dir_for_removal(&repl_path).unwrap();
+        host_fs::remove_dir_all(&repl_path).unwrap();
+        host_fs::create_dir_all(&repl_path).unwrap();
+        let live_repl_dir = HostDir::new_on(&host, &repl_path).unwrap();
+        let live_f = live_repl_dir.create("data", false).unwrap();
+        live_f.write_at(&vec![0x77; 2 * GRANULE as usize], 0).unwrap();
+        assert_eq!(allot_a.bytes(), 2 * GRANULE);
+        let stale_err = of_host_on(&host, &repl_path, stale_open_id, &disk)
+            .err()
+            .expect("of_host_on with stale DirId must refuse replaced path (#4301)");
+        assert_eq!(stale_err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            !host
+                .footprints
+                .ledger
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&stale_open_id)),
+            "stale DirId must not be inserted into ledger (#4301)"
+        );
+        drop(pin_old);
+        drop(live_repl_dir);
+        crate::remove_dir_all_on(&host, &repl_path).unwrap();
+        assert_eq!(allot_a.bytes(), 0);
     }
 }

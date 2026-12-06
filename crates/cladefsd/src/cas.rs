@@ -2090,6 +2090,56 @@ impl Cas {
         }
     }
 
+    /// Atomically publishes every entry of a pack this host just uploaded to the bucket under one
+    /// lock acquisition and a single pack-epoch bump (`quarantined.bump_pack`), so pre-upload 404s
+    /// are fenced out while a post-upload 404 or corruption failure on one record can never be
+    /// masked or undone by confirming a sibling record of the same PUT (review 680 #4290, review
+    /// 683 #4302).
+    pub(crate) fn confirm_uploaded_pack(
+        &self,
+        pack_key: &Arc<str>,
+        entries: &[(Sha, format::Stored)],
+    ) {
+        let mut discovered: Vec<(Digest, Remote)> = Vec::new();
+        {
+            let mut index = self.index.lock().unwrap();
+            let mut retired = self.retired.lock().unwrap();
+            let mut retired_packs = self.retired_packs.lock().unwrap();
+            let replaced = self.replaced_packs.lock().unwrap();
+            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
+            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
+            if pending_reconcile.contains(pack_key.as_ref()) || replaced.is_reject_all(pack_key) {
+                return;
+            }
+            retired_packs.remove(pack_key);
+            quarantined.bump_pack(pack_key);
+            discovered.reserve(entries.len());
+            for &(sha, stored) in entries {
+                let remote = Remote { key: Arc::clone(pack_key), stored };
+                if replaced.rejects(sha, &remote) {
+                    continue;
+                }
+                retired.remove(&(sha, remote.clone()));
+                index.update(sha, |entry| {
+                    if entry.is_retired_coord(&remote) {
+                        entry.retired = None;
+                    }
+                    entry.size = stored.raw_len;
+                    if entry.hinted.as_ref() == Some(&remote) {
+                        entry.hinted = None;
+                    }
+                    entry.remote = Some(remote.clone());
+                });
+                self.uploads.confirm_output(&sha, &remote);
+                discovered.push((Digest { sha, size: stored.raw_len }, remote));
+            }
+        }
+        for (digest, remote) in discovered {
+            self.refresher.note_bucket_digest(digest);
+            self.refresher.capture_discovered(digest, &remote);
+        }
+    }
+
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
     /// this host's upload of it, says, and directly attaches it to any queued/pending action
     /// output waiting on `sha` so small `index_entries` cannot lose post-admission uploads
@@ -2097,6 +2147,7 @@ impl Cas {
     /// `replaced_packs` invalidation so delayed range reads from a pre-replacement generation
     /// cannot restore stale coordinates or erase the replacement allowlist (board 16140, review
     /// 622 #3921).
+    #[cfg(test)]
     pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
         let digest = Digest { sha, size: remote.stored.raw_len };
         {
@@ -3888,60 +3939,91 @@ impl Cas {
                     .collect();
                 if !still_wanted.is_empty() {
                     let empty_exclude = HashSet::new();
-                    let (recovered, err) =
-                        remote::lookup_evicted_with_provenance(self, &still_wanted, &empty_exclude)
-                            .await;
-                    // If either bounded retirement map has ever overflowed, conservatively
-                    // revalidate recovered coordinates via `remote::read` before trusting them as
-                    // present so overflowed negative history can never resurrect known-bad
-                    // coordinates (review 563 #3623). Coordinates read directly from a live pack
-                    // suffix (Phase 2) may also validate under `RejectAll` (`verified_direct`),
-                    // whereas manifest-sourced coordinates require full `confirmed` (review 680
-                    // #4288).
-                    let verified: HashMap<Digest, Remote> = if self.retirement_overflowed() {
-                        let mut checks = Vec::with_capacity(recovered.len());
-                        for (digest, (remote, from_live_suffix)) in recovered {
-                            checks.push(async move {
-                                match remote::read(self, &digest, &remote).await {
-                                    Ok(Some(outcome))
-                                        if outcome.confirmed
-                                            || (from_live_suffix && outcome.verified_direct) =>
-                                    {
-                                        Ok(Some((digest, remote)))
-                                    }
-                                    Ok(Some(_) | None) => Ok(None),
-                                    Err(err) => Err(err),
-                                }
-                            });
+                    let mut remaining = still_wanted.clone();
+                    let mut verified: HashMap<Digest, Remote> = HashMap::new();
+                    let mut last_err: Option<String> = None;
+                    for attempt in 0..2 {
+                        let (recovered, err) = remote::lookup_evicted_with_provenance(
+                            self,
+                            &remaining,
+                            &empty_exclude,
+                        )
+                        .await;
+                        if let Some(err) = err {
+                            last_err.get_or_insert(err);
                         }
-                        let mut ok_map = HashMap::new();
-                        let results: Vec<Result<Option<(Digest, Remote)>, String>> =
-                            futures::stream::iter(checks)
-                                .buffer_unordered(HINTS_AT_ONCE)
-                                .collect()
-                                .await;
-                        for res in results {
-                            match res {
-                                Ok(Some((digest, remote))) => {
-                                    ok_map.insert(digest, remote);
-                                }
-                                Ok(None) => {}
-                                Err(read_err) => {
-                                    refresh_err.get_or_insert(read_err);
+                        // If either bounded retirement map has ever overflowed, conservatively
+                        // revalidate recovered coordinates via `remote::read` / `read_at_gen` before
+                        // trusting them as present so overflowed negative history can never
+                        // resurrect known-bad coordinates (review 563 #3623). Phase 2 live-suffix
+                        // coordinates carry the generation captured BEFORE reading the pack suffix
+                        // so a replacement reconciled between suffix discovery and payload GET is
+                        // rejected rather than combining two pack versions, and triggers one retry
+                        // of discovery (review 680 #4288, review 683 #4303).
+                        let mut retry_stale: HashSet<Digest> = HashSet::new();
+                        if self.retirement_overflowed() {
+                            let mut checks = Vec::with_capacity(recovered.len());
+                            for (digest, (remote, live_suffix_gen)) in recovered {
+                                checks.push(async move {
+                                    let res = match live_suffix_gen {
+                                        Some(suffix_gen) => {
+                                            remote::read_at_gen(self, &digest, &remote, suffix_gen)
+                                                .await
+                                        }
+                                        None => remote::read(self, &digest, &remote).await,
+                                    };
+                                    match res {
+                                        Ok(Some(outcome))
+                                            if outcome.confirmed
+                                                || (live_suffix_gen.is_some()
+                                                    && outcome.verified_direct) =>
+                                        {
+                                            Ok((digest, Some(remote), false))
+                                        }
+                                        Ok(Some(_)) if live_suffix_gen.is_some() => {
+                                            Ok((digest, None, true))
+                                        }
+                                        Ok(Some(_) | None) => Ok((digest, None, false)),
+                                        Err(err) => Err(err),
+                                    }
+                                });
+                            }
+                            let results: Vec<Result<(Digest, Option<Remote>, bool), String>> =
+                                futures::stream::iter(checks)
+                                    .buffer_unordered(HINTS_AT_ONCE)
+                                    .collect()
+                                    .await;
+                            for res in results {
+                                match res {
+                                    Ok((digest, Some(remote), _)) => {
+                                        verified.insert(digest, remote);
+                                    }
+                                    Ok((digest, None, true)) => {
+                                        retry_stale.insert(digest);
+                                    }
+                                    Ok((_, None, false)) => {}
+                                    Err(read_err) => {
+                                        refresh_err.get_or_insert(read_err);
+                                    }
                                 }
                             }
+                        } else {
+                            for (d, (r, _)) in recovered {
+                                verified.insert(d, r);
+                            }
                         }
-                        ok_map
-                    } else {
-                        recovered.into_iter().map(|(d, (r, _))| (d, r)).collect()
-                    };
+                        if retry_stale.is_empty() || attempt == 1 {
+                            break;
+                        }
+                        remaining = retry_stale;
+                    }
                     for (digest, remote) in &verified {
                         self.learn_remote(digest.sha, remote.clone());
                         recovered_remotes.insert(digest.sha, remote.clone());
                     }
                     missing.retain(|digest| !verified.contains_key(digest));
                     if still_wanted.iter().any(|digest| !verified.contains_key(digest))
-                        && let Some(err) = err
+                        && let Some(err) = last_err
                     {
                         refresh_err.get_or_insert(err);
                     }

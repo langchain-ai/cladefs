@@ -336,7 +336,7 @@ impl HostDir {
         dir: DiskDir,
         cache: Arc<crate::pages::PageCache>,
     ) -> io::Result<Self> {
-        let footprint = crate::footprint::of_host_on(host, &dir.path, &dir.disk)?;
+        let footprint = crate::footprint::of_host_on(host, &dir.path, dir.id, &dir.disk)?;
         Self::over(crate::CachedDir::over(dir, cache), footprint)
     }
 

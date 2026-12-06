@@ -1190,14 +1190,14 @@ fn uploaded(cas: &Arc<Cas>, done: Uploaded) {
         cas.counts.bytes_uploaded.fetch_add(pack.size(), Ordering::Relaxed);
         let peers = cas.peers().is_some();
         let mut told = Vec::with_capacity(if peers { table.entries.len() } else { 0 });
-        for (sha, stored) in &table.entries {
-            let remote = Remote { key: Arc::clone(&key), stored: *stored };
-            if peers {
+        if peers {
+            for (sha, stored) in &table.entries {
+                let remote = Remote { key: Arc::clone(&key), stored: *stored };
                 let digest = Digest { sha: *sha, size: stored.raw_len };
                 told.push((*sha, peer::location(&digest, Some(&remote), None)));
             }
-            cas.confirm_remote(*sha, remote);
         }
+        cas.confirm_uploaded_pack(&key, &table.entries);
         if !manifested {
             let entry_count = table.entries.len() as u64;
             let kick = {

@@ -7506,6 +7506,53 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
         node.cas.find_missing(&[digest(&blob7)], false).await.unwrap().is_empty(),
         "FindMissingBlobs after retirement overflow must still find live-suffix RejectAll blob (#4288)"
     );
+
+    // 10. Review 683 #4302: `confirm_uploaded_pack` publishes all siblings of an uploaded pack
+    //     under ONE pack-epoch bump, fencing pre-upload 404s while letting a post-upload 404 or
+    //     corrupt read succeed without being masked by sibling confirmation.
+    let key8: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004302.pack"));
+    let blob8a = noise(0x4302, 256);
+    let blob8b = noise(0x4303, 256);
+    let rec8a = format::Record::of(format::sha256(&blob8a), &blob8a, 0);
+    let rec8b = format::Record::of(format::sha256(&blob8b), &blob8b, 0);
+    let off8b = rec8a.encode().len() as u64;
+    let stored8a = rec8a.stored_at(0);
+    let stored8b = rec8b.stored_at(off8b);
+    let remote8a = Remote { key: Arc::clone(&key8), stored: stored8a };
+    let gen_before_put = node.cas.quarantine_gen();
+    node.cas.confirm_uploaded_pack(&key8, &[(rec8a.sha, stored8a), (rec8b.sha, stored8b)]);
+    assert!(
+        !node.cas.retire_pack_and_coord_if_current(&key8, &rec8a.sha, &remote8a, gen_before_put),
+        "pre-upload 404 must be rejected after confirm_uploaded_pack"
+    );
+    let gen_after_put = node.cas.quarantine_gen();
+    assert!(
+        node.cas.retire_pack_and_coord_if_current(&key8, &rec8a.sha, &remote8a, gen_after_put),
+        "post-upload 404 must retire the whole uploaded pack cleanly (#4302)"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob8a), digest(&blob8b)], false).await.unwrap(),
+        vec![digest(&blob8a), digest(&blob8b)],
+    );
+
+    // 11. Review 683 #4303: `remote::read_at_gen` with a `suffix_gen` captured BEFORE a newer
+    //     `RejectAll` replacement reconciled `key7` must report `verified_direct == false` even
+    //     when the bytes at the old offset still match `blob7`.
+    let stale_suffix_gen = node.cas.quarantine_gen();
+    let q7_new = node.cas.quarantine_gen();
+    assert!(node.cas.replace_pack_entries_if_current(&key7, &table7, q7_new));
+    let remote7 = Remote { key: Arc::clone(&key7), stored: stored7 };
+    let stale_outcome =
+        super::remote::read_at_gen(&node.cas, &digest(&blob7), &remote7, stale_suffix_gen)
+            .await
+            .unwrap()
+            .expect("payload bytes still verify");
+    assert!(!stale_outcome.confirmed);
+    assert!(
+        !stale_outcome.verified_direct,
+        "read_at_gen with pre-replacement suffix_gen must reject RejectAll direct verification (#4303)"
+    );
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint

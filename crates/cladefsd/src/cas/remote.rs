@@ -604,6 +604,19 @@ pub(crate) async fn read(
     digest: &Digest,
     remote: &Remote,
 ) -> Result<Option<ReadOutcome>, String> {
+    let seen_gen = cas.quarantine_gen();
+    read_at_gen(cas, digest, remote, seen_gen).await
+}
+
+/// Like [`read`], fencing metadata confirmation/retirement against an earlier `seen_gen` captured
+/// by the caller (e.g., before reading a Phase 2 live pack suffix, so a replacement reconciled
+/// between suffix discovery and payload GET cannot combine two pack versions; review 683 #4303).
+pub(crate) async fn read_at_gen(
+    cas: &Cas,
+    digest: &Digest,
+    remote: &Remote,
+    seen_gen: u64,
+) -> Result<Option<ReadOutcome>, String> {
     let stored = remote.stored;
     if stored.raw_len != digest.size {
         return Ok(None);
@@ -616,10 +629,6 @@ pub(crate) async fn read(
         }));
     }
     let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
-    // Capture the CAS quarantine/replacement/retirement epoch BEFORE issuing the bucket read so
-    // delayed GET/HEAD responses cannot overwrite newer pack state while already-verified payload
-    // bytes can still be returned to the caller (board 16259, review 652 #4081).
-    let seen_gen = cas.quarantine_gen();
     let range = ByteRange::Bounded(stored.offset..end);
     let read = tokio::time::timeout(DEADLINE, cas.bucket.get_range(&remote.key, range)).await;
     let bytes = match read {
@@ -1800,15 +1809,15 @@ pub(crate) async fn lookup_evicted(
     lookup_evicted_with_budget(cas, wanted, exclude, EVICTED_BUDGET).await
 }
 
-/// Like [`lookup_evicted`], preserving whether each recovered coordinate came from a Phase 2 live
-/// pack suffix read (`true`) vs. an index/manifest/captured source (`false`), so retirement
-/// overflow revalidation can accept live-suffix `RejectAll` packs without accepting stale
-/// manifests (review 680 #4288).
+/// Like [`lookup_evicted`], preserving the `Some(suffix_gen)` captured BEFORE a Phase 2 live
+/// pack suffix read vs. `None` for index/manifest/captured sources, so retirement overflow
+/// revalidation can verify live-suffix `RejectAll` packs against the suffix's own epoch without
+/// combining two pack versions or promoting stale manifests (review 680 #4288, review 683 #4303).
 pub(crate) async fn lookup_evicted_with_provenance(
     cas: &Cas,
     wanted: &HashSet<Digest>,
     exclude: &HashSet<(Sha, Remote)>,
-) -> (HashMap<Digest, (Remote, bool)>, Option<String>) {
+) -> (HashMap<Digest, (Remote, Option<u64>)>, Option<String>) {
     lookup_evicted_inner(cas, wanted, exclude, EVICTED_BUDGET).await
 }
 
@@ -1827,8 +1836,8 @@ async fn lookup_evicted_inner(
     wanted: &HashSet<Digest>,
     exclude: &HashSet<(Sha, Remote)>,
     budget: EvictedBudget,
-) -> (HashMap<Digest, (Remote, bool)>, Option<String>) {
-    let mut found: HashMap<Digest, (Remote, bool)> = HashMap::new();
+) -> (HashMap<Digest, (Remote, Option<u64>)>, Option<String>) {
+    let mut found: HashMap<Digest, (Remote, Option<u64>)> = HashMap::new();
     if wanted.is_empty() {
         return (found, None);
     }
@@ -1860,7 +1869,7 @@ async fn lookup_evicted_inner(
                 .filter(|remote| remote.stored.raw_len == digest.size)
                 && acceptable(&digest.sha, &remote)
             {
-                found.insert(digest, (remote, false));
+                found.insert(digest, (remote, None));
             }
         }
     }
@@ -1878,7 +1887,7 @@ async fn lookup_evicted_inner(
     for &digest in wanted {
         if let Some(remote) = progress_map.get(&digest).and_then(|p| p.discovered.as_ref()) {
             if acceptable(&digest.sha, remote) {
-                found.entry(digest).or_insert_with(|| (remote.clone(), false));
+                found.entry(digest).or_insert_with(|| (remote.clone(), None));
             } else {
                 // Retained or captured coordinate was retired/excluded since the prior attempt:
                 // reset its scan progress to `NotStarted` so we search for any alternate live
@@ -2329,7 +2338,7 @@ async fn lookup_evicted_inner(
                                                             stored,
                                                         };
                                                         if acceptable(&sha, &remote) {
-                                                            found.insert(digest, (remote, false));
+                                                            found.insert(digest, (remote, None));
                                                         }
                                                     }
                                                 }
@@ -2530,13 +2539,14 @@ async fn lookup_evicted_inner(
                         packs_read += batch.len();
                         let mut reads = futures::stream::iter(batch.iter().cloned())
                             .map(|(key, size)| async move {
+                                let suffix_gen = cas.quarantine_gen();
                                 let table = read_table_within(cas, &key, size, left).await;
-                                (key, table)
+                                (key, suffix_gen, table)
                             })
                             .buffered(READS_AT_ONCE);
                         let mut batch_io_err = false;
                         let mut batch_timed_out = false;
-                        while let Some((key, table)) = reads.next().await {
+                        while let Some((key, suffix_gen, table)) = reads.next().await {
                             match table {
                                 Ok(table) => {
                                     for (sha, stored) in table.entries {
@@ -2548,7 +2558,7 @@ async fn lookup_evicted_inner(
                                             if !exclude.contains(&(sha, remote.clone()))
                                                 && !cas.is_retired_pack_direct(&sha, &remote)
                                             {
-                                                found.insert(digest, (remote, true));
+                                                found.insert(digest, (remote, Some(suffix_gen)));
                                             }
                                         }
                                     }
@@ -2622,7 +2632,7 @@ async fn lookup_evicted_inner(
     };
     for (digest, remote) in concurrent_hits {
         if !found.contains_key(&digest) && acceptable(&digest.sha, &remote) {
-            found.insert(digest, (remote, false));
+            found.insert(digest, (remote, None));
         }
     }
 
