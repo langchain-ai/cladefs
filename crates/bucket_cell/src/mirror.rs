@@ -634,9 +634,17 @@ async fn copy(
             }
             Err(error) => return Err(error),
         };
-        let ours = |key: &String| layout::owner(key) == Some(parent);
+        // The checkpoint at the version, which a fork of it here reads first: none yet in the
+        // parent's bucket, the mirror is short of it, before it copies anything (board 16402).
+        let checkpoint = layout::checkpoint(parent, at, epoch);
+        if !touched.contains(&checkpoint) {
+            return Ok(Copied::Short(format!("{checkpoint}: not in its bucket")));
+        }
+        // What this bucket serves of the version ([`crate::peer::served`]), and nothing else that
+        // recovering it read: its head, read in its own bucket only, copied here would be kept
+        // for good (board 16402).
+        let ours = |key: &String| layout::owner(key) == Some(parent) && crate::peer::served(key);
         let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
-        needed.insert(layout::checkpoint(parent, at, epoch));
         needed.extend(state.extents.values().map(|location| location.key.to_string()).filter(ours));
         needed.into_iter().collect()
     };

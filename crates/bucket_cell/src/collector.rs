@@ -2167,6 +2167,9 @@ impl Collector {
                     // cladefs: a fork's read evidence written here, routed nowhere else
                     // (TASK-702.2).
                     | Kind::Evidence { .. }
+                    // cladefs: the cell's head, which mirrors before board 16402's copied with a
+                    // version recovered from no checkpoint, and nothing reads here.
+                    | Kind::Head { .. }
             )
         });
         let written: Vec<String> = gone.iter().filter_map(|key| layout::retired_of(key)).collect();
