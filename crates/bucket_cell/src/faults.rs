@@ -237,6 +237,17 @@ impl Faults {
     }
 }
 
+/// cladefs: waits as a request, a write if `write`, does now as `faults` say, then fails it, or
+/// doesn't: the fault it went as. What degrades a backend's calls that no [`ObjectStore`] makes
+/// ([`Faulty`] degrades those): a GCS append's (doc-34).
+pub(crate) async fn admit(faults: &Faults, write: bool) -> object_store::Result<Fault> {
+    let fault = faults.now();
+    if !fault.latency.is_zero() {
+        tokio::time::sleep(fault.latency).await;
+    }
+    fault.failure(write).map(|()| fault)
+}
+
 /// An object store as degraded as its [`Faults`] say, before `objects`.
 #[derive(Debug)]
 pub struct Faulty {
@@ -280,11 +291,7 @@ impl Faulty {
     /// Waits as a request, a write if `write`, does now, then fails it, or doesn't: the fault it
     /// went as.
     async fn request(&self, write: bool) -> object_store::Result<Fault> {
-        let fault = self.faults.now();
-        if !fault.latency.is_zero() {
-            tokio::time::sleep(fault.latency).await;
-        }
-        fault.failure(write).map(|()| fault)
+        admit(&self.faults, write).await
     }
 
     /// A stream of what `stream` yields, once a request, not a write, has waited and failed, or
@@ -432,6 +439,15 @@ impl Odds {
 #[derive(Debug)]
 pub struct Seeded {
     objects: Arc<dyn ObjectStore>,
+    gate: Arc<Gate>,
+}
+
+/// cladefs: what orders and fails a simulated backend's requests as a seed says ([`Odds`]): a
+/// [`Seeded`] bucket's, and the simulated GCS's calls' (`crate::gcs_server`, doc-34), the same
+/// gate, not a copy of it. Its requests wait in one queue until its scheduler ([`Gate::schedule`])
+/// lets one go, the one the seed picks of all waiting.
+#[derive(Debug)]
+pub struct Gate {
     odds: Mutex<Odds>,
     rng: Mutex<rand::rngs::StdRng>,
     /// Until when it is out of reach, if it is.
@@ -442,9 +458,9 @@ pub struct Seeded {
     arrived: tokio::sync::Notify,
 }
 
-/// What a [`Seeded`] bucket does to a request it lets through.
+/// What a [`Gate`] does to a request it lets through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fate {
+pub(crate) enum Fate {
     /// Answered as it is.
     Answered,
     /// Landed, then failed: its write in the bucket.
@@ -455,10 +471,60 @@ impl Seeded {
     /// `objects`, its requests as `odds` says, drawn from `seed`: none goes until a task runs its
     /// scheduler ([`Seeded::schedule`]).
     pub fn new(objects: Arc<dyn ObjectStore>, seed: u64, odds: Odds) -> Self {
+        Self { objects, gate: Arc::new(Gate::new(seed, odds)) }
+    }
+
+    /// Its scheduler ([`Gate::schedule`]).
+    pub async fn schedule(self: Arc<Self>, every: Duration) {
+        self.gate.clone().schedule(every).await
+    }
+
+    /// Has the requests from now on go as `odds` says: [`Odds::NONE`] heals it.
+    pub fn set(&self, odds: Odds) {
+        self.gate.set(odds)
+    }
+
+    /// What orders and fails its requests: healed, it is healed.
+    pub fn gate(&self) -> Arc<Gate> {
+        self.gate.clone()
+    }
+
+    async fn request(&self) -> object_store::Result<Fate> {
+        self.gate.request().await
+    }
+
+    /// `answered`, or, a request failed after landing, its failure.
+    fn fated<T>(fate: Fate, answered: object_store::Result<T>) -> object_store::Result<T> {
+        match (fate, answered) {
+            (Fate::FailedAfter, Ok(_)) => Err(Gate::failure("landed, then failed")),
+            (_, answered) => answered,
+        }
+    }
+
+    /// A stream of what `stream` yields, once a request has waited and failed, or not.
+    fn streamed<T: Send + 'static>(
+        self: &Arc<Self>,
+        stream: BoxStream<'static, object_store::Result<T>>,
+    ) -> BoxStream<'static, object_store::Result<T>> {
+        let this = self.clone();
+        let waited = async move {
+            match this.request().await {
+                Ok(_) => stream,
+                Err(error) => futures::stream::once(async { Err(error) }).boxed(),
+            }
+        };
+        futures::stream::once(waited).flatten().boxed()
+    }
+}
+
+impl Gate {
+    /// A gate of requests as `odds` says, drawn from `seed`: none goes until a task runs its
+    /// scheduler ([`Gate::schedule`]).
+    pub fn new(seed: u64, odds: Odds) -> Self {
         use rand::SeedableRng as _;
         let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(seed));
         let (waiting, arrived) = (Mutex::new(Vec::new()), tokio::sync::Notify::new());
-        Self { objects, odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived }
+        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived }
     }
 
     /// cladefs: lets one request go each `every`, the one the seed picks of those waiting, for as
@@ -507,7 +573,7 @@ impl Seeded {
     }
 
     /// Waits as a request does, then fails it before it lands, or says what it does after.
-    async fn request(&self) -> object_store::Result<Fate> {
+    pub(crate) async fn request(&self) -> object_store::Result<Fate> {
         use rand::RngExt as _;
         let odds = *self.odds.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (before, after, out) = {
@@ -544,32 +610,9 @@ impl Seeded {
     }
 
     /// What it answers a request it fails with: a server's error, which a client retries.
-    fn failure(why: &'static str) -> object_store::Error {
+    pub(crate) fn failure(why: &'static str) -> object_store::Error {
         let source = format!("HTTP status server error (503 Service Unavailable): {why}").into();
         object_store::Error::Generic { store: "Seeded", source }
-    }
-
-    /// `answered`, or, a request failed after landing, its failure.
-    fn fated<T>(fate: Fate, answered: object_store::Result<T>) -> object_store::Result<T> {
-        match (fate, answered) {
-            (Fate::FailedAfter, Ok(_)) => Err(Self::failure("landed, then failed")),
-            (_, answered) => answered,
-        }
-    }
-
-    /// A stream of what `stream` yields, once a request has waited and failed, or not.
-    fn streamed<T: Send + 'static>(
-        self: &Arc<Self>,
-        stream: BoxStream<'static, object_store::Result<T>>,
-    ) -> BoxStream<'static, object_store::Result<T>> {
-        let this = self.clone();
-        let waited = async move {
-            match this.request().await {
-                Ok(_) => stream,
-                Err(error) => futures::stream::once(async { Err(error) }).boxed(),
-            }
-        };
-        futures::stream::once(waited).flatten().boxed()
     }
 }
 
