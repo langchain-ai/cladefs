@@ -84,19 +84,56 @@ fn cells_are_made_within_their_budget_on_a_spaced_bucket() {
         "a head written twice within {:?}: the bucket spaces no writes",
         started.elapsed()
     );
-    // A fork of a version placed as asked, in the same call: no PlaceCell after.
+    // A fork of a version, sized and placed as asked in the same call: made on the host, opened on
+    // the version's state as the host holds it, its fork's protocol behind (doc-33's local fork).
+    // Sized again, placed again, stated, opened by its VM: none waits for the fork to be made,
+    // whose making's last write waits out the second since its head's create.
     let version = daemon.version(cell).unwrap();
-    let request = ForkCellRequest {
+    let forking = |token, capacity| ForkCellRequest {
         version: version.version,
         tenant: version.tenant,
         cell: version.cell,
-        token: Some(9),
+        token,
+        capacity,
         ..Default::default()
     };
-    let forked = daemon.runtime.block_on(daemon.client.fork_cell(request)).unwrap().into_inner();
+    // The version kept open here, as a base's is by its boots: its first fork reads its head.
+    let base = daemon.runtime.block_on(daemon.client.fork_cell(forking(None, None))).unwrap();
+    let base = base.into_inner();
+    daemon.delete(CellId { tenant: base.tenant, id: base.cell }).unwrap();
+    let forked = within_budget("ForkCell", || {
+        let request = forking(Some(9), Some(2 * CAPACITY));
+        daemon.runtime.block_on(daemon.client.fork_cell(request)).unwrap().into_inner()
+    });
     let forked = CellId { tenant: forked.tenant, id: forked.cell };
+    let stat = within_budget("StatCell", || daemon.stat(forked).unwrap());
+    assert_eq!(
+        (stat.placement_token, stat.taken_token, stat.taken_epoch, stat.capacity),
+        (9, 9, 1, 2 * CAPACITY),
+        "{stat:?}"
+    );
+    within_budget("ResizeCell", || daemon.resize(forked, 4 * CAPACITY).unwrap());
+    within_budget("PlaceCell", || daemon.place(forked, 10).unwrap());
+    let stat = within_budget("StatCell", || daemon.stat(forked).unwrap());
+    assert_eq!((stat.placement_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
+    let vm = within_budget("a VM's opening", || daemon.open(forked));
+    write(&vm, &pattern(4), b"forked");
+    drop(vm);
+    // Its commits uploaded once its fork is made, its head carrying its last placement's token.
+    daemon.wait_closed(forked);
+    daemon.sync(forked).unwrap();
     let stat = daemon.stat(forked).unwrap();
-    assert_eq!((stat.placement_token, stat.taken_token), (9, 9), "{stat:?}");
+    assert_eq!((stat.taken_token, stat.capacity), (10, 4 * CAPACITY), "{stat:?}");
+    assert!(stat.uploaded >= 1, "{stat:?}");
+    // A fork deleted before it is made: here at once, its head ended behind.
+    let doomed = within_budget("ForkCell", || {
+        daemon.runtime.block_on(daemon.client.fork_cell(forking(None, None))).unwrap().into_inner()
+    });
+    let doomed = CellId { tenant: doomed.tenant, id: doomed.cell };
+    within_budget("DeleteCell", || daemon.delete(doomed).unwrap());
+    let gone = daemon.stat(doomed).unwrap_err();
+    assert_eq!(gone.code(), Code::NotFound, "{gone:?}");
+    daemon.delete(forked).unwrap();
     daemon.delete(warm).unwrap();
 }
 

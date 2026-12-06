@@ -10,29 +10,9 @@
 # scripts/check-exclusions.py holds each line's task open, scripts/test-weakening.py flags a line
 # added.
 #
-# A boot's head writes each wait out the second since the last write of that head (board 16305):
-# measured 2026-12-05, ForkCell 1.0 s, ResizeCell 3.0 s, StatCell 1.0 s, CreateCell 1.0 s (2.0 s at
-# Fast WAL), ServeMemory 1.0 s (2.0 s at Fast WAL); PlaceCell and DeleteCell within.
-board 16305 daemon ordered ForkCell
-board 16305 daemon ordered ResizeCell
-board 16305 daemon ordered StatCell
-board 16305 daemon ordered CreateCell
-board 16305 daemon ordered ServeMemory
-board 16305 daemon fast-wal ForkCell
-board 16305 daemon fast-wal ResizeCell
-board 16305 daemon fast-wal StatCell
-board 16305 daemon fast-wal CreateCell
+# At the Fast WAL level a cell's first ServeMemory takes it, fencing the WAL of the making's
+# epoch, and activates its own: two writes of a head created within the second (measured
+# 2026-12-06: 2.0 s). doc-33's zonal made record (`<C>made`) would let it go on from the making;
+# it is a format of its own, awaiting the user's approval. Every other RPC of a boot is within its
+# budget at both levels, in both worlds, since board 16305's local fork and unborn cells.
 board 16305 daemon fast-wal ServeMemory
-# The same in the madsim world, in simulated time (it serves no VM's memory: no ServeMemory); and
-# DeleteCell, within 100 ms (14-23 ms) but waiting out the spacing once, the fork's head written
-# within the second before (doc-33: no control RPC waits on it at all).
-board 16305 madsim ordered ForkCell
-board 16305 madsim ordered ResizeCell
-board 16305 madsim ordered StatCell
-board 16305 madsim ordered CreateCell
-board 16305 madsim ordered DeleteCell
-board 16305 madsim fast-wal ForkCell
-board 16305 madsim fast-wal ResizeCell
-board 16305 madsim fast-wal StatCell
-board 16305 madsim fast-wal CreateCell
-board 16305 madsim fast-wal DeleteCell
