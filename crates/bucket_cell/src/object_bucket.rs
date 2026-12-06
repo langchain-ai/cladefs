@@ -653,6 +653,23 @@ impl Drop for Timed<'_> {
         self.counts.request_ns[self.request as usize].fetch_add(ns, Ordering::Relaxed);
     }
 }
+
+/// cladefs: the ratchet a bucket made here holds until given its host's
+/// ([`ObjectBucket::with_ratchet`]): this build's current; in this crate's own tests, the storage
+/// version `CLADEFS_TEST_STORAGE` names, if set, so that they run over the layouts before it too
+/// (layout 38's cells beside 39's, doc-33, board 16342).
+pub(crate) fn default_ratchet() -> formats::Ratchet {
+    #[cfg(test)]
+    if let Some(storage) = std::env::var_os("CLADEFS_TEST_STORAGE") {
+        let storage = storage.to_str().and_then(|storage| storage.parse().ok());
+        let storage = storage.expect("CLADEFS_TEST_STORAGE: a storage version");
+        let gates =
+            formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+        return formats::Ratchet::from_gates(gates).expect("a storage version this build reads");
+    }
+    formats::Ratchet::current()
+}
+
 impl ObjectBucket {
     /// The objects of `backend` under `prefix`, a path of segments separated by `/`, or empty.
     /// cladefs: it lists a level of keys whole, as files and memory do, cutting pages out of it;
@@ -694,7 +711,7 @@ impl ObjectBucket {
             appends_honoured: std::sync::atomic::AtomicBool::new(false),
             max_parts: None,
             parts: Default::default(),
-            ratchet: Arc::new(formats::Ratchet::current()),
+            ratchet: Arc::new(default_ratchet()),
             origin_endpoint: String::new(),
             legacy_origin_endpoint: String::new(),
         }

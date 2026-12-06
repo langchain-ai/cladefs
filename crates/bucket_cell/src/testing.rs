@@ -120,7 +120,7 @@ impl Default for SimBucket {
             inner: Arc::default(),
             home: 0,
             pinned: false,
-            ratchet: Arc::new(formats::Ratchet::current()),
+            ratchet: Arc::new(crate::object_bucket::default_ratchet()),
         }
     }
 }
