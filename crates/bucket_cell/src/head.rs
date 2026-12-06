@@ -83,10 +83,12 @@ impl std::fmt::Debug for Opening {
 #[cfg(feature = "full")]
 impl Opening {
     /// `head`, frozen, with what the taking asks of its fast WAL; refused if the WAL it names is in
-    /// a bucket the taking doesn't allow.
+    /// a bucket the taking doesn't allow, or if it was made at a fast WAL level and its epoch
+    /// opened, with no state yet, has a WAL the taking found not.
     pub(crate) fn apply(&self, cell: CellId, mut head: Head) -> Result<Head, Error> {
         // cladefs: a cell made at the Fast WAL level, its maker's epoch with no state yet: its WAL
-        // is the one its zonal made record names (doc-33, specs/fast-wal's `zonalMade`).
+        // is the one its zonal made record names (doc-33, specs/fast-wal's `zonalMade`), at the
+        // level it was made at (board 16425).
         if let Some(made) = &self.made_wal
             && head.state.is_none()
             && head.legacy.is_none()
@@ -94,7 +96,20 @@ impl Opening {
             && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
         {
             let active = Some(made.clone());
-            head.fast_wal = Some(layout::FastWal { fsync: layout::Fsync::FastWal, active });
+            head.fast_wal = Some(layout::FastWal { fsync: head.made_level(), active });
+        }
+        // cladefs: its record says it was made at a fast WAL level, and no state names its WAL: one
+        // its zonal made record alone names, which this taking found not (specs/fast-wal's
+        // `levelInRecord`, board 16425). Opened without it, at the Ordered level, a commit told
+        // durable may be lost; a taker that can't serve the level refuses before its claim
+        // (`local_cell`'s opening), so that none gets here.
+        if let Some(level) = head.unstated_level()
+            && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
+        {
+            return Err(Error::Corrupt(format!(
+                "{cell}: made at the {level:?} level, its epoch opened has no state, and its \
+                 taking found no zonal made record naming its WAL"
+            )));
         }
         if let Some(fast_wal) = self.fast_wal {
             head.fast_wal = taken_fast_wal(head.fast_wal.take(), fast_wal);
@@ -784,15 +799,10 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
-    let mut head = Head { swaps: 0, ..head };
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let mut head = as_made(Head { swaps: 0, ..head }, storage);
     let bytes = match as_record(&head, None, storage) {
-        true => {
-            // A cell made of 39: every epoch's objects under its own path (doc-33, Keys).
-            head.format = layout::FORMAT.current;
-            head.paths = layout::Paths::NEW;
-            born_record(&head)
-        }
+        true => born_record(&head),
         false => {
             let (format, bytes) =
                 head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
@@ -808,6 +818,18 @@ pub(crate) async fn birth(
             opening: None,
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
+    }
+}
+
+/// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
+/// (doc-33, Keys): a record of 39, every epoch's objects under its own path ([`layout::Paths::NEW`]);
+/// a head of 38 or older, as it is. Its maker's writer holds what its create writes, whether the
+/// create is this host's [`birth`] or a making's behind it (board 16305): keyed otherwise, its
+/// objects are where no reader of its record looks.
+pub fn as_made(head: Head, storage: u32) -> Head {
+    match as_record(&head, None, storage) {
+        true => Head { format: layout::FORMAT.current, paths: layout::Paths::NEW, ..head },
+        false => head,
     }
 }
 

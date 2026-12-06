@@ -230,9 +230,9 @@ impl Takings {
 
     /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, given up on, as
     /// its deletion does: adopted by no opening after; its making, which its deleter waits for to
-    /// end what it made.
-    pub(crate) fn give_up(&self, cell: CellId, bucket: Option<&str>) -> Option<Making> {
-        self.adopt(cell, bucket).map(|unborn| unborn.making.clone())
+    /// end what it made, and its placement's token.
+    pub(crate) fn give_up(&self, cell: CellId, bucket: Option<&str>) -> Option<Arc<Unborn>> {
+        self.adopt(cell, bucket)
     }
 
     /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, placed at `token`

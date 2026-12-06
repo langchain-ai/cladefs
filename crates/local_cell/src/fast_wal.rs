@@ -3144,6 +3144,20 @@ mod tests {
             (Arc<crate::LocalCell<crate::MemDir>>, crate::upload::Uploader<crate::MemDir>),
             Failure,
         > {
+            self.open_with(cold, cell, (holder, self.options(az, token)), first).await
+        }
+
+        /// Opens `cell` as a host whose uploads `options` configure does, `holder` its writer.
+        async fn open_with(
+            &self,
+            cold: Arc<bucket_cell::object_bucket::RoutedBucket>,
+            cell: CellId,
+            (holder, options): (u64, crate::upload::Options),
+            first: crate::upload::First,
+        ) -> Result<
+            (Arc<crate::LocalCell<crate::MemDir>>, crate::upload::Uploader<crate::MemDir>),
+            Failure,
+        > {
             let desc = crate::Description { block_size: 4096, capacity: 1 << 30, cell };
             let dir = crate::MemDir::new();
             let kind = Some(bucket_cell::cell::Kind::Disk);
@@ -3152,12 +3166,52 @@ mod tests {
                 crate::LocalCell::recover_unmade(dir).unwrap(),
                 crate::Options::default(),
                 cold,
-                (holder, self.options(az, token)),
+                (holder, options),
                 &self.host,
                 first,
                 None,
             )
             .await
+        }
+
+        /// A cell made at the Fast WAL level in zone 1 by a maker, holder 10, then lost, as
+        /// `start_root` makes it: its record planned in its final form, claimed at epoch 1, naming
+        /// the level it is made at; its zonal made record created; its cold record created too, if
+        /// `recorded`, its first state not. The record's bytes.
+        async fn made_and_lost(&self, cell: CellId, recorded: bool) -> Vec<u8> {
+            use bucket_cell::layout::{ActiveWal, FastWal, Head};
+            let active = ActiveWal { epoch: 1, bucket: "memory:///fast-az1".into(), shared: None };
+            let planned = Head {
+                epoch: 1,
+                holder: 10,
+                token: 1,
+                kind: Some(bucket_cell::cell::Kind::Disk),
+                opened: Some(1),
+                fast_wal: Some(FastWal { fsync: Fsync::FastWal, active: Some(active) }),
+                level: Some(Fsync::FastWal),
+                ..Head::of(bucket_cell::record::Made::Root, 0x99)
+            };
+            let kms = &self.host.keys.kms;
+            let (planned, _) = bucket_cell::keys::root_taken(kms, cell, planned).await.unwrap();
+            let made = bucket_cell::head::born_record(&planned);
+            let created = bucket::create(&*self.az1, &layout::made(cell), made.clone()).await;
+            assert!(matches!(created, Ok(bucket::Created::Created(_))));
+            if recorded {
+                lifecycle::create_taken(&*self.cold, cell, planned).await.unwrap();
+            }
+            made
+        }
+
+        /// A collector of the cold bucket whose fast buckets are both zones', exclusively its
+        /// bucket's, completing a making whatever its zonal made record's age.
+        fn collector(&self) -> bucket_cell::collector::Collector {
+            bucket_cell::collector::Collector::new()
+                .fast_buckets(vec![
+                    ("memory:///fast-az1".to_owned(), self.az1.clone()),
+                    ("memory:///fast-az2".to_owned(), self.az2.clone()),
+                ])
+                .exclusive_fast_buckets(true)
+                .made_age(0)
         }
 
         /// Whether `cell`'s zonal made record is in zone 1's bucket, waiting for its deletion, which
@@ -3427,6 +3481,139 @@ mod tests {
         taken.made().unwrap();
         assert_eq!(taken.root().unwrap(), b"made-root-1");
         up2.close().await;
+    }
+
+    /// Board 16425 (specs/fast-wal's `levelInRecord`): a cell made at the Fast WAL level, its maker
+    /// lost once its cold record landed, before its first state: the record names the level the
+    /// cell was made at, and no state names a WAL. A host with no Fast WAL configuration, and one
+    /// whose allowlist lacks the maker's zonal bucket, find no zonal made record: each refuses the
+    /// cell before any claim, rather than open it at the Ordered level. A host allowed the maker's
+    /// zonal bucket takes it at the Fast WAL level.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_cant_serve_a_cells_level_refuses_it() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(85);
+        zones.made_and_lost(cell, true).await;
+        let read = || crate::upload::First::Read(None);
+        let record = || async {
+            let record = bucket::get(&*zones.cold, &layout::head(cell)).await.unwrap();
+            record.unwrap().bytes
+        };
+        let before = record().await;
+
+        let unconfigured = zones.open(cell, (0, 20, 2), read()).await;
+        let refused = unconfigured.err().expect("a host without Fast WAL refuses the cell");
+        assert!(refused.to_string().contains("not configured"), "{refused}");
+        assert_eq!(record().await, before, "no claim");
+
+        let mut zone2 = std::collections::HashMap::new();
+        zone2.insert("memory:///fast-az2".to_owned(), zones.az2.clone());
+        let opener: Arc<dyn FastWalOpener> = Arc::new(MapOpener(zone2));
+        let url = "memory:///fast-az2".to_owned();
+        let options = crate::upload::Options {
+            fast_wal_config: Some(FastWalConfig::new(url, zones.az2.clone(), opener)),
+            ..zones.options(2, 2)
+        };
+        let disallowed = zones.open_with(zones.cold.clone(), cell, (21, options), read()).await;
+        let refused = disallowed.err().expect("a host not allowed zone 1 refuses the cell");
+        assert!(refused.to_string().contains("allows"), "{refused}");
+        assert_eq!(record().await, before, "no claim");
+
+        let (taken, up) = zones.open(cell, (2, 22, 2), read()).await.unwrap();
+        taken.made().unwrap();
+        assert_eq!(up.fast_wal_fsync(), Some(Fsync::FastWal));
+        up.close().await;
+    }
+
+    /// Board 16393 (specs/fast-wal's `madeCompleted`; the user's decision, 2026-12-06): a cell made
+    /// at the Fast WAL level, its maker lost before its cold record, or after it, before its first
+    /// state. The sweep of its zonal bucket leaves a made record younger than a making takes to its
+    /// maker; an older one's making it completes as its maker would: its cold record of the made
+    /// record's bytes, then the maker's first state naming epoch 1's WAL in zone 1, then the made
+    /// record goes. A taker after finds the cell made, at its level (doc-33's first rule, deleting
+    /// the made record of a maker gone, lost the cell).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_of_a_zonal_bucket_completes_a_lost_makers_making() {
+        for (round, recorded) in [false, true].into_iter().enumerate() {
+            let zones = Zones::new();
+            let cell = layout::test_cell(86 + round as u64);
+            let made = zones.made_and_lost(cell, recorded).await;
+            let (cold, az1) = (&*zones.cold, &*zones.az1);
+            let young = zones.collector().made_age(u64::MAX);
+            young.sweep_fast_bucket(cold, false, None, "memory:///fast-az1", az1).await.unwrap();
+            assert!(zones.made(cell, false).await, "round {round}: a young made record swept");
+            let head = bucket_cell::head::get(cold, cell).await.unwrap();
+            assert_eq!(head.map(|head| head.state), recorded.then_some(None), "round {round}");
+
+            let sweep = zones.collector();
+            sweep.sweep_fast_bucket(cold, false, None, "memory:///fast-az1", az1).await.unwrap();
+            let record = bucket::get(cold, &layout::head(cell)).await.unwrap().unwrap();
+            assert_eq!(record.bytes.to_vec(), made, "round {round}: its record the made record");
+            let head = bucket_cell::head::get(cold, cell).await.unwrap().unwrap();
+            let taking = (head.epoch, head.holder, head.state, head.level);
+            assert_eq!(taking, (1, 10, Some((1, 0)), Some(Fsync::FastWal)), "round {round}");
+            let named = head.fast_wal.as_ref().map(|fw| {
+                (fw.fsync, fw.active.as_ref().map(|active| (active.epoch, active.bucket.clone())))
+            });
+            let wal = Some((1, "memory:///fast-az1".to_owned()));
+            assert_eq!(named, Some((Fsync::FastWal, wal)), "round {round}");
+            assert!(!zones.made(cell, false).await, "round {round}: the made record left");
+
+            let read = crate::upload::First::Read(None);
+            let opened = zones.open(cell, (2, 20, 2), read).await;
+            let (taken, up) = opened.unwrap_or_else(|err| panic!("round {round}: {err}"));
+            taken.made().unwrap();
+            assert_eq!(up.fast_wal_fsync(), Some(Fsync::FastWal), "round {round}");
+            let head = bucket_cell::head::get(cold, cell).await.unwrap().unwrap();
+            assert_eq!((head.epoch, head.holder), (2, 20), "round {round}");
+            up.close().await;
+        }
+    }
+
+    /// Board 16492: a cell made at the Fast WAL level and deleted as it was made, its making
+    /// failed, no cold record created: its deletion ends it as made, its record as planned deleted,
+    /// naming its level, which a taker going by its zonal made record finds. A collector unable to
+    /// look in its zonal buckets keeps that record; one able deletes the made record before the
+    /// record, so that no taker after, nor the sweep, finds no record and makes the cell again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cell_deleted_as_it_was_made_stays_deleted() {
+        let zones = Zones::new();
+        let cell = layout::test_cell(88);
+        let made = zones.made_and_lost(cell, false).await;
+        let record = layout::Record::decode(cell, &made).unwrap();
+        let layout::Joined::Head(planned) =
+            bucket_cell::layout::Head::joined(cell, record, None).unwrap()
+        else {
+            panic!("a record alone is never behind itself")
+        };
+        lifecycle::delete_as_made(&*zones.cold, cell, (30, 1), &planned).await.unwrap();
+        let head = bucket_cell::head::get(&*zones.cold, cell).await.unwrap().unwrap();
+        assert!(head.deleted());
+        assert_eq!(head.unstated_level(), Some(Fsync::FastWal), "its level named");
+        let read = || crate::upload::First::Read(None);
+        let taken = zones.open(cell, (2, 20, 2), read()).await;
+        let refused = taken.err().expect("a deleted cell taken");
+        assert!(matches!(refused, Failure::Bucket(bucket_cell::Error::Deleted)), "{refused}");
+
+        // Not exclusively the cold bucket's, its fast buckets aren't looked in: the record kept.
+        let mut blind = bucket_cell::collector::Collector::new();
+        for holder in 40..43 {
+            blind.collect(&*zones.cold, holder).await.unwrap();
+        }
+        assert!(bucket_cell::head::get(&*zones.cold, cell).await.unwrap().is_some());
+        assert!(zones.made(cell, false).await);
+
+        for holder in 50..53 {
+            zones.collector().collect(&*zones.cold, holder).await.unwrap();
+        }
+        assert!(!zones.made(cell, false).await, "the made record left");
+        let gone = bucket_cell::head::get(&*zones.cold, cell).await.unwrap();
+        assert!(
+            gone.as_ref().is_none_or(bucket_cell::layout::Head::deleted),
+            "made again: {gone:?}"
+        );
+        let taken = zones.open(cell, (2, 21, 3), read()).await;
+        assert!(taken.is_err(), "a deleted cell made again by a taker");
     }
 
     /// doc-29: full `upload::open` lifecycle with Fast WAL: inline + large (>= 256 KiB) writes,
