@@ -13,9 +13,9 @@ use crate::evidence::{self, Unit};
 use crate::identity::{self, Details, Entry, Identity, Registry};
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{
-    self, ActiveWal, CellId, Configuration, Contents, Continued, FORMAT, FastWal, Footer, Fsync,
-    Head, Kind, Location, Member, Mirror, NewVersion, Origin, Reference, Replication, Retired,
-    Version, Wish,
+    self, ActiveWal, CellId, Configuration, Contents, Continued, EpochState, FORMAT, FastWal,
+    Footer, Fsync, Head, Kind, Location, Member, Mirror, NewVersion, Origin, Record, Reference,
+    Replication, Retired, Version, Wish,
 };
 use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
@@ -199,6 +199,7 @@ fn head_root() -> Head {
         }),
         fast_wal: None,
         promoting: None,
+        ..Head::default()
     }
 }
 
@@ -283,7 +284,7 @@ fn v36_heads_convert_and_disk_kind_is_gated_until_storage_v3() {
     // `Head::decode` because `KindV1` has only 3 variants (`Fxfs`, `Sqlite`, `Memory`).
     let disk_head = head_disk();
     for older in [35u32, 36u32] {
-        let mut forged = layout::encode(&Head { format: older, ..disk_head.clone() });
+        let mut forged = layout::encode(&layout::v38::Head::of(&disk_head));
         forged[..4].copy_from_slice(&older.to_le_bytes());
         assert!(
             matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))),
@@ -370,7 +371,7 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
 
     let shared_head = head_shared_fast_wal();
     // Tampering a v38 shared-WAL head's format version down to v37 must fail decode.
-    let mut forged = layout::encode(&Head { format: 37, ..shared_head.clone() });
+    let mut forged = layout::encode(&layout::v38::Head::of(&shared_head));
     forged[..4].copy_from_slice(&37u32.to_le_bytes());
     assert!(matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))));
 
@@ -389,8 +390,8 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
         );
     }
     let (fmt5, bytes5) = shared_head.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL).unwrap();
-    assert_eq!(fmt5, FORMAT.current);
-    assert_eq!(Head::decode(CELL, &bytes5).unwrap(), shared_head);
+    assert_eq!(fmt5, layout::FORMAT_STORAGE_V5);
+    assert_eq!(Head::decode(CELL, &bytes5).unwrap(), Head { format: 38, ..shared_head.clone() });
 
     // Illegal SharedWal coordinates must be rejected at decode.
     for bad in [
@@ -400,12 +401,18 @@ fn v37_heads_convert_and_shared_fast_wal_is_gated_until_storage_v5() {
     ] {
         let mut h = shared_head.clone();
         h.fast_wal.as_mut().unwrap().active.as_mut().unwrap().shared = Some(bad);
-        let raw = layout::encode(&h);
+        let raw = layout::encode(&layout::v38::Head::of(&h));
         assert!(
             matches!(Head::decode(CELL, &raw), Err(crate::Error::Corrupt(_))),
             "illegal shared WAL {bad:?} must be refused"
         );
     }
+}
+
+/// A record of 39 a claim converted a 38 head into: its progress kept whole as its legacy.
+fn head_legacy() -> Head {
+    let head = head_root();
+    Head { epoch: 5, holder: 0x9a, legacy: Some(EpochState::of(&head, 4, 0)), ..head }
 }
 
 fn head_disk() -> Head {
@@ -569,6 +576,7 @@ fn grammar_keys() -> Vec<String> {
         layout::decommissioned(0x1234, 0x2a),
         evidence_key(),
         layout::wal(CELL, 2, 7),
+        layout::state(CELL, 4, 2),
         "unknown/key".to_owned(),
     ]
 }
@@ -578,13 +586,16 @@ impl formats::golden::Family for BucketLayout {
 
     fn write() -> Vec<(&'static str, Vec<u8>)> {
         vec![
-            ("head-root", layout::encode(&head_root())),
-            ("head-forking", layout::encode(&head_forking())),
-            ("head-clone", layout::encode(&head_clone())),
-            ("head-fast-wal", layout::encode(&head_fast_wal())),
-            ("head-shared-fast-wal", layout::encode(&head_shared_fast_wal())),
-            ("head-promoting", layout::encode(&head_promoting())),
-            ("head-disk", layout::encode(&head_disk())),
+            ("head-root", Record::of(&Head { opened: Some(1), ..head_root() }).encode()),
+            ("head-forking", Record::of(&head_forking()).encode()),
+            ("head-clone", Record::of(&head_clone()).encode()),
+            ("head-promoting", Record::of(&head_promoting()).encode()),
+            ("head-disk", Record::of(&Head { opened: Some(1), ..head_disk() }).encode()),
+            ("head-legacy", Record::of(&head_legacy()).encode()),
+            ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
+            ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
+            ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
+            ("state-shared-fast-wal", EpochState::of(&head_shared_fast_wal(), 4, 1).encode()),
             ("collector-lease", layout::encode(&collector_lease())),
             ("identity", layout::encode(&identity_obj())),
             ("registry", layout::encode(&registry_obj())),
@@ -699,7 +710,24 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(37)),
             },
-            38 => Self::read_as(case, bytes, Some(38)),
+            38 => match case {
+                "head-root"
+                | "head-forking"
+                | "head-clone"
+                | "head-fast-wal"
+                | "head-shared-fast-wal"
+                | "head-promoting"
+                | "head-disk" => {
+                    let head: layout::v38::Head =
+                        layout::decode(bytes).map_err(|err| err.to_string())?;
+                    if head.format != 38 {
+                        return Err(format!("expected format 38 head, got {}", head.format));
+                    }
+                    Ok(format!("{head:#?}"))
+                }
+                _ => Self::read_as(case, bytes, Some(38)),
+            },
+            39 => Self::read_as(case, bytes, Some(39)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -715,13 +743,18 @@ impl formats::golden::Family for BucketLayout {
             35 => layout::v35::Head::fingerprint(),
             36 => layout::v36::Head::fingerprint(),
             37 => layout::v37::Head::fingerprint(),
-            38 => Head::fingerprint(),
+            38 => layout::v38::Head::fingerprint(),
+            39 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=38 => Mirror::fingerprint(),
+            34..=39 => Mirror::fingerprint(),
             _ => return None,
+        };
+        let states = match version {
+            39.. => vec![format!("EpochState = {}", EpochState::fingerprint())],
+            _ => Vec::new(),
         };
         Some(
             [
@@ -740,6 +773,9 @@ impl formats::golden::Family for BucketLayout {
                 format!("EvidenceFooter = {}", evidence::Footer::fingerprint()),
                 format!("EvidenceUnit = {}", Unit::fingerprint()),
             ]
+            .into_iter()
+            .chain(states)
+            .collect::<Vec<_>>()
             .join("\n")
                 + "\n",
         )
@@ -756,7 +792,16 @@ impl BucketLayout {
             | "head-fast-wal"
             | "head-shared-fast-wal"
             | "head-promoting"
-            | "head-disk" => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
+            | "head-disk"
+            | "head-legacy" => match crate::states::format_of(bytes) {
+                Some(39..) => fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}"))),
+                _ => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
+            },
+            "state-root" | "state-first" | "state-fast-wal" | "state-shared-fast-wal" => {
+                let state: EpochState = layout::decode(bytes).map_err(|err| err.to_string())?;
+                fmt(EpochState::decode(CELL, state.epoch, state.n, bytes)
+                    .map(|state| format!("{state:#?}")))
+            }
             "collector-lease" => {
                 fmt(CollectorLease::decode(CELL, bytes).map(|lease| format!("{lease:#?}")))
             }
@@ -827,6 +872,12 @@ impl BucketLayout {
                     let wal = Kind::Wal { cell: CELL, epoch: 0, segment: 0 }.name();
                     if !seen.contains(&wal) {
                         return Err(format!("missing key kind {wal:?}"));
+                    }
+                }
+                if version.is_some_and(|v| v >= 39) {
+                    let state = Kind::State { cell: CELL, epoch: 0, n: 0 }.name();
+                    if !seen.contains(&state) {
+                        return Err(format!("missing key kind {state:?}"));
                     }
                 }
                 Ok(lines.join("\n") + "\n")

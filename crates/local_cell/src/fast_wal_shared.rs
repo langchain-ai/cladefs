@@ -1941,8 +1941,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let head_raw = bucket::get(&*cold, &layout::head(cell)).await.unwrap().unwrap();
-                let head = layout::Head::decode(cell, &head_raw.bytes).unwrap();
+                let head = bucket_cell::head::get(&*cold, cell).await.unwrap().unwrap();
                 let active = head.fast_wal.unwrap().active.unwrap();
                 assert_eq!(
                     active.shared.is_some(),
@@ -2058,8 +2057,7 @@ mod tests {
             .await
             .unwrap();
             c2.made().unwrap();
-            let head_raw = bucket::get(&*cold, &layout::head(cell)).await.unwrap().unwrap();
-            let head = layout::Head::decode(cell, &head_raw.bytes).unwrap();
+            let head = bucket_cell::head::get(&*cold, cell).await.unwrap().unwrap();
             assert_eq!(head.fast_wal.unwrap().active.unwrap().shared.unwrap().stream_epoch, 2);
 
             // Committing on the reopened cell must land cleanly in stream 2 without degrading.

@@ -1,0 +1,21 @@
+Record {
+    format: 39,
+    owner: 119,
+    made: Root,
+    kind: Some(
+        Disk,
+    ),
+    keks: [],
+    shredded: false,
+    deks: [],
+    inherited: [],
+    epoch: 1,
+    holder: 257,
+    token: 3,
+    swaps: 0,
+    promoting: None,
+    opened: Some(
+        1,
+    ),
+    legacy: None,
+}
