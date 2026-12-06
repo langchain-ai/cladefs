@@ -20,7 +20,13 @@
 //! cladefs: a fault may also refuse a write of a key that comes too soon after the last write of it
 //! answered (`rewrite-every-ms=1000`), as GCS refuses more than about one write a second of an
 //! object, `429 Too Many Requests` (TASK-690).
+//!
+//! cladefs: a fixed latency is no cloud's: a cloud's requests answer as a spread, a write slower
+//! than a read, a large object's body after its first byte. A [`Model`] draws each request's wait
+//! as a named cloud's do (board 16526): `CLADEFS_BUCKET_LATENCY_MODEL=s3-standard`, as long as the
+//! process lives, or a file's `model=s3-standard`; beside a fixed latency, if one is set too.
 
+use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -75,24 +81,118 @@ impl Failing {
     }
 }
 
-/// What a degraded bucket does to each request: waits `latency` first, then fails it as `failing`
-/// says. cladefs: and refuses a write of a key within `rewrite_every` of the last write of it
-/// answered, if not zero, as GCS refuses one within about a second (TASK-690).
+/// cladefs: what a request is to a [`Model`], whose waits differ by it (board 16526).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// A GET, whole or of a range, or a HEAD: its first byte's wait.
+    Read,
+    /// A PUT, conditional or not, a copy, or a multipart upload's start.
+    Write,
+    /// A page of a listing, by prefix or by delimiter.
+    List,
+    /// A DELETE, or a batch of them.
+    Delete,
+}
+
+/// cladefs: how a cloud's bucket answers, in-region (board 16526): each request's wait for its
+/// first byte drawn from a log-normal spread of the median and 99th percentile measured of that
+/// kind of request, and its body's bytes at what one connection carries.
+///
+/// The figures are small objects', from an instance or function in the bucket's region. S3
+/// Standard: GetObject of 64 KiB 25 ms median, 40 ms at the 99th (AWS Builder, "Testing read and
+/// write performance with S3 Files from AWS Lambda", 2025), of 500 KiB 26 ms and 86 ms; PutObject
+/// 38 and 53 ms, and 70 and 137 ms (TopicPartition's S3 latency benchmark); listings and deletes,
+/// which neither measured, as a write and a read. S3 Express One Zone: "single-digit millisecond"
+/// (AWS), 5-10 ms, its writes and listings taken as half again, as Standard's are slower than its
+/// reads. One connection carries 85-90 MB/s of an object's body (AWS's performance
+/// guidelines). Each figure picks the slower of its sources: a fork measured under it is one a
+/// cloud's tail may meet, not its best day.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    /// Amazon S3 Standard, from the bucket's region.
+    S3Standard,
+    /// Amazon S3 Express One Zone, from the bucket's zone: Fast WAL's (doc-29).
+    S3Express,
+}
+
+/// The standard normal distribution's 99th percentile: how many of a log-normal spread's sigmas
+/// its 99th percentile is past its median.
+const Z99: f64 = 2.326_347_874_040_841;
+
+impl Model {
+    const NAMES: [(Self, &'static str); 2] =
+        [(Self::S3Standard, "s3-standard"), (Self::S3Express, "s3-express")];
+
+    /// Its name in a [`Fault`]'s words and `CLADEFS_BUCKET_LATENCY_MODEL`.
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(model, _)| *model == self).unwrap().1
+    }
+
+    /// The model named `name`.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        (Self::NAMES.iter()).find(|(_, known)| *known == name).map(|(model, _)| *model).ok_or_else(
+            || {
+                let names: Vec<_> = Self::NAMES.iter().map(|(_, name)| *name).collect();
+                format!("model {name}: one of {}", names.join(", "))
+            },
+        )
+    }
+
+    /// The median and 99th percentile of a request of `op`'s wait for its first byte, in
+    /// milliseconds.
+    pub const fn spread(self, op: Op) -> (f64, f64) {
+        match (self, op) {
+            (Self::S3Standard, Op::Read | Op::Delete) => (26.0, 86.0),
+            (Self::S3Standard, Op::Write | Op::List) => (70.0, 137.0),
+            (Self::S3Express, Op::Read | Op::Delete) => (5.0, 10.0),
+            (Self::S3Express, Op::Write | Op::List) => (7.0, 15.0),
+        }
+    }
+
+    /// What one connection carries of an object's body, a second.
+    pub const BYTES_PER_SECOND: f64 = 85e6;
+
+    /// How long a request of `op` waits for its first byte, drawn from `rng`.
+    pub fn first_byte(self, op: Op, rng: &mut rand::rngs::StdRng) -> Duration {
+        use rand::RngExt as _;
+        let (median, p99) = self.spread(op);
+        let sigma = (p99 / median).ln() / Z99;
+        // Box and Muller's: a standard normal draw of two uniform ones, the first never 0.
+        let (u, v) = (1.0 - rng.random::<f64>(), rng.random::<f64>());
+        let normal = (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos();
+        Duration::from_secs_f64(median * (sigma * normal).exp() / 1000.0)
+    }
+
+    /// How long `bytes` of a body take, after its first byte.
+    pub fn transfer(bytes: u64) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / Self::BYTES_PER_SECOND)
+    }
+}
+
+/// What a degraded bucket does to each request: waits `latency` first, and as `model` draws, if
+/// one is set, then fails it as `failing` says. cladefs: and refuses a write of a key within
+/// `rewrite_every` of the last write of it answered, if not zero, as GCS refuses one within about
+/// a second (TASK-690).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fault {
     pub latency: Duration,
     pub failing: Failing,
     pub rewrite_every: Duration,
+    /// cladefs: the cloud each request waits as, besides `latency` (board 16526).
+    pub model: Option<Model>,
 }
 
 impl Fault {
     /// The fault `words` say, words separated by white space, each `NAME=VALUE`:
-    /// `latency-ms=MILLISECONDS`, `failing=not|no-space|unavailable` and
-    /// `rewrite-every-ms=MILLISECONDS`, each of the default fault's (none) unless said.
+    /// `latency-ms=MILLISECONDS`, `failing=not|no-space|unavailable`,
+    /// `rewrite-every-ms=MILLISECONDS` and `model=none|s3-standard|s3-express`, each of the
+    /// default fault's (none) unless said.
     pub fn parse(words: &str) -> Result<Self, String> {
         let mut fault = Self::default();
         for word in words.split_whitespace() {
             match word.split_once('=') {
+                Some(("model", "none")) => fault.model = None,
+                Some(("model", name)) => fault.model = Some(Model::parse(name)?),
                 Some(("latency-ms", ms)) => {
                     let ms = ms.parse().map_err(|_| format!("latency-ms={ms} is no count"))?;
                     fault.latency = Duration::from_millis(ms);
@@ -114,8 +214,8 @@ impl Fault {
                 }
                 _ => {
                     return Err(format!(
-                        "{word}: latency-ms=MILLISECONDS, failing=HOW or \
-                         rewrite-every-ms=MILLISECONDS"
+                        "{word}: latency-ms=MILLISECONDS, failing=HOW, \
+                         rewrite-every-ms=MILLISECONDS or model=CLOUD"
                     ));
                 }
             }
@@ -127,7 +227,10 @@ impl Fault {
     pub fn words(&self) -> String {
         let (latency, failing) = (self.latency.as_millis(), self.failing.name());
         let rewrite_every = self.rewrite_every.as_millis();
-        format!("latency-ms={latency} failing={failing} rewrite-every-ms={rewrite_every}")
+        let model = self.model.map_or("none", Model::name);
+        format!(
+            "latency-ms={latency} failing={failing} rewrite-every-ms={rewrite_every} model={model}"
+        )
     }
 
     /// What it fails a request with, a write if `write`, if it fails it.
@@ -160,9 +263,15 @@ impl Fault {
 pub struct Faults {
     /// What every request waits besides, as long as these live (`CLADEFS_BUCKET_LATENCY_MS`).
     latency: Duration,
+    /// cladefs: the cloud every request waits as, unless its fault names another, as long as these
+    /// live (`CLADEFS_BUCKET_LATENCY_MODEL`, board 16526).
+    model: Option<Model>,
     /// The file it reads its fault from, if any (`CLADEFS_BUCKET_FAULTS`).
     file: Option<std::path::PathBuf>,
     now: Mutex<Now>,
+    /// cladefs: what a [`Model`]'s waits are drawn from, of a seed of its own, so that a run's
+    /// requests, in the order they come, wait the same each run.
+    rng: Mutex<rand::rngs::StdRng>,
 }
 
 #[derive(Debug)]
@@ -176,8 +285,21 @@ impl Faults {
     /// Faults whose every request waits `latency` besides, of `file`'s, if any, read as requests
     /// come, or of what [`Faults::set`] sets.
     pub fn new(latency: Duration, file: Option<std::path::PathBuf>) -> Arc<Self> {
+        Self::modeled(latency, None, file)
+    }
+
+    /// cladefs: [`Faults::new`]'s, every request waiting as `model` draws too, unless its fault
+    /// names another (board 16526).
+    pub fn modeled(
+        latency: Duration,
+        model: Option<Model>,
+        file: Option<std::path::PathBuf>,
+    ) -> Arc<Self> {
+        use rand::SeedableRng as _;
         let now = Mutex::new(Now { fault: Fault::default(), read: None });
-        Arc::new(Self { latency, file, now })
+        // Any seed: one fixed, so that runs draw alike.
+        let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(16526));
+        Arc::new(Self { latency, model, file, now, rng })
     }
 
     /// The faults the process's environment says ([`self`]), if it says any.
@@ -188,11 +310,18 @@ impl Faults {
             ),
             _ => Duration::ZERO,
         };
+        let model = match std::env::var("CLADEFS_BUCKET_LATENCY_MODEL") {
+            Ok(name) if !name.is_empty() => Some(
+                Model::parse(&name)
+                    .map_err(|error| format!("CLADEFS_BUCKET_LATENCY_MODEL: {error}"))?,
+            ),
+            _ => None,
+        };
         let file = std::env::var_os("CLADEFS_BUCKET_FAULTS").filter(|file| !file.is_empty());
-        if latency.is_zero() && file.is_none() {
+        if latency.is_zero() && model.is_none() && file.is_none() {
             return Ok(None);
         }
-        let faults = Self::new(latency, file.map(Into::into));
+        let faults = Self::modeled(latency, model, file.map(Into::into));
         // A file that says no fault it can read fails now, not at a request.
         faults.read()?;
         Ok(Some(faults))
@@ -214,7 +343,18 @@ impl Faults {
             log::warn!("object storage: its faults: {error}");
         }
         let fault = self.now.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).fault;
-        Fault { latency: fault.latency + self.latency, ..fault }
+        Fault { latency: fault.latency + self.latency, model: fault.model.or(self.model), ..fault }
+    }
+
+    /// cladefs: how long a request of `op`, of `bytes` sent, waits as `fault` says: its fixed
+    /// latency, and its model's first byte and the bytes' transfer, if it has one (board 16526).
+    fn wait(&self, fault: &Fault, op: Op, bytes: u64) -> Duration {
+        let Some(model) = fault.model else { return fault.latency };
+        let first_byte = {
+            let mut rng = self.rng.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            model.first_byte(op, &mut rng)
+        };
+        fault.latency + first_byte + Model::transfer(bytes)
     }
 
     /// Reads its file, if it has one: a file gone, or empty, says no fault.
@@ -277,33 +417,78 @@ impl Faulty {
         answered
     }
 
-    /// Waits as a request, a write if `write`, does now, then fails it, or doesn't: the fault it
-    /// went as.
-    async fn request(&self, write: bool) -> object_store::Result<Fault> {
+    /// Waits as a request of `op`, of `bytes` sent, does now, then fails it, or doesn't: the fault
+    /// it went as.
+    async fn request(&self, op: Op, bytes: u64) -> object_store::Result<Fault> {
         let fault = self.faults.now();
-        if !fault.latency.is_zero() {
-            tokio::time::sleep(fault.latency).await;
-        }
-        fault.failure(write).map(|()| fault)
+        sleep(self.faults.wait(&fault, op, bytes)).await;
+        fault.failure(op == Op::Write).map(|()| fault)
     }
 
-    /// A stream of what `stream` yields, once a request, not a write, has waited and failed, or
-    /// not.
+    /// A stream of what `stream` yields, once a request of `op`, not a write, has waited and
+    /// failed, or not. cladefs: and each [`PAGE`] it yields after, another request's wait, as a
+    /// cloud lists, and deletes in batches, that many keys a request (board 16526).
     fn streamed<T: Send + 'static>(
         &self,
+        op: Op,
         stream: BoxStream<'static, object_store::Result<T>>,
     ) -> BoxStream<'static, object_store::Result<T>> {
-        let fault = self.faults.now();
+        let (faults, fault) = (self.faults.clone(), self.faults.now());
+        let wait = faults.wait(&fault, op, 0);
         let waited = async move {
-            if !fault.latency.is_zero() {
-                tokio::time::sleep(fault.latency).await;
+            sleep(wait).await;
+            if let Err(error) = fault.failure(false) {
+                return futures::stream::once(async { Err(error) }).boxed();
             }
-            match fault.failure(false) {
-                Ok(()) => stream,
-                Err(error) => futures::stream::once(async { Err(error) }).boxed(),
-            }
+            let paged = stream.enumerate().then(move |(yielded, item)| {
+                let next_page = yielded > 0 && yielded % PAGE == 0;
+                let wait = if next_page { faults.wait(&fault, op, 0) } else { Duration::ZERO };
+                async move {
+                    sleep(wait).await;
+                    item
+                }
+            });
+            paged.boxed()
         };
         futures::stream::once(waited).flatten().boxed()
+    }
+}
+
+/// cladefs: the most keys a cloud lists, or deletes, in one request: S3's `max-keys` and
+/// DeleteObjects' bound.
+const PAGE: usize = 1000;
+
+/// cladefs: a multipart upload as degraded as the [`Fault`] it started under (board 16526): each
+/// part waits as a write of its bytes does, and its completion as a write, its abort as a delete.
+/// It fails as its start did, which, started, did not.
+#[derive(Debug)]
+struct FaultyUpload {
+    upload: Box<dyn MultipartUpload>,
+    faults: Arc<Faults>,
+    fault: Fault,
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for FaultyUpload {
+    fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        let wait = self.faults.wait(&self.fault, Op::Write, data.content_length() as u64);
+        // Made now, in the order its parts are: waited for before it is answered.
+        let part = self.upload.put_part(data);
+        async move {
+            sleep(wait).await;
+            part.await
+        }
+        .boxed()
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        sleep(self.faults.wait(&self.fault, Op::Write, 0)).await;
+        self.upload.complete().await
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        sleep(self.faults.wait(&self.fault, Op::Delete, 0)).await;
+        self.upload.abort().await
     }
 }
 
@@ -330,11 +515,16 @@ impl PaginatedListStore for FaultyPages {
         opts: PaginatedListOptions,
     ) -> object_store::Result<PaginatedListResult> {
         let fault = self.faults.now();
-        if !fault.latency.is_zero() {
-            tokio::time::sleep(fault.latency).await;
-        }
+        sleep(self.faults.wait(&fault, Op::List, 0)).await;
         fault.failure(false)?;
         self.pages.list_paginated(prefix, opts).await
+    }
+}
+
+/// Sleeps `wait`, if it is any: none is no timer.
+async fn sleep(wait: Duration) {
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -352,7 +542,7 @@ impl ObjectStore for Faulty {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let fault = self.request(true).await?;
+        let fault = self.request(Op::Write, payload.content_length() as u64).await?;
         self.rewrite(fault, location, self.objects.put_opts(location, payload, opts)).await
     }
 
@@ -361,32 +551,43 @@ impl ObjectStore for Faulty {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.request(true).await?;
-        self.objects.put_multipart_opts(location, opts).await
+        let fault = self.request(Op::Write, 0).await?;
+        let upload = self.objects.put_multipart_opts(location, opts).await?;
+        if fault.latency.is_zero() && fault.model.is_none() {
+            return Ok(upload);
+        }
+        Ok(Box::new(FaultyUpload { upload, faults: self.faults.clone(), fault }))
     }
 
+    /// cladefs: its first byte waited for before, and its body's transfer after, once its length
+    /// is known (board 16526): the body whole at the end of it, as a reader of all of it has it.
     async fn get_opts(
         &self,
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.request(false).await?;
-        self.objects.get_opts(location, options).await
+        let head = options.head;
+        let fault = self.request(Op::Read, 0).await?;
+        let got = self.objects.get_opts(location, options).await?;
+        if fault.model.is_some() && !head {
+            sleep(Model::transfer(got.range.end - got.range.start)).await;
+        }
+        Ok(got)
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.streamed(self.objects.delete_stream(locations))
+        self.streamed(Op::Delete, self.objects.delete_stream(locations))
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.streamed(self.objects.list(prefix))
+        self.streamed(Op::List, self.objects.list(prefix))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.request(false).await?;
+        self.request(Op::List, 0).await?;
         self.objects.list_with_delimiter(prefix).await
     }
 
@@ -396,7 +597,7 @@ impl ObjectStore for Faulty {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.request(true).await?;
+        self.request(Op::Write, 0).await?;
         self.objects.copy_opts(from, to, options).await
     }
 }
@@ -661,7 +862,20 @@ mod tests {
             ..Fault::default()
         };
         assert_eq!(fault, full);
-        assert_eq!(fault.words(), "latency-ms=300 failing=no-space rewrite-every-ms=0");
+        assert_eq!(fault.words(), "latency-ms=300 failing=no-space rewrite-every-ms=0 model=none");
+        // cladefs: a cloud's latency, by its name (board 16526).
+        let s3 = Fault::parse("model=s3-standard latency-ms=5").unwrap();
+        let modeled = Fault {
+            latency: Duration::from_millis(5),
+            model: Some(Model::S3Standard),
+            ..Fault::default()
+        };
+        assert_eq!(s3, modeled);
+        assert_eq!(Fault::parse(&s3.words()), Ok(s3));
+        assert_eq!(
+            Fault::parse("model=s3-glacier"),
+            Err("model s3-glacier: one of s3-standard, s3-express".to_owned())
+        );
         // cladefs: GCS's rate of an object's writes (TASK-690).
         let gcs = Fault::parse("rewrite-every-ms=1000").unwrap();
         assert_eq!(gcs, Fault { rewrite_every: Duration::from_secs(1), ..Fault::default() });
@@ -685,10 +899,68 @@ mod tests {
         );
         assert_eq!(
             Fault::parse("latency=3"),
-            Err("latency=3: latency-ms=MILLISECONDS, failing=HOW or rewrite-every-ms=MILLISECONDS"
+            Err("latency=3: latency-ms=MILLISECONDS, failing=HOW, rewrite-every-ms=MILLISECONDS \
+                 or model=CLOUD"
                 .to_owned())
         );
         assert_eq!(Fault::parse("latency-ms=soon"), Err("latency-ms=soon is no count".to_owned()));
+    }
+
+    /// cladefs: board 16526: a model's draws have the median and 99th percentile it says, of each
+    /// kind of request, never less than nothing; and a body takes its bytes at a connection's rate.
+    #[test]
+    fn models_draw_the_spreads_they_say() {
+        use rand::SeedableRng as _;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        for (model, _) in Model::NAMES {
+            for op in [Op::Read, Op::Write, Op::List, Op::Delete] {
+                let mut drawn: Vec<f64> = (0..20_000)
+                    .map(|_| model.first_byte(op, &mut rng).as_secs_f64() * 1000.0)
+                    .collect();
+                drawn.sort_by(f64::total_cmp);
+                let (median, p99) = model.spread(op);
+                let (got_median, got_p99) = (drawn[drawn.len() / 2], drawn[drawn.len() * 99 / 100]);
+                assert!(drawn[0] > 0.0, "{model:?} {op:?}: {}", drawn[0]);
+                assert!((got_median / median - 1.0).abs() < 0.05, "{model:?} {op:?}: {got_median}");
+                assert!((got_p99 / p99 - 1.0).abs() < 0.1, "{model:?} {op:?}: {got_p99}");
+            }
+        }
+        assert_eq!(Model::transfer(85_000_000), Duration::from_secs(1));
+    }
+
+    /// cladefs: board 16526 (review 772): a multipart upload's every part and its completion wait
+    /// as requests, not its start alone; and a listing, or a batch of deletes, of more keys than a
+    /// page waits once a page.
+    #[tokio::test(start_paused = true)]
+    async fn every_request_of_an_upload_or_a_long_listing_waits() {
+        use object_store::ObjectStoreExt as _;
+        use tokio::time::Instant;
+        let faults = Faults::new(Duration::ZERO, None);
+        faults.set(Fault { latency: Duration::from_millis(100), ..Fault::default() });
+        let faulty = Faulty::new(Arc::new(object_store::memory::InMemory::new()), faults);
+        let started = Instant::now();
+        let mut upload = faulty.put_multipart(&Path::from("large")).await.unwrap();
+        let parts = [
+            upload.put_part(PutPayload::from_static(b"1")),
+            upload.put_part(PutPayload::from_static(b"2")),
+        ];
+        futures::future::try_join_all(parts).await.unwrap();
+        upload.complete().await.unwrap();
+        // Its start, two parts at once, and its completion.
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+
+        for key in 0..2 * PAGE {
+            let (path, payload) = (Path::from(format!("k/{key}")), PutPayload::from_static(b"1"));
+            faulty.put_opts(&path, payload, PutOptions::default()).await.unwrap();
+        }
+        let started = Instant::now();
+        let listed = faulty.list(Some(&Path::from("k"))).collect::<Vec<_>>().await;
+        assert_eq!((listed.len(), started.elapsed()), (2 * PAGE, Duration::from_millis(200)));
+        let deleting =
+            futures::stream::iter(listed.into_iter().map(|meta| meta.map(|meta| meta.location)));
+        let started = Instant::now();
+        let deleted = faulty.delete_stream(deleting.boxed()).collect::<Vec<_>>().await;
+        assert_eq!((deleted.len(), started.elapsed()), (2 * PAGE, Duration::from_millis(200)));
     }
 
     /// TASK-690: a bucket as GCS refuses a write of an object within a second of the last one

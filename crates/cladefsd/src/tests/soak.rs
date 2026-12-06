@@ -86,7 +86,12 @@ const PHASES: [(&str, f64, Fault); 5] = [
     (
         "answering",
         0.1,
-        Fault { latency: Duration::ZERO, failing: Failing::Not, rewrite_every: Duration::ZERO },
+        Fault {
+            latency: Duration::ZERO,
+            failing: Failing::Not,
+            rewrite_every: Duration::ZERO,
+            model: None,
+        },
     ),
     (
         "slow",
@@ -95,12 +100,18 @@ const PHASES: [(&str, f64, Fault); 5] = [
             latency: Duration::from_millis(300),
             failing: Failing::Not,
             rewrite_every: Duration::ZERO,
+            model: None,
         },
     ),
     (
         "full",
         0.3,
-        Fault { latency: Duration::ZERO, failing: Failing::NoSpace, rewrite_every: Duration::ZERO },
+        Fault {
+            latency: Duration::ZERO,
+            failing: Failing::NoSpace,
+            rewrite_every: Duration::ZERO,
+            model: None,
+        },
     ),
     (
         "out of service",
@@ -109,6 +120,7 @@ const PHASES: [(&str, f64, Fault); 5] = [
             latency: Duration::ZERO,
             failing: Failing::Unavailable,
             rewrite_every: Duration::ZERO,
+            model: None,
         },
     ),
     (
@@ -118,6 +130,7 @@ const PHASES: [(&str, f64, Fault); 5] = [
             latency: Duration::from_millis(300),
             failing: Failing::Not,
             rewrite_every: Duration::ZERO,
+            model: None,
         },
     ),
 ];

@@ -219,8 +219,11 @@ impl FaultProxy {
     }
 
     /// Degrades the bucket as `fault` says from now on, as the soaks say it (TASK-330.4): its
-    /// latency, and its failing, if it fails.
+    /// latency, and its failing, if it fails. cladefs: not a [`crate::faults::Model`]'s, which it
+    /// refuses: a cloud's spread is drawn in the daemon's bucket (`CLADEFS_BUCKET_LATENCY_MODEL`),
+    /// not between it and its server (board 16526).
     pub fn set(&self, fault: Fault) {
+        assert!(fault.model.is_none(), "a fault proxy waits no model's latency: {}", fault.words());
         let mode = match fault.failing {
             Failing::Not => Mode::Serve,
             failing => Mode::Failing(failing),
