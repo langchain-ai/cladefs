@@ -109,6 +109,13 @@ which keys an epoch has. A cell with nothing below `paths_from` is new; a bucket
 may move to S3 Express or Rapid (a copy between buckets, not part of this). Its design and tool are
 board 16396's follow-up; compaction moves old data as it rewrites it anyway.
 
+**A child keys its origin's checkpoint without reading its parent's record:** a format-39 record
+also holds `origin_paths_from`, the parent's `paths_from` when the fork was made (the fork reads the
+parent's record, trusted, anyway), so that a child's recovery GETs its origin's checkpoint at the
+key its epoch had then (the user, 2026-12-06, hotbed question 694; doc-23: a child in bucket B need
+not read its parent's bucket A at its open). A key gone after a later move lowered the parent's
+`paths_from` sends the child to read the parent's record.
+
 **New buckets** start at storage gate 6: every cell made there is new, and a new bucket may be an
 S3 Express or Rapid bucket. A fork is a new cell (format 39, `paths_from` 1), its parent in any of
 the three states.
