@@ -1127,7 +1127,25 @@ struct Told {
     /// The blocks told uploaded, not freed since.
     uploaded: std::sync::Mutex<Blocks>,
     /// The blocks whose frees were told uploaded: none reads as it was written any more.
+    /// cladefs: and those whose writes, never told, a later writer's history holds not
+    /// ([`Told::unsure`]).
     freed: std::sync::Mutex<Blocks>,
+    /// cladefs: the blocks a writer wrote or freed whose commits were never told done, as its
+    /// host died or its commit failed (board 16564): the cell holds each or not, as far as its
+    /// commit landed. Noted before the commit, as a writer killed mid-commit says nothing after.
+    /// The next writer's guest reads each as it opens the cell, and once that writer is told a
+    /// commit of its own, its history is the cell's: what it read is what the cell holds of them
+    /// for good, in [`Told::uploaded`] or [`Told::freed`] ([`seen_unsure`]). So a free a crash
+    /// lost that takes effect after all, or a write a crash lost that comes back, is found
+    /// (local_cell::sim's `crashes_anywhere`, doc-7's case 6).
+    unsure: std::sync::Mutex<std::collections::BTreeMap<u64, Unsure>>,
+    /// cladefs: the blocks of [`Told::unsure`] settled as not there: each reads as no extent
+    /// (`ENOENT`) to the end, no other answer (hotbed review 795).
+    absent: std::sync::Mutex<Blocks>,
+    /// cladefs: the rounds whose writers died as they wrote, their hosts killed under them: what
+    /// tells a free its writer died committing from one its writer, fenced, was refused
+    /// ([`Freeing::Committing`]).
+    died: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// Whether writers make versions, as the seed says, after a commit.
     versioning: bool,
     /// Whether writers free blocks told uploaded, as the seed says, after a commit.
@@ -1179,6 +1197,95 @@ fn found(told: &Told) -> Result<(), String> {
     }
 }
 
+/// cladefs: what a writer did whose commit was never told done ([`Told::unsure`]).
+#[derive(Clone, Debug)]
+enum Unsure {
+    /// A block written, as it was written.
+    Written(Vec<u8>),
+    /// A block freed, as it was written before, how far its free went, and the round whose
+    /// writer freed it.
+    Freed(Vec<u8>, Freeing, u64),
+}
+
+/// cladefs: how far a free went whose commit was never told ([`Unsure::Freed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Freeing {
+    /// The free asked, not answered.
+    Asked,
+    /// The free done, its commit asked and not answered yet: its writer died as it committed if
+    /// its round's did ([`Told::died`]).
+    Committing,
+    /// The free or its commit refused, its writer alive: fenced, or the bucket out of reach.
+    Refused,
+}
+
+impl Unsure {
+    fn block(&self) -> &[u8] {
+        match self {
+            Self::Written(block) | Self::Freed(block, ..) => block,
+        }
+    }
+}
+
+/// cladefs: what the cell `cell`, which `guest` opened, holds of the blocks [`Told::unsure`] notes
+/// now, each by its sequence: whether it reads as written, none there (`ENOENT`) as not. One read
+/// as no write of it wrote is a violation; one whose read fails otherwise says nothing, and stays
+/// unsure. What the writer's history holds once it is told a commit ([`settle_unsure`]).
+async fn seen_unsure(
+    guest: &cladefs::cladefsd::guest::Guest,
+    cell: u64,
+    told: &Told,
+) -> Vec<(u64, Unsure, bool)> {
+    let unsure = told.unsure.lock().unwrap().clone();
+    let mut seen = Vec::new();
+    for (sequence, what) in unsure {
+        let extent = cladefs::ExtentId { cell, sequence };
+        match guest.read(extent, 0, 4096).await {
+            Ok(read) if read == what.block() => seen.push((sequence, what, true)),
+            // Read otherwise, which no write of its extent wrote: what no fault may cause, and no
+            // say of whether it is there; only none there tells it is not (hotbed reviews 793, 795).
+            Ok(_) => violated(
+                told,
+                format!("block {sequence} of cell {cell} read as no write of it wrote"),
+            ),
+            // Never landed, or freed: no such extent.
+            Err(cladefs::Errno::ENOENT) => seen.push((sequence, what, false)),
+            Err(errno) => log::info!("unsure block {sequence} of cell {cell} not read: {errno:?}"),
+        }
+    }
+    seen
+}
+
+// The frees done whose commits their writers died making that the next writer's history holds not,
+// the blocks still there ([`settle_unsure`], [`Freeing::Committing`]): what a crash lost of frees,
+// which the run then checks stay so
+// (`crashes_needs_a_free_a_crash_lost`). A count of the process's, which a search's process runs one
+// seed of.
+static FREES_A_CRASH_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// cladefs: the writer that read `seen` as it opened the cell was told a commit: what it read is
+/// what the cell's history holds of those blocks for good, each held in [`Told::uploaded`] or gone
+/// in [`Told::freed`], and no longer unsure.
+fn settle_unsure(told: &Told, seen: Vec<(u64, Unsure, bool)>) {
+    let mut unsure = told.unsure.lock().unwrap();
+    for (sequence, what, held) in seen {
+        unsure.remove(&sequence);
+        if let (true, Unsure::Freed(_, Freeing::Committing, round)) = (held, &what)
+            && told.died.lock().unwrap().contains(round)
+        {
+            FREES_A_CRASH_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let block = what.block().to_vec();
+        match held {
+            true => drop(told.uploaded.lock().unwrap().insert(sequence, block)),
+            false => {
+                told.absent.lock().unwrap().insert(sequence, block.clone());
+                drop(told.freed.lock().unwrap().insert(sequence, block));
+            }
+        }
+    }
+}
+
 /// The block a writer writes at `sequence` of round `round`.
 fn block_of(round: u64, sequence: u64) -> Vec<u8> {
     (0..4096u64).map(|at| ((round * 31 + sequence * 7 + at) % 251) as u8).collect()
@@ -1219,6 +1326,9 @@ async fn write_round(
             return Some(cell);
         }
     };
+    // cladefs: what the cell holds of the blocks earlier writers' untold commits left unsure, which
+    // this writer's history holds for good once it is told a commit (board 16564).
+    let mut seen = Some(seen_unsure(&guest, cell, &told).await);
     // Versions made, which a commit told uploaded after them uploads.
     let mut made = Vec::new();
     // cladefs: the blocks of a burst committed ordered, not yet told durable.
@@ -1242,6 +1352,7 @@ async fn write_round(
             && sequence + 1 < first + writes
             && madsim::rand::thread_rng().gen_bool(0.6);
         let level = if more { cladefs::Commit::Ordered } else { cladefs::Commit::Uploaded };
+        told.unsure.lock().unwrap().insert(sequence, Unsure::Written(block.clone()));
         if let Err(errno) = guest.commit(level).await {
             log::info!("round {round}: committing {sequence} of cell {cell} {level:?}: {errno:?}");
             break;
@@ -1250,7 +1361,16 @@ async fn write_round(
         if more {
             continue;
         }
+        {
+            let mut unsure = told.unsure.lock().unwrap();
+            for (sequence, _) in &bursting {
+                unsure.remove(sequence);
+            }
+        }
         told.uploaded.lock().unwrap().extend(bursting.drain(..));
+        if let Some(seen) = seen.take() {
+            settle_unsure(&told, seen);
+        }
         told.versions.lock().unwrap().append(&mut made);
         if told.versioning && madsim::rand::thread_rng().gen_bool(0.3) {
             let before = told.uploaded.lock().unwrap().clone();
@@ -1261,7 +1381,7 @@ async fn write_round(
         }
         if told.freeing
             && madsim::rand::thread_rng().gen_bool(0.3)
-            && !free_one(&guest, cell, &told).await
+            && !free_one(&guest, (cell, round), &told).await
         {
             break;
         }
@@ -1275,10 +1395,14 @@ async fn write_round(
 }
 
 /// Frees one of the blocks `told` says were told uploaded, as the seed picks, in `cell`, and
-/// commits uploaded: noted freed once that commit is told uploaded, and no longer noted uploaded
-/// from the start, as its free may have taken though the commit was not told. Whether both were
+/// commits uploaded: noted freed once that commit is told uploaded, and unsure from the start, as
+/// its free may have taken though the commit was not told ([`Told::unsure`]). Whether both were
 /// told done.
-async fn free_one(guest: &cladefs::cladefsd::guest::Guest, cell: u64, told: &Told) -> bool {
+async fn free_one(
+    guest: &cladefs::cladefsd::guest::Guest,
+    (cell, round): (u64, u64),
+    told: &Told,
+) -> bool {
     use madsim::rand::Rng as _;
     let (sequence, block) = {
         let mut uploaded = told.uploaded.lock().unwrap();
@@ -1289,10 +1413,23 @@ async fn free_one(guest: &cladefs::cladefsd::guest::Guest, cell: u64, told: &Tol
         };
         uploaded.remove_entry(&sequence).unwrap()
     };
+    // cladefs: unsure until its commit is told (board 16564, [`Told::unsure`]), noted at each step,
+    // as a writer killed in one says nothing after.
+    let step = |freeing: Freeing| {
+        told.unsure.lock().unwrap().insert(sequence, Unsure::Freed(block.clone(), freeing, round));
+    };
+    step(Freeing::Asked);
     let extent = cladefs::ExtentId { cell, sequence };
-    if guest.free(extent).await.is_err() || guest.commit(cladefs::Commit::Uploaded).await.is_err() {
+    if guest.free(extent).await.is_err() {
+        step(Freeing::Refused);
         return false;
     }
+    step(Freeing::Committing);
+    if guest.commit(cladefs::Commit::Uploaded).await.is_err() {
+        step(Freeing::Refused);
+        return false;
+    }
+    told.unsure.lock().unwrap().remove(&sequence);
     told.freed.lock().unwrap().insert(sequence, block);
     true
 }
@@ -1429,6 +1566,18 @@ async fn versions_made_through_attrition_hold_what_came_before() {
 async fn frees_and_collection_through_attrition_keep_what_is_live() {
     let profile = Profile { frees: true, versions: true, collector: true, ..Profile::PLAIN };
     survives(profile).await;
+}
+
+/// cladefs: board 16564, local_cell::sim's `crashes_anywhere` (doc-7's cases 5 and 6): some seed of
+/// [`Profile::COLLECTED`] has a free whose commit a crash lost, which the next writer's history
+/// holds not, its block still there ([`Told::unsure`]), and keeps it so, and what is live, to the
+/// end ([`workloads::collector::reached`]).
+#[test]
+fn crashes_needs_a_free_a_crash_lost() {
+    let name = test_path(module_path!(), "crashes_needs_a_free_a_crash_lost");
+    workloads::collector::reached(&name, Profile::COLLECTED, || {
+        FREES_A_CRASH_LOST.load(std::sync::atomic::Ordering::Relaxed)
+    });
 }
 
 /// TASK-685.7, doc-18: the attrition profile, a base made each round on one host, a version of it
@@ -1912,6 +2061,24 @@ async fn lost_in(
     Ok(lost)
 }
 
+/// cladefs: of `blocks`, those the cell `cell` answers other than as no extent (`ENOENT`), by
+/// their sequences; or why it didn't open ([`Told::absent`]).
+async fn there_in(cell: u64, blocks: Blocks) -> Result<Vec<u64>, String> {
+    let guest = guest().await;
+    if let Err(errno) = guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
+        return Err(format!("cell {cell} did not open to be read: {errno:?}"));
+    }
+    let mut there = Vec::new();
+    for &sequence in blocks.keys() {
+        let extent = cladefs::ExtentId { cell, sequence };
+        if !matches!(guest.read(extent, 0, 4096).await, Err(cladefs::Errno::ENOENT)) {
+            there.push(sequence);
+        }
+    }
+    guest.close();
+    Ok(there)
+}
+
 /// Forks version `version` of `cell` on host `host`, as the VM manager does, trying again while
 /// the bucket refuses: returns the forked cell's ID.
 async fn fork_version(host: u8, cell: u64, version: u64) -> Result<u64, String> {
@@ -2359,6 +2526,7 @@ async fn attrition(profile: Profile) -> Result<(), String> {
         let ended = |done: Result<Option<u64>, madsim::task::JoinError>| {
             done.unwrap_or_else(|killed| {
                 log::info!("round {round}: its writer's host died as it wrote: {killed}");
+                told.died.lock().unwrap().insert(round);
                 None
             })
         };
@@ -2387,6 +2555,7 @@ async fn attrition(profile: Profile) -> Result<(), String> {
                         log::info!("host {}: drained: {:?}", host + 1, drained.await);
                     }
                     let down = node_local::kill(nodes[host].id()).await;
+                    told.died.lock().unwrap().insert(round);
                     // cladefs: its disk lost, as the seed says, as a host replaced is: if down
                     // still, not started again as it drained by a family's restart.
                     if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
@@ -2464,6 +2633,16 @@ async fn attrition(profile: Profile) -> Result<(), String> {
         return Err(format!(
             "blocks told uploaded lost or other, or told freed read back: {lost:?} of \
              {sequences:?}, freed {freed_sequences:?}"
+        ));
+    }
+    // cladefs: the blocks of untold commits settled as not there: no extent, no other answer
+    // (board 16564, hotbed review 795).
+    let absent = told.absent.lock().unwrap().clone();
+    let there = again_on(|| node(0), || there_in(cell, absent.clone())).await?;
+    if !there.is_empty() {
+        return Err(format!(
+            "blocks of commits never told, which a later writer's history holds not, answered \
+             other than as none there: {there:?}"
         ));
     }
     // Each version, forked on host 1, holds what was told uploaded before it was begun.

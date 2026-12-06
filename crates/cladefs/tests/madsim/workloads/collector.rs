@@ -810,13 +810,13 @@ needs!(dying_collectors_needs_the_wal_epoch, protect_wal_epoch, COLLECTOR_DIES_F
 /// many times it reached its case, on a line.
 const REACHED: &str = "cladefs-madsim-collector reached: ";
 
-/// cladefs: the search `name` that some seed of `profile` reaches its case, `count` times it did
+/// cladefs: the search at `name`, its test's path (`crate::test_path`), that some seed of `profile`
+/// reaches its case, `count` times it did
 /// since its process began, and keeps what is live: were none to reach it, the profile's tests
 /// would check nothing of it and pass. A seed that loses what it was told fails it, as does one
 /// that runs past its time, every rule on: a run that never ends. Each seed a process of its own,
 /// as the rules' searches' are ([`crate::searched`]), and run once, as they are (`_needs_`).
-fn reached(name: &str, profile: Profile, count: fn() -> u64) {
-    let name = crate::test_path(module_path!(), name);
+pub(crate) fn reached(name: &str, profile: Profile, count: fn() -> u64) {
     if let Ok(seed) = std::env::var(crate::SEARCH_SEED) {
         let seed = seed.parse().expect("a search's seed is a number");
         let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
@@ -850,12 +850,12 @@ fn reached(name: &str, profile: Profile, count: fn() -> u64) {
 /// sparse while collectors die midway and committing the moves, durably
 /// (`local_cell::relocations_committed`), and keeps what is live, as
 /// [`collectors_killed_midway_keep_what_is_live`] checks ([`reached`]). Its writers commit in
-/// bursts, segments of several blocks, which frees leave sparse (`Told::bursts`); seed 802 is the
+/// bursts, segments of several blocks, which frees leave sparse (`Told::bursts`); seed 371 is the
 /// first that relocates (2026-12-06).
 #[test]
 fn relocations_needs_a_round_that_relocates() {
     reached(
-        "relocations_needs_a_round_that_relocates",
+        &crate::test_path(module_path!(), "relocations_needs_a_round_that_relocates"),
         COLLECTOR_DIES,
         local_cell::relocations_committed,
     );
@@ -869,7 +869,7 @@ fn relocations_needs_a_round_that_relocates() {
 #[test]
 fn one_cell_passes_needs_one_over_a_cell_being_made() {
     reached(
-        "one_cell_passes_needs_one_over_a_cell_being_made",
+        &crate::test_path(module_path!(), "one_cell_passes_needs_one_over_a_cell_being_made"),
         COLLECTOR_DIES_FORKING,
         bucket_cell::collector::forking_passes,
     );

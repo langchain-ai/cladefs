@@ -547,8 +547,6 @@ fn crashes() -> Profile {
     profile
 }
 
-test_holds!(crashes_anywhere, crashes);
-
 /// Hosts crashing, keeping their write-ahead logs or losing them, and taking their cells back,
 /// at once as they start again or later, while other hosts take them over and write, and the
 /// segments of writers gone land late (doc-14): every open on a host with a log puts it after the

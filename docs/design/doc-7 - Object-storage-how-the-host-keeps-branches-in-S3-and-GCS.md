@@ -1701,8 +1701,10 @@ extent_store's and their uploaders `extent_store::upload`'s, on its own clock.
      14568);
   4. a takeover while the old writer is still uploading (the madsim world's
      `uploaded_commits_survive_zombie_writers`; `takeovers_racing_collection`);
-  5. crashes between uploads, and between a fork and its record (`crashes_anywhere`);
-  6. frees in commits a crash lost (`crashes_anywhere`);
+  5. crashes between uploads, and between a fork and its record (the madsim world's attrition
+     and `workloads::forks`' killed and abandoned forks, board 16564);
+  6. frees in commits a crash lost (the madsim world's unsure blocks, its search
+     `crashes_needs_a_free_a_crash_lost`, board 16564);
   7. collectors crashing, running twice, or fenced (the madsim world's
      `collectors_killed_midway_keep_what_is_live`, board 14568);
   8. writers' indexes older than compactions (`collectors_killed_midway_keep_what_is_live`, the
