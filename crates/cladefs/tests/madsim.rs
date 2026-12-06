@@ -15,6 +15,8 @@
 
 #![cfg(madsim)]
 
+#[path = "common/budgets.rs"]
+mod budgets;
 #[path = "madsim/cold_base.rs"]
 mod cold_base;
 #[path = "madsim/regions.rs"]
@@ -22,7 +24,7 @@ mod regions;
 #[path = "madsim/reopen.rs"]
 mod reopen;
 
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket, RoutedBucket};
 use cladefs::cladefsd::control::proto::{
     CreateCellRequest, ForkCellRequest, StatCellRequest, SyncCellRequest,
 };
@@ -369,20 +371,40 @@ fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>) {
 /// faults: what a shadow's copy of the bucket is made of ([`reopen`], board 15001).
 fn world_of_objects()
 -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>, Arc<object_store::memory::InMemory>) {
+    world_spaced(Duration::ZERO)
+}
+
+/// cladefs: what [`world_of_objects`] makes, its bucket spacing its writes of one key `every`
+/// apart, as GCS takes them a second apart (board 16307): what a request path waits for them shows
+/// in simulated time, as no bucket of the world's showed it before (board 16305).
+fn world_spaced(
+    every: Duration,
+) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>, Arc<object_store::memory::InMemory>) {
     // Once a process: a determinism check runs the test twice in it.
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
     // What an earlier run in this process found (a determinism check's): its own.
     drop(bucket_cell::buggify::violations());
     let objects = Arc::new(object_store::memory::InMemory::new());
+    let (bucket, seeded) = seeded_bucket(objects.clone(), ODDS, every);
+    (bucket, seeded, objects)
+}
+
+/// cladefs: a bucket of `objects`, its requests ordered and failed as the seed and `odds` say, its
+/// writes of one key spaced `every` apart.
+fn seeded_bucket(
+    objects: Arc<object_store::memory::InMemory>,
+    odds: bucket_cell::faults::Odds,
+    every: Duration,
+) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
-    let seeded = bucket_cell::faults::Seeded::new(objects.clone(), madsim::rand::random(), ODDS);
+    let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
     let seeded = Arc::new(seeded);
     madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
-    let bucket = ObjectBucket::new(Arc::new(backend), "");
-    (Arc::new(bucket.unrouted()), seeded, objects)
+    let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
+    (Arc::new(bucket.unrouted()), seeded)
 }
 
 /// cladefs: how many zones' fast WAL buckets the hosts append their fast WAL cells' commits to
@@ -463,10 +485,16 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
 /// cladefs: the zones' fast WAL buckets, their requests ordered and failed as the cold bucket's are
 /// ([`world`]).
 fn fast_buckets() -> Arc<FastBuckets> {
+    fast_buckets_failing(ODDS)
+}
+
+/// cladefs: the zones' fast WAL buckets, their requests ordered as the cold bucket's are, and
+/// failed as `odds` say.
+fn fast_buckets_failing(odds: bucket_cell::faults::Odds) -> Arc<FastBuckets> {
     let (mut zones, mut faults) = (Vec::new(), Vec::new());
     for _ in 0..FAST_ZONES {
         let objects = Arc::new(object_store::memory::InMemory::new());
-        let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), ODDS);
+        let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
         let seeded = Arc::new(seeded);
         madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
         let backend = bucket_cell::faults::SeededBackend(seeded.clone());
@@ -665,6 +693,101 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
         }
     }
     passes.abort();
+}
+
+/// cladefs: board 16307: the control RPCs of a VM's boot, each within its budget
+/// (`common/budgets.rs`, 100 ms) in simulated time, at Ordered, on a bucket spacing its writes of
+/// one key a second apart as GCS does: what `tests/latency_budget.rs` times of a daemon of the test's
+/// process, here in the simulation, where every wait shows in simulated time, whatever the host.
+#[madsim::test]
+async fn a_boots_control_rpcs_meet_their_budgets_under_gcs_spacing_at_ordered() {
+    boot_within_budgets(budgets::Level::Ordered).await;
+}
+
+/// cladefs: board 16307: as [`a_boots_control_rpcs_meet_their_budgets_under_gcs_spacing_at_ordered`],
+/// its cells' commits in a fast WAL (doc-29).
+#[madsim::test]
+async fn a_boots_control_rpcs_meet_their_budgets_under_gcs_spacing_at_fast_wal() {
+    boot_within_budgets(budgets::Level::FastWal).await;
+}
+
+/// cladefs: a boot's RPCs at `level`, on one host of a world whose buckets space their writes of a
+/// key as GCS does and fail nothing, BUGGIFY off: a budget times what a boot costs, not what a
+/// fault adds. A fork of a shared version, sized, placed and stated; a memory cell made at the
+/// boot's token; the fork deleted. The simulation serves no VM's memory: ServeMemory is
+/// `tests/latency_budget.rs`'s alone.
+async fn boot_within_budgets(level: budgets::Level) {
+    use bucket_cell::faults::Odds;
+    use cladefs::cladefsd::control::proto::{
+        CellKind, DeleteCellRequest, FsyncLevel, MakeVersionRequest, PlaceCellRequest,
+        ResizeCellRequest, ShareVersionRequest,
+    };
+    const TOKEN: u64 = 2;
+    const CAPACITY: u64 = 64 << 20;
+    // Once a process: a determinism check runs the test twice in it.
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::disable();
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let (bucket, _seeded) = seeded_bucket(objects, Odds::NONE, GCS_REWRITE_EVERY);
+    let fast = (level == budgets::Level::FastWal).then(|| fast_buckets_failing(Odds::NONE));
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::NONE, fast);
+    let host = nodes[0].clone();
+    // The host's daemon's metrics, as of now: what its calls waited for the bucket (board 16307).
+    let metrics = move || {
+        let host = host.clone();
+        async move {
+            let reading = async { current_daemon().expect("host 1's daemon").metrics() };
+            host.spawn(reading).await.unwrap()
+        }
+    };
+    let booting = async move {
+        let mut daemon = connect(1).await;
+        let (fast_wal, fsync) = match level {
+            budgets::Level::Ordered => (None, FsyncLevel::Ordered),
+            budgets::Level::FastWal => (Some(true), FsyncLevel::FastWal),
+        };
+        let making = |kind: CellKind, token| CreateCellRequest {
+            capacity: CAPACITY,
+            kind: kind.into(),
+            token,
+            fast_wal,
+            fsync: fsync.into(),
+            ..CreateCellRequest::default()
+        };
+        // The base, made long before the boots of its forks: versioned, uploaded, shared.
+        let base = daemon.create_cell(making(CellKind::Disk, None)).await.unwrap().into_inner();
+        let (tenant, cell) = (base.tenant, base.cell);
+        let versioning = MakeVersionRequest { tenant, cell, keep_last: 0 };
+        let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
+        daemon.sync_cell(SyncCellRequest { tenant, cell }).await.unwrap();
+        let sharing = ShareVersionRequest { tenant, cell, version, shared: true };
+        daemon.share_version(sharing).await.unwrap();
+        madsim::time::sleep(GCS_REWRITE_EVERY + GCS_REWRITE_EVERY / 10).await;
+
+        let before = metrics().await;
+        let mut timings = budgets::Timings::new(budgets::World::Madsim, level);
+        macro_rules! timed {
+            ($rpc:literal, $call:expr) => {{
+                let began = madsim::time::Instant::now();
+                let answered = $call.await.unwrap().into_inner();
+                timings.took($rpc, began.elapsed());
+                answered
+            }};
+        }
+        let forking = ForkCellRequest { tenant, cell, version, ..Default::default() };
+        let fork = timed!("ForkCell", daemon.fork_cell(forking));
+        let (tenant, cell) = (fork.tenant, fork.cell);
+        let resizing = ResizeCellRequest { tenant, cell, capacity: 2 * CAPACITY };
+        timed!("ResizeCell", daemon.resize_cell(resizing));
+        timed!("PlaceCell", daemon.place_cell(PlaceCellRequest { tenant, cell, token: TOKEN }));
+        let stat = timed!("StatCell", daemon.stat_cell(StatCellRequest { tenant, cell }));
+        assert_eq!((stat.capacity, stat.placement_token), (2 * CAPACITY, TOKEN));
+        timed!("CreateCell", daemon.create_cell(making(CellKind::Memory, Some(TOKEN))));
+        timed!("DeleteCell", daemon.delete_cell(DeleteCellRequest { tenant, cell }));
+        timings.spaced_between(&before, &metrics().await);
+        timings.judge(&["ServeMemory"]);
+    };
+    manager().spawn(booting).await.unwrap();
 }
 
 /// TASK-685.6: a simulated guest of host 1's writes a block and commits it, uploaded; once it is
@@ -1038,6 +1161,14 @@ async fn fast_wal_commits_survive_attrition_and_lost_disks() {
     survives(Profile::FAST_WAL).await;
 }
 
+/// cladefs: board 16307: the attrition profile, the bucket spacing its writes of one key a second
+/// apart, as GCS does: every block told uploaded reads back, its writers' and takers' head writes
+/// waiting their turns.
+#[madsim::test]
+async fn uploaded_commits_survive_gcs_write_spacing() {
+    survives(Profile::GCS).await;
+}
+
 /// TASK-685.7, doc-20: the attrition profile, its writers making versions as they go, as a VM's
 /// snapshots do: once the bucket heals, each version, forked, holds every block told uploaded
 /// before it was begun.
@@ -1276,7 +1407,7 @@ needs!(forking_needs_references_relisted, references_relisted, Profile::BASES);
 
 /// Board 14493: the search of the rule `CLADEFS_MADSIM_RULE` names (a field of
 /// `bucket_cell::Rules`) over `CLADEFS_MADSIM_SEEDS` seeds ([`SEARCHED`] unless said) of the profile
-/// `CLADEFS_MADSIM_PROFILE` names (`plain`, `collected`, `bases`, `fast_wal`, or a workload family's): what measures which of the
+/// `CLADEFS_MADSIM_PROFILE` names (`plain`, `collected`, `bases`, `fast_wal`, `gcs`, or a workload family's): what measures which of the
 /// protocol's rules this world finds, beside its fixed searches, as local_cell::sim's find them all.
 #[test]
 #[ignore = "measures the search of a rule named in its environment (board 14493)"]
@@ -1295,6 +1426,7 @@ fn search_named_rule() {
         "collected" => Profile::COLLECTED,
         "bases" => Profile::BASES,
         "fast_wal" => Profile::FAST_WAL,
+        "gcs" => Profile::GCS,
         "zombies" => workloads::zombies::ZOMBIES,
         "recreated" => workloads::zombies::RECREATED,
         "fast_zombies" => workloads::zombies::FAST_ZOMBIES,
@@ -1381,6 +1513,9 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// cladefs: whether the bucket spaces its writes of one key as GCS does, a second apart
+    /// ([`world_spaced`], board 16307), so that what waits for it shows in simulated time.
+    gcs: bool,
 }
 
 impl Profile {
@@ -1404,7 +1539,12 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        gcs: false,
     };
+
+    /// cladefs: the bucket spacing its writes of one key as GCS does (board 16307): every rule of
+    /// the protocol holds as its writes wait their turns, the takes' and the writers' alike.
+    const GCS: Self = Self { gcs: true, ..Self::PLAIN };
 
     /// cladefs: a fast WAL cell (doc-29, board 14495), its hosts killed losing their disks at times:
     /// every block told durable, by the fast WAL before it was uploaded, survives losing its host.
@@ -1451,6 +1591,7 @@ impl Profile {
             stale: rng.gen_bool(0.3),
             forks: rng.gen_bool(0.3),
             collector_dies: rng.gen_bool(0.3),
+            gcs: rng.gen_bool(0.3),
         };
         eprintln!("swarm: {profile:?}");
         profile
@@ -1777,7 +1918,8 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     const ROUNDS: u64 = 5;
     const WRITES: u64 = 6;
     let Profile { kept, net, loss, versions, disk, peers, drains, frees, bases, .. } = profile;
-    let (bucket, faults) = world();
+    let spacing = if profile.gcs { GCS_REWRITE_EVERY } else { Duration::ZERO };
+    let (bucket, faults, _) = world_spaced(spacing);
     let fast = profile.fast_wal.then(fast_buckets);
     let (nodes, _roots) = hosts_keeping(3, &bucket, kept, fast.clone());
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
