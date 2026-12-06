@@ -1846,6 +1846,11 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
     let mut pending_bytes = 0u64;
     let mut seg = old_active.shared.map_or(0, |s| s.start_seg);
     let mut unstable_retries = 0usize;
+    // A shared stream's records read by its format, v3's under the stream's key (board 16189).
+    let codec = match &old_active.shared {
+        Some(shared) => Some(crate::fast_wal_shared::StreamCodec::of(shared, cell, keys)?),
+        None => None,
+    };
 
     loop {
         let key = match old_active.shared {
@@ -1898,13 +1903,17 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
         };
         unstable_retries = 0;
 
-        let (seg_commits, done) = if let Some(shared) = old_active.shared {
-            use crate::fast_wal_shared::{SHARED_TOMBSTONE_LEN, SharedTombstone, wire as swire};
+        let (seg_commits, done) = if let (Some(shared), Some(codec)) = (old_active.shared, &codec) {
+            use crate::fast_wal_shared::{SharedTombstone, SharedWalHeader};
+            let at = SharedWalHeader {
+                host_incarnation: shared.host_incarnation,
+                stream_epoch: shared.stream_epoch,
+                segment: seg,
+            };
             match obj_opt {
                 None => (Vec::new(), true),
-                Some(obj) if obj.bytes.len() == SHARED_TOMBSTONE_LEN => {
-                    match swire::decode_shared_tombstone(&obj.bytes, shared.host_incarnation, seg)?
-                    {
+                Some(obj) if obj.bytes.len() == codec.tombstone_len() => {
+                    match codec.decode_tombstone(&obj.bytes, &at)? {
                         SharedTombstone::EmptyFence { .. } => (Vec::new(), true),
                         SharedTombstone::Rolled { .. } => {
                             seg = seg.checked_add(1).ok_or_else(|| {
@@ -1917,15 +1926,7 @@ pub(crate) async fn inspect_read_only<F: Bucket>(
                     }
                 }
                 Some(obj) => {
-                    let decoded = swire::decode_shared_segment(
-                        &obj.bytes,
-                        shared.host_incarnation,
-                        shared.stream_epoch,
-                        seg,
-                        cell,
-                        old_epoch,
-                        keys,
-                    )?;
+                    let decoded = codec.decode_segment(&obj.bytes, &at, (cell, old_epoch), keys)?;
                     (decoded.commits, !decoded.ended_by_roll)
                 }
             }
@@ -4840,7 +4841,7 @@ mod tests {
             let sbatch = swire::encode_shared_batch(
                 &shdr,
                 0,
-                &[swire::SharedBatchInput {
+                &[crate::fast_wal_shared::SharedBatchInput {
                     cell: GOLDEN_CELL,
                     cell_epoch: GOLDEN_EPOCH,
                     keys: &ring,
@@ -4879,7 +4880,7 @@ mod tests {
             let v3_batch = v3::encode_batch(
                 &shdr,
                 0,
-                &[swire::SharedBatchInput {
+                &[crate::fast_wal_shared::SharedBatchInput {
                     cell: GOLDEN_CELL,
                     cell_epoch: GOLDEN_EPOCH,
                     keys: &ring,

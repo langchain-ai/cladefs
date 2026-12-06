@@ -3997,7 +3997,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             && let Some(cfg) = self.options.fast_wal_config.as_ref()
             && let Some(hub) = cfg.shared_of(prev_shared.host_incarnation)
         {
-            hub.advance_past_fenced(prev_shared.stream_epoch);
+            hub.advance_past_fenced(prev_shared.stream_epoch)?;
         }
         // Its own WAL, it made the cell with, stays the cell's: no write to switch it.
         let target_fast_wal = match want_fast_wal {
