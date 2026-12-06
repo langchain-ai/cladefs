@@ -22,7 +22,7 @@
 
 use super::{Healed, Round};
 use crate::{Profile, SEARCHED, control, shuffled, token_of};
-use bucket_cell::faults::{Odds, Seeded};
+use bucket_cell::faults::{Gate, Odds, Seeded};
 use cladefs::cladefsd::control::proto::{CreateCellRequest, DropCellRequest};
 use madsim::rand::Rng as _;
 use std::sync::Arc;
@@ -153,7 +153,7 @@ fn degraded(round: &Round<'_>, fast: &crate::FastBuckets) -> Option<madsim::task
     if !madsim::rand::thread_rng().gen_bool(DEGRADED) {
         return None;
     }
-    let mut troubled: Vec<Arc<Seeded>> = Vec::new();
+    let mut troubled: Vec<Arc<Gate>> = Vec::new();
     for faults in &fast.faults {
         if madsim::rand::thread_rng().gen_bool(0.5) {
             troubled.push(faults.clone());

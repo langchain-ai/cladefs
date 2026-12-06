@@ -433,7 +433,7 @@ const ODDS: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
 /// What every test's hosts share: their logger, and a bucket in memory, its requests ordered and
 /// failed as the seed says, and what heals it. Their KMS's master key is each host's own
 /// environment's ([`boot`]).
-fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>) {
+fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
     let (bucket, seeded, _) = world_of_objects();
     (bucket, seeded)
 }
@@ -441,7 +441,7 @@ fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>) {
 /// cladefs: what [`world`] makes, with the objects its bucket keeps, as they landed, behind its
 /// faults: what a shadow's copy of the bucket is made of ([`reopen`], board 15001).
 fn world_of_objects()
--> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>, Arc<object_store::memory::InMemory>) {
+-> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, Arc<object_store::memory::InMemory>) {
     // Once a process: a determinism check runs the test twice in it.
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
@@ -455,7 +455,7 @@ fn world_of_objects()
     madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
     let bucket = ObjectBucket::new(Arc::new(backend), "");
-    (Arc::new(bucket.unrouted()), seeded, objects)
+    (Arc::new(bucket.unrouted()), seeded.gate(), objects)
 }
 
 /// cladefs: how many zones' fast WAL buckets the hosts append their fast WAL cells' commits to
@@ -472,21 +472,23 @@ const FAST_APPENDS: u32 = 3;
 /// appending to one, and each zone's open to every host, as `CLADEFSD_FAST_WAL_ALLOWED_BUCKETS` lets
 /// a take fence another zone's.
 struct FastBuckets {
+    /// Each zone's URL, as heads name it: `memory:///fast-N`, or `gs://fast-N` of the simulated
+    /// GCS ([`gcs_world`]).
+    urls: Vec<String>,
     zones: Vec<Arc<bucket_cell::any_bucket::AnyBucket>>,
-    faults: Vec<Arc<bucket_cell::faults::Seeded>>,
+    faults: Vec<Arc<bucket_cell::faults::Gate>>,
     shared: bool,
 }
 
 impl FastBuckets {
     /// Zone `zone`'s URL, as heads name it.
-    fn url(zone: usize) -> String {
-        format!("memory:///fast-{zone}")
+    fn url(&self, zone: usize) -> String {
+        self.urls[zone].clone()
     }
 
     /// The zone `url` names, if any.
-    fn zone(url: &str) -> Result<usize, String> {
-        let zone = url.strip_prefix("memory:///fast-").and_then(|zone| zone.parse().ok());
-        zone.filter(|&zone| zone < FAST_ZONES).ok_or_else(|| format!("no fast bucket {url:?}"))
+    fn zone(&self, url: &str) -> Result<usize, String> {
+        self.urls.iter().position(|of| of == url).ok_or_else(|| format!("no fast bucket {url:?}"))
     }
 
     /// Host `host`'s fast WAL: its zone's bucket, every zone's open to it, and its large-write
@@ -496,7 +498,7 @@ impl FastBuckets {
         let zone = (usize::from(host) - 1) % FAST_ZONES;
         let opener: Arc<dyn local_cell::fast_wal::FastWalOpener> = self.clone();
         let mut config = local_cell::fast_wal::FastWalConfig::new(
-            Self::url(zone),
+            self.url(zone),
             self.zones[zone].clone(),
             opener,
         );
@@ -514,14 +516,14 @@ impl FastBuckets {
         self.zones
             .iter()
             .enumerate()
-            .map(|(zone, bucket)| (Self::url(zone), bucket.clone()))
+            .map(|(zone, bucket)| (self.url(zone), bucket.clone()))
             .collect()
     }
 }
 
 impl local_cell::fast_wal::FastWalOpener for FastBuckets {
     fn is_allowed(&self, url: &str) -> Result<(), String> {
-        Self::zone(url).map(drop)
+        self.zone(url).map(drop)
     }
 
     fn open(
@@ -529,7 +531,7 @@ impl local_cell::fast_wal::FastWalOpener for FastBuckets {
         url: &str,
     ) -> futures::future::BoxFuture<'static, Result<Arc<bucket_cell::any_bucket::AnyBucket>, String>>
     {
-        let opened = Self::zone(url).map(|zone| self.zones[zone].clone());
+        let opened = self.zone(url).map(|zone| self.zones[zone].clone());
         Box::pin(async move { opened })
     }
 }
@@ -547,6 +549,7 @@ fn fast_buckets_per_cell() -> Arc<FastBuckets> {
 
 fn fast_buckets_mode(shared: bool) -> Arc<FastBuckets> {
     let (mut zones, mut faults) = (Vec::new(), Vec::new());
+    let urls = (0..FAST_ZONES).map(|zone| format!("memory:///fast-{zone}")).collect();
     for _ in 0..FAST_ZONES {
         let objects = Arc::new(object_store::memory::InMemory::new());
         let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), ODDS);
@@ -557,9 +560,92 @@ fn fast_buckets_mode(shared: bool) -> Arc<FastBuckets> {
         // taker's `Fence` and not one more (board 14565).
         let bucket = ObjectBucket::new(Arc::new(backend), "").with_max_parts(FAST_APPENDS + 2);
         zones.push(Arc::new(bucket_cell::any_bucket::AnyBucket::new(Arc::new(bucket))));
-        faults.push(seeded);
+        faults.push(seeded.gate());
     }
-    Arc::new(FastBuckets { zones, faults, shared })
+    Arc::new(FastBuckets { urls, zones, faults, shared })
+}
+
+/// cladefs: where the simulated GCS serves (doc-34, board 16533): a node of its own.
+const GCS_ADDRESS: &str = "10.0.0.102:443";
+
+/// cladefs: the harness's node in a world of GCS buckets ([`attrition`]): the test's own calls of
+/// them go over the network as its hosts' do, from a node with an address (the main one has none),
+/// which no partition cuts.
+const HARNESS_IP: &str = "10.0.0.103";
+
+/// cladefs: what a world of GCS buckets is made of ([`gcs_world`]).
+struct GcsWorld {
+    bucket: Arc<RoutedBucket>,
+    faults: Arc<bucket_cell::faults::Gate>,
+    fast: Arc<FastBuckets>,
+    /// The simulated GCS's node.
+    node: madsim::task::NodeId,
+}
+
+/// cladefs: [`world`], its buckets Cloud Storage's (doc-34, board 16533): the simulated GCS a node
+/// of its own, never killed, as a cloud is no host's, serving the cold bucket `cells`, of `layout`,
+/// and each zone's fast WAL bucket `fast-N`, zonal; each bucket's calls ordered and failed as the
+/// seed says by a gate of its own, as [`world`]'s bucket's are. Hosts and harness alike reach them
+/// by their `gs://` URLs through the production gRPC client, over the simulated network: from the
+/// node each call is made on, cut off as it is.
+fn gcs_world(layout: bucket_cell::gcs_server::Layout, shared: bool) -> GcsWorld {
+    use bucket_cell::gcs_server::{GcsServer, Layout};
+    // Once a process: a determinism check runs the test twice in it.
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
+    drop(bucket_cell::buggify::violations());
+    let fast_names: Vec<String> = (0..FAST_ZONES).map(|zone| format!("fast-{zone}")).collect();
+    let mut buckets = vec![("cells", layout)];
+    buckets.extend(fast_names.iter().map(|name| (name.as_str(), Layout::Zonal)));
+    let server = Arc::new(GcsServer::new(&buckets));
+    let address: SocketAddr = GCS_ADDRESS.parse().unwrap();
+    server.at(address);
+    let serving = server.clone();
+    let node = madsim::runtime::Handle::current()
+        .create_node()
+        .name("gcs")
+        .ip(address.ip())
+        .init(move || serving.serving())
+        .build();
+    let gate = |name: &str| {
+        let gate = Arc::new(bucket_cell::faults::Gate::new(madsim::rand::random(), ODDS));
+        madsim::task::spawn(gate.clone().schedule(SCHEDULED_EVERY));
+        server.gate(name, gate.clone());
+        gate
+    };
+    let faults = gate("cells");
+    let bucket = Arc::new(server.reached("cells", "").unrouted());
+    let (mut zones, mut fast_faults) = (Vec::new(), Vec::new());
+    for name in &fast_names {
+        fast_faults.push(gate(name));
+        let reached = Arc::new(server.reached(name, ""));
+        zones.push(Arc::new(bucket_cell::any_bucket::AnyBucket::new(reached)));
+    }
+    let urls = fast_names.iter().map(|name| format!("gs://{name}")).collect();
+    let fast = Arc::new(FastBuckets { urls, zones, faults: fast_faults, shared });
+    GcsWorld { bucket, faults, fast, node: node.id() }
+}
+
+/// cladefs: cuts `host` off the simulated GCS's node, `cloud`, a while, both ways, as the seed
+/// says: its buckets out of reach to it alone (doc-34). The heal mends it if aborted first.
+fn cut_from(
+    host: madsim::task::NodeId,
+    cloud: madsim::task::NodeId,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+) -> madsim::task::JoinHandle<()> {
+    use madsim::rand::Rng as _;
+    madsim::task::spawn(async move {
+        let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
+        madsim::time::sleep(after).await;
+        cut.store(true, std::sync::atomic::Ordering::Relaxed);
+        let sim = madsim::net::NetSim::current();
+        sim.clog_link(host, cloud);
+        sim.clog_link(cloud, host);
+        let mended = Duration::from_millis(madsim::rand::thread_rng().gen_range(100..5000));
+        madsim::time::sleep(mended).await;
+        sim.unclog_link(host, cloud);
+        sim.unclog_link(cloud, host);
+    })
 }
 
 /// Hosts 1 to `count`, booted, their cell directories under [`ROOTS`]' `hostN`, their cells in
@@ -1021,6 +1107,100 @@ async fn uploaded_commits_survive_attrition() {
 /// killed losing their disks at times, other hosts (of either zone) taking the cell, fencing and
 /// recovering the fast WAL its head names. Every block a writer was told durable, by the fast WAL
 /// before its upload, reads back once the buckets heal.
+/// cladefs: doc-34, board 16533: the fast WAL profile, its buckets Cloud Storage's, over the
+/// simulated network: the cold bucket regional, each zone's fast bucket zonal, every request of
+/// them a gRPC call of the production client to the simulated GCS, its hosts cut off it at times.
+#[madsim::test]
+async fn gcs_buckets_keep_what_was_told_over_the_network() {
+    survives(Profile::GCS).await;
+}
+
+/// cladefs: doc-34, board 16533: as [`gcs_buckets_keep_what_was_told_over_the_network`], the cold
+/// bucket zonal too: its every object appendable, its reads and heads `BidiReadObject`s.
+#[madsim::test]
+async fn zonal_gcs_buckets_keep_what_was_told() {
+    survives(Profile::GCS_ZONAL).await;
+}
+
+/// cladefs: doc-34, board 16533: the simulated GCS's buckets, regional and zonal, through the
+/// production client over the simulated network, faults and all, by calls of the harness's alone:
+/// creates, reads, updates, listings, appends and deletes, many at once, every answer as the
+/// bucket's semantics say, and a seed's run its seed's alone (the determinism check).
+#[madsim::test]
+async fn regional_gcs_bucket_calls_answer_over_the_network() {
+    gcs_bucket_calls(bucket_cell::gcs_server::Layout::Regional).await;
+}
+
+/// cladefs: as [`regional_gcs_bucket_calls_answer_over_the_network`], of a zonal bucket.
+#[madsim::test]
+async fn zonal_gcs_bucket_calls_answer_over_the_network() {
+    gcs_bucket_calls(bucket_cell::gcs_server::Layout::Zonal).await;
+}
+
+/// cladefs: the calls of [`regional_gcs_bucket_calls_answer_over_the_network`], to a world of
+/// GCS buckets whose cold bucket has `layout`.
+async fn gcs_bucket_calls(layout: bucket_cell::gcs_server::Layout) {
+    use bucket_cell::bucket::{Bucket as _, PutMode};
+    {
+        let harness = madsim::runtime::Handle::current()
+            .create_node()
+            .name(format!("harness {layout:?}"))
+            .ip(HARNESS_IP.parse().unwrap())
+            .build();
+        let called = harness.spawn(async move {
+            let world = gcs_world(layout, true);
+            let bucket = world.bucket.clone();
+            let keys: Vec<String> = (0..12).map(|n| format!("cells/{n:02}/object")).collect();
+            let created = futures::future::join_all(keys.iter().map(|key| {
+                let bucket = bucket.clone();
+                async move {
+                    loop {
+                        match bucket.put(key, key.as_bytes().to_vec().into(), PutMode::Create).await
+                        {
+                            Ok(version) => break Some(version),
+                            Err(bucket_cell::bucket::Error::AlreadyExists) => break None,
+                            Err(_) => madsim::time::sleep(Duration::from_millis(50)).await,
+                        }
+                    }
+                }
+            }))
+            .await;
+            for (key, version) in keys.iter().zip(created) {
+                let read = loop {
+                    match bucket.get(key).await {
+                        Ok(object) => break object,
+                        Err(_) => madsim::time::sleep(Duration::from_millis(50)).await,
+                    }
+                };
+                assert_eq!(read.bytes, key.as_bytes(), "{key}");
+                if let Some(version) = version {
+                    assert_eq!(read.meta.version, version, "{key}");
+                }
+            }
+            // A writer's appends to a fast WAL bucket, healed (Odds::NONE): each at the end of the
+            // one before, every one acknowledged with its end, read back as written.
+            world.fast.faults[0].set(bucket_cell::faults::Odds::NONE);
+            let fast = world.fast.zones[0].clone();
+            for key in ["wal/0", "wal/1"] {
+                let mut end = 0u64;
+                for n in 0..3u8 {
+                    let bytes = bucket_cell::Bytes::from(vec![n; 100]);
+                    end = bucket_cell::bucket::Bucket::append(&*fast, key, end, bytes)
+                        .await
+                        .unwrap_or_else(|error| panic!("{layout:?} {key}: append {n}: {error:?}"));
+                    assert_eq!(end, u64::from(n + 1) * 100, "{layout:?} {key}");
+                }
+                let read = fast.get(key).await.unwrap();
+                let written: Vec<u8> = (0..3u8).flat_map(|n| vec![n; 100]).collect();
+                assert_eq!(read.bytes, written, "{layout:?} {key}");
+                let refused = bucket_cell::bucket::Bucket::append(&*fast, key, 100, vec![9].into());
+                assert_eq!(refused.await, Err(bucket_cell::bucket::Error::Precondition), "{key}");
+            }
+        });
+        called.await.unwrap();
+    }
+}
+
 #[madsim::test]
 async fn fast_wal_commits_survive_attrition_and_lost_disks() {
     survives(Profile::FAST_WAL).await;
@@ -1316,6 +1496,8 @@ fn search_named_rule() {
         "collected" => Profile::COLLECTED,
         "bases" => Profile::BASES,
         "fast_wal" => Profile::FAST_WAL,
+        "gcs" => Profile::GCS,
+        "gcs_zonal" => Profile::GCS_ZONAL,
         "zombies" => workloads::zombies::ZOMBIES,
         "recreated" => workloads::zombies::RECREATED,
         "fast_zombies" => workloads::zombies::FAST_ZOMBIES,
@@ -1406,6 +1588,9 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// cladefs: whether its buckets are Cloud Storage's, the cold bucket of this layout, the fast
+    /// WAL's zonal, over the simulated network ([`gcs_world`], doc-34).
+    gcs: Option<bucket_cell::gcs_server::Layout>,
 }
 
 impl Profile {
@@ -1430,11 +1615,21 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        gcs: None,
     };
 
     /// cladefs: a fast WAL cell (doc-29, board 14495), its hosts killed losing their disks at times:
     /// every block told durable, by the fast WAL before it was uploaded, survives losing its host.
     const FAST_WAL: Self = Self { fast_wal: true, lose: true, ..Self::PLAIN };
+
+    /// cladefs: the fast WAL profile, its buckets Cloud Storage's (doc-34): the cold bucket
+    /// regional, the zones' fast WAL buckets zonal.
+    const GCS: Self =
+        Self { gcs: Some(bucket_cell::gcs_server::Layout::Regional), ..Self::FAST_WAL };
+
+    /// cladefs: [`Profile::GCS`], its cold bucket zonal too.
+    const GCS_ZONAL: Self =
+        Self { gcs: Some(bucket_cell::gcs_server::Layout::Zonal), ..Self::FAST_WAL };
 
     /// What the collector's rules need: frees leaving objects sparse, which writers relocate out
     /// of, versions it keeps, and passes meanwhile and at the end.
@@ -1478,6 +1673,9 @@ impl Profile {
             stale: rng.gen_bool(0.3),
             forks: rng.gen_bool(0.3),
             collector_dies: rng.gen_bool(0.3),
+            // Not drawn until boards 16546 (appends and creates that land in part) and 16572
+            // (its runs not their seeds' alone) are fixed: the GCS profiles' tests run it meanwhile.
+            gcs: None,
         };
         eprintln!("swarm: {profile:?}");
         profile
@@ -1804,14 +2002,40 @@ impl Drop for Ended {
 /// The attrition profile, as [`uploaded_commits_survive_attrition`] says, as `profile` says: what
 /// was lost, if anything.
 async fn attrition(profile: Profile) -> Result<(), String> {
+    // cladefs: a world of GCS buckets has its harness call them over the network as its hosts
+    // do: from a node of its own, with an address, the main node having none (doc-34).
+    if profile.gcs.is_some() {
+        let harness = madsim::runtime::Handle::current()
+            .create_node()
+            .name("harness")
+            .ip(HARNESS_IP.parse().unwrap())
+            .build();
+        return harness.spawn(attrition_of(profile)).await.unwrap();
+    }
+    attrition_of(profile).await
+}
+
+/// [`attrition`], on the node it runs on.
+async fn attrition_of(profile: Profile) -> Result<(), String> {
     use madsim::rand::Rng as _;
     const ROUNDS: u64 = 5;
     const WRITES: u64 = 6;
     let Profile { kept, net, loss, versions, disk, peers, drains, frees, bases, .. } = profile;
-    let (bucket, faults) = world();
-    let fast = profile
-        .fast_wal
-        .then(|| if profile.fast_wal_per_cell { fast_buckets_per_cell() } else { fast_buckets() });
+    let (bucket, faults, gcs) = match profile.gcs {
+        Some(layout) => {
+            let world = gcs_world(layout, !profile.fast_wal_per_cell);
+            (world.bucket.clone(), world.faults.clone(), Some(world))
+        }
+        None => {
+            let (bucket, faults) = world();
+            (bucket, faults, None)
+        }
+    };
+    let fast = profile.fast_wal.then(|| match &gcs {
+        Some(world) => world.fast.clone(),
+        None if profile.fast_wal_per_cell => fast_buckets_per_cell(),
+        None => fast_buckets(),
+    });
     let (nodes, _roots) = hosts_keeping(3, &bucket, kept, fast.clone());
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
@@ -1862,7 +2086,13 @@ async fn attrition(profile: Profile) -> Result<(), String> {
             config.send_latency = Duration::from_millis(1)..Duration::from_millis(most);
         });
     }
-    let reachable: Vec<_> = nodes.iter().map(|node| node.id()).chain([manager.id()]).collect();
+    // cladefs: the simulated GCS's node among them, which a shifting partition cuts off too, and
+    // the heal mends (doc-34).
+    let cloud = gcs.as_ref().map(|world| world.node);
+    // cladefs: whether a host was cut off it at all, which alone excuses no write told uploaded.
+    let cut_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reachable: Vec<_> =
+        nodes.iter().map(|node| node.id()).chain([manager.id()]).chain(cloud).collect();
     let mut inherited = Vec::new();
     // cladefs: a fast WAL cell made on the first host through its control API, as its VM manager
     // asks for one, its guests' syncs waiting for the fast WAL (doc-29).
@@ -1883,6 +2113,13 @@ async fn attrition(profile: Profile) -> Result<(), String> {
                 _ => &reachable[..nodes.len()],
             };
             meanwhile.extend(partition(net, hosts));
+        }
+        // cladefs: a host cut off the simulated GCS a while: its buckets out of reach to it alone.
+        if let Some(cloud) = cloud
+            && madsim::rand::thread_rng().gen_bool(0.5)
+        {
+            let host = nodes[madsim::rand::thread_rng().gen_range(0..nodes.len())].id();
+            meanwhile.push(cut_from(host, cloud, cut_off.clone()));
         }
         if profile.pressure && madsim::rand::thread_rng().gen_bool(0.5) {
             meanwhile.push(press(&manager, madsim::rand::thread_rng().gen_range(1..=3)));
@@ -2020,10 +2257,11 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     }
     let uploaded = told.uploaded.lock().unwrap().clone();
     let freed = told.freed.lock().unwrap().clone();
-    // Some write told uploaded, unless the network was cut or lossy: then every take may have
-    // failed, which is no loss.
+    // Some write told uploaded, unless the network was cut or lossy, or a host cut off the
+    // simulated GCS (`cut_from`): then every take may have failed, which is no loss.
     if uploaded.is_empty() {
-        assert!(net != Net::Whole || loss, "no write was told uploaded");
+        let cut = cut_off.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(net != Net::Whole || loss || cut, "no write was told uploaded");
         eprintln!("no write was told uploaded: every round's take or open failed, cut off");
     }
     let sequences: Vec<u64> = uploaded.keys().copied().collect();

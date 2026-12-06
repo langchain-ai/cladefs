@@ -344,7 +344,7 @@ struct World {
     root: PathBuf,
     /// The bucket's objects, as they landed, behind its faults.
     objects: Arc<object_store::memory::InMemory>,
-    faults: Arc<bucket_cell::faults::Seeded>,
+    faults: Arc<bucket_cell::faults::Gate>,
 }
 
 impl World {

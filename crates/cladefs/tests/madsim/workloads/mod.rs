@@ -49,7 +49,7 @@ pub(crate) struct Round<'a> {
     pub nodes: &'a [madsim::runtime::NodeHandle],
     pub bucket: &'a Arc<RoutedBucket>,
     /// The cold bucket's faults, which a family may set a while (restoring `crate::ODDS`).
-    pub faults: &'a Arc<bucket_cell::faults::Seeded>,
+    pub faults: &'a Arc<bucket_cell::faults::Gate>,
     /// The zones' fast WAL buckets, of a run with fast WAL cells.
     pub fast: Option<&'a Arc<crate::FastBuckets>>,
     /// The cell the writers write.
