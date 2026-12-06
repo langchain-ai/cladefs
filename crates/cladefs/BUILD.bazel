@@ -297,6 +297,7 @@ _INTEGRATION_TESTS = {
     "disk": {"linux": True, "common": True, "bins": [], "data": []},
     "disk_full": {"linux": True, "common": True, "bins": [], "data": []},
     "drain": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
+    "fork_profile": {"linux": True, "common": True, "bins": [], "data": []},
     "governor": {"linux": True, "common": False, "bins": [], "data": []},
     "grants": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
     "handover": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
