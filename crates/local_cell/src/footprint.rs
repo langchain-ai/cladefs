@@ -206,8 +206,13 @@ impl Footprint {
     }
 
     /// Has `change` count in every tally it counts in, as [`Footprint::counting`] says, holding
-    /// `charging`; then its reserve, as its rule says of what it counts now.
+    /// `charging`; then its reserve, as its rule says of what it counts now. Ignored once
+    /// [`Footprint::forget`] has retired this footprint so an open [`crate::MeteredFile`] that
+    /// outlived its directory cannot recharge disk tallies after removal (review 678 #4267).
     fn counted(&self, charging: &Charging, change: impl Fn(&Tally)) {
+        if charging.forgotten {
+            return;
+        }
         let each = |change: &dyn Fn(&Tally)| {
             change(&self.tally);
             if let Some(allotment) = &charging.allotment {
@@ -523,10 +528,10 @@ impl Footprint {
         // the allotment and global total before detaching `charging.allotment`, so a Pledge
         // outliving `forget()` can never permanently leak tenant or global quota (board 15063).
         let mut charging = self.charging.lock().unwrap();
-        charging.forgotten = true;
         charging.unflushed = 0;
         charging.checkpoint = 0;
         self.counted(&charging, |_| {});
+        charging.forgotten = true;
         if let Some(allotment) = charging.allotment.take() {
             let pledged = self.tally.pledged();
             if pledged > 0 {
@@ -1458,6 +1463,49 @@ pub(crate) fn of_host_on(
     Ok(footprint)
 }
 
+/// The directory at `path`'s device and inode, without following a final symlink: returns
+/// `Ok(None)` if `path` does not exist or is not an actual directory (e.g., a symlink pointing to
+/// another cell; review 678 #4265).
+fn non_symlink_dir_id(path: &Path) -> io::Result<Option<DirId>> {
+    use host_fs::MetadataExt as _;
+    match host_fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Captures `(id, old_fp)` for `path` before removal so post-unlink cleanup only removes and
+/// forgets the exact `Arc<Footprint>` that belonged to `path` — never a symlink target (#4265)
+/// and never a brand-new cell that reused `(dev, ino)` between unlink and acquiring `ledger`
+/// (#4264).
+fn prior_footprint_on(
+    host: &crate::Host,
+    path: &Path,
+) -> io::Result<Option<(DirId, Arc<Footprint>)>> {
+    let Some(id) = non_symlink_dir_id(path)? else {
+        return Ok(None);
+    };
+    let ledger = host.footprints.ledger.lock().unwrap();
+    Ok(ledger.as_ref().and_then(|map| map.get(&id).cloned()).map(|fp| (id, fp)))
+}
+
+/// Removes `(id, old_fp)` from `host`'s ledger only if `old_fp` is still the entry at `id`, and
+/// forgets `old_fp` (idempotent if already replaced on inode reuse; review 678 #4264).
+fn forget_prior_on(host: &crate::Host, prior: Option<(DirId, Arc<Footprint>)>) {
+    let Some((id, old_fp)) = prior else {
+        return;
+    };
+    let mut ledger = host.footprints.ledger.lock().unwrap();
+    if let Some(map) = ledger.as_mut()
+        && map.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &old_fp))
+    {
+        map.remove(&id);
+    }
+    old_fp.forget();
+}
+
 /// [`removing_on`] for `io::Result`-returning directory removals (such as
 /// [`crate::remove_dir_all_on`], board 16199).
 pub(crate) fn removing_io_on<T>(
@@ -1465,43 +1513,28 @@ pub(crate) fn removing_io_on<T>(
     path: &Path,
     forgotten: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    let id = match dir_id(path) {
-        Ok(id) => Some(id),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
+    let prior = prior_footprint_on(host, path)?;
     let removed = forgotten();
     if removed.is_ok() {
-        let mut ledger = host.footprints.ledger.lock().unwrap();
-        let footprint = id.and_then(|id| ledger.as_mut().and_then(|ledger| ledger.remove(&id)));
-        if let Some(footprint) = footprint {
-            footprint.forget();
-        }
+        forget_prior_on(host, prior);
     }
     removed
 }
 
 /// Forgets the footprint of the cell whose directory is at `path` on `host`, if it was counted:
 /// removed. `forgotten` runs between, the cell directory removed by it if it is `Ok`. A directory
-/// that is not there was counted by none; one whose identity can't be read fails it, never left
-/// counted for good.
+/// that is not there (or is a symlink) was counted by none; one whose identity can't be read fails
+/// it, never left counted for good.
 pub(crate) fn removing_on<T>(
     host: &crate::Host,
     path: &Path,
     forgotten: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let id = match dir_id(path) {
-        Ok(id) => Some(id),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(anyhow::Error::new(err).context(format!("{}", path.display()))),
-    };
+    let prior = prior_footprint_on(host, path)
+        .map_err(|err| anyhow::Error::new(err).context(format!("{}", path.display())))?;
     let removed = forgotten();
     if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {
-        let mut ledger = host.footprints.ledger.lock().unwrap();
-        let footprint = id.and_then(|id| ledger.as_mut().and_then(|ledger| ledger.remove(&id)));
-        if let Some(footprint) = footprint {
-            footprint.forget();
-        }
+        forget_prior_on(host, prior);
     }
     removed
 }
@@ -2341,5 +2374,95 @@ mod tests {
         assert_eq!(new_dir.footprint().bytes(), GRANULE);
         assert_eq!(allot_b.bytes(), GRANULE);
         assert_eq!(allot_a.bytes(), 0);
+
+        // 3. Review 678 #4264: if a removed directory's `(dev, ino)` is reused by a new cell
+        //    between `rmdir` and ledger cleanup inside `removing_io_on`, cleanup must NOT forget
+        //    the new cell's footprint.
+        let race_old = tenant_a.join(".staging-race-old");
+        let race_new = tenant_b.join("cell-race-new");
+        host_fs::create_dir_all(&race_old).unwrap();
+        host_fs::create_dir_all(&race_new).unwrap();
+        let old_id = dir_id(&race_old).unwrap();
+        {
+            let d = HostDir::new_on(&host, &race_old).unwrap();
+            let f = d.create("old", false).unwrap();
+            f.write_at(&vec![0x11; GRANULE as usize], 0).unwrap();
+            assert_eq!(allot_a.bytes(), GRANULE);
+        }
+        let new_fp_holder = std::cell::RefCell::new(None);
+        removing_io_on(&host, &race_old, || {
+            host_fs::remove_dir_all(&race_old)?;
+            // Simulate immediate inode reuse at `race_new` before `removing_io_on` acquires
+            // `ledger`: install a fresh `Footprint` for `race_new` under `old_id`.
+            let new_dir_race = HostDir::new_on(&host, &race_new)?;
+            let f = new_dir_race.create("live", false)?;
+            f.write_at(&vec![0x22; 2 * GRANULE as usize], 0)?;
+            let new_fp = new_dir_race.footprint().clone();
+            {
+                let mut ledger = host.footprints.ledger.lock().unwrap();
+                ledger.as_mut().unwrap().insert(old_id, new_fp.clone());
+            }
+            *new_fp_holder.borrow_mut() = Some((new_dir_race, new_fp));
+            Ok(())
+        })
+        .unwrap();
+        let (live_dir, live_fp) = new_fp_holder.into_inner().unwrap();
+        assert_eq!(allot_a.bytes(), 0, "old footprint must be forgotten");
+        assert_eq!(
+            live_fp.bytes(),
+            2 * GRANULE,
+            "new cell reusing old inode must NOT be forgotten by delayed cleanup (#4264)"
+        );
+        assert_eq!(allot_b.bytes(), 3 * GRANULE);
+
+        // 4. Review 678 #4265: removing a staging symlink pointing to a live cell must unlink the
+        //    symlink without discharging the target cell's footprint.
+        #[cfg(all(unix, not(madsim)))]
+        {
+            let link = tenant_a.join(".staging-link");
+            std::os::unix::fs::symlink(&race_new, &link).unwrap();
+            crate::remove_dir_all_on(&host, &link).unwrap();
+            assert!(!link.exists() && link.symlink_metadata().is_err());
+            assert_eq!(
+                live_fp.bytes(),
+                2 * GRANULE,
+                "removing a symlink must not forget its target cell's footprint (#4265)"
+            );
+            assert_eq!(allot_b.bytes(), 3 * GRANULE);
+        }
+        drop(live_dir);
+
+        // 5. Review 678 #4267: a `MeteredFile` kept open after its directory is detached and
+        //    forgotten must NOT recharge the forgotten footprint or disk tally on subsequent grows.
+        let orphan_dir = tenant_a.join(".staging-orphan-file");
+        host_fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_file = {
+            let d = HostDir::new_on(&host, &orphan_dir).unwrap();
+            let f = d.create("orphan", false).unwrap();
+            f.write_at(&vec![0x33; GRANULE as usize], 0).unwrap();
+            assert_eq!(allot_a.bytes(), GRANULE);
+            f
+        };
+        let disk_before_grow = {
+            let d = HostDir::new_on(&host, &cell_new).unwrap();
+            d.footprint().disk().unwrap().cells.bytes()
+        };
+        crate::remove_dir_all_on(&host, &orphan_dir).unwrap();
+        assert_eq!(allot_a.bytes(), 0);
+        let disk_after_forget = {
+            let d = HostDir::new_on(&host, &cell_new).unwrap();
+            d.footprint().disk().unwrap().cells.bytes()
+        };
+        assert_eq!(disk_after_forget, disk_before_grow - GRANULE);
+        orphan_file.write_at(&vec![0x44; 4 * GRANULE as usize], 0).unwrap();
+        assert_eq!(allot_a.bytes(), 0, "forgotten footprint must not recharge allotment (#4267)");
+        let disk_after_grow = {
+            let d = HostDir::new_on(&host, &cell_new).unwrap();
+            d.footprint().disk().unwrap().cells.bytes()
+        };
+        assert_eq!(
+            disk_after_grow, disk_after_forget,
+            "open MeteredFile must not recharge disk tally after footprint is forgotten (#4267)"
+        );
     }
 }

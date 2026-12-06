@@ -583,6 +583,15 @@ impl Refresher {
     }
 }
 
+/// Result of an ordinary bucket range GET (`remote::read`): separates verified payload bytes (safe
+/// to return to byte readers) from whether `confirm_remote_if_current` confirmed the coordinate as
+/// a current durable bucket location (required by `FindMissingBlobs` and action-output verification;
+/// review 678 #4263).
+pub(crate) struct ReadOutcome {
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) confirmed: bool,
+}
+
 /// The blob `digest` from the bucket at `remote`, checked: none if it isn't there (its pack gone,
 /// or shorter than its range: review 509 finding 3223), or isn't the blob (counted as corrupt, and
 /// said), that place then forgotten (review 501 finding 3162); the place noted as the bucket's own
@@ -593,13 +602,16 @@ pub(crate) async fn read(
     cas: &Cas,
     digest: &Digest,
     remote: &Remote,
-) -> Result<Option<Arc<[u8]>>, String> {
+) -> Result<Option<ReadOutcome>, String> {
     let stored = remote.stored;
     if stored.raw_len != digest.size {
         return Ok(None);
     }
     if stored.len == 0 {
-        return Ok(stored.unpack(&digest.sha, &[]).ok().map(Arc::from));
+        return Ok(stored
+            .unpack(&digest.sha, &[])
+            .ok()
+            .map(|bytes| ReadOutcome { bytes: Arc::from(bytes), confirmed: true }));
     }
     let Some(end) = stored.offset.checked_add(stored.len) else { return Ok(None) };
     // Capture the CAS quarantine/replacement/retirement epoch BEFORE issuing the bucket read so
@@ -665,8 +677,8 @@ pub(crate) async fn read(
         Ok(blob) => {
             bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
-            let _ = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
-            Ok(Some(blob.into()))
+            let confirmed = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
+            Ok(Some(ReadOutcome { bytes: blob.into(), confirmed }))
         }
         Err(err) => {
             bucket_cell::buggify::probe("cas_corrupt_detected");

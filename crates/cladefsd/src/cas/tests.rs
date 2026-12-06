@@ -7326,6 +7326,79 @@ async fn ordinary_bucket_reads_are_generation_fenced() {
         node.cas.find_missing(&[digest(&blob2)], false).await.unwrap(),
         vec![digest(&blob2)],
     );
+
+    // 4. Review 678 #4261: `confirm_reconciled_pack_if_current` must advance the pack's fence
+    //    epoch on its matching-table branch too so a delayed 404 from before reconciliation cannot
+    //    undo it.
+    let key3: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004261.pack"));
+    let blob3 = noise(0x4261, 256);
+    let rec3 = format::Record::of(format::sha256(&blob3), &blob3, 0);
+    let remote3 = Remote { key: Arc::clone(&key3), stored: rec3.stored_at(0) };
+    let table3 = Table { entries: vec![(rec3.sha, rec3.stored_at(0))] };
+    let gen_before_confirm = node.cas.quarantine_gen();
+    assert!(node.cas.confirm_reconciled_pack_if_current(&key3, &table3, gen_before_confirm));
+    assert!(
+        !node.cas.retire_pack_and_coord_if_current(&key3, &rec3.sha, &remote3, gen_before_confirm),
+        "delayed 404 from before confirm_reconciled_pack_if_current must be rejected (#4261)"
+    );
+    assert!(
+        node.cas.find_missing(&[digest(&blob3)], false).await.unwrap().is_empty(),
+        "reconciled blob3 must stay indexed after stale 404 is rejected"
+    );
+
+    // 5. Review 678 #4262: parallel 404s on unrelated packs sharing the same `seen_gen` must BOTH
+    //    succeed rather than invalidating each other via a daemon-wide counter.
+    let key_u1: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004262a.pack"));
+    let key_u2: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004262b.pack"));
+    let blob_u1 = noise(0x4262, 256);
+    let blob_u2 = noise(0x4263, 256);
+    let rec_u1 = format::Record::of(format::sha256(&blob_u1), &blob_u1, 0);
+    let rec_u2 = format::Record::of(format::sha256(&blob_u2), &blob_u2, 0);
+    let remote_u1 = Remote { key: Arc::clone(&key_u1), stored: rec_u1.stored_at(0) };
+    let remote_u2 = Remote { key: Arc::clone(&key_u2), stored: rec_u2.stored_at(0) };
+    node.cas.learn_remote(rec_u1.sha, remote_u1.clone());
+    node.cas.learn_remote(rec_u2.sha, remote_u2.clone());
+    let shared_gen = node.cas.quarantine_gen();
+    assert!(node.cas.retire_pack_and_coord_if_current(
+        &key_u1,
+        &rec_u1.sha,
+        &remote_u1,
+        shared_gen
+    ));
+    assert!(
+        node.cas.retire_pack_and_coord_if_current(&key_u2, &rec_u2.sha, &remote_u2, shared_gen),
+        "unrelated pack retirement must not block a concurrent 404 on another pack (#4262)"
+    );
+    assert_eq!(
+        node.cas.find_missing(&[digest(&blob_u1), digest(&blob_u2)], false).await.unwrap(),
+        vec![digest(&blob_u1), digest(&blob_u2)],
+    );
+
+    // 6. Review 678 #4263: `remote::read` on a whole-pack-retired pack returns verified bytes
+    //    with `confirmed == false` so byte readers succeed while location validators do not treat
+    //    it as a durable location.
+    let key4: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000004263.pack"));
+    let blob4 = noise(0x4264, 256);
+    let rec4 = format::Record::of(format::sha256(&blob4), &blob4, 0);
+    let remote4 = Remote { key: Arc::clone(&key4), stored: rec4.stored_at(0) };
+    let table4 = Table { entries: vec![(rec4.sha, rec4.stored_at(0))] };
+    let mut pack4 = rec4.encode();
+    pack4.extend_from_slice(&table4.encode(pack4.len() as u64));
+    cluster.raw.put(&key4, pack4.into(), PutMode::Overwrite).await.unwrap();
+    node.cas.retire_pack(&key4);
+    let outcome = super::remote::read(&node.cas, &digest(&blob4), &remote4)
+        .await
+        .unwrap()
+        .expect("verified bytes must still be returned to byte readers");
+    assert_eq!(&*outcome.bytes, &blob4[..]);
+    assert!(
+        !outcome.confirmed,
+        "remote::read on a retired pack must report confirmed == false (#4263)"
+    );
 }
 
 /// Review 595 #3761: upgrading a formatted bucket whose `.origin` marker used the legacy endpoint

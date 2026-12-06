@@ -716,11 +716,20 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
     }
 
     fn insert(&mut self, key: K, value: V) {
+        self.insert_with_evicted(key, value, |_, _| {});
+    }
+
+    fn insert_with_evicted(&mut self, key: K, value: V, mut on_evict: impl FnMut(&K, V)) {
         self.weight = self.weight.saturating_add((self.weigh)(&value));
         if let Some(old) = self.map.insert(key, value) {
             self.weight = self.weight.saturating_sub((self.weigh)(&old));
         }
-        self.evict_to(self.most);
+        while self.weight > self.most {
+            let Some((ev_key, ev_val)) = self.map.pop_oldest() else { break };
+            self.weight = self.weight.saturating_sub((self.weigh)(&ev_val));
+            self.evictions = self.evictions.saturating_add(1);
+            on_evict(&ev_key, ev_val);
+        }
     }
 
     fn remove(&mut self, key: &K) -> Option<V> {
@@ -924,10 +933,41 @@ impl ReplacedPacks {
 /// intact copy (review 562 #3608).
 const MAX_EVICTED_RETRIES: usize = 4;
 
-#[derive(Default)]
 struct ConflictQuarantine {
     next_gen: u64,
     keys: HashMap<Arc<str>, u64>,
+    /// Bounded per-pack last-mutated generation so unrelated pack retirements/reconciliations
+    /// never spuriously reject each other (review 678 #4262), with `evicted_gen` as a monotonic
+    /// conservative floor whenever more than `RETIRED_LIMIT` distinct packs mutate.
+    pack_gens: Bounded<Arc<str>, u64>,
+    evicted_gen: u64,
+}
+
+impl Default for ConflictQuarantine {
+    fn default() -> Self {
+        Self {
+            next_gen: 0,
+            keys: HashMap::new(),
+            pack_gens: Bounded::new(RETIRED_LIMIT, |_| 1),
+            evicted_gen: 0,
+        }
+    }
+}
+
+impl ConflictQuarantine {
+    fn pack_gen(&self, pack_key: &str) -> u64 {
+        self.pack_gens.peek(&Arc::<str>::from(pack_key)).copied().unwrap_or(self.evicted_gen)
+    }
+
+    fn bump_pack(&mut self, pack_key: &Arc<str>) -> u64 {
+        self.next_gen = self.next_gen.saturating_add(1);
+        let epoch = self.next_gen;
+        let evicted_gen = &mut self.evicted_gen;
+        self.pack_gens.insert_with_evicted(Arc::clone(pack_key), epoch, |_, old_gen| {
+            *evicted_gen = (*evicted_gen).max(old_gen);
+        });
+        epoch
+    }
 }
 
 /// The daemon's CAS. See the module docs.
@@ -1549,7 +1589,9 @@ impl Cas {
             let mut replaced = self.replaced_packs.lock().unwrap();
             let mut pending = self.pending_reconcile_packs.lock().unwrap();
             let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            if quarantined.keys.contains_key(pack_key.as_ref()) || quarantined.next_gen > seen_gen {
+            if quarantined.keys.contains_key(pack_key.as_ref())
+                || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+            {
                 return false;
             }
             let was_retired_pack = retired_packs.peek(pack_key).is_some();
@@ -1577,9 +1619,15 @@ impl Cas {
                     &mut index,
                     &mut retired,
                 );
+                // Advance this pack's fence epoch so delayed 404/corrupt GETs from before this
+                // live reconciliation cannot retire the restored pack (review 678 #4261).
+                quarantined.bump_pack(pack_key);
                 true
             } else {
                 pending.remove(pack_key.as_ref());
+                // Advance this pack's fence epoch under the locks so delayed 404/corrupt GETs
+                // cannot undo this verified confirmation (review 678 #4261).
+                quarantined.bump_pack(pack_key);
                 discovered.reserve(table.entries.len());
                 for &(sha, stored) in &table.entries {
                     let remote = Remote { key: Arc::clone(pack_key), stored };
@@ -1660,7 +1708,7 @@ impl Cas {
         let mut replaced_packs = self.replaced_packs.lock().unwrap();
         let mut pending = self.pending_reconcile_packs.lock().unwrap();
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.next_gen > seen_gen
+        if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
             || quarantined.keys.get(pack_key.as_ref()).is_some_and(|&q_gen| q_gen > seen_gen)
         {
             return false;
@@ -1669,7 +1717,7 @@ impl Cas {
         replaced_packs.remove(pack_key);
         pending.remove(pack_key.as_ref());
         quarantined.keys.remove(pack_key.as_ref());
-        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        quarantined.bump_pack(pack_key);
         self.uploads.retire_pack(pack_key);
         true
     }
@@ -1689,8 +1737,7 @@ impl Cas {
         let q_gen = {
             let mut pending = self.pending_reconcile_packs.lock().unwrap();
             let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            quarantined.next_gen = quarantined.next_gen.saturating_add(1);
-            let q_gen = quarantined.next_gen;
+            let q_gen = quarantined.bump_pack(pack_key);
             pending.insert(Arc::clone(pack_key));
             quarantined.keys.insert(Arc::clone(pack_key), q_gen);
             q_gen
@@ -1764,7 +1811,7 @@ impl Cas {
             let mut pending = self.pending_reconcile_packs.lock().unwrap();
             let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
             if live_pack_verified {
-                if quarantined.next_gen > seen_gen
+                if quarantined.pack_gen(pack_key.as_ref()) > seen_gen
                     || quarantined
                         .keys
                         .get(pack_key.as_ref())
@@ -1832,7 +1879,7 @@ impl Cas {
             quarantined.keys.remove(pack_key.as_ref());
         }
         pending.remove(pack_key.as_ref());
-        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        quarantined.bump_pack(pack_key);
         let stale_shas: Vec<Sha> = index
             .map
             .iter_lru()
@@ -2098,7 +2145,7 @@ impl Cas {
             let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
             let quarantined = self.conflict_quarantined_packs.lock().unwrap();
             if quarantined.keys.contains_key(remote.key.as_ref())
-                || quarantined.next_gen > seen_gen
+                || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
                 || retired_packs.peek(&remote.key).is_some()
                 || replaced.rejects(sha, &remote)
                 || pending_reconcile.contains(&remote.key)
@@ -2145,7 +2192,9 @@ impl Cas {
         let mut replaced_packs = self.replaced_packs.lock().unwrap();
         let mut pending = self.pending_reconcile_packs.lock().unwrap();
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.keys.contains_key(pack_key.as_ref()) || quarantined.next_gen > seen_gen {
+        if quarantined.keys.contains_key(pack_key.as_ref())
+            || quarantined.pack_gen(pack_key.as_ref()) > seen_gen
+        {
             return false;
         }
         if let Some(entry) = index.map.peek_mut(sha) {
@@ -2161,7 +2210,7 @@ impl Cas {
         retired_packs.insert(Arc::clone(pack_key), ());
         replaced_packs.remove(pack_key);
         pending.remove(pack_key.as_ref());
-        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        quarantined.bump_pack(pack_key);
         self.uploads.retire_pack(pack_key);
         self.uploads.retire(sha, remote);
         true
@@ -2169,13 +2218,15 @@ impl Cas {
 
     /// Generation-checked per-coordinate payload retirement for ordinary bucket range GET 416 /
     /// corruption failures (board 16259, review 652 #4081): refuses to mark a coordinate corrupt
-    /// if `remote.key` is quarantined or superseded after `seen_gen`, and advances `next_gen` on
-    /// commit so delayed earlier GETs cannot resurrect the retired coordinate.
+    /// if `remote.key` is quarantined or superseded after `seen_gen`, and advances this pack's
+    /// epoch on commit so delayed earlier GETs cannot resurrect the retired coordinate.
     pub(crate) fn retire_if_current(&self, sha: &Sha, remote: &Remote, seen_gen: u64) -> bool {
         let mut index = self.index.lock().unwrap();
         let mut retired = self.retired.lock().unwrap();
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if quarantined.keys.contains_key(remote.key.as_ref()) || quarantined.next_gen > seen_gen {
+        if quarantined.keys.contains_key(remote.key.as_ref())
+            || quarantined.pack_gen(remote.key.as_ref()) > seen_gen
+        {
             return false;
         }
         if let Some(entry) = index.map.peek_mut(sha) {
@@ -2188,7 +2239,7 @@ impl Cas {
             entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
         }
         retired.insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
-        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        quarantined.bump_pack(&remote.key);
         self.uploads.retire(sha, remote);
         true
     }
@@ -2210,7 +2261,7 @@ impl Cas {
         }
         self.retired.lock().unwrap().insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
         let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        quarantined.next_gen = quarantined.next_gen.saturating_add(1);
+        quarantined.bump_pack(&remote.key);
         // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
         // waiting / in-flight action admissions happen atomically under strict
         // `index` -> `retired` -> `conflict_quarantined_packs` -> `progress` lock order (review
@@ -3311,7 +3362,9 @@ impl Cas {
         for (at, remote) in reads {
             let digest = wanted[at];
             reading.push(async move {
-                let blob = remote::read(self, &digest, &remote).await;
+                let blob = remote::read(self, &digest, &remote)
+                    .await
+                    .map(|opt| opt.map(|outcome| outcome.bytes));
                 if let Ok(Some(blob)) = &blob {
                     self.cache(&digest, blob);
                 }
@@ -3675,7 +3728,8 @@ impl Cas {
                 let digest = Digest { sha: *sha, size: wanted[ats[0]].size };
                 reading.push(async move {
                     let read = remote::read(self, &digest, &remote).await;
-                    matches!(read, Ok(Some(_))).then_some((digest.sha, remote))
+                    matches!(read, Ok(Some(outcome)) if outcome.confirmed)
+                        .then_some((digest.sha, remote))
                 });
             }
             let read_map: HashMap<Sha, Remote> = futures::stream::iter(reading)
@@ -3786,8 +3840,10 @@ impl Cas {
                         for (digest, remote) in recovered {
                             checks.push(async move {
                                 match remote::read(self, &digest, &remote).await {
-                                    Ok(Some(_)) => Ok(Some((digest, remote))),
-                                    Ok(None) => Ok(None),
+                                    Ok(Some(outcome)) if outcome.confirmed => {
+                                        Ok(Some((digest, remote)))
+                                    }
+                                    Ok(Some(_) | None) => Ok(None),
                                     Err(err) => Err(err),
                                 }
                             });

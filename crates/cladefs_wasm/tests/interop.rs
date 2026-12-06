@@ -1169,4 +1169,50 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         .is_err(),
         "adding any DEK after u32::MAX must be refused"
     );
+
+    // 12. Review 678 #4266: new heads must start their own KEKs and DEKs at 1 and increment
+    //     sequentially (cannot start at `u32::MAX - 1` or skip from 1 to 3).
+    let mut near_max_create = create_max_dek.clone();
+    near_max_create.deks[0].generation = u32::MAX - 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            None,
+            &encode(&near_max_create),
+        )
+        .is_err(),
+        "initial head creation starting DEK at u32::MAX - 1 must be refused"
+    );
+    let mut near_max_kek_create = create_max_dek;
+    near_max_kek_create.keks[0].generation = u32::MAX - 1;
+    near_max_kek_create.deks[0].generation = 1;
+    near_max_kek_create.deks[0].kek = u32::MAX - 1;
+    assert!(
+        validate_head_transition(
+            child_cell,
+            Some(&formats_bytes),
+            None,
+            &encode(&near_max_kek_create),
+        )
+        .is_err(),
+        "initial head creation starting KEK at u32::MAX - 1 must be refused"
+    );
+    let mut gap_create = prev.clone();
+    gap_create.epoch = 0;
+    gap_create.swaps = 0;
+    gap_create.end = 0;
+    gap_create.runs.clear();
+    gap_create.made = Made::Root;
+    gap_create.inherited.clear();
+    gap_create.deks.push(Dek {
+        generation: 3,
+        kek: gap_create.keks[0].generation,
+        wrapped: gap_create.deks[0].wrapped.clone(),
+    });
+    assert!(
+        validate_head_transition(child_cell, Some(&formats_bytes), None, &encode(&gap_create))
+            .is_err(),
+        "initial head creation skipping DEK generation 1 -> 3 must be refused"
+    );
 }
