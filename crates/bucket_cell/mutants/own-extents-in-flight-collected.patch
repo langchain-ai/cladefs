@@ -2,7 +2,7 @@
 # segment naming it may still be acknowledged, of the head's epoch and at or past its end (rule
 # collector_epochs, TASK-407): an acknowledged commit's extent gone (TASK-79.3, TASK-150.1's
 # class), which the check after each step finds, the branch's object missing.
-# Killer: sim::forks_racing_collection
+# Killer: sim::everything
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
 @@ -1666,7 +1666,7 @@ impl<'a> Pass<'a> {

@@ -12,10 +12,12 @@
 //! cell fences the one before it, which deletes nothing more. Once healed, sweeps run until they
 //! do nothing, and nothing is left that no live cell needs, nor gone that one does.
 //!
-//! Not ported, as the madsim world has no way to ask for them: the bucket's clock stepped by a
-//! `tick` (it is madsim's own, which moves as the simulation sleeps), and `relocate`, a writer's
-//! relocation round (doc-27), which cladefsd runs itself at a checkpoint, every 64 segments
-//! (`Options::checkpoint_every`), where a writer's rounds here are a few commits of one block each.
+//! local_cell::sim's `relocate`, a writer's relocation round (doc-27), is cladefsd's own here: its
+//! uploader runs one after each checkpoint, which a BUGGIFY site makes after any segment rather
+//! than every 64 (`Options::checkpoint_every`), and the rounds copy out of what frees left sparse
+//! ([`relocations_needs_a_round_that_relocates`]). Not ported, as the madsim world has no way to
+//! ask for it: the bucket's clock stepped by a `tick` (it is madsim's own, which moves as the
+//! simulation sleeps).
 
 use super::{Healed, Round};
 use crate::{Blocks, Profile, SEARCHED};
@@ -609,3 +611,48 @@ needs!(dying_collectors_needs_abandoning_restores, collector_abandons, COLLECTOR
 // head's, until the taker flushes. Not measured yet (local_cell::sim's search needed zombie
 // creates held to find it).
 needs!(dying_collectors_needs_the_wal_epoch, protect_wal_epoch, COLLECTOR_DIES_FAST_WAL);
+
+/// What a seed's process of [`relocations_needs_a_round_that_relocates`] says on its standard
+/// output before the relocation rounds its writers committed, on a line.
+const RELOCATED: &str = "cladefs-madsim-collector relocated: ";
+
+/// cladefs: board 14568, from local_cell::sim's `relocations_keep_what_recoveries_need`: some seed
+/// of [`COLLECTOR_DIES`] relocates, its writers' rounds (doc-27) copying out of what frees left
+/// sparse while collectors die midway and committing the moves, durably
+/// (`local_cell::relocations_committed`), and keeps what is live, as
+/// [`collectors_killed_midway_keep_what_is_live`] checks; were no seed to relocate, that would
+/// check nothing of relocations and pass. A seed that loses what it was told fails it too, as does
+/// one that runs past its time, every rule on: a run that never ends. Each
+/// seed a process of its own, as the rules' searches' are ([`crate::searched`]), and run once, as
+/// they are (`_needs_`). Its writers commit in bursts, segments of several blocks, which frees
+/// leave sparse (`Told::bursts`); seed 802 is the first that relocates (2026-12-06).
+#[test]
+fn relocations_needs_a_round_that_relocates() {
+    let name = crate::test_path(module_path!(), "relocations_needs_a_round_that_relocates");
+    if let Ok(seed) = std::env::var(crate::SEARCH_SEED) {
+        let seed = seed.parse().expect("a search's seed is a number");
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+        match runtime.block_on(crate::attrition(COLLECTOR_DIES)) {
+            Ok(()) => println!("{RELOCATED}{}", local_cell::relocations_committed()),
+            Err(lost) => println!("{}{lost}", crate::LOST),
+        }
+        return;
+    }
+    let binary = std::env::current_exe().unwrap();
+    for seed in 1..=SEARCHED {
+        let said = crate::searched(&binary, &name, seed, crate::SEARCH_SEED_TIME)
+            .unwrap_or_else(|| panic!("seed {seed} ran past {:?}", crate::SEARCH_SEED_TIME));
+        if let Some((_, lost)) = said.split_once(crate::LOST) {
+            panic!("seed {seed}: {}", lost.lines().next().unwrap_or_default());
+        }
+        let rounds: u64 = said
+            .split_once(RELOCATED)
+            .and_then(|(_, line)| line.lines().next()?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("seed {seed} said nothing of what it relocated: {said}"));
+        if rounds > 0 {
+            eprintln!("seed {seed} committed {rounds} relocation rounds");
+            return;
+        }
+    }
+    panic!("no seed of {SEARCHED} of {COLLECTOR_DIES:?} relocated anything");
+}

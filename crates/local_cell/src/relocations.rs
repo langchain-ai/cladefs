@@ -202,5 +202,9 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
         .try_filter_map(|read| async move { Ok(read) })
         .try_collect::<Vec<_>>()
         .await?;
-    Ok(cell.relocate(read).await?)
+    let relocated = cell.relocate(read).await?;
+    if relocated.commit.is_some() {
+        crate::written::relocation_committed();
+    }
+    Ok(relocated)
 }

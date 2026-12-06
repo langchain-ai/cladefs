@@ -770,7 +770,10 @@ struct Told {
     /// cladefs: whether writers commit in bursts, as the seed says, blocks committed ordered and the
     /// burst's last uploaded, all told durable by it alone (board 14565): what a fast WAL writer's
     /// batch dropped while degraded leaves a gap in, a later batch's durability covering it
-    /// (`wal_contiguous`).
+    /// (`wal_contiguous`). cladefs: and, for the collector's family, segments holding several
+    /// blocks, which frees leave sparse, under half live, for writers to relocate out of
+    /// (board 14568, `workloads::collector`): a block a commit, uploaded, is a segment of its own,
+    /// which a free leaves empty, never sparse.
     bursts: bool,
 }
 
@@ -1778,7 +1781,7 @@ async fn attrition(profile: Profile) -> Result<(), String> {
     let (nodes, _roots) = hosts_keeping(3, &bucket, kept, fast.clone());
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
-    let bursts = profile.fast_wal && profile.zombies;
+    let bursts = (profile.fast_wal && profile.zombies) || profile.collector_dies;
     let told = Arc::new(Told { versioning: versions, freeing: frees, bursts, ..Told::default() });
     let manager = manager();
     let mut cell = None;

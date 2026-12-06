@@ -210,7 +210,7 @@ pub mod upload;
 mod uploads;
 mod wal;
 mod written;
-pub use written::{Written, written};
+pub use written::{Written, relocations_committed, written};
 
 pub use bucket_cell::cell::Kind;
 pub use cached::{CachedDir, CachedFile};

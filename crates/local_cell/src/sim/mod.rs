@@ -218,15 +218,12 @@ fn named(name: &str) -> Profile {
         "spanning_wals" => spanning_wals(),
         "forks" => forks(),
         "bases" => deleted_bases(),
-        "collected" => collected(),
         "takeovers" => takeovers(),
         "recreated" => recreated(),
         "crashes" => crashes(),
-        "collectors" => collectors(),
         "taken" => taken(),
         "children" => children(),
         "fresh_cells" => fresh_cells(),
-        "recovering" => recovering(),
         "twins" => twin_restores(),
         "restores" => restores(),
         "forgotten" => forgotten_restores(),
@@ -236,7 +233,6 @@ fn named(name: &str) -> Profile {
         "versions" => versions(),
         "regions" => regions(),
         "mirrors" => mirrors(),
-        "relocations" => relocations(),
         "fast_wals" => fast_wals(),
         "fast_wal_takeovers" => fast_wal_takeovers(),
         "fast_wal_zombies" => fast_wal_zombies(),
@@ -324,12 +320,11 @@ fn buggify_sites_are_reached() {
 fn swarm(seed: u64) -> Profile {
     use rand::{RngExt as _, SeedableRng as _};
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a5a_f00d);
-    let bases: [fn() -> Profile; 22] = [
+    let bases: [fn() -> Profile; 19] = [
         Profile::default,
         forks,
         deleted_bases,
         regions,
-        collected,
         children,
         fresh_cells,
         takeovers,
@@ -343,8 +338,6 @@ fn swarm(seed: u64) -> Profile {
         forgotten_restores,
         twin_restores,
         whole_restores,
-        collectors,
-        recovering,
         versions,
         fast_wals,
     ];
@@ -408,31 +401,6 @@ fn forks() -> Profile {
 }
 
 test_holds!(forks_and_frees, forks);
-
-/// cladefs: doc-27 (board 6214): writers relocate out of their cells' sparse segments as guests
-/// free and write, versions are cut, restored and dropped, checkpoints land, and cells are taken
-/// over and crash: what recoveries need stays (`NothingNeededGone`), and every commit reads as
-/// committed.
-fn relocations() -> Profile {
-    weights(|weights| {
-        weights.relocate = 4;
-        weights.version = 2;
-        weights.drop_version = 1;
-        weights.restore_version = 2;
-        weights.checkpoint = 4;
-        weights.collect = 3;
-        weights.open = 4;
-    })
-}
-
-/// cladefs: [`relocations`] holds, its seeds relocating: not a property of rounds that never
-/// copied anything.
-#[test]
-fn relocations_keep_what_recoveries_need() {
-    let before = crate::written::written().relocated;
-    holds("relocations", 0..200);
-    assert!(crate::written::written().relocated > before, "no seed relocated anything");
-}
 
 /// Bases deleted while the cells restored from their versions live (TASK-39.4): those write, cut
 /// versions, are restored and taken over, and collectors run, keeping what they need of the bases.
@@ -507,20 +475,6 @@ fn mirrors_are_reached_across_regions() {
 // reference, in the parent's bucket, and the parent's collector keeps its origins.
 test_needs!(references_hold_across_regions, references, regions());
 test_needs!(origins_are_kept_across_regions, origins_kept, regions());
-
-/// Case 3: restores racing collection.
-fn collected() -> Profile {
-    weights(|weights| {
-        weights.version = 2;
-        weights.restore_version = 3;
-        weights.open = 6;
-        weights.collect = 8;
-        weights.checkpoint = 6;
-        weights.tick = 6;
-    })
-}
-
-test_holds!(forks_racing_collection, collected);
 
 /// Restores whose children open soon after, while collectors run: a child's record and head come
 /// while a pass reads cells.
@@ -612,11 +566,6 @@ fn recreated() -> Profile {
 // Seed 453: a writer taken over creating where a void segment was, which a pass deleted below its
 // successor's fence (TASK-383), before keys were written once (TASK-407).
 test_holds!(stale_creates_landing_past_deletions, recreated, [453]);
-
-// The collector keeping what a live cell's head may yet name (TASK-407): of its epoch, segments
-// and extents of their own at or past its end, checkpoints newer than its own; deleted, a writer's
-// swap names what is gone.
-test_needs!(collection_needs_epochs, collector_epochs, recreated());
 
 /// Takeovers while collectors run: an extent of the writer taken over, uploaded, its segment not
 /// yet.
@@ -738,8 +687,6 @@ test_needs!(restores_need_versions_read_after_their_records, forks_check_version
 
 test_needs!(restores_need_records_saying_they_are_being_made, forks_pending, restores());
 
-test_needs!(collection_needs_abandoning_restores, collector_abandons, restores());
-
 /// cladefs: restores as [`restores`] makes them, half of those a crash stopped forgotten, as a host
 /// deleting the directory it left unmade knows nothing of the child (TASK-395.10): what they wrote
 /// is the collector's alone, a record being made given up on once its version goes, and the
@@ -799,37 +746,6 @@ fn whole_restores() -> Profile {
     profile.fail_after = 0.0;
     profile
 }
-
-/// Case 7: collectors stopping midway, two at once, one fenced by another.
-fn collectors() -> Profile {
-    weights(|weights| {
-        weights.collect = 10;
-        weights.stop_collector = 4;
-        weights.checkpoint = 4;
-        weights.tick = 8;
-    })
-}
-
-test_holds!(collectors_stopping_and_racing, collectors);
-
-/// Writers taking cells over, recovering them, while checkpoints come and collectors delete
-/// what they cover.
-fn recovering() -> Profile {
-    let mut profile = weights(|weights| {
-        weights.commit = 20;
-        weights.close = 15;
-        weights.checkpoint = 3;
-        weights.takeover = 8;
-        weights.open = 8;
-        weights.collect = 10;
-        weights.tick = 6;
-    });
-    profile.steps = 800;
-    profile.ticks = 1;
-    profile
-}
-
-test_holds!(recoveries_racing_collection, recovering);
 
 /// cladefs: versions (doc-18, TASK-476): cut by cells' writers, their cells quiescent,
 /// acknowledged with their segments, carried by takeovers, dropped, uploaded or local, restored on
@@ -953,12 +869,6 @@ test_needs!(
 test_needs!(
     fast_wal_batches_need_their_large_extents,
     wal_after_large,
-    fast_wal_takeovers(),
-    0..2_000
-);
-test_needs!(
-    fast_wal_collectors_need_the_wal_epoch,
-    protect_wal_epoch,
     fast_wal_takeovers(),
     0..2_000
 );
