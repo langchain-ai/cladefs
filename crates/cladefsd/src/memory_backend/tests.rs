@@ -7945,9 +7945,11 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     );
 
     // Phase 2: arm a deterministic gate inside `verify_reclaim_candidates` on `disk_a`, release
-    // pool saturation, and wait until `disk_a` is actively verifying on `DiskReclaimPool`. While
-    // `disk_a` is held inside verification on its cold prefix nodes, verify all four independent
-    // commit paths complete immediately without waiting for `disk_a`'s verification:
+    // pool saturation, and wait until `disk_a` is actively verifying on `DiskReclaimPool`. First
+    // submit a conflicting overlapping commit on `disk_a` (claiming `0..ps`, which overlaps its
+    // protected prefix and must park in `deferred_reclaim_ops` rather than stalling `Vm::run`;
+    // review 857 #5008). While BOTH `disk_a`'s verification AND its parked conflicting commit are
+    // waiting, verify all four independent commit paths complete immediately:
     // 1. Same-disk `F_COMMIT_VQ` fast-path commit on `disk_a` at disjoint node 5 (board 16673).
     // 2. Unrelated `disk_b` fast-path `F_COMMIT_VQ` commit (review 842 #4936).
     // 3. Unrelated `disk_b` slow-path (> 4 MiB) `F_COMMIT_VQ` commit (board 16661, board 16673).
@@ -7958,6 +7960,23 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("disk_a did not enter verify_reclaim_candidates after pool freed");
+
+    let conflict_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let conflict_flag = std::sync::Arc::clone(&conflict_done);
+    let rt_conflict = runtime.clone();
+    let win_conflict = window.clone();
+    let cell_a_conflict = disk_a_cell.clone();
+    let conflict_thread = std::thread::spawn(move || {
+        let res =
+            rt_conflict.block_on(win_conflict.commit_dirty("disk_a", cell_a_conflict, vec![0..ps]));
+        conflict_flag.store(true, std::sync::atomic::Ordering::Release);
+        res
+    });
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert!(
+        !conflict_done.load(std::sync::atomic::Ordering::Acquire),
+        "conflicting disk_a commit returned while verify_reclaim_candidates was still gated"
+    );
 
     let a_disjoint = pattern(0x5D, ps as usize);
     // SAFETY: `FakeVmm` owns the `disk_a_size` window mapping (`5 * nb + ps <= disk_a_size`).
@@ -8029,10 +8048,19 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
         "unrelated disk_b stream commit stalled for {:?} while disk_a was verifying reclaim",
         t_stream.elapsed()
     );
+    assert!(
+        !conflict_done.load(std::sync::atomic::Ordering::Acquire),
+        "conflicting disk_a commit completed before reclaim verification gate was released"
+    );
 
-    // Release `disk_a`'s verification gate and confirm it finishes draining below `target_pages`
-    // while preserving exact contents on both disks.
+    // Release `disk_a`'s verification gate and confirm the parked conflicting commit completes and
+    // `disk_a` finishes draining below `target_pages` while preserving exact contents on both disks.
     let _ = release_tx.send(());
+    assert_eq!(
+        conflict_thread.join().unwrap(),
+        Ok(()),
+        "parked conflicting disk_a commit did not complete cleanly after gate release"
+    );
     let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
     let count_a_private = || -> u64 {
         super::pagemap::private_runs(&pagemap, base_a, base_a + disk_a_size)
@@ -8283,11 +8311,14 @@ fn vq_only_reclaim_advances_past_modified_prefix_across_capped_passes() {
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
 }
 
-/// Board 16673: verifies that (a) a discard-only or discard+write `Ordered` commit executes
-/// asynchronously via `CommitWorker` while immediate cold faults on lazy discarded ranges still
-/// observe zeros via `effective_pending_discards`, and (b) a >4 MiB guest-tracked `Ordered` commit
-/// streams atomically through `CommitWorker` in bounded chunks and persists every byte intact
-/// across detach and reopen.
+/// Board 16673 + review 857 (#5004, #5010): deterministically gates `flush_queued_batch` on
+/// `CommitWorker` to prove (a) a discard-only `Ordered` commit and a >4 MiB multi-chunk `Ordered`
+/// commit both reply immediately while background writeback is held at the gate, while cold faults
+/// on lazy discarded ranges observe zeros via `effective_pending_discards`, (b) a discard+write
+/// `Ordered` commit also replies immediately while gated and exposes exact discard/write
+/// visibility, (c) a nested missing backing-page fault (`install_backing_page_sync`) on a retired
+/// extent inside chunk 2 of a >4 MiB streamed commit completes without deadlocking on
+/// `unflushed_group`, and (d) all bytes persist intact across detach and reopen.
 #[test]
 fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibility() {
     use std::os::fd::AsFd;
@@ -8299,13 +8330,17 @@ fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibil
     let probe_path = versions.dir.path().join("async-discard-large-probe");
     let nb =
         seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let large_start = 2 * nb;
     let large_len: u64 = (5u64 << 20).next_multiple_of(ps);
-    let disk_size = (2 * nb + large_len).next_multiple_of(nb);
+    let retired_off = (large_start + large_len).next_multiple_of(nb);
+    let disk_size = retired_off + nb;
     let disk_path = versions.dir.path().join("async-discard-large-disk");
     seed_disk_cell(&disk_path, disk_size, |blocks| {
         // Pre-populate nodes 0 and 1 with non-zero data so a lazy cold fault after discard would
-        // expose stale data if `effective_pending_discards` missed an unflushed async discard.
+        // expose stale data if `effective_pending_discards` missed an unflushed async discard, and
+        // seed `retired_off` for the nested chunk-2 backing-page fault test (#5004).
         blocks.write(0, &pattern(0xDD, (2 * nb) as usize)).unwrap();
+        blocks.write(retired_off, &pattern(0xEE, ps as usize)).unwrap();
     });
 
     let tenant = default_tenant().unwrap();
@@ -8315,13 +8350,18 @@ fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibil
         .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
         .unwrap();
     let disk_cell = disk_embedded.open_cell().clone();
+    let cell_key = std::sync::Arc::as_ptr(&disk_cell) as usize;
 
-    let (backend, serving) = versions.serve_fork_limited(
-        versions.version,
-        "async-discard-large-vm",
-        super::Limits::default(),
-        ram_size,
-    );
+    // Cap window mappings to 1 so lazy disk nodes materialize anonymously into their `Entry::Lazy`
+    // UFFD-registered VMA (exercising both `materialize_disk_node` discard overlay (#5006/#5010)
+    // and `MADV_DONTNEED` -> `install_backing_page_sync` during chunk 2 of a >4 MiB streamed
+    // commit (#5004)).
+    let limits = super::Limits {
+        mappings: super::Budget { memory: 64, windows: 1 },
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "async-discard-large-vm", limits, ram_size);
     let vmm =
         std::sync::Arc::new(FakeVmm::start_with_wp(&backend, ram_size, &[("root", disk_size)]));
     {
@@ -8338,17 +8378,60 @@ fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibil
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
     assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
 
-    // (a) Discard lazy (unfaulted) node 0 and issue a discard-only `Ordered` commit, then
-    //     immediately fault/read node 0 before `CommitWorker`'s 5 ms coalesce linger flushes.
+    // Fault `retired_off` up front so its node maps as an `Entry::File` piece backed by its
+    // initial extent (later retired before step (c)'s nested chunk-2 fault).
+    assert_eq!(vmm.read_window(0, retired_off, retired_off + ps), pattern(0xEE, ps as usize));
+
+    // (a) Gate `flush_queued_batch` deterministically, issue a discard-only `Ordered` commit on
+    //     lazy node 0, verify the commit replies immediately while writeback is gated, verify a
+    //     cold fault on lazy node 0 reads zeros BEFORE writeback runs, and verify a >4 MiB
+    //     multi-chunk `Ordered` commit ALSO replies immediately while the same gate is still held
+    //     (review 857 #5010).
     runtime.block_on(window.discard("root", disk_cell.clone(), 0, nb)).unwrap();
+    let (flush1_entered, flush1_release, _gate1) =
+        super::handler::test_hooks::on_disk_flush_batch(cell_key);
+    let t_discard_commit = std::time::Instant::now();
     runtime.block_on(window.commit_dirty("root", disk_cell.clone(), Vec::new())).unwrap();
+    assert!(
+        t_discard_commit.elapsed() < std::time::Duration::from_secs(2),
+        "discard-only Ordered commit blocked for {:?} while flush worker was gated",
+        t_discard_commit.elapsed()
+    );
+    flush1_entered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("CommitWorker did not enter gated flush_queued_batch for discard-only commit");
     assert_eq!(
         vmm.read_window(0, 0, nb),
         vec![0u8; nb as usize],
-        "cold read on lazy discarded node 0 before async flush must see zeros"
+        "cold read on lazy discarded node 0 while async flush is gated must see zeros"
     );
 
-    // (b) Discard node 1, overwrite page 1 inside node 1, commit `Ordered`, and check live view.
+    let large_payload = pattern(0xB4, large_len as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping (`large_start + large_len <= disk_size`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            large_payload.as_ptr(),
+            vmm.window_addr(0, large_start) as *mut u8,
+            large_len as usize,
+        );
+    }
+    let t_large_commit = std::time::Instant::now();
+    runtime
+        .block_on(window.commit_dirty(
+            "root",
+            disk_cell.clone(),
+            vec![large_start..large_start + large_len],
+        ))
+        .unwrap();
+    assert!(
+        t_large_commit.elapsed() < std::time::Duration::from_secs(2),
+        ">4 MiB Ordered commit blocked for {:?} while flush worker was gated",
+        t_large_commit.elapsed()
+    );
+    let _ = flush1_release.send(());
+
+    // (b) Discard node 1, overwrite page 1 inside node 1, gate writeback again, and verify the
+    //     discard+write `Ordered` commit replies immediately while gated with exact visibility.
     runtime.block_on(window.discard("root", disk_cell.clone(), nb, nb)).unwrap();
     let rewritten = pattern(0x7A, ps as usize);
     // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
@@ -8359,30 +8442,67 @@ fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibil
             ps as usize,
         );
     }
+    let (flush2_entered, flush2_release, _gate2) =
+        super::handler::test_hooks::on_disk_flush_batch(cell_key);
+    let t_discard_write = std::time::Instant::now();
     runtime
         .block_on(window.commit_dirty("root", disk_cell.clone(), vec![nb + ps..nb + 2 * ps]))
         .unwrap();
+    assert!(
+        t_discard_write.elapsed() < std::time::Duration::from_secs(2),
+        "discard+write Ordered commit blocked for {:?} while flush worker was gated",
+        t_discard_write.elapsed()
+    );
+    flush2_entered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("CommitWorker did not enter gated flush_queued_batch for discard+write commit");
     assert_eq!(vmm.read_window(0, nb, nb + ps), vec![0u8; ps as usize]);
     assert_eq!(vmm.read_window(0, nb + ps, nb + 2 * ps), rewritten);
+    let _ = flush2_release.send(());
 
-    // (c) Write > 4 MiB (`large_len = 5 MiB`) starting at `2 * nb` and commit `Ordered`.
-    let large_start = 2 * nb;
-    let large_payload = pattern(0xB4, large_len as usize);
-    // SAFETY: `FakeVmm` owns the `disk_size` window mapping (`large_start + large_len <= disk_size`).
+    // (c) Review 857 #5004: retire `retired_off`'s original `Entry::File` extent via a sync
+    //     overwrite, evict cache + `MADV_DONTNEED` the page, then issue a >4 MiB streamed
+    //     `Ordered` commit spanning `large_start..large_start + large_len` (chunk 0 staged into
+    //     `unflushed_group`) plus `retired_off..retired_off + ps` (chunk 1 triggers a nested
+    //     `install_backing_page_sync` fault on the same disk). Must complete without deadlocking.
+    let retired_updated = pattern(0x4C, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping (`retired_off + ps <= disk_size`).
     unsafe {
         std::ptr::copy_nonoverlapping(
-            large_payload.as_ptr(),
-            vmm.window_addr(0, large_start) as *mut u8,
-            large_len as usize,
+            retired_updated.as_ptr(),
+            vmm.window_addr(0, retired_off) as *mut u8,
+            ps as usize,
         );
     }
-    runtime
-        .block_on(window.commit_dirty(
+    runtime.block_on(window.commit("root", disk_cell.clone())).unwrap();
+    daemon.host.cache().evict_least_used(None, |_| false);
+    // SAFETY: `retired_off` is page-aligned inside `FakeVmm`'s owned window mapping.
+    let madv = unsafe {
+        libc::madvise(
+            vmm.window_addr(0, retired_off) as *mut libc::c_void,
+            ps as usize,
+            libc::MADV_DONTNEED,
+        )
+    };
+    assert_eq!(madv, 0, "MADV_DONTNEED on retired_off failed");
+    let rt_nested = runtime.clone();
+    let win_nested = window.clone();
+    let cell_nested = disk_cell.clone();
+    let (nested_tx, nested_rx) = std::sync::mpsc::channel();
+    let nested_thread = std::thread::spawn(move || {
+        let res = rt_nested.block_on(win_nested.commit_dirty(
             "root",
-            disk_cell.clone(),
-            vec![large_start..large_start + large_len],
-        ))
-        .unwrap();
+            cell_nested,
+            vec![large_start..large_start + large_len, retired_off..retired_off + ps],
+        ));
+        let _ = nested_tx.send(res);
+    });
+    let nested_res = nested_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("streamed >4 MiB commit deadlocked on nested same-disk backing page fault (#5004)");
+    nested_thread.join().unwrap();
+    assert_eq!(nested_res, Ok(()));
+    assert_eq!(vmm.read_window(0, retired_off, retired_off + ps), retired_updated);
 
     // Detach drains `CommitWorker` so all async discards and multi-chunk writes land durably.
     runtime.block_on(window.detach_disk("root", disk_cell.clone())).unwrap();
@@ -8406,4 +8526,7 @@ fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibil
     let mut persisted_large = vec![0u8; large_len as usize];
     reopened.read(large_start, &mut persisted_large).unwrap();
     assert_eq!(persisted_large, large_payload);
+    let mut persisted_retired = vec![0u8; ps as usize];
+    reopened.read(retired_off, &mut persisted_retired).unwrap();
+    assert_eq!(persisted_retired, retired_updated);
 }
