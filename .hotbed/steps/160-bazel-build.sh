@@ -30,8 +30,11 @@ echo "bazel-build: HOTBED_MEMORY_BYTES=${HOTBED_MEMORY_BYTES:-unset} mem_bytes=$
 trap 'bazel "--host_jvm_args=-Xmx${jvm_xmx}" shutdown >/dev/null 2>&1 || true' EXIT
 bazel "--host_jvm_args=-Xmx${jvm_xmx}" build --jobs="$jobs" \
   //:release_bins \
+  //crates/cladefs_config:cladefs_config_test \
+  //crates/local_cell:local_cell_test_bin \
   //crates/cladefs_core:cladefs_core_for_test \
   //crates/cladefs_wire:cladefs_wire_test \
+  //crates/cladefsd:cladefsd_for_test \
   //crates/virtio_extent:virtio_extent \
   //crates/sqlite_cladefs:sqlite_cladefs \
   //go/...

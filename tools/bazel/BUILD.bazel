@@ -91,6 +91,14 @@ config_setting(
 )
 
 config_setting(
+    name = "linux_gnu",
+    constraint_values = [
+        "@platforms//os:linux",
+        "//tools/platforms:gnu",
+    ],
+)
+
+config_setting(
     name = "linux_native",
     constraint_values = ["@platforms//os:linux"],
     flag_values = {":madsim": "false"},

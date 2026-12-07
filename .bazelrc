@@ -15,6 +15,11 @@ build --workspace_status_command=scripts/bazel-status.sh
 build --@rules_rust//rust/settings:extra_rustc_flags=-Cforce-frame-pointers=yes
 build --copt=-fno-omit-frame-pointer
 
+# Overlap Rust metadata emission (.rmeta) with LLVM codegen so downstream crates start
+# typechecking immediately instead of serializing on full codegen of every upstream crate
+# (board 16820).
+build --@rules_rust//rust/settings:pipelined_compilation=True
+
 # In-process V8 (board 16258): opt-in via --config=v8 so routine builds do not compile V8.
 # Disable pointer compression so memory64 DAX backing stores can be externally mmap'd up to 1 TiB,
 # and compile V8 optimized with -fno-exceptions (except torque).
@@ -83,15 +88,32 @@ build:rewind-sancov --//tools/bazel:rewind_sancov=true
 build:rewind-sancov-x86_64 --config=rewind-x86_64
 build:rewind-sancov-x86_64 --//tools/bazel:rewind_sancov=true
 
+# Clippy settings live on unconditional `build` so toggling `--config=clippy-cladefs` keeps
+# identical BuildOptions and never discards the Skyframe analysis cache (board 16820).
+# Non-clippy builds ignore these settings because `rust_clippy_aspect` is not attached.
+build --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+build --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,warnings
+
 # Clippy static analysis matching scripts/test.sh and clippy.toml.
+# Uses `clippy_checks` (without leading `+`) so clippy runs clippy-driver + dependency .rmeta
+# metadata only, without triggering full LLVM codegen and binary linking (board 16820).
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
-build:clippy --output_groups=+clippy_checks
-build:clippy --@rules_rust//rust/settings:clippy.toml=//:clippy.toml
+build:clippy --output_groups=clippy_checks
 build:clippy --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::disallowed_methods,-D,warnings
 
 # Stricter clippy config for cladefs's own crates (board 8607).
-build:clippy-cladefs --config=clippy
-build:clippy-cladefs --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,warnings
+# Inherits default `build` clippy_flags so switching between `bazel test` and `--config=clippy-cladefs`
+# preserves the Skyframe analysis cache (board 16820).
+build:clippy-cladefs --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy-cladefs --output_groups=clippy_checks
+
+# Hotbed REAPI v2 distributed build cache / execution (board 16820):
+# `--config=hotbed-cache` uses the VM's loopback REAPI v2 CAS/AC cache with local execution;
+# `--config=hotbed` (auto-imported when running inside a Hotbed VM) enables fleet remote execution.
+build:hotbed-cache --remote_cache=grpc://127.0.0.1:8980
+build:hotbed-cache --remote_cache_compression
+build:hotbed-cache --remote_download_toplevel
+try-import /run/hotbed/reapi/bazelrc
 
 # AddressSanitizer + UndefinedBehaviorSanitizer for C targets (guest/sim).
 build:asan --copt=-fsanitize=address,undefined

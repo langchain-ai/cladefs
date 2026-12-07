@@ -49,9 +49,17 @@ _REWIND_SANCOV_FLAGS = select({
     "//conditions:default": [],
 })
 
+# Link Linux glibc binaries and tests with system lld (installed by scripts/host-packages.txt)
+# instead of GNU ld.bfd (2-3 GiB private RSS and >60s per large test link; board 16820).
+# Scoped to linux_gnu so toolchains_musl cross-GCC (which lacks ld.lld) and macOS stay unaffected.
+_LINUX_GNU_LINK_FLAGS = select({
+    "//tools/bazel:linux_gnu": ["-Clink-arg=-fuse-ld=lld"],
+    "//conditions:default": [],
+})
+
 _REWIND_COV_LIB_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS
 
-_REWIND_COV_BIN_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
+_REWIND_COV_BIN_FLAGS = _LINUX_GNU_LINK_FLAGS + _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
     "//tools/bazel:rewind_sancov_enabled": [
         "-Clink-arg=-Wl,-T,$(location //tools/rewind:rewind-cov.ld)",
     ],
@@ -118,6 +126,7 @@ def cladefs_rust_test(
         env = None,
         data = None,
         rustc_env = None,
+        rustc_flags = None,
         isolated = False,
         args = None,
         shard_count = None,
@@ -140,6 +149,7 @@ def cladefs_rust_test(
     }
     if rustc_env:
         merged_rustc_env.update(rustc_env)
+    merged_rustc_flags = (rustc_flags + _LINUX_GNU_LINK_FLAGS) if rustc_flags != None else _LINUX_GNU_LINK_FLAGS
 
     if isolated:
         bin_name = name + "_bin"
@@ -152,6 +162,7 @@ def cladefs_rust_test(
             env = merged_env,
             data = merged_data,
             rustc_env = merged_rustc_env,
+            rustc_flags = merged_rustc_flags,
             tags = bin_tags,
             target_compatible_with = target_compatible_with,
             **kwargs
@@ -193,5 +204,6 @@ def cladefs_rust_test(
         env = merged_env,
         data = merged_data,
         rustc_env = merged_rustc_env,
+        rustc_flags = merged_rustc_flags,
         **dict(kwargs, **extra)
     )
