@@ -289,8 +289,8 @@ struct Generation {
     grandchild: (usize, u64),
     /// The child, and the block it wrote, by its sequence.
     child: (u64, Blocks),
-    /// Whether the child's deletion, racing the grandchild's fork, was told done: a chain whose
-    /// middle is gone, which the family's runs must reach (hotbed review 767).
+    /// Whether the child's deletion, once the grandchild's fork was made, was told done: a chain
+    /// whose middle is gone, which the family's runs must reach (hotbed review 767).
     middle_deleted: bool,
     /// The base's blocks freed by none, which both read.
     kept: Blocks,
@@ -858,7 +858,8 @@ impl Plan {
     /// made on the writer's host, three blocks committed uploaded, a version cut; forked on another
     /// host, whose child frees one block it inherited, writes one of its own, commits uploaded and
     /// cuts a version; the base freeing another block meanwhile; the child's version forked on a
-    /// third host, and the child deleted as it is. A chain made whole is noted: its grandchild reads
+    /// third host, and the child deleted once that fork is made. A chain made whole is noted: its
+    /// grandchild reads
     /// what the base held but what the child freed, and the child's own block, its middle gone; the
     /// base reads what it held but what it freed.
     async fn generations(&self) {
@@ -938,21 +939,12 @@ impl Plan {
                 self.round
             );
         }
-        let after = self.after.min(Duration::from_millis(100));
-        let deleting = async move {
-            madsim::time::sleep(after).await;
-            ask(one as u8 + 1, move |mut daemon| async move {
-                daemon.delete_cell(DeleteCellRequest { tenant: 0, cell: child }).await.map(drop)
-            })
-            .await
-        };
-        let (forked, deleted) =
-            futures::join!(fork(other as u8 + 1, child, child_version), deleting);
-        log::info!(
-            "round {}: generations: child {child} deleted as it was forked: {deleted:?}",
-            self.round
-        );
-        let grandchild = match forked {
+        // The child's version forked on a third host, the fork made before the child goes: since
+        // doc-33 a ForkCell returns before its fork is made, which its protocol makes in the
+        // background and gives up if its version's cell is deleted first (a child then read-only,
+        // `EROFS`). Made once its uploads are (its sync), a grandchild must outlive its parent's
+        // deletion (board 16688).
+        let grandchild = match fork(other as u8 + 1, child, child_version).await {
             Ok(grandchild) => grandchild,
             Err(errno) => {
                 return log::info!(
@@ -961,6 +953,20 @@ impl Plan {
                 );
             }
         };
+        let made = ask(other as u8 + 1, move |mut daemon| async move {
+            daemon.sync_cell(SyncCellRequest { tenant: 0, cell: grandchild }).await.map(drop)
+        });
+        if let Err(errno) = made.await {
+            return log::info!(
+                "round {}: generations: grandchild {grandchild} not made: {errno:?}",
+                self.round
+            );
+        }
+        let deleted = ask(one as u8 + 1, move |mut daemon| async move {
+            daemon.delete_cell(DeleteCellRequest { tenant: 0, cell: child }).await.map(drop)
+        })
+        .await;
+        log::info!("round {}: generations: child {child} deleted: {deleted:?}", self.round);
         let only = |sequence: u64| Blocks::from([(sequence, blocks[&sequence].clone())]);
         self.forks.generations.lock().unwrap().push(Generation {
             base: (source, base),
