@@ -783,16 +783,25 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
     }
 
+    /// Maximum virtual guest RAM chosen by `live-migration-oversized-ram` (32 GiB): strictly
+    /// exceeds physical host RAM on 8–27 GiB hosts/runners (`ubu2`, GitHub `ubuntu-24.04`, `ubu1`)
+    /// and exceeds the 3 GiB simulated host daemon cgroup by >10x on 256 GiB hosts
+    /// (`vultr-ams-b0c0`), without faulting >4 GiB of Linux `vmemmap` (`struct page` array) into
+    /// the 3 GiB daemon cgroup and exceeding the 120 s persist deadline (board 16725).
+    const MAX_OVERSIZED_MIB: u64 = 32 * 1024;
+
+    fn oversized_ram_mib(physical_mib: u64) -> anyhow::Result<u32> {
+        let rounded = ((physical_mib + 4096).div_ceil(1024)) * 1024;
+        u32::try_from(rounded.min(MAX_OVERSIZED_MIB)).context("oversized_mib overflow")
+    }
+
     impl TestLiveMigrationOversizedRam {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
 
             let physical_mib = host_ram_mib()?;
-            // Choose virtual guest RAM strictly larger than host physical RAM (at least +4 GiB,
-            // rounded to 1 GiB) to test migrating a VM from a larger host onto a smaller host.
-            let oversized_mib: u32 = u32::try_from(((physical_mib + 4096).div_ceil(1024)) * 1024)
-                .context("oversized_mib overflow")?;
+            let oversized_mib = oversized_ram_mib(physical_mib)?;
             eprintln!(
                 "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB"
             );
@@ -931,6 +940,24 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 ));
             }
             TestOutcome::Pass
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn oversized_ram_mib_exceeds_small_hosts_and_caps_huge_hosts() {
+            // 8 GiB host (e.g. ubu2) -> 12 GiB.
+            assert_eq!(oversized_ram_mib(8 * 1024).unwrap(), 12 * 1024);
+            // 16 GiB runner -> 20 GiB.
+            assert_eq!(oversized_ram_mib(16 * 1024).unwrap(), 20 * 1024);
+            // 27 GiB host -> 31 GiB; 28 GiB host -> 32 GiB.
+            assert_eq!(oversized_ram_mib(27 * 1024).unwrap(), 31 * 1024);
+            assert_eq!(oversized_ram_mib(28 * 1024).unwrap(), 32 * 1024);
+            // 253 GiB host (e.g. vultr-ams-b0c0) -> capped at 32 GiB.
+            assert_eq!(oversized_ram_mib(253_224).unwrap(), 32 * 1024);
         }
     }
 }

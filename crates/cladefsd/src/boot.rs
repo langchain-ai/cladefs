@@ -212,25 +212,8 @@ pub(super) async fn boot_embedded(
     // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
     crate::cells::resume_tombstoned_deletions(daemon).await?;
 
-    if let Some(control) = &config.daemon.control_socket {
-        let tenants = match &config.daemon.tenants_dir {
-            Some(dir) => dir.clone(),
-            None => control.with_file_name("tenants"),
-        };
-        local_cell::upload::blocking(|| host_fs::create_dir_all_durably(&tenants))
-            .with_context(|| format!("making {}", tenants.display()))?;
-        serve_control(daemon, control.as_os_str(), tenants)?;
-    }
-
     #[cfg(not(madsim))]
     crate::http::start_on(daemon, &config.telemetry)?;
-
-    // Start accepting peer RPCs and polling cluster events only after control and HTTP are ready.
-    if let Some(peers) = prepared_peers {
-        peers.serve().map_err(anyhow::Error::msg)?;
-    }
-
-    crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
     // cladefs: its disk cells' files (board 16153), its disks open, before VM processes connect;
     // a daemon that can't mount them, asked to, refuses to start.
@@ -244,6 +227,9 @@ pub(super) async fn boot_embedded(
     #[cfg(madsim)]
     anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
 
+    // Publish the VM socket BEFORE binding the control socket so any caller polling the control
+    // socket for daemon readiness (or chowning the VM socket for a jail) is guaranteed the VM
+    // socket is already bound and listening (board 16725).
     // cladefs: under madsim, which has no Unix sockets, its guests connect in memory.
     #[cfg(madsim)]
     let socket: Option<std::path::PathBuf> = socket.and(None);
@@ -254,6 +240,24 @@ pub(super) async fn boot_embedded(
             daemon.serving.send_replace(true);
         }
     }
+
+    if let Some(control) = &config.daemon.control_socket {
+        let tenants = match &config.daemon.tenants_dir {
+            Some(dir) => dir.clone(),
+            None => control.with_file_name("tenants"),
+        };
+        local_cell::upload::blocking(|| host_fs::create_dir_all_durably(&tenants))
+            .with_context(|| format!("making {}", tenants.display()))?;
+        serve_control(daemon, control.as_os_str(), tenants)?;
+    }
+
+    // Start accepting peer RPCs and polling cluster events only after VM, control, and HTTP
+    // listeners are ready.
+    if let Some(peers) = prepared_peers {
+        peers.serve().map_err(anyhow::Error::msg)?;
+    }
+
+    crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
     Ok(())
 }
 
@@ -1547,5 +1551,84 @@ mod tests {
         assert!(entry.is_some());
         assert!(warm.is_some());
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
+
+    /// Board 16725: `boot_embedded` must publish the VM socket before binding the control socket
+    /// so any caller polling the control socket for readiness (e.g. test harnesses chowning the VM
+    /// socket for a Firecracker jail) never races `ENOENT` on the VM socket.
+    #[cfg(not(madsim))]
+    #[test]
+    fn boot_publishes_vm_socket_before_control_socket() {
+        use bucket_cell::object_bucket::ObjectBucket;
+        use std::os::unix::fs::FileTypeExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_dir_fail = dir.path().join("disk-fail");
+        let disk_dir_ok = dir.path().join("disk-ok");
+        std::fs::create_dir_all(&disk_dir_fail).unwrap();
+        std::fs::create_dir_all(&disk_dir_ok).unwrap();
+        let key_path = dir.path().join("master.key");
+        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+        let blocked_vm_sock = dir.path().join("blocked.sock");
+        std::fs::write(&blocked_vm_sock, b"not a socket").unwrap();
+        let control_sock = dir.path().join("cladefsd.control");
+
+        let url = "memory:///boot-16725-order";
+        let make_config = |vm_sock: std::path::PathBuf, disk_dir: std::path::PathBuf| {
+            let mut config = cladefs_config::Config::default();
+            config.bucket.url = Some(url.to_owned());
+            config.daemon.token = Some(1);
+            config.daemon.vm_socket = Some(vm_sock);
+            config.daemon.control_socket = Some(control_sock.clone());
+            config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+            config.disk.part_cache = false;
+            config.kms.master_key_file = Some(key_path.clone());
+            config.disks.push(cladefs_config::DiskEntryConfig {
+                id: Some("disk-0".to_owned()),
+                path: disk_dir,
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                placement: cladefs_config::PlacementSpec::default(),
+            });
+            config
+        };
+
+        // 1. If publishing the VM socket fails, the control socket must never be bound.
+        let failing = Daemon::new();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&failing.host, url, bucket);
+        let err = failing
+            .block_on(boot_embedded(&failing, make_config(blocked_vm_sock, disk_dir_fail)))
+            .expect_err("occupied VM socket path must fail boot");
+        assert!(format!("{err:#}").contains("listening at"), "unexpected error: {err:#}");
+        assert!(
+            !control_sock.exists(),
+            "control socket must not be bound when VM socket bind fails"
+        );
+        failing.block_on(failing.drain(Duration::from_secs(5))).unwrap();
+        drop(failing);
+
+        // 2. When boot succeeds, both VM socket and control socket are present as Unix sockets.
+        let vm_sock = dir.path().join("cladefsd.sock");
+        let ok = Daemon::new();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&ok.host, url, bucket);
+        ok.block_on(boot_embedded(&ok, make_config(vm_sock.clone(), disk_dir_ok)))
+            .expect("boot_embedded with valid VM and control sockets must succeed");
+        assert!(
+            std::fs::symlink_metadata(&vm_sock).is_ok_and(|m| m.file_type().is_socket()),
+            "VM socket must exist as a Unix socket once boot_embedded returns"
+        );
+        assert!(
+            std::fs::symlink_metadata(&control_sock).is_ok_and(|m| m.file_type().is_socket()),
+            "control socket must exist as a Unix socket once boot_embedded returns"
+        );
+        ok.block_on(ok.drain(Duration::from_secs(5))).unwrap();
     }
 }

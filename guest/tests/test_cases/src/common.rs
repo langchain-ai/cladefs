@@ -704,8 +704,14 @@ fn spawn(
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match control(socket) {
-            Ok(_) => {
+        if let Some(status) = daemon.try_wait()? {
+            return Err(anyhow::anyhow!("the daemon {name} exited early ({status})"));
+        }
+        // Wait for BOTH the VM socket and control socket before handing the VM socket to the
+        // jail user (board 16725): even against older prebuilt daemons that bind the control
+        // socket before the VM socket, polling control alone races ENOENT on `chown(socket)`.
+        match (is_unix_socket(socket), control(socket)) {
+            (true, Ok(_)) => {
                 if let Err(err) = give_to_the_jail(socket) {
                     stop_on_err(&mut daemon);
                     return Err(err);
@@ -713,13 +719,26 @@ fn spawn(
                 test_setup.register_cleanup_pid(pid);
                 return Ok(daemon);
             }
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Err(err) => {
+            (_, _) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            (false, Ok(_)) => {
+                stop_on_err(&mut daemon);
+                return Err(anyhow::anyhow!(
+                    "the daemon {name}: control socket answered, but VM socket {} never appeared",
+                    socket.display()
+                ));
+            }
+            (_, Err(err)) => {
                 stop_on_err(&mut daemon);
                 return Err(anyhow::anyhow!("the daemon {name}: {err:#}"));
             }
         }
     }
+}
+
+/// Whether `path` currently exists as a Unix domain socket (without following symlinks).
+fn is_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 /// cladefs: the part cache a test's daemon `name` is given, in `dir`, the test's directory, as
@@ -1192,6 +1211,21 @@ mod tests {
             Some(PathBuf::from("/tmp/case/cladefsd-stats.txt"))
         );
         assert_eq!(stats_file(true, dir, "cladefsd"), None);
+    }
+
+    #[test]
+    fn is_unix_socket_distinguishes_sockets_files_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        assert!(!is_unix_socket(&missing));
+
+        let regular = dir.path().join("regular.sock");
+        fs::write(&regular, b"not a socket").unwrap();
+        assert!(!is_unix_socket(&regular));
+
+        let sock = dir.path().join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(is_unix_socket(&sock));
     }
 }
 
