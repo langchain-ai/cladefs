@@ -139,6 +139,7 @@ cladefs_rust_library(
     crate_features = ["full"],
     crate_name = "bucket_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
     deps = _TEST_DEPS + all_crate_deps(normal = True),
 )
 

@@ -1488,7 +1488,6 @@ dependencies = [
  "base32_id",
  "base64 0.22.1",
  "bytes",
- "cladefs_config",
  "crc-fast",
  "formats",
  "fprint",

@@ -29,7 +29,7 @@ _TEST_LIB_DEPS = [
     "//crates/block_device:block_device_testing",
     "//crates/storage_device",
 ] + select({
-    "@platforms//os:linux": ["//crates/cladefs:cladefs_tests_kms"],
+    "@platforms//os:linux": ["//crates/cladefs:cladefs_for_test"],
     "//conditions:default": [],
 })
 
@@ -69,7 +69,7 @@ cladefs_rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = [
         "//crates/bucket_cell:bucket_cell_testing",
-        "//crates/cladefs:cladefs_tests_kms",
+        "//crates/cladefs:cladefs_for_test",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
         "//crates/local_cell:local_cell_testing",
@@ -81,7 +81,7 @@ _TEST_DEPS = [
     ":sqlite_cladefs_for_test",
     "//crates/block_device:block_device_testing",
     "//crates/bucket_cell:bucket_cell_testing",
-    "//crates/cladefs:cladefs_tests_kms",
+    "//crates/cladefs:cladefs_for_test",
     "//crates/extent_frame:extent_frame_testing",
     "//crates/extent_keys:extent_keys_testing",
     "//crates/local_cell:local_cell_testing",

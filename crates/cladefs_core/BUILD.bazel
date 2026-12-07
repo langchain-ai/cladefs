@@ -90,17 +90,8 @@ cladefs_rust_library(
     crate_features = ["testing"],
     crate_name = "cladefs_core",
     proc_macro_deps = _PROC_MACROS,
+    tags = ["manual"],
     deps = _TESTING_DEPS + all_crate_deps(normal = True),
-)
-
-cladefs_rust_library(
-    name = "cladefs_core_tests_kms",
-    srcs = _LIB_SRCS,
-    aliases = MADSIM_TOKIO_ALIAS,
-    crate_features = ["testing", "tests-kms"],
-    crate_name = "cladefs_core",
-    proc_macro_deps = _PROC_MACROS,
-    deps = _TEST_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_library(
@@ -120,6 +111,7 @@ cladefs_rust_library(
     crate_features = ["failpoints", "shuttle", "testing", "tests-kms"],
     crate_name = "cladefs_core",
     proc_macro_deps = _PROC_MACROS,
+    tags = ["manual"],
     deps = _TEST_DEPS + ["@crates//:shuttle"] + all_crate_deps(normal = True),
 )
 
@@ -130,6 +122,7 @@ cladefs_rust_library(
     crate_features = ["failpoints", "loom", "testing", "tests-kms"],
     crate_name = "cladefs_core",
     proc_macro_deps = _PROC_MACROS,
+    tags = ["manual"],
     deps = _TEST_DEPS + ["@crates//:loom"] + all_crate_deps(normal = True),
 )
 

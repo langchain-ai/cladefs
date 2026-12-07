@@ -81,6 +81,7 @@ cladefs_rust_library(
     crate_features = ["testing"],
     crate_name = "cladefsd",
     proc_macro_deps = _PROC_MACROS,
+    tags = ["manual"],
     target_compatible_with = _COMPAT,
     deps = _BASE_DEPS + [
         "//crates/bucket_cell:bucket_cell_keys_testing",
@@ -90,25 +91,6 @@ cladefs_rust_library(
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
         "//crates/local_cell:local_cell_keys_testing",
-    ] + all_crate_deps(normal = True),
-)
-
-cladefs_rust_library(
-    name = "cladefsd_tests_kms",
-    srcs = _LIB_SRCS,
-    aliases = _DAEMON_ALIASES,
-    crate_features = ["testing", "tests-kms"],
-    crate_name = "cladefsd",
-    proc_macro_deps = _PROC_MACROS,
-    target_compatible_with = _COMPAT,
-    deps = _BASE_DEPS + [
-        "//crates/bucket_cell:bucket_cell_testing",
-        "//crates/cladefs_core:cladefs_core_tests_kms",
-        "//crates/cladefs_fs:cladefs_fs_tests_kms",
-        "//crates/cladefs_wire:cladefs_wire_tests_kms",
-        "//crates/extent_frame:extent_frame_testing",
-        "//crates/extent_keys:extent_keys_testing",
-        "//crates/local_cell:local_cell_testing",
     ] + all_crate_deps(normal = True),
 )
 

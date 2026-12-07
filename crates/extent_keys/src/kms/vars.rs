@@ -78,20 +78,22 @@ impl Vars {
     }
 
     /// Combines the process's secret and cloud-credential environment variables with structured
-    /// TOML overrides from [`cladefs_config::Config`] (`[kms]` and `[buckets.<N>]`), without
-    /// mutating the process environment (board 15645, review 424 #2636).
+    /// TOML overrides (`[kms]` and `[buckets.<N>]`, e.g. from `Config::kms_and_bucket_vars`),
+    /// without mutating the process environment (board 15645, review 424 #2636, board 16821).
     ///
     /// Retired non-secret selector and trust-policy variables (`CLADEFS_KMS`, `CLADEFSD_KMS_LOCAL`,
     /// `CLADEFSD_KMS_HOSTS`, `CLADEFSD_KMS_GCP_PROJECTS`, `CLADEFSD_KMS_AWS_ACCOUNTS`) are NOT
-    /// inherited from the ambient environment here — they come exclusively from TOML `[kms]` /
-    /// `[buckets.<N>]`, so empty TOML allowlists or a TOML bucket-KMS config can never be widened
-    /// or overridden by stale environment variables.
-    pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Result<Self, String> {
-        Self::from_config_and_iter(cfg, node_local::env::vars_os())
+    /// inherited from the ambient environment here — they come exclusively from `overrides`, so
+    /// empty TOML allowlists or a TOML bucket-KMS config can never be widened or overridden by
+    /// stale environment variables.
+    pub fn from_overrides_and_env(
+        overrides: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, String> {
+        Self::from_overrides_and_iter(overrides, node_local::env::vars_os())
     }
 
-    fn from_config_and_iter(
-        cfg: &cladefs_config::Config,
+    fn from_overrides_and_iter(
+        overrides: impl IntoIterator<Item = (String, String)>,
         ambient: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
     ) -> Result<Self, String> {
         let mut vars = Vec::new();
@@ -105,7 +107,7 @@ impl Vars {
             })?;
             vars.push((name.to_owned(), Zeroizing::new(value)));
         }
-        for (name, value) in cfg.kms_and_bucket_vars() {
+        for (name, value) in overrides {
             if kept(&name) {
                 vars.push((name, Zeroizing::new(value)));
             }
@@ -212,7 +214,7 @@ fn kept(name: &str) -> bool {
 }
 
 /// Whether ambient environment variable `name` is allowed to be inherited when loading from TOML
-/// ([`Vars::from_config_and_env`]): secrets and cloud credentials only, excluding retired KMS URL
+/// ([`Vars::from_overrides_and_env`]): secrets and cloud credentials only, excluding retired KMS URL
 /// selectors (`CLADEFS_KMS`) and trust allowlists (`CLADEFSD_KMS_*`; review 424 #2636).
 fn kept_ambient_for_config(name: &str) -> bool {
     let bare = unnumbered(name);
@@ -363,9 +365,8 @@ mod tests {
     }
 
     #[test]
-    fn from_config_and_env_ignores_retired_kms_trust_and_url_env_vars() {
-        let mut cfg = cladefs_config::Config::default();
-        cfg.kms.allowed_hosts = vec!["vault.trusted:8200".to_owned()];
+    fn from_overrides_and_env_ignores_retired_kms_trust_and_url_env_vars() {
+        let overrides = [("CLADEFSD_KMS_HOSTS".to_owned(), "vault.trusted:8200".to_owned())];
         let ambient = [
             ("CLADEFS_KMS", "local:///evil"),
             ("CLADEFSD_KMS_LOCAL", "1"),
@@ -377,7 +378,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
-        let vars = Vars::from_config_and_iter(&cfg, ambient).unwrap();
+        let vars = Vars::from_overrides_and_iter(overrides, ambient).unwrap();
         assert_eq!(vars.get("CLADEFS_KMS"), None);
         assert_eq!(vars.get("CLADEFSD_KMS_LOCAL"), None);
         assert_eq!(vars.get("CLADEFSD_KMS_HOSTS"), Some("vault.trusted:8200"));

@@ -76,11 +76,6 @@ _TESTING_DAEMON_DEP = select({
     "//conditions:default": [],
 })
 
-_TESTS_KMS_DAEMON_DEP = select({
-    "//tools/bazel:linux_or_madsim": ["//crates/cladefsd:cladefsd_tests_kms"],
-    "//conditions:default": [],
-})
-
 _FOR_TEST_DAEMON_DEP = select({
     "//tools/bazel:linux_or_madsim": ["//crates/cladefsd:cladefsd_for_test", "//crates/libcladefs:libcladefs_for_test"],
     "//conditions:default": [],
@@ -123,6 +118,7 @@ cladefs_rust_library(
     crate_features = ["testing"],
     crate_name = "cladefs",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
+    tags = ["manual"],
     deps = _BASE_INTERNAL_DEPS + [
         "//crates/bucket_cell:bucket_cell_keys_testing",
         "//crates/cladefs_core:cladefs_core_testing",
@@ -132,24 +128,6 @@ cladefs_rust_library(
         "//crates/extent_keys:extent_keys_testing",
         "//crates/local_cell:local_cell_keys_testing",
     ] + _TESTING_DAEMON_DEP + all_crate_deps(normal = True),
-)
-
-cladefs_rust_library(
-    name = "cladefs_tests_kms",
-    srcs = ["src/lib.rs"],
-    aliases = _CLADEFS_ALIASES,
-    crate_features = ["testing", "tests-kms"],
-    crate_name = "cladefs",
-    proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
-    deps = _BASE_INTERNAL_DEPS + [
-        "//crates/bucket_cell:bucket_cell_testing",
-        "//crates/cladefs_core:cladefs_core_tests_kms",
-        "//crates/cladefs_fs:cladefs_fs_tests_kms",
-        "//crates/cladefs_wire:cladefs_wire_tests_kms",
-        "//crates/extent_frame:extent_frame_testing",
-        "//crates/extent_keys:extent_keys_testing",
-        "//crates/local_cell:local_cell_testing",
-    ] + _TESTS_KMS_DAEMON_DEP + all_crate_deps(normal = True),
 )
 
 cladefs_rust_library(

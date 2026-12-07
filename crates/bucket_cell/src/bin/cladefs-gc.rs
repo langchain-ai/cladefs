@@ -1424,7 +1424,7 @@ fn main() -> Result<(), String> {
     // reads its children's heads in theirs. One filtered snapshot shared across the run (board
     // 9684), combining TOML `[buckets.<N>]` overrides with ambient cloud credentials.
     let resolve = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(&cfg));
-    let kms_vars = extent_keys::kms::vars::Vars::from_config_and_env(&cfg)?;
+    let kms_vars = extent_keys::kms::vars::Vars::from_overrides_and_env(cfg.kms_and_bucket_vars())?;
     let bucket = Arc::new(resolve.open_url(&url)?.routed(resolve.clone()));
     // Of a thread a core, capped by what this invocation runs at once (TASK-395.15, board 14553):
     // Tokio's default 512 blocking threads let `LocalFileSystem` file-bucket reads spawn dozens of

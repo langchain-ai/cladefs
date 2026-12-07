@@ -72,7 +72,8 @@ impl Host {
     /// Performs fallible validation and claims `kms_vars` before publishing any other host
     /// mutation so a rejected call leaves the host's prior configuration intact (review 430 #2686).
     pub fn configure(&self, cfg: &cladefs_config::Config) -> Result<(), String> {
-        let vars = extent_keys::kms::Vars::from_config_and_env(cfg)?.shared();
+        let vars =
+            extent_keys::kms::Vars::from_overrides_and_env(cfg.kms_and_bucket_vars())?.shared();
         if self.kms_vars.set(vars).is_err() {
             return Err(
                 "Host::configure called after KMS variables were already initialized".to_owned()

@@ -21,7 +21,7 @@ _COMMON_DEPS = [
 ]
 
 _TEST_DEPS = [
-    "//crates/cladefs:cladefs_tests_kms",
+    "//crates/cladefs:cladefs_for_test",
     "//crates/formats",
     "//crates/fprint",
 ]

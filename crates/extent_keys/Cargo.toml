@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 base32_id.workspace = true
-cladefs_config = { workspace = true, optional = true }
 # cladefs: AES-256-XTS for raw files, which aws-lc-rs has not (TASK-411.5): Fuchsia's storage_xts
 # (BSD-3-Clause) over RustCrypto's aes (MIT OR Apache-2.0), its key schedules zeroed on drop.
 aes = { workspace = true, features = ["zeroize"], optional = true }
@@ -89,7 +88,6 @@ pure-crypto = [
     "dep:zeroize",
 ]
 crypto = [
-    "dep:cladefs_config",
     "dep:node_local",
     "dep:aes",
     "dep:aws-lc-rs",

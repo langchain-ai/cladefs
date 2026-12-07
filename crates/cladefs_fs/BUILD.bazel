@@ -54,26 +54,12 @@ cladefs_rust_library(
     crate_features = ["testing"],
     crate_name = "cladefs_fs",
     proc_macro_deps = _PROC_MACROS,
+    tags = ["manual"],
     deps = _BASE_DEPS + [
         "//crates/bucket_cell:bucket_cell_keys_testing",
         "//crates/cladefs_core:cladefs_core_testing",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/local_cell:local_cell_keys_testing",
-    ] + all_crate_deps(normal = True),
-)
-
-cladefs_rust_library(
-    name = "cladefs_fs_tests_kms",
-    srcs = _LIB_SRCS,
-    aliases = MADSIM_TOKIO_ALIAS,
-    crate_features = ["testing", "tests-kms"],
-    crate_name = "cladefs_fs",
-    proc_macro_deps = _PROC_MACROS,
-    deps = _BASE_DEPS + [
-        "//crates/bucket_cell:bucket_cell_testing",
-        "//crates/cladefs_core:cladefs_core_tests_kms",
-        "//crates/extent_frame:extent_frame_testing",
-        "//crates/local_cell:local_cell_testing",
     ] + all_crate_deps(normal = True),
 )
 

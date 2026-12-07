@@ -55,6 +55,7 @@ cladefs_rust_library(
     aliases = MADSIM_TOKIO_ALIAS,
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
     deps = _KEYS_TESTING_DEPS + all_crate_deps(normal = True),
 )
 
@@ -65,6 +66,7 @@ cladefs_rust_library(
     crate_features = ["unkept"],
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
     deps = _KEYS_TESTING_DEPS + all_crate_deps(normal = True),
 )
 
@@ -102,6 +104,7 @@ cladefs_rust_library(
     ],
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = ["manual"],
     deps = _TEST_DEPS + [
         "@crates//:shuttle",
     ] + all_crate_deps(normal = True),
