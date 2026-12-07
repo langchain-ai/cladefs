@@ -10663,6 +10663,10 @@ async fn day_listing_proves_over_32k_retired_packs_absent_without_eviction() {
     reader.cas.not_found_retire_gen.fetch_add(1, Ordering::Release);
 
     let baseline = reader.cas.refresher.retired_probe_pass();
+    // Queue a today-day key as a foreground priority probe too: after the clean day listing proves
+    // all keys absent and returns early, the satisfied priority must be drained so subsequent
+    // ordinary misses do not bypass the empty-scan cooldown (review 850 #4987).
+    reader.cas.refresher.prioritize_retired_probes(vec![Arc::clone(&first_key)]);
     reader.cas.refresher.refresh_packs().await.unwrap();
 
     assert!(
@@ -10672,6 +10676,10 @@ async fn day_listing_proves_over_32k_retired_packs_absent_without_eviction() {
     assert!(
         reader.cas.refresher.was_retired_pack_proved_absent_since(&last_key, baseline),
         "board 16643 / #4934: last of 32,769 retired packs must retain absence proof"
+    );
+    assert!(
+        !reader.cas.refresher.has_prioritized_retired_probes(),
+        "review 850 #4987: satisfied day-listed priority probes must be drained"
     );
 }
 

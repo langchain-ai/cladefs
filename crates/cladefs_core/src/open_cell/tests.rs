@@ -3340,10 +3340,16 @@ async fn map_many_keeping_private_failure_does_not_install_partial_zeros() {
     open_cell.close().await;
 }
 
-/// Board 16475: closed `OpenCell::inspect` on an unborn cell must inspect strictly read-only
-/// under its read-only claim without writing to the bucket or removing `Unborn`; and once the
-/// background head making settles (or another writer takes the cell), `inspect` must never drop
-/// its read-only claim to open the cell as a writer or fence the live writer.
+/// Board 16475 + review 850 #4979/#4980/#4985:
+/// 1. Closed `OpenCell::inspect` on an unborn root whose head PUT has not landed yet succeeds
+///    strictly read-only with 0 bucket PUTs and leaves `Unborn` intact.
+/// 2. Closed `OpenCell::inspect` on an unborn local fork child (`Made::Forking`) succeeds strictly
+///    read-only instead of failing with `NoCell` (#4979).
+/// 3. Delayed head-create reply hiding a remote takeover at a higher placement token is caught by
+///    read-only bucket validation (`ESTALE`) instead of serving stale local unborn metadata (#4980).
+/// 4. Equal-token handoff race: gating `inspect` while `settle` completes and another writer takes
+///    the cell at the EXACT SAME placement token returns `Ok(inspected)`, issues 0 bucket PUTs,
+///    and leaves the live writer unfenced (#4985).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer() {
     use bucket_cell::object_bucket::ObjectBucket;
@@ -3351,9 +3357,17 @@ async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer
     #[derive(Debug)]
     struct GatedStore {
         inner: object_store::memory::InMemory,
-        hold_first_head_put: Arc<tokio::sync::Semaphore>,
-        head_put_entered: Arc<tokio::sync::Notify>,
-        held_once: std::sync::atomic::AtomicBool,
+        /// If `Some((key_suffix, delay_after_put, sem, entered))`, pauses the matching `put_opts`
+        /// either BEFORE writing to `inner` (`delay_after_put == false`) or AFTER writing to
+        /// `inner` (`delay_after_put == true`, simulating a delayed HTTP reply; #4980).
+        put_gate: std::sync::Mutex<
+            Option<(String, bool, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>,
+        >,
+        /// Optional one-shot gate on `get_opts` matching `key_suffix` (for gating mid-inspect
+        /// equal-token handoff races; #4985).
+        get_gate: std::sync::Mutex<
+            Option<(String, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>,
+        >,
         puts: std::sync::Mutex<Vec<String>>,
     }
     impl std::fmt::Display for GatedStore {
@@ -3374,17 +3388,27 @@ async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer
             Self: 'async_trait,
         {
             let key = location.to_string();
-            let hold = key.ends_with("/head") && !self.held_once.swap(true, Ordering::AcqRel);
-            let sem = Arc::clone(&self.hold_first_head_put);
-            let notify = Arc::clone(&self.head_put_entered);
+            let gate = {
+                let mut g = self.put_gate.lock().unwrap();
+                if g.as_ref().is_some_and(|(suffix, ..)| key.ends_with(suffix)) {
+                    g.take()
+                } else {
+                    None
+                }
+            };
             let loc = location.clone();
             Box::pin(async move {
-                if hold {
+                if let Some((_, false, sem, notify)) = &gate {
                     notify.notify_one();
                     let _permit = sem.acquire().await.unwrap();
                 }
                 self.puts.lock().unwrap().push(key);
-                self.inner.put_opts(&loc, payload, opts).await
+                let res = self.inner.put_opts(&loc, payload, opts).await;
+                if let Some((_, true, sem, notify)) = &gate {
+                    notify.notify_one();
+                    let _permit = sem.acquire().await.unwrap();
+                }
+                res
             })
         }
         fn put_multipart_opts<'life0, 'life1, 'async_trait>(
@@ -3412,7 +3436,23 @@ async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer
             'life1: 'async_trait,
             Self: 'async_trait,
         {
-            self.inner.get_opts(location, options)
+            let key = location.to_string();
+            let gate = {
+                let mut g = self.get_gate.lock().unwrap();
+                if g.as_ref().is_some_and(|(suffix, ..)| key.ends_with(suffix)) {
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            let loc = location.clone();
+            Box::pin(async move {
+                if let Some((_, sem, notify)) = gate {
+                    notify.notify_one();
+                    let _permit = sem.acquire().await.unwrap();
+                }
+                self.inner.get_opts(&loc, options).await
+            })
         }
         fn delete_stream(
             &self,
@@ -3460,98 +3500,81 @@ async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer
 
     let host = crate::Host::new();
     let dir = tempfile::tempdir().unwrap();
-    let hold_sem = Arc::new(tokio::sync::Semaphore::new(0));
-    let head_entered = Arc::new(tokio::sync::Notify::new());
     let store = Arc::new(GatedStore {
         inner: object_store::memory::InMemory::new(),
-        hold_first_head_put: Arc::clone(&hold_sem),
-        head_put_entered: Arc::clone(&head_entered),
-        held_once: std::sync::atomic::AtomicBool::new(false),
+        put_gate: std::sync::Mutex::new(None),
+        get_gate: std::sync::Mutex::new(None),
         puts: std::sync::Mutex::new(Vec::new()),
     });
     let bucket = Arc::new(ObjectBucket::new(store.clone(), "board-16475").unrouted());
     let bucket_url = format!("memory:///board-16475-{:p}", Arc::as_ptr(&bucket));
     crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+    let placement_token = host_cell::keeping_on(&host).unwrap().token;
 
-    // 1. Create a cell whose background head making is paused at `head` PUT, write a block, and
-    //    close it while still unborn (`Left::Unborn` in `host.local()`).
-    let cell_path = dir.path().join("cell");
-    let cell = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Opening::here_on(Arc::clone(&host)).unwrap().create_kept(
-            &cell_path,
-            64 << 20,
-            CellOf::New(host_cell::DEFAULT_TENANT),
-            &bucket_url,
-        ),
-    )
-    .await
-    .expect("create_kept timed out")
-    .unwrap();
-    let cell_id = cell.cell();
-    tokio::time::timeout(std::time::Duration::from_secs(5), head_entered.notified())
+    // 1. Unborn root whose head PUT has not landed yet: inspect read-only with 0 PUTs, leaving
+    //    `Unborn` intact.
+    let sem1 = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered1 = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some(("/head".to_owned(), false, Arc::clone(&sem1), Arc::clone(&entered1)));
+    let cell_path = dir.path().join("cell-root");
+    let cell = Opening::here_on(Arc::clone(&host))
+        .unwrap()
+        .create_kept(&cell_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
         .await
-        .unwrap_or_else(|_| {
-            panic!("head_entered timed out; puts={:?}", *store.puts.lock().unwrap())
-        });
+        .unwrap();
+    let cell_id = cell.cell();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered1.notified()).await.unwrap();
     write(&cell, id(&cell, 1), 0, &pattern(0x33, BLOCK)).await.unwrap();
     cell.commit_ordered(None).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), cell.close())
-        .await
-        .expect("cell.close() timed out");
-    assert!(
-        host.local().holds_unborn(cell_id, Some(&bucket_url)),
-        "closed cell with paused head making must remain unborn"
-    );
+    cell.close().await;
+    assert!(host.local().holds_unborn(cell_id, Some(&bucket_url)));
 
-    // 2. Inspect while unborn: must succeed strictly read-only with 0 bucket PUTs and leave
-    //    `Unborn` intact for a future opening to adopt.
     store.puts.lock().unwrap().clear();
-    let inspected = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Opening::here_on(Arc::clone(&host)).unwrap().inspect(&cell_path),
-    )
-    .await
-    .expect("unborn inspect timed out")
-    .unwrap();
+    let inspected = Opening::here_on(Arc::clone(&host)).unwrap().inspect(&cell_path).await.unwrap();
     assert_eq!(inspected.cell, cell_id);
     assert_eq!(inspected.info.used, BLOCK as u64);
     assert!(
         store.puts.lock().unwrap().is_empty(),
-        "board 16475: inspecting unborn cell must issue 0 bucket writes"
+        "board 16475: inspecting unborn root must issue 0 bucket writes"
     );
-    assert!(
-        host.local().holds_unborn(cell_id, Some(&bucket_url)),
-        "board 16475: inspecting unborn cell must leave Unborn entry intact"
-    );
+    assert!(host.local().holds_unborn(cell_id, Some(&bucket_url)));
 
-    // 3. Release background head making so `settle` completes, then let another host's writer take
-    //    the cell at a higher epoch (same placement token). Inspecting the local closed directory
-    //    must perform 0 bucket writes and must NEVER fence the live writer.
-    hold_sem.add_permits(1);
+    // 2. Equal-token handoff race (#4985): pause `inspect` on its initial head GET while `making`
+    //    finishes & settles AND another writer takes the cell at the EXACT SAME placement token
+    //    (`Writer::open(bucket, cell_id, holder=99, token=placement_token)`). Resume `inspect` and
+    //    verify it returns `Ok(inspected)` with 0 PUTs and NEVER fences `live_writer`.
+    let get_sem = Arc::new(tokio::sync::Semaphore::new(0));
+    let get_entered = Arc::new(tokio::sync::Notify::new());
+    *store.get_gate.lock().unwrap() =
+        Some(("/head".to_owned(), Arc::clone(&get_sem), Arc::clone(&get_entered)));
+    let host_for_inspect = Arc::clone(&host);
+    let path_for_inspect = cell_path.clone();
+    let inspect_task = tokio::spawn(async move {
+        Opening::here_on(host_for_inspect).unwrap().inspect(&path_for_inspect).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), get_entered.notified()).await.unwrap();
+    // Release the root's head creation so it settles, then take with an equal placement token.
+    sem1.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
         .await
-        .expect("makings_settled timed out");
-    let live_writer = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        bucket_cell::Writer::open(bucket.clone(), cell_id, 1, 99),
-    )
-    .await
-    .expect("Writer::open timed out")
-    .unwrap();
+        .unwrap();
+    let live_writer =
+        bucket_cell::Writer::open(bucket.clone(), cell_id, 99, placement_token).await.unwrap();
     store.puts.lock().unwrap().clear();
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        Opening::here_on(Arc::clone(&host)).unwrap().inspect(&cell_path),
-    )
-    .await
-    .expect("post-settle inspect timed out");
+    get_sem.add_permits(1);
+    let post_settle = tokio::time::timeout(std::time::Duration::from_secs(5), inspect_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("board 16475 / #4985: equal-token inspect must succeed read-only");
+    assert_eq!(post_settle.cell, cell_id);
+    assert_eq!(post_settle.info.used, BLOCK as u64);
     assert!(
         store.puts.lock().unwrap().is_empty(),
-        "board 16475: closed inspect after settle must issue 0 bucket writes: {:?}",
+        "board 16475: closed inspect across equal-token handoff must issue 0 bucket writes: {:?}",
         *store.puts.lock().unwrap()
     );
-    // Live writer must still hold the cell unfenced.
     let seg = live_writer
         .add_segment(
             bucket_cell::batch::SegmentBuilder::from(bucket_cell::batch::Commit {
@@ -3565,13 +3588,102 @@ async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer
     live_writer.upload(seg).await.unwrap();
     assert!(
         live_writer.acknowledge().await.is_ok(),
-        "board 16475: closed inspect must never fence a live writer"
+        "board 16475: closed inspect must never fence an equal-token live writer"
     );
+
+    // 3. Delayed head-create reply hiding a remote takeover (#4980): let `head` PUT land in
+    //    `inner` while delaying its reply back to `making`, let another host take at `token + 1`,
+    //    and verify `inspect` returns `ESTALE` rather than stale unborn metadata.
+    let sem2 = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some(("/head".to_owned(), true, Arc::clone(&sem2), Arc::clone(&entered2)));
+    let cell2_path = dir.path().join("cell-delayed-reply");
+    let cell2 = Opening::here_on(Arc::clone(&host))
+        .unwrap()
+        .create_kept(&cell2_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    let cell2_id = cell2.cell();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered2.notified()).await.unwrap();
+    cell2.close().await;
+    assert!(
+        host.local().holds_unborn(cell2_id, Some(&bucket_url)),
+        "cell2 must still appear unborn while head create reply is delayed"
+    );
+    let _remote_taker =
+        bucket_cell::Writer::open(bucket.clone(), cell2_id, 100, placement_token + 1)
+            .await
+            .unwrap();
+    let err = Opening::here_on(Arc::clone(&host)).unwrap().inspect(&cell2_path).await.unwrap_err();
+    assert_eq!(
+        err.errno(),
+        Some(Errno::ESTALE),
+        "review 850 #4980: delayed head create reply must not hide higher-token remote takeover: \
+         {err:#}"
+    );
+    sem2.add_permits(1);
+    host.local().makings_settled().await;
+
+    // 4. Unborn local fork child (`Made::Forking`, review 850 #4979): pause the child's background
+    //    head PUT, close the child while unborn, and verify `inspect` succeeds read-only with the
+    //    inherited extent's used bytes instead of failing with `NoCell`.
+    let base_path = dir.path().join("base-for-local-fork");
+    let base = Opening::here_on(Arc::clone(&host))
+        .unwrap()
+        .create_kept(&base_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    write(&base, id(&base, 1), 0, &pattern(0x44, BLOCK)).await.unwrap();
+    base.commit(None).await.unwrap();
+    let ver_path = dir.path().join("kept-version");
+    base.uploaded_version_at(&ver_path).await.unwrap();
+    let ver =
+        Opening::here_on(Arc::clone(&host)).unwrap().for_host().open(&ver_path).await.unwrap();
+
+    let fork_child_id =
+        bucket_cell::layout::CellId { tenant: base.cell().tenant, id: base.cell().id + 77 };
+    let fork_child_head_suffix = bucket_cell::layout::head(fork_child_id);
+    let sem3 = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered3 = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some((fork_child_head_suffix, false, Arc::clone(&sem3), Arc::clone(&entered3)));
+    let fork_path = dir.path().join("unborn-fork-child");
+    let fork_child = ver
+        .fork_local(&fork_path, (fork_child_id, None), Opening::here_on(Arc::clone(&host)).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered3.notified()).await.unwrap();
+    fork_child.close().await;
+    assert!(host.local().holds_unborn(fork_child_id, Some(&bucket_url)));
+    store.puts.lock().unwrap().clear();
+    let inspected_fork =
+        Opening::here_on(Arc::clone(&host)).unwrap().inspect(&fork_path).await.unwrap();
+    assert_eq!(inspected_fork.cell, fork_child_id);
+    assert_eq!(
+        inspected_fork.info.used, BLOCK as u64,
+        "review 850 #4979: inspecting unborn local fork child must report inherited used bytes"
+    );
+    assert!(
+        store.puts.lock().unwrap().is_empty(),
+        "review 850 #4979: inspecting unborn local fork child must issue 0 bucket writes"
+    );
+    sem3.add_permits(1);
+    host.local().makings_settled().await;
+    ver.close().await;
+    base.close().await;
 }
 
-/// Board 16542: live `fork_to` drops its scratch version asynchronously on the uploader loop so
-/// `ForkCell` does not wait for the drop's bucket state write, and `within_versions` flushes
-/// pending background drops before returning `EMLINK` at `MAX_VERSIONS - 1`.
+/// Board 16542 + review 850 #4981/#4982/#4983/#4986:
+/// 1. Live `fork_to` drops its scratch version asynchronously on the uploader loop without
+///    blocking on the drop's bucket state write.
+/// 2. Live-host `make_version(Some(keep_last))` flushes pending scratch drops before cutting so
+///    user versions are never trimmed behind an in-flight scratch version (#4981).
+/// 3. At `MAX_VERSIONS - 1`, gating the first fork's background drop proves the second fork waits
+///    in `within_versions` until the pending drop lands and then succeeds (#4986).
+/// 4. Queueing a drop after `Uploader::stop()` never strands `flush_pending_drops()` (#4983), and
+///    a bucket failure that stops the writer during a background drop publishes `uploader.failed()`
+///    (#4982).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versions() {
     use bucket_cell::object_bucket::ObjectBucket;
@@ -3580,6 +3692,7 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
     struct PauseDropStateStore {
         inner: object_store::memory::InMemory,
         pause_drop_state: std::sync::atomic::AtomicBool,
+        fail_state_put: std::sync::atomic::AtomicBool,
         drop_sem: Arc<tokio::sync::Semaphore>,
         drop_entered: Arc<tokio::sync::Notify>,
     }
@@ -3601,15 +3714,28 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
             Self: 'async_trait,
         {
             let key = location.to_string();
-            let hold =
-                key.contains("/state/") && self.pause_drop_state.swap(false, Ordering::AcqRel);
+            let fail = key.contains("/state/") && self.fail_state_put.load(Ordering::Acquire);
+            let hold = !fail
+                && key.contains("/state/")
+                && self.pause_drop_state.swap(false, Ordering::AcqRel);
             let sem = Arc::clone(&self.drop_sem);
             let notify = Arc::clone(&self.drop_entered);
             let loc = location.clone();
             Box::pin(async move {
+                if fail {
+                    // Non-retryable `Refusal::Denied` so `states::create` fails immediately and
+                    // stops the `Writer` without backoff or idempotency re-reads.
+                    return Err(object_store::Error::PermissionDenied {
+                        path: key,
+                        source: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "injected state put denial",
+                        )),
+                    });
+                }
                 if hold {
                     notify.notify_one();
-                    let _permit = sem.acquire().await.unwrap();
+                    sem.acquire().await.unwrap().forget();
                 }
                 self.inner.put_opts(&loc, payload, opts).await
             })
@@ -3692,6 +3818,7 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
     let store = Arc::new(PauseDropStateStore {
         inner: object_store::memory::InMemory::new(),
         pause_drop_state: std::sync::atomic::AtomicBool::new(false),
+        fail_state_put: std::sync::atomic::AtomicBool::new(false),
         drop_sem: Arc::clone(&drop_sem),
         drop_entered: Arc::clone(&drop_entered),
     });
@@ -3702,26 +3829,33 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
     crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
 
     let parent_path = dir.path().join("parent");
-    let parent = Opening::here_on(Arc::clone(&host))
-        .unwrap()
-        .create_kept(&parent_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
-        .await
-        .unwrap();
+    let parent = Arc::new(
+        Opening::here_on(Arc::clone(&host))
+            .unwrap()
+            .create_kept(
+                &parent_path,
+                64 << 20,
+                CellOf::New(host_cell::DEFAULT_TENANT),
+                &bucket_url,
+            )
+            .await
+            .unwrap(),
+    );
     write(&parent, id(&parent, 1), 0, &pattern(0x55, BLOCK)).await.unwrap();
     parent.commit(None).await.unwrap();
     parent.wait_uploaded().await.unwrap();
+    let user_a = parent.make_version(None).await.unwrap();
 
-    // Arm the pause right after the fork's `fork::made` failpoint so ONLY the scratch version's
-    // drop state write is paused, NOT the fork's own version-cutting state write.
+    // 1. Live `fork_to` must return immediately while its scratch-version drop PUT is paused; and
+    //    a windowed `make_version(Some(2))` must wait for the pending drop so `user_a` is NEVER
+    //    trimmed behind the in-flight scratch version (review 850 #4981).
     let store_for_cb = Arc::clone(&store);
-    let _guard = fail::FailGuard::with_callback("fork::made", move || {
+    let guard1 = fail::FailGuard::with_callback("fork::made", move || {
         store_for_cb.pause_drop_state.store(true, Ordering::Release);
     })
     .unwrap();
-
-    // 1. Live `fork_to` must return immediately while the scratch version drop PUT is paused!
     let child1 =
-        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 1 };
+        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 1001 };
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         parent.fork_to(dir.path().join("child1"), child1),
@@ -3729,34 +3863,128 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
     .await
     .expect("board 16542: live fork_to must not block on scratch version drop PUT")
     .unwrap();
-    drop(_guard);
+    drop(guard1);
 
-    // Wait for the background drop task to hit the paused state PUT, then release it and verify
-    // the scratch version disappears.
     tokio::time::timeout(std::time::Duration::from_secs(5), drop_entered.notified())
         .await
         .expect("background scratch version drop must start on uploader loop");
-    drop_sem.add_permits(1);
-    parent.uploader().unwrap().flush_pending_drops().await;
+    let parent_for_v = Arc::clone(&parent);
+    let mut make_b = tokio::spawn(async move { parent_for_v.make_version(Some(2)).await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert!(
-        parent.versions().await.is_empty(),
-        "board 16542: scratch version must be removed once background drop completes"
+        !make_b.is_finished(),
+        "review 850 #4981: windowed make_version(Some(2)) must wait for pending scratch drop"
+    );
+    drop_sem.add_permits(1);
+    let user_b = tokio::time::timeout(std::time::Duration::from_secs(5), &mut make_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let kept_ids: Vec<u64> = parent.versions().await.into_iter().map(|v| v.id).collect();
+    assert_eq!(
+        kept_ids,
+        vec![user_a, user_b],
+        "review 850 #4981: user_a must be preserved when make_version(Some(2)) follows live fork"
     );
 
-    // 2. Fill parent to `MAX_VERSIONS - 1` versions and run two back-to-back live forks:
-    //    `within_versions` must flush the first fork's pending background drop instead of failing
-    //    the second fork with `EMLINK`.
-    for _ in 0..(bucket_cell::layout::MAX_VERSIONS - 1) {
-        parent.make_version(None).await.unwrap();
+    // 2. Fill parent to `MAX_VERSIONS - 1` versions, gate `child2`'s background drop at
+    //    `upload::drop_versions` (strictly BEFORE `writer.drop_versions` acquires `writer.held`,
+    //    so `parent.versions()` immediately observes `MAX_VERSIONS` without blocking on the head
+    //    lock; review 850 #4986). Verify `child3` waits in `within_versions` until released, then
+    //    succeeds with all `MAX_VERSIONS - 1` named versions preserved.
+    let mut expected_ids = kept_ids;
+    while expected_ids.len() < bucket_cell::layout::MAX_VERSIONS - 1 {
+        expected_ids.push(parent.make_version(None).await.unwrap());
     }
+    let gate_state = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+    let gate_for_cb = Arc::clone(&gate_state);
+    let guard2 = fail::FailGuard::with_callback("upload::drop_versions", move || {
+        let (lock, cvar) = &*gate_for_cb;
+        let mut guard = lock.lock().unwrap();
+        guard.0 = true;
+        cvar.notify_all();
+        let _ = cvar.wait_timeout_while(guard, std::time::Duration::from_secs(5), |state| !state.1);
+    })
+    .unwrap();
     let child2 =
-        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 2 };
-    let child3 =
-        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 3 };
+        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 1002 };
     parent.fork_to(dir.path().join("child2"), child2).await.unwrap();
-    parent.fork_to(dir.path().join("child3"), child3).await.unwrap();
+    // Wait until `child2`'s background drop is parked BEFORE `writer.held`.
+    {
+        let (lock, cvar) = &*gate_state;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, std::time::Duration::from_secs(5), |state| !state.0)
+            .unwrap();
+        assert!(guard.0, "child2 background drop must enter upload::drop_versions gate");
+    }
+    // `writer.held` is uncontested, so `parent.versions()` immediately reports `MAX_VERSIONS`.
+    assert_eq!(
+        parent.versions().await.len(),
+        bucket_cell::layout::MAX_VERSIONS,
+        "review 850 #4986: cell must be at MAX_VERSIONS with writer.held uncontested"
+    );
+    let child3 =
+        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 1003 };
+    let parent_for_c3 = Arc::clone(&parent);
+    let c3_path = dir.path().join("child3");
+    let mut c3_task = tokio::spawn(async move { parent_for_c3.fork_to(c3_path, child3).await });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !c3_task.is_finished(),
+        "review 850 #4986: child3 at MAX_VERSIONS-1 must wait in within_versions for child2's \
+         pending scratch drop instead of returning EMLINK"
+    );
+    {
+        let (lock, cvar) = &*gate_state;
+        let mut guard = lock.lock().unwrap();
+        guard.1 = true;
+        cvar.notify_all();
+    }
+    drop(guard2);
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut c3_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     parent.uploader().unwrap().flush_pending_drops().await;
-    assert_eq!(parent.versions().await.len(), bucket_cell::layout::MAX_VERSIONS - 1);
+    let final_ids: Vec<u64> = parent.versions().await.into_iter().map(|v| v.id).collect();
+    assert_eq!(final_ids, expected_ids);
 
-    parent.close().await;
+    // 3. Review 850 #4983: queueing a background drop AFTER `uploader.stop()` completes must not
+    //    strand `flush_pending_drops()`.
+    let uploader = parent.uploader().unwrap();
+    uploader.stop().await;
+    uploader.drop_versions_background(std::collections::BTreeSet::from([0xdead_beef]));
+    tokio::time::timeout(std::time::Duration::from_secs(5), uploader.flush_pending_drops())
+        .await
+        .expect("review 850 #4983: flush_pending_drops must not hang after clean stop");
+    Arc::try_unwrap(parent).ok().expect("test holds sole Arc<OpenCell>").close().await;
+
+    // 4. Review 850 #4982: a bucket failure during a background drop that stops the `Writer` must
+    //    publish `uploader.failed()` rather than leaving a dead writer behind a healthy uploader.
+    let fail_path = dir.path().join("parent-drop-fail");
+    let fail_parent = Opening::here_on(Arc::clone(&host))
+        .unwrap()
+        .create_kept(&fail_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    write(&fail_parent, id(&fail_parent, 1), 0, &pattern(0x66, BLOCK)).await.unwrap();
+    fail_parent.commit(None).await.unwrap();
+    fail_parent.wait_uploaded().await.unwrap();
+    let v_fail = fail_parent.make_version(None).await.unwrap();
+    fail_parent.wait_uploaded().await.unwrap();
+    store.fail_state_put.store(true, Ordering::Release);
+    let fail_uploader = fail_parent.uploader().unwrap();
+    fail_uploader.drop_versions_background(std::collections::BTreeSet::from([v_fail]));
+    tokio::time::timeout(std::time::Duration::from_secs(5), fail_uploader.flush_pending_drops())
+        .await
+        .expect("flush_pending_drops must return once failing background drop stops writer");
+    assert!(
+        fail_uploader.failed().is_some(),
+        "review 850 #4982: background drop stopping writer must publish uploader.failed()"
+    );
+    store.fail_state_put.store(false, Ordering::Release);
+    fail_parent.close().await;
 }

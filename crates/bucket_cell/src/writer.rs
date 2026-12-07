@@ -102,6 +102,20 @@ struct First {
 struct Prepared {
     next: layout::Head,
     named: BTreeSet<u64>,
+    removed_named: BTreeSet<u64>,
+    switched: bool,
+    retire_through: Option<u64>,
+}
+
+/// Monotonic floor of a layout-39 state whose `states::create` was initiated but not yet counted
+/// by `states::count` (review 850 #4978): if the caller's future is cancelled between `PUT state`
+/// and `GET head`, any subsequent state publication builds on `head` instead of rolling back to
+/// `held.head`.
+struct UncountedPub {
+    head: layout::Head,
+    through: Option<u64>,
+    named: BTreeSet<u64>,
+    removed_named: BTreeSet<u64>,
     switched: bool,
 }
 
@@ -311,6 +325,10 @@ struct Inner {
     /// cladefs (layout 39): the segment cutting each version, as its writer took it: which of
     /// those dropped a state's `end` covers, so that it names them dropped no more.
     cut_at: BTreeMap<u64, u64>,
+    /// cladefs (layout 39): any state whose `PUT` was initiated but not yet counted (review 850
+    /// #4978), preventing a cancelled `acknowledge` or `write_state` from rolling back published
+    /// bucket state.
+    uncounted_pub: Option<UncountedPub>,
     /// cladefs: bounded, structurally shared snapshots captured when each version's cutting
     /// segment is acknowledged and pruned on explicit drops, rolling `keep_last` retention, and
     /// FIFO cap so live forks (`Uploader::fork_version`) pass `CheckpointHint::State` without
@@ -499,6 +517,7 @@ impl<B: Bucket> Writer<B> {
                 cuts: Vec::new(),
                 since_state: 0,
                 cut_at: BTreeMap::new(),
+                uncounted_pub: None,
                 version_states: BTreeMap::new(),
                 version_state_order: std::collections::VecDeque::new(),
                 cached_spent: None,
@@ -1246,8 +1265,12 @@ impl<B: Bucket> Writer<B> {
     async fn acknowledge_by_get(&self) -> Result<Option<u64>, Error> {
         let Some(Naming { through, cuts, .. }) = self.naming()? else {
             // Nothing new: what it recovered is acknowledged only once its lazy open's first
-            // state counts (review 739).
+            // state counts (review 739), and any previously initiated uncounted state publication
+            // must be counted before returning (review 850 #4978).
             self.settle().await?;
+            if self.inner().uncounted_pub.is_some() {
+                self.write_state(false, |head| head).await?;
+            }
             return Ok(self.inner().state.through);
         };
         failpoint!("writer::acknowledge");
@@ -1260,10 +1283,16 @@ impl<B: Bucket> Writer<B> {
             self.settle().await?;
             let mut held = self.held.lock().await;
             let prepared = self.prepare_state_with(&held, Some((through, &cuts)), |head| head)?;
-            if prepared.next != held.head {
+            let needs_write = prepared.next != held.head || self.inner().uncounted_pub.is_some();
+            if needs_write {
                 let n = self.numbered();
                 let state = layout::EpochState::of(&prepared.next, self.epoch, n);
                 failpoint!("writer::state");
+                // Record the monotonic publication floor BEFORE `states::create` so a future
+                // cancelled after `PUT state` and before `GET head` can never roll back published
+                // state on a subsequent `share_version` / `drop_versions` / `checkpoint` (review
+                // 850 #4978).
+                self.record_uncounted_pub(&prepared);
                 let written = async {
                     states::create(&*self.bucket, self.cell, &state).await?;
                     states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
@@ -1277,7 +1306,6 @@ impl<B: Bucket> Writer<B> {
                     if let Some(error) = &inner.stopped {
                         return Err(error.clone());
                     }
-                    self.retire_locked(&mut inner, through)?;
                     self.landed_state_locked(&mut inner, &mut held, prepared, n)?;
                     inner.state.through
                 };
@@ -1327,13 +1355,29 @@ impl<B: Bucket> Writer<B> {
             let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
             inner.cuts.extend(fresh);
             let switch = (inner.fast_wal_switch.as_ref()).is_some_and(|(at, _)| through >= *at);
-            !inner.cuts.is_empty() || switch || inner.since_state >= STATE_EVERY
+            !inner.cuts.is_empty()
+                || switch
+                || inner.since_state >= STATE_EVERY
+                || inner.uncounted_pub.is_some()
         };
         if due {
             self.write_state(false, |head| head).await?;
         }
         failpoint!("writer::acknowledged");
         Ok(self.inner().state.through)
+    }
+
+    /// Records `prepared` as the monotonic uncounted publication floor before `states::create`
+    /// begins (review 850 #4978).
+    fn record_uncounted_pub(&self, prepared: &Prepared) {
+        let mut inner = self.inner();
+        inner.uncounted_pub = Some(UncountedPub {
+            head: prepared.next.clone(),
+            through: prepared.retire_through,
+            named: prepared.named.clone(),
+            removed_named: prepared.removed_named.clone(),
+            switched: prepared.switched,
+        });
     }
 
     /// Whether acknowledging segments through `through` (with version cuts `cuts`) already requires
@@ -1356,7 +1400,8 @@ impl<B: Bucket> Writer<B> {
         Ok(!inner.cuts.is_empty()
             || fresh_cuts
             || switch
-            || inner.since_state.saturating_add(retiring) >= STATE_EVERY)
+            || inner.since_state.saturating_add(retiring) >= STATE_EVERY
+            || inner.uncounted_pub.is_some())
     }
 
     /// cladefs: writes the writer's next state (layout 39, doc-33): what `change` makes of its
@@ -1375,12 +1420,13 @@ impl<B: Bucket> Writer<B> {
         self.settle().await?;
         let mut held = self.held.lock().await;
         let prepared = self.prepare_state(&held, change)?;
-        if !force && prepared.next == held.head {
+        if !force && prepared.next == held.head && self.inner().uncounted_pub.is_none() {
             return Ok(());
         }
         let n = self.numbered();
         let state = layout::EpochState::of(&prepared.next, self.epoch, n);
         failpoint!("writer::state");
+        self.record_uncounted_pub(&prepared);
         let written = async {
             states::create(&*self.bucket, self.cell, &state).await?;
             states::count(&*self.bucket, self.cell, (self.epoch, self.holder)).await
@@ -1404,28 +1450,30 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// Shared state-preparation helper for both [`Writer::write_state`] and the fused
-    /// `PUT state -> GET head` path in [`Writer::acknowledge_by_get`] (board 16543). When
-    /// `acknowledging` is `Some((through, cuts))`, the pending prefix through `through` and its
-    /// unretired `cuts` are folded into `Prepared` without mutating `inner` before `states::count`
-    /// succeeds.
+    /// `PUT state -> GET head` path in [`Writer::acknowledge_by_get`] (board 16543, review 850
+    /// #4978/#4988). When `acknowledging` is `Some((through, cuts))`, the pending prefix through
+    /// `through` and its unretired `cuts` are folded into `Prepared` without mutating `inner`
+    /// before `states::count` succeeds.
     fn prepare_state_with(
         &self,
         held: &Held,
         acknowledging: Option<(u64, &[(u64, layout::NewVersion)])>,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<Prepared, Error> {
-        let (mut next, named, switched) = {
+        let (mut next, prev_named, named, prior_removed, switched, retire_through) = {
             let inner = self.inner();
             if let Some(error) = &inner.stopped {
                 return Err(error.clone());
             }
-            let mut next = held.head.clone();
+            let base_head = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
+            let mut next = base_head.clone();
+            let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
             let before = inner.state.through;
-            let effective_through = match (before, acknowledging) {
-                (Some(done), Some((through, _))) => Some(done.max(through)),
-                (None, Some((through, _))) => Some(through),
-                (done, None) => done,
-            };
+            let mut retire_through = inner.uncounted_pub.as_ref().and_then(|p| p.through);
+            if let Some((through, _)) = acknowledging {
+                retire_through = Some(retire_through.map_or(through, |done| done.max(through)));
+            }
+            let effective_through = before.into_iter().chain(retire_through).max();
             if let Some(through) = effective_through {
                 next = next.holding(self.epoch, through.saturating_add(1));
             }
@@ -1443,7 +1491,10 @@ impl<B: Bucket> Writer<B> {
                     }
                 }
             }
-            let named: BTreeSet<u64> = ready.iter().map(|(_, cut)| cut.id).collect();
+            let mut named: BTreeSet<u64> = ready.iter().map(|(_, cut)| cut.id).collect();
+            if let Some(prior) = &inner.uncounted_pub {
+                named.extend(prior.named.iter().copied());
+            }
             let kept = ready.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
             next = next.naming(kept.map(|(at, cut)| (*at, cut)));
             if let Some(landed) =
@@ -1451,27 +1502,42 @@ impl<B: Bucket> Writer<B> {
             {
                 next.checkpoint = Some((landed, self.epoch));
             }
-            let switched = (inner.fast_wal_switch.as_ref())
+            let switched_now = (inner.fast_wal_switch.as_ref())
                 .filter(|(at, _)| effective_through.is_some_and(|through| through >= *at))
                 .map(|(_, fast_wal)| fast_wal.clone());
-            if let Some(fast_wal) = &switched {
+            if let Some(fast_wal) = &switched_now {
                 next.fast_wal = fast_wal.clone();
             }
-            (next, named, switched.is_some())
+            let switched =
+                switched_now.is_some() || inner.uncounted_pub.as_ref().is_some_and(|p| p.switched);
+            let prior_removed =
+                inner.uncounted_pub.as_ref().map(|p| p.removed_named.clone()).unwrap_or_default();
+            (next, prev_named, named, prior_removed, switched, retire_through)
         };
         next = change(next);
         let end = next.end;
+        // Any version that was already named in `base_head.versions` (cutting segment `< end`) and
+        // is now removed from `next.versions` needs no `dropped` tombstone: no future taker can
+        // re-walk its segment past `end` (review 850 #4988).
+        let mut removed_named = prior_removed;
+        for id in prev_named {
+            if next.version(id).is_none() {
+                removed_named.insert(id);
+            }
+        }
         next.dropped = match rules().dropped_named {
             true => {
                 let inner = self.inner();
-                let covered = |id: &u64| inner.cut_at.get(id).is_some_and(|&at| at < end);
+                let covered = |id: &u64| {
+                    removed_named.contains(id) || inner.cut_at.get(id).is_some_and(|&at| at < end)
+                };
                 inner.dropped.iter().copied().filter(|id| !covered(id)).collect()
             }
             // Without the rule, as specs/bucket's NoDroppedNamed shows it needed: none.
             false => Vec::new(),
         };
         next.state = held.head.state;
-        Ok(Prepared { next, named, switched })
+        Ok(Prepared { next, named, removed_named, switched, retire_through })
     }
 
     /// cladefs: the number of the state about to be written, `next_state`'s, never handed out
@@ -1509,7 +1575,11 @@ impl<B: Bucket> Writer<B> {
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
         }
-        let Prepared { mut next, named, switched } = prepared;
+        let Prepared { mut next, named, removed_named, switched, retire_through } = prepared;
+        if let Some(through) = retire_through {
+            self.retire_locked(inner, through)?;
+        }
+        inner.uncounted_pub = None;
         let end = next.end;
         next.state = Some((self.epoch, n));
         held.head = next;
@@ -1522,6 +1592,9 @@ impl<B: Bucket> Writer<B> {
             (inner.cut_at.iter()).filter(|&(_, &at)| at < end).map(|(&id, _)| id).collect();
         for id in covered {
             inner.cut_at.remove(&id);
+            inner.dropped.remove(&id);
+        }
+        for id in removed_named {
             inner.dropped.remove(&id);
         }
         prune_version_states(inner, &held.head);
@@ -1819,7 +1892,14 @@ impl<B: Bucket> Writer<B> {
     /// forks of it may be of other tenants' cells while it is (doc-7, Shared versions). Fails with
     /// [`Error::NoCell`] if the head names no such version.
     pub async fn share_version(&self, id: u64, shared: bool) -> Result<(), Error> {
-        if self.held.lock().await.head.version(id).is_none() {
+        let held = self.held.lock().await;
+        let present = {
+            let inner = self.inner();
+            let base = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
+            base.version(id).is_some()
+        };
+        drop(held);
+        if !present {
             return Err(Error::NoCell);
         }
         self.change_versions(|head| head.sharing(id, shared)).await
@@ -3983,16 +4063,23 @@ mod tests {
             assert_eq!(ends(Rules { collector_to_state_end: false, ..Rules::ALL }), 2);
         }
 
-        /// Board 16543: on layout 39, acknowledging a version-cutting segment (as live fork does)
-        /// fuses `PUT state` + `GET head` into one confirmation `GET head` (3 sequential ops total
-        /// including segment upload instead of 4), and still refuses to retire or advance on
-        /// `TakenOver`.
+        /// Board 16543 + review 850 #4978/#4988/#4989: on layout 39, acknowledging a
+        /// version-cutting segment fuses `PUT state` BEFORE `GET head` into one confirmation
+        /// `GET head` (exact ordered sequence `[PUT state, GET head]`), fails with `Fenced` if a
+        /// takeover lands strictly between the landed `PUT state` and `GET head`, never rolls back
+        /// published state when cancelled between `PUT state` and `GET head`, and never accumulates
+        /// already-named dropped scratch IDs in `head.dropped`.
         #[test]
         fn acknowledging_version_cut_on_layout_39_fuses_state_put_and_single_head_get() {
-            #[derive(Debug)]
             struct CountingStore {
                 inner: InMemory,
                 ops: std::sync::Mutex<Vec<(&'static str, String)>>,
+                on_head_get: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+            }
+            impl std::fmt::Debug for CountingStore {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("CountingStore")
+                }
             }
             impl std::fmt::Display for CountingStore {
                 fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4045,7 +4132,16 @@ mod tests {
                     'life1: 'async_trait,
                     Self: 'async_trait,
                 {
-                    self.ops.lock().unwrap().push(("GET", location.to_string()));
+                    let key = location.to_string();
+                    let cb = if key.ends_with("/head") {
+                        self.on_head_get.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                    self.ops.lock().unwrap().push(("GET", key));
                     self.inner.get_opts(location, options)
                 }
                 fn delete_stream(
@@ -4100,8 +4196,11 @@ mod tests {
             }
 
             futures::executor::block_on(async {
-                let store =
-                    Arc::new(CountingStore { inner: InMemory::new(), ops: Default::default() });
+                let store = Arc::new(CountingStore {
+                    inner: InMemory::new(),
+                    ops: Default::default(),
+                    on_head_get: Default::default(),
+                });
                 let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
                 let bucket = Arc::new(
                     ObjectBucket::new(store.clone(), "").with_ratchet(ratchet).as_directory(),
@@ -4110,59 +4209,138 @@ mod tests {
                 let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
                 writer.settle().await.unwrap();
 
-                // Upload a version-cutting segment, clear recorded ops, and acknowledge: must
-                // perform exactly 1 `PUT e/*/state/*` followed by 1 `GET head` (not 2 `GET head`s).
+                // 1. Upload a version-cutting segment, clear recorded ops, and acknowledge: must
+                //    issue strictly `[PUT e/*/state/*, GET head]` in that exact order (review 850
+                //    #4989).
                 let seg = cutting(&writer, 1, 0xa).await;
                 store.ops.lock().unwrap().clear();
                 assert_eq!(writer.acknowledge().await, Ok(Some(seg)));
                 let recorded = store.ops.lock().unwrap().clone();
                 let head_key = layout::head(CELL);
-                let head_gets =
-                    recorded.iter().filter(|(op, key)| *op == "GET" && key == &head_key).count();
-                let state_puts = recorded
-                    .iter()
-                    .filter(|(op, key)| *op == "PUT" && key.contains("/state/"))
-                    .count();
                 assert_eq!(
-                    (state_puts, head_gets),
-                    (1, 1),
-                    "board 16543: version-cutting acknowledge must fuse PUT state + single GET head: \
-                     {recorded:?}"
+                    recorded.len(),
+                    2,
+                    "board 16543: expected exactly [PUT state, GET head], got {recorded:?}"
+                );
+                assert_eq!(recorded[0].0, "PUT", "first op must be PUT state: {recorded:?}");
+                assert!(
+                    recorded[0].1.contains("/state/"),
+                    "first op must target epoch state: {recorded:?}"
+                );
+                assert_eq!(
+                    recorded[1],
+                    ("GET", head_key.clone()),
+                    "second op must be confirmation GET head: {recorded:?}"
                 );
                 let head = writer.head().await;
                 assert_eq!(head.end, seg + 1);
                 assert!(head.version(0xa).is_some(), "version 0xa must be named in head");
 
-                // Safety check: if another writer takes over right before the fused state PUT /
-                // confirmation GET, acknowledge must fail with `TakenOver` without advancing
-                // `head.end` or naming version `0xb`.
-                let _seg2 = cutting(&writer, 2, 0xb).await;
+                // 2. Review 850 #4988: dropping already-named scratch versions across repeated
+                //    live forks must not accumulate obsolete IDs in `head.dropped`.
+                writer.drop_versions(&BTreeSet::from([0xa])).await.unwrap();
+                for i in 1u64..=6 {
+                    cutting(&writer, 10 + i, 0x100 + i).await;
+                    writer.acknowledge().await.unwrap();
+                    writer.drop_versions(&BTreeSet::from([0x100 + i])).await.unwrap();
+                }
+                assert!(
+                    writer.head().await.dropped.is_empty(),
+                    "review 850 #4988: already-named dropped versions must not accumulate in \
+                     head.dropped: {:?}",
+                    writer.head().await.dropped
+                );
+
+                // 3. Review 850 #4989: gate a takeover strictly BETWEEN the landed `PUT state` and
+                //    its confirming `GET head`. Acknowledge must fail with `Fenced` without
+                //    advancing `head.end` or naming `0xb`.
+                let end_before = writer.head().await.end;
+                let _seg2 = cutting(&writer, 20, 0xb).await;
+                store.ops.lock().unwrap().clear();
                 let bucket2 = bucket.clone();
-                let once = AtomicBool::new(false);
-                fail::cfg_callback("writer::state", move || {
-                    if once.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                    let bucket = bucket2.clone();
+                *store.on_head_get.lock().unwrap() = Some(Box::new(move || {
                     std::thread::spawn(move || {
                         futures::executor::block_on(async {
-                            let _ = Writer::open(bucket, CELL, 11, 0).await.unwrap();
+                            let _ = Writer::open(bucket2, CELL, 11, 0).await.unwrap();
                         });
                     })
                     .join()
                     .unwrap();
-                })
-                .unwrap();
+                }));
                 let res = writer.acknowledge().await;
-                fail::remove("writer::state");
+                let recorded = store.ops.lock().unwrap().clone();
+                assert!(
+                    recorded.first().is_some_and(|(op, k)| *op == "PUT" && k.contains("/state/")),
+                    "review 850 #4989: state PUT must have landed before takeover: {recorded:?}"
+                );
                 assert!(
                     matches!(res, Err(Error::Fenced)),
-                    "board 16543: fused acknowledge must fail when taken over: {res:?}"
+                    "board 16543: fused acknowledge must fail when taken over between PUT state \
+                     and GET head: {res:?}"
                 );
                 let head_after = writer.head().await;
-                assert_eq!(head_after.end, seg + 1);
+                assert_eq!(head_after.end, end_before);
                 assert!(head_after.version(0xb).is_none());
             });
+        }
+
+        /// Review 850 #4978: cancelling a fused `acknowledge` after its `PUT state` has landed and
+        /// before `GET head` finishes must preserve the monotonic publication floor so a later
+        /// `share_version` / state write on the live writer cannot resurrect pruned versions or
+        /// roll back `head.end`.
+        #[test]
+        fn cancelled_fused_acknowledge_never_rolls_back_epoch_state() {
+            use crate::testing::{Fault, SimBucket};
+            use std::task::Context;
+
+            let storage = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = SimBucket::new().with_ratchet(storage);
+            let (writer, _) = bucket.served(async {
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap()
+            });
+            // Name versions A (0xa) and B (0xb).
+            let a = cut(&writer, 1, version(0xa, None)).unwrap();
+            bucket.served(writer.upload(a)).0.unwrap();
+            bucket.served(writer.acknowledge()).0.unwrap();
+            let b = cut(&writer, 2, version(0xb, None)).unwrap();
+            bucket.served(writer.upload(b)).0.unwrap();
+            bucket.served(writer.acknowledge()).0.unwrap();
+            assert_eq!(ids(&bucket.served(writer.head()).0), vec![0xa, 0xb]);
+
+            // Upload cut C (0xc) with `keep_last = Some(1)` (pruning A and B), poll `acknowledge`
+            // until its state PUT lands in the bucket, then DROP the `acknowledge` future before
+            // its confirming `GET head` completes.
+            let c = cut(&writer, 3, version(0xc, Some(1))).unwrap();
+            bucket.served(writer.upload(c)).0.unwrap();
+            let states_before = bucket.journal().iter().filter(|k| k.contains("/state/")).count();
+            {
+                let mut acknowledging = std::pin::pin!(writer.acknowledge());
+                let mut context = Context::from_waker(futures::task::noop_waker_ref());
+                while bucket.journal().iter().filter(|k| k.contains("/state/")).count()
+                    == states_before
+                {
+                    assert!(acknowledging.as_mut().poll(&mut context).is_pending());
+                    bucket.complete(0, Fault::None);
+                }
+            }
+            // Before any retry of `acknowledge`, `share_version(0xa, true)` must see that 0xa was
+            // already pruned by the published state and return `Error::NoCell` instead of
+            // republishing `[0xa, 0xb]` at a higher state number.
+            let shared_a = bucket.served(writer.share_version(0xa, true)).0;
+            assert_eq!(
+                shared_a,
+                Err(Error::NoCell),
+                "review 850 #4978: share_version on version pruned by cancelled state must fail \
+                 with NoCell"
+            );
+            // Sharing `0xc` must succeed without resurrecting 0xa/0xb or rolling back `end`, and
+            // must also retire `c` cleanly.
+            bucket.served(writer.share_version(0xc, true)).0.unwrap();
+            let head = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_eq!(ids(&head), vec![0xc]);
+            assert_eq!(head.end, c + 1);
+            assert!(head.version(0xc).unwrap().shared);
         }
     }
 }

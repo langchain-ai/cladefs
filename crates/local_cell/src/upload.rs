@@ -992,34 +992,32 @@ pub struct InspectedDurability {
 /// taking the bucket head, or fencing an active Fast WAL (board 16190, review 719 #4428–#4431).
 /// Returns the opened [`LocalCell`], its [`RingHold`], and cold/Fast-WAL durability metadata
 /// (none for a kept version copy).
-/// Inspects an unborn cell strictly read-only while `claimed` holds the read-only directory claim,
-/// leaving the unborn entry in `host.takings` for a later writer opening to adopt and performing
-/// zero bucket writes or writer takeovers (board 16475). Returns `Ok(None)` if the cell is not
-/// unborn on `host` (or if its background making already settled), so the caller can continue into
-/// [`inspect_cancellable`] under the same read-only claim.
-pub fn inspect_unborn<D: Dir>(
+/// Inspects an unborn cell strictly read-only from its host-local `unborn` plan while `claimed`
+/// holds the read-only directory claim, allowing locally-owned `Made::Forking` plans (review 850
+/// #4979) while checking placement token, kind, and non-deleted flags without mutating `takings`
+/// or writing to the bucket (board 16475).
+fn inspect_unborn_plan<D: Dir>(
     claimed: &crate::ClaimedReadOnly<D>,
-    host: &crate::Host,
+    unborn: &Unborn,
     options: &Options,
-) -> Result<Option<crate::InspectedMetadata>, Failure> {
-    if claimed.version().is_some() {
-        return Ok(None);
-    }
+) -> Result<crate::InspectedMetadata, Failure> {
     let cell = claimed.cell();
-    let Some(unborn) = host.takings.peek_unborn(cell, claimed.bucket()) else {
-        return Ok(None);
-    };
     let placement = claimed.token().unwrap_or(options.token);
     let mut head = unborn.head.clone();
     head.token = head.token.max(unborn.token.load(std::sync::atomic::Ordering::Acquire));
-    head::check_takeable(cell, &head, placement, claimed.kind(), false)?;
+    // Locally-owned unborn fork children carry `Made::Forking` until their background protocol
+    // finishes; validate placement, kind, and deletion flags without letting `Made::writable()`
+    // reject our own in-progress fork as `NoCell` (review 850 #4979).
+    let mut check_head = head.clone();
+    if matches!(check_head.made, bucket_cell::record::Made::Forking { .. }) {
+        check_head.made = bucket_cell::record::Made::Root;
+    }
+    head::check_takeable(cell, &check_head, placement, claimed.kind(), false)?;
     let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
     let cold_uploaded = unborn.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
     let fast_wal = head.fast_wal.clone();
     let taken_cell = TakenCell::of(head, &unborn.state, chain);
-    claimed
-        .inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, fast_wal)
-        .map(Some)
+    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, fast_wal)
 }
 
 /// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
@@ -1033,6 +1031,22 @@ pub fn inspect_unborn<D: Dir>(
 /// the frontier (`#4456`).
 pub async fn inspect_cancellable<D: Dir>(
     claimed: crate::ClaimedReadOnly<D>,
+    bucket: Arc<RoutedBucket>,
+    options: Options,
+    runtime: &Runtime,
+    cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<crate::InspectedMetadata, Failure> {
+    inspect_cancellable_on(claimed, None, bucket, options, runtime, cancel).await
+}
+
+/// Like [`inspect_cancellable`], consulting `host`'s unborn table only when the remote bucket
+/// record is still absent (or still carries this host's own pending `Made::Forking` creation), so
+/// a delayed head-create reply never hides a remote takeover while unborn roots and local forks
+/// still inspect strictly read-only without opening a writer or fencing anyone (board 16475,
+/// review 850 #4979/#4980).
+pub async fn inspect_cancellable_on<D: Dir>(
+    claimed: crate::ClaimedReadOnly<D>,
+    host: Option<&crate::Host>,
     bucket: Arc<RoutedBucket>,
     options: Options,
     runtime: &Runtime,
@@ -1071,8 +1085,26 @@ pub async fn inspect_cancellable<D: Dir>(
         let read = cancel.run(first_read(&*bucket, cell, None)).await?;
         let head_version = read.version().cloned();
         let Some(found) = read.head()? else {
+            if let Some(unborn) =
+                host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()))
+            {
+                cancel.check()?;
+                return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
+            }
             return Err(bucket_cell::Error::NoCell.into());
         };
+        // If this host's own background local-fork creation already published its pending
+        // `Made::Forking` head and no other writer has taken it over, inspect the local unborn
+        // fork plan read-only (review 850 #4979/#4980).
+        if found.forking().is_some()
+            && let Some(unborn) =
+                host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()))
+            && unborn.head.epoch == found.epoch
+            && unborn.head.holder == found.holder
+        {
+            cancel.check()?;
+            return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
+        }
         head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
         let has_deks = !found.deks.is_empty();
         let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
@@ -2203,23 +2235,25 @@ impl<D: Dir> Uploader<D> {
     /// Queues already-uploaded version IDs (such as a completed live fork's scratch version) for
     /// asynchronous removal by the uploader loop so the caller does not wait on the bucket drop
     /// state write and confirmation GET (board 16542). Clean shutdown drains any queued drops
-    /// before closing the writer.
+    /// before closing the writer; drops arriving after the uploader has closed its queue are
+    /// ignored (leaving the version listed in the head for retry, per TASK-609; review 850 #4983).
     pub fn drop_versions_background(&self, ids: BTreeSet<u64>) {
         if ids.is_empty() {
             return;
         }
-        self.shared
-            .pending_drops
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .queued
-            .extend(ids);
+        let mut drops =
+            self.shared.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if drops.closed {
+            return;
+        }
+        drops.queued.extend(ids);
+        drop(drops);
         self.shared.wake.notify_one();
     }
 
     /// Waits for any queued or in-flight background version drops ([`Self::drop_versions_background`])
-    /// to finish (or for the uploader to fail/stop), so `within_versions` does not return `EMLINK`
-    /// while scratch versions from recent live forks are still draining (board 16542).
+    /// to finish (or for the uploader to close/fail), so `within_versions` does not return `EMLINK`
+    /// or prune user versions behind pending scratch drops (board 16542, review 850 #4981/#4983).
     pub async fn flush_pending_drops(&self) {
         loop {
             let listener = self.shared.changed.listen();
@@ -2675,12 +2709,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     fn has_pending_drops(&self) -> bool {
         let drops = self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        !drops.queued.is_empty() || !drops.in_flight.is_empty()
+        !drops.closed && (!drops.queued.is_empty() || !drops.in_flight.is_empty())
+    }
+
+    /// Atomically closes `pending_drops` iff no background drops are queued or in flight, so a
+    /// concurrent `drop_versions_background` racing clean shutdown either joins the drain or sees
+    /// `closed == true` and never strands a `flush_pending_drops` waiter (review 850 #4983).
+    fn try_close_pending_drops(&self) -> bool {
+        let mut drops =
+            self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !drops.queued.is_empty() || !drops.in_flight.is_empty() {
+            return false;
+        }
+        drops.closed = true;
+        drop(drops);
+        self.changed.notify(usize::MAX);
+        true
     }
 
     fn clear_pending_drops(&self) {
         let mut drops =
             self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drops.closed = true;
         drops.queued.clear();
         drops.in_flight.clear();
         drop(drops);
@@ -2961,9 +3011,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         && ack_work.is_none()
                         && checkpoint_work.is_none()
                         && drop_work.is_none()
-                        && !self.has_pending_drops()
                         && !ack_wanted
                         && relocating.is_none()
+                        && self.try_close_pending_drops()
                     {
                         // A lazy open's first state counted before it stops, so that a cell opened
                         // only to be read is not left mid-take (doc-33 Take step 5, review 738);
@@ -3248,13 +3298,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     self.changed.notify(usize::MAX);
                     match done {
                         Ok(()) => Ok(()),
-                        Err(err @ Failure::Bucket(bucket_cell::Error::Fenced)) => Err(err),
                         Err(err) => {
-                            log::error!(
-                                "cladefs: dropping background versions for cell {}: {err}",
-                                writer.cell()
-                            );
-                            Ok(())
+                            // If `writer.drop_versions` encountered any bucket error that
+                            // permanently stopped `writer`, publish that terminal error to the
+                            // uploader immediately so callers do not observe a stale healthy
+                            // uploader backed by a dead writer (review 850 #4982). Pre-writer
+                            // failures (such as the `upload::drop_versions` failpoint) remain
+                            // logged and recoverable.
+                            if let Some(terminal) = writer.stopped() {
+                                Err(terminal.into())
+                            } else {
+                                log::error!(
+                                    "cladefs: dropping background versions for cell {}: {err}",
+                                    writer.cell()
+                                );
+                                Ok(())
+                            }
                         }
                     }
                 }
@@ -5106,11 +5165,12 @@ type Round = futures::channel::oneshot::Receiver<anyhow::Result<crate::Relocated
 
 /// cladefs: what the uploader's run waits on that happened first.
 /// Queued and in-flight background version drops ([`Uploader::drop_versions_background`],
-/// board 16542).
+/// board 16542, review 850 #4983).
 #[derive(Default)]
 struct PendingDrops {
     queued: BTreeSet<u64>,
     in_flight: BTreeSet<u64>,
+    closed: bool,
 }
 
 enum Happened {

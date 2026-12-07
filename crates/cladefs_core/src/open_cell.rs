@@ -2419,6 +2419,12 @@ impl OpenCell {
     async fn within_versions(&self, keep_last: Option<u32>) -> Result<(), Error> {
         let most = bucket_cell::layout::MAX_VERSIONS;
         if keep_last.is_some_and(|keep| (keep as usize) <= most) {
+            // Drain any asynchronous scratch-version drops from completed live forks BEFORE a
+            // windowed `make_version(Some(k))` cuts so a live host never trims an older user
+            // version behind a pending scratch version (review 850 #4981).
+            if let Some(uploader) = self.uploader.as_ref() {
+                uploader.flush_pending_drops().await;
+            }
             return Ok(());
         }
         let mut versions = self.versions().await.len();

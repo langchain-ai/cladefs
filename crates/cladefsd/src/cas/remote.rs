@@ -525,6 +525,11 @@ impl Refresher {
         queue.iter().cloned().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_prioritized_retired_probes(&self) -> bool {
+        !self.prioritized_retired_probes.lock().unwrap().is_empty()
+    }
+
     pub(crate) fn record_retired_probe_error(&self, key: &Arc<str>, err: String) {
         self.retired_probe_errors.lock().unwrap().insert(Arc::clone(key), (err, false));
     }
@@ -2684,6 +2689,9 @@ async fn reconcile_not_found_retired_packs(
         cas.refresher.record_retired_probes_absent(cleanly_absent.iter(), pass_gen);
     }
     if all_keys.is_empty() {
+        // Drain satisfied day-listed priorities so `finish_packs` does not bypass its empty-scan
+        // cooldown on subsequent ordinary misses (review 850 #4987).
+        let _ = cas.refresher.remaining_prioritized_active(&HashSet::new());
         known.retired_probe_after = None;
         known.retired_rr_first = false;
         return (0, None);

@@ -1233,18 +1233,20 @@ pub async fn inspect_on(
     })?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    if let Some(meta) =
-        upload::blocking(|| upload::inspect_unborn(&claimed, host.local(), &keeping))?
-    {
-        return Ok(meta);
-    }
     let bucket = crate::caller::until_gone(bucket_loaded_on(host, &url))
         .await
         .ok_or(Failure::Cancelled)?
         .with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    upload::inspect_cancellable(claimed, bucket, keeping, &runtime, crate::caller::cancelled())
-        .await
+    upload::inspect_cancellable_on(
+        claimed,
+        Some(host.local()),
+        bucket,
+        keeping,
+        &runtime,
+        crate::caller::cancelled(),
+    )
+    .await
 }
 
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
