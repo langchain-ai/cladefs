@@ -119,7 +119,7 @@ if [[ -n ${CLADEFS_TEST_HOST_TRACE:-} ]]; then
 fi
 e2e_status=0
 # A jailed run's jailer (its user, chroot and devices) needs root, which a hotbed workspace's user
-# has through sudo (AGENTS.md): as root, as CI runs it, and its results given back after.
+# has through sudo: as root, as CI runs it, and its results given back after.
 as_root=()
 if [[ -n ${CLADEFS_FIRECRACKER_JAIL:-} ]] && (( EUID != 0 )); then
     as_root=(sudo --preserve-env env "PATH=$PATH" "HOME=$HOME")

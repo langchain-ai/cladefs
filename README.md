@@ -51,7 +51,7 @@ cladefs splits the filesystem where each half is cheap:
 
 *(Historical note: cladefs originally ported Fuchsia's Fxfs into the guest kernel; Fxfs, host
 FUSE mounts, and non-disk pmem windows were removed in favor of XFS on the custom DAX block
-device, `hotbed question 673`.)*
+device.)*
 
 ## Explainer films
 
@@ -271,7 +271,7 @@ read [docs/integrator-guide.md](docs/integrator-guide.md).
 | `specs/` | TLA+ specs of the protocols whose bugs are rare interleavings. |
 | `guide/` | An interactive guide to the code: `cd guide && pnpm install && pnpm dev`. |
 | `explainer/` | The explainer films' sources (`explainer/README.md`); links above. |
-| `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board ([AGENTS.md](AGENTS.md), Tasks). |
+| `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board. |
 | `dead-ends/` | Approaches tried and given up on, each with why. |
 
 ## Documentation

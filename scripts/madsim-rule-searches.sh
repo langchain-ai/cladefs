@@ -11,7 +11,7 @@
 #
 #   scripts/madsim-rule-searches.sh [BUDGET] [JOBS]
 #
-# Under hotbed, as every compile (AGENTS.md): it builds the madsim target first.
+# Under hotbed, as every compile: it builds the madsim target first.
 set -euo pipefail
 
 budget=${1:-2000} jobs=${2:-8}

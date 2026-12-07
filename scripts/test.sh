@@ -242,7 +242,7 @@ fi
 # Hypervisor.framework (board 13063), with
 # cladefs's arm64 kernel and the test initramfs, which are Linux's to build:
 # crates/libmachine/scripts/arm64-guest.sh builds them on hotbed and fetches them into
-# target/arm64-guest. Niced, as the Mac is the user's (AGENTS.md: the one local build). A test that
+# target/arm64-guest. Niced, as the Mac is the user's (the one local build). A test that
 # skipped itself, its guest missing, fails the part.
 if part hvf; then
     arm64_guest=${LIBMACHINE_GUEST_DIR:-$root/target/arm64-guest}
