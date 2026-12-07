@@ -1189,7 +1189,9 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
     ) -> Result<head::Held, Error> {
-        if head.forking() != Some(version) || head.epoch == 0 {
+        // Being made, unless the rule `forks_pending` is off, as [`fork_version_keyed_with`] has it.
+        let made_as_asked = !rules().forks_pending || head.forking() == Some(version);
+        if !made_as_asked || head.epoch == 0 {
             return Err(Error::Corrupt(format!(
                 "cell {child}: a local fork's head is created being made, claimed"
             )));

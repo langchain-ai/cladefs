@@ -3955,14 +3955,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             Some(None) | None => None,
         };
-        // Claimed in its create, as a root made here is ([`Shared::start_root`]).
+        // Claimed in its create, as a root made here is ([`Shared::start_root`]). Being made until
+        // its fork is, as a fork of the bucket's path is (`forks_pending`, board 16688: this path
+        // left the rule out, which turned off then changed nothing).
+        let head_made = match bucket_cell::rules().forks_pending {
+            true => bucket_cell::record::Made::Forking { origin, version },
+            false => bucket_cell::record::Made::Clone(origin),
+        };
         let planned = Head {
             epoch: 1,
             holder,
             token: placement,
             kind: recovering.kind(),
             opened: Some(1),
-            ..Head::of(bucket_cell::record::Made::Forking { origin, version }, child.owner)
+            ..Head::of(head_made, child.owner)
         };
         let planned = head::as_made(planned, storage);
         let (head, cell_keys) = inheriting.taken(planned)?;
