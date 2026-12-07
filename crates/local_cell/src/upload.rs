@@ -68,7 +68,7 @@ use fprint::TypeFingerprint;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::FuturesUnordered;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
@@ -708,6 +708,45 @@ pub enum First {
     Fork(Box<LocalFork>),
 }
 
+/// RAII guard pinning a live fork's scratch version in its parent uploader's `pending_drops.held`
+/// from before the scratch version is committed under the admission lock until the child's fork
+/// protocol finishes (or is transferred to synchronous undo via
+/// [`Uploader::drop_held_scratch_version`]), preventing premature retention pruning, explicit
+/// `DropVersions` races, or clean-close leaks (board 16541, review 897 #5259/#5260, review 902
+/// #5307/#5308).
+pub struct ScratchVersionHold {
+    version: u64,
+    release: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl ScratchVersionHold {
+    /// Releases the hold WITHOUT queuing a background drop when the scratch version was never
+    /// committed (e.g. `NotQuiescent` / `EBUSY` before `LocalCell` recorded the cut; review 902
+    /// #5308).
+    pub fn discard_uncommitted(mut self) {
+        if let Some(release) = self.release.take() {
+            release(false);
+        }
+    }
+}
+
+impl Drop for ScratchVersionHold {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release(true);
+        }
+    }
+}
+
+/// Outcome of [`Uploader::local_fork_version`] (board 16541, review 897 #5259): either a
+/// [`LocalFork`] carrying the scratch-version hold into the child's background `start_fork`, or
+/// [`Self::Fallback`] returning the hold so the caller runs synchronous `fork_through_on` while
+/// keeping the scratch version continuously protected.
+pub enum LocalForkAttempt {
+    Local(LocalFork),
+    Fallback(ScratchVersionHold),
+}
+
 /// cladefs: a fork of the version an uploader's cell is at, to a child made on this host, as its
 /// child's opening makes it ([`First::Fork`], board 16305): what the version's uploader holds of
 /// the version, which the child opens on with no request, and gives the child's head.
@@ -726,6 +765,10 @@ pub struct LocalFork {
     /// What the version's uploader does once the fork is made: its checkpoint known made, the
     /// child's mirror wanted.
     made: Box<dyn FnOnce() + Send>,
+    /// Optional RAII guard dropped once the child's background fork protocol completes (whether
+    /// `Ok` or `Err`) or if the [`LocalFork`] is discarded before starting (board 16541: releases
+    /// a live fork's scratch version into the parent uploader's background drop queue).
+    release: Option<ScratchVersionHold>,
 }
 
 impl LocalFork {
@@ -1850,7 +1893,139 @@ impl<D: Dir> Uploader<D> {
             checkpointed,
             inheriting,
             made,
+            release: None,
         })
+    }
+
+    /// cladefs: pins a live fork's scratch version `version` in `pending_drops.held` before the
+    /// scratch version is committed under the admission lock so neither a concurrent
+    /// `MakeVersion(keep_last)` nor an explicit `DropVersions` can prune or drop it while
+    /// committing, uploading, or forking, and so clean shutdown drains it once released (board
+    /// 16541, review 897 #5259/#5260, review 902 #5307/#5308).
+    pub fn hold_scratch_version(&self, version: u64) -> Result<ScratchVersionHold, Failure> {
+        {
+            let mut drops =
+                self.shared.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if drops.closed {
+                return Err(Failure::msg("the uploader stopped"));
+            }
+            *drops.held.entry(version).or_insert(0) += 1;
+        }
+        let shared = self.shared.clone();
+        Ok(ScratchVersionHold {
+            version,
+            release: Some(Box::new(move |queue_drop| {
+                let released = {
+                    let mut drops = shared
+                        .pending_drops
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut released = false;
+                    if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                        drops.held.entry(version)
+                    {
+                        if *entry.get() <= 1 {
+                            entry.remove();
+                            released = true;
+                        } else {
+                            *entry.get_mut() -= 1;
+                        }
+                    }
+                    if queue_drop && released && !drops.closed {
+                        drops.queued.insert(version);
+                    }
+                    released
+                };
+                if released {
+                    shared.wake.notify_one();
+                    shared.changed.notify(usize::MAX);
+                }
+            })),
+        })
+    }
+
+    /// cladefs: a fork of an uploaded version `version` of this writable cell to `child`, made on
+    /// this host, its child's opening's to make ([`First::Fork`], board 16541): reuses the
+    /// writer's in-memory state captured for `version` (board 16540) so `ForkCell` runs no child
+    /// head or parent reference bucket requests on its path, carrying `scratch` (pinned under the
+    /// admission lock via [`Self::hold_scratch_version`]) until the child's background fork
+    /// protocol finishes (whether `Ok` or `Err`) and then queuing it for background removal (board
+    /// 16542). Refuses synchronously with `FormatGated` (`ENOTSUP`) if the parent state's root
+    /// requires a higher storage version than the child's bucket ratchet — on both cache hit and
+    /// cache-miss fallback — before creating any child directory (review 897 #5262, review 902
+    /// #5309). Returns [`LocalForkAttempt::Fallback`] (returning `scratch` still held) when the
+    /// writer did not retain an in-memory snapshot for `version` (exceeding inline caps or LRU
+    /// eviction), so the caller falls back to synchronous [`Self::fork_version`] without dropping
+    /// protection.
+    pub async fn local_fork_version(
+        &self,
+        version: u64,
+        child: Child,
+        scratch: ScratchVersionHold,
+    ) -> Result<LocalForkAttempt, (Failure, ScratchVersionHold)> {
+        if let Err(err) = (|| -> Result<(), Failure> {
+            failing!("upload::forked");
+            Ok(())
+        })() {
+            return Err((err, scratch));
+        }
+        let cell = self.cell().description().cell;
+        let writer = match self.shared.born_writer().await {
+            Ok(Some(writer)) => writer,
+            Ok(None) => return Err((Failure::msg("no writer: no versions"), scratch)),
+            Err(err) => return Err((err, scratch)),
+        };
+        let Some(named) = writer.versions().await.into_iter().find(|v| v.id == version) else {
+            return Err((Failure::VersionDropped, scratch));
+        };
+        let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
+        let sealing = self.cell().keys().clone();
+        let state = writer.version_state(version, named.at);
+        // Enforce the synchronous storage-format ratchet check before creating any child directory
+        // or starting the background fork protocol — including on cache-miss fallback (review 897
+        // #5262, review 902 #5309).
+        let hint = match state.as_ref() {
+            Some(state) => lifecycle::CheckpointHint::State(state),
+            None => lifecycle::CheckpointHint::Ensure,
+        };
+        if let Err(err) = lifecycle::check_fork_root_storage(
+            &*self.bucket,
+            child.cell,
+            version,
+            origin,
+            keys::Parents::Held(&sealing),
+            hint,
+        )
+        .await
+        {
+            let err = match err {
+                bucket_cell::Error::Deleted => Failure::VersionDropped,
+                err => err.into(),
+            };
+            return Err((err, scratch));
+        }
+        let Some(state) = state else {
+            return Ok(LocalForkAttempt::Fallback(scratch));
+        };
+        let inheriting = match self.inheriting(child).await {
+            Ok(inheriting) => inheriting,
+            Err(err) => return Err((err, scratch)),
+        };
+        let (spawn, bucket) = (self.shared.spawn.clone(), self.bucket.clone());
+        let made = Box::new(move || {
+            mirror_wanted(&spawn, &bucket, child.cell, origin);
+        });
+        Ok(LocalForkAttempt::Local(LocalFork {
+            child,
+            version,
+            origin,
+            state,
+            sealing,
+            checkpointed: false,
+            inheriting,
+            made,
+            release: Some(scratch),
+        }))
     }
 
     /// cladefs: forks an uploaded version `version` of this writable cell directly in the bucket
@@ -2076,6 +2251,167 @@ impl<D: Dir> Uploader<D> {
     /// review, hotbed review 212). One never made waits as much.
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Failure> {
         failing!("upload::drop_versions");
+        // Serialize explicit drops of any scratch version currently held by an in-flight local
+        // live fork until its child's fork protocol completes and releases the hold (review 897
+        // #5260).
+        loop {
+            let listener = self.shared.changed.listen();
+            let held = {
+                let drops = self
+                    .shared
+                    .pending_drops
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                !drops.closed && ids.iter().any(|id| drops.held.contains_key(id))
+            };
+            if !held || self.shared.progress().failed.is_some() {
+                break;
+            }
+            listener.await;
+        }
+        self.drop_versions_inner(ids).await
+    }
+
+    /// Atomically transfers a failed live fork's [`ScratchVersionHold`] from `pending_drops.held`
+    /// into tracked `pending_drops.sync_dropping` and synchronously drops the scratch version
+    /// before clearing it, so `flush_pending_drops` / `MakeVersion(keep_last)` never wakes with
+    /// the scratch version still in the head and clean shutdown waits for it (review 902 #5307).
+    pub async fn drop_held_scratch_version(
+        &self,
+        mut scratch: ScratchVersionHold,
+    ) -> Result<(), Failure> {
+        struct SyncDropGuard<D: Dir, B: bucket_cell::Bucket + 'static> {
+            shared: Arc<Shared<D, B>>,
+            version: u64,
+            finished: bool,
+        }
+
+        impl<D: Dir, B: bucket_cell::Bucket + 'static> SyncDropGuard<D, B> {
+            fn disarm(mut self) {
+                self.finished = true;
+            }
+
+            fn finish(mut self) {
+                self.finished = true;
+                let released = {
+                    let mut drops = self
+                        .shared
+                        .pending_drops
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                        drops.sync_dropping.entry(self.version)
+                    {
+                        if *entry.get() <= 1 {
+                            entry.remove();
+                        } else {
+                            *entry.get_mut() -= 1;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if released {
+                    self.shared.wake.notify_one();
+                    self.shared.changed.notify(usize::MAX);
+                }
+            }
+        }
+
+        impl<D: Dir, B: bucket_cell::Bucket + 'static> Drop for SyncDropGuard<D, B> {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let requeued = {
+                    let mut drops = self
+                        .shared
+                        .pending_drops
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut removed = false;
+                    if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                        drops.sync_dropping.entry(self.version)
+                    {
+                        if *entry.get() <= 1 {
+                            entry.remove();
+                        } else {
+                            *entry.get_mut() -= 1;
+                        }
+                        removed = true;
+                    }
+                    if removed && !drops.closed {
+                        drops.queued.insert(self.version);
+                    }
+                    removed
+                };
+                if requeued {
+                    self.shared.wake.notify_one();
+                    self.shared.changed.notify(usize::MAX);
+                }
+            }
+        }
+
+        let version = scratch.version;
+        let _disarmed = scratch.release.take();
+        let tracked = {
+            let mut drops =
+                self.shared.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                drops.held.entry(version)
+            {
+                if *entry.get() <= 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+            if !drops.closed {
+                *drops.sync_dropping.entry(version).or_insert(0) += 1;
+                true
+            } else {
+                false
+            }
+        };
+        let guard = tracked.then(|| SyncDropGuard {
+            shared: self.shared.clone(),
+            version,
+            finished: false,
+        });
+        let result = async {
+            failing!("upload::drop_versions");
+            self.drop_versions_inner(&BTreeSet::from([version])).await
+        }
+        .await;
+        if let Some(guard) = guard {
+            match &result {
+                Ok(()) => guard.finish(),
+                Err(_) => {
+                    if let Some(writer) = self.shared.writer()
+                        && let Some(terminal) = writer.stopped()
+                    {
+                        // Publish the terminal writer failure to `progress.failed` BEFORE clearing
+                        // `sync_dropping` / notifying `changed` so `MakeVersion`'s
+                        // `self.uploading()?` sees the failure and never commits a local cut over
+                        // a still-named scratch version (review 903 #5312).
+                        guard.disarm();
+                        self.shared.fail(&writer, terminal.into());
+                        self.shared.wake.notify_one();
+                    } else {
+                        // Recoverable / pre-writer failure (e.g. `upload::drop_versions`
+                        // failpoint): dropping `guard` atomically moves `version` from
+                        // `sync_dropping` into `queued` so retention stays blocked until the
+                        // background drop worker removes it or stops terminally (review 903 #5312).
+                        drop(guard);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn drop_versions_inner(&self, ids: &BTreeSet<u64>) -> Result<(), Failure> {
         let writer = self
             .shared
             .born_writer()
@@ -2561,16 +2897,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     fn has_pending_drops(&self) -> bool {
         let drops = self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        !drops.closed && (!drops.queued.is_empty() || !drops.in_flight.is_empty())
+        !drops.closed
+            && (!drops.queued.is_empty()
+                || !drops.in_flight.is_empty()
+                || !drops.held.is_empty()
+                || !drops.sync_dropping.is_empty())
     }
 
-    /// Atomically closes `pending_drops` iff no background drops are queued or in flight, so a
-    /// concurrent `drop_versions_background` racing clean shutdown either joins the drain or sees
-    /// `closed == true` and never strands a `flush_pending_drops` waiter (review 850 #4983).
+    /// Atomically closes `pending_drops` iff no background drops are queued, in flight, held, or
+    /// synchronously undoing for a live fork, so a concurrent `drop_versions_background` or
+    /// `hold_scratch_version` racing clean shutdown either joins the drain or sees `closed == true`
+    /// and never strands a `flush_pending_drops` waiter (review 850 #4983, board 16541, review
+    /// 902 #5307).
     fn try_close_pending_drops(&self) -> bool {
         let mut drops =
             self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !drops.queued.is_empty() || !drops.in_flight.is_empty() {
+        if !drops.queued.is_empty()
+            || !drops.in_flight.is_empty()
+            || !drops.held.is_empty()
+            || !drops.sync_dropping.is_empty()
+        {
             return false;
         }
         drops.closed = true;
@@ -2585,6 +2931,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         drops.closed = true;
         drops.queued.clear();
         drops.in_flight.clear();
+        drops.held.clear();
+        drops.sync_dropping.clear();
         drop(drops);
         self.changed.notify(usize::MAX);
     }
@@ -2775,6 +3123,25 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 close |= urgent;
                 (progress.stop, progress.cut, progress.failed.is_some())
             };
+            // If any queued background scratch drop still has an unacknowledged local cut (e.g. a
+            // live fork or its undo was cancelled before `make_uploaded` finished), urge upload
+            // and head acknowledgement so the local cut barrier clears promptly (review 903 #5313).
+            let has_local_queued_drop = {
+                let drops =
+                    self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                !drops.queued.is_empty()
+                    && self
+                        .cell()
+                        .local_versions(self.head_acknowledged())
+                        .into_iter()
+                        .any(|(_, cut)| drops.queued.contains(&cut.id))
+            };
+            if has_local_queued_drop {
+                urgent = true;
+                ack_urgent = true;
+                close = true;
+                more = true;
+            }
             // cladefs: failed beside it, its keeper having panicked (board 8507): it stops, as cut
             // short, what it has in flight left to the cell's log.
             if failed {
@@ -2943,9 +3310,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     if drops.queued.is_empty() {
                         BTreeSet::new()
                     } else {
-                        let ids = std::mem::take(&mut drops.queued);
-                        drops.in_flight.extend(ids.iter().copied());
-                        ids
+                        // Keep queued scratch IDs whose cutting segment is still unacknowledged
+                        // in `drops.queued` until `head_acknowledged` passes their cut so WAL
+                        // replay on reopen can never resurrect a forgotten scratch version ahead
+                        // of a subsequent `MakeVersion(keep_last)` (review 903 #5313).
+                        let unacked_local: BTreeSet<u64> = self
+                            .cell()
+                            .local_versions(self.head_acknowledged())
+                            .into_iter()
+                            .map(|(_, cut)| cut.id)
+                            .collect();
+                        let ready: BTreeSet<u64> = drops
+                            .queued
+                            .iter()
+                            .copied()
+                            .filter(|id| !unacked_local.contains(id))
+                            .collect();
+                        for id in &ready {
+                            drops.queued.remove(id);
+                        }
+                        drops.in_flight.extend(ready.iter().copied());
+                        ready
                     }
                 };
                 if !ids.is_empty() {
@@ -3578,8 +3963,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         (holder, fork): (u64, LocalFork),
     ) -> Result<Started<B>, Failure> {
         let cell = recovering.cell();
-        let LocalFork { child, version, origin, state, sealing, checkpointed, inheriting, made } =
-            fork;
+        let LocalFork {
+            child,
+            version,
+            origin,
+            state,
+            sealing,
+            checkpointed,
+            inheriting,
+            made,
+            release,
+        } = fork;
         if child.cell != cell {
             return Err(Failure::msg(format!(
                 "cell {cell} opened as a fork's child {}",
@@ -3621,6 +4015,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             );
             let (spawn, host) = (self.spawn.clone(), self.host.clone());
             async move {
+                let _release = release;
                 // cladefs: BUGGIFY (board 16305): the fork's protocol long after its child opened,
                 // so that the child's commits, its close, the version's drop and the collector's
                 // passes race it.
@@ -3644,6 +4039,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     Some((&published, &token)),
                 )
                 .await;
+                // Once `fork_claimed_with_token` returns (whether `Ok` or `Err`), the child no
+                // longer depends on the parent's scratch version remaining named in the parent's
+                // head; drop the hold now so the parent queues its background drop immediately
+                // (board 16541).
+                drop(_release);
                 match forked {
                     Ok(held) => {
                         made();
@@ -4705,12 +5105,19 @@ impl Uploading {
 type Round = futures::channel::oneshot::Receiver<anyhow::Result<crate::Relocated>>;
 
 /// cladefs: what the uploader's run waits on that happened first.
-/// Queued and in-flight background version drops ([`Uploader::drop_versions_background`],
-/// board 16542, review 850 #4983).
+/// Queued, in-flight, and held background version drops ([`Uploader::drop_versions_background`],
+/// [`Uploader::hold_scratch_version`], boards 16542, 16541, review 850 #4983, review 897 #5259).
 #[derive(Default)]
 struct PendingDrops {
     queued: BTreeSet<u64>,
     in_flight: BTreeSet<u64>,
+    /// Scratch version IDs pinned by in-flight local live forks whose `fork_claimed` protocol has
+    /// not yet returned, ref-counted so each [`ScratchVersionHold`] drops cleanly into `queued`.
+    held: BTreeMap<u64, usize>,
+    /// Scratch version IDs actively being dropped synchronously by
+    /// [`Uploader::drop_held_scratch_version`] after a pre-fork failure so retention and clean
+    /// shutdown wait for the undo drop to complete (review 902 #5307).
+    sync_dropping: BTreeMap<u64, usize>,
     closed: bool,
 }
 

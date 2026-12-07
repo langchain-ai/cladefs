@@ -1463,7 +1463,7 @@ mod full_ops {
     /// accepts `CheckpointHint::State(state)` when bound to `(origin.parent, origin.at)`, and
     /// never authorizes a fork on `Error::Lost` unless the parent head confirms the version was
     /// genuinely deleted or shredded.
-    async fn check_fork_root_storage(
+    pub async fn check_fork_root_storage(
         bucket: &impl Bucket,
         child: CellId,
         version: u64,
@@ -1659,12 +1659,12 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, referenced_at, transfer_promotion, unrefer_ephemeral,
-    unrefer_ephemeral_tracked,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, check_fork_root_storage,
+    decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
+    fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
+    fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
+    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, transfer_promotion,
+    unrefer_ephemeral, unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

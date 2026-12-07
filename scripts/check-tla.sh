@@ -46,10 +46,7 @@
 #
 # Model checking runs on tlx (compiled Rust + Cranelift JIT + generated C; no Java required), built
 # from the vendor/tlx submodule into ~/.cache/cladefs/tla/tlx-target (set TLX to an existing binary
-# or TLX_SRC to another checkout to override). TLC takes every core, or TLA_WORKERS of them.
-#
-# Bazel runs each model as a test of its own, //specs:<spec>_<NAME>_tla_test, and a spec's models
-# as //specs:<spec>_tla_test (tools/bazel/tla.bzl).
+# or TLX_SRC to another checkout to override).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 specs="$root/specs"
@@ -58,15 +55,6 @@ source "$root/scripts/lib/user-cache.sh"
 tlx_src=${TLX_SRC:-$root/vendor/tlx}
 cache=$(user_cache tla)
 export TLX_CACHE=${TLX_CACHE:-$cache/tlx-cache}
-# TLC's workers: TLA_WORKERS, at most the cores this process may run on (Bazel's model tests set it
-# to the cores each reserves, board 16748), else as many as tlx finds it may. nproc counts the
-# cores of the process's affinity, as tlx's own count does; macOS has no nproc, nor affinity.
-workers=${TLA_WORKERS:-auto}
-if [[ $workers != auto ]]; then
-    [[ $workers =~ ^[1-9][0-9]{0,3}$ ]] || { echo "TLA_WORKERS is no count: $workers" >&2; exit 2; }
-    cores=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN)
-    (( workers <= cores )) || workers=$cores
-fi
 
 ensure_tlx() {
     if [[ -n ${TLX:-} ]]; then
@@ -224,7 +212,7 @@ reached() {
         hosts=$(sed -n 's/^    Hosts = {\(.*\)}$/\1/p' "$cfg" | tr -d ' ')
         [[ -n $hosts ]] || { echo "$cfg's symmetry is of no Hosts" >&2; exit 2; }
     fi
-    "$tlx" check -tlc -workers "$workers" -noGenerateSpecTE \
+    "$tlx" check -tlc -workers auto -noGenerateSpecTE \
         -metadir "$work/$name.states" -dump "$work/$name" -config "$cfg" "$3" \
         > "$work/$name.log" 2>&1 ||
         { echo "tlx failed on $name:"; sed -n '/^Error:/,$p' "$work/$name.log"; return 1; }
@@ -339,7 +327,7 @@ for (( r = 0; r < ${#run_cfg[@]}; r++ )); do
     start=$SECONDS
     # tlx exits nonzero when it finds a violation, whose trace it prints rather than writing it
     # beside the spec (-noGenerateSpecTE).
-    "$tlx" check -workers "$workers" -noGenerateSpecTE \
+    "$tlx" check -workers auto -noGenerateSpecTE \
         -metadir "$work/${key//\//-}.states" -config "$cfg" "${tla[0]}" > "$log" 2>&1 &&
         found=0 || found=$?
     took=$((SECONDS - start))

@@ -1254,12 +1254,18 @@ impl Remembered {
                 && (forked_from(record).is_some_and(|from| from != cell)
                     || record.promoting.is_some())
         });
-        let settled = early && !live.unsettled && !forking_elsewhere;
+        // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
+        // reflects the pre-reference state; recording it would let a later unmarked removal of
+        // that reference match `Looked::Unchanged` and leak the kept objects (board 16736).
+        let new_reference = listed.as_ref().is_some_and(|listed| {
+            referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
+        });
+        let settled = early && !live.unsettled && !forking_elsewhere && !new_reference;
         let listed = match listed {
             Some(listed) => listed,
             None => passed::list(bucket, cell).await?,
         };
-        let Listed { objects, digest, usage, stale, references } = listed;
+        let Listed { objects, digest, usage, stale, references, referenced_origins: _ } = listed;
         let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
         let found = (objects, record, live, referenced, recording);
         Ok(Some(Pass::new(cell, found)))
@@ -2714,6 +2720,8 @@ mod tests {
         Getting(String, usize),
         /// Before the put of a key under this prefix of this number, from 1.
         Putting(String, usize),
+        /// Before a delimited listing of this prefix of this number, from 1.
+        ListingDelimited(String, usize),
     }
 
     impl Hooked {
@@ -2795,6 +2803,11 @@ mod tests {
             page: crate::bucket::Page<'_>,
         ) -> impl Future<Output = Result<crate::bucket::Listing, crate::bucket::Error>> + Send
         {
+            if let Hook::ListingDelimited(at, nth) = &self.hook
+                && let Some(then) = self.nth(at == prefix, *nth)
+            {
+                then();
+            }
             self.answered(self.bucket.list_delimited(prefix, page))
         }
 
@@ -5845,6 +5858,83 @@ mod tests {
             holder.release(&*bucket, cell, &taken, PassEnd::Failed).await.unwrap();
             let (_report, left) = other.collect_with_left(&*bucket, 3).await.unwrap();
             assert_eq!(left, 0, "released cell must not be counted in left");
+        });
+    }
+
+    /// Board 16736: when a fork reference lands between `first_listing` and the post-read
+    /// `referenced()` relist, `Remembered::survey` must not record the pre-reference listing
+    /// digest; otherwise a subsequent unmarked removal of the reference returns the cell's listing
+    /// to that digest and the next pass skips reclaiming the kept objects via `Looked::Unchanged`.
+    #[test]
+    fn concurrent_reference_between_first_listing_and_relist_does_not_record_stale_digest() {
+        use crate::layout::Keys as _;
+        block_on(async {
+            let bucket = Arc::new(Direct(SimBucket::new()));
+            let parent = test_cell(1);
+            let child = test_cell(2);
+            lifecycle::create(&*bucket, parent, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), parent, 10, 0).await.unwrap();
+            let extent = ExtentId::new(parent.id, 1);
+            commit(
+                &writer,
+                Commit { tag: 1, extents: vec![(extent, b"old".to_vec())], ..Commit::default() },
+            )
+            .await;
+            let at = writer.state().through.expect("first segment acknowledged");
+            let seg0_key = writer.paths().segment(parent, at, writer.epoch());
+            // Overwrite the extent and checkpoint so segment `at` is garbage unless referenced.
+            commit(
+                &writer,
+                Commit { tag: 2, extents: vec![(extent, b"new".to_vec())], ..Commit::default() },
+            )
+            .await;
+            writer.checkpoint().await.unwrap();
+            assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
+
+            // Inject a reference right before `referenced()` runs `list_delimited(refs/)`, after
+            // `first_listing` has already computed the pre-reference digest.
+            let ref_key = layout::reference(parent, at, child);
+            let ref_bytes = layout::encode(&layout::Reference::of(99));
+            let hooked =
+                Hooked::new(bucket.clone(), Hook::ListingDelimited(layout::references(parent), 1));
+            let writer_bucket = bucket.clone();
+            let ref_key_clone = ref_key.clone();
+            *hooked.then.lock().unwrap() = Some(Box::new(move || {
+                bucket::create(&*writer_bucket, &ref_key_clone, ref_bytes)
+                    .now_or_never()
+                    .expect("direct create completes immediately")
+                    .unwrap();
+            }));
+
+            let mut collector = Collector::new();
+            let pass1 = collector.collect(&hooked, 1).await.unwrap();
+            assert_eq!(pass1.deleted, 0, "concurrently referenced segment must be kept in pass 1");
+            assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
+
+            // The lease must have recorded `listing: None` rather than the pre-reference digest.
+            let lease_obj = bucket::get(&*bucket, &layout::collector_lease(parent))
+                .await
+                .unwrap()
+                .expect("collector lease written");
+            let lease = passed::CollectorLease::decode(parent, &lease_obj.bytes).unwrap();
+            assert_eq!(
+                lease.passed.and_then(|p| p.listing),
+                None,
+                "pass seeing a new origin on relist must not record the pre-reference digest"
+            );
+
+            // Remove the reference unmarked (as `lifecycle::unrefer` does on an aborted fork),
+            // returning `parent`'s listing to the exact pre-reference digest.
+            bucket::delete_all(&*bucket, &[ref_key.as_str()]).await.unwrap();
+
+            // The next pass must not skip via `Looked::Unchanged`; it must reclaim `seg0_key`.
+            let pass2 = collector.collect(&*bucket, 2).await.unwrap();
+            assert_eq!(pass2.skipped, 0, "pass 2 must not skip after unrecorded digest");
+            assert!(pass2.deleted > 0, "pass 2 must reclaim the unreferenced segment");
+            assert!(
+                bucket::get(&*bucket, &seg0_key).await.unwrap().is_none(),
+                "unreferenced segment must be deleted on pass 2"
+            );
         });
     }
 }

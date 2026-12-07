@@ -110,6 +110,15 @@ pub struct WindowMapping {
     pub contents: MappingContents,
 }
 
+/// Result of [`OpenCell::fork_live_local`] (board 16541): either opened locally on this host with
+/// its fork bucket protocol running in the background (`Local`), or materialized synchronously via
+/// `fork_through_on` when the writer did not retain an in-memory snapshot for the scratch version
+/// (`Synced`).
+pub enum LiveForked {
+    Local(OpenCell),
+    Synced,
+}
+
 /// What a [`WindowMapping`] maps, read-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MappingContents {
@@ -971,6 +980,136 @@ impl OpenCell {
             // Boxed (board 16216): an opening's future is large.
             let opened = Box::pin(opened).await?;
             Box::pin(OpenCell::new(path, opened, opening)).await
+        };
+        self.fork_span(cell).run_async(forking).await
+    }
+
+    /// cladefs: checks whether this open cell can be forked into a child of `tenant`'s before any
+    /// child ID is allocated (`host_cell::may_fork_into`; board 16541).
+    pub fn may_fork_into(&self, tenant: u64) -> Result<(), Error> {
+        let admitted = self.admit(Changing::Cell)?;
+        let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
+        host_cell::may_fork_into(self.cell(), uploader, tenant)
+    }
+
+    /// cladefs: forks this writable live open cell to `cell` at `path`, placed at `token` if
+    /// given, making the child on this host and running its fork bucket protocol in the background
+    /// when the writer retains the scratch version's in-memory state (board 16541). Returns
+    /// [`LiveForked::Local`] with the open child when started locally, or [`LiveForked::Synced`]
+    /// if it fell back to synchronous `fork_with_on`. Rejects at-version cells with `EINVAL`
+    /// (at-version forks must use [`Self::fork_local`] after trusted-head authorization; review
+    /// 897 #5261).
+    pub async fn fork_live_local(
+        &self,
+        path: impl AsRef<Path>,
+        (cell, token): (CellId, Option<u64>),
+        quiescent: bool,
+        opening: crate::Opening,
+    ) -> Result<LiveForked, Error> {
+        let path = path.as_ref();
+        let forking = async {
+            let admitted = self.admit(Changing::Cell)?;
+            let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
+            if uploader.is_at_version() {
+                return Err(Errno::EINVAL.into());
+            }
+            let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
+            let child = bucket_cell::layout::Child { cell, owner };
+            let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
+                Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
+            };
+            host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
+            let keeping = opening.keeping.clone();
+            // Serialize scratch-version reservation and commit with `drop_versions` / `make_version`
+            // (`versions_ops.read`, matching `make_version`'s `versions_ops` -> `opening` lock
+            // order) and pin the scratch ID in `pending_drops.held` BEFORE `LocalCell` publishes
+            // the cut so neither a concurrent `MakeVersion(keep_last)` nor an explicit
+            // `DropVersions` can prune or race it during commit/upload (review 897 #5259/#5260,
+            // review 902 #5307/#5308).
+            let committed: Result<
+                Result<
+                    (u64, local_cell::upload::ScratchVersionHold),
+                    (Error, local_cell::upload::ScratchVersionHold),
+                >,
+                Error,
+            > = {
+                let _versions_ops = self.versions_ops.read(&self.halt).await?;
+                if quiescent {
+                    self.at_rest(&admitted, async {
+                        self.within_versions(None).await?;
+                        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
+                        let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
+                        match self.commit_version_with_id(&admitted, id, None, true).await {
+                            Ok(()) => Ok(Ok((id, scratch))),
+                            Err(err) if err.errno() == Some(Errno::EBUSY) => {
+                                scratch.discard_uncommitted();
+                                Err(err)
+                            }
+                            Err(err) => Ok(Err((err, scratch))),
+                        }
+                    })
+                    .await
+                } else {
+                    // Serialize scratch-version admission with `make_version` and quiescent forks
+                    // so writer forks cannot bypass `MAX_VERSIONS` (board 15830, review 460 #2932).
+                    let _opening = self.opening.write(&self.halt).await?;
+                    self.within_versions(None).await?;
+                    let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
+                    let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
+                    match self.commit_version_with_id(&admitted, id, None, false).await {
+                        Ok(()) => Ok(Ok((id, scratch))),
+                        Err(err) => Ok(Err((err, scratch))),
+                    }
+                }
+            };
+            let (id, scratch) = match committed? {
+                Ok(committed) => committed,
+                Err((err, scratch)) => {
+                    if let Err(drop_err) = uploader.drop_held_scratch_version(scratch).await {
+                        log::error!(
+                            "cladefs: live fork of {:?} failed while committing scratch version, \
+                             undo drop failed: {drop_err}",
+                            self.cell(),
+                        );
+                    }
+                    return Err(err);
+                }
+            };
+            let uploaded = async {
+                self.make_uploaded().await?;
+                failpoint!("fork::uploaded");
+                Ok::<(), Error>(())
+            }
+            .await;
+            if let Err(err) = uploaded {
+                // Atomically transfer `scratch` from `pending_drops.held` to tracked synchronous
+                // undo so `make_version(keep_last)` cannot prune an older user version before the
+                // scratch version is removed (board 5546, TASK-639, review 902 #5307).
+                if let Err(drop_err) = uploader.drop_held_scratch_version(scratch).await {
+                    log::error!(
+                        "cladefs: live fork of {:?} failed before fork_local_version, its version \
+                         {id:x} not dropped: {drop_err}",
+                        self.cell(),
+                    );
+                }
+                return Err(err);
+            }
+            let opened = host_cell::fork_local_version_on(
+                &self.host,
+                admitted.local(),
+                uploader,
+                (id, path, child, token),
+                scratch,
+                inherited,
+                keeping,
+            );
+            // Boxed (board 16216): an opening's future is large.
+            match Box::pin(opened).await? {
+                Some(opened) => {
+                    Ok(LiveForked::Local(Box::pin(OpenCell::new(path, opened, opening)).await?))
+                }
+                None => Ok(LiveForked::Synced),
+            }
         };
         self.fork_span(cell).run_async(forking).await
     }
@@ -2411,8 +2550,22 @@ impl OpenCell {
         keep_last: Option<u32>,
         quiescent: bool,
     ) -> Result<u64, Error> {
-        admitted.uploader().ok_or(Errno::ENOTSUP)?;
         let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
+        self.commit_version_with_id(admitted, id, keep_last, quiescent).await?;
+        Ok(id)
+    }
+
+    /// cladefs: commits a version with a caller-chosen `id` (used by [`Self::fork_live_local`] so
+    /// the scratch ID is pinned in `pending_drops.held` before `LocalCell` makes it listable;
+    /// review 902 #5308).
+    async fn commit_version_with_id(
+        &self,
+        admitted: &Admitted<'_>,
+        id: u64,
+        keep_last: Option<u32>,
+        quiescent: bool,
+    ) -> Result<(), Error> {
+        admitted.uploader().ok_or(Errno::ENOTSUP)?;
         let version = bucket_cell::layout::NewVersion { id, keep_last };
         admitted.local().commit_version(version, quiescent).await.map_err(|err| match err
             .is::<NotQuiescent>(
@@ -2420,7 +2573,7 @@ impl OpenCell {
             true => Error::new(anyhow::Error::new(Errno::EBUSY).context(err)),
             false => Error::new(err),
         })?;
-        Ok(id)
+        Ok(())
     }
 
     /// cladefs: the versions of the cell, oldest first: those its head names, uploaded,

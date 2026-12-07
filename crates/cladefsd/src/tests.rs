@@ -6167,6 +6167,122 @@ fn local_forks_failing_as_their_children_open_leave_none() {
     drop(made);
 }
 
+/// Board 16541: a live `fork_live_local` whose child fails to open after its making began leaves
+/// no child directory, no live child head in the bucket, and no leaked scratch version in the
+/// parent's head.
+#[test]
+fn live_local_forks_failing_as_their_children_open_leave_none() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let socket = serve_tenant_at(dir.path(), 1);
+    let made = CellClient::connect(&socket, "0/0", 1 << 24).unwrap();
+    let extent = minted(&made);
+    write(&made, extent, 0, &pattern(7, BLOCK)).unwrap();
+    made.commit(Some(b"root")).unwrap();
+    let cell = cladefs_core::CellId { tenant: 1, id: made.cell() };
+    let from_path = daemon.disk_pool().unwrap().find_cell(cell).unwrap().expect("parent path");
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+
+    let live = || {
+        control(async {
+            daemon.host.local().makings_settled().await;
+            daemon.cleanup_work.done().await;
+            let mut live = std::collections::BTreeSet::new();
+            for meta in bucket_cell::bucket::list(&*bucket, "").await.unwrap() {
+                let bucket_cell::layout::Kind::Head { cell } = bucket_cell::layout::kind(&meta.key)
+                else {
+                    continue;
+                };
+                let head = bucket_cell::head::get(&*bucket, cell).await.unwrap();
+                if cell.tenant == 1 && head.is_some_and(|head| !head.deleted()) {
+                    live.insert(cell);
+                }
+            }
+            live
+        })
+    };
+
+    // First live local fork succeeds and serves the parent's extent immediately.
+    let (child1, child1_path) =
+        control(crate::cells::fork_live_local(daemon, from_path.clone(), (&disk, 1), Some(4)))
+            .unwrap();
+    daemon.disk_pool().unwrap().register_cell(child1, child1_path.clone());
+    let opened = CellClient::connect(&socket, &child1.to_string(), 0).unwrap();
+    assert_eq!(read(&opened, extent, 0, BLOCK), Ok(pattern(7, BLOCK)));
+    drop(opened);
+    let tenant_dir = child1_path.parent().unwrap().to_owned();
+    let cells = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(&tenant_dir).unwrap().map(|entry| entry.unwrap().file_name()).collect()
+    };
+    let (before, heads) = (cells(), live());
+
+    // A live local fork whose child fails during `OpenCell::new` leaves no directory or live head.
+    let failing = fail::FailGuard::new("open_cell::assembling", "1*return").unwrap();
+    let failed =
+        control(crate::cells::fork_live_local(daemon, from_path.clone(), (&disk, 1), None));
+    drop(failing);
+    assert!(failed.is_err(), "live fork whose child failed to open must return an error");
+    assert_eq!(cells(), before, "failed live fork must leave no child directory");
+    assert_eq!(live(), heads, "failed live fork must leave no live child head");
+    drop(made);
+
+    // Review 897 #5264: forking a closed source cell (opened on demand as sole owner) drops
+    // `forking.here` in the background instead of stalling ForkCell on parent close, serves reads
+    // immediately, and drains its scratch version cleanly.
+    let (child2, child2_path) =
+        control(crate::cells::fork_live_local(daemon, from_path.clone(), (&disk, 1), Some(5)))
+            .unwrap();
+    daemon.disk_pool().unwrap().register_cell(child2, child2_path);
+    let opened2 = CellClient::connect(&socket, &child2.to_string(), 0).unwrap();
+    assert_eq!(read(&opened2, extent, 0, BLOCK), Ok(pattern(7, BLOCK)));
+    drop(opened2);
+
+    // Review 897 #5268 & review 902 #5310: a missing source directory returns ENOENT, while a
+    // source directory with a corrupt `store` description preserves its real error (not ENOENT).
+    let missing_err = control(crate::cells::fork_live_local(
+        daemon,
+        dir.path().join("no-such-cell"),
+        (&disk, 1),
+        None,
+    ))
+    .expect_err("missing source cell must fail");
+    assert_eq!(missing_err.errno, Errno::ENOENT, "missing source must return ENOENT");
+    let corrupt_dir = dir.path().join("corrupt-cell");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("store"), b"not a valid store").unwrap();
+    let corrupt_err = control(crate::cells::fork_live_local(daemon, corrupt_dir, (&disk, 1), None))
+        .expect_err("corrupt source cell must fail");
+    assert_ne!(
+        corrupt_err.errno,
+        Errno::ENOENT,
+        "corrupt source description must not be masked as ENOENT: {corrupt_err}"
+    );
+
+    // Once parent closes cleanly, all scratch versions from live forks must have been dropped.
+    control(async {
+        daemon.host.local().makings_settled().await;
+        daemon.cleanup_work.done().await;
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let versions = control(bucket_cell::head::get(&*bucket, cell))
+            .unwrap()
+            .map(|h| h.versions.len())
+            .unwrap_or(0);
+        if versions == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent head still holds {versions} leaked scratch version(s)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Hotbed review 704 #4367: a version of the default tenant's, whose versions fork into any
 /// tenant's cells unshared, kept open here, its cell then shredded by another host whose word of
 /// it this daemon has not had: a ForkCell of it into a cell of another tenant's is refused before

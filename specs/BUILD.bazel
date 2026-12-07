@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//tools/bazel:tla.bzl", "tla_spec")
+load("//tools/bazel:tla.bzl", "tla_spec_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -20,9 +20,15 @@ _SPECS = [
     "promote",
 ]
 
-# Each model is a test of its own, //specs:<spec>_<Model>_tla_test (bucket_BucketLateStates_tla_test,
-# bucket_NoCollectorReread_tla_test), and //specs:<spec>_tla_test runs a spec's.
-[tla_spec(spec) for spec in _SPECS]
+[
+    tla_spec_test(
+        name = spec.replace("-", "_") + "_tla_test",
+        spec_dir = spec,
+        srcs = glob([spec + "/**/*"]),
+        tags = ["manual"],
+    )
+    for spec in _SPECS
+]
 
 test_suite(
     name = "all_tla",

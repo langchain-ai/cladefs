@@ -777,6 +777,14 @@ pub fn referenced_at(parent: CellId, prefix: &str) -> Option<u64> {
     number(prefix.strip_prefix(&references(parent))?.strip_suffix('/')?)
 }
 
+/// cladefs: the origin segment `at` named by an object key under `parent`'s references prefix
+/// (`<C>refs/<at>/...`), matching the prefix set returned by `list_delimited(&references(parent))`
+/// (board 16736).
+pub fn referenced_at_key(refs_prefix: &str, key: &str) -> Option<u64> {
+    let (at, _) = key.strip_prefix(refs_prefix)?.split_once('/')?;
+    number(at)
+}
+
 /// What kind of object a key names, and what its key says. cladefs: an extent's says the segment
 /// that names it, `segment`, of the writer of `epoch`, which uploaded it before: what it may yet be
 /// named by, as its writer declares it (TASK-79.3, TASK-153.7).

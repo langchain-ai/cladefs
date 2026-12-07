@@ -1367,6 +1367,26 @@ pub(super) async fn new_managed_cell(
     Ok((path, cell))
 }
 
+/// cladefs: like [`new_managed_cell`], allocating the child ID from `bucket` (e.g. a live source
+/// cell's own routed bucket, TASK-165.6) and preserving typed [`CellError`] errnos such as
+/// `EACCES`/`ENOTSUP` instead of collapsing them to `EIO` (board 16541, review 897 #5265, #5266).
+async fn new_managed_cell_in(
+    bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
+    disk: &Arc<crate::disks::ManagedDisk>,
+    tenant: u64,
+) -> Result<(PathBuf, CellId), CellError> {
+    let cell = cladefs_core::host_cell::new_cell(&**bucket, tenant).await.map_err(|err| {
+        error_of(format_args!("allocating a new cell of tenant {tenant}"), err.into())
+    })?;
+    let disk = Arc::clone(disk);
+    let path = blocking_detailed(move || {
+        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
+        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
+    })
+    .await?;
+    Ok((path, cell))
+}
+
 /// cladefs: the directory of `cell`, a cell kept on one of `pool`'s disks (`ENOENT` if none).
 pub(super) async fn managed_cell_dir(
     pool: &Arc<crate::disks::DiskPool>,
@@ -3065,6 +3085,7 @@ async fn kept_or_open(
 }
 
 /// Forks the cell at `from` to a new cell at `to` on `daemon`, and returns its cell.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn fork(
     daemon: &Arc<Daemon>,
     from: PathBuf,
@@ -3075,6 +3096,7 @@ pub(super) async fn fork(
 }
 
 /// cladefs: forks the cell at `from` to `to` on `daemon` as [`fork`] does.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn fork_from_cell(
     daemon: &Arc<Daemon>,
     from: &Path,
@@ -3096,7 +3118,173 @@ async fn fork_from_cell(
     }
 }
 
+/// cladefs: acquires the source cell at `from` (whose canonical key is `key`) for a live fork,
+/// preferring a kept handle, then an active VM writer or open instance, else opening and keeping
+/// it (shared by [`fork_held`] and [`fork_live_local_held`]).
+async fn acquire_for_fork(
+    daemon: &Arc<Daemon>,
+    from: &Path,
+    key: &Path,
+) -> Result<Forked, CellError> {
+    match kept(daemon, key) {
+        Some(kept) => Ok(Forked { here: Here::kept(daemon, kept), live: false }),
+        None => Ok(daemon
+            .table
+            .fork_cell(
+                key,
+                CLOSE_WAIT,
+                |connection| async move {
+                    let open_cell = connection.cell().ok_or(Errno::EBUSY)?.clone();
+                    Ok(Ok(Forked { here: Here::of(daemon, open_cell, None), live: true }))
+                },
+                |hold| async move {
+                    if let Some(open_cell) = daemon.table.instance(key) {
+                        Ok(Ok(Forked { here: Here::of(daemon, open_cell, hold), live: true }))
+                    } else if let Some(kept) = kept(daemon, key) {
+                        // Opened by a restore that held it before.
+                        Ok(Ok(Forked { here: Here::kept(daemon, kept), live: false }))
+                    } else {
+                        if let Some(hold) = &hold {
+                            hold.wait_closed_async(CLOSE_WAIT).await?;
+                        }
+                        // Map actual source absence (missing directory or tombstoned `store`) to
+                        // `ENOENT` under `hold` while preserving disk I/O and corrupt-description
+                        // errors from `open_here_detailed` (review 897 #5268, review 902 #5310).
+                        let desc_path = from.join("store");
+                        let present =
+                            blocking(move || match host_fs::symlink_metadata(&desc_path) {
+                                Ok(_) => Ok(true),
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                                Err(err) => Err(stat_failed(&desc_path, err)),
+                            })
+                            .await?;
+                        if !present {
+                            return Ok(Err(Errno::ENOENT.into()));
+                        }
+                        let open_cell = match open_here_detailed(daemon, from).await {
+                            Ok(open_cell) => open_cell,
+                            Err(err) => return Ok(Err(err)),
+                        };
+                        // Hold let go of once kept.
+                        let here = match hold {
+                            Some(hold) => {
+                                Here::kept(daemon, keep(daemon, &hold, open_cell, Of::Cell))
+                            }
+                            None => Here::of(daemon, Arc::new(open_cell), None),
+                        };
+                        Ok(Ok(Forked { here, live: false }))
+                    }
+                },
+            )
+            .await??),
+    }
+}
+
+/// cladefs: forks the live cell at `from` on `daemon` to a new cell of `child_tenant`'s in its
+/// canonical directory on `disk`, placed at `token` if given (board 16541): uploads its scratch
+/// version, opens the child at once on the writer's in-memory state, and runs the fork's bucket
+/// protocol in the background (`OpenCell::fork_live_local` + `close_behind`), matching
+/// [`fork_local`]'s crash, collector, and failed-fork retirement guarantees.
+pub(super) async fn fork_live_local(
+    daemon: &Arc<Daemon>,
+    from: PathBuf,
+    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
+    token: Option<u64>,
+) -> Result<(CellId, PathBuf), CellError> {
+    let key = cell_dir_key(&from);
+    let was_kept = kept(daemon, &key).is_some();
+    match fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token).await {
+        Err(err) if was_kept && cell_at_fault(err.errno) => {
+            fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token).await
+        }
+        forked => forked,
+    }
+}
+
+/// cladefs: [`fork_live_local`]'s attempt on one acquired parent handle.
+async fn fork_live_local_held(
+    daemon: &Arc<Daemon>,
+    from: &Path,
+    key: &Path,
+    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
+    token: Option<u64>,
+) -> Result<(CellId, PathBuf), CellError> {
+    let forking = acquire_for_fork(daemon, from, key).await?;
+    let (held, live) = (forking.here.held().clone(), forking.live);
+    let weak = Arc::downgrade(&held);
+    let forked = async {
+        cladefs_core::caller::until_gone(uploaded(&held)).await.ok_or(Errno::ECONNABORTED)??;
+        fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO.into()));
+        if bucket_cell::buggify_fault!("cells::fork_uploaded_err", 0.10) {
+            return Err(Errno::EIO.into());
+        }
+        held.open_cell.may_fork_into(child_tenant).map_err(|err| {
+            error_of(format_args!("forking {} to tenant {child_tenant}", from.display()), err)
+        })?;
+        let (path, child) =
+            new_managed_cell_in(held.open_cell.bucket(), disk, child_tenant).await?;
+        let child_held = hold_to_fork(daemon, &path).await?;
+        let at = path.clone();
+        let fresh =
+            !blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await?;
+        let opened = attached_detailed(daemon, &path, async |keeping| {
+            let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+            held.open_cell.fork_live_local(&path, (child, token), live, opening).await
+        })
+        .await;
+        match opened {
+            Ok(cladefs_core::open_cell::LiveForked::Local(opened)) => {
+                close_behind(daemon, Arc::new(opened));
+                drop(child_held);
+                Ok::<_, CellError>((child, path))
+            }
+            Ok(cladefs_core::open_cell::LiveForked::Synced) => {
+                drop(child_held);
+                if let Some(token) = token
+                    && let Err(err) = place(daemon, path.clone(), token).await
+                {
+                    if fresh {
+                        cladefs_core::caller::finish_to_end(retire_failed_fork(
+                            daemon, child, path, &err,
+                        ))
+                        .await;
+                    }
+                    return Err(err);
+                }
+                Ok((child, path))
+            }
+            Err(err) => {
+                drop(child_held);
+                if fresh {
+                    cladefs_core::caller::finish_to_end(retire_failed_fork(
+                        daemon, child, path, &err,
+                    ))
+                    .await;
+                }
+                Err(err)
+            }
+        }
+    }
+    .await;
+    drop(held);
+    // Drop `forking.here` instead of awaiting `finish_here_detailed`:
+    // 1. If this fork was the last owner of the parent (e.g. a closed source cell opened on
+    //    demand), awaiting parent close would stall `ForkCell` behind the child's background fork
+    //    protocol + scratch drop via `pending_drops.held` (review 897 #5264).
+    // 2. If the RPC caller disconnects right after `LiveForked::Local` succeeded, awaiting
+    //    `finish_here_detailed` would turn `Ok((child, path))` into `Err(ECONNABORTED)` without
+    //    retiring `child` (review 897 #5263).
+    // `Here::drop` delegates any last-owner close (marking closing synchronously and retaining the
+    // path `Hold` and `cleanup_work` until close finishes) to `release_held_behind`.
+    drop(forking.here);
+    if forked.as_ref().is_err_and(|err| cell_at_fault(err.errno)) {
+        let_go_failed(daemon, key, weak).await;
+    }
+    forked
+}
+
 /// cladefs: forks the cell at `from` on `daemon`, whose key is `key`, to `to`.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn fork_held(
     daemon: &Arc<Daemon>,
     from: &Path,
@@ -3104,46 +3292,7 @@ async fn fork_held(
     tenant: u64,
     key: &Path,
 ) -> Result<CellId, CellError> {
-    let forking = match kept(daemon, key) {
-        Some(kept) => Forked { here: Here::kept(daemon, kept), live: false },
-        None => {
-            daemon
-                .table
-                .fork_cell(
-                    key,
-                    CLOSE_WAIT,
-                    |connection| async move {
-                        let open_cell = connection.cell().ok_or(Errno::EBUSY)?.clone();
-                        Ok(Ok(Forked { here: Here::of(daemon, open_cell, None), live: true }))
-                    },
-                    |hold| async move {
-                        if let Some(open_cell) = daemon.table.instance(key) {
-                            Ok(Ok(Forked { here: Here::of(daemon, open_cell, hold), live: true }))
-                        } else if let Some(kept) = kept(daemon, key) {
-                            // Opened by a restore that held it before.
-                            Ok(Ok(Forked { here: Here::kept(daemon, kept), live: false }))
-                        } else {
-                            if let Some(hold) = &hold {
-                                hold.wait_closed_async(CLOSE_WAIT).await?;
-                            }
-                            let open_cell = match open_here_detailed(daemon, from).await {
-                                Ok(open_cell) => open_cell,
-                                Err(err) => return Ok(Err(err)),
-                            };
-                            // Hold let go of once kept.
-                            let here = match hold {
-                                Some(hold) => {
-                                    Here::kept(daemon, keep(daemon, &hold, open_cell, Of::Cell))
-                                }
-                                None => Here::of(daemon, Arc::new(open_cell), None),
-                            };
-                            Ok(Ok(Forked { here, live: false }))
-                        }
-                    },
-                )
-                .await??
-        }
-    };
+    let forking = acquire_for_fork(daemon, from, key).await?;
     let (held, live) = (forking.here.held().clone(), forking.live);
     let weak = Arc::downgrade(&held);
     let to = to.to_owned();

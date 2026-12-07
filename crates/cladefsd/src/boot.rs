@@ -335,24 +335,76 @@ const STARTUP_META_RETRY_DELAYS: [Duration; 7] = [
     Duration::from_millis(200),
 ];
 
+/// Steady-state retry interval under madsim once [`STARTUP_META_RETRY_DELAYS`] are exhausted, up
+/// to [`STARTUP_WARM_TIMEOUT`] of virtual time (board 16741).
+#[cfg(madsim)]
+const STARTUP_META_MADSIM_STEP: Duration = Duration::from_millis(500);
+
 /// Runs a single-shot startup home-bucket metadata read (`gates::get_once`, `identity::get_once`,
 /// `identity::registry_once`), retrying only transient unreachable failures
-/// (`bucket_cell::identity::unreached`) across [`STARTUP_META_RETRY_DELAYS`] (board 16705).
+/// (`bucket_cell::identity::unreached`) across [`STARTUP_META_RETRY_DELAYS`] (board 16705). Under
+/// madsim, where simulated fault bursts and concurrent booting hosts can keep a bucket out of
+/// reach past 1.15s of virtual time (board 16741), continues retrying up to [`STARTUP_WARM_TIMEOUT`]
+/// of virtual time while still bounding permanently unreachable endpoints and short-circuiting
+/// immediately on corrupt or refused metadata.
 async fn startup_meta_read<T, F, Fut>(mut op: F, context: &'static str) -> anyhow::Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, bucket_cell::Error>>,
 {
     let mut delays = STARTUP_META_RETRY_DELAYS.into_iter();
+    #[cfg(madsim)]
+    let deadline = tokio::time::Instant::now() + STARTUP_WARM_TIMEOUT;
     loop {
-        match op().await {
+        #[cfg(madsim)]
+        let attempt = {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow::anyhow!(
+                    "{context}: timed out after {}s",
+                    STARTUP_WARM_TIMEOUT.as_secs()
+                ));
+            }
+            match tokio::time::timeout(remaining, op()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "{context}: timed out after {}s",
+                        STARTUP_WARM_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+        };
+        #[cfg(not(madsim))]
+        let attempt = op().await;
+        match attempt {
             Ok(value) => return Ok(value),
             Err(err) if bucket_cell::identity::unreached(&err) => {
-                if let Some(delay) = delays.next() {
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                return Err(anyhow::anyhow!("{context}: {err}"));
+                let delay = match delays.next() {
+                    Some(delay) => Some(delay),
+                    None => {
+                        #[cfg(madsim)]
+                        {
+                            Some(STARTUP_META_MADSIM_STEP)
+                        }
+                        #[cfg(not(madsim))]
+                        {
+                            None
+                        }
+                    }
+                };
+                let Some(delay) = delay else {
+                    return Err(anyhow::anyhow!("{context}: {err}"));
+                };
+                #[cfg(madsim)]
+                let delay = {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(anyhow::anyhow!("{context}: {err}"));
+                    }
+                    delay.min(remaining)
+                };
+                tokio::time::sleep(delay).await;
             }
             Err(err) => return Err(anyhow::anyhow!("{context}: {err}")),
         }
@@ -1830,5 +1882,41 @@ mod tests {
             b"replacement",
             "BoundSocket::drop must not unlink a replaced inode"
         );
+    }
+
+    /// Board 16741: corrupt or refused startup metadata must short-circuit on the very first
+    /// attempt without entering the transient retry backoff.
+    #[cfg(not(madsim))]
+    #[test]
+    fn startup_meta_read_short_circuits_on_corrupt_or_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let corrupt_attempts = AtomicUsize::new(0);
+        let err = rt.block_on(startup_meta_read::<(), _, _>(
+            || {
+                corrupt_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Err(bucket_cell::Error::Corrupt("bad formats".into())) }
+            },
+            "loading home bucket format gates",
+        ));
+        assert!(err.is_err());
+        assert_eq!(corrupt_attempts.load(Ordering::Relaxed), 1);
+
+        let refused_attempts = AtomicUsize::new(0);
+        let err = rt.block_on(startup_meta_read::<(), _, _>(
+            || {
+                refused_attempts.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Err(bucket_cell::Error::Refused(bucket_cell::bucket::Refused {
+                        key: bucket_cell::layout::FORMATS.to_owned(),
+                        refusal: bucket_cell::bucket::Refusal::Denied,
+                    }))
+                }
+            },
+            "loading home bucket format gates",
+        ));
+        assert!(err.is_err());
+        assert_eq!(refused_attempts.load(Ordering::Relaxed), 1);
     }
 }

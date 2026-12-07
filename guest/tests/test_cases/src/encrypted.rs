@@ -242,7 +242,8 @@ async fn bucket(
             layout::Kind::Segment { .. }
             | layout::Kind::Extent { .. }
             | layout::Kind::Checkpoint { .. }
-            | layout::Kind::Former { .. } => true,
+            | layout::Kind::Former { .. }
+            | layout::Kind::Evidence { .. } => true,
             layout::Kind::Head { cell } => {
                 report.cells += 1;
                 let (keks_empty, shredded, deks_empty, deleted) = if object
@@ -506,6 +507,78 @@ mod tests {
         assert_eq!(report.clear.len(), 2, "clear findings: {:?}", report.clear);
         assert!(report.clear.iter().any(|l| l.contains("no KEK, in the clear")));
         assert!(report.clear.iter().any(|l| l.contains("wrote objects, its head has no DEK")));
+        assert!(report.verdict().is_err());
+    }
+
+    /// Board 16733: `Kind::Evidence` objects use `layout::with_footer` and must be checked as
+    /// framed objects so cleartext or malformed evidence recordings cannot escape the encryption
+    /// audit.
+    #[test]
+    fn bucket_checks_evidence_frames_are_encrypted() {
+        let dir = tempfile::Builder::new().prefix("encrypted-evidence").tempdir().unwrap();
+        let url = format!("file://{}/", dir.path().display());
+        let put = |key: &str, bytes: &[u8]| {
+            let path = dir.path().join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+
+        let cell = CellId { tenant: 0, id: 10 };
+        let secret = extent_keys::Secret::from_bytes(&[9; extent_keys::KEY_LEN]);
+        let key_id = extent_keys::KeyId { cell: cell.id, generation: 1 };
+        let units = vec![bucket_cell::evidence::Unit {
+            extent: cladefs::ExtentId::new(cell.id, 1),
+            mib: 0,
+            first: 0,
+        }];
+
+        // 1. Encrypted evidence frame -> clean.
+        let ok_key = layout::evidence(cell, 1, 0, 1);
+        let ok_bytes = bucket_cell::evidence::encode_as(
+            &ok_key,
+            &units,
+            (&secret, key_id),
+            layout::FORMAT.current,
+        );
+        put(&ok_key, &ok_bytes);
+
+        let report = run(std::slice::from_ref(&url), &[]).unwrap();
+        assert!(report.clear.is_empty(), "unexpected clear findings: {:?}", report.clear);
+        report.verdict().unwrap();
+
+        // 2. Cleartext evidence frame (trailer encryption kind zeroed) -> flagged as framed in the
+        //    clear.
+        let clear_key = layout::evidence(cell, 1, 0, 2);
+        let mut clear_bytes = bucket_cell::evidence::encode_as(
+            &clear_key,
+            &units,
+            (&secret, key_id),
+            layout::FORMAT.current,
+        );
+        let enc_offset = clear_bytes.len() - extent_frame::TRAILER as usize + 28;
+        clear_bytes[enc_offset] = 0;
+        assert!(extent_frame::in_the_clear(&clear_bytes));
+        put(&clear_key, &clear_bytes);
+
+        // 3. Unframed / malformed evidence object -> flagged as not a frame.
+        let raw_key = layout::evidence(cell, 1, 0, 3);
+        put(&raw_key, b"not-an-extent-frame");
+
+        let report = run(std::slice::from_ref(&url), &[]).unwrap();
+        assert_eq!(report.clear.len(), 2, "clear findings: {:?}", report.clear);
+        assert!(
+            report
+                .clear
+                .iter()
+                .any(|l| l.contains(&clear_key) && l.contains("framed in the clear")),
+            "expected cleartext evidence finding, got {:?}",
+            report.clear
+        );
+        assert!(
+            report.clear.iter().any(|l| l.contains(&raw_key) && l.contains("not a frame")),
+            "expected unframed evidence finding, got {:?}",
+            report.clear
+        );
         assert!(report.verdict().is_err());
     }
 }

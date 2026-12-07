@@ -343,11 +343,8 @@ fn extent_payload(sequence: u64) -> Vec<u8> {
     for part in 0..2usize {
         let base = part * (PART as usize);
         let tag = ((sequence * 31 + part as u64 * 17) & 0xff) as u8;
-        // The compressible half: 64 bytes repeated, copied whole (board 16640: byte by byte, this
-        // test binary's unoptimized loop was a fifth of the cold-base tests' time).
-        let pattern: [u8; 64] = std::array::from_fn(|i| tag ^ i as u8);
-        for chunk in data[base..base + (PART as usize / 2)].chunks_exact_mut(64) {
-            chunk.copy_from_slice(&pattern);
+        for (i, b) in data[base..base + (PART as usize / 2)].iter_mut().enumerate() {
+            *b = tag ^ ((i % 64) as u8);
         }
         let mut state: u64 =
             sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((part as u64) << 40) ^ 0xA5A5_5A5A;

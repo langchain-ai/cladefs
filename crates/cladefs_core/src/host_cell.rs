@@ -1567,6 +1567,86 @@ pub async fn fork_local_on(
 ) -> Result<Opened, Error> {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
     let fork = uploader.local_fork(child).await?;
+    fork_local_with_on(host, local, (path, child, token), prepare, keeping, fork).await
+}
+
+/// cladefs: forks an uploaded scratch version `version` of the writable cell `local`, whose
+/// uploader is `uploader`, to `child` made on this host (board 16541): when the writer retains
+/// `version`'s in-memory state, opens the child at `path` immediately on that state and runs the
+/// fork's bucket protocol in the background ([`upload::First::Fork`]), holding `scratch` pinned
+/// until the protocol completes and then releasing `version` into the parent's background drop
+/// queue. Falls back to synchronous `fork_with_on` (returning `Ok(None)`) while keeping `scratch`
+/// continuously pinned if the writer did not retain an in-memory snapshot for `version` (review
+/// 897 #5259).
+pub async fn fork_local_version_on(
+    host: &crate::Host,
+    local: &LocalCell<HostDir>,
+    uploader: &Uploader<HostDir>,
+    (version, path, child, token): (u64, &Path, Child, Option<u64>),
+    scratch: upload::ScratchVersionHold,
+    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    keeping: upload::Options,
+) -> Result<Option<Opened>, Error> {
+    if let Err(err) = may_fork_into(local.description().cell, uploader, child.cell.tenant) {
+        if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
+            log::error!(
+                "cladefs: live fork of {:?} to {:?} refused and its version {version:x} was not \
+                 dropped: {failure}",
+                local.description().cell,
+                child.cell,
+            );
+        }
+        return Err(err);
+    }
+    let fork = match uploader.local_fork_version(version, child, scratch).await {
+        Ok(upload::LocalForkAttempt::Local(fork)) => fork,
+        Ok(upload::LocalForkAttempt::Fallback(scratch)) => {
+            let forked =
+                fork_with_on(host, local, uploader, path, child, prepare, |child, inheriting| {
+                    uploader.fork_version(version, child, inheriting)
+                })
+                .await;
+            if forked.is_ok() {
+                // Dropping `scratch` atomically moves `version` from `pending_drops.held` into
+                // `pending_drops.queued` with no unguarded window (review 897 #5259).
+                drop(scratch);
+                return Ok(None);
+            }
+            if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
+                log::error!(
+                    "cladefs: fallback live fork of {:?} to {:?} failed and its version \
+                     {version:x} was not dropped: {failure}",
+                    local.description().cell,
+                    child.cell,
+                );
+            }
+            return Err(forked.unwrap_err());
+        }
+        Err((err, scratch)) => {
+            if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
+                log::error!(
+                    "cladefs: live fork of {:?} to {:?} failed before starting local fork and its \
+                     version {version:x} was not dropped: {failure}",
+                    local.description().cell,
+                    child.cell,
+                );
+            }
+            return Err(err.into());
+        }
+    };
+    fork_local_with_on(host, local, (path, child, token), prepare, keeping, fork).await.map(Some)
+}
+
+/// Shared local child directory creation and unborn opening used by [`fork_local_on`] and
+/// [`fork_local_version_on`] (boards 16305, 16541).
+async fn fork_local_with_on(
+    host: &crate::Host,
+    local: &LocalCell<HostDir>,
+    (path, child, token): (&Path, Child, Option<u64>),
+    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
+    keeping: upload::Options,
+    fork: upload::LocalFork,
+) -> Result<Opened, Error> {
     let created_inode =
         upload::blocking(|| local_cell::create_cell_dir_inode(path)).map_err(|err| {
             match err.kind() {

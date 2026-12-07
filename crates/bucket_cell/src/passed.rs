@@ -31,7 +31,7 @@ use crate::{Error, Left, lifecycle};
 use fprint::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A cell's collector lease ([`layout::collector_lease`]): the format of the bucket's objects,
 /// first, as a cell's object says it; the epoch of its last taking, and who took it, as a cell's
@@ -202,6 +202,10 @@ pub(crate) struct Listed {
     /// cladefs: how many references of forks of the cell it listed, the stale among
     /// them: none but those, a pass deleting them leaves none (TASK-455).
     pub references: usize,
+    /// cladefs: the `(cell, at)` origins whose reference prefixes (`<C>refs/<at>/...`) were
+    /// present in this listing, used to detect references that appeared between `first_listing`
+    /// and the post-read `referenced()` relist (board 16736).
+    pub referenced_origins: BTreeSet<(CellId, u64)>,
 }
 
 /// Lists `cell`, once.
@@ -210,13 +214,18 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
     let mut listed = bucket::list(bucket, &cell.prefix()).await?;
     listed.sort_by(|a, b| a.key.cmp(&b.key));
     let lease = layout::collector_lease(cell);
+    let refs_prefix = layout::references(cell);
     let digest = digest(cell, &listed);
     let mut usage = Usage { measured, ..Usage::default() };
     let mut objects = BTreeMap::new();
     let mut references = Vec::new();
+    let mut referenced_origins = BTreeSet::new();
     for meta in listed {
         if meta.key != lease {
             usage.add(&meta.key, meta.size);
+        }
+        if let Some(at) = layout::referenced_at_key(&refs_prefix, &meta.key) {
+            referenced_origins.insert((cell, at));
         }
         match layout::kind(&meta.key) {
             // cladefs: a mirror's pin, and its hold, are references of its own (TASK-633.8).
@@ -230,7 +239,7 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
     let stale = (references.into_iter())
         .filter(|key| layout::retired_of(key).is_some_and(|mark| objects.contains_key(&mark)))
         .collect();
-    Ok(Listed { objects, digest, usage, stale, references: count })
+    Ok(Listed { objects, digest, usage, stale, references: count, referenced_origins })
 }
 
 /// The digest of a listing of `cell`, `listed`, in the order of their keys ([`Listed::digest`]):

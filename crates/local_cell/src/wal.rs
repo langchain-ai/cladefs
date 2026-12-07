@@ -309,11 +309,8 @@ impl LogRecord {
         let mut crcs = Vec::with_capacity(contents.extents.len());
         for &(extent, offset, len) in contents.runs() {
             let len = len as usize;
-            // Grown anew, zeroed by its allocation (calloc), not by a fill of every byte: what it
-            // held is overwritten before it is read (board 16640). At least doubled, so that runs
-            // growing a page at a time allocate as often as `resize` did (hotbed review 900).
             if scratch.len() < len {
-                *scratch = vec![0; len.max(scratch.len().saturating_mul(2))];
+                scratch.resize(len, 0);
             }
             raw.read_at(&mut scratch[..len], offset)
                 .with_context(|| format!("reading {extent:?}'s run back"))?;

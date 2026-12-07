@@ -1568,26 +1568,19 @@ impl Cladefsd for Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
-        let (disk, staging) = stage_for(&self.daemon, dest_tenant).await?;
+        // cladefs: a live fork makes its child on this host in its canonical directory and runs
+        // the child's fork bucket protocol in the background, as a version fork does (board
+        // 16541): no child head/reference request runs on ForkCell's path.
+        let disk = pool.pick_disk().map_err(status)?;
         let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-        let forked = cells::fork(&self.daemon, from_path, staging.clone(), explicit_tenant).await;
-        let forked = match forked {
+        let forking = cells::fork_live_local(&self.daemon, from_path, (&disk, dest_tenant), token);
+        // Boxed (board 16216): it holds a cell's opening.
+        let forked = Box::pin(forking).await;
+        let (forked, path) = match forked {
             Ok(forked) => forked,
-            Err(err) => {
-                cleanup_staging(&self.daemon, staging).await;
-                return Err(self.status_for_cell(of, err).await);
-            }
+            Err(err) => return Err(self.status_for_cell(of, err).await),
         };
-        let path = commit_staged(&self.daemon, disk, forked, staging).await?;
-        // cladefs: placed as asked, in the same call: the fork and its PlaceCell one (board 16305),
-        // its first opening taking it at that token. Placed not, the child is retired: a call
-        // answered with no ID leaves no cell (hotbed review 701 #4354).
-        if let Some(token) = token
-            && let Err(err) = cells::place(&self.daemon, path.clone(), token).await
-        {
-            cells::retire_failed_fork(&self.daemon, forked, path, &err).await;
-            return Err(cell_status(err));
-        }
+        pool.register_cell(forked, path);
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
     }
 
