@@ -15,8 +15,9 @@ if [ ! -f "$cfg_stamp" ]; then
 fi
 # Both x86_64 (rustc bundled rust-lld) and aarch64 (.cargo/config.toml -fuse-ld=lld) link with lld
 # (~0.5-0.7 GiB private RssAnon per debug link; file-backed mmap is shared/reclaimable).
-# Scale CARGO_BUILD_JOBS from HOTBED_MEMORY_BYTES (2 GiB/job, clamped to 1..4) so concurrent
-# compiles and links fit comfortably in smaller VMs like asahimbp (8 GiB -> 4 jobs).
+# Scale CARGO_BUILD_JOBS from HOTBED_MEMORY_BYTES (2 GiB/job) capped by nproc (and 32 max) so
+# smaller VMs (e.g. asahimbp at 8 GiB -> 4 jobs) stay within RAM while large build nodes use
+# their cores instead of crawling at 4 jobs.
 mem_bytes="${HOTBED_MEMORY_BYTES:-}"
 if [ -z "$mem_bytes" ]; then
   cg_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
@@ -27,10 +28,13 @@ if [ -z "$mem_bytes" ]; then
     mem_bytes=$((mem_kb * 1024))
   fi
 fi
+ncpu=$(nproc 2>/dev/null || echo 4)
+max_jobs=$ncpu
+if [ "$max_jobs" -gt 32 ]; then max_jobs=32; fi
 jobs=$(( mem_bytes / (2 * 1024 * 1024 * 1024) ))
 if [ "$jobs" -lt 1 ]; then jobs=1; fi
-if [ "$jobs" -gt 4 ]; then jobs=4; fi
-echo "build: HOTBED_MEMORY_BYTES=${HOTBED_MEMORY_BYTES:-unset} mem_bytes=$mem_bytes -> CARGO_BUILD_JOBS=$jobs"
+if [ "$jobs" -gt "$max_jobs" ]; then jobs="$max_jobs"; fi
+echo "build: HOTBED_MEMORY_BYTES=${HOTBED_MEMORY_BYTES:-unset} mem_bytes=$mem_bytes nproc=$ncpu -> CARGO_BUILD_JOBS=$jobs"
 # Disable incremental caches during base builds (saves ~6 GiB peak/stored footprint without
 # invalidating crate .rlib reuse in forked workspaces).
 UCD_ZIP=$PWD/target/UCD-12.1.0.zip CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS="$jobs" \
