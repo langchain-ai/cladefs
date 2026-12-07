@@ -3134,22 +3134,37 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
         Version { e_tag: Some("\"cladefs-probe\"".to_owned()), version: Some("0".to_owned()) };
     // Run the two negative conditional-write checks concurrently (board 16544): on a compliant
     // backend neither mutates the probe object, cutting a serial PUT RTT off startup probing.
-    let (again, stale) = futures::future::join(
-        bucket.put(&key, bytes::Bytes::from_static(b"again"), PutMode::Create),
-        bucket.put(&key, bytes::Bytes::from_static(b"stale"), PutMode::Update(other)),
-    )
-    .await;
-    if let Some(failed) = failed(&again) {
-        return failed;
-    }
-    if again != Err(Error::AlreadyExists) {
-        return refused("a create where an object is", &again);
-    }
-    if let Some(failed) = failed(&stale) {
-        return failed;
-    }
-    if stale != Err(Error::Precondition) {
-        return refused("an update of another version", &stale);
+    // Classify each result immediately inside `try_join` so a conclusive violation or refusal
+    // short-circuits even if the sibling write stalls or returns `Unavailable` (review 840 #4933).
+    let check_again = async {
+        let res = bucket.put(&key, bytes::Bytes::from_static(b"again"), PutMode::Create).await;
+        match res {
+            Err(Error::AlreadyExists) => Ok(None),
+            Err(Error::Unavailable) => Ok(Some(Probed::Unavailable(key.clone()))),
+            Err(Error::Expired) => Ok(Some(Probed::Expired(key.clone()))),
+            Err(error @ Error::Refused(_)) => {
+                Err(Probed::Answered(Err(format!("probing conditional writes at {key}: {error}"))))
+            }
+            other => Err(refused("a create where an object is", &other)),
+        }
+    };
+    let check_stale = async {
+        let res =
+            bucket.put(&key, bytes::Bytes::from_static(b"stale"), PutMode::Update(other)).await;
+        match res {
+            Err(Error::Precondition) => Ok(None),
+            Err(Error::Unavailable) => Ok(Some(Probed::Unavailable(key.clone()))),
+            Err(Error::Expired) => Ok(Some(Probed::Expired(key.clone()))),
+            Err(error @ Error::Refused(_)) => {
+                Err(Probed::Answered(Err(format!("probing conditional writes at {key}: {error}"))))
+            }
+            other => Err(refused("an update of another version", &other)),
+        }
+    };
+    match futures::future::try_join(check_again, check_stale).await {
+        Err(conclusive) => return conclusive,
+        Ok((Some(retry), _)) | Ok((_, Some(retry))) => return retry,
+        Ok((None, None)) => {}
     }
     let started = std::time::Instant::now();
     let updated =

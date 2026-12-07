@@ -434,10 +434,13 @@ pub(crate) struct Refresher {
     /// lock.
     retired_probe_errors: Mutex<super::Bounded<Arc<str>, (String, bool)>>,
     /// Monotonic counter incremented on every `reconcile_not_found_retired_packs` pass, paired
-    /// with `retired_probe_absent_gen` so callers require a conclusive post-request absence proof
-    /// before reporting `NOT_FOUND` (even if the priority queue overflowed; review 790 #4713).
+    /// with `retired_probe_absent_gen` (sized to `RETIRED_LIMIT` for direct historical `HEAD`
+    /// probes) and `clean_listed_prefix_gen` (O(1) proof for every retired pack under a cleanly
+    /// listed day prefix) so callers require a conclusive post-request absence proof without
+    /// healthy listings ever evicting their own proof (review 790 #4713, review 840 #4934).
     retired_probe_pass: AtomicU64,
     retired_probe_absent_gen: Mutex<super::Bounded<Arc<str>, u64>>,
+    clean_listed_prefix_gen: Mutex<super::Bounded<Arc<str>, u64>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -461,10 +464,8 @@ impl Refresher {
             prioritized_retired_probes: Mutex::default(),
             retired_probe_errors: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             retired_probe_pass: AtomicU64::new(0),
-            retired_probe_absent_gen: Mutex::new(super::Bounded::new(
-                EVICTED_PROGRESS_LIMIT,
-                |_| 1,
-            )),
+            retired_probe_absent_gen: Mutex::new(super::Bounded::new(super::RETIRED_LIMIT, |_| 1)),
+            clean_listed_prefix_gen: Mutex::new(super::Bounded::new(64, |_| 1)),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -561,12 +562,34 @@ impl Refresher {
         self.retired_probe_absent_gen.lock().unwrap().insert(Arc::clone(key), pass);
     }
 
-    pub(crate) fn was_retired_pack_proved_absent_since(&self, key: &str, since_pass: u64) -> bool {
+    fn retain_retired_probe_absent(&self, active: &HashSet<&str>) {
         self.retired_probe_absent_gen
+            .lock()
+            .unwrap()
+            .retain_keys(|key| active.contains(key.as_ref()));
+    }
+
+    fn record_clean_listed_prefix(&self, prefix: &str, pass: u64) {
+        self.clean_listed_prefix_gen.lock().unwrap().insert(Arc::from(prefix), pass);
+    }
+
+    pub(crate) fn was_retired_pack_proved_absent_since(&self, key: &str, since_pass: u64) -> bool {
+        if self
+            .retired_probe_absent_gen
             .lock()
             .unwrap()
             .peek(&Arc::<str>::from(key))
             .is_some_and(|&pass| pass > since_pass)
+        {
+            return true;
+        }
+        pack_day_prefix(key).is_some_and(|prefix| {
+            self.clean_listed_prefix_gen
+                .lock()
+                .unwrap()
+                .peek(&Arc::<str>::from(prefix))
+                .is_some_and(|&pass| pass > since_pass)
+        })
     }
 
     /// Whether `digest` still has unfinished resumable `lookup_evicted` progress so a subsequent
@@ -2627,26 +2650,31 @@ async fn reconcile_not_found_retired_packs(
     }
 
     let pass_gen = cas.refresher.next_retired_probe_pass();
+    for prefix in skip_prefixes {
+        // `read_unlisted_packs` just listed this day prefix cleanly: record the prefix itself in
+        // O(1) so even >32,768 retired packs under one day never evict their own absence proof
+        // (review 840 #4934).
+        cas.refresher.record_clean_listed_prefix(prefix, pass_gen);
+    }
     let mut all_keys: Vec<Arc<str>> = Vec::new();
     for key in cas.not_found_retired_pack_keys() {
         if pack_day_prefix(&key)
             .is_some_and(|prefix| skip_prefixes.iter().any(|polled| polled == prefix))
         {
-            // `read_unlisted_packs` just listed this pack's day prefix cleanly and did not observe
-            // `key`, establishing conclusive absence for this pass (review 790 #4713).
             cas.refresher.clear_retired_probe_error(&key);
-            cas.refresher.record_retired_probe_absent(&key, pass_gen);
         } else {
             all_keys.push(key);
         }
     }
     if all_keys.is_empty() {
+        cas.refresher.retain_retired_probe_absent(&HashSet::new());
         known.retired_probe_after = None;
         known.retired_rr_first = false;
         return (0, None);
     }
     all_keys.sort_unstable();
     let active_set: HashSet<&str> = all_keys.iter().map(|k| k.as_ref()).collect();
+    cas.refresher.retain_retired_probe_absent(&active_set);
     let mut chosen: HashSet<Arc<str>> = HashSet::new();
     let mut prio_items: Vec<ProbeItem> = Vec::new();
     for key in cas.refresher.take_prioritized_retired_probes(RETIRED_PRIORITY_BUDGET, &active_set) {
