@@ -812,7 +812,6 @@ fn listen(address: &str) -> anyhow::Result<crate::peers::Listening> {
 #[cfg(not(madsim))]
 struct BoundSocket {
     path: std::path::PathBuf,
-    dev_ino: (u64, u64),
     bound: Option<crate::OwnedListener>,
 }
 
@@ -821,12 +820,7 @@ impl BoundSocket {
     fn bind(path: &std::path::Path) -> anyhow::Result<Self> {
         let bound = crate::bind_daemon_socket(path)
             .with_context(|| format!("listening at {}", path.display()))?;
-        // Real host Unix domain socket metadata sits outside the simulation (madsim has no Unix
-        // sockets; guests connect in memory).
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::symlink_metadata(path)
-            .with_context(|| format!("stat bound socket {}", path.display()))?;
-        Ok(Self { path: path.to_owned(), dev_ino: (meta.dev(), meta.ino()), bound: Some(bound) })
+        Ok(Self { path: path.to_owned(), bound: Some(bound) })
     }
 
     fn listener(&self) -> &std::os::unix::net::UnixListener {
@@ -845,7 +839,7 @@ impl Drop for BoundSocket {
             // Real host Unix domain socket cleanup sits outside the simulation.
             use std::os::unix::fs::MetadataExt as _;
             match std::fs::symlink_metadata(&self.path) {
-                Ok(meta) if (meta.dev(), meta.ino()) == self.dev_ino => {
+                Ok(meta) if (meta.dev(), meta.ino()) == bound.dev_ino => {
                     // Real host Unix domain socket unlink sits outside the simulation.
                     if let Err(err) = std::fs::remove_file(&self.path)
                         && err.kind() != std::io::ErrorKind::NotFound
@@ -880,7 +874,7 @@ fn serve_control_owned(
 ) -> anyhow::Result<()> {
     let serving = Arc::clone(daemon);
     crate::run::service(daemon, "cladefsd ctl", move || async move {
-        let crate::OwnedListener { listener, _lock } = control;
+        let crate::OwnedListener { listener, _lock, .. } = control;
         let res = crate::control::serve_control_async(serving, listener, tenants).await;
         drop(_lock);
         if let Err(err) = res {

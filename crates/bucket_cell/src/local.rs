@@ -421,21 +421,19 @@ impl Local {
             }
         }
 
-        /// Ensures the hidden staging file is removed if the caller is cancelled at any `.await`
-        /// (both mid-staging via `cancelled` and after staging completes before unlink), and only
-        /// once `create_new` established ownership so a nonce collision never unlinks another
-        /// writer's staging file (review 905 #5319/#5320).
+        /// Ensures the hidden staging file is removed at most once on error or cancellation, only
+        /// after `create_new` established ownership so a nonce collision or retry can never unlink
+        /// another writer's staging file (review 905 #5319/#5320, review 910 #5332).
         struct CancelGuard {
             cancelled: Arc<AtomicBool>,
-            created: Arc<AtomicBool>,
-            tmp: Option<std::path::PathBuf>,
+            needs_unlink: Arc<AtomicBool>,
+            tmp: std::path::PathBuf,
         }
         impl Drop for CancelGuard {
             fn drop(&mut self) {
                 self.cancelled.store(true, Ordering::SeqCst);
-                if self.created.load(Ordering::SeqCst)
-                    && let Some(path) = self.tmp.take()
-                {
+                if self.needs_unlink.swap(false, Ordering::SeqCst) {
+                    let path = self.tmp.clone();
                     #[cfg(madsim)]
                     host_fs::may_block(|| {
                         unlink_staging(&path);
@@ -482,17 +480,17 @@ impl Local {
             .to_owned();
         let tmp = parent.join(format!("{file_name}#{nonce}"));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let created = Arc::new(AtomicBool::new(false));
-        let mut guard = CancelGuard {
+        let needs_unlink = Arc::new(AtomicBool::new(false));
+        let _guard = CancelGuard {
             cancelled: Arc::clone(&cancelled),
-            created: Arc::clone(&created),
-            tmp: Some(tmp.clone()),
+            needs_unlink: Arc::clone(&needs_unlink),
+            tmp: tmp.clone(),
         };
         let tmp_copy = tmp.clone();
         let parent_copy = parent.clone();
         let loc_str = location.to_string();
         let cancelled_stage = Arc::clone(&cancelled);
-        let created_stage = Arc::clone(&created);
+        let needs_unlink_stage = Arc::clone(&needs_unlink);
         let stage = move || -> Result<()> {
             host_fs::may_block(|| {
                 if cancelled_stage.load(Ordering::SeqCst) {
@@ -505,7 +503,7 @@ impl Local {
                     .create_new(true)
                     .open(&tmp_copy)
                     .map_err(|err| generic(format!("create {}: {err}", tmp_copy.display())))?;
-                created_stage.store(true, Ordering::SeqCst);
+                needs_unlink_stage.store(true, Ordering::SeqCst);
                 let mut hasher = sha2::Sha256::new();
                 let mut buf = vec![0u8; CHUNK];
                 let mut offset = 0u64;
@@ -538,7 +536,9 @@ impl Local {
                     Ok(())
                 })();
                 drop(out);
-                if res.is_err() || cancelled_stage.load(Ordering::SeqCst) {
+                if (res.is_err() || cancelled_stage.load(Ordering::SeqCst))
+                    && needs_unlink_stage.swap(false, Ordering::SeqCst)
+                {
                     unlink_staging(&tmp_copy);
                 }
                 res
@@ -557,56 +557,50 @@ impl Local {
         let dest_link = dest.clone();
         let parent_sync = parent.clone();
         let root_dir = Arc::clone(&self.dir);
-        let unlinked = Arc::new(AtomicBool::new(false));
-        let unlinked_in_lock = Arc::clone(&unlinked);
-        let res = self
-            .locked_write(vec![lock], move |_this| async move {
-                host_fs::may_block(|| {
-                    match std::fs::hard_link(&tmp_link, &dest_link) {
-                        Ok(()) => {
-                            unlink_staging(&tmp_link);
-                            unlinked_in_lock.store(true, Ordering::Release);
-                            sync_dirs_to_root(&root_dir, &parent_sync)?;
-                            let meta = std::fs::metadata(&dest_link).map_err(|err| {
-                                generic(format!("stat {}: {err}", dest_link.display()))
-                            })?;
-                            Ok(PutResult {
-                                e_tag: Some(local_etag(&meta)),
-                                version: None,
-                                extensions: Default::default(),
-                            })
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            unlink_staging(&tmp_link);
-                            unlinked_in_lock.store(true, Ordering::Release);
-                            // Ensure directory durability even when colliding with an object
-                            // created by an earlier attempt whose dir sync failed (review 865
-                            // #5081).
-                            sync_dirs_to_root(&root_dir, &parent_sync)?;
-                            Err(object_store::Error::AlreadyExists {
-                                path: loc_clone.to_string(),
-                                source: Box::new(err),
-                            })
-                        }
-                        Err(err) => {
-                            unlink_staging(&tmp_link);
-                            unlinked_in_lock.store(true, Ordering::Release);
-                            Err(generic(format!(
-                                "link {} -> {}: {err}",
-                                tmp_link.display(),
-                                dest_link.display()
-                            )))
-                        }
+        let needs_unlink_lock = Arc::clone(&needs_unlink);
+        self.locked_write(vec![lock], move |_this| async move {
+            host_fs::may_block(|| {
+                let unlink_once = || {
+                    if needs_unlink_lock.swap(false, Ordering::SeqCst) {
+                        unlink_staging(&tmp_link);
                     }
-                })
+                };
+                match std::fs::hard_link(&tmp_link, &dest_link) {
+                    Ok(()) => {
+                        unlink_once();
+                        sync_dirs_to_root(&root_dir, &parent_sync)?;
+                        let meta = std::fs::metadata(&dest_link).map_err(|err| {
+                            generic(format!("stat {}: {err}", dest_link.display()))
+                        })?;
+                        Ok(PutResult {
+                            e_tag: Some(local_etag(&meta)),
+                            version: None,
+                            extensions: Default::default(),
+                        })
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        unlink_once();
+                        // Ensure directory durability even when colliding with an object
+                        // created by an earlier attempt whose dir sync failed (review 865
+                        // #5081).
+                        sync_dirs_to_root(&root_dir, &parent_sync)?;
+                        Err(object_store::Error::AlreadyExists {
+                            path: loc_clone.to_string(),
+                            source: Box::new(err),
+                        })
+                    }
+                    Err(err) => {
+                        unlink_once();
+                        Err(generic(format!(
+                            "link {} -> {}: {err}",
+                            tmp_link.display(),
+                            dest_link.display()
+                        )))
+                    }
+                }
             })
-            .await;
-        // Only disarm `guard` if `locked_write` actually entered the closure and unlinked
-        // `tmp_link`; if lock acquisition itself failed, `guard` removes `tmp` on drop (#5319).
-        if unlinked.load(Ordering::Acquire) {
-            guard.tmp = None;
-        }
-        res
+        })
+        .await
     }
 }
 

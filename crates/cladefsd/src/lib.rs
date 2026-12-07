@@ -249,6 +249,10 @@ pub fn bind_owner_only(socket: impl AsRef<Path>) -> std::io::Result<UnixListener
 pub(crate) struct OwnedListener {
     pub listener: UnixListener,
     pub _lock: std::fs::File,
+    /// `(st_dev, st_ino)` captured from the private staging socket before publishing at `socket`
+    /// so startup rollback verifies ownership without racing a replaceable public path (review 910
+    /// #5334).
+    pub dev_ino: (u64, u64),
 }
 
 /// A granted tenant socket listener with its exclusive `.{name}.lock` handle and sidecar paths so
@@ -287,14 +291,15 @@ pub(crate) struct OwnedGrantListener {
 pub(crate) fn bind_daemon_socket(socket: impl AsRef<Path>) -> std::io::Result<OwnedListener> {
     let socket = socket.as_ref();
     let (lock, lock_dir, pin_path) = lock_daemon_socket(socket)?;
-    let listener = match bind_given_inner(socket, 0o600, None, None, Some(&pin_path), false) {
-        Ok(listener) => listener,
-        Err(err) => {
-            let _ = std::fs::remove_dir(&lock_dir);
-            return Err(err);
-        }
-    };
-    Ok(OwnedListener { listener, _lock: lock })
+    let (listener, dev_ino) =
+        match bind_given_inner(socket, 0o600, None, None, Some(&pin_path), false) {
+            Ok(bound) => bound,
+            Err(err) => {
+                let _ = std::fs::remove_dir(&lock_dir);
+                return Err(err);
+            }
+        };
+    Ok(OwnedListener { listener, _lock: lock, dev_ino })
 }
 
 /// Binds a tenant-grant socket at `socket` with explicit `mode`, `uid`, and `gid`, enforcing the
@@ -310,8 +315,9 @@ pub(crate) fn bind_daemon_socket_given(
 ) -> std::io::Result<OwnedGrantListener> {
     let socket = socket.as_ref();
     let (lock, lock_dir, pin_path) = lock_daemon_socket(socket)?;
-    let listener = match bind_given_inner(socket, mode, uid, gid, Some(&pin_path), true) {
-        Ok(listener) => listener,
+    let (listener, _dev_ino) = match bind_given_inner(socket, mode, uid, gid, Some(&pin_path), true)
+    {
+        Ok(bound) => bound,
         Err(err) => {
             let _ = std::fs::remove_dir(&lock_dir);
             return Err(err);
@@ -483,7 +489,7 @@ pub(crate) fn bind_given(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> std::io::Result<UnixListener> {
-    bind_given_inner(socket, mode, uid, gid, None, false)
+    bind_given_inner(socket, mode, uid, gid, None, false).map(|(listener, _)| listener)
 }
 
 fn bind_given_inner(
@@ -493,7 +499,7 @@ fn bind_given_inner(
     gid: Option<u32>,
     pin_path: Option<&Path>,
     allow_dead_legacy_socket: bool,
-) -> std::io::Result<UnixListener> {
+) -> std::io::Result<(UnixListener, (u64, u64))> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
     let _name = socket.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
     let private = create_private_staging_dir(socket)?;
@@ -501,6 +507,8 @@ fn bind_given_inner(
     let listener = UnixListener::bind(&bound).and_then(|listener| {
         std::os::unix::fs::chown(&bound, uid, gid)?;
         std::fs::set_permissions(&bound, std::fs::Permissions::from_mode(mode))?;
+        let bound_meta = std::fs::symlink_metadata(&bound)?;
+        let dev_ino = (bound_meta.dev(), bound_meta.ino());
         if let Some(pin_path) = pin_path {
             let pinned = match std::fs::symlink_metadata(pin_path) {
                 Ok(meta) if meta.file_type().is_socket() => Some((meta.dev(), meta.ino())),
@@ -578,7 +586,7 @@ fn bind_given_inner(
         }
         // The moment it is at `socket`, which tests look at.
         fail::fail_point!("cladefsd::bound");
-        Ok(listener)
+        Ok((listener, dev_ino))
     });
     // At `socket` (and `.lock/pin` for daemon sockets), or nowhere if it failed: staging goes.
     if let Err(err) = remove_unfinished(&private, &bound) {
