@@ -297,8 +297,14 @@ impl Faults {
     ) -> Arc<Self> {
         use rand::SeedableRng as _;
         let now = Mutex::new(Now { fault: Fault::default(), read: None });
-        // Any seed: one fixed, so that runs draw alike.
-        let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(16526));
+        // Seeds fixed, so that runs draw alike, but each of a process's faults its own (board
+        // 16633): a host's bucket makes its faults as it opens, and with one seed every new host
+        // drew the same waits in the same order, a measurement over many (fork_profile's cold
+        // forks, a host each) one draw, the order of its requests choosing which waited long.
+        // The process's count, every simulated host's together: the order hosts open in.
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(16526 ^ made));
         Arc::new(Self { latency, model, file, now, rng })
     }
 

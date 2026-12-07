@@ -108,6 +108,25 @@ Two paths got slower:
   in ten waited 12.5 s for its upload, of which ~12.2 s with no bucket request outstanding
   (board 16616).
 
+## A trusted read in three round trips (board 16633)
+
+A cold fork's trusted read of the version was GET record, then LIST `<C>e/` and LIST
+`<C>e/E/state/` at once, then GET state, then GET record again (board 16615): four round trips.
+Board 16633 lists `<C>e/` from the start, beside the record's GET, lists E's states as soon as
+the record is read, and reads the state and the record again at once: three (doc-33, Trusting a
+state). One A/B, 60 forks each, the same hotbed workspace, `CLADEFS_FORK_PROFILE_FORKS=60`:
+
+| version-cold ForkCell | min | p50 | p90 | max |
+|---|---|---|---|---|
+| before (main 14fe717df7) | 143.2 ms | 212.9 ms | 262.5 ms | 414.9 ms |
+| after (t3/doc-33-16633) | 133.8 ms | 189.8 ms | 232.4 ms | 370.6 ms |
+
+Down by about a GET's round trip (the model's GETs average ~30 ms). Both sides with the latency
+model seeded per host (board 16652). Before that fix, every host drew the same waits in the same
+order, so the 60 cold forks were one draw, and reordering the requests only changed which request
+got the long wait. That first A/B read 188.1 ms before and 197.7 ms after, with under 15 ms
+between p50 and max.
+
 ## What was filed
 
 Each a bucket round trip, or a run of them, that a fork's caller need not wait for:
