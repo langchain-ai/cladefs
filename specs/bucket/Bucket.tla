@@ -125,6 +125,13 @@
 (*   taker carries.                                                        *)
 (* - collectorReread (NoCollectorReread): a pass reads the record again    *)
 (*   after the states, and gives up on a cell whose record changed.        *)
+(* - rereadAfterListing (NoRereadAfterListing): that read follows the      *)
+(*   listing that placed the newest state, beside the state's read (a      *)
+(*   state is written once, never again; board 16633): read before it, a   *)
+(*   take and a late state landing between the two are read as the cell's. *)
+(*   Checked where a model names "listSplit", the listing a step of its    *)
+(*   own; a fork's trusted read stays one read of record and states, which *)
+(*   the record read again, unchanged across the listing, makes it.        *)
 (* - contiguousPrefix (NoContiguousPrefix): a walk stops at the first      *)
 (*   segment missing: one past a gap was never acknowledged.               *)
 (* - droppedNamed (NoDroppedNamed): a state names the versions dropped, so *)
@@ -323,12 +330,12 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "versionsKept", "versionsCarried", "versionsAcked",
              "prefixBeforeGet", "statesTrusted", "collectorReread", "contiguousPrefix",
              "droppedNamed", "collectorToStateEnd", "recordBeforeUpload", "stateBeforeAck",
-             "walAcksAfterState"}
+             "walAcksAfterState", "rereadAfterListing"}
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
            "deleteRoot", "landInOrder", "version", "dropVersion", "state", "ackSplit", "lateStates",
-           "slowClaim", "makeLocal", "localFork", "openLazy"}
+           "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -512,21 +519,27 @@ FollowChain(b, st, s, to, chain, t) ==
          IF Obj(k) = None THEN [ok |-> FALSE, st |-> st, touched |-> t]
          ELSE FollowChain(b, Apply(st, b, s, Obj(k)), s + 1, to, chain, t \cup {k})
 
+\* The newest of the states S of epoch e, or None. Each view of a cell below is of a set of its
+\* states, as a listing found them (`...In`), or of those landed now (`...For`, `NewestState`):
+\* a collector's pass lists them in a step before it reads the record again ("listSplit").
+NewestIn(S, e) ==
+    LET T == {x \in S : x.e = e} IN
+    IF T = {} THEN None ELSE CHOOSE x \in T : \A y \in T : x.n >= y.n
 \* b's newest state of epoch e landed, or None.
-NewestState(b, e) ==
-    LET S == {x \in states[b] : x.e = e} IN
-    IF S = {} THEN None ELSE CHOOSE x \in S : \A y \in S : x.n >= y.n
+NewestState(b, e) == NewestIn(states[b], e)
 
 \* The epoch readers of b take as its last opened (doc-33, the user's decision of 2026-12-05: no
 \* open swap): the newest epoch any state of b landed of; with none, the record's `opened`, which a
 \* cell's first take, with nothing to carry, sets in its claim.
-OpenedFor(b, rec) ==
-    LET E == {x.e : x \in states[b]} IN IF E = {} THEN rec.opened ELSE Max(E)
+OpenedIn(S, rec) ==
+    LET E == {x.e : x \in S} IN IF E = {} THEN rec.opened ELSE Max(E)
+OpenedFor(b, rec) == OpenedIn(states[b], rec)
 
 \* The runs of the epochs closed before it: its newest state's, which its take wrote (<<>> before
 \* any).
-RunsFor(b, rec) ==
-    LET st == NewestState(b, OpenedFor(b, rec)) IN IF st = None THEN rec.runs ELSE st.runs
+RunsIn(S, rec) ==
+    LET st == NewestIn(S, OpenedIn(S, rec)) IN IF st = None THEN rec.runs ELSE st.runs
+RunsFor(b, rec) == RunsIn(states[b], rec)
 
 \* Whether the segment s of b by the writer of epoch e is there, and the object there.
 SegAt(b, s, e) == e \in Epochs /\ s \in Seqs /\ seg[b][s][KE(e)] # None
@@ -547,10 +560,10 @@ WalkEnd(b, e, from) ==
 \* (or none), the closed epochs' runs, and F's segments walked past that state's end: its end, the
 \* epoch of each segment to there (chain), the newest checkpoint, its versions (the state's, and
 \* those the walked segments' footers cut, but those it dropped: droppedNamed) and the dropped.
-ViewFor(b, rec) ==
-    LET F == OpenedFor(b, rec)
-        st == NewestState(b, F)
-        rn == RunsFor(b, rec)
+ViewIn(S, b, rec) ==
+    LET F == OpenedIn(S, rec)
+        st == NewestIn(S, F)
+        rn == RunsIn(S, rec)
         base == IF st = None THEN Len(rn) ELSE st.end
         end == IF F = 0 THEN 0 ELSE WalkEnd(b, F, base)
         cuts == {[id |-> seg[b][s][KE(F)].ver, at |-> s] :
@@ -562,12 +575,14 @@ ViewFor(b, rec) ==
         vers |-> {v \in (IF st = None THEN {} ELSE st.vers) \cup cuts : v.id \notin dropped},
         dropped |-> dropped,
         touched |-> IF st = None THEN {} ELSE {StateKeyOf(st, b)}]
+ViewFor(b, rec) == ViewIn(states[b], b, rec)
 CellView(b) == ViewFor(b, head[b])
 
 \* Whether a reader of the record rec may act on b's states (statesTrusted, doc-33): rec live, and
 \* its epoch the opened one's, no take mid-way. Without the rule, always.
-TrustedFor(b, rec) ==
-    rec # None /\ rec.epoch # Final /\ (~R("statesTrusted") \/ rec.epoch = OpenedFor(b, rec))
+TrustedIn(S, rec) ==
+    rec # None /\ rec.epoch # Final /\ (~R("statesTrusted") \/ rec.epoch = OpenedIn(S, rec))
+TrustedFor(b, rec) == TrustedIn(states[b], rec)
 Trusted(b) == TrustedFor(b, head[b])
 
 \* The versions a reader of b's record finds: those its opened epoch's newest state names.
@@ -639,8 +654,8 @@ Recover(b, origin) == RecoverFor(b, origin, head[b])
 \* never takes as superseding what its writer's state still reads.
 \* Without collectorToStateEnd, to the end walked: a segment landed past the state, not yet
 \* acknowledged, relocating an extent, then deletes where the writer's state still reads it.
-CollectView(b, rec) ==
-    LET v == ViewFor(b, rec) IN
+CollectIn(S, b, rec) ==
+    LET v == ViewIn(S, b, rec) IN
     IF ~R("collectorToStateEnd") THEN v ELSE
     [v EXCEPT !.end = v.base, !.chain = SubSeq(v.chain, 1, v.base),
               !.vers = IF v.st = None THEN {} ELSE v.st.vers]
@@ -1512,7 +1527,7 @@ HostNext ==
 \* it lives), the references it listed, and the origins' and versions' states it keeps, each
 \* [ext, touched]. Idle, a pass keeps its cell: its epoch is that cell's collector lease's.
 GcIdle == [pc |-> "idle", cell |-> 0, objs |-> {}, rec |-> None, rec0 |-> None, live |-> Nothing,
-           refs |-> {}, pts |-> {}, stale |-> {}]
+           refs |-> {}, pts |-> {}, stale |-> {}, sts |-> {}, fresh |-> FALSE]
 Idle(g) == [GcIdle EXCEPT !.cell = g.cell]
 
 \* Every object's key under cell c's prefix but references, which are no pass's candidates: the
@@ -1550,12 +1565,16 @@ Fenced(i) == \E j \in (i + 1)..passes : gc[j].cell = gc[i].cell
 \* prefix (candidatesFirst), before its record is read. Without referencesRelisted, its references
 \* listed now, and not again. The listing holds the cell's references and marks too: those of the
 \* references it lists marked, retired, written again by a slow restore since, are garbage, which
-\* it deletes (retirementsMarked). Then its record read (rec0), before the states (doc-33).
+\* it deletes (retirementsMarked). Then its record read (rec0), before the states (doc-33): listed
+\* in a step of their own where a model names "listSplit" (GcList), else as the record is read
+\* again (GcRecover).
 GcStart(c) ==
     LET i == passes + 1 IN
     /\ "collect" \in Can /\ passes < MaxPasses
     /\ "overlap" \in Can \/ \A j \in DOMAIN gc : gc[j].pc = "idle"
-    /\ gc' = [gc EXCEPT ![i] = [GcIdle EXCEPT !.pc = "recover", !.cell = c,
+    /\ gc' = [gc EXCEPT ![i] = [GcIdle EXCEPT !.pc = IF "listSplit" \in Can THEN "list"
+                                                        ELSE "recover",
+                                               !.cell = c,
                                                !.objs = IF R("candidatesFirst") THEN Listing(c)
                                                         ELSE {},
                                                !.refs = IF R("referencesRelisted") THEN {}
@@ -1569,9 +1588,38 @@ GcStart(c) ==
     /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken, placed,
                    errors>>
 
+\* Where a model names "listSplit" (board 16633): the cell's states listed (sts), the state they
+\* place the newest read whenever after, as it is written once at its key, never again; the record
+\* read again only after this listing, beside that state's read (rereadAfterListing), in
+\* GcRecover. Without the rule, the record read again first, here (collectorReread: changed since
+\* the pass read it, the pass gives up on the cell), and the states listed after it, in GcRecover:
+\* a take and a late state of the writer it took over, landing between the two, read as the
+\* cell's. Whether the record was still the one the pass read first (fresh), only to see that a
+\* take landing after the listing is reached (ReachesTakenAfterListing).
+GcList(i) ==
+    LET g == gc[i]
+        c == g.cell
+        changed == head[c] # g.rec0
+    IN /\ g.pc = "list"
+       /\ IF R("rereadAfterListing") THEN
+             /\ gc' = [gc EXCEPT ![i] = [g EXCEPT !.sts = states[c], !.fresh = ~changed,
+                                                 !.pc = "recover"]]
+             /\ UNCHANGED seen
+          ELSE IF R("collectorReread") /\ changed THEN
+             /\ gc' = [gc EXCEPT ![i] = Idle(g)]
+             /\ seen' = seen \cup {"rereadChanged"}
+          ELSE
+             /\ gc' = [gc EXCEPT ![i] = [g EXCEPT !.pc = "recover"]]
+             /\ UNCHANGED seen
+       /\ UNCHANGED <<bucketVars, hostVars, countVars>>
+       /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed,
+                      errors>>
+
 \* The cell's states read, its record read again (collectorReread, doc-33): changed since the pass
 \* read it, the pass gives up on the cell; without the rule, it goes on by the record it read
-\* first. A live cell with a take mid-way (statesTrusted: its epoch not the opened one) it gives up
+\* first. Where a model names "listSplit", the states those GcList listed, and the record read
+\* again after them; without rereadAfterListing, read again before them, in GcList, and the
+\* states listed now. A live cell with a take mid-way (statesTrusted: its epoch not the opened one) it gives up
 \* on too: a state of F landing after the take's walk (a drop, a checkpoint, never counted) is
 \* newer than what the taker carries. Then a fork being made of a version dropped given up on
 \* (collectorAbandons), and the cell, if it lives, recovered from its states, its state at each
@@ -1582,23 +1630,28 @@ GcRecover(i) ==
     LET g == gc[i]
         c == g.cell
         r0 == g.rec0
+        split == "listSplit" \in Can
+        S == IF split /\ R("rereadAfterListing") THEN g.sts ELSE states[c]
+        reread == R("collectorReread") /\ (~split \/ R("rereadAfterListing"))
         changed == head[c] # r0
         ab == /\ R("collectorAbandons") /\ r0 # None /\ ~Deleted(r0) /\ r0.kind = "forking"
               /\ VersionGone(r0.ver)
         r1 == IF ab THEN [r0 EXCEPT !.epoch = Final] ELSE r0
         live == r1 # None /\ ~Deleted(r1)
-        midTake == live /\ ~TrustedFor(c, r1)
-        v == CollectView(c, r1)
+        midTake == live /\ ~TrustedIn(S, r1)
+        v == CollectIn(S, c, r1)
         got == RecoverView(c, r1.origin, v)
         vs == IF R("versionsKept") THEN {Origin(c, x.at) : x \in v.vers} ELSE {}
     IN /\ g.pc = "recover"
-       /\ IF (R("collectorReread") /\ changed) \/ midTake THEN
+       /\ IF (reread /\ changed) \/ midTake THEN
              /\ gc' = [gc EXCEPT ![i] = Idle(g)]
              /\ seen' = seen \cup (IF changed THEN {"rereadChanged"} ELSE {})
                              \cup (IF midTake THEN {"midTakeSkipped"} ELSE {})
+                             \cup (IF reread /\ changed /\ split /\ g.fresh
+                                   THEN {"takenAfterListing"} ELSE {})
              /\ UNCHANGED <<head, errors>>
           ELSE
-             /\ seen' = IF live /\ ViewFor(c, r1).end > ViewFor(c, r1).base
+             /\ seen' = IF live /\ ViewIn(S, c, r1).end > ViewIn(S, c, r1).base
                         THEN seen \cup {"pastStateEnd"} ELSE seen
              /\ head' = [head EXCEPT ![c] = IF ab /\ ~changed THEN r1 ELSE @]
              /\ IF live /\ (~got.ok \/ \E fp \in vs : ~fp.ok) THEN
@@ -1720,7 +1773,7 @@ GcFinish(i) ==
 
 GcNext ==
     \/ \E c \in Cells : GcStart(c)
-    \/ \E i \in DOMAIN gc : GcRecover(i) \/ GcRelist(i) \/ GcFinish(i)
+    \/ \E i \in DOMAIN gc : GcList(i) \/ GcRecover(i) \/ GcRelist(i) \/ GcFinish(i)
 
 -----------------------------------------------------------------------------
 
@@ -1840,6 +1893,7 @@ NoOpenRefused == "openRefused" \notin seen
 NoLateState == "lateState" \notin seen
 NoMidTakeSkipped == "midTakeSkipped" \notin seen
 NoRereadChanged == "rereadChanged" \notin seen
+NoTakenAfterListing == "takenAfterListing" \notin seen
 NoUploadBeforeState == "uploadBeforeState" \notin seen
 NoAckOpened == "ackOpened" \notin seen
 NoLazyLateState == "lazyLateState" \notin seen
