@@ -39,11 +39,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REGRESSIONS = ROOT / "crates" / "cladefs" / "tests" / "madsim-seeds"
 KNOWN = ROOT / "crates" / "cladefs" / "tests" / "madsim-known"
-# The crates the simulation runs, each its tests/madsim.rs; a rule search, `*_needs_*`, runs its
-# own seeds, once, apart ([`SEARCHES`]).
+# The crates the simulation runs, each its tests/madsim.rs; the deterministic cold_base scenarios
+# (`cold_base::*`, hardcoded RNG seeds and no buggify) run once rather than per-seed, and each rule
+# search (`*_needs_*`) runs its own seeds once, apart ([`COLD_BASE`], [`SEARCHES`]).
 CRATES = ["-p", "node_local", "-p", "host_fs", "-p", "bucket_cell", "-p", "local_cell",
           "-p", "cladefs", "--test", "madsim"]
-SIMULATED = [*CRATES, "-E", "not test(/_needs_/)"]
+SIMULATED = [*CRATES, "-E", "not test(/_needs_/) & not test(/^cold_base::/)"]
+COLD_BASE = [*CRATES, "-E", "test(/^cold_base::/)"]
 SEARCHES = [*CRATES, "-E", "test(/_needs_/)"]
 # What the caller's nextest arguments may not do, as each phase selects its own tests and the run
 # passes on known failures alone (reviews 747, 749, 750): stop before every selected test has run
@@ -167,15 +169,17 @@ def failures(report, seed, listed, checked=False):
     return found
 
 
-def run(seed, args, checked=False):
+def run(seed, args, checked=False, selection=None):
     """The simulation's tests at `seed`, nextest given `args` too, each run twice and its runs
     compared if `checked`; or, `seed` None, the rule searches, each over its own seeds: their
     failures' JUnit report, or None if all passed. Exits as nextest did if it failed but for tests
     failing."""
     JUNIT.unlink(missing_ok=True)
+    if selection is None:
+        selection = SEARCHES if seed is None else SIMULATED
     command = ["cargo", "nextest", "run", "--locked", "--manifest-path", str(ROOT / "Cargo.toml"),
                "--cargo-profile", CARGO_PROFILE, "--profile", PROFILE,
-               *(SEARCHES if seed is None else SIMULATED), *args]
+               *selection, *args]
     env = dict(os.environ)
     if seed is None:
         # A rule search draws its own seeds, none inherited from the caller's environment.
@@ -235,21 +239,35 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--first", type=int, required=True)
     parser.add_argument("--count", type=int, required=True)
+    parser.add_argument("--no-searches", action="store_true",
+                        help="skip the `*_needs_*` rule searches")
     options, args = parser.parse_known_args(argv)
     if (arg := refused(args)) is not None:
         sys.exit(f"madsim: {arg}: each phase selects its own tests and every one must run; "
                  "run nextest itself for fewer")
     listed = known(KNOWN.read_text())
-    seeds = regression_seeds(REGRESSIONS.read_text())
-    checked = len(seeds) if options.count > 0 else None
-    seeds += range(options.first, options.first + options.count)
+    # Deduplicate regression seeds against `first..first+count` so seeds listed in madsim-seeds
+    # don't run twice when the fresh range covers them.
+    seen = set()
+    seeds = []
+    for seed in regression_seeds(REGRESSIONS.read_text()):
+        if seed not in seen:
+            seen.add(seed)
+            seeds.append(seed)
+    seeds += [seed for seed in range(options.first, options.first + options.count) if seed not in seen]
+    checked = seeds.index(options.first) if options.count > 0 and options.first in seeds else None
     found = []
-    # Each seed, then the rule searches once (seed None).
-    for at, seed in enumerate([*seeds, None]):
-        report = run(seed, args, at == checked)
+    # Each deduplicated seed, then cold_base once, then the rule searches once (unless --no-searches).
+    cold_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
+    phases = [(seed, at == checked, SIMULATED) for at, seed in enumerate(seeds)]
+    phases.append((cold_seed, False, COLD_BASE))
+    if not options.no_searches:
+        phases.append((None, False, SEARCHES))
+    for seed, is_checked, selection in phases:
+        report = run(seed, args, is_checked, selection)
         if report is None:
             continue
-        failed = failures(report, seed, listed, at == checked)
+        failed = failures(report, seed, listed, is_checked)
         if not failed:
             where = "the rule searches" if seed is None else f"seed {seed}"
             sys.exit(f"madsim: {where}: tests failed, but the JUnit report names none")

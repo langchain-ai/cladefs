@@ -160,7 +160,8 @@ class RunTest(unittest.TestCase):
                  panic("round 3: handing over: Errno(ENOENT)", 71))
         status, said, calls = self.run_seeds({"71": [known], "2": [known]}, "--no-fail-fast")
         self.assertEqual(status, 0, said)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "searches"])
+        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1", "searches"])
+        self.assertIn("test(/^cold_base::/)", calls[-2]["args"])
         self.assertIn("--no-fail-fast", calls[0]["args"])
         self.assertEqual(calls[0]["args"][calls[0]["args"].index("--profile") + 1], "madsim")
         self.assertIn("madsim: 4 seeds, 0 new failures, 2 known\n"
@@ -174,7 +175,7 @@ class RunTest(unittest.TestCase):
                panic("blocks told uploaded, lost or other: [7] of [7]", 2))
         status, said, calls = self.run_seeds({"2": [new]})
         self.assertEqual(status, 1)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "searches"])
+        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1", "searches"])
         self.assertIn("madsim: new: seed 2: cladefs::madsim uploaded_commits_survive_attrition: "
                       "blocks told uploaded, lost or other: [7] of [7]: "
                       "MADSIM_TEST_SEED=2 replays it\n", said)
@@ -189,7 +190,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([(call["seed"], call["checked"]) for call in calls],
                          [("71", False), ("1", True), ("2", False), ("3", False),
-                          ("searches", False)])
+                          ("1", False), ("searches", False)])
         self.assertIn("madsim: new: seed 1: cladefs::madsim uploaded_commits_survive_attrition: "
                       "non-determinism detected at 0x2a: MADSIM_TEST_SEED=1 "
                       "MADSIM_TEST_CHECK_DETERMINISM=1 replays it\n", said)
@@ -205,8 +206,25 @@ class RunTest(unittest.TestCase):
         searched = calls[-1]
         self.assertEqual(searched["seed"], "searches")
         self.assertIn("test(/_needs_/)", searched["args"])
-        self.assertTrue(all("not test(/_needs_/)" in call["args"] for call in calls[:-1]))
+        self.assertIn("test(/^cold_base::/)", calls[-2]["args"])
+        self.assertTrue(all("not test(/_needs_/) & not test(/^cold_base::/)" in call["args"]
+                            for call in calls[:-2]))
         self.assertIn("madsim: known, board 16476: its rule searches\n", said)
+
+    def test_regression_seeds_overlapping_fresh_range_run_once(self):
+        """Seeds in madsim-seeds that also fall in first..first+count are not run twice."""
+        (self.dir / "seeds").write_text("# SEED\n2 overlap\n71 board 2934\n")
+        status, said, calls = self.run_seeds({})
+        self.assertEqual(status, 0, said)
+        self.assertEqual([call["seed"] for call in calls], ["2", "71", "1", "3", "1", "searches"])
+        self.assertEqual([(call["seed"], call["checked"]) for call in calls[:4]],
+                         [("2", False), ("71", False), ("1", True), ("3", False)])
+
+    def test_no_searches_skips_rule_searches(self):
+        status, said, calls = self.run_seeds({}, "--no-searches")
+        self.assertEqual(status, 0, said)
+        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1"])
+        self.assertIn("test(/^cold_base::/)", calls[-1]["args"])
 
     def test_a_rule_search_failing_unlisted_fails_the_run(self):
         lost = ("cladefs::madsim", "workloads::zombies::takes_needs_y",

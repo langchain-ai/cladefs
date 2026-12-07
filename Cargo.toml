@@ -150,6 +150,25 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# cladefs: optimize third-party dependencies and byte-at-a-time crypto/CRC crates in test builds
+# (same crates as [profile.madsim]): keeps workspace crates at opt-level = 0 for fast incremental
+# test compiles while cutting minutes off crypto-, compression-, and proptest-heavy test suites
+# (workspace crash/hostile/restore_faults and shuttle).
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.test.package.extent_keys]
+opt-level = 2
+
+[profile.test.package.storage_xts]
+opt-level = 2
+
+[profile.test.package.extent_frame]
+opt-level = 2
+
+[profile.test.package.storage_device]
+opt-level = 2
+
 # cladefs: what a release cladefsd is built with, each choice made, not Cargo's default (board
 # 8597). docs/operating-a-host.md says how a host's daemon is built.
 [profile.release]

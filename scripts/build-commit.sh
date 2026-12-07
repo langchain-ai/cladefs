@@ -23,8 +23,8 @@ if [[ -n ${CLADEFS_BUILD_COMMIT:-} ]]; then
     echo "$CLADEFS_BUILD_COMMIT"
 # The tree's own checkout, not one around it: the host's copy has none, and may lie in one.
 elif [[ $(git -C "$root" rev-parse --show-toplevel 2> /dev/null) == "$root" ]]; then
-    commit=$(git -C "$root" rev-parse HEAD)
-    if [[ -n $(git -C "$root" status --porcelain --untracked-files=no) ]]; then
+    commit=$(git --no-optional-locks -C "$root" rev-parse HEAD)
+    if [[ -n $(git --no-optional-locks -C "$root" status --porcelain --untracked-files=no) ]]; then
         commit+=-dirty
     fi
     echo "$commit"

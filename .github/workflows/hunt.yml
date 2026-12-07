@@ -51,14 +51,10 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: hunt-cladefsd-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: hunt-cladefsd-${{ runner.os }}-
+          shared-key: hunt-cladefsd
+          cache-on-failure: true
       # As CI's test job: DAX's tests take faults through /dev/userfaultfd, and the tests' stores
       # want the root disk's room.
       - name: Let the tests use userfaultfd, and give their files room
@@ -67,8 +63,6 @@ jobs:
           sudo mkdir -p /mnt/tmp
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-      - name: Build
-        run: cargo nextest run -p cladefsd --lib --no-run
       - name: The compromised VM process, at 160 times its cases
         env:
           SHARD: ${{ matrix.shard }}
@@ -117,21 +111,15 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: hunt-cladefsd-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: hunt-cladefsd-${{ runner.os }}-
+          shared-key: linux-soak
+          cache-on-failure: true
       - name: Give the soak's files room
         run: |
           sudo mkdir -p /mnt/tmp
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-      - name: Build
-        run: cargo nextest run -p cladefsd --lib --cargo-profile sim --no-run
       - name: The daemon against a degraded bucket, half an hour
         run: |
           mkdir -p hunt

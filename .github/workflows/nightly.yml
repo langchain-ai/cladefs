@@ -181,19 +181,47 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-madsim-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-madsim-
+          workspaces: . -> target/madsim
+          shared-key: linux-madsim
+          cache-on-failure: true
       - name: Soak 1,000 seeds, this shard's of the night's 2,000
         run: |
           base=$(( ${{ needs.madsim-soak-base.outputs.base }} + ${{ matrix.shard }} * 1000 ))
           echo "seeds from $base"
           MADSIM_TEST_SEED=$base CLADEFS_MADSIM_SEEDS=1000 CLADEFS_TEST_PARTS=madsim scripts/test.sh
+
+  # macOS deterministic simulators (madsim + shuttle): moved from per-PR/main CI to nightly so
+  # scarce macOS runners stay unblocked while macOS compilation/simulation stays verified nightly.
+  macos-sim:
+    name: macos (${{ matrix.parts }})
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        parts: [shuttle, madsim]
+    env:
+      CLADEFS_TEST_PARTS: ${{ matrix.parts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - name: Rust, as rust-toolchain.toml pins it
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.parts == 'madsim' && '. -> target/madsim' || '.' }}
+          shared-key: macos-${{ matrix.parts }}
+          cache-on-failure: true
+      - name: The open files a process may keep, as a host's
+        run: sudo sysctl -w kern.maxfiles=1048576 kern.maxfilesperproc=524288
+      - name: scripts/test.sh
+        run: scripts/test.sh --no-fail-fast
 
   # The simulations' branch coverage (board 2842, TASK-685.10): which branches of the protocol's
   # code no seed of the full-stack simulation reaches, over 50 of the night's seeds, and none of

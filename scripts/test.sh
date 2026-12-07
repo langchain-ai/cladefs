@@ -104,10 +104,10 @@ if part clippy; then
     # The madsim build's (doc-24): the simulated crates and their tests under madsim, built as the
     # madsim part builds them, whose code no other build compiles either: its warnings, 13 on
     # Linux, went unseen there behind a `cargo check` (board 5652).
-    # Of the cargo profile madsim, as the madsim part builds (board 16640): its dependencies' artifacts
-    # theirs, not built again for the dev profile.
+    # Of the dev profile in target/madsim: cargo clippy only needs typechecking/metadata, so
+    # optimizing every dependency with --profile madsim wasted minutes here.
     env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim" \
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --profile madsim \
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" \
         --no-deps -p node_local -p host_fs \
         -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"
 fi
@@ -146,28 +146,31 @@ fi
 # part.
 if part madsim; then
     madsim=(env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim")
-    # Of the cargo profile madsim (Cargo.toml, board 16640), as scripts/madsim-seeds.py builds.
-    "${madsim[@]}" cargo check --locked --manifest-path "$root/Cargo.toml" --profile madsim \
-        -p node_local -p host_fs -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs \
-        -p cladefs_wire -p cladefsd -p cladefs
     # Each test over CLADEFS_MADSIM_SEEDS seeds, 20 unless said, from MADSIM_TEST_SEED's, 1 unless
     # said, after the regression seeds, those that once failed (crates/cladefs/tests/madsim-seeds,
     # TASK-685.8): each seed a process of its own, as what a simulation's hosts held in memory,
     # leaked as their node-local values are, stays in its process (their physical memory's mappings
     # and descriptors let go as each ends, board 2890). Every seed runs; failures of open bugs
     # (crates/cladefs/tests/madsim-known) are said as known, and any other fails the part
-    # (scripts/madsim-seeds.py, board 2912). Then each rule search, `*_needs_*`, once, over its
-    # own seeds, its failure held to the same list (board 16476). On macOS as on Linux.
+    # (scripts/madsim-seeds.py, board 2912). Then cold_base once, and each rule search, `*_needs_*`,
+    # once (skipped when CLADEFS_MADSIM_SEARCHES=0, e.g. on PRs), its failure held to the same list
+    # (board 16476). On macOS as on Linux.
+    madsim_flags=()
+    if [[ ${CLADEFS_MADSIM_SEARCHES:-1} == 0 ]]; then
+        madsim_flags+=(--no-searches)
+    fi
     "${madsim[@]}" "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
-        --count "${CLADEFS_MADSIM_SEEDS:-20}" "$@"
+        --count "${CLADEFS_MADSIM_SEEDS:-20}" ${madsim_flags[@]+"${madsim_flags[@]}"} "$@"
 fi
 # The concurrency tests under Shuttle, built with each crate's `shuttle` feature, which only they
-# can run (TASK-44).
+# can run (TASK-44). local_cell's Shuttle suites run under the `sim` profile (optimized with debug
+# assertions and overflow checks) so its 300-round concurrent crash suite doesn't spend 12 minutes
+# unoptimized.
 if part shuttle; then
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p local_cell --features shuttle \
-        --test shuttle
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p local_cell --features shuttle \
-        --lib shuttle_tests::
+    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
+        -p local_cell --features shuttle --test shuttle
+    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
+        -p local_cell --features shuttle --lib shuttle_tests::
     cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p cladefs_core --features shuttle \
         --lib shuttle_tests::
     # The protocols of atomics under loom, each crate's `loom` feature, whose every interleaving
@@ -182,7 +185,22 @@ fi
 # stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
 # but for those of its model of Fxfs, which crates/fxfs-sim-diff runs).
 if part scripts; then
-    python3 -m unittest discover -s "$root/scripts/tests"
+    if [[ ${CLADEFS_SKIP_COCCI:-0} == 1 ]]; then
+        python3 - "$root/scripts/tests" <<'PY'
+import sys, unittest
+def walk(s):
+    for item in s:
+        if isinstance(item, unittest.TestSuite):
+            yield from walk(item)
+        elif "test_cocci_guest" not in item.id():
+            yield item
+suite = unittest.TestSuite(walk(unittest.TestLoader().discover(sys.argv[1])))
+result = unittest.TextTestRunner(verbosity=1).run(suite)
+sys.exit(0 if result.wasSuccessful() else 1)
+PY
+    else
+        python3 -m unittest discover -s "$root/scripts/tests"
+    fi
     # What the tests leave out says why, and a why naming a task names one open (TASK-149.20).
     "$root/scripts/check-exclusions.py"
     # Each source file carries the license header its origin needs.

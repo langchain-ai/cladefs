@@ -14,9 +14,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import script
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+NIGHTLY = ROOT / ".github" / "workflows" / "nightly.yml"
 APT_INSTALL = ROOT / ".github" / "actions" / "apt-install" / "action.yml"
+CI_MATRIX = script.load("ci-matrix")
 # GitHub's ubuntu-24.04 image's /etc/apt/apt-mirrors.txt (probe run 43052221835).
 IMAGE_MIRRORS = ("http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\n"
                  "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
@@ -44,19 +48,19 @@ def workflow_job(text, name):
 
 
 def parts():
-    """The parts the job's matrix runs."""
-    listed = re.search(r"^        parts: \[(.*)\]$", job(), re.MULTILINE).group(1)
-    return [part.strip() for part in listed.split(",")]
+    """The unique Linux parts the full (push) matrix runs."""
+    return list(dict.fromkeys(entry["parts"] for entry in CI_MATRIX.compute("push", [])["linux"]))
 
 
 def packages():
-    """Each part's packages: those every part installs, and its own (matrix.include's)."""
-    install = re.search(r"uses: \./\.github/actions/apt-install\n *with:\n *packages: (.*)$", job(),
-                        re.MULTILINE)
-    common = set(install.group(1).split()) - {"${{", "matrix.packages", "}}"}
-    own = dict(re.findall(r"^          - parts: (.+)\n            packages: (.+)$", job(),
-                          re.MULTILINE))
-    return {part: common | set(own.get(part, "").split()) for part in parts()}
+    """Each Linux part's packages on a full (push) run."""
+    common = set(CI_MATRIX.COMMON_PACKAGES.split())
+    result = {}
+    for entry in CI_MATRIX.compute("push", [])["linux"]:
+        part = entry["parts"]
+        own = set(entry["packages"].split())
+        result[part] = own if part == "scripts" else (common | own)
+    return result
 
 
 class Ci(unittest.TestCase):
@@ -71,7 +75,54 @@ class Ci(unittest.TestCase):
 
     def test_every_part_installs_what_the_builds_need(self):
         for part, has in packages().items():
+            if part == "scripts":
+                continue
             self.assertLessEqual({"clang", "elfutils", "sqlite3", "libseccomp-dev"}, has, part)
+
+    def test_pr_matrix_is_fast_and_path_filtered(self):
+        # Pure docs PR spawns no heavy Linux or macOS build runners.
+        docs = CI_MATRIX.compute("pull_request", ["docs/README.md"])
+        self.assertEqual(docs["linux"], [])
+        self.assertEqual(docs["macos"], [])
+        self.assertFalse(docs["run_soak"])
+        self.assertFalse(docs["run_object_stores"])
+        self.assertFalse(docs["run_musl_release"])
+
+        # Typical Rust PR: sharded workspace, clippy, slim madsim (20 seeds, no searches),
+        # shuttle, scripts without coccinelle, single macos unit job; no soak/sim/musl/object-stores.
+        rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
+        linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
+        self.assertIn("workspace (1/2)", linux_by_name)
+        self.assertIn("workspace (2/2)", linux_by_name)
+        self.assertIn("clippy", linux_by_name)
+        self.assertIn("madsim", linux_by_name)
+        self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
+        self.assertEqual(linux_by_name["madsim"]["madsim_searches"], 0)
+        self.assertIn("shuttle", linux_by_name)
+        self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
+        self.assertEqual(linux_by_name["scripts"]["packages"], "")
+        self.assertNotIn("sim", linux_by_name)
+        self.assertNotIn("guest", linux_by_name)
+        self.assertNotIn("go", linux_by_name)
+        self.assertNotIn("worker", linux_by_name)
+        self.assertEqual([e["parts"] for e in rust_pr["macos"]], ["unit"])
+
+        # Guest C PR installs coccinelle and runs guest.
+        guest_pr = CI_MATRIX.compute("pull_request", ["guest/linux/drivers/virtio_extent/driver.c"])
+        guest_by_name = {e["name"]: e for e in guest_pr["linux"]}
+        self.assertIn("guest", guest_by_name)
+        self.assertEqual(guest_by_name["scripts"]["packages"], "coccinelle")
+        self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
+
+        # Full push to main runs 200 madsim seeds + searches, sim, object-stores, soak, musl-release.
+        main_push = CI_MATRIX.compute("push", [])
+        main_by_name = {e["name"]: e for e in main_push["linux"]}
+        self.assertIn("sim", main_by_name)
+        self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
+        self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
+        self.assertTrue(main_push["run_soak"])
+        self.assertTrue(main_push["run_object_stores"])
+        self.assertTrue(main_push["run_musl_release"])
 
     def test_no_build_needs_protoc_or_libclang(self):
         """What lets the job install neither but in the firecracker part: the gRPC API compiled by
@@ -174,7 +225,7 @@ class Ci(unittest.TestCase):
         self.assertIn("CLADEFSD_TOKEN=1", body)
         self.assertIn("--features cladefs", body)
         self.assertIn("test(/extent::/)", body)
-        self.assertIn("            target\n", job())
+        self.assertIn("target/firecracker/build/cargo_target", job())
         self.assertIn("'vendor/firecracker.lock'", job())
         e2e = (ROOT / "scripts" / "test-e2e.sh").read_text()
         self.assertIn('test_parts="guest firecracker"', e2e)
@@ -193,20 +244,19 @@ class Ci(unittest.TestCase):
                       CI.read_text())
 
     def test_macos_runs_what_compiles_for_macos(self):
-        """TASK-149.20.2: the macos job runs scripts/test.sh's workspace and Shuttle parts on a
-        macOS runner, a part a job, every failure: what cladefs compiles for macOS alone (the
-        slabs' arenas' files, local_cell's syncs, bucket_cell's cache, cladefs's storage I/O) ran on
-        laptops alone. Board 2912: and the madsim part, the daemon's simulation building on macOS
-        too. Board 14336: and the guest part, the guest tests' harness's host half and runner,
-        which boot their guests on libmachine there, its target cached."""
+        """TASK-149.20.2: macOS runs unit tests on PRs, full workspace + guest on push to main,
+        and madsim + shuttle nightly in nightly.yml."""
         text = CI.read_text()
         macos = re.search(r"^  macos:\n(.*?)^  \S", text, re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("runs-on: macos-15", macos)
-        self.assertIn("parts: [workspace, shuttle, madsim, guest]", macos)
-        self.assertIn("            target\n            guest/tests/target\n", macos)
         self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}", macos)
         self.assertIn("run: scripts/test.sh --no-fail-fast", macos)
         self.assertIn("submodules: true", macos)
+        self.assertEqual([e["parts"] for e in CI_MATRIX.compute("push", [])["macos"]],
+                         ["workspace", "guest"])
+        nightly_macos = workflow_job(NIGHTLY.read_text(), "macos-sim")
+        self.assertIn("runs-on: macos-15", nightly_macos)
+        self.assertIn("parts: [shuttle, madsim]", nightly_macos)
 
     def test_firecracker_lock_gates_slow_jobs(self):
         """Board 10216: a fast job checks vendor/firecracker.lock before slow Rust/Firecracker
@@ -217,23 +267,21 @@ class Ci(unittest.TestCase):
         self.assertIn("scripts/firecracker-cargo.sh --check", gate)
         self.assertNotIn("apt-install", gate)
         for slow in ["test", "macos", "object-stores", "soak", "musl-release"]:
-            self.assertIn("    needs: firecracker-lock\n", workflow_job(text, slow), slow)
+            self.assertRegex(workflow_job(text, slow), r"    needs: .*firecracker-lock", slow)
 
 
 class Concurrency(unittest.TestCase):
-    """2026-11-15 (board 13998): one run of a ref at a time, going on to its end, so no run is
-    cancelled before its slow jobs finish; 2026-12-05 (board 16231): only the newest push waits,
-    as `queue: max` let pushes outpace runs until GitHub refused each new run (its cap of 100
-    waiting)."""
+    """On main, one run at a time goes to its end (board 16231); on pull requests, superseded
+    pushes cancel immediately so obsolete commits don't hold runners."""
 
-    def test_a_run_goes_to_its_end_and_only_the_newest_push_waits(self):
+    def test_a_run_goes_to_its_end_on_main_and_cancels_superseded_prs(self):
         text = CI.read_text()
         # The whole mapping, to the next top-level key: blank or comment lines don't end it.
         body = re.search(r"^concurrency:\n(.*?)(?=^\S)", text, re.MULTILINE | re.DOTALL).group(1)
         entries = [line for line in body.splitlines()
                    if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(entries, ["  group: ci-${{ github.ref }}",
-                                   "  cancel-in-progress: false"])
+                                   "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"])
 
 
 class Nightly(unittest.TestCase):
