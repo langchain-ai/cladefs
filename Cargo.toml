@@ -185,3 +185,19 @@ inherits = "dev"
 
 [profile.madsim.package."*"]
 opt-level = 2
+
+# cladefs: and our crates whose work is byte-at-a-time crypto and checksums (board 16640): generic
+# code is compiled in the crate that instantiates it, so the aes crate's AES-XTS, instantiated in
+# extent_keys and storage_xts, and crc_fast's CRCs, in extent_frame, ran at opt-level 0 there:
+# optimized, the cold-base tests take half the time (27 s to 13 s at seed 1, one node).
+[profile.madsim.package.extent_keys]
+opt-level = 2
+
+[profile.madsim.package.storage_xts]
+opt-level = 2
+
+[profile.madsim.package.extent_frame]
+opt-level = 2
+
+[profile.madsim.package.storage_device]
+opt-level = 2
