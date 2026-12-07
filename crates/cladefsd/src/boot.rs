@@ -267,15 +267,28 @@ pub(super) async fn boot_embedded(
     #[cfg(madsim)]
     anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
 
-    // Start accept loops and background tasks in order: VM socket -> control socket -> HTTP ->
-    // peers -> events. If spawning any task/thread fails after this point, drain the daemon (which
-    // unmounts FUSE and stops active listeners) and clear `serving` without unlinking sockets
-    // outside their ownership locks (review 880 #5126, review 884 #5194/#5195).
+    // Start accept loops and background tasks in order: VM socket -> HTTP -> peers -> events ->
+    // control socket (so a caller polling the control socket only observes readiness after every
+    // listener and background task is live, and any earlier failure still drops `bound_control`
+    // under its lock). Prepare VM drain/stop handles BEFORE disarming `bound_vm` so a draining
+    // daemon or stop-pipe failure still unlinks `bound_vm` under its lock (review 880 #5126,
+    // review 884 #5194/#5195, review 895 #5251/#5252).
     let publish_rest = (|| -> anyhow::Result<()> {
         #[cfg(not(madsim))]
         if let Some(bound_vm) = bound_vm {
-            daemon.serve_vm_socket_owned(bound_vm.into_owned())?;
+            let (stop, accepting) = daemon.prepare_vm_socket()?;
+            daemon.serve_vm_socket_prepared(bound_vm.into_owned(), stop, accepting)?;
         }
+
+        #[cfg(not(madsim))]
+        crate::http::serve_prepared(daemon, http_prepared)?;
+
+        // Start accepting peer RPCs and polling cluster events before answering control RPCs.
+        if let Some(peers) = prepared_peers {
+            peers.serve().map_err(anyhow::Error::msg)?;
+        }
+
+        crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {
@@ -285,17 +298,6 @@ pub(super) async fn boot_embedded(
         if let Some((control, tenants)) = control_spec {
             serve_control(daemon, control.as_os_str(), tenants)?;
         }
-
-        #[cfg(not(madsim))]
-        crate::http::serve_prepared(daemon, http_prepared)?;
-
-        // Start accepting peer RPCs and polling cluster events only after VM, control, and HTTP
-        // listeners are ready.
-        if let Some(peers) = prepared_peers {
-            peers.serve().map_err(anyhow::Error::msg)?;
-        }
-
-        crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
         Ok(())
     })();
 
@@ -752,20 +754,24 @@ fn listen(address: &str) -> anyhow::Result<crate::peers::Listening> {
 
 /// RAII guard for a daemon socket bound during [`boot_embedded`] before its accept loop starts:
 /// if a later boot step fails before [`Self::into_owned`] hands ownership to the listener task,
-/// `Drop` unlinks `path` while STILL holding `OwnedListener._lock` before closing the listener and
-/// releasing the sidecar `.lock` flock (review 884 #5194).
+/// `Drop` verifies the path still refers to the pinned `(dev, ino)` and unlinks `path` while STILL
+/// holding `OwnedListener._lock` before closing the listener and releasing the sidecar `.lock`
+/// flock (review 884 #5194, review 895 #5250).
 #[cfg(not(madsim))]
 struct BoundSocket {
     path: std::path::PathBuf,
+    dev_ino: Option<(u64, u64)>,
     bound: Option<crate::OwnedListener>,
 }
 
 #[cfg(not(madsim))]
 impl BoundSocket {
     fn bind(path: &std::path::Path) -> anyhow::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
         let bound = crate::bind_daemon_socket(path)
             .with_context(|| format!("listening at {}", path.display()))?;
-        Ok(Self { path: path.to_owned(), bound: Some(bound) })
+        let dev_ino = std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        Ok(Self { path: path.to_owned(), dev_ino, bound: Some(bound) })
     }
 
     fn listener(&self) -> &std::os::unix::net::UnixListener {
@@ -780,8 +786,15 @@ impl BoundSocket {
 #[cfg(not(madsim))]
 impl Drop for BoundSocket {
     fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
         if let Some(bound) = self.bound.take() {
-            let _ = std::fs::remove_file(&self.path);
+            if let Some(expected) = self.dev_ino
+                && std::fs::symlink_metadata(&self.path)
+                    .ok()
+                    .is_some_and(|m| (m.dev(), m.ino()) == expected)
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
             drop(bound);
         }
     }
@@ -1803,6 +1816,19 @@ mod tests {
         drop(
             std::net::TcpListener::bind(metrics_addr)
                 .expect("HTTP metrics port must remain unbound when tenants_dir creation fails"),
+        );
+
+        // 6. Review 895 #5250: BoundSocket::drop must verify the pinned (dev, ino) and preserve a
+        // replacement entry at the same pathname.
+        let replaced_sock = dir.path().join("replaced.sock");
+        let guard = BoundSocket::bind(&replaced_sock).unwrap();
+        std::fs::remove_file(&replaced_sock).unwrap();
+        std::fs::write(&replaced_sock, b"replacement").unwrap();
+        drop(guard);
+        assert_eq!(
+            std::fs::read(&replaced_sock).unwrap(),
+            b"replacement",
+            "BoundSocket::drop must not unlink a replaced inode"
         );
     }
 }

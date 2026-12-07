@@ -542,30 +542,42 @@ impl Daemon {
         server::serve_stream_on(self, stream, child).map_err(std::io::Error::other)
     }
 
-    /// cladefs: serves VM processes connecting to a new socket at `socket`, of the default
-    /// tenant, which only this process's user may connect to (TASK-155), on a thread of its own,
-    /// until the daemon drains: as cladefsd serves its VM socket.
+    /// Acquires the drain accounting guard and stop pipe needed before binding or publishing the
+    /// default VM socket (review 895 #5252).
     #[cfg(not(madsim))]
-    pub fn serve_vm_socket(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
-        use anyhow::Context;
-        let bound = crate::bind_daemon_socket(socket)
-            .with_context(|| format!("listening at {}", socket.display()))?;
-        self.serve_vm_socket_owned(bound)
-    }
-
-    /// Serves VM processes connecting to a pre-bound [`crate::OwnedListener`], keeping its
-    /// `.lock` flock held until after the accept thread closes the listener (review 884 #5194).
-    #[cfg(not(madsim))]
-    pub(crate) fn serve_vm_socket_owned(
+    pub(crate) fn prepare_vm_socket(
         self: &Arc<Self>,
-        bound: crate::OwnedListener,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(Arc<server::StopAccepting>, drain::Doing)> {
         use anyhow::Context;
         let Some(accepting) = self.accepting_work.begin(self) else {
             anyhow::bail!("daemon is draining");
         };
         let stop =
             server::StopAccepting::new().context("making stop pipe for VM socket listener")?;
+        Ok((stop, accepting))
+    }
+
+    /// cladefs: serves VM processes connecting to a new socket at `socket`, of the default
+    /// tenant, which only this process's user may connect to (TASK-155), on a thread of its own,
+    /// until the daemon drains: as cladefsd serves its VM socket.
+    #[cfg(not(madsim))]
+    pub fn serve_vm_socket(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let (stop, accepting) = self.prepare_vm_socket()?;
+        let bound = crate::bind_daemon_socket(socket)
+            .with_context(|| format!("listening at {}", socket.display()))?;
+        self.serve_vm_socket_prepared(bound, stop, accepting)
+    }
+
+    /// Serves VM processes connecting to a pre-bound [`crate::OwnedListener`] using drain/stop
+    /// handles prepared by [`Self::prepare_vm_socket`] (review 884 #5194, review 895 #5252).
+    #[cfg(not(madsim))]
+    pub(crate) fn serve_vm_socket_prepared(
+        self: &Arc<Self>,
+        bound: crate::OwnedListener,
+        stop: Arc<server::StopAccepting>,
+        accepting: drain::Doing,
+    ) -> anyhow::Result<()> {
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
             server::serve_default_owned(&serving, bound, stop, accepting);
