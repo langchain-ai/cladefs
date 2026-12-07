@@ -183,14 +183,45 @@ struct Rewrites {
     written: std::sync::Mutex<Written>,
 }
 
-/// cladefs: when a bucket's last write of each key was answered, of those within
-/// [`Rewrites::every`] of their last pruning, at least.
+/// cladefs: per-key serialization and next-allowed write instant, of those within
+/// [`Rewrites::every`] of their last write or with a write still in flight (board 16699).
 #[derive(Debug, Default)]
 struct Written {
-    at: std::collections::HashMap<Path, tokio::time::Instant>,
+    at: std::collections::HashMap<Path, Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>>,
     /// How many it may hold before those past [`Rewrites::every`] are pruned: twice as many as it
     /// kept the last time, so that pruning costs each write a constant share.
     prune_at: usize,
+}
+
+/// Holds a key's rewrite turn across a single PUT when [`Rewrites::every`] is non-zero
+/// (board 16699): concurrent writes of the same key serialize one [`Rewrites::every`] apart
+/// instead of waking together and tripping GCS's 429 rate limit.
+struct RewriteSlot {
+    guard: tokio::sync::OwnedMutexGuard<Option<tokio::time::Instant>>,
+    every: std::time::Duration,
+    armed: bool,
+}
+
+impl RewriteSlot {
+    /// Marks that the backend write has been dispatched; if the future is dropped before
+    /// [`Self::wrote`], `Drop` still paces the next write from cancellation time.
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// Records that the backend write was answered now and releases the key's turn.
+    fn wrote(mut self) {
+        *self.guard = Some(tokio::time::Instant::now() + self.every);
+        self.armed = false;
+    }
+}
+
+impl Drop for RewriteSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.guard = Some(tokio::time::Instant::now() + self.every);
+        }
+    }
 }
 
 impl Rewrites {
@@ -202,32 +233,59 @@ impl Rewrites {
     }
 
     /// Waits until the backend takes another write of `path`: [`Rewrites::every`] after its last
-    /// was answered. What it waited is charged to the RPC in flight, if any
-    /// ([`crate::waits`], board 16307).
+    /// was answered, without reserving a write slot. What it waited is charged to the RPC in
+    /// flight, if any ([`crate::waits`], board 16307).
     async fn wait(&self, path: &Path) {
         if self.every.is_zero() {
             return;
         }
         let began = tokio::time::Instant::now();
-        let last = self.written().at.get(path).copied();
-        if let Some(last) = last {
-            tokio::time::sleep_until(last + self.every).await;
+        let lock = self.written().at.get(path).cloned();
+        if let Some(lock) = lock {
+            let ready = *lock.lock().await;
+            if let Some(ready) = ready {
+                tokio::time::sleep_until(ready).await;
+            }
         }
         crate::waits::rewritable(began.elapsed());
     }
 
-    /// A write of `path` was answered, now.
-    fn wrote(&self, path: &Path) {
+    /// Waits for `path`'s turn and holds it until the caller's write finishes (board 16699).
+    /// Returns `None` when [`Rewrites::every`] is zero so backends without per-key rate limits
+    /// pay no locking or allocation and keep concurrent writes parallel.
+    async fn acquire(&self, path: &Path) -> Option<RewriteSlot> {
         if self.every.is_zero() {
-            return;
+            return None;
         }
-        let now = tokio::time::Instant::now();
-        let mut written = self.written();
-        if written.at.len() >= written.prune_at.max(Self::PRUNE_AT) {
-            written.at.retain(|_, at| now.duration_since(*at) < self.every);
-            written.prune_at = 2 * written.at.len();
+        let began = tokio::time::Instant::now();
+        let lock = {
+            let now = tokio::time::Instant::now();
+            let mut written = self.written();
+            if written.at.len() >= written.prune_at.max(Self::PRUNE_AT) {
+                written.at.retain(|_, entry| {
+                    if Arc::strong_count(entry) > 1 {
+                        return true;
+                    }
+                    match entry.try_lock() {
+                        Ok(ready) => ready.is_some_and(|ready| ready > now),
+                        // Contended entry has a live waiter/writer; keep it in the map.
+                        Err(_) => true,
+                    }
+                });
+                written.prune_at = 2 * written.at.len();
+            }
+            written
+                .at
+                .entry(path.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+                .clone()
+        };
+        let guard = lock.lock_owned().await;
+        if let Some(ready) = *guard {
+            tokio::time::sleep_until(ready).await;
         }
-        written.at.insert(path.clone(), now);
+        crate::waits::rewritable(began.elapsed());
+        Some(RewriteSlot { guard, every: self.every, armed: false })
     }
 }
 
@@ -2593,8 +2651,9 @@ impl ObjectBucket {
             {
                 zombie_hold().await;
             }
-            // cladefs: as long after its last write of the key as the backend needs (TASK-690).
-            self.rewrites.wait(&path).await;
+            // cladefs: as long after its last write of the key as the backend needs, serialized
+            // per key so concurrent writes don't wake together into a 429 (TASK-690, board 16699).
+            let mut slot = self.rewrites.acquire(&path).await;
             // cladefs: its turn, once a write of its kind failed (TASK-382).
             let _turn = match request.takes_turns() {
                 true => self.counts.turns[request as usize].turn().await,
@@ -2603,8 +2662,13 @@ impl ObjectBucket {
             let timed = self.counts.request(request, Some(&path));
             let len = bytes.len() as u64;
             let options = PutOptions { mode, ..PutOptions::default() };
+            if let Some(slot) = slot.as_mut() {
+                slot.arm();
+            }
             let result = backend.put_opts(&path, PutPayload::from(bytes), options).await;
-            self.rewrites.wrote(&path);
+            if let Some(slot) = slot {
+                slot.wrote();
+            }
             let result = timed.answered(result, |_| len as usize)?;
             self.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
             Ok(Version { e_tag: result.e_tag, version: result.version })
@@ -2670,14 +2734,18 @@ impl ObjectBucket {
             // (TASK-690), which Cloud Storage says nothing otherwise of for an appendable object
             // (doc-34): spaced as a put's, its next write spaced after it.
             let creates = offset == 0;
-            if creates {
-                self.rewrites.wait(&path).await;
-            }
+            let mut slot = match creates {
+                true => self.rewrites.acquire(&path).await,
+                false => None,
+            };
             let timed = self.counts.request(Request::Append, Some(&path));
             let len = bytes.len() as u64;
+            if let Some(slot) = slot.as_mut() {
+                slot.arm();
+            }
             let result = self.appended(&path, offset, bytes).await;
-            if creates {
-                self.rewrites.wrote(&path);
+            if let Some(slot) = slot {
+                slot.wrote();
             }
             let result = timed.answered(result, |_| len as usize)?;
             self.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
@@ -4857,6 +4925,27 @@ pub(crate) mod tests {
         unspaced.put("head", vec![3].into(), PutMode::Update(head)).await.unwrap();
         assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(unspaced.stats().failures(Request::Update), 1);
+    }
+
+    /// Board 16699: concurrent writes of the same key on a GCS-paced bucket (`probe`'s parallel
+    /// negative conditional checks, board 16544) serialize one rewrite interval apart instead of
+    /// waking together into a 429 livelock.
+    #[tokio::test(start_paused = true)]
+    async fn probe_succeeds_without_429_on_gcs_paced_bucket() {
+        use crate::faults::{Fault, Faults, Faulty};
+        use std::time::Duration;
+        let second = Duration::from_secs(1);
+        let faults = Faults::new(Duration::ZERO, None);
+        faults.set(Fault { rewrite_every: second, ..Fault::default() });
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        let gcs = Arc::new(Faulty::new(objects, faults));
+        let spaced = ObjectBucket::new(gcs, "").rewriting_every(second);
+        let start = tokio::time::Instant::now();
+        probe(&spaced, 1).await.expect("probe must not livelock on a GCS-paced bucket");
+        // Create at t=0, two negative checks serialized at t=1s and t=2s, update at t=3s.
+        assert_eq!(start.elapsed(), 3 * second);
+        assert_eq!(spaced.stats().failures(Request::Create), 0);
+        assert_eq!(spaced.stats().failures(Request::Update), 0);
     }
 
     /// Board 16307: CLADEFS_BUCKET_REWRITE_EVERY has a file bucket space its writes of one key as
