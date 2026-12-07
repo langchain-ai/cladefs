@@ -152,7 +152,6 @@ pub(super) async fn boot_embedded(
         })
         .map_err(anyhow::Error::msg)?;
     }
-    crate::storage::open_fast_wal(daemon, &config.fast_wal).await.map_err(anyhow::Error::msg)?;
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
         .map_err(anyhow::Error::msg)?;
@@ -256,8 +255,47 @@ pub(super) async fn boot_embedded(
 
 /// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,
 /// `warm_objectid`) so transient bucket write outages (503/Unavailable) never hang daemon startup
-/// indefinitely (review 826 #4878/#4880).
-const STARTUP_WARM_TIMEOUT: Duration = Duration::from_secs(5);
+/// indefinitely while leaving enough room for concurrent GCS hosts pacing at 1 write/s
+/// (review 826 #4878/#4880, board 16705).
+const STARTUP_WARM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded retry delays for startup home-bucket metadata GETs (`formats`, `identity`, `buckets`,
+/// board 16705): rides out transient 503/Unavailable glitches and brief 500ms outages (8 attempts
+/// over ~1.15s) while still failing fast (< 2s) on a permanently unreachable endpoint and
+/// short-circuiting immediately on corrupt or refused metadata (review 826 #4878).
+const STARTUP_META_RETRY_DELAYS: [Duration; 7] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(200),
+    Duration::from_millis(200),
+    Duration::from_millis(200),
+    Duration::from_millis(200),
+];
+
+/// Runs a single-shot startup home-bucket metadata read (`gates::get_once`, `identity::get_once`,
+/// `identity::registry_once`), retrying only transient unreachable failures
+/// (`bucket_cell::identity::unreached`) across [`STARTUP_META_RETRY_DELAYS`] (board 16705).
+async fn startup_meta_read<T, F, Fut>(mut op: F, context: &'static str) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, bucket_cell::Error>>,
+{
+    let mut delays = STARTUP_META_RETRY_DELAYS.into_iter();
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(err) if bucket_cell::identity::unreached(&err) => {
+                if let Some(delay) = delays.next() {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(anyhow::anyhow!("{context}: {err}"));
+            }
+            Err(err) => return Err(anyhow::anyhow!("{context}: {err}")),
+        }
+    }
+}
 
 /// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
 /// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) plus
@@ -274,25 +312,23 @@ async fn load_home_bucket_metadata(
     let home_bucket =
         cladefs_core::host_cell::open_home_bucket_handle_on(&daemon.host, &host_cfg.bucket)
             .map_err(|err| anyhow::anyhow!("opening home bucket for format gates: {err:#}"))?;
-    // Fetch `formats`, `identity`, and `buckets` concurrently in one single-shot wave so
-    // unreachable endpoints fail fast and corrupt metadata short-circuits immediately instead of
-    // hanging in indefinite retry loops (board 16544, review 826 #4878).
+    let home_own = home_bucket.own();
+    // Fetch `formats`, `identity`, and `buckets` concurrently with bounded transient retries so
+    // transient 503s and brief outages succeed while unreachable endpoints fail fast and corrupt
+    // metadata short-circuits immediately (board 16544, review 826 #4878, board 16705).
     let (formats_found, mut identity, mut registry) = futures::future::try_join3(
-        async {
-            bucket_cell::gates::get_once(&*home_bucket.own())
-                .await
-                .map_err(|err| anyhow::anyhow!("loading home bucket format gates: {err}"))
-        },
-        async {
-            bucket_cell::identity::get_once(&*home_bucket.own())
-                .await
-                .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))
-        },
-        async {
-            bucket_cell::identity::registry_once(&*home_bucket.own())
-                .await
-                .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))
-        },
+        startup_meta_read(
+            || bucket_cell::gates::get_once(&*home_own),
+            "loading home bucket format gates",
+        ),
+        startup_meta_read(
+            || bucket_cell::identity::get_once(&*home_own),
+            "reading home bucket identity",
+        ),
+        startup_meta_read(
+            || bucket_cell::identity::registry_once(&*home_own),
+            "reading home bucket registry",
+        ),
     )
     .await?;
     let probe = formats::Ratchet::current();
@@ -306,7 +342,7 @@ async fn load_home_bucket_metadata(
         None => {
             let formatted = tokio::time::timeout(
                 STARTUP_WARM_TIMEOUT,
-                bucket_cell::gates::format_for_host(&*home_bucket.own(), &probe),
+                bucket_cell::gates::format_for_host(&*home_own, &probe),
             )
             .await
             .map_err(|_| {
@@ -325,18 +361,22 @@ async fn load_home_bucket_metadata(
                         if identity.is_some() {
                             Ok(None)
                         } else {
-                            bucket_cell::identity::get_once(&*home_bucket.own()).await.map_err(
-                                |err| anyhow::anyhow!("reading home bucket identity: {err}"),
+                            startup_meta_read(
+                                || bucket_cell::identity::get_once(&*home_own),
+                                "reading home bucket identity",
                             )
+                            .await
                         }
                     },
                     async {
                         if registry.is_some() {
                             Ok(None)
                         } else {
-                            bucket_cell::identity::registry_once(&*home_bucket.own()).await.map_err(
-                                |err| anyhow::anyhow!("reading home bucket registry: {err}"),
+                            startup_meta_read(
+                                || bucket_cell::identity::registry_once(&*home_own),
+                                "reading home bucket registry",
                             )
+                            .await
                         }
                     },
                 )
@@ -351,6 +391,7 @@ async fn load_home_bucket_metadata(
             formatted
         }
     };
+    drop(home_own);
     let (home_bucket, gates) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
         &host_cfg.bucket,
@@ -388,10 +429,13 @@ async fn load_home_bucket_metadata(
     // followed by a completed concurrent format can yield `(Some(identity), None)`: re-read
     // `buckets` once after seeing `identity` before rejecting the bucket as incomplete (review
     // 826 #4879).
+    let home_own = home_bucket.own();
     if identity.is_some() && registry.is_none() {
-        registry = bucket_cell::identity::registry_once(&*home_bucket.own())
-            .await
-            .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
+        registry = startup_meta_read(
+            || bucket_cell::identity::registry_once(&*home_own),
+            "reading home bucket registry",
+        )
+        .await?;
     }
     let identity = match (identity, &registry) {
         (Some(identity), _) => identity,
@@ -401,18 +445,21 @@ async fn load_home_bucket_metadata(
             // A registry of more buckets than the root, read after the identity was found missing:
             // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
             // again is verified against it below; still none is no bucket to boot on.
-            None => bucket_cell::identity::get_once(&*home_bucket.own())
-                .await
-                .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "home bucket has a buckets registry of {} buckets but no identity object: \
-                         refusing to boot with incomplete cluster metadata",
-                        found.buckets.len()
-                    )
-                })?,
+            None => startup_meta_read(
+                || bucket_cell::identity::get_once(&*home_own),
+                "reading home bucket identity",
+            )
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "home bucket has a buckets registry of {} buckets but no identity object: \
+                     refusing to boot with incomplete cluster metadata",
+                    found.buckets.len()
+                )
+            })?,
         },
     };
+    drop(home_own);
     let registry = registry.ok_or_else(|| {
         // An older build's formatting, or an addition, cut short: its operator finishes it.
         let finish = if identity.number == bucket_cell::identity::ROOT {
@@ -1333,6 +1380,168 @@ mod tests {
             "unreachable home bucket must fail fast, took {:?}",
             started.elapsed()
         );
+        daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+    }
+
+    /// Board 16705: transient 503/Unavailable errors during startup metadata reads (`formats`,
+    /// `identity`, `buckets`) must be retried instead of aborting daemon boot on the first glitch.
+    #[cfg(not(madsim))]
+    #[test]
+    fn load_home_bucket_metadata_retries_transient_outages() {
+        use bucket_cell::object_bucket::ObjectBucket;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FlakyStartStore {
+            inner: object_store::memory::InMemory,
+            fail_first: AtomicUsize,
+        }
+
+        impl std::fmt::Display for FlakyStartStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "FlakyStartStore")
+            }
+        }
+
+        impl object_store::ObjectStore for FlakyStartStore {
+            fn put_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                location: &'life1 object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::PutResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.put_opts(location, payload, opts)
+            }
+
+            fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                location: &'life1 object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<Box<dyn object_store::MultipartUpload>>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.put_multipart_opts(location, opts)
+            }
+
+            fn get_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                location: &'life1 object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::GetResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                if self
+                    .fail_first
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Box::pin(async {
+                        Err(object_store::Error::Generic {
+                            store: "FlakyStartStore",
+                            source: "HTTP status server error (503 Service Unavailable)".into(),
+                        })
+                    });
+                }
+                self.inner.get_opts(location, options)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                prefix: Option<&'life1 object_store::path::Path>,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::ListResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.list_with_delimiter(prefix)
+            }
+
+            fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                from: &'life1 object_store::path::Path,
+                to: &'life2 object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.copy_opts(from, to, options)
+            }
+        }
+
+        let store = Arc::new(FlakyStartStore {
+            inner: object_store::memory::InMemory::new(),
+            fail_first: AtomicUsize::new(0),
+        });
+        let formatter = ObjectBucket::new(store.clone(), "");
+        futures::executor::block_on(bucket_cell::identity::format(
+            &formatter,
+            &bucket_cell::identity::Details::default(),
+        ))
+        .unwrap();
+        // Inject 4 transient 503s across the startup metadata wave.
+        store.fail_first.store(4, Ordering::Release);
+
+        let url = "memory:///boot-16705-transient";
+        let daemon = Daemon::new();
+        let mut config = cladefs_config::Config::default();
+        config.bucket.url = Some(url.to_owned());
+        config.daemon.token = Some(1);
+        daemon.host.configure(&config).unwrap();
+        let bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
+        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, bucket);
+
+        let (entry, warm) = daemon
+            .block_on(load_home_bucket_metadata(&daemon))
+            .expect("transient 503s during startup metadata load must be retried");
+        assert!(entry.is_some());
+        assert!(warm.is_some());
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
     }
 }

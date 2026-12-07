@@ -1551,64 +1551,6 @@ mod imp {
         Ok(())
     }
 
-    async fn cmd_create_fast_wal(args: &[String]) -> Result<()> {
-        if args.len() < 2 {
-            bail!(
-                "usage: create-fast-wal GRPC_SOCK CAPACITY [--take CELL TOKEN] [--fsync fast-wal|ordered]"
-            );
-        }
-        let grpc_sock = PathBuf::from(&args[0]);
-        let capacity: u64 = args[1].parse().context("parsing CAPACITY")?;
-        let mut take_cell: Option<(cladefs::CellId, u64)> = None;
-        let mut use_fast_wal = true;
-        let mut i = 2;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--take" => {
-                    let c: cladefs::CellId = args
-                        .get(i + 1)
-                        .context("--take CELL")?
-                        .parse()
-                        .map_err(|e: String| anyhow::anyhow!("bad CELL: {e}"))?;
-                    let tok: u64 = args.get(i + 2).context("--take TOKEN")?.parse()?;
-                    take_cell = Some((c, tok));
-                    i += 3;
-                }
-                "--fsync" => {
-                    let mode = args.get(i + 1).context("--fsync value")?.as_str();
-                    use_fast_wal = mode == "fast-wal";
-                    i += 2;
-                }
-                other => bail!("unknown flag {other:?}"),
-            }
-        }
-        let mut client = control::connect(&grpc_sock)
-            .await
-            .with_context(|| format!("connecting to {}", grpc_sock.display()))?;
-        let (tenant, cell, token) = match take_cell {
-            Some((c, tok)) => (c.tenant, c.id, Some(tok)),
-            None => (0, 0, None),
-        };
-        let req = proto::CreateCellRequest {
-            capacity,
-            tenant,
-            cell,
-            token,
-            kind: proto::CellKind::Disk as i32,
-            fast_wal: Some(use_fast_wal),
-            fsync: if use_fast_wal {
-                proto::FsyncLevel::FastWal as i32
-            } else {
-                proto::FsyncLevel::Ordered as i32
-            },
-            ..Default::default()
-        };
-        let resp = client.create_cell(req).await.context("CreateCell(fast_wal)")?.into_inner();
-        let cid = cladefs::CellId { tenant: resp.tenant, id: resp.cell };
-        println!("{cid}");
-        Ok(())
-    }
-
     fn parse_hex_version(s: &str) -> Result<u64> {
         let hex =
             s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
@@ -1664,7 +1606,6 @@ mod imp {
                 warm: Some(true),
                 token: None,
                 capacity: None,
-                fast_wal: None,
                 fsync: 0,
             })
             .await
@@ -3611,7 +3552,7 @@ mod imp {
         let args: Vec<String> = std::env::args().collect();
         if args.len() < 2 {
             bail!(
-                "usage: cladefs-memory-driver <create-ephemeral-memory|serve-memory|vmm-session|hostile-probe|fdisk-fuzz|commit-vq-stress|create-fast-wal|warm-version|fork-warm> ..."
+                "usage: cladefs-memory-driver <create-ephemeral-memory|serve-memory|vmm-session|hostile-probe|fdisk-fuzz|commit-vq-stress|warm-version|fork-warm> ..."
             );
         }
         match args[1].as_str() {
@@ -3627,10 +3568,6 @@ mod imp {
             "hostile-probe" => cmd_hostile_probe(&args[2..]),
             "fdisk-fuzz" => cmd_fdisk_fuzz(&args[2..]),
             "commit-vq-stress" => cmd_commit_vq_stress(&args[2..]),
-            "create-fast-wal" => {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-                rt.block_on(cmd_create_fast_wal(&args[2..]))
-            }
             "warm-version" => {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 rt.block_on(cmd_warm_version(&args[2..]))

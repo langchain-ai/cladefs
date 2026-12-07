@@ -48,10 +48,6 @@ pub(crate) struct Round<'a> {
     /// `madsim::runtime::Handle::current().get_node(nodes[i].id())` is the one running).
     pub nodes: &'a [madsim::runtime::NodeHandle],
     pub bucket: &'a Arc<RoutedBucket>,
-    /// The cold bucket's faults, which a family may set a while (restoring `crate::ODDS`).
-    pub faults: &'a Arc<bucket_cell::faults::Gate>,
-    /// The zones' fast WAL buckets, of a run with fast WAL cells.
-    pub fast: Option<&'a Arc<crate::FastBuckets>>,
     /// The cell the writers write.
     pub cell: u64,
     pub round: u64,
@@ -68,8 +64,6 @@ pub(crate) struct Healed<'a> {
     pub manager: &'a madsim::runtime::NodeHandle,
     pub nodes: &'a [madsim::runtime::NodeHandle],
     pub bucket: &'a Arc<RoutedBucket>,
-    /// The zones' fast WAL buckets, of a run with fast WAL cells.
-    pub fast: Option<&'a Arc<crate::FastBuckets>>,
     pub cell: u64,
     pub told: &'a Arc<Told>,
 }

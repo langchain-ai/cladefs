@@ -55,6 +55,10 @@ REFUSED = ("--fail-fast", "--ff", "--max-fail", "--no-run", "-E", "--filterset",
 # The test binary madsim-known's tests are of.
 BINARY = "cladefs::madsim"
 PROFILE = "madsim"
+# The cargo profile its build is of (Cargo.toml's `madsim`, board 16640): the dev profile, every
+# dependency optimized: with the copies of whole slices beside it, a seed's suite about a fifth
+# faster and the searches a quarter, measured on one node (board 16640).
+CARGO_PROFILE = "madsim"
 # Where nextest writes the profile's JUnit report: its store, the workspace's target/nextest,
 # whatever CARGO_TARGET_DIR says.
 JUNIT = ROOT / "target" / "nextest" / PROFILE / "junit.xml"
@@ -170,7 +174,8 @@ def run(seed, args, checked=False):
     failing."""
     JUNIT.unlink(missing_ok=True)
     command = ["cargo", "nextest", "run", "--locked", "--manifest-path", str(ROOT / "Cargo.toml"),
-               "--profile", PROFILE, *(SEARCHES if seed is None else SIMULATED), *args]
+               "--cargo-profile", CARGO_PROFILE, "--profile", PROFILE,
+               *(SEARCHES if seed is None else SIMULATED), *args]
     env = dict(os.environ)
     if seed is None:
         # A rule search draws its own seeds, none inherited from the caller's environment.

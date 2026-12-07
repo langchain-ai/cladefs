@@ -429,11 +429,10 @@ impl CommitRequest {
 /// When a commit completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commit {
-    /// Once ordered (or in the fast WAL when the cell's fsync level is `Fsync::FastWal`): the
-    /// open cell makes it local soon after when not using fast WAL.
+    /// Once ordered: the open cell makes it local soon after.
     Ordered,
-    /// Once uploaded (`COMMIT_UPLOADED`): its segments acknowledged by the bucket (or appended to
-    /// the fast WAL on a fast-WAL cell), if the open cell has one; local, if not.
+    /// Once uploaded (`COMMIT_UPLOADED`): its segments acknowledged by the bucket, if the open
+    /// cell has one; local, if not.
     Uploaded,
 }
 
@@ -1505,10 +1504,9 @@ impl OpenCell {
         self.commit_with(root, Commit::Uploaded).await
     }
 
-    /// cladefs: commits as [`OpenCell::commit`] does, but completing once ordered (or in the fast
-    /// WAL when the cell's fsync level is `Fsync::FastWal`): a barrier, ordering what came before
-    /// before what comes after (`COMMIT` without `COMMIT_UPLOADED`). [`OpenCell::flush`] makes the
-    /// commits ordered so far local.
+    /// cladefs: commits as [`OpenCell::commit`] does, but completing once ordered: a barrier,
+    /// ordering what came before before what comes after (`COMMIT` without `COMMIT_UPLOADED`).
+    /// [`OpenCell::flush`] makes the commits ordered so far local.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         self.commit_with(root, Commit::Ordered).await
     }
@@ -1682,11 +1680,6 @@ impl OpenCell {
         capacity: Option<u64>,
         request: CommitRequest,
     ) -> Result<()> {
-        /// What a commit waits for: a level of [`Commit`]'s, or fast WAL (doc-29).
-        enum Waiting {
-            Commit(Commit),
-            FastWal,
-        }
         let committing = std::time::Instant::now();
         match capacity {
             Some(cap) => {
@@ -1696,28 +1689,13 @@ impl OpenCell {
         }
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
-        // cladefs: in a fast-WAL cell (doc-29), the guest's fsync waits for its configured
-        // fast-WAL fsync level, and its sync family waits for fast-WAL durability (appendable
-        // zonal store or cold regional bucket). An ordering-only pre-barrier (`WRITE_BARRIER`,
-        // board 7409) orders prior writes ahead of the write it precedes and never upgrades to
-        // `fast_wal`.
-        let fast_wal = self.uploader.as_ref().and_then(|uploader| uploader.fast_wal_fsync());
-        let commit = match (request, fast_wal) {
-            (CommitRequest::Barrier, _) => Waiting::Commit(Commit::Ordered),
-            (CommitRequest::Commit(Commit::Uploaded), Some(_)) => Waiting::FastWal,
-            (CommitRequest::Commit(Commit::Ordered), Some(fsync)) => match fsync {
-                bucket_cell::layout::Fsync::Ordered => Waiting::Commit(Commit::Ordered),
-                bucket_cell::layout::Fsync::FastWal => Waiting::FastWal,
-                bucket_cell::layout::Fsync::Replicated => {
-                    return Err(Errno::ENOTSUP);
-                }
-            },
-            (CommitRequest::Commit(commit), _) => Waiting::Commit(commit),
+        let commit = match request {
+            CommitRequest::Barrier => Commit::Ordered,
+            CommitRequest::Commit(commit) => commit,
         };
         let waited = match commit {
-            Waiting::FastWal => self.make_fast_wal().await,
-            Waiting::Commit(Commit::Uploaded) => self.make_uploaded().await,
-            Waiting::Commit(Commit::Ordered) => self.within_lag().await,
+            Commit::Uploaded => self.make_uploaded().await,
+            Commit::Ordered => self.within_lag().await,
         };
         stats::add_since(Counter::CommitWaitNs, waiting);
         waited
@@ -1731,27 +1709,6 @@ impl OpenCell {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;
         upload_wait(epoch).run_async(uploader.lag(epoch)).await.map_err(upload_errno)
-    }
-
-    /// cladefs: makes the open cell's commits so far durable in its fast WAL (doc-29): staged in
-    /// memory/cache with zero local disk `fsync`s, appended to the appendable zonal bucket (or
-    /// uploaded to the cold regional bucket if degraded), and within the lag the uploader allows.
-    /// Returns immediately whenever the cold head acknowledges `epoch`, even if acknowledgement
-    /// arrives after lag waiting begins (Hotbed review 121, board 12179).
-    async fn make_fast_wal(&self) -> Result<()> {
-        let epoch = self.make_local().await?;
-        let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
-        let waited = async {
-            uploader.fast_wal(epoch).await?;
-            uploader.fast_wal_lag(epoch).await
-        };
-        upload_wait(epoch).run_async(waited).await.map_err(upload_errno)
-    }
-
-    /// Whether `Commit::Ordered` waits for remote Fast WAL durability (`Fsync::FastWal`, doc-29).
-    pub fn waits_for_fast_wal(&self) -> bool {
-        self.uploader.as_ref().and_then(|uploader| uploader.fast_wal_fsync())
-            == Some(bucket_cell::layout::Fsync::FastWal)
     }
 
     /// The root as of the last commit, empty if none set one (`ROOT`).
@@ -2419,9 +2376,26 @@ impl OpenCell {
     async fn within_versions(&self, keep_last: Option<u32>) -> Result<(), Error> {
         let most = bucket_cell::layout::MAX_VERSIONS;
         if keep_last.is_some_and(|keep| (keep as usize) <= most) {
+            // Drain any asynchronous scratch-version drops from completed live forks BEFORE a
+            // windowed `make_version(Some(k))` cuts so a live host never trims an older user
+            // version behind a pending scratch version, and propagate any terminal failure that
+            // stopped the writer during the flush (review 850 #4981, review 853 #4997).
+            if let Some(uploader) = self.uploader.as_ref() {
+                uploader.flush_pending_drops().await;
+                self.uploading()?;
+            }
             return Ok(());
         }
-        let versions = self.versions().await.len();
+        let mut versions = self.versions().await.len();
+        if versions >= most
+            && let Some(uploader) = self.uploader.as_ref()
+        {
+            // Drain any asynchronous scratch-version drops from completed live forks before
+            // refusing a new version or fork with `EMLINK` (board 16542, review 853 #4997).
+            uploader.flush_pending_drops().await;
+            self.uploading()?;
+            versions = self.versions().await.len();
+        }
         if versions >= most {
             let why = format!("the cell has {versions} versions, the most it may: drop some");
             return Err(Error::new(anyhow::Error::new(Errno::EMLINK).context(why)));

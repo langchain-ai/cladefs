@@ -120,7 +120,7 @@ fn macos_dax_disk_window_retry_and_concurrent_race() {
                 path.to_path_buf(),
                 padded_cap,
                 cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, Kind::Disk, None, None, true),
+                (None, Kind::Disk, None, true),
             )
             .await
             .unwrap();
@@ -448,7 +448,7 @@ fn macos_dax_disk_compaction_preserves_live_unmodified_blocks_in_stage2() {
                 cell_path.clone(),
                 padded_cap,
                 cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, Kind::Disk, None, None, true),
+                (None, Kind::Disk, None, true),
             )
             .await
             .unwrap();
@@ -636,7 +636,7 @@ fn macos_dax_disk_cold_discard_preserves_live_sibling_blocks() {
                 cell_path.clone(),
                 padded_cap,
                 cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, Kind::Disk, None, None, true),
+                (None, Kind::Disk, None, true),
             )
             .await
             .unwrap();
@@ -783,7 +783,7 @@ fn macos_dax_disk_grow_and_discard_in_old_eof_host_page() {
                 cell_path.clone(),
                 padded_cap,
                 cladefs_core::CellId { tenant: 0, id: 0 },
-                (None, Kind::Disk, None, None, true),
+                (None, Kind::Disk, None, true),
             )
             .await
             .unwrap();

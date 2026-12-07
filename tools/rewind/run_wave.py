@@ -69,7 +69,7 @@ class SuiteSpec:
 # cleanly when absent and picked up automatically once added.
 DEFAULT_SUITE_SPECS: tuple[SuiteSpec, ...] = (
     SuiteSpec("full_chaos"),
-    SuiteSpec("multi_vm_density", ("--fast-wal", "--pressure")),
+    SuiteSpec("multi_vm_density", ("--pressure",)),
     SuiteSpec("pressure_reclaim_gc"),
     SuiteSpec("uffd_commit_vq"),
     SuiteSpec("fdisk_migration", optional=True),
@@ -792,14 +792,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Comma- or space-separated list of suites to run (repeatable). "
-            "Defaults to core matrix: full_chaos, multi_vm_density (--fast-wal --pressure), "
+            "Defaults to core matrix: full_chaos, multi_vm_density (--pressure), "
             "pressure_reclaim_gc, uffd_commit_vq, plus fdisk_migration and cas_chaos when present."
         ),
     )
     p.add_argument(
         "--no-suite-presets",
         action="store_true",
-        help="Do not automatically add per-suite preset flags (e.g. --fast-wal --pressure for multi_vm_density).",
+        help="Do not automatically add per-suite preset flags (e.g. --pressure for multi_vm_density).",
     )
     p.add_argument(
         "--time-budget-per-suite",

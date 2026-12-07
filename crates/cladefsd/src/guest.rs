@@ -52,8 +52,8 @@ impl Guest {
         let encoded = request.encode();
         let mut header = encoded.header;
         header.id = self.next.fetch_add(1, Ordering::Relaxed);
-        let payload: Vec<u8> =
-            encoded.payload.iter().flat_map(|part| part.iter().copied()).collect();
+        // Whole parts, as memcpy's (board 16640).
+        let payload: Vec<u8> = encoded.payload.concat();
         header.len = payload.len() as u64;
         let (reply, replied) = futures::channel::oneshot::channel();
         match self.waiting.lock().unwrap().as_mut() {
@@ -251,8 +251,8 @@ async fn receive(mut receiver: AsyncReceiver, sender: Arc<AsyncSender>, waiting:
             }
         };
         let encoded = answer.encode();
-        let payload: Vec<u8> =
-            encoded.payload.iter().flat_map(|part| part.iter().copied()).collect();
+        // Whole parts, as memcpy's (board 16640).
+        let payload: Vec<u8> = encoded.payload.concat();
         let mut header = encoded.header;
         header.len = payload.len() as u64;
         if sender.send(header, payload, &[]).is_err() {

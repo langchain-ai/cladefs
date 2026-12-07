@@ -17,19 +17,10 @@
 //! keeps a replica directory, corrupting what it never synced, or loses it, its incarnation with
 //! it. Every commit a guest was told is replicated must be in the history of its cell's writer
 //! once one serves, as every commit told uploaded must be in the bucket's.
-//!
-//! cladefs: fast WAL cells (doc-29, board 14433): each host appends its fast WAL cells' commits to
-//! its zone's appendable bucket, a region of the one bucket the seed orders every request of, which
-//! fails appends before or after they land, refuses past its limit of appends to an object, and
-//! goes down at times; takes, on a host of either zone, fence and recover the fast WAL the head
-//! names. Every commit a fast WAL told its guest is durable must be in the history of its cell's
-//! writer once one serves, its host crashed, its disk lost, before it was uploaded or not.
 
-use crate::fast_wal::{FastWalConfig, FastWalOpener};
 use crate::upload::{self, Awaited, Clock, Failure, Shared, Spawn};
 use crate::{Description, LocalCell, MemDir, Place, Recovering};
 use base32_id::Short;
-use bucket_cell::any_bucket::AnyBucket;
 use bucket_cell::collector;
 use bucket_cell::fetch::{Budget, Limits};
 use bucket_cell::layout::{self, Origin, epoch_of, writer_of};
@@ -118,9 +109,6 @@ pub struct Profile {
     /// requests routed by their cells' buckets ([`SimBucket::at`]), a region's bucket down for a
     /// stretch at times. None draws nothing of the seed's.
     pub regions: u16,
-    /// cladefs: the chance that a cell keeps its unuploaded commits in a fast WAL (doc-29, board
-    /// 14433): none draws nothing of the seed's, and gives the hosts no fast buckets.
-    pub fast_wal: f64,
     /// cladefs: whether a crash corrupts what a disk kept of the writes its files never synced
     /// ([`MemDir::crash_corrupting`]), at random.
     pub corrupting: bool,
@@ -184,7 +172,6 @@ impl Default for Profile {
             one_cell: 0.5,
             forget: 0.0,
             regions: 0,
-            fast_wal: 0.0,
             corrupting: false,
             teardown: false,
             weights: Weights {
@@ -290,49 +277,6 @@ impl Intervals {
     }
 }
 
-/// cladefs: the fast WAL buckets' regions of the world's bucket (doc-29, board 14433): one a zone,
-/// zone Z's `FAST_REGION + Z`, past any cloud region's; host H's zone `H % FAST_ZONES`.
-const FAST_REGION: u16 = 1000;
-const FAST_ZONES: usize = 2;
-
-/// cladefs: how many appends a fast WAL writer makes to a segment before it rolls it, and how many
-/// the fast buckets take of an object: room for its `Rolled` record and a taker's `Fence` after
-/// them, and not one more, as S3 Express's 10,000 parts leave room past the writers' 5,000.
-const FAST_APPENDS: u32 = 3;
-const FAST_PARTS: u32 = FAST_APPENDS + 2;
-
-/// cladefs: the URL of zone `zone`'s fast bucket, as heads name it.
-fn fast_url(zone: usize) -> String {
-    format!("sim-fast://{zone}")
-}
-
-/// cladefs: the hosts' opener of the fast buckets heads name (doc-29), every zone's allowed: a
-/// region of the world's bucket each.
-struct FastBuckets(Arc<SimBucket>);
-
-impl FastBuckets {
-    fn zone(url: &str) -> Result<usize, String> {
-        let zone = url.strip_prefix("sim-fast://").and_then(|zone| zone.parse().ok());
-        zone.filter(|&zone| zone < FAST_ZONES).ok_or_else(|| format!("no fast bucket {url:?}"))
-    }
-
-    /// Zone `zone`'s fast bucket, as its hosts ask it.
-    fn of(&self, zone: usize) -> Arc<AnyBucket> {
-        let region = FAST_REGION + u16::try_from(zone).unwrap();
-        Arc::new(AnyBucket::new(self.0.at(region).own()))
-    }
-}
-
-impl FastWalOpener for FastBuckets {
-    fn is_allowed(&self, url: &str) -> Result<(), String> {
-        Self::zone(url).map(drop)
-    }
-
-    fn open(&self, url: &str) -> BoxFuture<'static, Result<Arc<AnyBucket>, String>> {
-        let opened = Self::zone(url).map(|zone| self.of(zone));
-        async move { opened }.boxed()
-    }
-}
 /// cladefs: the most requests one settling completes before the world is found livelocked: far
 /// past what a seed's steps leave waiting, so that only a world that never quiets down reaches it.
 const SETTLE_MOST: usize = 200_000;
@@ -347,26 +291,12 @@ struct CellId {
     deleting: bool,
     /// The highest fencing token a writer took it with: its latest placement's.
     taken: u64,
-    /// cladefs: the commits its fast WAL told its guests are durable: in the history of its writer
-    /// once one serves, or in the bucket.
-    told: BTreeSet<u64>,
-    /// cladefs: what its guests' syncs wait for, if it keeps its commits in a fast WAL (doc-29):
-    /// what its takings ask.
-    fast_wal: Option<layout::Fsync>,
 }
 
 impl CellId {
     /// A cell forked from `origin`, of its parent's commit `base`.
     fn forked(origin: Option<Origin>, base: Option<u64>) -> Self {
-        Self {
-            origin,
-            base,
-            acked: BTreeSet::new(),
-            deleting: false,
-            taken: 0,
-            told: BTreeSet::new(),
-            fast_wal: None,
-        }
+        Self { origin, base, acked: BTreeSet::new(), deleting: false, taken: 0 }
     }
 }
 
@@ -413,8 +343,6 @@ struct Host {
     /// (`bucket_cell::mirror::Mirrors`, as a routed `ObjectBucket` keeps them): its crash's to
     /// forget.
     known: bucket_cell::mirror::Mirrors,
-    /// cladefs: its zone's fast bucket, of a world with fast WAL cells ([`Profile::fast_wal`]).
-    fast_wal: Option<FastWalConfig>,
 }
 
 impl Default for Host {
@@ -425,7 +353,7 @@ impl Default for Host {
         let keys = bucket_cell::keys::testing::host();
         let (mirrors, known) = (BTreeMap::new(), Default::default());
         let uploads = Budget::new(limits);
-        Self { disks, sessions, uploads, held, keys, mirrors, known, fast_wal: None }
+        Self { disks, sessions, uploads, held, keys, mirrors, known }
     }
 }
 
@@ -645,17 +573,6 @@ impl World {
             violations: Vec::new(),
             mirrored: BTreeMap::new(),
         };
-        if profile.fast_wal > 0.0 {
-            world.bucket.set_max_appends(Some(FAST_PARTS));
-            let buckets = Arc::new(FastBuckets(world.bucket.clone()));
-            for (host, found) in world.hosts.iter_mut().enumerate() {
-                let zone = host % FAST_ZONES;
-                let mut config =
-                    FastWalConfig::new(fast_url(zone), buckets.of(zone), buckets.clone());
-                config.max_writer_appends = FAST_APPENDS;
-                found.fast_wal = Some(config);
-            }
-        }
         world.format_regions();
         let (root, owner) = (world.cell_id(1), world.id());
         block_on(lifecycle::create(&Direct(world.bucket.clone()), sim_cell(root), owner)).unwrap();
@@ -693,16 +610,7 @@ impl World {
 
     /// cladefs: a cell forked from `origin`, of its parent's commit `base`.
     fn new_cell(&mut self, origin: Option<Origin>, base: Option<u64>) -> CellId {
-        let mut found = CellId::forked(origin, base);
-        // cladefs: fast WAL cell, its guests' syncs waiting for it, or for uploads alone.
-        if self.profile.fast_wal > 0.0 && self.rng.random_bool(self.profile.fast_wal) {
-            let fsync = match self.rng.random_bool(0.5) {
-                true => layout::Fsync::FastWal,
-                false => layout::Fsync::Ordered,
-            };
-            found.fast_wal = Some(fsync);
-        }
-        found
+        CellId::forked(origin, base)
     }
 
     /// What the run asked of the bucket, in order ([`SimBucket::journal`]).
@@ -736,18 +644,6 @@ impl World {
                 self.down.insert(region);
             }
             trace!("region {region}'s bucket {}", if down { "down" } else { "up" });
-            self.bucket.down(region, down);
-        }
-        // cladefs: a zone's fast bucket down, or up again (doc-29): its writers' cells degraded to
-        // uploading alone.
-        if self.profile.fast_wal > 0.0 && self.faults && self.rng.random_bool(REGION_FLIPS) {
-            let zone = self.rng.random_range(0..FAST_ZONES);
-            let region = FAST_REGION + u16::try_from(zone).unwrap();
-            let down = !self.down.remove(&region);
-            if down {
-                self.down.insert(region);
-            }
-            trace!("zone {zone}'s fast bucket {}", if down { "down" } else { "up" });
             self.bucket.down(region, down);
         }
         let w = self.profile.weights;
@@ -1036,21 +932,8 @@ impl World {
                     .map(|(_, &tag)| tag)
                     .filter(|tag| commits[tag].cell == cell)
                     .collect();
-                // cladefs: and of what was appended to its fast WAL, by its sink's word (doc-29,
-                // board 14433).
-                let open_cell = session.cell.as_ref();
-                let told_through =
-                    open_cell.and_then(|open_cell| open_cell.fast_wal()).map(|sink| sink.durable());
-                let told: Vec<u64> = match told_through {
-                    Some(through) => (self.lineages[&lineage].range(..=through))
-                        .map(|(_, &tag)| tag)
-                        .filter(|tag| commits[tag].cell == cell)
-                        .collect(),
-                    None => Vec::new(),
-                };
                 if let Some(found) = self.cells.get_mut(&cell) {
                     found.acked.extend(acked);
-                    found.told.extend(told);
                 }
             }
         }
@@ -1122,9 +1005,6 @@ impl World {
             // run theirs (board 14568, `workloads::collector`).
             relocate: false,
             fetching: None,
-            fast_wal: self.cells.get(&cell).and_then(|found| found.fast_wal).map(Some),
-            fast_wal_config: self.hosts[host].fast_wal.clone(),
-            fast_wal_large_extent: crate::fast_wal::DEFAULT_LARGE_EXTENT,
         };
         let (uploads, keys) = (self.hosts[host].uploads.clone(), self.hosts[host].keys.clone());
         let kept = Arc::<Mutex<Vec<BoxFuture<'static, ()>>>>::default();
@@ -2561,31 +2441,6 @@ impl World {
                         "cell {id} lost commit {acked}, acknowledged",
                         id = Short(id)
                     ));
-                }
-            }
-            // cladefs: every commit its fast WAL told durable is in the history of the cell's
-            // writer that serves, the head's (doc-29): FastWal.tla's DurableSurvives.
-            if !cell.told.is_empty() {
-                let serving =
-                    self.hosts.iter().filter_map(|host| host.sessions.get(&id)).find(|session| {
-                        session.cell.is_some()
-                            && session.uploader.failed().is_none()
-                            && session.uploader.writer().is_some_and(|writer| {
-                                writer.stopped().is_none() && writer.epoch() == record.epoch
-                            })
-                    });
-                if let Some(serving) = serving {
-                    for &told in &cell.told {
-                        if !self.precedes(told, serving.guest.head) {
-                            violations.push(format!(
-                                "cell {id} lost commit {told}, told durable off its host: its \
-                                 writer of epoch {} holds {:?}",
-                                record.epoch,
-                                serving.guest.head,
-                                id = Short(id)
-                            ));
-                        }
-                    }
                 }
             }
             let (extents, root) = self.expected(head);

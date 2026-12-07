@@ -30,7 +30,7 @@ pub const MAX_STATS: usize = 64 << 10;
 pub const MAX_MANY_DATA: usize = 64 << 10;
 
 /// The most bytes a VM process's DAX window has (TASK-150.3).
-pub const MAX_WINDOW: u64 = 64 << 30;
+pub const MAX_WINDOW: u64 = 512 << 30;
 
 // Shared doc-4 wire flags: the daemon's wire uses virtio's exact bit positions for every flag
 // both protocols share (TASK-474).

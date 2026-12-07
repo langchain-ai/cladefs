@@ -12,7 +12,7 @@
 #
 # Two parts, each under a prefix of the run's own in the bucket:
 #
-# 1. The control RPCs of a VM's boot, each under 100 ms at Ordered and at Fast WAL
+# 1. The control RPCs of a VM's boot, each under 100 ms at Ordered
 #    (crates/cladefs/tests/latency_budget.rs, CLADEFS_BUDGET_BUCKET): ForkCell, ResizeCell,
 #    PlaceCell, StatCell, CreateCell, ServeMemory, DeleteCell. A real bucket's world lists no RPC as
 #    known over (tests/budget-known): every miss fails.

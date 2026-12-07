@@ -364,18 +364,11 @@ A cell's head object from bucket layout 39 on (`layout::Record`, doc-33): what m
 _Avoid_: head (for the object alone, from 39 on), lease
 
 **State** (of an epoch):
-What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions, versions dropped and fast WAL (`layout::EpochState`, `<C>e/<epoch>/state/<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
+What a writer acknowledged, as of one moment: its end, the runs of the epochs closed before it, its checkpoint, versions and versions dropped (`layout::EpochState`, `<C>e/<epoch>/state/<n>`, doc-33); written once, one at a time, by its epoch's writer alone, and counted once a GET of the taking record after it finds that writer's taking. A reader acts on states only when the record's epoch is the newest state's (**trusted**).
 _Avoid_: snapshot, checkpoint (recovery's)
 
-**Zonal made record**:
-A cell's taking record as its maker made it, created once in the maker's zonal fast WAL bucket (`<C>made`, `layout::made`, doc-33) before a Fast WAL CreateCell returns, ahead of its cold record: the bytes its cold record holds, naming by where it is the per-cell WAL of its first epoch there. A taker finding no cold record goes by it, creating the cold record at its own epoch; deleted once the cold record and a state naming that WAL exist.
-_Avoid_: made marker, zonal head
-
-**Stream key**:
-The 32 random bytes K a host draws for each `(host_incarnation, stream_epoch)` of its shared fast WAL stream (`fast wal` v3, doc-33), every record of the stream MAC'd under a key derived from it; each cell on the stream names it wrapped under its own DEK (`SharedWal::key`), so that the cell's taker unwraps it.
-_Avoid_: stream secret, WAL key
 **Epoch path**:
-`<C>e/<E>/`, where a cell's objects of an epoch at or past its taking record's **paths from** live: its segments, checkpoints, extents stored on their own, states and fast WAL (`layout::Paths`, doc-33 Keys), so that a bucket of such cells lists only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. An epoch before it keeps format 38's flat keys (`layout::flat`). **Paths from** is 1 for a cell made of 39, and the epoch of the take that converted a cell of 38; a child's record names its origin's (**origin paths**), so that its recovery reads nothing of its parent's but the version's checkpoint.
+`<C>e/<E>/`, where a cell's objects of an epoch at or past its taking record's **paths from** live: its segments, checkpoints, extents stored on their own, and states (`layout::Paths`, doc-33 Keys), so that a bucket of such cells lists only by prefixes ending in `/`, as directory buckets (S3 Express One Zone, GCS Rapid) do. An epoch before it keeps format 38's flat keys (`layout::flat`). **Paths from** is 1 for a cell made of 39, and the epoch of the take that converted a cell of 38; a child's record names its origin's (**origin paths**), so that its recovery reads nothing of its parent's but the version's checkpoint.
 _Avoid_: directory (for an epoch path), folder
 
 **Writer**:
@@ -498,10 +491,6 @@ A commit the daemon has, in order, not yet on disk.
 **Local**:
 A commit synced to the host's disk.
 _Avoid_: durable, durable locally
-
-**Fast WAL**:
-A commit appended via an offset-checked write to an appendable zonal object store (`tenants/<T>/cells/<C>/wal/<epoch>/<segment>`, Amazon S3 Express One Zone today, GCS Rapid Storage via gRPC `BidiWriteObject` planned, doc-29), or acknowledged in the cold regional bucket. Compute nodes stay stateless cache-only with zero local disk `fsync`s on the commit path (a framing syncs its framed segment in the background, board 16487); large extents (`>= 256 KiB` by default) upload directly to the cold regional bucket before referencing them metadata-only in the fast WAL.
-_Avoid_: zonal log, express WAL (say Fast WAL)
 
 **Uploaded**:
 A commit whose segments the bucket has acknowledged.

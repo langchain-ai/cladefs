@@ -1724,32 +1724,18 @@ impl<F: File> Unframed<F> {
 /// own name or its segment's: an opening removes the first, and reads one whole only while those
 /// before it are whole too, checking each whose raw file is still there, and closes again from its
 /// raw file and log any after the first that isn't (`wal::recover`).
-///
-/// cladefs: of a `cache_only` directory, a fast WAL cell's (doc-29, Hotbed review 118), whose
-/// commits no flush syncs, logs nor raw data nor entries: its framed files alike, each synced
-/// before it is renamed its segment's, the directory of framed files synced between one rename and
-/// the next and after the last, before their raw files and logs go, so that what `wal::recover`
-/// reads of such a directory after a crash holds still (board 16487). Its logs hold no record a
-/// crash must keep, so it takes no segment as made durable by them: of its segments framed, the
-/// crash keeps a run from the first, each framed file whole, never a later one without an earlier
-/// one, nor one torn, its raw file and log gone (a torn one was refused as another build's frame,
-/// and one lost left a hole its next one was read across). The entries of raw files and logs it
-/// leaves unsynced: recovery takes nothing from them. All of it on the framings' thread, off the
-/// commit path, which syncs nothing locally still: a framing's end waits for it, as the cold
-/// uploader's recording of an acknowledgement does, never a commit's acknowledgement.
 pub(crate) fn make_durable<D: Dir>(
     dir: &D,
     cell: u64,
     (framed, entries, logged): (&[(SegmentId, Arc<Framed<D::File>>)], bool, &[bool]),
     since: Instant,
-    cache_only: bool,
 ) -> Result<(), Error> {
     debug_assert_eq!(framed.len(), logged.len());
     // Where the segments are framed, written, not yet durable: their framings still running.
     fail::fail_point!("segments::making_durable");
     let mut timing = Timing::since(since);
     timing.took(durable::WAIT);
-    if entries && !cache_only {
+    if entries {
         let mut opened = Syncs::default();
         opened.dir(cell_dir(OPEN_SEGMENTS, cell));
         opened.sync_dirs(dir)?;
@@ -1792,10 +1778,8 @@ pub(crate) fn make_durable<D: Dir>(
         // cladefs: wal::recover detects a missing earlier framed segment via `raw && own` (a
         // durable log file). When either adjacent segment in a multi-segment batch has no durable
         // log yet (lazy log creation, board 11709), flush `SEGMENTS` between renames so the later
-        // framed segment can never survive a crash without the earlier one. A cache-only
-        // directory's logs are no such logs, durable or not: every rename but the last is flushed.
-        let unlogged = |at: usize| cache_only || !logged[at];
-        if i + 1 < framed.len() && (unlogged(i) || unlogged(i + 1)) {
+        // framed segment can never survive a crash without the earlier one.
+        if i + 1 < framed.len() && (!logged[i] || !logged[i + 1]) {
             syncs.sync_dirs(dir)?;
             dir.barrier()?;
         }
@@ -2607,14 +2591,8 @@ mod tests {
     fn framed_durably(dir: &MemDir, unframed: Unframed<MemFile>) -> Arc<Framed<MemFile>> {
         let number = unframed.number();
         let framed = unframed.frame(dir, Vec::new()).unwrap();
-        make_durable(
-            dir,
-            CELL.id,
-            (&[(number, framed.clone())], false, &[false]),
-            Instant::now(),
-            false,
-        )
-        .unwrap();
+        make_durable(dir, CELL.id, (&[(number, framed.clone())], false, &[false]), Instant::now())
+            .unwrap();
         framed
     }
 
@@ -2821,7 +2799,6 @@ mod tests {
             CELL.id,
             (&[(segment(0), framed.clone())], false, &[false]),
             Instant::now(),
-            false,
         )
         .unwrap();
         segments.framed(segment(0), framed.clone());
@@ -2877,7 +2854,6 @@ mod tests {
             CELL.id,
             (&[(segment(0), framed.clone())], false, &[false]),
             Instant::now(),
-            false,
         )
         .unwrap();
         segments.framed(segment(0), framed.clone());
@@ -3008,14 +2984,8 @@ mod tests {
         let locked = extent_frame::data(&object, &extent_frame::NoKeys);
         assert_eq!(locked, Err(extent_frame::Error::NoKey(key)));
         assert_eq!(in_the_clear(&dir, &noise), Vec::<String>::new());
-        make_durable(
-            &dir,
-            CELL.id,
-            (&[(number, framed.clone())], false, &[false]),
-            Instant::now(),
-            false,
-        )
-        .unwrap();
+        make_durable(&dir, CELL.id, (&[(number, framed.clone())], false, &[false]), Instant::now())
+            .unwrap();
         segments.framed(number, framed);
         let Source::Framed(read) = segments.source(&dir, number).unwrap() else { panic!() };
         let parts = &read.parts;

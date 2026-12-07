@@ -191,6 +191,35 @@ fn segment_names_bucket(bucket: &str, segment: &str) -> bool {
     !bucket.is_empty() && percent_decode_path(segment) == bucket
 }
 
+/// Decodes `%XX` escapes in a URL path segment without external dependencies.
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Whether a request to `url` is of `bucket`'s own, as its backend's requests are: naming it as its
 /// host's leading label(s) (virtual-hosted, `bucket.s3.region.amazonaws.com`), or one of its path's
 /// first two segments (path-style S3's and GCS's first, Azure's container, the emulator's second,
@@ -225,21 +254,7 @@ fn is_tracked_bucket_delete(bucket: &str, method: &reqwest::Method, url: &reqwes
     labelled || pathed
 }
 
-/// cladefs: the write-offset header of an append PUT through a [`Connector`]'s client (doc-29):
-/// S3 Express One Zone's `x-amz-write-offset-bytes`, the object's path in its bucket, and whether
-/// a request carried it.
-#[derive(Debug)]
-pub(crate) struct AppendHeader {
-    pub header: (reqwest::header::HeaderName, reqwest::header::HeaderValue),
-    pub path: String,
-    sent: std::sync::atomic::AtomicBool,
-}
-
 tokio::task_local! {
-    /// The write-offset header of the append [`appending`] runs: what its PUT requests carry
-    /// (doc-29).
-    static APPEND: AppendHeader;
-
     /// Ambiguity flag for an active tracked bucket DELETE (`crate::bucket::delete_tracked`): set
     /// whenever any HTTP attempt to the bucket fails (transport/stall error, non-2xx/404 status,
     /// or response body read error) so internal `object_store` SDK retries (e.g. S3
@@ -261,68 +276,6 @@ fn note_tracked_delete_ambiguous() {
     let _ = TRACKED_DELETE_AMBIGUOUS.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
-/// cladefs: runs `put`, an append PUT through a [`Connector`]'s client of the object at `path`,
-/// its PUT request carrying `header` (`x-amz-write-offset-bytes`, doc-29); and whether a request
-/// carried it.
-pub(crate) async fn appending<T>(
-    header: (reqwest::header::HeaderName, reqwest::header::HeaderValue),
-    path: String,
-    put: impl Future<Output = T>,
-) -> (T, bool) {
-    let append = AppendHeader { header, path, sent: std::sync::atomic::AtomicBool::new(false) };
-    APPEND
-        .scope(append, async {
-            let written = put.await;
-            (written, APPEND.with(|append| append.sent.load(Ordering::Relaxed)))
-        })
-        .await
-}
-
-/// Decodes `%XX` escapes in a URL path segment without external dependencies.
-fn percent_decode_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Puts the write-offset header of the append under way in this task, if any, on `request`, if it
-/// is a PUT of the append's path (doc-29).
-fn append_header(request: &mut reqwest::Request) {
-    if request.method() != reqwest::Method::PUT {
-        return;
-    }
-    let path = percent_decode_path(request.url().path());
-    // No append active in this task: nothing to add.
-    let _ = APPEND.try_with(|append| {
-        if path.strip_suffix(append.path.as_str()).is_some_and(|rest| rest.ends_with('/')) {
-            let (name, value) = append.header.clone();
-            request.headers_mut().insert(name, value);
-            append.sent.store(true, Ordering::Relaxed);
-        }
-    });
-}
 /// The user agent of a client whose options name none.
 const USER_AGENT: &str = concat!("cladefs/", env!("CARGO_PKG_VERSION"));
 
@@ -746,8 +699,6 @@ impl object_store::client::HttpService for Watched {
         let track_delete = is_tracked_bucket_delete(&self.bucket, &parts.method, &url);
         let mut sent = reqwest::Request::new(parts.method, url);
         *sent.headers_mut() = parts.headers;
-        // cladefs: attach write-offset header for unsigned local/test S3 append endpoints (doc-29).
-        append_header(&mut sent);
         let progress = Arc::new(Progress::new());
         let body = Sending { body, slice: Bytes::new(), progress: progress.clone() };
         *sent.body_mut() = Some(reqwest::Body::wrap(body));

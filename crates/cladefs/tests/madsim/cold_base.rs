@@ -510,7 +510,7 @@ async fn wait_cluster_ready(nodes: &[madsim::runtime::NodeHandle]) {
 #[madsim::test]
 async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
     let (bucket, wan) = wan_world();
-    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::part_cache(), None);
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::part_cache());
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -739,7 +739,7 @@ async fn part_owners(
 async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
     let (bucket, wan) = wan_world();
     configure_lan_latency();
-    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::peers(4), None);
+    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::peers(4));
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -1031,7 +1031,7 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
 #[madsim::test]
 async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
     let (bucket, wan) = wan_world();
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache(), None);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache());
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -1217,7 +1217,7 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
 async fn cold_fork_short_lived_ephemeral_stays_bounded() {
     let (bucket, wan) = wan_world();
     configure_lan_latency();
-    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::ephemeral(4), None);
+    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::ephemeral(4));
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -1313,7 +1313,7 @@ async fn cold_fork_short_lived_ephemeral_stays_bounded() {
 async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
     let (bucket, wan) = wan_world();
     configure_lan_latency();
-    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::peers(4), None);
+    let (nodes, _roots) = hosts_keeping(4, &bucket, Kept::peers(4));
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -1463,7 +1463,7 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
 #[madsim::test]
 async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
     let (bucket, wan) = wan_world();
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache(), None);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache());
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -1678,7 +1678,7 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
 #[madsim::test]
 async fn cold_base_adaptive_hydrator_escalates_and_respects_guardrails() {
     let (bucket, wan) = wan_world();
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache(), None);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache());
     let mgr = manager();
     wait_cluster_ready(&nodes).await;
 
@@ -1832,7 +1832,7 @@ async fn cold_base_adaptive_hydrator_respects_part_cache_capacity_guardrail() {
     let extents_per_seg = 4u64;
     let (tight_bucket, tight_wan) = wan_world();
     let tight_kept = Kept { part_cache: true, cache_bytes: Some(32 << 20), ..Kept::NONE };
-    let (tight_nodes, _tight_roots) = hosts_keeping(2, &tight_bucket, tight_kept, None);
+    let (tight_nodes, _tight_roots) = hosts_keeping(2, &tight_bucket, tight_kept);
     let tight_mgr = manager();
     wait_cluster_ready(&tight_nodes).await;
     let tight_base =

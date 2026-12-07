@@ -837,11 +837,11 @@ impl Vm {
                 })?
                 .max(DAX_ALIGN),
         };
-        if dax_bytes > checks::MAX_ROOT_DAX_WINDOW_BYTES {
+        if dax_bytes > checks::MAX_DAX_WINDOW {
             return Err(Status::invalid_argument(format!(
                 "root DAX window ({dax_bytes} bytes, inferred from cell capacity {cell_cap}) \
                  exceeds maximum {} bytes",
-                checks::MAX_ROOT_DAX_WINDOW_BYTES
+                checks::MAX_DAX_WINDOW
             )));
         }
         let mut total_dax_bytes = dax_bytes;
@@ -879,11 +879,11 @@ impl Vm {
             };
             total_dax_bytes = total_dax_bytes
                 .checked_add(win)
-                .filter(|&sum| sum <= checks::MAX_ROOT_DAX_WINDOW_BYTES)
+                .filter(|&sum| sum <= checks::MAX_DAX_WINDOW)
                 .ok_or_else(|| {
                     Status::invalid_argument(format!(
                         "combined root and extra_disks DAX windows exceed maximum {} bytes",
-                        checks::MAX_ROOT_DAX_WINDOW_BYTES
+                        checks::MAX_DAX_WINDOW
                     ))
                 })?;
             resolved_extras.push((
@@ -2418,22 +2418,20 @@ fn validate_restored_vm_config(
             let size_bytes = size_mib.checked_mul(1 << 20).ok_or_else(|| {
                 Status::failed_precondition("restored snapshot pmem size_mib overflows")
             })?;
-            if !size_bytes.is_multiple_of(DAX_ALIGN)
-                || size_bytes > checks::MAX_ROOT_DAX_WINDOW_BYTES
-            {
+            if !size_bytes.is_multiple_of(DAX_ALIGN) || size_bytes > checks::MAX_DAX_WINDOW {
                 return Err(Status::failed_precondition(format!(
                     "restored snapshot pmem {id:?} size {size_bytes} bytes is unaligned or \
                      exceeds maximum {} bytes",
-                    checks::MAX_ROOT_DAX_WINDOW_BYTES
+                    checks::MAX_DAX_WINDOW
                 )));
             }
             total_pmem_bytes = total_pmem_bytes
                 .checked_add(size_bytes)
-                .filter(|&sum| sum <= checks::MAX_ROOT_DAX_WINDOW_BYTES)
+                .filter(|&sum| sum <= checks::MAX_DAX_WINDOW)
                 .ok_or_else(|| {
                     Status::failed_precondition(format!(
                         "restored snapshot combined pmem DAX windows exceed maximum {} bytes",
-                        checks::MAX_ROOT_DAX_WINDOW_BYTES
+                        checks::MAX_DAX_WINDOW
                     ))
                 })?;
             if pmem_sizes.insert(id.to_owned(), size_bytes).is_some() {
@@ -3256,7 +3254,7 @@ mod tests {
                 .is_err()
         );
 
-        // Restored pmem window up to 512 GiB succeeds; anything above MAX_ROOT_DAX_WINDOW_BYTES
+        // Restored pmem window up to 512 GiB succeeds; anything above MAX_DAX_WINDOW
         // fails (board 15798).
         let mut max_pmem = good.clone();
         max_pmem["pmem"][0]["size_mib"] = json!(512 * 1024);

@@ -111,7 +111,9 @@ StatCell says `degraded`, `members_up` and `active_replicas`; `/metrics` says
 `cladefsd_replication_degraded{cell}` and `cladefsd_replication_members_up{cell}`, and the daemon
 logs a warning as a cell is degraded and as it is no more.
 
-### A fast-WAL cell's (doc-29)
+### A fast-WAL cell's (doc-29, removed 2026-12-06, board 16674)
+
+> **Removed (2026-12-06, board 16674):** Fast WAL over appendable zonal object storage (doc-29) was removed; stored bucket heads naming Fast WAL decode cleanly and are refused on open/take. Kept below as historical context.
 
 *Added 2026-11-25 (doc-29):* a cell made or taken with `fast_wal = true` (`CreateCell`) performs
 zero local disk `fsync`s on the commit critical path: compute nodes hold cache-only state and never

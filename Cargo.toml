@@ -140,6 +140,16 @@ vm-fdt = "0.3.0"
 smoltcp = { version = "0.12.0", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"] }
 socket2 = "0.6.5"
 
+# cladefs: line tables for workspace crates and no debuginfo for third-party dependencies in dev
+# and test builds. Keeps file:line panic backtraces and perf/pprof stacks while avoiding >64 GiB
+# of duplicated DWARF across workspace test binaries (which filled 64 GiB hotbed base VM disks
+# during .hotbed/steps/050-build.sh).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # cladefs: what a release cladefsd is built with, each choice made, not Cargo's default (board
 # 8597). docs/operating-a-host.md says how a host's daemon is built.
 [profile.release]
@@ -165,3 +175,13 @@ overflow-checks = true
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# cladefs: the madsim world's (scripts/test.sh's madsim part, board 16640): the dev profile, its
+# checks and our crates' quick incremental builds, but every dependency optimized, built once and
+# kept: unoptimized, their byte-at-a-time code (AES-XTS, CRCs, zeroize, HTTP parsing) was a
+# quarter and more of a seed's time.
+[profile.madsim]
+inherits = "dev"
+
+[profile.madsim.package."*"]
+opt-level = 2

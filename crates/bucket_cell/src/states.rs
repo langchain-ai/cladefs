@@ -618,7 +618,7 @@ pub async fn walked(
 async fn walked_reading(
     bucket: &impl Bucket,
     cell: CellId,
-    head: Head,
+    mut head: Head,
     keys: &Ring,
 ) -> Result<(Head, Footers), Error> {
     if !head.of_states() || head.deleted() || (head.state.is_none() && head.legacy.is_some()) {
@@ -631,6 +631,9 @@ async fn walked_reading(
         .filter(|(_, cut)| !head.dropped.contains(&cut.id))
         .map(|(at, cut)| (*at, cut))
         .collect();
+    // Any dropped ID whose cutting segment was just walked is now below `end` and can no longer be
+    // replayed from either the bucket or a rebased local WAL (review 855 #5003).
+    head.dropped.retain(|id| !cuts.iter().any(|(_, cut)| cut.id == *id));
     let end = end.max(head.end);
     Ok((head.holding(from, end).naming(kept), footers))
 }

@@ -11,49 +11,23 @@ filegroup(
     srcs = glob(["**/*.tla", "**/*.cfg"]),
 )
 
-# Deep models (tagged `\* deep` in their .cfg) run only via dedicated *_deep_tla_test targets.
-_DEEP_CFGS = [
-    "fast-wal/FastWalDeep.cfg",
-    "shared-fast-wal/SharedFastWalReopenDeep.cfg",
-]
-
 _SPECS = [
     "bucket",
     "buckets",
     "ephemeral",
-    "fast-wal",
     "part-slabs",
     "placed-parts",
     "promote",
-    "shared-fast-wal",
 ]
 
 [
     tla_spec_test(
         name = spec.replace("-", "_") + "_tla_test",
         spec_dir = spec,
-        srcs = glob(
-            [spec + "/**/*"],
-            exclude = _DEEP_CFGS,
-        ),
+        srcs = glob([spec + "/**/*"]),
         tags = ["manual"],
     )
     for spec in _SPECS
-]
-
-[
-    tla_spec_test(
-        name = cfg.rsplit("/", 1)[-1][:-4].lower() + "_tla_test",
-        models = [cfg.split("/", 1)[0] + "/" + cfg.rsplit("/", 1)[-1][:-4]],
-        spec_dir = cfg.split("/", 1)[0],
-        srcs = glob([cfg.split("/", 1)[0] + "/**/*"]),
-        tags = [
-            "deep",
-            "manual",
-        ],
-        timeout = "eternal",
-    )
-    for cfg in _DEEP_CFGS
 ]
 
 test_suite(

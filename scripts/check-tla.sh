@@ -20,10 +20,6 @@
 # - specs/placed-parts: parts of the extent cache placed by the memory backend's lists (board
 #   14629): homes kept through evictions, punched before they are published, installs decided
 #   and made under the part's lock, a copy where a part moved;
-# - specs/fast-wal: fast-WAL commits on an appendable object store (S3 Express One Zone / GCS
-#   Rapid Storage, doc-29): offset-checked appends, adaptive group-commit batching, large-write
-#   direct-to-cold upload + collector protection, segment rolling, tombstone reclamation, and
-#   stateless compute-host takeovers;
 #
 #   check-tla.sh [MODEL...|deep]
 #   check-tla.sh cover MODEL [NAME=VALUE...]

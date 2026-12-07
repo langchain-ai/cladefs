@@ -159,7 +159,7 @@ impl FileData {
     fn extend(&mut self, len: usize) {
         let blocks = (self.data.len() as u64).div_ceil(HOLE)..(len as u64).div_ceil(HOLE);
         self.holes.extend(blocks);
-        self.data.resize(len, 0);
+        grow(&mut self.data, len);
     }
 
     fn allocated(&self) -> u64 {
@@ -643,7 +643,7 @@ impl Fs {
                         match change {
                             FileChange::SetLen(len) => {
                                 if rng.flip() {
-                                    data.resize(*len, 0);
+                                    grow(&mut data, *len);
                                 }
                             }
                             FileChange::Write(at, bytes) => {
@@ -692,6 +692,16 @@ impl Rng {
 
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
+    }
+}
+
+/// cladefs: `data` grown or cut to `len` bytes, those grown zeros: allocated zeroed and copied in
+/// whole, not written a byte at a time as `Vec::resize` does unoptimized, which a simulation's
+/// files' growth spent a twentieth of its time in (board 16640).
+pub(crate) fn grow(data: &mut Vec<u8>, len: usize) {
+    match len.checked_sub(data.len()) {
+        Some(more) => data.append(&mut vec![0; more]),
+        None => data.truncate(len),
     }
 }
 

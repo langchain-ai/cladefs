@@ -758,83 +758,6 @@ pub struct Rules {
     /// name among them, at a segment the head does not hold.
     /// TLA+: `specs/bucket/mutations/NoVersionsAcked.cfg`.
     pub versions_acked: bool,
-    /// cladefs: the collector keeps large own-extents of a live cell's active fast WAL epoch
-    /// (`head.fast_wal.active.epoch`) at or past `head.end`, even after a takeover bumped
-    /// `head.epoch` past it, until the taker flushes the fast WAL and switches `active` (doc-29).
-    /// TLA+: `specs/fast-wal/mutations/GcDeletesWalExtents.cfg`.
-    pub protect_wal_epoch: bool,
-    /// cladefs: a take of a cell with an active fast WAL fences each of the old epoch's segments
-    /// it ends its walk at, an open one with a `Fence` record and a missing one with an empty
-    /// fence tombstone, before it recovers them (`local_cell::fast_wal::fence_and_recover`,
-    /// doc-29, board 14433): without it, the writer taken over appends on, its commits told
-    /// durable, past what the take recovered.
-    /// TLA+: `specs/fast-wal/mutations/NoFence.cfg`.
-    pub wal_fences: bool,
-    /// cladefs: a fast WAL writer appends only at the offset where it last left its segment,
-    /// halting on a mismatch (`Bucket::append`): without it, a writer that finds its segment
-    /// longer re-reads its length and appends there, past a taker's fence or tombstone.
-    /// TLA+: `specs/fast-wal/mutations/NoOffsetCheck.cfg`.
-    pub wal_offset_checked: bool,
-    /// cladefs: a fast WAL writer begins its next segment only once its `Rolled` record on the
-    /// segment before landed: without it, a taker fences the segment open, ends its walk there,
-    /// and loses what the writer appends to the next.
-    /// TLA+: `specs/fast-wal/mutations/NoRollBeforeNext.cfg`.
-    pub wal_rolls_before_next: bool,
-    /// cladefs: a take walks on past a rolled segment, a `Rolled` record's or a rolled tombstone's,
-    /// to the next: without it, it ends its walk at a rolled segment and loses the next's commits.
-    /// TLA+: `specs/fast-wal/mutations/NoFenceFollowsRoll.cfg`.
-    pub wal_fence_follows_roll: bool,
-    /// cladefs: a fast WAL writer rolls its segment before the store's limit of appends to an
-    /// object, keeping room for its `Rolled` record and a taker's `Fence`: without it, a take
-    /// finds a segment full, open, that it can fence never.
-    /// TLA+: `specs/fast-wal/mutations/NoRollBeforeLimit.cfg`.
-    pub wal_rolls_before_limit: bool,
-    /// cladefs: a take's swap of a cell's head keeps `head.fast_wal.active` as it was, naming the
-    /// old epoch's fast WAL, until the taker's activation replaces it ([`head::take_from`]):
-    /// without it, the head forgets the fast WAL holding commits told durable, which nobody then
-    /// fences or recovers.
-    /// TLA+: `specs/fast-wal/mutations/ClearWalOnTake.cfg`.
-    pub wal_kept_on_take: bool,
-    /// cladefs: a take names its own fast WAL in the head only in the swap acknowledging what it
-    /// recovered of the old one: without it, a take that stops between the two leaves a head
-    /// naming the new fast WAL, the old one's commits unrecovered and forgotten.
-    /// TLA+: `specs/fast-wal/mutations/ActivateBeforeFlush.cfg`.
-    pub wal_activates_after_flush: bool,
-    /// cladefs: a fast WAL writer appends a batch referring to large extents only once their
-    /// uploads to the cold bucket landed: without it, a take recovers a commit whose extents are
-    /// in no bucket.
-    /// TLA+: `specs/fast-wal/mutations/WalBeforeLarge.cfg`.
-    pub wal_after_large: bool,
-    /// cladefs: a fast WAL writer reclaims a rolled segment only once the cold bucket's head
-    /// acknowledged every commit in it: without it, a take finds commits told durable in neither.
-    /// TLA+: `specs/fast-wal/mutations/DeleteWalBeforeAck.cfg`.
-    pub wal_reclaims_after_ack: bool,
-    /// cladefs: a sweep of superseded fast WAL segments overwrites each with a tombstone, never
-    /// deleting it while its cell lives: without it, a writer taken over recreates a deleted
-    /// segment by a create landing late, its commits told durable after the take.
-    /// TLA+: `specs/fast-wal/mutations/SweepDeletesFence.cfg`.
-    pub wal_sweep_tombstones: bool,
-    /// cladefs: a fast WAL writer reclaims a rolled segment by overwriting it with a rolled
-    /// tombstone, never deleting it: without it, a take finds the segment missing, fences it
-    /// empty, and ends its walk before the segments after it.
-    /// TLA+: `specs/fast-wal/mutations/DeleteClearsRolled.cfg`.
-    pub wal_rolled_tombstones: bool,
-    /// cladefs: a fast WAL writer whose fast bucket fails gives up on a batch only once the cold
-    /// bucket's head acknowledged all of it: without it, a batch dropped leaves a gap, which the
-    /// next batch's durability covers.
-    /// TLA+: `specs/fast-wal/mutations/WalSkipsUnacked.cfg`.
-    pub wal_contiguous: bool,
-    /// cladefs: a host-shared fast WAL driver reclaims a rolled segment only once EVERY cell that
-    /// appended to it has cold-acknowledged (or moved off the stream): without it, reclaiming after
-    /// one cell acks wipes another cell's unacknowledged commits (board 16171).
-    /// TLA+: `specs/shared-fast-wal/mutations/ReclaimOnSingleCellAck.cfg`.
-    pub wal_shared_reclaim_all_cells: bool,
-    /// cladefs: after a host-shared fast WAL stream is fenced, surviving cells on that host degrade
-    /// to cold upload until their cold heads cover their old-stream commits and re-activate on the
-    /// new stream: without it, a surviving cell appends to the new stream while its cold head still
-    /// names the old stream, losing commits on takeover (board 16171).
-    /// TLA+: `specs/shared-fast-wal/mutations/NoDegradeOnFence.cfg`.
-    pub wal_shared_degrade_on_fence: bool,
     /// cladefs: the segments an acknowledgement names are fixed before its GET of the record is
     /// sent ([`writer::Writer::acknowledge`], doc-33): without it, a segment landing between the
     /// GET and its answer, after a take froze the cell, is told uploaded, and lost.
@@ -880,12 +803,10 @@ pub struct Rules {
     /// TLA+: `specs/bucket/mutations/NoRecordBeforeUpload.cfg`.
     pub record_before_upload: bool,
     /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
-    /// past the newest state's (doc-33, `statesTrusted` for the zonal sweep and the cold GC): a
-    /// superseded taker's state, landed, may be the newest then, naming its own WAL and extents it
-    /// copied, which the live take never adopts (`local_cell::fast_wal::sweep_superseded`). The
-    /// collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents of
-    /// their own by this rule alone where that one is off (FastWal.tla's `GcCold`).
-    /// TLA+: `specs/fast-wal/mutations/NoTrustedCleanup.cfg`.
+    /// past the newest state's (doc-33, `statesTrusted` for cold GC): a superseded taker's state,
+    /// landed, may be the newest then, naming extents it copied, which the live take never adopts.
+    /// The collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents
+    /// of their own by this rule alone where that one is off.
     pub trusted_cleanup: bool,
     /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
     /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
@@ -925,21 +846,6 @@ impl Rules {
         versions_kept: true,
         versions_carried: true,
         versions_acked: true,
-        protect_wal_epoch: true,
-        wal_fences: true,
-        wal_offset_checked: true,
-        wal_rolls_before_next: true,
-        wal_fence_follows_roll: true,
-        wal_rolls_before_limit: true,
-        wal_kept_on_take: true,
-        wal_activates_after_flush: true,
-        wal_after_large: true,
-        wal_reclaims_after_ack: true,
-        wal_sweep_tombstones: true,
-        wal_rolled_tombstones: true,
-        wal_contiguous: true,
-        wal_shared_reclaim_all_cells: true,
-        wal_shared_degrade_on_fence: true,
         prefix_before_get: true,
         states_trusted: true,
         collector_reread: true,
@@ -980,21 +886,6 @@ impl Rules {
             "versions_kept" => rules.versions_kept = false,
             "versions_carried" => rules.versions_carried = false,
             "versions_acked" => rules.versions_acked = false,
-            "protect_wal_epoch" => rules.protect_wal_epoch = false,
-            "wal_fences" => rules.wal_fences = false,
-            "wal_offset_checked" => rules.wal_offset_checked = false,
-            "wal_rolls_before_next" => rules.wal_rolls_before_next = false,
-            "wal_fence_follows_roll" => rules.wal_fence_follows_roll = false,
-            "wal_rolls_before_limit" => rules.wal_rolls_before_limit = false,
-            "wal_kept_on_take" => rules.wal_kept_on_take = false,
-            "wal_activates_after_flush" => rules.wal_activates_after_flush = false,
-            "wal_after_large" => rules.wal_after_large = false,
-            "wal_reclaims_after_ack" => rules.wal_reclaims_after_ack = false,
-            "wal_sweep_tombstones" => rules.wal_sweep_tombstones = false,
-            "wal_rolled_tombstones" => rules.wal_rolled_tombstones = false,
-            "wal_contiguous" => rules.wal_contiguous = false,
-            "wal_shared_reclaim_all_cells" => rules.wal_shared_reclaim_all_cells = false,
-            "wal_shared_degrade_on_fence" => rules.wal_shared_degrade_on_fence = false,
             "prefix_before_get" => rules.prefix_before_get = false,
             "states_trusted" => rules.states_trusted = false,
             "collector_reread" => rules.collector_reread = false,

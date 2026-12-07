@@ -7,6 +7,8 @@ updated_date: '2026-12-06 00:00'
 ---
 # Cloud Storage over gRPC: every gs:// request, zonal buckets, and the simulation
 
+> **Note (2026-12-06, board 16674):** Appendable object-storage Fast WAL (`Appends::Gcs`, doc-29) was removed. Native GCS-over-gRPC support for regional and zonal cold buckets (`bucket_cell::gcs`, `gcs::Layout`, `.cladefs-staging/` + `MoveObject`, and the madsim GCS simulation) remains intact.
+
 Design, 2026-12-06 (board 16527). The user: GCS must be supported for everything, over gRPC, fully
 integrated with the madsim world. The facts it rests on, with their sources and what no source
 settles, are in `docs/research/gcs-grpc.md`.

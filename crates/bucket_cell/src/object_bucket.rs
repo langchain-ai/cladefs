@@ -77,16 +77,6 @@ pub struct ObjectBucket {
     rewrites: Rewrites,
     /// cladefs: its backend's clock, as it dates objects ([`Bucket::now`], board 8467).
     clock: Clock,
-    /// cladefs: how it appends bytes at an exact write offset ([`Bucket::append`], doc-29), and
-    /// whether [`ObjectBucket::probed_append`] already verified offset enforcement.
-    appends: Appends,
-    appends_honoured: std::sync::atomic::AtomicBool,
-    /// cladefs: the most appends an object of an in-process store takes, as S3 Express's MaxParts
-    /// has it ([`ObjectBucket::with_max_parts`], board 14565): none unless set, a store of the
-    /// process's own (memory, as a simulation's) having no limit of its own.
-    max_parts: Option<u32>,
-    /// How many appends each key has taken, counted only under `max_parts`.
-    parts: std::sync::Mutex<std::collections::HashMap<Path, u32>>,
     /// cladefs: active storage-version ratchet shared with the owning host (doc-28).
     ratchet: Arc<formats::Ratchet>,
     /// cladefs: whether it lists as S3 Express One Zone's and GCS Rapid's directory buckets do
@@ -98,33 +88,6 @@ pub struct ObjectBucket {
     /// `.origin` markers on formatted buckets whose `(number, id)` identity matches (review 595
     /// #3761).
     legacy_origin_endpoint: String,
-}
-
-/// cladefs: how a bucket performs offset-checked appends ([`Bucket::append`], doc-29).
-#[derive(Clone, Debug)]
-pub(crate) enum Appends {
-    /// S3 Express One Zone (or S3-compatible server supporting `x-amz-write-offset-bytes`):
-    /// unsigned endpoints inject the header through [`crate::client::appending`]; signed endpoints
-    /// sign the PUT directly via [`object_store::aws::AwsAuthorizer`] using service `s3express`
-    /// for directory buckets (`*--x-s3`) and `s3` otherwise.
-    HttpS3 {
-        objects: Arc<dyn ObjectStore>,
-        s3: Arc<object_store::aws::AmazonS3>,
-        client: reqwest::Client,
-        region: String,
-        s3_express: bool,
-        skip_signature: bool,
-    },
-    /// Local file bucket, under the directory flock ([`crate::local::Local::append`]).
-    Local(crate::local::Local),
-    /// In-memory store in this process, serialized by `lock`.
-    InProcess(Arc<tokio::sync::Mutex<()>>),
-    /// cladefs: a zonal bucket of Cloud Storage (Rapid Storage), over gRPC: appendable objects'
-    /// `BidiWriteObject` at the object's length (doc-34, [`crate::gcs::Gcs::append`]); degraded
-    /// as the environment says, if it says ([`crate::faults::admit`]).
-    Gcs { gcs: Arc<crate::gcs::Gcs>, faults: Option<Arc<crate::faults::Faults>> },
-    /// Backend cannot perform offset-checked appends (with an explicit reason).
-    Refused(&'static str),
 }
 
 /// cladefs: how long after GCS takes a write of an object it takes another: about one a second,
@@ -183,14 +146,45 @@ struct Rewrites {
     written: std::sync::Mutex<Written>,
 }
 
-/// cladefs: when a bucket's last write of each key was answered, of those within
-/// [`Rewrites::every`] of their last pruning, at least.
+/// cladefs: per-key serialization and next-allowed write instant, of those within
+/// [`Rewrites::every`] of their last write or with a write still in flight (board 16699).
 #[derive(Debug, Default)]
 struct Written {
-    at: std::collections::HashMap<Path, tokio::time::Instant>,
+    at: std::collections::HashMap<Path, Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>>,
     /// How many it may hold before those past [`Rewrites::every`] are pruned: twice as many as it
     /// kept the last time, so that pruning costs each write a constant share.
     prune_at: usize,
+}
+
+/// Holds a key's rewrite turn across a single PUT when [`Rewrites::every`] is non-zero
+/// (board 16699): concurrent writes of the same key serialize one [`Rewrites::every`] apart
+/// instead of waking together and tripping GCS's 429 rate limit.
+struct RewriteSlot {
+    guard: tokio::sync::OwnedMutexGuard<Option<tokio::time::Instant>>,
+    every: std::time::Duration,
+    armed: bool,
+}
+
+impl RewriteSlot {
+    /// Marks that the backend write has been dispatched; if the future is dropped before
+    /// [`Self::wrote`], `Drop` still paces the next write from cancellation time.
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// Records that the backend write was answered now and releases the key's turn.
+    fn wrote(mut self) {
+        *self.guard = Some(tokio::time::Instant::now() + self.every);
+        self.armed = false;
+    }
+}
+
+impl Drop for RewriteSlot {
+    fn drop(&mut self) {
+        if self.armed {
+            *self.guard = Some(tokio::time::Instant::now() + self.every);
+        }
+    }
 }
 
 impl Rewrites {
@@ -202,32 +196,59 @@ impl Rewrites {
     }
 
     /// Waits until the backend takes another write of `path`: [`Rewrites::every`] after its last
-    /// was answered. What it waited is charged to the RPC in flight, if any
-    /// ([`crate::waits`], board 16307).
+    /// was answered, without reserving a write slot. What it waited is charged to the RPC in
+    /// flight, if any ([`crate::waits`], board 16307).
     async fn wait(&self, path: &Path) {
         if self.every.is_zero() {
             return;
         }
         let began = tokio::time::Instant::now();
-        let last = self.written().at.get(path).copied();
-        if let Some(last) = last {
-            tokio::time::sleep_until(last + self.every).await;
+        let lock = self.written().at.get(path).cloned();
+        if let Some(lock) = lock {
+            let ready = *lock.lock().await;
+            if let Some(ready) = ready {
+                tokio::time::sleep_until(ready).await;
+            }
         }
         crate::waits::rewritable(began.elapsed());
     }
 
-    /// A write of `path` was answered, now.
-    fn wrote(&self, path: &Path) {
+    /// Waits for `path`'s turn and holds it until the caller's write finishes (board 16699).
+    /// Returns `None` when [`Rewrites::every`] is zero so backends without per-key rate limits
+    /// pay no locking or allocation and keep concurrent writes parallel.
+    async fn acquire(&self, path: &Path) -> Option<RewriteSlot> {
         if self.every.is_zero() {
-            return;
+            return None;
         }
-        let now = tokio::time::Instant::now();
-        let mut written = self.written();
-        if written.at.len() >= written.prune_at.max(Self::PRUNE_AT) {
-            written.at.retain(|_, at| now.duration_since(*at) < self.every);
-            written.prune_at = 2 * written.at.len();
+        let began = tokio::time::Instant::now();
+        let lock = {
+            let now = tokio::time::Instant::now();
+            let mut written = self.written();
+            if written.at.len() >= written.prune_at.max(Self::PRUNE_AT) {
+                written.at.retain(|_, entry| {
+                    if Arc::strong_count(entry) > 1 {
+                        return true;
+                    }
+                    match entry.try_lock() {
+                        Ok(ready) => ready.is_some_and(|ready| ready > now),
+                        // Contended entry has a live waiter/writer; keep it in the map.
+                        Err(_) => true,
+                    }
+                });
+                written.prune_at = 2 * written.at.len();
+            }
+            written
+                .at
+                .entry(path.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
+                .clone()
+        };
+        let guard = lock.lock_owned().await;
+        if let Some(ready) = *guard {
+            tokio::time::sleep_until(ready).await;
         }
-        written.at.insert(path.clone(), now);
+        crate::waits::rewritable(began.elapsed());
+        Some(RewriteSlot { guard, every: self.every, armed: false })
     }
 }
 
@@ -251,12 +272,10 @@ pub enum Request {
     /// (S3's DeleteObjects, of up to 1,000; Azure's, of 256 each), one an object behind it
     /// where it does not (GCS, files, memory), which `object_store` does not say.
     DeleteBatch,
-    /// cladefs: an offset-checked append to a fast WAL object (doc-29).
-    Append,
 }
 
 impl Request {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Get,
         Self::GetRange,
         Self::Head,
@@ -267,7 +286,6 @@ impl Request {
         Self::Delete,
         Self::ListDelimited,
         Self::DeleteBatch,
-        Self::Append,
     ];
 
     /// cladefs: the name of its span ([`crate::trace`], TASK-258).
@@ -283,17 +301,15 @@ impl Request {
             Self::Delete => "bucket.delete",
             Self::ListDelimited => "bucket.list_delimited",
             Self::DeleteBatch => "bucket.delete_batch",
-            Self::Append => "bucket.append",
         }
     }
 
     /// cladefs: whether its writes take turns once one failed ([`Turns`], TASK-382): all but an
     /// update, of a key of its own, a cell's head, which says nothing of the backend by failing as
     /// GCS refuses a write of a key within about a second of the last, while it takes others'; it
-    /// backs off alone, as its retries do (TASK-690); and fast WAL appends, which handle
-    /// degradation directly (doc-29).
+    /// backs off alone, as its retries do (TASK-690).
     fn takes_turns(self) -> bool {
-        !matches!(self, Self::Update | Self::Append)
+        !matches!(self, Self::Update)
     }
 
     /// Its name in [`Stats::line`].
@@ -309,7 +325,6 @@ impl Request {
             Self::Delete => "delete",
             Self::ListDelimited => "list-delimited",
             Self::DeleteBatch => "delete-batch",
-            Self::Append => "append",
         }
     }
 }
@@ -321,22 +336,18 @@ pub enum Upload {
     /// Extents stored on their own.
     Extents,
     Checkpoints,
-    /// Fast WAL segments (doc-29).
-    Wal,
     /// Cells' records and heads, and whatever else.
     Other,
 }
 
 impl Upload {
-    pub const ALL: [Self; 5] =
-        [Self::Segments, Self::Extents, Self::Checkpoints, Self::Wal, Self::Other];
+    pub const ALL: [Self; 4] = [Self::Segments, Self::Extents, Self::Checkpoints, Self::Other];
 
     fn of(key: &str) -> Self {
         match layout::kind(key) {
             Kind::Segment { .. } => Self::Segments,
             Kind::Extent { .. } => Self::Extents,
             Kind::Checkpoint { .. } => Self::Checkpoints,
-            Kind::Wal { .. } | Kind::SharedWal { .. } => Self::Wal,
             _ => Self::Other,
         }
     }
@@ -347,7 +358,6 @@ impl Upload {
             Self::Segments => "segments",
             Self::Extents => "extents",
             Self::Checkpoints => "checkpoints",
-            Self::Wal => "wal",
             Self::Other => "other",
         }
     }
@@ -752,7 +762,6 @@ impl ObjectBucket {
         let (counts, honoured, decoded) = Default::default();
         let objectids = crate::objectid::Allocator::new();
         let rewrites = Default::default();
-        let appends = Appends::InProcess(Arc::new(tokio::sync::Mutex::new(())));
         Self {
             backend,
             no_retry: None,
@@ -765,10 +774,6 @@ impl ObjectBucket {
             objectids,
             rewrites,
             clock: Clock::Host,
-            appends,
-            appends_honoured: std::sync::atomic::AtomicBool::new(false),
-            max_parts: None,
-            parts: Default::default(),
             ratchet: Arc::new(default_ratchet()),
             directory: false,
             origin_endpoint: String::new(),
@@ -802,7 +807,6 @@ impl ObjectBucket {
             prefix,
             rewrite_every,
             clock,
-            appends,
             origin_endpoint,
             legacy_origin_endpoint,
         } = reached;
@@ -812,7 +816,7 @@ impl ObjectBucket {
             Arc::new(test_hooks::HookedObjectStore::new(store, &bucket.prefix))
                 as Arc<dyn ObjectStore>
         });
-        Self { no_retry, clock, appends, origin_endpoint, legacy_origin_endpoint, ..bucket }
+        Self { no_retry, clock, origin_endpoint, legacy_origin_endpoint, ..bucket }
     }
 
     /// cladefs: the same bucket, each write of a key at least `every` after the last of it was
@@ -852,14 +856,6 @@ impl ObjectBucket {
             listed.sort_by_key(|meta| scrambled(&meta.key));
         }
         listed
-    }
-
-    /// cladefs: it, its in-process appends refused past `parts` to an object, as S3 Express refuses
-    /// a part past its MaxParts (board 14565): a simulation's fast WAL bucket, whose writers must
-    /// roll their segments before it, keeping room for a `Rolled` record and a taker's `Fence`.
-    pub fn with_max_parts(mut self, parts: u32) -> Self {
-        self.max_parts = Some(parts);
-        self
     }
 
     /// cladefs: wraps this bucket in an unrouted [`RoutedBucket`].
@@ -908,17 +904,6 @@ impl ObjectBucket {
         if !self.honoured.load(Ordering::Acquire) {
             probe(self, nonce).await?;
             self.honoured.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// cladefs: verifies that this bucket honours offset-checked appends
-    /// ([`crate::bucket::probe_append`], doc-29), once per bucket instance. Fails hard if the
-    /// backend rejects appends or ignores write offsets.
-    pub async fn probed_append(&self, nonce: u64) -> Result<(), String> {
-        if !self.appends_honoured.load(Ordering::Relaxed) {
-            crate::bucket::probe_append(self, nonce).await?;
-            self.appends_honoured.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1081,8 +1066,6 @@ pub(crate) struct Reached {
     /// cladefs: its clock, as it dates objects (board 8467): the host's, of files and memory; of a
     /// cloud's, as its responses date them.
     pub clock: Clock,
-    /// cladefs: how it performs offset-checked appends (doc-29).
-    pub appends: Appends,
     /// Effective resolved cloud destination bound into CAS `.origin` markers (board 16098).
     pub origin_endpoint: String,
     /// Pre-board-16098 legacy endpoint string for formatted-bucket `.origin` upgrades (review 595
@@ -1472,12 +1455,11 @@ pub(crate) fn reach<V: AsRef<str>>(
     client: &Client,
 ) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-    let (backend, no_retry, pages, path, clock, appends, origin_endpoint, legacy_origin_endpoint): (
+    let (backend, no_retry, pages, path, clock, origin_endpoint, legacy_origin_endpoint): (
         Arc<dyn ObjectStore>,
         Option<Arc<dyn ObjectStore>>,
         _,
         Path,
-        _,
         _,
         String,
         String,
@@ -1487,55 +1469,30 @@ pub(crate) fn reach<V: AsRef<str>>(
             let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
             let local =
                 crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
-            let appends = Appends::Local(local.clone());
             let (backend, pages) = {
                 let local = Arc::new(local);
                 (local.clone() as Arc<dyn ObjectStore>, Some(local as Arc<dyn PaginatedListStore>))
             };
-            (
-                backend,
-                None,
-                pages,
-                Path::default(),
-                Clock::Host,
-                appends,
-                String::new(),
-                String::new(),
-            )
+            (backend, None, pages, Path::default(), Clock::Host, String::new(), String::new())
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
     let mut rewrite_every = rewrite_every_of(provider_of(url.as_str())?)?;
-    // cladefs: degraded as the environment says, its pages too (board 5740), and its appends over
-    // HTTP; a file bucket's, under its lock, not.
-    let (objects, no_retry, pages, appends): (
-        Arc<dyn ObjectStore>,
-        Option<Arc<dyn ObjectStore>>,
-        _,
-        _,
-    ) = match crate::faults::Faults::from_env()? {
-        Some(faults) => {
-            rewrite_every = rewrite_every.max(faults.now().rewrite_every);
-            let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
-                Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
-            });
-            let no_retry = no_retry.map(|store| -> Arc<dyn ObjectStore> {
-                Arc::new(crate::faults::Faulty::new(store, faults.clone()))
-            });
-            let appends = match appends {
-                Appends::HttpS3 { objects, s3, client, region, s3_express, skip_signature } => {
-                    let objects = Arc::new(crate::faults::Faulty::new(objects, faults.clone()));
-                    Appends::HttpS3 { objects, s3, client, region, s3_express, skip_signature }
-                }
-                Appends::Gcs { gcs, faults: _ } => {
-                    Appends::Gcs { gcs, faults: Some(faults.clone()) }
-                }
-                appends => appends,
-            };
-            (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages, appends)
-        }
-        None => (backend, no_retry, pages, appends),
-    };
+    // cladefs: degraded as the environment says, its pages too (board 5740).
+    let (objects, no_retry, pages): (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, _) =
+        match crate::faults::Faults::from_env()? {
+            Some(faults) => {
+                rewrite_every = rewrite_every.max(faults.now().rewrite_every);
+                let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
+                    Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
+                });
+                let no_retry = no_retry.map(|store| -> Arc<dyn ObjectStore> {
+                    Arc::new(crate::faults::Faulty::new(store, faults.clone()))
+                });
+                (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages)
+            }
+            None => (backend, no_retry, pages),
+        };
     let prefix = path.to_string();
     Ok(Reached {
         objects,
@@ -1544,28 +1501,19 @@ pub(crate) fn reach<V: AsRef<str>>(
         prefix,
         rewrite_every,
         clock,
-        appends,
         origin_endpoint,
         legacy_origin_endpoint,
     })
 }
 
 /// cladefs: what [`cloud`] reaches.
-type Cloud = (
-    Arc<dyn ObjectStore>,
-    Option<Arc<dyn ObjectStore>>,
-    Pages,
-    Path,
-    Clock,
-    Appends,
-    String,
-    String,
-);
+type Cloud =
+    (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, Pages, Path, Clock, String, String);
 
 /// The backend of a URL of a cloud's, or of memory, the same backend as it lists a level of keys a
 /// page a request, if it does, the path it names in it, as `object_store::parse_url_opts` makes
-/// them, but with `client`; its clock: a cloud's, as its responses date them, memory's the
-/// host's; and how it appends (doc-29).
+/// them, but with `client`; and its clock: a cloud's, as its responses date them, memory's the
+/// host's.
 fn cloud<V: AsRef<str>>(
     url: &url::Url,
     options: impl IntoIterator<Item = (String, V)>,
@@ -1573,14 +1521,6 @@ fn cloud<V: AsRef<str>>(
 ) -> object_store::Result<Cloud> {
     use object_store::ObjectStoreScheme as Scheme;
     let options: Vec<(String, V)> = options.into_iter().collect();
-    let skip_signature = options.iter().any(|(key, value)| {
-        (key.eq_ignore_ascii_case("aws_skip_signature")
-            || key.eq_ignore_ascii_case("skip_signature"))
-            && matches!(
-                value.as_ref().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes" | "y"
-            )
-    });
     let (scheme, path) = Scheme::parse(url)?;
     let path = Path::parse(path)?;
     let served = Arc::new(crate::clock::Served::default());
@@ -1626,368 +1566,319 @@ fn cloud<V: AsRef<str>>(
         (built.clone() as Arc<dyn ObjectStore>, Some(built as Arc<dyn PaginatedListStore>))
     }
     let no_retry_cfg = || object_store::RetryConfig { max_retries: 0, ..Default::default() };
-    let (backend, no_retry, pages, clock, appends, origin_endpoint, legacy_origin_endpoint) =
-        match scheme {
-            Scheme::Memory => {
-                // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
-                // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
-                // opening's own.
-                #[cfg(madsim)]
-                let served = crate::clouds::at(url);
-                #[cfg(not(madsim))]
-                let served: Option<(
-                    Arc<dyn ObjectStore>,
-                    Arc<tokio::sync::Mutex<()>>,
-                )> = None;
-                let (memory, appending) = served.unwrap_or_else(|| {
-                    (Arc::new(object_store::memory::InMemory::new()), Arc::default())
-                });
-                let appends = Appends::InProcess(appending);
-                (memory, None, None, Clock::Host, appends, String::new(), String::new())
-            }
-            Scheme::AmazonS3 => {
-                let allow_http = options.iter().any(|(k, v)| {
-                    (k.eq_ignore_ascii_case("aws_allow_http")
-                        || k.eq_ignore_ascii_case("allow_http"))
-                        && matches!(
-                            v.as_ref().to_ascii_lowercase().as_str(),
-                            "1" | "true" | "on" | "yes" | "y"
-                        )
-                });
-                let bucket_name = url.host_str().unwrap_or("");
-                let explicit_express = options.iter().rev().find_map(|(k, v)| {
-                    if k.eq_ignore_ascii_case("aws_s3_express")
-                        || k.eq_ignore_ascii_case("s3_express")
-                    {
-                        Some(matches!(
-                            v.as_ref().to_ascii_lowercase().as_str(),
-                            "1" | "true" | "on" | "yes" | "y"
-                        ))
-                    } else {
-                        None
-                    }
-                });
-                let has_custom_endpoint = options.iter().any(|(k, _)| {
-                    k.eq_ignore_ascii_case("aws_endpoint") || k.eq_ignore_ascii_case("endpoint")
-                });
-                let s3_express =
-                    explicit_express.unwrap_or_else(|| bucket_name.ends_with("--x-s3"));
-                let make_s3_builder =
-                    || -> object_store::Result<object_store::aws::AmazonS3Builder> {
-                        // Over HTTPS, cladefs objects are already AEAD-authenticated and TLS-protected;
-                        // avoid hashing multi-megabyte PUT bodies synchronously with SHA-256 on Tokio
-                        // workers before sending bytes (explicit AWS_UNSIGNED_PAYLOAD=false still
-                        // overrides this).
-                        let mut builder = object_store::aws::AmazonS3Builder::new()
-                            .with_url(url.as_str())
-                            .with_client_options(client.options())
-                            .with_http_connector(crate::client::Connector {
-                                client: *client,
-                                clock: served.clone(),
-                                bucket: bucket()?,
-                            });
-                        if !allow_http {
-                            builder = builder.with_unsigned_payload(true);
-                        }
-                        let mut builder = options.iter().fold(builder, |builder, (key, value)| {
-                            match key.to_ascii_lowercase().parse() {
-                                Ok(key) => builder.with_config(key, value.as_ref()),
-                                // Not one of this backend's: the environment holds every cloud's, each
-                                // builder taking its own.
-                                Err(_) => builder,
-                            }
-                        });
-                        if s3_express && explicit_express.is_none() && !has_custom_endpoint {
-                            builder = builder.with_s3_express(true);
-                        }
-                        Ok(builder)
-                    };
-                let builder = make_s3_builder()?;
-                let region = builder
-                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
-                    .unwrap_or_else(|| "us-east-1".to_owned());
-                let legacy_origin_endpoint = builder
-                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
-                    .unwrap_or_default();
-                let s3_endpoint = builder
-                    .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Endpoint)
-                    .or_else(|| {
-                        builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
-                    });
-                let virtual_hosted = is_truthy_config(
-                    builder
-                        .get_config_value(
-                            &object_store::aws::AmazonS3ConfigKey::VirtualHostedStyleRequest,
-                        )
-                        .as_deref(),
-                );
-                let s3 = Arc::new(builder.build()?);
-                let s3_display = s3.to_string();
-                let resolved_bucket = s3_display
-                    .strip_prefix("AmazonS3(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .unwrap_or(bucket_name);
-                // Match `object_store::aws::AmazonS3Builder::build`'s resolved destination (including
-                // S3 Express AZ zone and verbatim virtual-host endpoints; board 16098, review 595
-                // #3762/#3764, review 605 #3828) so changing endpoint, trailing slash, region, or
-                // virtual-host mode binds CAS `.origin` markers to the exact target store.
-                let origin_endpoint = match (s3_endpoint, s3_express, virtual_hosted) {
-                    (Some(ep), _, true) => ep,
-                    (Some(ep), _, false) => {
-                        format!("{}/{resolved_bucket}", ep.trim_end_matches('/'))
-                    }
-                    (None, true, _) => match parse_s3_express_zone(resolved_bucket) {
-                        Some(zone) => {
-                            format!(
-                                "https://{resolved_bucket}.s3express-{zone}.{region}.amazonaws.com"
-                            )
-                        }
-                        None => {
-                            format!("https://{resolved_bucket}.s3express.{region}.amazonaws.com")
-                        }
-                    },
-                    (None, false, true) => {
-                        format!("https://{resolved_bucket}.s3.{region}.amazonaws.com")
-                    }
-                    (None, false, false) => {
-                        format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
-                    }
-                };
-                let s3_no_retry: Arc<dyn ObjectStore> =
-                    Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
-                let backend: Arc<dyn ObjectStore> = s3.clone();
-                let pages: Pages = Some(s3.clone() as Arc<dyn PaginatedListStore>);
-                let mut client_opts = client.options();
-                for (key, value) in &options {
-                    let lower = key.to_ascii_lowercase();
-                    let trimmed = lower.strip_prefix("aws_").unwrap_or(&lower);
-                    if let Ok(key) = trimmed.parse::<object_store::ClientConfigKey>() {
-                        client_opts = client_opts.with_config(key, value.as_ref());
-                    }
-                }
-                let http_client = crate::client::reqwest_client(&client_opts)?;
-                let appends = Appends::HttpS3 {
-                    objects: backend.clone(),
-                    s3,
-                    client: http_client,
-                    region,
-                    s3_express,
-                    skip_signature,
-                };
-                (
-                    backend,
-                    Some(s3_no_retry),
-                    pages,
-                    Clock::Served(served),
-                    appends,
-                    origin_endpoint,
-                    legacy_origin_endpoint,
-                )
-            }
-            Scheme::GoogleCloudStorage => {
-                let legacy_origin_endpoint = options
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| {
-                        k.eq_ignore_ascii_case("google_endpoint")
-                            || k.eq_ignore_ascii_case("endpoint")
-                    })
-                    .map(|(_, v)| v.as_ref().to_owned())
-                    .unwrap_or_default();
-                let probe = configured!(object_store::gcp::GoogleCloudStorageBuilder);
-                let gcs_base_url =
-                    probe.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl);
-                let service_account_key =
-                    probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccountKey);
-                let service_account_path =
-                    probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccount);
-                // Read any service-account JSON file ONCE and pass the exact immutable snapshot to
-                // the credentials and `origin_endpoint` resolution so a concurrent credential
-                // rotation cannot split them (review 595 #3763).
-                let loaded_sa_json = match (&service_account_key, &service_account_path) {
-                    (None, Some(path)) => {
-                        // Host credential file read outside the simulation, matching
-                        // `object_store::gcp::ServiceAccountCredentials::from_file`.
-                        Some(std::fs::read_to_string(path).map_err(|err| {
-                            object_store::Error::Generic {
-                                store: "cladefs",
-                                source: format!("reading GCS service account {path}: {err}").into(),
-                            }
-                        })?)
-                    }
-                    _ => None,
-                };
-                let make_gcs_builder =
-                    || -> object_store::Result<object_store::gcp::GoogleCloudStorageBuilder> {
-                        let builder = object_store::gcp::GoogleCloudStorageBuilder::new()
-                            .with_url(url.as_str())
-                            .with_client_options(client.options())
-                            .with_http_connector(crate::client::Connector {
-                                client: *client,
-                                clock: served.clone(),
-                                bucket: bucket()?,
-                            });
-                        let mut builder = options.iter().fold(builder, |builder, (key, value)| {
-                            match key
-                                .to_ascii_lowercase()
-                                .parse::<object_store::gcp::GoogleConfigKey>()
-                            {
-                                Ok(object_store::gcp::GoogleConfigKey::ServiceAccount)
-                                    if loaded_sa_json.is_some() =>
-                                {
-                                    builder
-                                }
-                                Ok(key) => builder.with_config(key, value.as_ref()),
-                                // Not one of this backend's: the environment holds every cloud's,
-                                // each builder taking its own.
-                                Err(_) => builder,
-                            }
-                        });
-                        if let Some(raw) = &loaded_sa_json {
-                            builder = builder.with_service_account_key(raw);
-                        }
-                        Ok(builder)
-                    };
-                // The bucket's name: the URL's host, as `object_store`'s client resolved it,
-                // whatever `google_bucket` says, which its build's `parse_url` overrode (review
-                // 784 #4674).
-                let resolved_bucket = bucket()?;
-                // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
-                // precedence verbatim (preserving trailing slashes; board 16098, review 605 #3828):
-                // `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON `gcs_base_url` >
-                // default `https://storage.googleapis.com`.
-                let effective_sa_json =
-                    service_account_key.as_deref().or(loaded_sa_json.as_deref());
-                let base_url = gcs_origin_base_url(gcs_base_url, effective_sa_json)?;
-                let origin_endpoint = format!("{base_url}/{resolved_bucket}");
-                // cladefs: its calls over gRPC (doc-34), to where the JSON API was: the base URL
-                // names the endpoint, as a bucket's `.origin` does (board 16098).
-                let skip_signature = probe
-                    .get_config_value(&object_store::gcp::GoogleConfigKey::SkipSignature)
-                    .is_some_and(|skip| {
-                        matches!(
-                            skip.to_ascii_lowercase().as_str(),
-                            "1" | "true" | "on" | "yes" | "y"
-                        )
-                    });
-                // Its credentials as `object_store`'s client of it finds them, built for them
-                // alone (its own requests, to OAuth and the metadata server, through
-                // `crate::client::Connector`): none unsigned, which builds no client.
-                let credentials = match skip_signature {
-                    true => None,
-                    false => Some(make_gcs_builder()?.build()?.credentials().clone()),
-                };
-                let layout = crate::gcs::layout_option(&options)?;
-                let allow_http = probe
-                    .get_config_value(&object_store::gcp::GoogleConfigKey::Client(
-                        object_store::ClientConfigKey::AllowHttp,
+    let (backend, no_retry, pages, clock, origin_endpoint, legacy_origin_endpoint) = match scheme {
+        Scheme::Memory => {
+            // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
+            // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
+            // opening's own.
+            #[cfg(madsim)]
+            let served = crate::clouds::at(url);
+            #[cfg(not(madsim))]
+            let served: Option<Arc<dyn ObjectStore>> = None;
+            let memory = served.unwrap_or_else(|| Arc::new(object_store::memory::InMemory::new()));
+            (memory, None, None, Clock::Host, String::new(), String::new())
+        }
+        Scheme::AmazonS3 => {
+            let allow_http = options.iter().any(|(k, v)| {
+                (k.eq_ignore_ascii_case("aws_allow_http") || k.eq_ignore_ascii_case("allow_http"))
+                    && matches!(
+                        v.as_ref().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes" | "y"
+                    )
+            });
+            let bucket_name = url.host_str().unwrap_or("");
+            let explicit_express = options.iter().rev().find_map(|(k, v)| {
+                if k.eq_ignore_ascii_case("aws_s3_express") || k.eq_ignore_ascii_case("s3_express")
+                {
+                    Some(matches!(
+                        v.as_ref().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes" | "y"
                     ))
-                    .is_some_and(|allow| {
-                        matches!(
-                            allow.to_ascii_lowercase().as_str(),
-                            "1" | "true" | "on" | "yes" | "y"
-                        )
-                    });
-                let gcs = Arc::new(crate::gcs::Gcs::new(crate::gcs::Config {
-                    name: resolved_bucket.clone(),
-                    endpoint: base_url.trim_end_matches('/').to_owned(),
-                    credentials,
-                    layout,
-                    allow_http,
-                    client: *client,
-                    clock: served.clone(),
-                })?);
-                let backend: Arc<dyn ObjectStore> = gcs.clone();
-                let pages: Pages = Some(gcs.clone() as Arc<dyn PaginatedListStore>);
-                // It retries nothing itself: its no-retry store is itself.
-                let no_retry = backend.clone();
-                (
-                    backend,
-                    Some(no_retry),
-                    pages,
-                    Clock::Served(served),
-                    Appends::Gcs { gcs, faults: None },
-                    origin_endpoint,
-                    legacy_origin_endpoint,
-                )
-            }
-            Scheme::MicrosoftAzure => {
-                let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
-                let use_emulator = is_truthy_config(
-                    builder
-                        .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)
-                        .as_deref(),
-                );
-                let use_fabric = is_truthy_config(
-                    builder
-                        .get_config_value(&object_store::azure::AzureConfigKey::UseFabricEndpoint)
-                        .as_deref(),
-                );
-                let explicit_endpoint =
-                    builder.get_config_value(&object_store::azure::AzureConfigKey::Endpoint);
-                let legacy_origin_endpoint = explicit_endpoint.clone().unwrap_or_default();
-                let account_cfg =
-                    builder.get_config_value(&object_store::azure::AzureConfigKey::AccountName);
-                let (url_endpoint, url_fabric) = azure_url_overrides(&url);
-                let use_fabric = use_fabric || url_fabric;
-                let effective_endpoint = url_endpoint.or(explicit_endpoint);
-                let azure = builder.build()?;
-                let (account, container) = parse_azure_display(&azure.to_string(), account_cfg);
-                // Match `object_store::azure::MicrosoftAzureBuilder::build`'s resolved destination:
-                // emulator URL + account + container, or URL-derived/explicit endpoint / default
-                // `https://<account>.blob.{core.windows.net|fabric.microsoft.com}` + account +
-                // container (board 16098, review 595 #3762, review 605 #3829).
-                let origin_endpoint = if use_emulator {
-                    let storage_url = match std::env::var("AZURITE_BLOB_STORAGE_URL") {
-                        Ok(v) => v,
-                        Err(std::env::VarError::NotPresent) => "http://127.0.0.1:10000".to_owned(),
-                        Err(err) => {
-                            return Err(object_store::Error::Generic {
-                                store: "cladefs",
-                                source: format!("AZURITE_BLOB_STORAGE_URL: {err}").into(),
-                            });
-                        }
-                    };
-                    let parsed =
-                        url::Url::parse(&storage_url).map_or(storage_url, |u| u.to_string());
-                    format!("emulator:{parsed}|account={account}|container={container}")
                 } else {
-                    let storage_url = match effective_endpoint {
-                        Some(ep) => ep,
-                        None if use_fabric => {
-                            format!("https://{account}.blob.fabric.microsoft.com")
+                    None
+                }
+            });
+            let has_custom_endpoint = options.iter().any(|(k, _)| {
+                k.eq_ignore_ascii_case("aws_endpoint") || k.eq_ignore_ascii_case("endpoint")
+            });
+            let s3_express = explicit_express.unwrap_or_else(|| bucket_name.ends_with("--x-s3"));
+            let make_s3_builder = || -> object_store::Result<object_store::aws::AmazonS3Builder> {
+                // Over HTTPS, cladefs objects are already AEAD-authenticated and TLS-protected;
+                // avoid hashing multi-megabyte PUT bodies synchronously with SHA-256 on Tokio
+                // workers before sending bytes (explicit AWS_UNSIGNED_PAYLOAD=false still
+                // overrides this).
+                let mut builder = object_store::aws::AmazonS3Builder::new()
+                    .with_url(url.as_str())
+                    .with_client_options(client.options())
+                    .with_http_connector(crate::client::Connector {
+                        client: *client,
+                        clock: served.clone(),
+                        bucket: bucket()?,
+                    });
+                if !allow_http {
+                    builder = builder.with_unsigned_payload(true);
+                }
+                let mut builder = options.iter().fold(builder, |builder, (key, value)| {
+                    match key.to_ascii_lowercase().parse() {
+                        Ok(key) => builder.with_config(key, value.as_ref()),
+                        // Not one of this backend's: the environment holds every cloud's, each
+                        // builder taking its own.
+                        Err(_) => builder,
+                    }
+                });
+                if s3_express && explicit_express.is_none() && !has_custom_endpoint {
+                    builder = builder.with_s3_express(true);
+                }
+                Ok(builder)
+            };
+            let builder = make_s3_builder()?;
+            let region = builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
+                .unwrap_or_else(|| "us-east-1".to_owned());
+            let legacy_origin_endpoint = builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
+                .unwrap_or_default();
+            let s3_endpoint = builder
+                .get_config_value(&object_store::aws::AmazonS3ConfigKey::S3Endpoint)
+                .or_else(|| {
+                    builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Endpoint)
+                });
+            let virtual_hosted = is_truthy_config(
+                builder
+                    .get_config_value(
+                        &object_store::aws::AmazonS3ConfigKey::VirtualHostedStyleRequest,
+                    )
+                    .as_deref(),
+            );
+            let s3 = Arc::new(builder.build()?);
+            let s3_display = s3.to_string();
+            let resolved_bucket = s3_display
+                .strip_prefix("AmazonS3(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(bucket_name);
+            // Match `object_store::aws::AmazonS3Builder::build`'s resolved destination (including
+            // S3 Express AZ zone and verbatim virtual-host endpoints; board 16098, review 595
+            // #3762/#3764, review 605 #3828) so changing endpoint, trailing slash, region, or
+            // virtual-host mode binds CAS `.origin` markers to the exact target store.
+            let origin_endpoint = match (s3_endpoint, s3_express, virtual_hosted) {
+                (Some(ep), _, true) => ep,
+                (Some(ep), _, false) => {
+                    format!("{}/{resolved_bucket}", ep.trim_end_matches('/'))
+                }
+                (None, true, _) => match parse_s3_express_zone(resolved_bucket) {
+                    Some(zone) => {
+                        format!("https://{resolved_bucket}.s3express-{zone}.{region}.amazonaws.com")
+                    }
+                    None => {
+                        format!("https://{resolved_bucket}.s3express.{region}.amazonaws.com")
+                    }
+                },
+                (None, false, true) => {
+                    format!("https://{resolved_bucket}.s3.{region}.amazonaws.com")
+                }
+                (None, false, false) => {
+                    format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
+                }
+            };
+            let s3_no_retry: Arc<dyn ObjectStore> =
+                Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
+            let backend: Arc<dyn ObjectStore> = s3.clone();
+            let pages: Pages = Some(s3 as Arc<dyn PaginatedListStore>);
+            (
+                backend,
+                Some(s3_no_retry),
+                pages,
+                Clock::Served(served),
+                origin_endpoint,
+                legacy_origin_endpoint,
+            )
+        }
+        Scheme::GoogleCloudStorage => {
+            let legacy_origin_endpoint = options
+                .iter()
+                .rev()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("google_endpoint") || k.eq_ignore_ascii_case("endpoint")
+                })
+                .map(|(_, v)| v.as_ref().to_owned())
+                .unwrap_or_default();
+            let probe = configured!(object_store::gcp::GoogleCloudStorageBuilder);
+            let gcs_base_url = probe.get_config_value(&object_store::gcp::GoogleConfigKey::BaseUrl);
+            let service_account_key =
+                probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccountKey);
+            let service_account_path =
+                probe.get_config_value(&object_store::gcp::GoogleConfigKey::ServiceAccount);
+            // Read any service-account JSON file ONCE and pass the exact immutable snapshot to
+            // the credentials and `origin_endpoint` resolution so a concurrent credential
+            // rotation cannot split them (review 595 #3763).
+            let loaded_sa_json = match (&service_account_key, &service_account_path) {
+                (None, Some(path)) => {
+                    // Host credential file read outside the simulation, matching
+                    // `object_store::gcp::ServiceAccountCredentials::from_file`.
+                    Some(std::fs::read_to_string(path).map_err(|err| {
+                        object_store::Error::Generic {
+                            store: "cladefs",
+                            source: format!("reading GCS service account {path}: {err}").into(),
                         }
-                        None => format!("https://{account}.blob.core.windows.net"),
-                    };
-                    let parsed =
-                        url::Url::parse(&storage_url).map_or(storage_url, |u| u.to_string());
-                    format!("{parsed}|account={account}|container={container}")
+                    })?)
+                }
+                _ => None,
+            };
+            let make_gcs_builder =
+                || -> object_store::Result<object_store::gcp::GoogleCloudStorageBuilder> {
+                    let builder = object_store::gcp::GoogleCloudStorageBuilder::new()
+                        .with_url(url.as_str())
+                        .with_client_options(client.options())
+                        .with_http_connector(crate::client::Connector {
+                            client: *client,
+                            clock: served.clone(),
+                            bucket: bucket()?,
+                        });
+                    let mut builder = options.iter().fold(builder, |builder, (key, value)| {
+                        match key.to_ascii_lowercase().parse::<object_store::gcp::GoogleConfigKey>()
+                        {
+                            Ok(object_store::gcp::GoogleConfigKey::ServiceAccount)
+                                if loaded_sa_json.is_some() =>
+                            {
+                                builder
+                            }
+                            Ok(key) => builder.with_config(key, value.as_ref()),
+                            // Not one of this backend's: the environment holds every cloud's,
+                            // each builder taking its own.
+                            Err(_) => builder,
+                        }
+                    });
+                    if let Some(raw) = &loaded_sa_json {
+                        builder = builder.with_service_account_key(raw);
+                    }
+                    Ok(builder)
                 };
-                let (backend, pages) = paged(azure);
-                let no_retry: Arc<dyn ObjectStore> = Arc::new(
-                    configured!(object_store::azure::MicrosoftAzureBuilder)
-                        .with_retry(no_retry_cfg())
-                        .build()?,
-                );
-                let appends = Appends::Refused(
-                    "Azure Blob Storage does not support cladefs fast WAL appends",
-                );
-                (
-                    backend,
-                    Some(no_retry),
-                    pages,
-                    Clock::Served(served),
-                    appends,
-                    origin_endpoint,
-                    legacy_origin_endpoint,
-                )
-            }
-            other => {
-                let source = format!("no buckets of {other:?}").into();
-                return Err(object_store::Error::Generic { store: "cladefs", source });
-            }
-        };
-    Ok((backend, no_retry, pages, path, clock, appends, origin_endpoint, legacy_origin_endpoint))
+            // The bucket's name: the URL's host, as `object_store`'s client resolved it,
+            // whatever `google_bucket` says, which its build's `parse_url` overrode (review
+            // 784 #4674).
+            let resolved_bucket = bucket()?;
+            // Match `object_store::gcp::GoogleCloudStorageBuilder::build`'s effective base URL
+            // precedence verbatim (preserving trailing slashes; board 16098, review 605 #3828):
+            // `BaseUrl` (`google_base_url`/`base_url`) > service-account JSON `gcs_base_url` >
+            // default `https://storage.googleapis.com`.
+            let effective_sa_json = service_account_key.as_deref().or(loaded_sa_json.as_deref());
+            let base_url = gcs_origin_base_url(gcs_base_url, effective_sa_json)?;
+            let origin_endpoint = format!("{base_url}/{resolved_bucket}");
+            // cladefs: its calls over gRPC (doc-34), to where the JSON API was: the base URL
+            // names the endpoint, as a bucket's `.origin` does (board 16098).
+            let skip_signature = probe
+                .get_config_value(&object_store::gcp::GoogleConfigKey::SkipSignature)
+                .is_some_and(|skip| {
+                    matches!(skip.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "y")
+                });
+            // Its credentials as `object_store`'s client of it finds them, built for them
+            // alone (its own requests, to OAuth and the metadata server, through
+            // `crate::client::Connector`): none unsigned, which builds no client.
+            let credentials = match skip_signature {
+                true => None,
+                false => Some(make_gcs_builder()?.build()?.credentials().clone()),
+            };
+            let layout = crate::gcs::layout_option(&options)?;
+            let allow_http = probe
+                .get_config_value(&object_store::gcp::GoogleConfigKey::Client(
+                    object_store::ClientConfigKey::AllowHttp,
+                ))
+                .is_some_and(|allow| {
+                    matches!(allow.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes" | "y")
+                });
+            let gcs = Arc::new(crate::gcs::Gcs::new(crate::gcs::Config {
+                name: resolved_bucket.clone(),
+                endpoint: base_url.trim_end_matches('/').to_owned(),
+                credentials,
+                layout,
+                allow_http,
+                client: *client,
+                clock: served.clone(),
+            })?);
+            let backend: Arc<dyn ObjectStore> = gcs.clone();
+            let pages: Pages = Some(gcs as Arc<dyn PaginatedListStore>);
+            // It retries nothing itself: its no-retry store is itself.
+            let no_retry = backend.clone();
+            (
+                backend,
+                Some(no_retry),
+                pages,
+                Clock::Served(served),
+                origin_endpoint,
+                legacy_origin_endpoint,
+            )
+        }
+        Scheme::MicrosoftAzure => {
+            let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
+            let use_emulator = is_truthy_config(
+                builder
+                    .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)
+                    .as_deref(),
+            );
+            let use_fabric = is_truthy_config(
+                builder
+                    .get_config_value(&object_store::azure::AzureConfigKey::UseFabricEndpoint)
+                    .as_deref(),
+            );
+            let explicit_endpoint =
+                builder.get_config_value(&object_store::azure::AzureConfigKey::Endpoint);
+            let legacy_origin_endpoint = explicit_endpoint.clone().unwrap_or_default();
+            let account_cfg =
+                builder.get_config_value(&object_store::azure::AzureConfigKey::AccountName);
+            let (url_endpoint, url_fabric) = azure_url_overrides(&url);
+            let use_fabric = use_fabric || url_fabric;
+            let effective_endpoint = url_endpoint.or(explicit_endpoint);
+            let azure = builder.build()?;
+            let (account, container) = parse_azure_display(&azure.to_string(), account_cfg);
+            // Match `object_store::azure::MicrosoftAzureBuilder::build`'s resolved destination:
+            // emulator URL + account + container, or URL-derived/explicit endpoint / default
+            // `https://<account>.blob.{core.windows.net|fabric.microsoft.com}` + account +
+            // container (board 16098, review 595 #3762, review 605 #3829).
+            let origin_endpoint = if use_emulator {
+                let storage_url = match std::env::var("AZURITE_BLOB_STORAGE_URL") {
+                    Ok(v) => v,
+                    Err(std::env::VarError::NotPresent) => "http://127.0.0.1:10000".to_owned(),
+                    Err(err) => {
+                        return Err(object_store::Error::Generic {
+                            store: "cladefs",
+                            source: format!("AZURITE_BLOB_STORAGE_URL: {err}").into(),
+                        });
+                    }
+                };
+                let parsed = url::Url::parse(&storage_url).map_or(storage_url, |u| u.to_string());
+                format!("emulator:{parsed}|account={account}|container={container}")
+            } else {
+                let storage_url = match effective_endpoint {
+                    Some(ep) => ep,
+                    None if use_fabric => {
+                        format!("https://{account}.blob.fabric.microsoft.com")
+                    }
+                    None => format!("https://{account}.blob.core.windows.net"),
+                };
+                let parsed = url::Url::parse(&storage_url).map_or(storage_url, |u| u.to_string());
+                format!("{parsed}|account={account}|container={container}")
+            };
+            let (backend, pages) = paged(azure);
+            let no_retry: Arc<dyn ObjectStore> = Arc::new(
+                configured!(object_store::azure::MicrosoftAzureBuilder)
+                    .with_retry(no_retry_cfg())
+                    .build()?,
+            );
+            (
+                backend,
+                Some(no_retry),
+                pages,
+                Clock::Served(served),
+                origin_endpoint,
+                legacy_origin_endpoint,
+            )
+        }
+        other => {
+            let source = format!("no buckets of {other:?}").into();
+            return Err(object_store::Error::Generic { store: "cladefs", source });
+        }
+    };
+    Ok((backend, no_retry, pages, path, clock, origin_endpoint, legacy_origin_endpoint))
 }
 
 /// Matches `object_store::config::Parse for bool` (case-insensitive `1`, `true`, `on`, `yes`, `y`)
@@ -2593,8 +2484,9 @@ impl ObjectBucket {
             {
                 zombie_hold().await;
             }
-            // cladefs: as long after its last write of the key as the backend needs (TASK-690).
-            self.rewrites.wait(&path).await;
+            // cladefs: as long after its last write of the key as the backend needs, serialized
+            // per key so concurrent writes don't wake together into a 429 (TASK-690, board 16699).
+            let mut slot = self.rewrites.acquire(&path).await;
             // cladefs: its turn, once a write of its kind failed (TASK-382).
             let _turn = match request.takes_turns() {
                 true => self.counts.turns[request as usize].turn().await,
@@ -2603,8 +2495,13 @@ impl ObjectBucket {
             let timed = self.counts.request(request, Some(&path));
             let len = bytes.len() as u64;
             let options = PutOptions { mode, ..PutOptions::default() };
+            if let Some(slot) = slot.as_mut() {
+                slot.arm();
+            }
             let result = backend.put_opts(&path, PutPayload::from(bytes), options).await;
-            self.rewrites.wrote(&path);
+            if let Some(slot) = slot {
+                slot.wrote();
+            }
             let result = timed.answered(result, |_| len as usize)?;
             self.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
             Ok(Version { e_tag: result.e_tag, version: result.version })
@@ -2651,267 +2548,6 @@ impl ObjectBucket {
             timed.answered(deleted, |_| 0)
         }
     }
-    /// cladefs: appends `bytes` to `key` at exact byte `offset` ([`Bucket::append`], doc-29).
-    fn object_append(
-        &self,
-        key: &str,
-        offset: u64,
-        bytes: bytes::Bytes,
-    ) -> impl Future<Output = Result<u64, Error>> + Send {
-        let path = self.path(key);
-        let upload = Upload::of(key);
-        async move {
-            // cladefs: as a put's, a zombie's append landing late, past its successor's fence or
-            // sweep (board 14565).
-            if crate::buggify!(0.1) {
-                zombie_hold().await;
-            }
-            // cladefs: a create is a write of its key as far as its backend's spacing of them goes
-            // (TASK-690), which Cloud Storage says nothing otherwise of for an appendable object
-            // (doc-34): spaced as a put's, its next write spaced after it.
-            let creates = offset == 0;
-            if creates {
-                self.rewrites.wait(&path).await;
-            }
-            let timed = self.counts.request(Request::Append, Some(&path));
-            let len = bytes.len() as u64;
-            let result = self.appended(&path, offset, bytes).await;
-            if creates {
-                self.rewrites.wrote(&path);
-            }
-            let result = timed.answered(result, |_| len as usize)?;
-            self.counts.uploaded[upload as usize].fetch_add(len, Ordering::Relaxed);
-            Ok(result)
-        }
-    }
-
-    /// How many appends `path` has taken, as counted ([`ObjectBucket::parts`]).
-    fn parts_of(&self, path: &Path) -> u32 {
-        self.parts.lock().unwrap().get(path).copied().unwrap_or(0)
-    }
-
-    async fn appended(
-        &self,
-        path: &Path,
-        offset: u64,
-        bytes: bytes::Bytes,
-    ) -> object_store::Result<u64> {
-        let len = bytes.len() as u64;
-        let new_len = offset.checked_add(len).ok_or_else(|| object_store::Error::InvalidPath {
-            source: object_store::path::Error::EmptySegment { path: path.to_string() },
-        })?;
-        match &self.appends {
-            Appends::Local(local) => local.append(path, offset, bytes).await,
-            Appends::InProcess(lock) => {
-                let _alone = lock.lock().await;
-                // cladefs: an object takes at most `max_parts` appends, if set, as S3 Express's
-                // MaxParts has it (board 14565): the part past it refused as an offset's mismatch
-                // is, which a fast WAL writer keeping no room for a `Rolled` record and a taker's
-                // `Fence` (`wal_rolls_before_limit`) finds its segment full to.
-                let counting = self.max_parts;
-                if let Some(most) = counting
-                    && offset != 0
-                    && self.parts_of(path) >= most
-                {
-                    return Err(object_store::Error::Precondition {
-                        path: path.to_string(),
-                        source: format!("MaxPartsExceeded: {most} parts").into(),
-                    });
-                }
-                let appended = async {
-                    if offset == 0 {
-                        let create = PutOptions {
-                            mode: object_store::PutMode::Create,
-                            ..PutOptions::default()
-                        };
-                        return match self
-                            .backend
-                            .put_opts(path, PutPayload::from(bytes), create)
-                            .await
-                        {
-                            Ok(_) => Ok(len),
-                            Err(object_store::Error::AlreadyExists { path, source }) => {
-                                Err(object_store::Error::Precondition { path, source })
-                            }
-                            Err(other) => Err(other),
-                        };
-                    }
-                    let existing = match self.backend.get_opts(path, GetOptions::default()).await {
-                        Ok(got) => got.bytes().await?,
-                        Err(object_store::Error::NotFound { .. }) => {
-                            return Err(object_store::Error::Precondition {
-                                path: path.to_string(),
-                                source: format!("missing object for append at offset {offset}")
-                                    .into(),
-                            });
-                        }
-                        Err(other) => return Err(other),
-                    };
-                    if existing.len() as u64 != offset {
-                        return Err(object_store::Error::Precondition {
-                            path: path.to_string(),
-                            source: format!("length {} != offset {offset}", existing.len()).into(),
-                        });
-                    }
-                    let mut combined = Vec::with_capacity(existing.len() + bytes.len());
-                    combined.extend_from_slice(&existing);
-                    combined.extend_from_slice(&bytes);
-                    let opts = PutOptions {
-                        mode: object_store::PutMode::Overwrite,
-                        ..PutOptions::default()
-                    };
-                    self.backend.put_opts(path, PutPayload::from(combined), opts).await?;
-                    Ok::<u64, object_store::Error>(new_len)
-                }
-                .await;
-                if counting.is_some() && appended.is_ok() {
-                    let mut parts = self.parts.lock().unwrap();
-                    // A create at offset 0 is the object's first part, of a key written anew.
-                    let parts = parts.entry(path.clone()).or_insert(0);
-                    *parts = if offset == 0 { 1 } else { *parts + 1 };
-                }
-                appended
-            }
-            Appends::HttpS3 { objects, s3, client, region, s3_express, skip_signature } => {
-                if offset == 0 {
-                    let create =
-                        PutOptions { mode: object_store::PutMode::Create, ..PutOptions::default() };
-                    return match objects.put_opts(path, PutPayload::from(bytes), create).await {
-                        Ok(_) => Ok(len),
-                        Err(object_store::Error::AlreadyExists { path, source }) => {
-                            Err(object_store::Error::Precondition { path, source })
-                        }
-                        Err(other) => Err(other),
-                    };
-                }
-                let name = reqwest::header::HeaderName::from_static("x-amz-write-offset-bytes");
-                let value =
-                    reqwest::header::HeaderValue::from_str(&offset.to_string()).map_err(|err| {
-                        object_store::Error::Generic { store: "cladefs", source: Box::new(err) }
-                    })?;
-                if *skip_signature {
-                    let opts = PutOptions {
-                        mode: object_store::PutMode::Overwrite,
-                        ..PutOptions::default()
-                    };
-                    let (res, sent) = crate::client::appending(
-                        (name, value),
-                        path.to_string(),
-                        objects.put_opts(path, PutPayload::from(bytes), opts),
-                    )
-                    .await;
-                    assert!(sent || res.is_err(), "{path}: appended without write-offset header");
-                    res?;
-                    return Ok(new_len);
-                }
-                // Sign the PUT directly via `AwsAuthorizer` (rather than `signed_url_opts`, which
-                // rejects `x-amz-*` headers and hardcodes service `"s3"`): S3 Express directory
-                // buckets (`*--x-s3`) require SigV4 credential scope `s3express` with
-                // `x-amz-write-offset-bytes` included in `SignedHeaders`.
-                use object_store::signer::Signer as _;
-                let mut base = s3
-                    .signed_url(hyper::Method::PUT, path, std::time::Duration::from_secs(60))
-                    .await?;
-                base.set_query(None);
-                let cred = s3.credentials().get_credential().await?;
-                let mut http_req = hyper::Request::builder()
-                    .method(hyper::Method::PUT)
-                    .uri(base.as_str())
-                    .header(&name, &value)
-                    .body(object_store::client::HttpRequestBody::from(bytes.clone()))
-                    .map_err(|err| object_store::Error::Generic {
-                        store: "cladefs",
-                        source: Box::new(err),
-                    })?;
-                let service = if *s3_express { "s3express" } else { "s3" };
-                object_store::aws::AwsAuthorizer::new(&cred, service, region)
-                    .try_authorize(&mut http_req, None)?;
-                let (parts, _) = http_req.into_parts();
-                let mut req = client.put(base).body(bytes);
-                for (header_name, header_value) in parts.headers {
-                    if let Some(header_name) = header_name {
-                        req = req.header(header_name, header_value);
-                    }
-                }
-                let response = req.send().await.map_err(|err| object_store::Error::Generic {
-                    store: "cladefs",
-                    source: Box::new(err.without_url()),
-                })?;
-                let status = response.status();
-                if status.is_success() {
-                    if let Some(raw) = response.headers().get("x-amz-object-size") {
-                        let reported: u64 = raw
-                            .to_str()
-                            .map_err(|err| object_store::Error::Generic {
-                                store: "cladefs",
-                                source: format!("{path}: invalid x-amz-object-size header: {err}")
-                                    .into(),
-                            })?
-                            .parse()
-                            .map_err(|err| object_store::Error::Generic {
-                                store: "cladefs",
-                                source: format!("{path}: unparseable x-amz-object-size: {err}")
-                                    .into(),
-                            })?;
-                        if reported != new_len {
-                            return Err(object_store::Error::Generic {
-                                store: "cladefs",
-                                source: format!(
-                                    "{path}: x-amz-object-size {reported} != expected {new_len}"
-                                )
-                                .into(),
-                            });
-                        }
-                        return Ok(reported);
-                    }
-                    if *s3_express {
-                        return Err(object_store::Error::Generic {
-                            store: "cladefs",
-                            source: format!(
-                                "{path}: S3 Express append response missing x-amz-object-size"
-                            )
-                            .into(),
-                        });
-                    }
-                    return Ok(new_len);
-                }
-                // Error body text is best-effort diagnostics; an unreadable body leaves text empty
-                // so HTTP 400 falls through to a retryable generic error.
-                let text = response.text().await.unwrap_or_default();
-                let is_offset_precondition = matches!(status.as_u16(), 404 | 409 | 412)
-                    || (status.as_u16() == 400
-                        && (text.contains("InvalidWriteOffset")
-                            || text.contains("MaxPartsExceeded")
-                            || text.contains("PreconditionFailed")
-                            || text.contains("ConditionalRequestConflict")));
-                if is_offset_precondition {
-                    return Err(object_store::Error::Precondition {
-                        path: path.to_string(),
-                        source: format!("HTTP {status}: {text}").into(),
-                    });
-                }
-                if matches!(status.as_u16(), 401 | 403) {
-                    return Err(object_store::Error::PermissionDenied {
-                        path: path.to_string(),
-                        source: format!("HTTP {status}: {text}").into(),
-                    });
-                }
-                Err(object_store::Error::Generic {
-                    store: "cladefs",
-                    source: format!("Server returned non-2xx status code: {status}: {text}").into(),
-                })
-            }
-            Appends::Gcs { gcs, faults } => {
-                if let Some(faults) = faults {
-                    crate::faults::admit(faults, crate::faults::Op::Write, len).await?;
-                }
-                gcs.append(path, offset, bytes).await
-            }
-            Appends::Refused(reason) => Err(object_store::Error::NotSupported {
-                source: format!("offset-checked append of {path}: {reason}").into(),
-            }),
-        }
-    }
 }
 
 /// cladefs: the longest a write is held by [`zombie_hold`].
@@ -2923,11 +2559,11 @@ const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
 const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// cladefs: BUGGIFY's (board 14565, doc-24): waits up to [`ZOMBIE_HOLD`] of the clock's time, as
-/// the run's seed says, before a write goes out, so that a writer taken over lands its create,
-/// swap or append only after its successor's take, fence or sweep of the key: a zombie request, as
-/// a slow network or a paused process makes (the rules `head_swap`, `epoch_keys`, `wal_fences`,
-/// `wal_offset_checked` and the sweeps' exist for it). Its callers ask `buggify!` first, which is
-/// never true outside a simulation's run that switched it on: built normally the branch is gone.
+/// the run's seed says, before a write goes out, so that a writer taken over lands its create or
+/// swap only after its successor's take or sweep of the key: a zombie request, as a slow network
+/// or a paused process makes (the rules `head_swap`, `epoch_keys` and the sweeps' exist for it).
+/// Its callers ask `buggify!` first, which is never true outside a simulation's run that switched
+/// it on: built normally the branch is gone.
 async fn zombie_hold() {
     crate::buggify::hold(ZOMBIE_HOLD).await;
 }
@@ -3015,15 +2651,6 @@ impl Bucket for ObjectBucket {
         mode: PutMode,
     ) -> impl Future<Output = Result<Version, Error>> + Send {
         self.object_put(key, bytes, mode)
-    }
-
-    fn append(
-        &self,
-        key: &str,
-        offset: u64,
-        bytes: crate::Bytes,
-    ) -> impl Future<Output = Result<u64, Error>> + Send {
-        self.object_append(key, offset, bytes)
     }
 
     async fn rewritable(&self, key: &str) {
@@ -4859,6 +4486,27 @@ pub(crate) mod tests {
         assert_eq!(unspaced.stats().failures(Request::Update), 1);
     }
 
+    /// Board 16699: concurrent writes of the same key on a GCS-paced bucket (`probe`'s parallel
+    /// negative conditional checks, board 16544) serialize one rewrite interval apart instead of
+    /// waking together into a 429 livelock.
+    #[tokio::test(start_paused = true)]
+    async fn probe_succeeds_without_429_on_gcs_paced_bucket() {
+        use crate::faults::{Fault, Faults, Faulty};
+        use std::time::Duration;
+        let second = Duration::from_secs(1);
+        let faults = Faults::new(Duration::ZERO, None);
+        faults.set(Fault { rewrite_every: second, ..Fault::default() });
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        let gcs = Arc::new(Faulty::new(objects, faults));
+        let spaced = ObjectBucket::new(gcs, "").rewriting_every(second);
+        let start = tokio::time::Instant::now();
+        probe(&spaced, 1).await.expect("probe must not livelock on a GCS-paced bucket");
+        // Create at t=0, two negative checks serialized at t=1s and t=2s, update at t=3s.
+        assert_eq!(start.elapsed(), 3 * second);
+        assert_eq!(spaced.stats().failures(Request::Create), 0);
+        assert_eq!(spaced.stats().failures(Request::Update), 0);
+    }
+
     /// Board 16307: CLADEFS_BUCKET_REWRITE_EVERY has a file bucket space its writes of one key as
     /// GCS's are spaced, through the same spacing: a second write of a key waits it out, a write of
     /// another key doesn't.
@@ -5026,7 +4674,7 @@ pub(crate) mod tests {
         assert!(stats.line().ends_with(
             " failed-get=0 failed-get-range=0 failed-head=0 failed-list=0 failed-create=25 \
              failed-update=0 failed-overwrite=0 failed-delete=0 failed-list-delimited=0 \
-             failed-delete-batch=0 failed-append=0"
+             failed-delete-batch=0"
         ));
         let object = format!("object={key}");
         let enospc = "error=Generic Faulty error: No space left on device (os error 28)";
@@ -5158,29 +4806,28 @@ pub(crate) mod tests {
                 ("delete", 1),
                 ("list-delimited", 1),
                 ("delete-batch", 1),
-                ("append", 0),
             ]
         );
-        assert_eq!(stats.uploaded, [150, 11, 30, 0, 9]);
+        assert_eq!(stats.uploaded, [150, 11, 30, 9]);
         assert_eq!(stats.downloaded, 70);
         // cladefs: what the protocol answers fails no request (TASK-314): the create where an
         // object was, the get of none.
         assert_eq!(stats.failures, [0; Request::ALL.len()]);
         // Its line, each kind of request's time after the rest, then its failures: as of times
         // and failures set here, as each request's time is its own.
-        let failures = [0, 1, 0, 0, 3, 0, 0, 2, 0, 4, 5];
-        let request_ns = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110];
+        let failures = [0, 1, 0, 0, 3, 0, 0, 2, 0, 4];
+        let request_ns = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
         let stats = Stats { request_ns, failures, ..stats };
         assert_eq!(
             stats.line(),
             "object-store: get=2 get-range=1 head=1 list=1 create=4 update=1 overwrite=1 delete=1 \
-             list-delimited=1 delete-batch=1 append=0 \
-             up-segments=150 up-extents=11 up-checkpoints=30 up-wal=0 up-other=9 down=70 \
+             list-delimited=1 delete-batch=1 \
+             up-segments=150 up-extents=11 up-checkpoints=30 up-other=9 down=70 \
              get-ns=10 get-range-ns=20 head-ns=30 list-ns=40 create-ns=50 update-ns=60 \
-             overwrite-ns=70 delete-ns=80 list-delimited-ns=90 delete-batch-ns=100 append-ns=110 \
+             overwrite-ns=70 delete-ns=80 list-delimited-ns=90 delete-batch-ns=100 \
              failed-get=0 failed-get-range=1 failed-head=0 failed-list=0 failed-create=3 \
              failed-update=0 failed-overwrite=0 failed-delete=2 failed-list-delimited=0 \
-             failed-delete-batch=4 failed-append=5"
+             failed-delete-batch=4"
         );
     }
 
@@ -5771,46 +5418,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// cladefs: a zonal bucket of GCS takes offset-checked appends (doc-29, doc-34), as a fast WAL
-    /// bucket must (its probe passes): a writer's, a taker's at the object's length, and none of
-    /// the writer's after it, at the length it knew; a taker finds that length exact by a head,
-    /// though the object isn't finalized and a listing says less. A regional bucket refuses
-    /// appends, as its probe says.
-    #[cfg(not(madsim))]
-    #[test]
-    fn gcs_zonal_buckets_append_at_offsets() {
-        use crate::gcs_server::{BUCKET, GcsServer, Layout};
-        let bytes = |b: &'static [u8]| bytes::Bytes::from_static(b);
-        runtime().block_on(async {
-            let zonal = GcsServer::start(&[(BUCKET, Layout::Zonal)]);
-            zonal.bucket(BUCKET, "fast").probed_append(1).await.unwrap();
-            let (writer, taker) = (zonal.bucket(BUCKET, "fast"), zonal.bucket(BUCKET, "fast"));
-            assert_eq!(writer.append("wal/0", 0, bytes(b"head")).await, Ok(4));
-            assert_eq!(writer.append("wal/0", 4, bytes(b"one")).await, Ok(7));
-            assert_eq!(writer.append("wal/0", 4, bytes(b"one")).await, Err(Error::Precondition));
-            assert_eq!(taker.head("wal/0").await.map(|meta| meta.size), Ok(7));
-            let listed = taker.list("wal/").await.unwrap();
-            assert_eq!(listed.iter().map(|meta| meta.size).collect::<Vec<_>>(), [4]);
-            assert_eq!(taker.append("wal/0", 7, bytes(b"FENCE")).await, Ok(12));
-            assert_eq!(writer.append("wal/0", 7, bytes(b"two")).await, Err(Error::Precondition));
-            assert_eq!(writer.get("wal/0").await.map(|object| object.bytes), Ok(b"headoneFENCE".to_vec()));
-            assert_eq!(taker.get_range("wal/0", ByteRange::Suffix(5)).await, Ok(b"FENCE".to_vec()));
-            // An append of more than a message's worth, in messages of 2 MiB, whole.
-            let big = bytes::Bytes::from(vec![7u8; crate::gcs::MAX_WRITE_CHUNK * 2 + 3]);
-            let end = 12 + big.len() as u64;
-            assert_eq!(writer.append("wal/1", 0, bytes(b"head")).await, Ok(4));
-            assert_eq!(writer.append("wal/1", 4, big.clone()).await, Ok(end - 8));
-            let read = writer.get_range("wal/1", ByteRange::Bounded(4..end - 8)).await.unwrap();
-            assert!(read == big, "the append read back whole");
-
-            let regional = GcsServer::start(&[(BUCKET, Layout::Regional)]);
-            let refused = regional.bucket(BUCKET, "fast").probed_append(2).await.unwrap_err();
-            let unsupported = "fast WAL probe (create at offset 0) at probe/append-0000000000002: the \
-                               store does not do what the request asks";
-            assert_eq!(refused, unsupported);
-        });
-    }
-
     /// Board 8467: a bucket over HTTP keeps its backend's clock, as its responses date it, whatever
     /// the host's: none before its first response; then never ahead of the backend's, and within
     /// a second and a round trip of it, of the date its backend gives what it writes too, the
@@ -6375,134 +5982,6 @@ pub(crate) mod tests {
         let url =
             std::env::var("CLADEFS_AZURE_URL").expect("CLADEFS_AZURE_URL names the container");
         over_a_real_bucket(&url);
-    }
-
-    /// doc-29: offset-checked append conformance and `probed_append` over S3 HTTP
-    /// (`x-amz-write-offset-bytes` + `MaxParts`), local `file://`, and in-memory `memory://`.
-    #[test]
-    fn append_probe_and_max_parts_over_s3_local_and_memory() {
-        runtime().block_on(async {
-            // In-memory bucket
-            let mem = ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "mem");
-            mem.probed_append(1).await.unwrap();
-
-            // Local file:// bucket
-            let dir = tempfile::tempdir().unwrap();
-            let file_url = format!("file://{}", dir.path().display());
-            let local = ObjectBucket::from_url(&file_url).unwrap();
-            local.probed_append(2).await.unwrap();
-
-            // S3Server over real HTTP with x-amz-write-offset-bytes and MaxParts = 3
-            let server = S3Server::start(None);
-            let bucket = s3(&server, "fastwal", &Client::DEFAULT);
-            bucket.probed_append(3).await.unwrap();
-
-            server.set_max_appends(3);
-            let key = "wal/seg0";
-            assert_eq!(bucket.append(key, 0, crate::Bytes::from_static(b"aaa")).await.unwrap(), 3);
-            assert_eq!(bucket.append(key, 3, crate::Bytes::from_static(b"bb")).await.unwrap(), 5);
-            assert_eq!(bucket.append(key, 5, crate::Bytes::from_static(b"c")).await.unwrap(), 6);
-            // 4th append exceeds max_appends (3) -> Precondition!
-            assert_eq!(
-                bucket.append(key, 6, crate::Bytes::from_static(b"d")).await,
-                Err(crate::bucket::Error::Precondition)
-            );
-            assert_eq!(bucket.get(key).await.unwrap().bytes.as_slice(), b"aaabbc");
-        });
-    }
-
-    /// doc-29: signed S3 Express directory-bucket appends sign with service `s3express`, bind
-    /// `x-amz-write-offset-bytes` in `SignedHeaders`, and require `x-amz-object-size`.
-    #[test]
-    fn signed_s3_express_append_uses_s3express_scope_and_signs_write_offset() {
-        use crate::Bytes;
-        use http_body_util::{BodyExt as _, Full};
-        use hyper::body::Incoming;
-        use hyper::service::service_fn;
-        use hyper_util::rt::TokioIo;
-        use std::sync::Mutex;
-
-        runtime().block_on(async {
-            let captured: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-            let return_size = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-
-            let captured_srv = captured.clone();
-            let return_size_srv = return_size.clone();
-            let server = tokio::spawn(async move {
-                loop {
-                    let Ok((stream, _)) = listener.accept().await else { break };
-                    let captured = captured_srv.clone();
-                    let return_size = return_size_srv.clone();
-                    tokio::spawn(async move {
-                        let svc = service_fn(move |req: hyper::Request<Incoming>| {
-                            let captured = captured.clone();
-                            let return_size = return_size.clone();
-                            async move {
-                                let auth = req
-                                    .headers()
-                                    .get("authorization")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let offset = req
-                                    .headers()
-                                    .get("x-amz-write-offset-bytes")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                // Drain the PUT body before replying so HTTP/1.1 keep-alive stays clean.
-                                drop(req.into_body().collect().await);
-                                captured.lock().unwrap().push((auth, offset));
-                                let mut resp = hyper::Response::builder().status(200);
-                                if return_size.load(Ordering::Relaxed) {
-                                    resp = resp.header("x-amz-object-size", "9");
-                                }
-                                Ok::<_, hyper::Error>(resp.body(Full::new(Bytes::new())).unwrap())
-                            }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), svc)
-                            .await;
-                    });
-                }
-            });
-
-            let url = "s3://fastwal--use1-az4--x-s3/prefix";
-            let options = [
-                ("aws_endpoint".to_owned(), format!("http://{addr}")),
-                ("aws_region".to_owned(), "us-east-1".to_owned()),
-                ("aws_access_key_id".to_owned(), "AKIAIOSFODNN7EXAMPLE".to_owned()),
-                (
-                    "aws_secret_access_key".to_owned(),
-                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
-                ),
-                ("aws_allow_http".to_owned(), "true".to_owned()),
-            ];
-            let bucket = ObjectBucket::reached(reach(url, options, &Client::DEFAULT).unwrap());
-            let new_len = bucket.append("wal/0", 5, Bytes::from_static(b"abcd")).await.unwrap();
-            assert_eq!(new_len, 9);
-
-            let seen = captured.lock().unwrap().clone();
-            assert_eq!(seen.len(), 1);
-            let (auth, offset) = &seen[0];
-            assert_eq!(offset, "5");
-            assert!(
-                auth.contains("/us-east-1/s3express/aws4_request"),
-                "expected s3express credential scope, got {auth}"
-            );
-            assert!(
-                auth.contains("x-amz-write-offset-bytes"),
-                "expected x-amz-write-offset-bytes in SignedHeaders, got {auth}"
-            );
-
-            // Missing x-amz-object-size on S3 Express must fail rather than silently succeed.
-            return_size.store(false, Ordering::Relaxed);
-            assert!(bucket.append("wal/0", 5, Bytes::from_static(b"abcd")).await.is_err());
-
-            server.abort();
-        });
     }
 
     #[test]

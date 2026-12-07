@@ -348,9 +348,9 @@ uploading anything to object storage:
 
 ## Live migration of bucket-backed cells
 
-Bucket-backed cells move between hosts sharing a bucket through the bucket itself (or through the
-fast WAL, where each commit already is once acknowledged) using the existing control RPCs
-(`SyncCell`, `CreateCell`, `PlaceCell`, `DropCell`) — no peer mTLS hand-over is needed. Peer live
+Bucket-backed cells move between hosts sharing a bucket through the bucket itself using the
+existing control RPCs (`SyncCell`, `CreateCell`, `PlaceCell`, `DropCell`) — no peer mTLS hand-over
+is needed. Peer live
 migration (`MigrateEphemeralCell`, `HandOverEphemeralCell`, `WaitEphemeralHandOver`,
 `AbortEphemeralMigration`) serves **ephemeral
 cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSUP`).
@@ -369,7 +369,7 @@ cells only** and refuses bucket-backed cells with `FAILED_PRECONDITION` (`ENOTSU
      refused while any cell is released).
 2. **Upload remaining commits on the source daemon:**
    - Call `SyncCell(tenant, cell)` on the source daemon, which returns once every commit is
-     uploaded to the bucket (or already durable in the fast WAL).
+     uploaded to the bucket.
 3. **Take the cell and load the VM on the target daemon:**
    - Call `CreateCell(tenant, cell, capacity)` on the target daemon (which creates the local cell
      directory for the cell kept in the bucket; pass `token` directly if advancing the fencing

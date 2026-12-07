@@ -125,11 +125,7 @@ impl Opening {
                 return self.inspect_opened(path, &span).await;
             }
             let keeping = self.keeping.clone();
-            let Some(meta) = host_cell::inspect_on(&self.host, path, keeping).await? else {
-                // Made here, its head's making not done: nothing of it in its bucket to inspect;
-                // its opening here adopts it with no request (board 16305, review 736 #4483).
-                return self.inspect_opened(path, &span).await;
-            };
+            let meta = host_cell::inspect_on(&self.host, path, keeping).await?;
             if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
                 return Err(Errno::EACCES.into());
             }
@@ -183,12 +179,11 @@ impl Opening {
                 public: open_cell.is_public(),
                 committed: open_cell.committed()?,
                 // An unborn cell's commits in its log, uploaded once its head is made: what its
-                // uploader has left (review 737 #4486). No Fast WAL cell is left unborn.
+                // uploader has left (review 737 #4486).
                 durable: open_cell.upload_status()?.map(|upload| {
                     local_cell::upload::InspectedDurability {
                         uploaded: upload.uploaded,
                         pending_bytes: upload.pending_bytes,
-                        fast_wal: None,
                     }
                 }),
                 ephemeral: open_cell.is_ephemeral(),

@@ -658,7 +658,7 @@ const _: () = {
 /// Version 37: [`LIVE_SINCE`] enumerates live own extent sequence numbers at or past `since` in
 /// bounded pages of at most [`MAX_LIVE_SINCE`] entries so `DaemonDevice` (`MemoryCell`) performs
 /// exact orphan recovery matching `OpenCellDevice` (review 550 #3555).
-pub const VERSION: u64 = 37;
+pub const VERSION: u64 = 38;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first

@@ -36,7 +36,7 @@ pub fn write(
         let fate = draw(if corrupting { 4 } else { 2 });
         if fate != 0 {
             if data.len() < end {
-                data.resize(end, 0);
+                crate::mem::grow(data, end);
             }
             let on = &mut data[start..end];
             match fate {

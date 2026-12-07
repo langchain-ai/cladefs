@@ -3031,3 +3031,116 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
     uploader.close().await;
     cell.close().await.unwrap();
 }
+
+/// Board 16434 + review 850 #4984: cancelling `open_first_cancellable` after the spawned uploader
+/// task has ALREADY completed `started.send(Ok(open_cell))` (verified via a custom receiver waker)
+/// and before `Uploader` is constructed must stop the spawned uploader task instead of stranding
+/// it and leaking a real `HostDir` claim and running-uploader count on an isolated `Host`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_open_cancellable_after_started_send_stops_uploader_and_releases_claim() {
+    use bucket_cell::lifecycle;
+    use bucket_cell::object_bucket::ObjectBucket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Wake, Waker};
+
+    struct WakeFlag(AtomicBool);
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let host = crate::Host::new();
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let temp_path = temp.path().to_path_buf();
+    let recovering = blocking(|| {
+        let dir = crate::HostDir::new_on(&host, &temp_path).unwrap();
+        let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+        LocalCell::make(&dir, description, Some("memory:///board-16434"), None).unwrap();
+        LocalCell::recover_unmade(dir).unwrap()
+    });
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let options = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        relocate: false,
+        ..Options::default()
+    };
+
+    {
+        let mut fut = Box::pin(open_first_cancellable(
+            recovering,
+            crate::Options::default(),
+            bucket.clone(),
+            (1, options.clone()),
+            &runtime,
+            First::Read(None),
+            None,
+        ));
+        // Poll once with a custom `WakeFlag` waker so the uploader task is spawned and
+        // `open_first_cancellable` registers on `start.await`.
+        let woken = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "initial poll must park on start.await"
+        );
+        // Wait until `started.send(Ok(...))` wakes our receiver waker WITHOUT polling `fut` again:
+        // that guarantees the oneshot send already succeeded before `fut` is dropped (review 850
+        // #4984).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !woken.0.load(Ordering::Acquire) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawned uploader task did not complete started.send() in time"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            bucket_cell::head::get(&*bucket, CELL)
+                .await
+                .unwrap()
+                .is_some_and(|head| head.epoch >= 1),
+            "spawned uploader task must have succeeded in taking the head before handoff"
+        );
+        // Drop `fut` without polling again: `StopOnDrop` must stop the spawned uploader task.
+    }
+
+    // Both `host.uploaders()` reaching 0 and reopening the claim-enforcing `HostDir` must succeed
+    // promptly (without `StopOnDrop`, `uploaders` stays at 1 forever and `HostDir` refuses reopen
+    // with `EBUSY`).
+    let mut uploaders = host.uploaders();
+    tokio::time::timeout(Duration::from_secs(5), uploaders.wait_for(|&n| n == 0))
+        .await
+        .expect("board 16434: stranded uploader kept host.uploaders() > 0")
+        .unwrap();
+    let recovering = blocking(|| {
+        let dir2 = crate::HostDir::new_on(&host, &temp_path).unwrap();
+        LocalCell::recover_unmade(dir2)
+            .expect("board 16434: HostDir claim must be released once cancelled uploader stops")
+    });
+    let (cell, uploader) = open_first_cancellable(
+        recovering,
+        crate::Options::default(),
+        bucket.clone(),
+        (2, options),
+        &runtime,
+        First::Read(None),
+        None,
+    )
+    .await
+    .unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+}

@@ -4,10 +4,10 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/mirror.rs
 +++ b/crates/bucket_cell/src/mirror.rs
-@@ -637,7 +637,7 @@
-         let ours = |key: &String| layout::owner(key) == Some(parent);
+@@ -647,7 +647,7 @@
+         // for good (board 16402).
+         let ours = |key: &String| layout::owner(key) == Some(parent) && crate::peer::served(key);
          let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
-         needed.insert(layout::checkpoint(parent, at, epoch));
 -        needed.extend(state.extents.values().map(|location| location.key.to_string()).filter(ours));
 +        drop(state);
          needed.into_iter().collect()

@@ -123,7 +123,7 @@ async fn linux_api_validation_mtls_and_drain() {
         ),
         (
             "too many vCPUs",
-            create("a", proto::MachineSpec { vcpus: 33, ..boot("vmlinux") }).await,
+            create("a", proto::MachineSpec { vcpus: 65, ..boot("vmlinux") }).await,
             Code::InvalidArgument,
         ),
         (

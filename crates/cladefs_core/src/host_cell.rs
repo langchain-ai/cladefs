@@ -1212,36 +1212,41 @@ pub async fn open_on(
 
 /// Inspects the closed bucket-backed cell at `path` on `host` strictly read-only without mutating
 /// the local directory, taking its bucket head, or fencing an active writer/Fast WAL (board 16190,
-/// review 719 #4428–#4431, review 724 #4453–#4461).
+/// review 719 #4428–#4431, review 724 #4453–#4461, board 16475).
 ///
 /// Wraps both `closed_on` and `bucket_loaded_on` in [`crate::caller::until_gone`] so a cancelled
 /// caller immediately releases the directory claim instead of waiting on an uncached bucket gate
 /// load (`#4461`).
 ///
-/// None for a cell made on `host` whose head's making is not done (board 16305): its bucket holds
-/// nothing of it yet, and its opening here adopts it with no request (review 736 #4483).
+/// For a cell made on `host` whose background head making is still in flight (board 16305),
+/// inspects the unborn state and local WAL directly under the read-only claim; if the making has
+/// already settled, continues into read-only bucket inspection under the same claim without ever
+/// opening the cell as a writer or fencing a live writer (board 16475).
 pub async fn inspect_on(
     host: &crate::Host,
     path: &Path,
     keeping: upload::Options,
-) -> Result<Option<local_cell::InspectedMetadata>, Failure> {
+) -> Result<local_cell::InspectedMetadata, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = upload::blocking(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
     })?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    if host.local().holds_unborn(claimed.cell(), Some(&url)) {
-        return Ok(None);
-    }
     let bucket = crate::caller::until_gone(bucket_loaded_on(host, &url))
         .await
         .ok_or(Failure::Cancelled)?
         .with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    upload::inspect_cancellable(claimed, bucket, keeping, &runtime, crate::caller::cancelled())
-        .await
-        .map(Some)
+    upload::inspect_cancellable_on(
+        claimed,
+        Some(host.local()),
+        bucket,
+        keeping,
+        &runtime,
+        crate::caller::cancelled(),
+    )
+    .await
 }
 
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
@@ -1288,41 +1293,7 @@ pub async fn open_with_head_on(
             let first = upload::First::Read(initial_head);
             opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder).await
         }
-        Err(recover_err) => {
-            // cladefs: for an active Fast WAL cell, local disk is cache-only (doc-29, Hotbed
-            // review 118): if local WAL recovery fails (e.g. damaged cache files), peek the cell's
-            // description and check the cold bucket head. Only if the head confirms an active Fast
-            // WAL do we drop the damaged local WAL and recover from the remote buckets; non-Fast-WAL
-            // cells still fail hard with the original local error.
-            let peeked = upload::blocking(|| {
-                let dir = host_dir_on(host, path)?;
-                Ok::<_, Failure>(LocalCell::peek_bucket(&dir)?)
-            });
-            if let Ok((cell, Some(url))) = peeked
-                && let Ok(bucket) = bucket_loaded_on(host, &url).await
-            {
-                let read = crate::caller::until_gone(bucket_cell::head::read(&*bucket, cell))
-                    .await
-                    .ok_or(Failure::Cancelled)?;
-                if let Ok(read) = read
-                    && matches!(
-                        read.head(),
-                        Ok(Some(h)) if h.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_some()
-                    )
-                {
-                    log::warn!(
-                        "cladefs: local cache WAL of active fast-WAL cell {cell} at {} is damaged \
-                         ({recover_err}); dropping local cache and recovering from remote buckets",
-                        path.display()
-                    );
-                    let recovering = upload::blocking(|| -> Result<_, Failure> {
-                        Ok(LocalCell::recover_dropping_wal(host_dir_on(host, path)?)?)
-                    })?;
-                    return opened_with_head_on(host, recovering, keeping, Some(read)).await;
-                }
-            }
-            Err(recover_err)
-        }
+        Err(recover_err) => Err(recover_err),
     }
 }
 
@@ -1399,18 +1370,7 @@ async fn opened_on(
     opened_with_head_and_holder_on(host, recovering, keeping, upload::First::Read(None), None).await
 }
 
-/// Like [`opened_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader.
-async fn opened_with_head_on(
-    host: &crate::Host,
-    recovering: Recovering<HostDir>,
-    keeping: upload::Options,
-    initial_head: Option<bucket_cell::head::Read>,
-) -> Result<Opened, Failure> {
-    let first = upload::First::Read(initial_head);
-    opened_with_head_and_holder_on(host, recovering, keeping, first, None).await
-}
-
-/// Like [`opened_with_head_on`], its head found as `first` says (board 16305), using a
+/// Like [`opened_on`], its head found as `first` says (board 16305), using a
 /// caller-supplied non-zero `holder` when given (so newly created roots and forks persist their
 /// intended taking holder in `UNMADE` before `head::take`; review 444 #2812/#2813).
 async fn opened_with_head_and_holder_on(
@@ -1777,20 +1737,23 @@ pub async fn fork_through_on(
         uploader.fork_version(version, child, inheriting)
     })
     .await;
-    // The version, the fork's alone, dropped whether or not it forked. The child made is the
-    // fork's last step that can fail it: past it, a drop failing leaves the version named, which
-    // the cell's versions list for dropping again, and a fork reported failed would leave a live
-    // child, its cell whole at `path`, that its caller never learns of (TASK-609).
+    // On success, drop the fork's scratch version asynchronously on the uploader loop so `ForkCell`
+    // does not wait on the drop's bucket state write and confirmation GET (board 16542). On
+    // failure, drop it synchronously before returning the error (TASK-609).
+    if forked.is_ok() {
+        uploader.drop_versions_background(std::collections::BTreeSet::from([version]));
+        return Ok(());
+    }
     let dropped = uploader.drop_versions(&std::collections::BTreeSet::from([version])).await;
-    forked?;
     if let Err(failure) = dropped {
         log::error!(
-            "cladefs: forked {:?} to {:?}, its version {version:x} not dropped: {failure}",
+            "cladefs: fork of {:?} to {:?} failed and its version {version:x} was not dropped: \
+             {failure}",
             local.description().cell,
             child.cell,
         );
     }
-    Ok(())
+    forked
 }
 
 #[cfg(test)]

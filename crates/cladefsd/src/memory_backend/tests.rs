@@ -5216,7 +5216,7 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
             disk_seed_path.clone(),
             disk_capacity,
             bucket_cell::layout::CellId { tenant: cladefs_core::host_cell::DEFAULT_TENANT, id: 0 },
-            (None, bucket_cell::cell::Kind::Disk, None, None, false),
+            (None, bucket_cell::cell::Kind::Disk, None, false),
         ))
         .unwrap();
     let list_seg_keys = || -> std::collections::BTreeSet<String> {
@@ -5395,6 +5395,31 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
     hot_thread.join().unwrap();
     assert_eq!(hot1, vec![0xA1u8; ps as usize]);
     assert_eq!(hot5, vec![0x00u8; ps as usize]);
+
+    // Board 16673 AC #4: a guest-tracked `Ordered` commit on already-materialized pages must not
+    // drain or wait for unrelated in-flight cold UFFD faults (`nodes 2 & 3` still gated in bucket
+    // GETs).
+    let committed5 = vec![0x5Eu8; ps as usize];
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping (`5 * nb + ps <= disk_size`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            committed5.as_ptr(),
+            vmm.window_addr(0, 5 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+    let t_commit = std::time::Instant::now();
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![5 * nb..5 * nb + ps])),
+        Ok(())
+    );
+    assert!(
+        t_commit.elapsed() < Duration::from_secs(2),
+        "guest-tracked Ordered commit stalled for {:?} behind unrelated cold faults",
+        t_commit.elapsed()
+    );
+    assert_eq!(super::handler::test_hooks::vm_inflight_faults(win_base), 2);
+    assert_eq!(vmm.read_window(0, 5 * nb, 5 * nb + ps), committed5);
 
     // AC #3: Synchronize on actual `discard_disk` barrier entry, release ONLY node 2, and prove
     // `discard_disk` remains blocked until node 3 also drains (review 380 finding 2307).
@@ -7648,10 +7673,13 @@ fn commit_vq_fast_path_reclaims_incrementally_across_batches_and_chunks() {
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
 }
 
-/// Review 842 #4936: (a) saturating every worker in `DiskReclaimPool` must not pause or stall any
-/// disk's `F_COMMIT_VQ` commits while reclaim awaits a pool permit, and (b) while disk A is
-/// deterministically held inside `verify_reclaim_candidates`, an unrelated disk B on the same VM
-/// must complete `F_COMMIT_VQ` commits immediately without waiting for disk A's verification.
+/// Review 842 #4936, board 16661, board 16673: (a) saturating every worker in `DiskReclaimPool`
+/// must not pause or stall any disk's `F_COMMIT_VQ` commits while reclaim awaits a pool permit,
+/// and (b) while disk A is deterministically held inside `verify_reclaim_candidates`, (1) a
+/// disjoint same-disk `F_COMMIT_VQ` fast-path commit on disk A itself, (2) a fast `F_COMMIT_VQ`
+/// commit on disk B, (3) a slow-path (> 4 MiB) `F_COMMIT_VQ` commit on disk B, and (4) an
+/// `Ordered` stream `window.commit_dirty` on disk B must all complete immediately without waiting
+/// for disk A's verification.
 #[test]
 fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd};
@@ -7666,7 +7694,8 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     let pages_per_node = nb / ps;
     let disk_a_nodes: u64 = 6;
     let disk_a_size = disk_a_nodes * nb;
-    let disk_b_size = 2 * nb;
+    let slow_commit_bytes: u64 = (5u64 << 20).next_multiple_of(ps);
+    let disk_b_size = (slow_commit_bytes + nb).next_multiple_of(nb).max(2 * nb);
     let disk_a_path = versions.dir.path().join("vq-overlap-disk-a");
     let disk_b_path = versions.dir.path().join("vq-overlap-disk-b");
     seed_disk_cell(&disk_a_path, disk_a_size, |_blocks| {});
@@ -7791,7 +7820,7 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
             Self { ram: vmm.base.as_ptr(), kick_fd, call_fd, base_gpa, ps, qsize, avail_idx: 0 }
         }
 
-        fn submit(&mut self, runs: &[(u64, u64)], timeout_ms: i32) {
+        fn kick(&mut self, runs: &[(u64, u64)]) {
             let desc_gpa = self.base_gpa;
             let avail_gpa = self.base_gpa + self.ps;
             let req_gpa = self.base_gpa + 3 * self.ps;
@@ -7840,6 +7869,17 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
             let wrote =
                 unsafe { libc::write(self.kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
             assert_eq!(wrote, 8);
+        }
+
+        fn is_ready(&self) -> bool {
+            let mut pfd =
+                libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned `call_fd` with zero timeout.
+            unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
+        }
+
+        fn wait(&self, timeout_ms: i32) {
+            let resp_gpa = self.base_gpa + 5 * self.ps;
             let mut pfd =
                 libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: Polls owned `call_fd`.
@@ -7860,6 +7900,11 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
                 );
             }
             assert_eq!(u32::from_le_bytes(resp), 0, "VQ commit failed");
+        }
+
+        fn submit(&mut self, runs: &[(u64, u64)], timeout_ms: i32) {
+            self.kick(runs);
+            self.wait(timeout_ms);
         }
     }
 
@@ -7916,15 +7961,60 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     );
 
     // Phase 2: arm a deterministic gate inside `verify_reclaim_candidates` on `disk_a`, release
-    // pool saturation, and wait until `disk_a` is actively verifying on `DiskReclaimPool`. While
-    // `disk_a` is held inside verification, an `F_COMMIT_VQ` commit on unrelated `disk_b` must
-    // finish immediately without waiting for `disk_a`.
+    // pool saturation, and wait until `disk_a` is actively verifying on `DiskReclaimPool`. First
+    // submit a conflicting overlapping commit on `disk_a` (claiming `0..ps`, which overlaps its
+    // protected prefix and must park in `deferred_reclaim_ops` rather than stalling `Vm::run`;
+    // review 857 #5008). While BOTH `disk_a`'s verification AND its parked conflicting commit are
+    // waiting, verify all four independent commit paths complete immediately:
+    // 1. Same-disk `F_COMMIT_VQ` fast-path commit on `disk_a` at disjoint node 5 (board 16673).
+    // 2. Unrelated `disk_b` fast-path `F_COMMIT_VQ` commit (review 842 #4936).
+    // 3. Unrelated `disk_b` slow-path (> 4 MiB) `F_COMMIT_VQ` commit (board 16661, board 16673).
+    // 4. Unrelated `disk_b` `Ordered` stream `window.commit_dirty` (board 16661).
     let (entered_rx, release_tx, _gate) =
         super::handler::test_hooks::on_reclaim_verify_entered(base_a);
+    let (parked_rx, _parked_guard) = super::handler::test_hooks::on_reclaim_op_parked(base_a);
     drop(sat);
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("disk_a did not enter verify_reclaim_candidates after pool freed");
+
+    let conflict_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let conflict_flag = std::sync::Arc::clone(&conflict_done);
+    let rt_conflict = runtime.clone();
+    let win_conflict = window.clone();
+    let cell_a_conflict = disk_a_cell.clone();
+    let conflict_thread = std::thread::spawn(move || {
+        let res =
+            rt_conflict.block_on(win_conflict.commit_dirty("disk_a", cell_a_conflict, vec![0..ps]));
+        conflict_flag.store(true, std::sync::atomic::Ordering::Release);
+        res
+    });
+    // Deterministically wait for `Vm::run` to receive and park the conflicting `disk_a` window
+    // request before issuing unrelated `disk_b` / disjoint `disk_a` work (review 858 #5017).
+    parked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("conflicting disk_a window commit was not parked in deferred_reclaim_ops");
+    assert!(
+        !conflict_done.load(std::sync::atomic::Ordering::Acquire),
+        "conflicting disk_a commit returned while verify_reclaim_candidates was still gated"
+    );
+
+    let a_disjoint = pattern(0x5D, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_a_size` window mapping (`5 * nb + ps <= disk_a_size`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            a_disjoint.as_ptr(),
+            vmm.window_addr(0, 5 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+    let t_same_disk = std::time::Instant::now();
+    vq_a.submit(&[(5 * nb, ps)], 1000);
+    assert!(
+        t_same_disk.elapsed() < std::time::Duration::from_millis(500),
+        "disjoint same-disk F_COMMIT_VQ stalled for {:?} while disk_a was verifying reclaim",
+        t_same_disk.elapsed()
+    );
 
     let b_overlap = pattern(0xA7, ps as usize);
     // SAFETY: `FakeVmm` owns the `disk_b_size` window mapping.
@@ -7943,9 +8033,75 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
         t_overlap.elapsed()
     );
 
-    // Release `disk_a`'s verification gate and confirm it finishes draining below `target_pages`
-    // while preserving exact contents on both disks.
+    let b_slow_start = nb;
+    let b_slow_data = pattern(0xC3, slow_commit_bytes as usize);
+    // SAFETY: `FakeVmm` owns the `disk_b_size` window mapping (`b_slow_start + slow_commit_bytes <= disk_b_size`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            b_slow_data.as_ptr(),
+            vmm.window_addr(1, b_slow_start) as *mut u8,
+            slow_commit_bytes as usize,
+        );
+    }
+    let t_slow_vq = std::time::Instant::now();
+    vq_b.submit(&[(b_slow_start, slow_commit_bytes)], 2000);
+    assert!(
+        t_slow_vq.elapsed() < std::time::Duration::from_millis(1500),
+        "unrelated disk_b >4 MiB slow VQ commit stalled for {:?} while disk_a was verifying reclaim",
+        t_slow_vq.elapsed()
+    );
+
+    // Now ALSO park a conflicting slow VQ commit on `disk_a` right behind the parked `disk_a`
+    // window commit (review 858 #5012, #5017). Confirm `Vm::run` parks it deterministically,
+    // unrelated `disk_b` stream work still completes immediately while BOTH are parked, and on
+    // gate release the parked window commit's `pause_commit_queue` barrier completes immediately
+    // without deadlocking on `vq_a`'s parked slow commit!
+    vq_a.kick(&[(0, ps)]);
+    parked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("conflicting disk_a slow VQ commit was not parked in deferred_reclaim_ops");
+    assert!(
+        !vq_a.is_ready(),
+        "conflicting disk_a slow VQ commit completed while verify_reclaim_candidates was gated"
+    );
+
+    let b_stream = pattern(0xE5, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_b_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            b_stream.as_ptr(),
+            vmm.window_addr(1, 2 * ps) as *mut u8,
+            ps as usize,
+        );
+    }
+    let t_stream = std::time::Instant::now();
+    runtime
+        .block_on(window.commit_dirty("disk_b", disk_b_cell.clone(), vec![2 * ps..3 * ps]))
+        .expect("unrelated disk_b stream Ordered commit failed");
+    assert!(
+        t_stream.elapsed() < std::time::Duration::from_millis(1000),
+        "unrelated disk_b stream commit stalled for {:?} while disk_a was verifying reclaim",
+        t_stream.elapsed()
+    );
+    assert!(
+        !conflict_done.load(std::sync::atomic::Ordering::Acquire),
+        "conflicting disk_a commit completed before reclaim verification gate was released"
+    );
+    assert!(
+        !vq_a.is_ready(),
+        "conflicting disk_a slow VQ commit completed before reclaim verification gate was released"
+    );
+
+    // Release `disk_a`'s verification gate and confirm BOTH the parked window commit (which calls
+    // `pause_commit_queue` while `vq_a` has `pending_slow`; #5012) AND the parked slow VQ commit
+    // complete promptly, and `disk_a` drains below `target_pages` preserving exact contents.
     let _ = release_tx.send(());
+    assert_eq!(
+        conflict_thread.join().unwrap(),
+        Ok(()),
+        "parked conflicting disk_a commit did not complete cleanly after gate release (#5012)"
+    );
+    vq_a.wait(5000);
     let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
     let count_a_private = || -> u64 {
         super::pagemap::private_runs(&pagemap, base_a, base_a + disk_a_size)
@@ -7967,8 +8123,11 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
         let expected = pattern((node as u8).wrapping_add(0x31), nb as usize);
         assert_eq!(vmm.read_window(0, node * nb, (node + 1) * nb), expected);
     }
+    assert_eq!(vmm.read_window(0, 5 * nb, 5 * nb + ps), a_disjoint);
     assert_eq!(vmm.read_window(1, 0, ps), b_initial);
     assert_eq!(vmm.read_window(1, ps, 2 * ps), b_overlap);
+    assert_eq!(vmm.read_window(1, 2 * ps, 3 * ps), b_stream);
+    assert_eq!(vmm.read_window(1, b_slow_start, b_slow_start + slow_commit_bytes), b_slow_data);
 
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
@@ -8191,4 +8350,899 @@ fn vq_only_reclaim_advances_past_modified_prefix_across_capped_passes() {
 
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Board 16673 + review 857 (#5010) + review 858 (#5019): deterministically gates
+/// `flush_queued_batch` on `CommitWorker` to prove (a) a discard-only `Ordered` commit and a
+/// >4 MiB multi-chunk `Ordered` commit both reply immediately while background writeback is held
+/// at the gate, while cold faults on lazy discarded ranges observe zeros via
+/// `effective_pending_discards`, (b) a discard+write `Ordered` commit also replies immediately
+/// while gated and exposes exact discard/write visibility, and (c) mutating guest memory after
+/// the >4 MiB async commit returns (without ever issuing a later full `window.commit` snapshot)
+/// still persists the exact snapshotted `large_payload` across detach and reopen.
+#[test]
+fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibility() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let ram_size = 8 * ps;
+    let ram_image = pattern(0x61, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("async-discard-large-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let large_start = 2 * nb;
+    let large_len: u64 = (5u64 << 20).next_multiple_of(ps);
+    let disk_size = (large_start + large_len).next_multiple_of(nb);
+    let disk_path = versions.dir.path().join("async-discard-large-disk");
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        // Pre-populate nodes 0 and 1 with non-zero data so a lazy cold fault after discard would
+        // expose stale data if `effective_pending_discards` missed an unflushed async discard.
+        blocks.write(0, &pattern(0xDD, (2 * nb) as usize)).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    let cell_key = std::sync::Arc::as_ptr(&disk_cell) as usize;
+
+    // Cap window mappings to 1 so lazy disk nodes materialize anonymously into their `Entry::Lazy`
+    // UFFD-registered VMA (exercising `materialize_disk_node` discard overlay (#5006/#5010)).
+    let limits = super::Limits {
+        mappings: super::Budget { memory: 64, windows: 1 },
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "async-discard-large-vm", limits, ram_size);
+    let vmm =
+        std::sync::Arc::new(FakeVmm::start_with_wp(&backend, ram_size, &[("root", disk_size)]));
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                if let ToVmm::Map { id, region, entries } = message {
+                    vmm_reader.apply(id, region, &entries, &fds);
+                }
+            }
+        });
+    }
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // (a) Gate `flush_queued_batch` deterministically, issue a discard-only `Ordered` commit on
+    //     lazy node 0, verify the commit replies immediately while writeback is gated, verify a
+    //     cold fault on lazy node 0 reads zeros BEFORE writeback runs, and verify a >4 MiB
+    //     multi-chunk `Ordered` commit ALSO replies immediately while the same gate is still held
+    //     (review 857 #5010).
+    runtime.block_on(window.discard("root", disk_cell.clone(), 0, nb)).unwrap();
+    let (flush1_entered, flush1_release, _gate1) =
+        super::handler::test_hooks::on_disk_flush_batch(cell_key);
+    let t_discard_commit = std::time::Instant::now();
+    runtime.block_on(window.commit_dirty("root", disk_cell.clone(), Vec::new())).unwrap();
+    assert!(
+        t_discard_commit.elapsed() < std::time::Duration::from_secs(2),
+        "discard-only Ordered commit blocked for {:?} while flush worker was gated",
+        t_discard_commit.elapsed()
+    );
+    flush1_entered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("CommitWorker did not enter gated flush_queued_batch for discard-only commit");
+    assert_eq!(
+        vmm.read_window(0, 0, nb),
+        vec![0u8; nb as usize],
+        "cold read on lazy discarded node 0 while async flush is gated must see zeros"
+    );
+
+    let large_payload = pattern(0xB4, large_len as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping (`large_start + large_len <= disk_size`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            large_payload.as_ptr(),
+            vmm.window_addr(0, large_start) as *mut u8,
+            large_len as usize,
+        );
+    }
+    let t_large_commit = std::time::Instant::now();
+    runtime
+        .block_on(window.commit_dirty(
+            "root",
+            disk_cell.clone(),
+            vec![large_start..large_start + large_len],
+        ))
+        .unwrap();
+    assert!(
+        t_large_commit.elapsed() < std::time::Duration::from_secs(2),
+        ">4 MiB Ordered commit blocked for {:?} while flush worker was gated",
+        t_large_commit.elapsed()
+    );
+    // Overwrite the first page of `large_start` with uncommitted bytes BEFORE releasing writeback
+    // and never call a later full `window.commit` snapshot, proving the reopened `BlockDevice`
+    // holds strictly what the >4 MiB async commit snapshotted and enqueued (review 858 #5019).
+    let uncommitted_overwrite = pattern(0x99, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            uncommitted_overwrite.as_ptr(),
+            vmm.window_addr(0, large_start) as *mut u8,
+            ps as usize,
+        );
+    }
+    let _ = flush1_release.send(());
+
+    // (b) Discard node 1, overwrite page 1 inside node 1, gate writeback again, and verify the
+    //     discard+write `Ordered` commit replies immediately while gated with exact visibility.
+    runtime.block_on(window.discard("root", disk_cell.clone(), nb, nb)).unwrap();
+    let rewritten = pattern(0x7A, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            rewritten.as_ptr(),
+            vmm.window_addr(0, nb + ps) as *mut u8,
+            ps as usize,
+        );
+    }
+    let (flush2_entered, flush2_release, _gate2) =
+        super::handler::test_hooks::on_disk_flush_batch(cell_key);
+    let t_discard_write = std::time::Instant::now();
+    runtime
+        .block_on(window.commit_dirty("root", disk_cell.clone(), vec![nb + ps..nb + 2 * ps]))
+        .unwrap();
+    assert!(
+        t_discard_write.elapsed() < std::time::Duration::from_secs(2),
+        "discard+write Ordered commit blocked for {:?} while flush worker was gated",
+        t_discard_write.elapsed()
+    );
+    flush2_entered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("CommitWorker did not enter gated flush_queued_batch for discard+write commit");
+    assert_eq!(vmm.read_window(0, nb, nb + ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, nb + ps, nb + 2 * ps), rewritten);
+    let _ = flush2_release.send(());
+
+    // Detach drains `CommitWorker` (without snapshotting guest memory) so every async discard and
+    // multi-chunk write lands durably.
+    runtime.block_on(window.detach_disk("root", disk_cell.clone())).unwrap();
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+
+    // Reopen `BlockDevice` directly from `disk_embedded` and verify durable persistence.
+    let reopened = super::handler::open_blocks(&disk_embedded).unwrap();
+    let mut node0 = vec![0xFFu8; nb as usize];
+    reopened.read(0, &mut node0).unwrap();
+    assert_eq!(node0, vec![0u8; nb as usize]);
+    let mut node1_p0 = vec![0xFFu8; ps as usize];
+    let mut node1_p1 = vec![0xFFu8; ps as usize];
+    let mut node1_p2 = vec![0xFFu8; ps as usize];
+    reopened.read(nb, &mut node1_p0).unwrap();
+    reopened.read(nb + ps, &mut node1_p1).unwrap();
+    reopened.read(nb + 2 * ps, &mut node1_p2).unwrap();
+    assert_eq!(node1_p0, vec![0u8; ps as usize]);
+    assert_eq!(node1_p1, rewritten);
+    assert_eq!(node1_p2, vec![0u8; ps as usize]);
+    let mut persisted_large = vec![0u8; large_len as usize];
+    reopened.read(large_start, &mut persisted_large).unwrap();
+    assert_eq!(persisted_large, large_payload);
+}
+
+/// Review 857 #5004 + review 858 #5016: proves that a nested missing backing-page fault
+/// (`install_backing_page_sync`) triggered during chunk 2 of a >4 MiB streamed `Ordered` commit
+/// AFTER `pagemap::private_runs` selected the page AND AFTER chunk 1 already staged into
+/// `FlushState::unflushed_group` completes without deadlocking on `unflushed_group`.
+#[test]
+fn streamed_large_commit_handles_nested_backing_page_fault_without_deadlock() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let ram_size = 8 * ps;
+    let ram_image = pattern(0x63, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("nested-fault-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let large_start = 0u64;
+    let large_len: u64 = (5u64 << 20).next_multiple_of(ps);
+    let retired_off = (large_start + large_len).next_multiple_of(nb);
+    let disk_size = retired_off + nb;
+    let disk_path = versions.dir.path().join("nested-fault-disk");
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(retired_off, &pattern(0xEE, ps as usize)).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    let cell_key = std::sync::Arc::as_ptr(&disk_cell) as usize;
+
+    // Cap window mappings to 1 so `retired_off` materializes anonymously inside its `Entry::Lazy`
+    // UFFD-registered VMA (where `MADV_DONTNEED` triggers a missing fault ->
+    // `install_backing_page_sync`).
+    let limits = super::Limits {
+        mappings: super::Budget { memory: 64, windows: 1 },
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "nested-fault-vm", limits, ram_size);
+    let vmm =
+        std::sync::Arc::new(FakeVmm::start_with_wp(&backend, ram_size, &[("root", disk_size)]));
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                if let ToVmm::Map { id, region, entries } = message {
+                    vmm_reader.apply(id, region, &entries, &fds);
+                }
+            }
+        });
+    }
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+    let base = vmm.window_addr(0, 0) as u64;
+
+    // Materialize `retired_off`, overwrite it with `retired_updated`, and commit it synchronously
+    // so `retired_off` stays present as a private page (surviving `pagemap::private_runs`) while
+    // `BlockDevice` holds `retired_updated`.
+    assert_eq!(vmm.read_window(0, retired_off, retired_off + ps), pattern(0xEE, ps as usize));
+    let retired_updated = pattern(0x4C, ps as usize);
+    let large_payload = pattern(0xB7, large_len as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            retired_updated.as_ptr(),
+            vmm.window_addr(0, retired_off) as *mut u8,
+            ps as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            large_payload.as_ptr(),
+            vmm.window_addr(0, large_start) as *mut u8,
+            large_len as usize,
+        );
+    }
+    runtime
+        .block_on(window.commit_dirty_sync(
+            "root",
+            disk_cell.clone(),
+            vec![retired_off..retired_off + ps],
+        ))
+        .unwrap();
+
+    // Arm deterministic hooks:
+    // 1. `stage_done_rx` fires once chunk 0 has staged into `FlushState::unflushed_group`.
+    // 2. `copy_entered_rx` pauses chunk 1's `read_runs_snapshot` (which contains `retired_off`
+    //    because `retired_off` was present during `pagemap::private_runs`) right BEFORE
+    //    `process_vm_readv` reads it.
+    // 3. `backing_fault_rx` fires inside `install_backing_page_sync` for `retired_off` and reports
+    //    whether `unflushed_group` was populated with chunk 0 at that exact instant.
+    let (stage_done_rx, _stage_guard) =
+        super::handler::test_hooks::on_disk_unflushed_group_staged(cell_key);
+    let (copy_entered_rx, copy_release_tx, _copy_guard) =
+        super::handler::test_hooks::on_disk_copy_snapshot(base, retired_off);
+    let (backing_fault_rx, _backing_guard) =
+        super::handler::test_hooks::on_backing_page_sync(base, retired_off);
+
+    let rt_nested = runtime.clone();
+    let win_nested = window.clone();
+    let cell_nested = disk_cell.clone();
+    let (nested_tx, nested_rx) = std::sync::mpsc::channel();
+    let nested_thread = std::thread::spawn(move || {
+        let res = rt_nested.block_on(win_nested.commit_dirty(
+            "root",
+            cell_nested,
+            vec![large_start..large_start + large_len, retired_off..retired_off + ps],
+        ));
+        let _ = nested_tx.send(res);
+    });
+
+    stage_done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("chunk 0 did not stage into unflushed_group");
+    copy_entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("chunk 1 did not enter read_runs_snapshot with retired_off selected");
+
+    // Evict cache and `MADV_DONTNEED` `retired_off` AFTER `pagemap::private_runs` selected it and
+    // AFTER chunk 0 is staged in `unflushed_group`, then release chunk 1 so `process_vm_readv`
+    // triggers a genuine nested `install_backing_page_sync` fault!
+    daemon.host.cache().evict_least_used(None, |_| false);
+    // SAFETY: `retired_off` is page-aligned inside `FakeVmm`'s owned window mapping.
+    let madv = unsafe {
+        libc::madvise(
+            vmm.window_addr(0, retired_off) as *mut libc::c_void,
+            ps as usize,
+            libc::MADV_DONTNEED,
+        )
+    };
+    assert_eq!(madv, 0, "MADV_DONTNEED on retired_off failed");
+    let _ = copy_release_tx.send(());
+
+    let had_staged_prefix = backing_fault_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("chunk 1 did not trigger install_backing_page_sync on retired_off (#5016)");
+    assert!(
+        had_staged_prefix,
+        "expected chunk 0 to be staged in unflushed_group when install_backing_page_sync ran"
+    );
+    let nested_res = nested_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("streamed >4 MiB commit deadlocked on nested same-disk backing page fault (#5004)");
+    nested_thread.join().unwrap();
+    assert_eq!(nested_res, Ok(()));
+    assert_eq!(vmm.read_window(0, retired_off, retired_off + ps), retired_updated);
+
+    runtime.block_on(window.detach_disk("root", disk_cell.clone())).unwrap();
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+
+    let reopened = super::handler::open_blocks(&disk_embedded).unwrap();
+    let mut persisted_large = vec![0u8; large_len as usize];
+    reopened.read(large_start, &mut persisted_large).unwrap();
+    assert_eq!(persisted_large, large_payload);
+    let mut persisted_retired = vec![0u8; ps as usize];
+    reopened.read(retired_off, &mut persisted_retired).unwrap();
+    assert_eq!(persisted_retired, retired_updated);
+}
+
+/// Review 858 #5013: proves that when `Vm::run` replays a parked conflicting `Commit` followed by
+/// a parked `DetachDisk` in `deferred_reclaim_ops`, `serve_window` never coalesces a newer live
+/// `Commit` from `self.windows` across the parked `DetachDisk`.
+#[test]
+fn reclaim_deferred_window_commit_does_not_coalesce_across_parked_detach() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let ram_size = 8 * ps;
+    let ram_image = pattern(0x45, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("reclaim-coalesce-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let pages_per_node = nb / ps;
+    let disk_size = 4 * nb;
+    let disk_path = versions.dir.path().join("reclaim-coalesce-disk");
+    seed_disk_cell(&disk_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, false);
+
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 2 * pages_per_node * ps,
+        disk_private_reclaim_on_pressure: true,
+        reclaim_batch_nodes: Some(2),
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-coalesce-vm", limits, ram_size);
+    let vmm =
+        std::sync::Arc::new(FakeVmm::start_with_wp(&backend, ram_size, &[("disk_a", disk_size)]));
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    let (commit2_tx, commit2_rx) = std::sync::mpsc::channel();
+    let inject_commit2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        let inject_flag = std::sync::Arc::clone(&inject_commit2);
+        let win_inject = window.clone();
+        let cell_inject = disk_cell.clone();
+        let rt_inject = runtime.clone();
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                if let ToVmm::Map { id, region, entries } = message {
+                    // When `finish_active_reclaim` remaps reclaimed nodes back to `Entry::Lazy`
+                    // (AFTER `self.active_reclaim` was taken and BEFORE `Vm::run` pops `Commit1`
+                    // from `deferred_reclaim_ops`), enqueue `Commit2` synchronously into
+                    // `self.windows` before sending `FromVmm::Mapped` so `Commit2` is guaranteed
+                    // to be in the live channel when `serve_window(Commit1)` runs (#5013).
+                    if region == 1 && inject_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        let win_move = win_inject.clone();
+                        let cell_move = cell_inject.clone();
+                        let mut fut = Box::pin(async move {
+                            win_move.commit_dirty("disk_a", cell_move, vec![0..ps]).await
+                        });
+                        let waker = std::task::Waker::noop();
+                        let mut cx = std::task::Context::from_waker(waker);
+                        assert!(
+                            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+                            "Commit2 completed before reclaim remap reply"
+                        );
+                        let tx = commit2_tx.clone();
+                        rt_inject.spawn(async move {
+                            let _ = tx.send(fut.await);
+                        });
+                    }
+                    vmm_reader.apply(id, region, &entries, &fds);
+                }
+            }
+        });
+    }
+
+    assert_eq!(runtime.block_on(window.disk("disk_a", disk_cell.clone())), Ok(disk_size));
+    for node in 0..4u64 {
+        let data = pattern((node as u8).wrapping_add(0x21), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    runtime
+        .block_on(window.commit_dirty_sync("disk_a", disk_cell.clone(), vec![0..4 * nb]))
+        .unwrap();
+
+    let base_a = vmm.window_addr(0, 0) as u64;
+    let (entered_rx, release_tx, _gate) =
+        super::handler::test_hooks::on_reclaim_verify_entered(base_a);
+    let (parked_rx, _parked_guard) = super::handler::test_hooks::on_reclaim_op_parked(base_a);
+    crate::governor::set_pressured_for_test(daemon, true);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_a did not enter verify_reclaim_candidates");
+
+    // Park `Commit1` then `DetachDisk` on `disk_a` deterministically in FIFO order.
+    let (c1_tx, c1_rx) = std::sync::mpsc::channel();
+    {
+        let rt = runtime.clone();
+        let win = window.clone();
+        let cell = disk_cell.clone();
+        std::thread::spawn(move || {
+            let _ = c1_tx.send(rt.block_on(win.commit_dirty("disk_a", cell, vec![0..ps])));
+        });
+    }
+    parked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Commit1 was not parked in deferred_reclaim_ops");
+
+    let (detach_tx, detach_rx) = std::sync::mpsc::channel();
+    {
+        let rt = runtime.clone();
+        let win = window.clone();
+        let cell = disk_cell.clone();
+        std::thread::spawn(move || {
+            let _ = detach_tx.send(rt.block_on(win.detach_disk("disk_a", cell)));
+        });
+    }
+    parked_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("DetachDisk was not parked behind Commit1 in deferred_reclaim_ops");
+
+    // Arm live `Commit2` injection during `finish_active_reclaim`'s `Entry::Lazy` map RPC, then
+    // release verification.
+    inject_commit2.store(true, std::sync::atomic::Ordering::Release);
+    let _ = release_tx.send(());
+
+    assert_eq!(c1_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(detach_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(
+        commit2_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        Err(cladefs_core::Errno::EINVAL),
+        "live Commit2 coalesced past parked DetachDisk instead of failing on detached disk (#5013)"
+    );
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Review 864 #5069: when a device-wide window barrier (`Discard` or `DetachDisk`) is parked in
+/// `deferred_reclaim_ops` behind an active reclaim verification on that disk, `VqDiskFastPath`'s
+/// `barrier_parked` flag must force subsequent same-disk VQ commits—even on completely unprotected
+/// byte ranges—onto `Plan::Slow` so they cannot overtake the parked barrier via `Plan::Fast`.
+#[test]
+fn reclaim_parked_device_barrier_blocks_fast_vq_bypass() {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+
+    let ps = page_size();
+    let ram_size = 16 * ps;
+    let ram_image = pattern(0x47, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("reclaim-barrier-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let pages_per_node = nb / ps;
+    let disk_size = 6 * nb;
+    let disk_a_path = versions.dir.path().join("reclaim-barrier-disk-a");
+    let disk_b_path = versions.dir.path().join("reclaim-barrier-disk-b");
+    seed_disk_cell(&disk_a_path, disk_size, |_blocks| {});
+    seed_disk_cell(&disk_b_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, false);
+
+    let runtime = daemon.runtime().handle().clone();
+    let disk_a_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_a_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_b_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_b_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_a_cell = disk_a_embedded.open_cell().clone();
+    let disk_b_cell = disk_b_embedded.open_cell().clone();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 2 * pages_per_node * ps,
+        disk_private_reclaim_on_pressure: true,
+        reclaim_batch_nodes: Some(2),
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-barrier-vm", limits, ram_size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        ram_size,
+        &[("disk_a", disk_size), ("disk_b", disk_size)],
+    ));
+    let (cq_tx, cq_rx) = std::sync::mpsc::channel();
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                match message {
+                    ToVmm::Map { id, region, entries } => {
+                        vmm_reader.apply(id, region, &entries, &fds);
+                    }
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {
+                        let _ = cq_tx.send(message);
+                    }
+                    ToVmm::Persisted { .. } | ToVmm::Ready => {}
+                }
+            }
+        });
+    }
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk_a", disk_a_cell.clone())), Ok(disk_size));
+    assert_eq!(runtime.block_on(window.disk("disk_b", disk_b_cell.clone())), Ok(disk_size));
+    let _ = vmm.read(0, 12 * ps);
+
+    struct VqClient {
+        ram: *mut u8,
+        kick_fd: std::os::fd::OwnedFd,
+        call_fd: std::os::fd::OwnedFd,
+        base_gpa: u64,
+        ps: u64,
+        qsize: u16,
+        avail_idx: u16,
+    }
+    impl VqClient {
+        fn attach(
+            vmm: &FakeVmm,
+            cq_rx: &std::sync::mpsc::Receiver<ToVmm>,
+            id: u64,
+            device: &str,
+            base_gpa: u64,
+            ps: u64,
+            qsize: u16,
+        ) -> Self {
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let kick_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let call_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            protocol::send(
+                &vmm.stream,
+                &FromVmm::AttachCommitQueue {
+                    id,
+                    device: device.into(),
+                    size: qsize,
+                    desc_table: base_gpa,
+                    avail_ring: base_gpa + ps,
+                    used_ring: base_gpa + 2 * ps,
+                    next_avail: 0,
+                    next_used: 0,
+                },
+                &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+            )
+            .unwrap();
+            assert_eq!(
+                cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                ToVmm::CommitQueueAttached { id }
+            );
+            Self { ram: vmm.base.as_ptr(), kick_fd, call_fd, base_gpa, ps, qsize, avail_idx: 0 }
+        }
+
+        fn kick(&mut self, runs: &[(u64, u64)]) {
+            let desc_gpa = self.base_gpa;
+            let avail_gpa = self.base_gpa + self.ps;
+            let req_gpa = self.base_gpa + 3 * self.ps;
+            let runs_gpa = self.base_gpa + 4 * self.ps;
+            let resp_gpa = self.base_gpa + 5 * self.ps;
+            let write_ram = |gpa: u64, bytes: &[u8]| {
+                // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        self.ram.add(gpa as usize),
+                        bytes.len(),
+                    );
+                }
+            };
+            let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&addr.to_le_bytes());
+                b[8..12].copy_from_slice(&len.to_le_bytes());
+                b[12..14].copy_from_slice(&flags.to_le_bytes());
+                b[14..16].copy_from_slice(&next.to_le_bytes());
+                write_ram(desc_gpa + u64::from(idx) * 16, &b);
+            };
+            let mut hdr = [0u8; 8];
+            hdr[0..4].copy_from_slice(
+                &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+            );
+            hdr[4..8].copy_from_slice(&(runs.len() as u32).to_le_bytes());
+            write_ram(req_gpa, &hdr);
+            let mut runs_raw = Vec::with_capacity(runs.len() * 16);
+            for &(at, len) in runs {
+                runs_raw.extend_from_slice(&at.to_le_bytes());
+                runs_raw.extend_from_slice(&len.to_le_bytes());
+            }
+            write_ram(runs_gpa, &runs_raw);
+            write_ram(resp_gpa, &0xFFFF_FFFFu32.to_le_bytes());
+            put_desc(0, req_gpa, 8, 1, 1);
+            put_desc(1, runs_gpa, runs_raw.len() as u32, 1, 2);
+            put_desc(2, resp_gpa, 4, 2, 0);
+            let slot = u64::from(self.avail_idx % self.qsize);
+            write_ram(avail_gpa + 4 + slot * 2, &0u16.to_le_bytes());
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            write_ram(avail_gpa + 2, &self.avail_idx.to_le_bytes());
+            let one = 1u64;
+            // SAFETY: Writes 8-byte increment to owned `kick_fd`.
+            let wrote =
+                unsafe { libc::write(self.kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
+            assert_eq!(wrote, 8);
+        }
+
+        fn is_ready(&self) -> bool {
+            let mut pfd =
+                libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned `call_fd` with zero timeout.
+            unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
+        }
+
+        fn wait_status(&self, timeout_ms: i32) -> u32 {
+            let resp_gpa = self.base_gpa + 5 * self.ps;
+            let mut pfd =
+                libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned `call_fd`.
+            let polled = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            assert!(polled > 0, "timed out after {timeout_ms}ms waiting for VQ irq");
+            let mut count = 0u64;
+            // SAFETY: Reads 8-byte counter from owned `call_fd`.
+            let read =
+                unsafe { libc::read(self.call_fd.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
+            assert_eq!(read, 8);
+            let mut resp = [0u8; 4];
+            // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.ram.add(resp_gpa as usize),
+                    resp.as_mut_ptr(),
+                    4,
+                );
+            }
+            u32::from_le_bytes(resp)
+        }
+    }
+
+    let mut vq_a = VqClient::attach(&vmm, &cq_rx, 1, "disk_a", 0, ps, 8);
+    let mut vq_b = VqClient::attach(&vmm, &cq_rx, 2, "disk_b", 6 * ps, ps, 8);
+
+    // Case 1 (`disk_a`): parked `Discard` blocks a same-disk VQ commit on unprotected node 5 from
+    // overtaking via `Plan::Fast`; after release, `Discard` runs first (leaving node 5 zeroed) and
+    // `fp.barrier_parked` clears so subsequent fast VQ commits persist normally.
+    for node in 0..4u64 {
+        let data = pattern((node as u8).wrapping_add(0x21), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    runtime
+        .block_on(window.commit_dirty_sync("disk_a", disk_a_cell.clone(), vec![0..4 * nb]))
+        .unwrap();
+
+    let base_a = vmm.window_addr(0, 0) as u64;
+    let (entered_a, release_a, _gate_a) =
+        super::handler::test_hooks::on_reclaim_verify_entered(base_a);
+    let (parked_a, _parked_guard_a) = super::handler::test_hooks::on_reclaim_op_parked(base_a);
+    crate::governor::set_pressured_for_test(daemon, true);
+    entered_a
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_a did not enter verify_reclaim_candidates");
+
+    // Materialize unprotected node 5 with uncommitted data BEFORE parking `Discard`.
+    let node5_stale = pattern(0x5D, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            node5_stale.as_ptr(),
+            vmm.window_addr(0, 5 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+
+    let (discard_tx, discard_rx) = std::sync::mpsc::channel();
+    {
+        let rt = runtime.clone();
+        let win = window.clone();
+        let cell = disk_a_cell.clone();
+        std::thread::spawn(move || {
+            let _ = discard_tx.send(rt.block_on(win.discard("disk_a", cell, 5 * nb, ps)));
+        });
+    }
+    parked_a
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Discard on disk_a was not parked in deferred_reclaim_ops");
+
+    // Kick VQ commit on unprotected node 5: must route to `Plan::Slow` and park behind `Discard`!
+    vq_a.kick(&[(5 * nb, ps)]);
+    parked_a
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("VQ commit on unprotected node 5 bypassed parked Discard via Plan::Fast (#5069)");
+    assert!(
+        !vq_a.is_ready(),
+        "VQ commit completed while parked Discard and reclaim verification were still gated"
+    );
+
+    crate::governor::set_pressured_for_test(daemon, false);
+    let _ = release_a.send(());
+    assert_eq!(discard_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(vq_a.wait_status(5000), 0);
+
+    // Confirm `fp.barrier_parked` cleared after `Discard` ran by committing node 4 via VQ.
+    let node4_after = pattern(0x6E, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            node4_after.as_ptr(),
+            vmm.window_addr(0, 4 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+    vq_a.kick(&[(4 * nb, ps)]);
+    assert_eq!(vq_a.wait_status(5000), 0);
+    runtime.block_on(window.detach_disk("disk_a", disk_a_cell.clone())).unwrap();
+    drop(_parked_guard_a);
+    drop(_gate_a);
+
+    // Case 2 (`disk_b`): parked `DetachDisk` blocks a same-disk VQ commit on unprotected node 5
+    // from overtaking via `Plan::Fast`; once released, `DetachDisk` runs first and the parked VQ
+    // commit fails with `EINVAL` without writing to `disk_b`.
+    for node in 0..4u64 {
+        let data = pattern((node as u8).wrapping_add(0x41), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(1, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    runtime
+        .block_on(window.commit_dirty_sync("disk_b", disk_b_cell.clone(), vec![0..4 * nb]))
+        .unwrap();
+
+    let base_b = vmm.window_addr(1, 0) as u64;
+    let (entered_b, release_b, _gate_b) =
+        super::handler::test_hooks::on_reclaim_verify_entered(base_b);
+    let (parked_b, _parked_guard_b) = super::handler::test_hooks::on_reclaim_op_parked(base_b);
+    crate::governor::set_pressured_for_test(daemon, true);
+    entered_b
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_b did not enter verify_reclaim_candidates");
+
+    let node5_b_stale = pattern(0x77, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            node5_b_stale.as_ptr(),
+            vmm.window_addr(1, 5 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+
+    let (detach_tx, detach_rx) = std::sync::mpsc::channel();
+    {
+        let rt = runtime.clone();
+        let win = window.clone();
+        let cell = disk_b_cell.clone();
+        std::thread::spawn(move || {
+            let _ = detach_tx.send(rt.block_on(win.detach_disk("disk_b", cell)));
+        });
+    }
+    parked_b
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("DetachDisk on disk_b was not parked in deferred_reclaim_ops");
+
+    vq_b.kick(&[(5 * nb, ps)]);
+    parked_b.recv_timeout(std::time::Duration::from_secs(5)).expect(
+        "VQ commit on unprotected node 5 bypassed parked DetachDisk via Plan::Fast (#5069)",
+    );
+    assert!(
+        !vq_b.is_ready(),
+        "VQ commit completed while parked DetachDisk and reclaim verification were still gated"
+    );
+
+    crate::governor::set_pressured_for_test(daemon, false);
+    let _ = release_b.send(());
+    assert_eq!(detach_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(
+        vq_b.wait_status(5000),
+        cladefs_core::Errno::EINVAL.raw().cast_unsigned(),
+        "VQ commit parked behind DetachDisk must fail with EINVAL after detach (#5069)"
+    );
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+
+    // Verify durable contents on both disks:
+    // - `disk_a` node 5 is zeroes (`Discard` ran before VQ commit) and node 4 has `0x6E`.
+    // - `disk_b` node 5 is zeroes (`DetachDisk` ran before VQ commit; `0x77` was never persisted).
+    let reopened_a = super::handler::open_blocks(&disk_a_embedded).unwrap();
+    let mut out = vec![0xFFu8; ps as usize];
+    reopened_a.read(5 * nb, &mut out).unwrap();
+    assert_eq!(
+        out,
+        vec![0u8; ps as usize],
+        "disk_a node 5 persisted stale bytes past parked Discard (#5069)"
+    );
+    reopened_a.read(4 * nb, &mut out).unwrap();
+    assert_eq!(out, node4_after, "disk_a node 4 did not persist after Discard barrier cleared");
+
+    let reopened_b = super::handler::open_blocks(&disk_b_embedded).unwrap();
+    reopened_b.read(5 * nb, &mut out).unwrap();
+    assert_eq!(
+        out,
+        vec![0u8; ps as usize],
+        "disk_b node 5 persisted bytes past parked DetachDisk (#5069)"
+    );
 }

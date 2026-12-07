@@ -2659,7 +2659,7 @@ mod tests {
                     cell_dir.clone(),
                     1 << 22,
                     CellId { tenant: 0, id: 0 },
-                    (None, bucket_cell::cell::Kind::Disk, None, None, true),
+                    (None, bucket_cell::cell::Kind::Disk, None, true),
                 )
                 .await
                 .unwrap();

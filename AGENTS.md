@@ -37,30 +37,41 @@ of a batch.
 - Read the code a change touches, and its tests, before writing it, so that the batch compiles
   with few fixes.
 - Write the tests for each change with it, in the same batch.
-- Then, on `hotbed` (below): build and test once with **Bazel** (preferred; both Bazel and Cargo
-  are kept working, see below) — `bazel build`, `bazel build --config=clippy-cladefs`, `bazel test`
-  — and one run of the workspace and guest suites.
-- While a batch's remote run goes, write the next batch rather than wait for it.
-- Between, fast targeted tests: `bazel test //crates/<crate>:...` (cached across runs), or the
-  Cargo unit profile (~1 min): `cargo nextest run --workspace --profile unit`
-  (`CLADEFS_TEST_PARTS=unit scripts/test.sh`), which leaves out the simulations, the fault
-  explorations and every test that takes 5 s or more (`.config/nextest.toml`).
+- Then, on `hotbed` (below), split verification into two tiers using **Bazel** (always):
+  1. **Fast gate first (1–3 min):** targeted `bazel test //crates/<touched>/...` and
+     `bazel build --config=clippy-cladefs //crates/<touched>/...`. Fix compile, lint, and unit
+     errors before running slow suites.
+  2. **Slow gate once before landing:** `--config=madsim`, full `//crates/...` clippy, `//go/...`,
+     `scripts/check-tla.sh`, and guest/workspace suites—never bundle all suites into one
+     monolithic 40–80 min job where a late failure discards the whole run.
+- While a batch's remote run goes, write the next batch rather than wait for it—do not spin in
+  `while true; do hotbed poll`, chained `hotbed poll` loops, or rapid timer polling.
+- Between, fast targeted tests: `bazel test //crates/<crate>/...` (cached across runs).
 - Measure a change on its own only when isolating it is the point of the measurement (an A/B on
   one test host).
 
-### Prefer Bazel; keep Cargo and Bazel in sync
+### Always use Bazel on Hotbed; keep Cargo and Bazel in sync
 
-The user's rule (2026-11-26): **prefer Bazel** (`bazel build` / `bazel test` on `hotbed`) over
-Cargo, Go, Make, and Vitest for day-to-day builds, tests, clippy, and cross-language checks, while
-keeping both Bazel and Cargo working for now.
+The user's rule (2026-11-26, strengthened 2026-12-07): **always use Bazel** (`bazel build` /
+`bazel test` on `hotbed`) instead of Cargo, `scripts/test.sh`, Go, Make, or Vitest for day-to-day
+builds, tests, clippy, `madsim`, and cross-language checks, while keeping both Bazel and Cargo
+manifests working.
 
 - Common configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`,
   `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`) and top-level bundles in
   `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`,
   `//guide/...`, `//scripts/...`, `//specs/...`).
+- **Preserve the warm base cache:** never `rm -rf target/...`, never set `CARGO_INCREMENTAL=0`,
+  never run `git clean -fd` + manual patch piping over Hotbed sync, never run both Bazel and Cargo
+  builds in the same job, and never pass ad-hoc `--action_env=...` / `--host_action_env=...` flags
+  on the CLI (they diverge from `.hotbed/steps/160-bazel-build.sh`'s warm base cache key; put any
+  required env into `.bazelrc`).
+- **Avoid `bash -lc` in `hotbed run`:** login shells drop `bazel`/`cargo` from `PATH` (`ec=127`).
+  Invoke `hotbed run -- bazel ...` directly or use `bash -c`.
 - Keep `Cargo.toml`/`Cargo.lock` and `BUILD.bazel`/`MODULE.bazel` in sync whenever adding or moving
   a crate, binary, test, or dependency (`_MEMBER_MANIFESTS` in `MODULE.bazel` for new workspace
-  crates; Cargo/`cargo nextest`/`scripts/test.sh` remain supported).
+  crates; Cargo/`cargo nextest`/`scripts/test.sh` remain supported for manifest-sync checks and
+  Cargo-only tools like `cargo fmt` / `cargo deny`).
 
 ### Every compile runs on hotbed; the workstation compiles nothing
 
@@ -235,7 +246,7 @@ Omitting `--mode` defaults to `always` when `--body` is empty and `on_demand` wh
 
 The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every persistent on-disk and
 bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
-replica directories, ephemeral hosts, extent frames, fast WAL, block devices, Fxfs, all KMS
+replica directories, ephemeral hosts, extent frames, block devices, Fxfs, all KMS
 backends, and Firecracker snapshot extent state) is pinned by its golden corpus under
 `formats/<family>/`, while upgrade gating is collapsed to **two linear monotonic ratchet numbers**
 stored in each bucket's `formats` object (`storage` for the host binary release train, and `fxfs`
@@ -321,8 +332,8 @@ The user's rule (2026-11-15, TASK-433): cladefs holds what it caches in memory o
 The user's rule (2026-12-06, after board 16619): `fsync` (`VIRTIO_EXTENT_COMMIT_DIRTY` on `F_DISK`,
 and the FUSE/9P/NFS/Fxfs sync paths) does the minimum work needed to satisfy its ordering or
 durability guarantee—nothing else. Keep the commit reply path limited to capturing dirty data and
-enforcing the requested barrier (`Ordered` copies and enqueues; `FastWal` waits for WAL
-durability); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
+enforcing the requested barrier (`Ordered` copies and enqueues; stronger durability levels wait for
+their barrier); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
 flushing, large-commit writeback, compaction, verification) onto background threads or tasks so it
 never stalls guest `fsync` replies.
 

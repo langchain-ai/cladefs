@@ -96,8 +96,7 @@ impl Host {
 
     /// cladefs: `cell`, of the bucket `bucket` names, made here, its head's making not done as its
     /// last opening here closed, given up on, as its deletion does (board 16305): no opening adopts
-    /// it after. Returns, once its making is done, what its deleter ends its head as
-    /// ([`bucket_cell::lifecycle::delete_as_made`]): the token of its placement, the one its head
+    /// it after. Returns, once its making is done, the token of its placement, the one its head
     /// carries if its making made it, else its own, as planned or raised since; and its head as
     /// planned. None at all if no opening left it so.
     pub fn give_up_unborn(
@@ -107,11 +106,8 @@ impl Host {
     ) -> Option<futures::future::BoxFuture<'static, (u64, bucket_cell::layout::Head)>> {
         use futures::FutureExt as _;
         let unborn = self.takings.give_up(cell, bucket)?;
-        // A making that failed may yet have left the cell to be made by another (board 16492): a
-        // zonal made record of a cell made at a fast WAL level, which a taker, or the sweep of
-        // its zonal bucket, would make the cell again by; or a create that landed unanswered
-        // (board 16429). Its deletion ends it in the bucket whatever its making did: its record,
-        // as planned, deleted where none is, which they find.
+        // A making that failed may yet have left a create that landed unanswered (board 16429).
+        // Its deletion ends it in the bucket whatever its making did.
         let making = unborn.making.clone();
         let ended = move |made: Result<bucket_cell::head::Held, crate::upload::Failure>| {
             let token = match made {

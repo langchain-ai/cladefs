@@ -36,12 +36,6 @@ upload_memory = "512MiB"
 # AWS_REGION = "eu-west-1"
 # CLADEFS_KMS = "aws-kms://eu-west-1?key=alias/cladefs-tenant-{tenant}"
 
-# Optional appendable zonal Fast WAL object store (doc-29; S3 Express One Zone directory bucket):
-# [fast_wal]
-# bucket = "s3://my-bucket--use1-az4--x-s3/wal"
-# allowed_buckets = ["s3://my-bucket--use1-az6--x-s3/wal"]
-# large_extent_bytes = "256KiB"
-
 [kms]
 # Must match the home bucket's pinned `kms` recorded at `format-bucket` / `add-bucket` time.
 url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"

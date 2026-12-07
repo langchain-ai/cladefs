@@ -92,20 +92,12 @@ async fn some_cell(bucket: &RoutedBucket, own: CellId) -> CellId {
 /// after a pause as the seed says, as a holder of its own (`HOLDERS`, `round`, `pass`). A pass that
 /// fails, as the bucket's faults fail its requests, or leaves its cell to another, says so in the
 /// log alone: the next one decides anew.
-async fn passes(
-    bucket: Arc<RoutedBucket>,
-    fast: Option<Arc<crate::FastBuckets>>,
-    cell: u64,
-    round: u64,
-    one_cell: f64,
-) {
-    let fast_buckets = fast.as_ref().map(|f| f.named_buckets()).unwrap_or_default();
+async fn passes(bucket: Arc<RoutedBucket>, cell: u64, round: u64, one_cell: f64) {
     for pass in 0..=u64::MAX {
         let pause = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..300));
         madsim::time::sleep(pause).await;
         let holder = HOLDERS | (round << 20) | pass;
-        let mut collector =
-            Collector::new().fast_buckets(fast_buckets.clone()).exclusive_fast_buckets(true);
+        let mut collector = Collector::new();
         if madsim::rand::thread_rng().gen_bool(one_cell) {
             let of = some_cell(&bucket, CellId { tenant: 0, id: cell }).await;
             let report = collector.collect_cell(&*bucket, of, holder).await;
@@ -134,13 +126,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
     };
     let node = collector_node(round.bucket, number);
     let id = node.id();
-    let passing = node.spawn(passes(
-        round.bucket.clone(),
-        round.fast.cloned(),
-        round.cell,
-        round.round,
-        one_cell,
-    ));
+    let passing = node.spawn(passes(round.bucket.clone(), round.cell, round.round, one_cell));
     let mut tasks = vec![passing];
     if kills {
         let n = round.round;
@@ -190,14 +176,8 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         .map_err(|errno| format!("syncing cell {cell} before the last sweeps: {errno:?}"))?;
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
-    let fast_buckets = healed.fast.map(|f| f.named_buckets()).unwrap_or_default();
-    let sweeping = async move {
-        if fast_buckets.is_empty() {
-            bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop)
-        } else {
-            sweep_until_quiet(&bucket, fast_buckets).await
-        }
-    };
+    let sweeping =
+        async move { bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop) };
     node.spawn(sweeping)
         .await
         .unwrap()
@@ -208,9 +188,6 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         let left = left.await.unwrap();
         if !left.is_empty() {
             return Err(format!("the collector's last sweeps left garbage: {left:?}"));
-        }
-        if let Some(fast) = healed.fast {
-            check_no_deleted_fast_wal(&healed.bucket, fast).await?;
         }
     }
     // cladefs: the cell's head a taking record of layout 39, its progress per-epoch states (doc-33,
@@ -277,478 +254,6 @@ pub(crate) const COLLECTOR_DIES_FORKING: Profile = Profile { forks: true, ..COLL
 pub(crate) const COLLECTOR_DIES_ABANDONING: Profile =
     Profile { lose: true, ..COLLECTOR_DIES_FORKING };
 
-/// cladefs: the collector killed midway, a fast WAL cell taken over by hosts of either zone, their
-/// disks lost at times: the collector keeps the large extents of the epoch the active fast WAL is
-/// of, past a take's bump of the head's (`protect_wal_epoch`). No frees or versions, as
-/// `Profile::FAST_WAL` has none.
-pub(crate) const COLLECTOR_DIES_FAST_WAL: Profile =
-    Profile { collector_dies: true, collector: true, ..Profile::FAST_WAL };
-
-/// Runs production [`bucket_cell::sweep::Sweep`] configured with `fast_buckets` until two
-/// consecutive sweeps delete and retire nothing (board 14460, review 483 #3041, #3049).
-async fn sweep_until_quiet(
-    bucket: &Arc<RoutedBucket>,
-    fast_buckets: Vec<(String, Arc<bucket_cell::any_bucket::AnyBucket>)>,
-) -> Result<(), bucket_cell::Error> {
-    use bucket_cell::sweep::{Limits, Mode, Sweep};
-    let sweep = Sweep { mode: Mode::Delete, at_once: 4, lease: 0, slowest: 0, spawned: true };
-    let limits = Limits { fast_buckets, exclusive_fast_buckets: true, ..Limits::default() };
-    let own = bucket.own();
-    let mut quiet = 0usize;
-    for _ in 0..32 {
-        let swept = sweep.run_limited(bucket, Some(&own), None, &limits, |_| {}).await;
-        if !swept.complete() {
-            return Err(bucket_cell::Error::Read(format!(
-                "production sweep incomplete: {swept:?}"
-            )));
-        }
-        if swept.report.deleted == 0 && swept.report.retired == 0 && swept.report.removed == 0 {
-            quiet += 1;
-            if quiet >= 2 {
-                return Ok(());
-            }
-        } else {
-            quiet = 0;
-        }
-    }
-    Err(bucket_cell::Error::Read("production sweep did not quiesce".to_owned()))
-}
-
-/// Checks that no fast WAL bucket still holds `Kind::Wal` objects of any deleted or absent cell,
-/// nor any `Kind::SharedWal` objects whose `(host_incarnation, stream_epoch)` is no longer named
-/// by any live cell's cold head (board 14460, board 16165, review 483 #3049, review 624 #3940),
-/// but the fences the sweep keeps: a v2 stream's 24-byte `CFTX`, and a v3 stream's fenced tail
-/// ([`kept_v3_fence`], board 16490).
-async fn check_no_deleted_fast_wal(
-    cold: &RoutedBucket,
-    fast: &crate::FastBuckets,
-) -> Result<(), String> {
-    use futures::StreamExt as _;
-    let mut live_shared: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
-    let mut cold_cells = std::pin::pin!(bucket_cell::cell::listed(&*cold));
-    while let Some(cell) = cold_cells.next().await {
-        let cell = cell.map_err(|err| format!("listing cold cells: {err}"))?;
-        if let Some(head) = bucket_cell::head::get(cold, cell)
-            .await
-            .map_err(|err| format!("reading cold head of {cell}: {err}"))?
-            && !head.deleted()
-            && let Some(shared) =
-                head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).and_then(|a| a.shared)
-        {
-            live_shared.insert((shared.host_incarnation, shared.stream_epoch));
-        }
-    }
-    for (url, bucket) in fast.named_buckets() {
-        let listed = bucket_cell::bucket::list(&*bucket, "")
-            .await
-            .map_err(|err| format!("listing fast bucket {url}: {err}"))?;
-        // Of each host incarnation's shared streams, the newest listed, and of each stream, its
-        // highest segment.
-        let mut newest: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
-        let mut tails: std::collections::BTreeMap<(u64, u64), u64> =
-            std::collections::BTreeMap::new();
-        for meta in &listed {
-            if let bucket_cell::layout::Kind::SharedWal {
-                host_incarnation,
-                stream_epoch,
-                segment,
-            } = bucket_cell::layout::kind(&meta.key)
-            {
-                let at = newest.entry(host_incarnation).or_default();
-                *at = (*at).max(stream_epoch);
-                let tail = tails.entry((host_incarnation, stream_epoch)).or_default();
-                *tail = (*tail).max(segment);
-            }
-        }
-        for meta in listed {
-            match bucket_cell::layout::kind(&meta.key) {
-                bucket_cell::layout::Kind::Wal { cell, .. } => {
-                    let live = bucket_cell::head::get(cold, cell)
-                        .await
-                        .map_err(|err| format!("reading cold head of {cell}: {err}"))?
-                        .is_some_and(|head| !head.deleted());
-                    if !live {
-                        return Err(format!(
-                            "fast bucket {url} still holds {} of deleted cell {cell}",
-                            meta.key
-                        ));
-                    }
-                }
-                bucket_cell::layout::Kind::SharedWal {
-                    host_incarnation,
-                    stream_epoch,
-                    segment,
-                } => {
-                    let stream = (host_incarnation, stream_epoch);
-                    // A v3 stream's fenced tail, its host's newest stream's, the barrier the sweep
-                    // keeps (board 16490).
-                    if !live_shared.contains(&stream)
-                        && newest.get(&host_incarnation) == Some(&stream_epoch)
-                        && tails.get(&stream) == Some(&segment)
-                        && kept_v3_fence(&bucket, &meta).await?
-                    {
-                        continue;
-                    }
-                    if !live_shared.contains(&stream) {
-                        // A 24-byte `CFTX` empty fence MUST be retained to block late offset-0
-                        // writer appends (review 649 `#4056`); any data segment or `CFTT` rolled
-                        // tombstone on a dead fenced stream must be reclaimed.
-                        let is_cftx = if meta.size == 24 {
-                            bucket_cell::bucket::get(&*bucket, &meta.key)
-                                .await
-                                .map_err(|err| format!("reading {}: {err}", meta.key))?
-                                .is_some_and(|obj| {
-                                    obj.bytes.len() == 24 && &obj.bytes[..4] == b"CFTX"
-                                })
-                        } else {
-                            false
-                        };
-                        if !is_cftx {
-                            return Err(format!(
-                                "fast bucket {url} still holds unreclaimed shared WAL {} \
-                                 (size={}, incarnation={host_incarnation}, stream={stream_epoch})",
-                                meta.key, meta.size
-                            ));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// cladefs: whether `meta`, of a v3 shared stream (`CFWAL003`, board 16490), is a fence the sweep
-/// keeps as its stream's barrier: a 48-byte v3 `CFTX`, or a segment ending in a 44-byte `CFWX`
-/// record. Its framing unchecked: the oracle's question is only what the sweep left.
-async fn kept_v3_fence(
-    bucket: &bucket_cell::any_bucket::AnyBucket,
-    meta: &bucket_cell::bucket::Meta,
-) -> Result<bool, String> {
-    let Some(obj) = bucket_cell::bucket::get(bucket, &meta.key)
-        .await
-        .map_err(|err| format!("reading {}: {err}", meta.key))?
-    else {
-        return Ok(false);
-    };
-    let bytes = &obj.bytes;
-    let cftx = bytes.len() == 48 && bytes.starts_with(b"CFTX") && bytes[4..8] == 3u32.to_le_bytes();
-    let fenced = bytes.starts_with(b"CFWAL003")
-        && bytes.len() >= 56 + 44
-        && &bytes[bytes.len() - 44..bytes.len() - 40] == b"CFWX";
-    Ok(cftx || fenced)
-}
-
-/// cladefs: board 14460, review 483 #3041/#3049: deleting a fast WAL cell written across zones by
-/// real `cladefsd` daemons and running production [`bucket_cell::sweep::Sweep`] configured with
-/// the zonal fast buckets reclaims every `<cell>wal/` object across all zones and leaves no cold
-/// garbage behind.
-#[madsim::test]
-async fn deleted_fast_wal_cells_leave_no_wal_objects_after_production_sweep() {
-    let (bucket, faults) = crate::world();
-    let fast = crate::fast_buckets();
-    let (nodes, _roots) = crate::hosts_keeping(3, &bucket, crate::Kept::NONE, Some(fast.clone()));
-    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
-    let manager = crate::manager();
-    let told = Arc::new(crate::Told::default());
-    faults.set(bucket_cell::faults::Odds::NONE);
-    for f in &fast.faults {
-        f.set(bucket_cell::faults::Odds::NONE);
-    }
-
-    let cell = manager.spawn(crate::make_fast_wal_cell(1)).await.unwrap();
-    // Write on host 1 (zone 0), then take over on host 2 (zone 1) and write again so fast WAL
-    // objects exist in BOTH zones before deletion (review 484 #3061).
-    let handle = madsim::runtime::Handle::current();
-    let node0 = handle.get_node(nodes[0].id()).unwrap();
-    let node1 = handle.get_node(nodes[1].id()).unwrap();
-    let wrote0 = node0.spawn(crate::write_round(Some(cell), 0, 4, told.clone())).await.unwrap();
-    assert_eq!(wrote0, Some(cell), "zone 0 write_round must succeed");
-    manager
-        .spawn(async move { crate::try_take(2, cell, crate::token_of(1)).await })
-        .await
-        .unwrap()
-        .unwrap();
-    let wrote1 = node1.spawn(crate::write_round(Some(cell), 1, 4, told.clone())).await.unwrap();
-    assert_eq!(wrote1, Some(cell), "zone 1 write_round must succeed");
-
-    // Stop host daemons so no writer appends after deletion, then delete the cell.
-    for node in &nodes {
-        node_local::kill(node.id()).await;
-    }
-    let cid = CellId { tenant: 0, id: cell };
-    let named = fast.named_buckets();
-    assert!(named.len() >= 2, "expected at least 2 fast WAL zones");
-    for (url, fast_bucket) in &named {
-        let zone_wal = bucket_cell::bucket::list(&**fast_bucket, "")
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|meta| {
-                matches!(
-                    bucket_cell::layout::kind(&meta.key),
-                    bucket_cell::layout::Kind::Wal { cell: of, .. } if of == cid
-                ) || matches!(
-                    bucket_cell::layout::kind(&meta.key),
-                    bucket_cell::layout::Kind::SharedWal { .. }
-                )
-            })
-            .count();
-        assert!(zone_wal > 0, "expected fast WAL objects for cell {cid} in {url} before deletion");
-    }
-    assert!(
-        bucket_cell::lifecycle::delete_existing(&*bucket, cid, 99, u64::MAX).await.unwrap(),
-        "expected fast WAL cell to be live before deletion"
-    );
-
-    // First run an unconfigured production Sweep (no fast_buckets): it must retain the final
-    // head so fast WAL objects are never orphaned (review 483 #3041).
-    let gc_node = collector_node(&bucket, HEALED_AT);
-    let unconfigured_bucket = bucket.clone();
-    gc_node
-        .spawn(async move {
-            use bucket_cell::sweep::{Limits, Mode, Sweep};
-            let sweep =
-                Sweep { mode: Mode::Delete, at_once: 4, lease: 0, slowest: 0, spawned: true };
-            let own = unconfigured_bucket.own();
-            let swept = sweep
-                .run_limited(&unconfigured_bucket, Some(&own), None, &Limits::default(), |_| {})
-                .await;
-            assert!(swept.complete(), "unconfigured sweep failed: {swept:?}");
-        })
-        .await
-        .unwrap();
-    assert!(
-        bucket_cell::head::get(&*bucket, cid).await.unwrap().is_some(),
-        "unconfigured production sweep must retain final head naming an unconfigured fast bucket"
-    );
-
-    // Now run production Sweep with the zonal fast buckets configured.
-    let sweep_bucket = bucket.clone();
-    let fast_buckets = fast.named_buckets();
-    gc_node
-        .spawn(async move { sweep_until_quiet(&sweep_bucket, fast_buckets).await })
-        .await
-        .unwrap()
-        .unwrap();
-
-    check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
-    assert!(
-        bucket_cell::head::get(&*bucket, cid).await.unwrap().is_none(),
-        "configured production sweep must remove final head once fast WAL is reclaimed"
-    );
-    let left = gc_node
-        .spawn({
-            let bucket = bucket.clone();
-            async move { bucket_cell::testing::uncollected(&*bucket).await }
-        })
-        .await
-        .unwrap();
-    assert!(left.is_empty(), "production sweep left cold garbage: {left:?}");
-}
-
-/// Board 16165 / review 624 `#3940`: restarting a daemon with host-shared fast WAL cells gives it
-/// a new random `host_incarnation`; once the reopened cells activate on the new incarnation,
-/// production `Sweep` deletes every `hosts/<old_incarnation>/wal/...` object while keeping the
-/// live incarnation's stream intact: of a bucket at `storage` 5, fast WAL v2.
-#[madsim::test]
-async fn shared_fast_wal_restart_sweeps_old_incarnation_streams() {
-    restart_sweeps_old_incarnation_streams(5).await;
-}
-
-/// Board 16490: [`shared_fast_wal_restart_sweeps_old_incarnation_streams`] of a bucket at
-/// `storage` 6, fast WAL v3, whose records the collector cannot write: the old incarnation's
-/// superseded streams go whole, its newest loses the segments before its fenced tail, which stays
-/// as it was, and nothing is written into any of them.
-#[madsim::test]
-async fn shared_fast_wal_v3_restart_sweeps_old_incarnation_streams() {
-    restart_sweeps_old_incarnation_streams(6).await;
-}
-
-/// The restart and sweep of the tests above, of a bucket at `storage`.
-async fn restart_sweeps_old_incarnation_streams(storage: u32) {
-    let (bucket, faults) = crate::world();
-    let gates = formats::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::gates::spread(gates, &*bucket).await.unwrap();
-    let fast = crate::fast_buckets();
-    let (nodes, _roots) = crate::hosts_keeping(2, &bucket, crate::Kept::NONE, Some(fast.clone()));
-    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
-    let manager = crate::manager();
-    let told = Arc::new(crate::Told::default());
-    faults.set(bucket_cell::faults::Odds::NONE);
-    for f in &fast.faults {
-        f.set(bucket_cell::faults::Odds::NONE);
-    }
-
-    let cell = manager.spawn(crate::make_fast_wal_cell(1)).await.unwrap();
-    let handle = madsim::runtime::Handle::current();
-    let node0 = handle.get_node(nodes[0].id()).unwrap();
-    assert_eq!(
-        node0.spawn(crate::write_round(Some(cell), 0, 4, told.clone())).await.unwrap(),
-        Some(cell)
-    );
-
-    let cid = CellId { tenant: 0, id: cell };
-    let head_before = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
-    let old_inc = head_before
-        .fast_wal
-        .as_ref()
-        .and_then(|fw| fw.active.as_ref())
-        .and_then(|a| a.shared)
-        .expect("cell must run on host-shared fast WAL (storage v5 or later)")
-        .host_incarnation;
-
-    // Kill and restart host 1 -> boots with a fresh random `host_incarnation`, reopens cell.
-    crate::restart_host(nodes[0].id()).await;
-    manager
-        .spawn(async move { crate::try_take(1, cell, crate::token_of(1)).await })
-        .await
-        .unwrap()
-        .unwrap();
-    let node0_after = handle.get_node(nodes[0].id()).unwrap();
-    assert_eq!(
-        node0_after.spawn(crate::write_round(Some(cell), 1, 4, told.clone())).await.unwrap(),
-        Some(cell)
-    );
-    let head_after = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
-    let new_inc = head_after
-        .fast_wal
-        .as_ref()
-        .and_then(|fw| fw.active.as_ref())
-        .and_then(|a| a.shared)
-        .expect("reopened cell must run on new host-shared incarnation")
-        .host_incarnation;
-    assert_ne!(old_inc, new_inc, "restarted daemon must mint a new host_incarnation");
-
-    // The old incarnation's shared WAL objects, by key, and its streams' newest and tails.
-    let old_objects = || async {
-        let mut found = std::collections::BTreeMap::new();
-        for (_, fb) in fast.named_buckets() {
-            for meta in
-                bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
-                    .await
-                    .unwrap()
-            {
-                if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
-                    bucket_cell::layout::kind(&meta.key)
-                    && host_incarnation == old_inc
-                {
-                    let obj = bucket_cell::bucket::get(&*fb, &meta.key).await.unwrap().unwrap();
-                    found.insert(meta.key.clone(), obj.bytes.to_vec());
-                }
-            }
-        }
-        found
-    };
-    let before = old_objects().await;
-    let v3 = |bytes: &[u8]| {
-        bytes.starts_with(b"CFWAL003") || (bytes.len() == 48 && bytes[4..8] == 3u32.to_le_bytes())
-    };
-    assert!(!before.is_empty(), "old incarnation {old_inc} wrote no shared WAL");
-    assert!(
-        before.values().all(|bytes| v3(bytes) == (storage >= 6)),
-        "storage {storage}'s streams are of fast WAL {}",
-        if storage >= 6 { "v3" } else { "v2" }
-    );
-
-    // Run production Sweep with exclusive fast buckets: of v2, the old incarnation's fenced stream
-    // MUST be compacted down to a 24-byte `CFTX` fence (with all data reclaimed and late offset-0
-    // appends still blocked, `#4056`); of v3, its superseded streams deleted and its newest down
-    // to its fenced tail, untouched (board 16490); the new incarnation's stream intact.
-    let gc_node = collector_node(&bucket, HEALED_AT);
-    let sweep_bucket = bucket.clone();
-    let fast_buckets = fast.named_buckets();
-    gc_node
-        .spawn(async move { sweep_until_quiet(&sweep_bucket, fast_buckets).await })
-        .await
-        .unwrap()
-        .unwrap();
-
-    check_no_deleted_fast_wal(&bucket, &fast).await.unwrap();
-    let after = old_objects().await;
-    let mut new_present = 0usize;
-    for (_, fb) in fast.named_buckets() {
-        for meta in bucket_cell::bucket::list(&*fb, bucket_cell::layout::SHARED_WAL_HOSTS_PREFIX)
-            .await
-            .unwrap()
-        {
-            if let bucket_cell::layout::Kind::SharedWal { host_incarnation, .. } =
-                bucket_cell::layout::kind(&meta.key)
-                && host_incarnation == new_inc
-            {
-                new_present += 1;
-            }
-        }
-    }
-    assert!(new_present > 0, "live incarnation {new_inc} shared WAL objects must be preserved");
-    let mut by_stream: std::collections::BTreeMap<u64, Vec<&[u8]>> =
-        std::collections::BTreeMap::new();
-    for (key, bytes) in &after {
-        if let bucket_cell::layout::Kind::SharedWal { stream_epoch, .. } =
-            bucket_cell::layout::kind(key)
-        {
-            by_stream.entry(stream_epoch).or_default().push(bytes);
-        }
-    }
-    for (stream_epoch, left) in &by_stream {
-        assert!(
-            left.len() <= 1,
-            "at most one fence may remain per retired stream ({old_inc}, {stream_epoch}): {}",
-            left.len()
-        );
-    }
-    if storage >= 6 {
-        // What stays is the newest stream's fenced tail, as it was: nothing written into v3.
-        let newest = before.keys().filter_map(|key| match bucket_cell::layout::kind(key) {
-            bucket_cell::layout::Kind::SharedWal { stream_epoch, .. } => Some(stream_epoch),
-            _ => None,
-        });
-        let newest = newest.max();
-        // The newest old stream's tail, a fence before the sweep (the reopening take's), stays:
-        // its host's barrier (TLA+: `sweepKeepsFence`, `sweepSupersededWhole`).
-        let fenced_tail = before
-            .iter()
-            .filter(|(key, _)| {
-                matches!(bucket_cell::layout::kind(key),
-                    bucket_cell::layout::Kind::SharedWal { stream_epoch, .. }
-                        if Some(stream_epoch) == newest)
-            })
-            .max_by_key(|(key, _)| match bucket_cell::layout::kind(key) {
-                bucket_cell::layout::Kind::SharedWal { segment, .. } => segment,
-                _ => 0,
-            })
-            .filter(|(_, bytes)| {
-                (bytes.len() == 48 && bytes.starts_with(b"CFTX"))
-                    || (bytes.len() >= 100 && &bytes[bytes.len() - 44..bytes.len() - 40] == b"CFWX")
-            });
-        if let Some((key, _)) = fenced_tail {
-            assert!(after.contains_key(key), "the newest old stream's fenced tail {key} must stay");
-        }
-        for (key, bytes) in &after {
-            assert_eq!(before.get(key), Some(bytes), "{key} must stay as it was");
-            assert!(
-                matches!(bucket_cell::layout::kind(key),
-                    bucket_cell::layout::Kind::SharedWal { stream_epoch, .. }
-                        if Some(stream_epoch) == newest),
-                "only the newest old stream's fence may stay: {key}"
-            );
-        }
-        assert!(
-            before.len() < 2 || after.len() < before.len(),
-            "the sweep reclaimed none of the old incarnation's {} objects",
-            before.len()
-        );
-    } else {
-        for (key, bytes) in &after {
-            assert!(
-                bytes.len() == 24 && &bytes[..4] == b"CFTX",
-                "old incarnation {old_inc} shared WAL data must be reclaimed: {key}"
-            );
-        }
-    }
-}
-
 /// cladefs: doc-24, board 14568: the attrition profile, its writers freeing blocks and making
 /// versions as they go, a collector of each round passing over the bucket, one cell or every cell,
 /// killed midway as the seed says, the collectors of rounds racing each other and the profile's own
@@ -758,14 +263,6 @@ async fn restart_sweeps_old_incarnation_streams(storage: u32) {
 #[madsim::test]
 async fn collectors_killed_midway_keep_what_is_live() {
     crate::survives(COLLECTOR_DIES).await;
-}
-
-/// cladefs: board 14568: [`collectors_killed_midway_keep_what_is_live`], a fast WAL cell taken
-/// over across zones, hosts losing their disks: what the collector deletes of a cell's objects,
-/// killed midway or not, is no large extent the fast WAL names.
-#[madsim::test]
-async fn collectors_killed_midway_keep_what_the_fast_wal_names() {
-    crate::survives(COLLECTOR_DIES_FAST_WAL).await;
 }
 
 // The collector deletes, of a live cell, objects of the head's epoch it may yet name (also
@@ -801,10 +298,6 @@ leaks!(abandoned_forks_needs_clones_record_first, clones_record_first, COLLECTOR
 // TASK-395.13): a slow host's, written after its retirement, stays for ever unmarked, no pass of
 // its child's cell looking at it again.
 leaks!(dying_collectors_needs_retirements_marked, retirements_marked, COLLECTOR_DIES_FORKING);
-// The collector keeps the large extents of the fast WAL's active epoch past a take's bump of the
-// head's, until the taker flushes. Not measured yet (local_cell::sim's search needed zombie
-// creates held to find it).
-needs!(dying_collectors_needs_the_wal_epoch, protect_wal_epoch, COLLECTOR_DIES_FAST_WAL);
 
 /// What a seed's process of a reaching search ([`reached`]) says on its standard output before how
 /// many times it reached its case, on a line.

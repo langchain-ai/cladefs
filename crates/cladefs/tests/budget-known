@@ -10,6 +10,4 @@
 # scripts/check-exclusions.py holds each line's task open, scripts/test-weakening.py flags a line
 # added.
 #
-# Every RPC of a boot is within its budget at both levels, in both worlds: board 16305's local
-# fork and unborn cells, and at the Fast WAL level ServeMemory going on from the taking its making
-# left, its WAL continued (board 16392).
+# Every RPC of a boot is within its budget in both worlds: board 16305's local fork and unborn cells.

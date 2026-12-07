@@ -376,12 +376,6 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                 token,
                 kind: Some(kind),
                 keys,
-                fast_wal_allowed: Some(Arc::new(|wal_bucket| {
-                    Err(format!(
-                        "cell has an active Linux fast WAL ({wal_bucket}); \
-                         replay it on a Linux host before browser takeover"
-                    ))
-                })),
                 // A claim of a record of 39 refused on every attempt, its retries included.
                 without_states: true,
                 ..Taking::default()
