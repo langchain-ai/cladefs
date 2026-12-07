@@ -3246,7 +3246,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (37, 0xc478_dc18_fca6_5255);
+        const WIRE: (u64, u64) = (38, 0x436b_333c_616f_b9bb);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

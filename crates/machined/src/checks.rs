@@ -46,26 +46,17 @@ const MAX_FIRECRACKER_VCPUS: u32 = 64;
 pub(crate) const ROOT_TAG: &str = "root";
 /// A DAX window's size is a multiple of this (2 MiB).
 pub(crate) const DAX_ALIGN: u64 = 2 << 20;
-/// Maximum root DAX window size on Linux Firecracker: matches Firecracker's
-/// `PAST_64BITS_MMIO_SIZE` (`512 GiB`, `[512 GiB, 1 TiB)` on both x86_64 and aarch64), where
-/// backend-served `pmem` windows are placed (board 15798). Linux `F_DISK` attaches directly to
-/// `cladefsd`'s memory backend pmem region and never sends the legacy `Request::Window` wire
-/// message (`cladefs_core::protocol::MAX_WINDOW`).
-#[cfg(target_os = "linux")]
-const MAX_ROOT_DAX_WINDOW: u64 = 512 << 30;
-/// Maximum DAX window size exported for the Linux Firecracker backend's inferred window check.
-#[cfg(target_os = "linux")]
-pub(crate) const MAX_ROOT_DAX_WINDOW_BYTES: u64 = MAX_ROOT_DAX_WINDOW;
-/// Maximum DAX window size on macOS (`libmachine`/HVF): bounded by the `Request::Window` wire
-/// protocol (`cladefs_core::protocol::MAX_WINDOW`, 64 GiB) and fits inside arm64's 256 GiB
-/// 64-bit PCI BAR aperture (`ExtentStore::MAX_DAX_WINDOW_SIZE`).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
+/// Maximum DAX window size (and combined DAX window budget on Linux Firecracker, matching
+/// `PAST_64BITS_MMIO_SIZE`, `512 GiB` `[512 GiB, 1 TiB)` on both x86_64 and aarch64, board 15798),
+/// aligned with `cladefs_core::protocol::MAX_WINDOW`. On macOS arm64, PCI BAR placement is
+/// additionally bounded by arm64's 256 GiB 64-bit PCI BAR aperture
+/// (`ExtentStore::MAX_DAX_WINDOW_SIZE`).
+pub(crate) const MAX_DAX_WINDOW: u64 = 512 << 30;
 /// Default DAX window size for `F_DISK` root cells on macOS when `root_dax_window_bytes` is unset
-/// (0): sparse 64 GiB PCI BAR reservation covering any disk up to `MAX_ROOT_DAX_WINDOW` without
-/// preallocating host RAM (hotbed review 292 finding 1690).
+/// (0): sparse 64 GiB PCI BAR reservation without preallocating host RAM (hotbed review 292
+/// finding 1690).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const DEFAULT_ROOT_DAX_WINDOW: u64 = MAX_ROOT_DAX_WINDOW;
+const DEFAULT_ROOT_DAX_WINDOW: u64 = 64 << 30;
 
 fn invalid(message: impl Into<String>) -> Status {
     Status::invalid_argument(message)
@@ -203,11 +194,11 @@ pub(crate) fn validate_restore_extra_disks(
         }
         if disk.dax_window_bytes != 0
             && (!disk.dax_window_bytes.is_multiple_of(DAX_ALIGN)
-                || disk.dax_window_bytes > MAX_ROOT_DAX_WINDOW)
+                || disk.dax_window_bytes > MAX_DAX_WINDOW)
         {
             return Err(invalid(format!(
                 "extra_disks {:?}: dax_window_bytes {} must be 0 or a multiple of {DAX_ALIGN} up \
-                 to {MAX_ROOT_DAX_WINDOW}",
+                 to {MAX_DAX_WINDOW}",
                 disk.tag, disk.dax_window_bytes
             )));
         }
@@ -389,7 +380,7 @@ mod platform {
 
     fn validate_macos_dax_size(what: &str, size: u64) -> Result<(), Status> {
         if size > 0
-            && size <= MAX_ROOT_DAX_WINDOW
+            && size <= MAX_DAX_WINDOW
             && size.is_multiple_of(DAX_ALIGN)
             && size
                 .checked_next_power_of_two()
@@ -398,7 +389,7 @@ mod platform {
             Ok(())
         } else {
             Err(invalid(format!(
-                "{what} {size}: a multiple of {DAX_ALIGN} up to {MAX_ROOT_DAX_WINDOW} whose BAR \
+                "{what} {size}: a multiple of {DAX_ALIGN} up to {MAX_DAX_WINDOW} whose BAR \
                  fits in {} bytes, or 0 for default",
                 ExtentStore::MAX_DAX_WINDOW_SIZE
             )))
@@ -577,7 +568,7 @@ mod platform {
             let dax = match store.dax_window_size {
                 Some(w)
                     if w > 0
-                        && w <= MAX_ROOT_DAX_WINDOW
+                        && w <= MAX_DAX_WINDOW
                         && w.is_multiple_of(DAX_ALIGN)
                         && w.checked_next_power_of_two()
                             .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
@@ -593,7 +584,7 @@ mod platform {
                 Some(w) => {
                     return Err(invalid(format!(
                         "snapshot extent store {:?} DAX window {w}: must be a non-zero multiple \
-                         of {DAX_ALIGN} and at most {MAX_ROOT_DAX_WINDOW} whose BAR fits in {} \
+                         of {DAX_ALIGN} and at most {MAX_DAX_WINDOW} whose BAR fits in {} \
                          bytes",
                         store.tag,
                         ExtentStore::MAX_DAX_WINDOW_SIZE
@@ -910,11 +901,11 @@ mod platform {
         let root = CellId { tenant: root_proto.tenant, id: root_proto.cell };
         let root_dax_window_bytes = match spec.root_dax_window_bytes {
             0 => None,
-            n if n <= MAX_ROOT_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => Some(n),
+            n if n <= MAX_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => Some(n),
             n => {
                 return Err(invalid(format!(
                     "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to \
-                     {MAX_ROOT_DAX_WINDOW}, or 0 for default"
+                     {MAX_DAX_WINDOW}, or 0 for default"
                 )));
             }
         };
@@ -954,14 +945,14 @@ mod platform {
             }
             let dax = match disk.dax_window_bytes {
                 0 => None,
-                n if n <= MAX_ROOT_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => {
+                n if n <= MAX_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => {
                     explicit_dax_total = explicit_dax_total
                         .checked_add(n)
-                        .filter(|&sum| sum <= MAX_ROOT_DAX_WINDOW)
+                        .filter(|&sum| sum <= MAX_DAX_WINDOW)
                         .ok_or_else(|| {
                             invalid(format!(
                                 "combined root and extra_disks DAX windows exceed Firecracker's \
-                                 {MAX_ROOT_DAX_WINDOW} byte limit"
+                                 {MAX_DAX_WINDOW} byte limit"
                             ))
                         })?;
                     Some(n)
@@ -969,7 +960,7 @@ mod platform {
                 n => {
                     return Err(invalid(format!(
                         "extra_disks {:?}: dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to \
-                         {MAX_ROOT_DAX_WINDOW}, or 0 for default",
+                         {MAX_DAX_WINDOW}, or 0 for default",
                         disk.tag
                     )));
                 }
@@ -1113,9 +1104,7 @@ mod tests {
         let images = dir.path().join("images");
         std::fs::create_dir(&images).unwrap();
         std::fs::write(images.join("vmlinux"), b"k").unwrap();
-        for bad in
-            [(1u64 << 63) + (2 << 20), MAX_ROOT_DAX_WINDOW + (2 << 20), MAX_ROOT_DAX_WINDOW * 2]
-        {
+        for bad in [(1u64 << 63) + (2 << 20), MAX_DAX_WINDOW + (2 << 20), MAX_DAX_WINDOW * 2] {
             let spec = proto::MachineSpec {
                 boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
                 root: Some(proto::Cell { tenant: 1, cell: 1 }),
@@ -1137,10 +1126,9 @@ mod tests {
         #[cfg(target_os = "linux")]
         let valid: &[u64] = &[0, 64 << 30, 256 << 30, 512 << 30];
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let valid: &[u64] = &[0, 2 << 20, 64 << 30];
+        let valid: &[u64] = &[0, 2 << 20, 64 << 30, 256 << 30];
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        assert_eq!(MAX_ROOT_DAX_WINDOW, cladefs_core::protocol::MAX_WINDOW);
+        assert_eq!(MAX_DAX_WINDOW, cladefs_core::protocol::MAX_WINDOW);
 
         for &size in valid {
             let spec = proto::MachineSpec {
