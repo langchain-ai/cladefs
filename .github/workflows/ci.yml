@@ -7,13 +7,14 @@
 # push to main (sandboxes.yml), the nightly's guest suites (nightly.yml); elsewhere on a Linux host
 # with KVM (scripts/test-e2e.sh).
 #
-# Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py): workspace sharded 2-way,
-# clippy, slim madsim (regression seeds + 20 fresh, cold_base once, no rule searches), shuttle,
-# scripts (Coccinelle only when guest/cocci changed), path-filtered guest/go/firecracker/worker,
-# and a single macos (unit) job. Heavy/post-merge checks (soak, musl-release, frozen sim,
-# object-stores, full macos workspace/guest, full 200-seed madsim + rule searches) run on push to
-# main; macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m soak runs in
-# hunt.yml.
+# Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) targeting <10m wall-clock:
+# package-sharded unit (core/daemon/cladefs, FUSE excluded), 2-way clippy (core/extra), 2-way slim madsim
+# (regression seeds + 20 fresh, cold_base once, no rule searches), shuttle, fast parallel scripts
+# (no rustup, no redundant firecracker-lock, Coccinelle only when guest/cocci changed), and
+# path-filtered guest/go/firecracker/worker. macOS is skipped on PRs. Heavy/post-merge checks
+# (full 2-way workspace, soak, musl-release, frozen sim, object-stores, full macos workspace/guest,
+# full 200-seed madsim + rule searches) run on push to main / workflow_dispatch; macos
+# (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m soak runs in hunt.yml.
 name: CI
 
 on:
@@ -97,44 +98,56 @@ jobs:
         include: ${{ fromJson(needs.changes.outputs.linux) }}
     env:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
+      CLADEFS_CLIPPY_PART: ${{ matrix.clippy_part }}
+      CLADEFS_UNIT_PACKAGES: ${{ matrix.unit_packages }}
+      CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
       CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
       CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
+      CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
       CLADEFS_SKIP_COCCI: ${{ matrix.skip_cocci && '1' || '0' }}
+      CLADEFS_SKIP_FIRECRACKER_LOCK: ${{ matrix.skip_firecracker_lock && '1' || '0' }}
     steps:
-      # With vendor/firecracker: the firecracker part builds and tests the VMM as cladefs builds it,
-      # and the scripts part checks vendor/firecracker.lock.
+      # Only the firecracker part needs vendor/firecracker checked out here (firecracker-lock
+      # already verified vendor/firecracker.lock as a prerequisite job).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: true
-      # The root disk's room, which the runner's image takes as much as 102 of 145 GB of: the
+          submodules: ${{ matrix.submodules }}
+      # The root disk's room, which older runner images took as much as 102 of 145 GB of: the
       # workspace's build and tests then left 4.7 GB, under the daemon's disk headroom (4 GiB at
       # least, a twentieth of the disk), its allowance 0, and every test of a daemon refused
-      # ENOSPC (run 45303360819; board 10713). Only the disk-heavy parts need to spend ~2m here.
+      # ENOSPC (run 45303360819; board 10713). Only delete unused toolchains when <50 GiB is free.
       - name: Free the root disk of what no part uses
         if: matrix.free_disk
         run: |
           df -h /
+          avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if (( avail_gb >= 50 )); then
+            echo "Root disk already has ${avail_gb} GiB free; skipping cleanup."
+            exit 0
+          fi
           for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
             /opt/hostedtoolcache/CodeQL; do
             if [[ -e $dir ]]; then sudo rm -r -- "$dir"; fi
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if (( avail_gb >= 50 )); then break; fi
           done
           df -h /
       - name: Install the build's tools
         if: matrix.parts != 'scripts' || matrix.packages != ''
         # elfutils' eu-stack and sqlite3, which tests run, as on hosts of guests
-        # (scripts/lib/linux-host-setup.sh); fuse3's fusermount3, which mounts the FUSE tests'
-        # stores for the runner's user (crates/cladefs/tests/fuse_mount.rs); libseccomp, which
-        # Firecracker's seccompiler links; and the part's own (matrix.packages). Scripts without
-        # coccinelle needs none of these.
+        # (scripts/lib/linux-host-setup.sh); libseccomp, which Firecracker's seccompiler links;
+        # and the part's own (matrix.packages). No job in ci.yml mounts FUSE (root FUSE disk tests
+        # run via scripts/test-fuse-disks.sh). Scripts without coccinelle needs none of these.
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ matrix.parts == 'scripts' && matrix.packages || format('clang elfutils sqlite3 fuse3 libseccomp-dev {0}', matrix.packages) }}
-      # The workspace's ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads from
-      # 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
+          packages: ${{ matrix.parts == 'scripts' && matrix.packages || format('clang elfutils sqlite3 libseccomp-dev {0}', matrix.packages) }}
+      # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
+      # from 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
       - name: e2fsprogs, new enough for disk imports
-        if: matrix.parts == 'workspace'
+        if: matrix.parts == 'workspace' || matrix.parts == 'unit'
         uses: ./.github/actions/e2fsprogs
       - name: Rust, as rust-toolchain.toml pins it
+        if: matrix.parts != 'scripts'
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         if: matrix.parts != 'scripts'
@@ -238,9 +251,9 @@ jobs:
             find target/firecracker/build/cargo_target/debug -maxdepth 2 -type f -executable ! -name '*.so' -delete
           fi
 
-  # On PRs, run a single macos (unit) job (2,690/2,770 tests) to catch macOS compile & platform
-  # regressions without jamming the small macOS runner pool. On push to main, run full workspace
-  # and guest; macos (madsim) and macos (shuttle) run in nightly.yml.
+  # Skipped on pull_request to keep PR wall-clock under 10m and avoid macOS runner queues.
+  # On push to main and workflow_dispatch, run full workspace and guest; macos (madsim) and
+  # macos (shuttle) run in nightly.yml.
   macos:
     name: macos (${{ matrix.name }})
     needs: [firecracker-lock, changes]

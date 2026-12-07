@@ -62,15 +62,17 @@ fi
 # fmt` without --all, which would format the vendored trees their path dependencies reach too
 # (vendor/firecracker, guest/rust/std), formatted as their upstreams keep them (TASK-436).
 if part clippy; then
-    # In $root: `cargo fmt --manifest-path` finds no targets in a virtual manifest.
-    (cd "$root" && cargo fmt --check)
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --workspace --tests -- \
-        -A clippy::all -D clippy::disallowed_methods -D warnings
-    # cladefs's own crates (copied Fuchsia crates stay under `-A clippy::all` above): deny
+    clippy_part=${CLADEFS_CLIPPY_PART:-all}
+    case "$clippy_part" in
+        all|core|extra) ;;
+        *) echo "scripts/test.sh: unknown CLADEFS_CLIPPY_PART=$clippy_part (expected all, core, or extra)" >&2; exit 2 ;;
+    esac
+    # cladefs's own crates (copied Fuchsia crates stay under `-A clippy::all` below): deny
     # clippy's correctness and suspicious lints too (board 8607), across tests and examples,
     # non-test lib and bin targets (without dev-dependencies unifying failpoints or testing:
     # boards 10218, 10489), and the Shuttle, loom and madsim builds below. `--no-deps` keeps
-    # Fuchsia path dependencies under the workspace rule above.
+    # Fuchsia path dependencies under their own rule below.
+    fuchsia_crates=(-p fprint -p fprint-macros -p storage_device -p storage_xts)
     cladefs_crates=(
         -p base32_id -p block_device -p bucket_cell -p cladefs -p cladefs_9p_guest -p cladefs_config
         -p cladefs_core -p cladefs_fs -p cladefs_nfs_guest -p cladefs_node_dax -p cladefs_proto
@@ -82,34 +84,42 @@ if part clippy; then
         -A clippy::all -D clippy::correctness -D clippy::suspicious
         -D clippy::disallowed_methods -D warnings
     )
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-        "${cladefs_crates[@]}" --tests --examples -- "${cladefs_lints[@]}"
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-        "${cladefs_crates[@]}" --lib --bins -- "${cladefs_lints[@]}"
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-        -p cladefs -p cladefsd -p libcladefs --no-default-features --lib --bins -- "${cladefs_lints[@]}"
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-        -p gc_wasm -p cladefs_wasm --target wasm32-unknown-unknown -- "${cladefs_lints[@]}"
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p local_cell -p cladefs_core \
-        --features shuttle --tests -- "${cladefs_lints[@]}"
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p cladefs_core -p virtio_extent \
-        --features loom --tests -- "${cladefs_lints[@]}"
-    # libmachine's crates (crates/libmachine*, doc-30) and machined's: all of clippy's default lints,
-    # as libmachine kept them before it came into this repo; and its fuzz harness's build.
-    libmachine_crates=(-p libmachine -p libmachine-agent -p libmachine-firecracker -p machine_net -p machined)
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps "${libmachine_crates[@]}" \
-        --all-targets -- -D warnings
-    cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p libmachine \
-        --all-targets --features fuzzing -- -D warnings
-    # The madsim build's (doc-24): the simulated crates and their tests under madsim, built as the
-    # madsim part builds them, whose code no other build compiles either: its warnings, 13 on
-    # Linux, went unseen there behind a `cargo check` (board 5652).
-    # Of the dev profile in target/madsim: cargo clippy only needs typechecking/metadata, so
-    # optimizing every dependency with --profile madsim wasted minutes here.
-    env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim" \
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" \
-        --no-deps -p node_local -p host_fs \
-        -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"
+    if [[ $clippy_part == all || $clippy_part == core ]]; then
+        # In $root: `cargo fmt --manifest-path` finds no targets in a virtual manifest.
+        (cd "$root" && cargo fmt --check)
+        # Copied Fuchsia crates alone (every cladefs and libmachine crate is checked with stricter
+        # lints below, so running `--workspace --tests` here duplicated ~2.5m of clippy work).
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps "${fuchsia_crates[@]}" --tests -- \
+            -A clippy::all -D clippy::disallowed_methods -D warnings
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
+            "${cladefs_crates[@]}" --tests --examples -- "${cladefs_lints[@]}"
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
+            "${cladefs_crates[@]}" --lib --bins -- "${cladefs_lints[@]}"
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
+            -p gc_wasm -p cladefs_wasm --target wasm32-unknown-unknown -- "${cladefs_lints[@]}"
+    fi
+    if [[ $clippy_part == all || $clippy_part == extra ]]; then
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p local_cell -p cladefs_core \
+            --features shuttle --tests -- "${cladefs_lints[@]}"
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p cladefs_core -p virtio_extent \
+            --features loom --tests -- "${cladefs_lints[@]}"
+        # libmachine's crates (crates/libmachine*, doc-30) and machined's: all of clippy's default lints,
+        # as libmachine kept them before it came into this repo; and its fuzz harness's build.
+        libmachine_crates=(-p libmachine -p libmachine-agent -p libmachine-firecracker -p machine_net -p machined)
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps "${libmachine_crates[@]}" \
+            --all-targets -- -D clippy::disallowed_methods -D warnings
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p libmachine \
+            --all-targets --features fuzzing -- -D clippy::disallowed_methods -D warnings
+        # The madsim build's (doc-24): the simulated crates and their tests under madsim, built as the
+        # madsim part builds them, whose code no other build compiles either: its warnings, 13 on
+        # Linux, went unseen there behind a `cargo check` (board 5652).
+        # Of the dev profile in target/madsim: cargo clippy only needs typechecking/metadata, so
+        # optimizing every dependency with --profile madsim wasted minutes here.
+        env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim" \
+            cargo clippy --locked --manifest-path "$root/Cargo.toml" \
+            --no-deps -p node_local -p host_fs \
+            -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"
+    fi
 fi
 # The simulation of bucket_cell's protocol over local_cell's extent stores (TASK-88): its profiles'
 # soaks, and its rules' seed searches, each until a seed with the rule off finds what the rule
@@ -122,8 +132,67 @@ if part workspace; then
         -E "not ($sim)" "$@"
 fi
 if part unit; then
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --workspace \
-        --profile unit "$@"
+    unit_scope=(--workspace)
+    if [[ -n ${CLADEFS_UNIT_PACKAGES:-} ]]; then
+        read -ra unit_scope <<< "$CLADEFS_UNIT_PACKAGES"
+    fi
+    unit_args=()
+    if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
+        fuse_excl='not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))'
+        caller_filters=()
+        raw_args=("$@")
+        idx=0
+        while (( idx < ${#raw_args[@]} )); do
+            arg="${raw_args[idx]}"
+            case "$arg" in
+                --)
+                    unit_args+=("${raw_args[@]:idx}")
+                    break
+                    ;;
+                -E|--filterset|--filter-expr)
+                    if (( idx + 1 >= ${#raw_args[@]} )); then
+                        echo "scripts/test.sh: $arg requires a filterset argument" >&2
+                        exit 2
+                    fi
+                    caller_filters+=("(${raw_args[idx + 1]})")
+                    idx=$((idx + 2))
+                    ;;
+                -E=*)
+                    caller_filters+=("(${arg#-E=})")
+                    idx=$((idx + 1))
+                    ;;
+                -E*)
+                    caller_filters+=("(${arg#-E})")
+                    idx=$((idx + 1))
+                    ;;
+                --filterset=*)
+                    caller_filters+=("(${arg#--filterset=})")
+                    idx=$((idx + 1))
+                    ;;
+                --filter-expr=*)
+                    caller_filters+=("(${arg#--filter-expr=})")
+                    idx=$((idx + 1))
+                    ;;
+                *)
+                    unit_args+=("$arg")
+                    idx=$((idx + 1))
+                    ;;
+            esac
+        done
+        if (( ${#caller_filters[@]} == 0 )); then
+            unit_args=(-E "default() & $fuse_excl" ${unit_args[@]+"${unit_args[@]}"})
+        else
+            joined="${caller_filters[0]}"
+            for (( fi = 1; fi < ${#caller_filters[@]}; fi++ )); do
+                joined="$joined | ${caller_filters[fi]}"
+            done
+            unit_args=(-E "($joined) & $fuse_excl" ${unit_args[@]+"${unit_args[@]}"})
+        fi
+    else
+        unit_args=("$@")
+    fi
+    cargo nextest run --locked --manifest-path "$root/Cargo.toml" "${unit_scope[@]}" \
+        --profile unit ${unit_args[@]+"${unit_args[@]}"}
 fi
 if part sim; then
     cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
@@ -159,20 +228,22 @@ if part madsim; then
     if [[ ${CLADEFS_MADSIM_SEARCHES:-1} == 0 ]]; then
         madsim_flags+=(--no-searches)
     fi
+    if [[ -n ${CLADEFS_MADSIM_SHARD:-} ]]; then
+        madsim_flags+=(--shard "$CLADEFS_MADSIM_SHARD")
+    fi
     "${madsim[@]}" "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
         --count "${CLADEFS_MADSIM_SEEDS:-20}" ${madsim_flags[@]+"${madsim_flags[@]}"} "$@"
 fi
 # The concurrency tests under Shuttle, built with each crate's `shuttle` feature, which only they
-# can run (TASK-44). local_cell's Shuttle suites run under the `sim` profile (optimized with debug
-# assertions and overflow checks) so its 300-round concurrent crash suite doesn't spend 12 minutes
-# unoptimized.
+# can run (TASK-44). local_cell's 300-round concurrent crash integration suite (`--test shuttle`)
+# runs under the `sim` profile (optimized with debug assertions and overflow checks) so it doesn't
+# spend 12 minutes unoptimized; the small unit `shuttle_tests::` suites share one `test`-profile
+# build (whose third-party dependencies, including `shuttle`, are already opt-level 2).
 if part shuttle; then
     cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
         -p local_cell --features shuttle --test shuttle
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
-        -p local_cell --features shuttle --lib shuttle_tests::
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p cladefs_core --features shuttle \
-        --lib shuttle_tests::
+    cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p local_cell -p cladefs_core \
+        --features shuttle --lib -E 'test(/shuttle_tests::/)'
     # The protocols of atomics under loom, each crate's `loom` feature, whose every interleaving
     # and weak ordering Shuttle, seeing every atomic as SeqCst, can't run (docs/memory-ordering.md,
     # TASK-444.2).
@@ -185,22 +256,43 @@ fi
 # stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
 # but for those of its model of Fxfs, which crates/fxfs-sim-diff runs).
 if part scripts; then
-    if [[ ${CLADEFS_SKIP_COCCI:-0} == 1 ]]; then
-        python3 - "$root/scripts/tests" <<'PY'
-import sys, unittest
-def walk(s):
-    for item in s:
-        if isinstance(item, unittest.TestSuite):
-            yield from walk(item)
-        elif "test_cocci_guest" not in item.id():
-            yield item
-suite = unittest.TestSuite(walk(unittest.TestLoader().discover(sys.argv[1])))
-result = unittest.TextTestRunner(verbosity=1).run(suite)
-sys.exit(0 if result.wasSuccessful() else 1)
+    python3 - "$root/scripts/tests" "${CLADEFS_SKIP_COCCI:-0}" <<'PY'
+import concurrent.futures, os, re, subprocess, sys, time
+from pathlib import Path
+
+tests_dir = Path(sys.argv[1])
+skip_cocci = sys.argv[2] == "1"
+files = sorted(
+    p.name for p in tests_dir.glob("test_*.py")
+    if not (skip_cocci and p.name == "test_cocci_guest.py")
+)
+
+def run_file(name):
+    done = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", str(tests_dir), "-p", name],
+        capture_output=True, text=True,
+    )
+    output = done.stdout + done.stderr
+    match = re.search(r"Ran (\d+) tests?", output)
+    count = int(match.group(1)) if match else 0
+    return name, count, done.returncode == 0, output
+
+t0 = time.monotonic()
+total_tests = 0
+failed = []
+workers = min(len(files), max(1, os.cpu_count() or 1))
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    for name, count, ok, output in pool.map(run_file, files):
+        total_tests += count
+        if not ok:
+            failed.append((name, output))
+elapsed = time.monotonic() - t0
+for name, output in failed:
+    sys.stderr.write(f"=== FAILED: {name} ===\n{output}\n")
+sys.stderr.write(f"Ran {total_tests} tests across {len(files)} files in {elapsed:.3f}s\n")
+if failed:
+    sys.exit(1)
 PY
-    else
-        python3 -m unittest discover -s "$root/scripts/tests"
-    fi
     # What the tests leave out says why, and a why naming a task names one open (TASK-149.20).
     "$root/scripts/check-exclusions.py"
     # Each source file carries the license header its origin needs.
@@ -209,10 +301,12 @@ PY
     "$root/crates/bucket_cell/mutants.sh" --check
     "$root/crates/extent_frame/mutants.sh" --check
     "$root/scripts/loom-mutants.sh" --check
-    # Firecracker's lock as Cargo resolves it with cladefs's crates, which only Linux builds: a
-    # dependency added to them went unnoticed on macOS (TASK-395).
-    git -C "$root" submodule update --init vendor/firecracker
-    "$root/scripts/firecracker-cargo.sh" --check
+    if [[ ${CLADEFS_SKIP_FIRECRACKER_LOCK:-0} != 1 ]]; then
+        # Firecracker's lock as Cargo resolves it with cladefs's crates, which only Linux builds: a
+        # dependency added to them went unnoticed on macOS (TASK-395).
+        git -C "$root" submodule update --init vendor/firecracker
+        "$root/scripts/firecracker-cargo.sh" --check
+    fi
 fi
 # The Go client of the daemon's control API (TASK-219): its generated code as the .proto generates
 # it, its tests, and on Linux its tests against the daemon itself, built from this tree.

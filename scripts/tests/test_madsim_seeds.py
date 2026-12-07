@@ -226,6 +226,26 @@ class RunTest(unittest.TestCase):
         self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1"])
         self.assertIn("test(/^cold_base::/)", calls[-1]["args"])
 
+    def test_shard_splits_phases_disjointly_and_completely(self):
+        s1, said1, calls1 = self.run_seeds({}, "--no-searches", "--shard", "1/2")
+        (self.dir / "calls").unlink()
+        s2, said2, calls2 = self.run_seeds({}, "--no-searches", "--shard", "2/2")
+        self.assertEqual((s1, s2), (0, 0), said1 + said2)
+        self.assertEqual([(c["seed"], c["checked"]) for c in calls1],
+                         [("71", False), ("2", False), ("1", False)])
+        self.assertEqual([(c["seed"], c["checked"]) for c in calls2],
+                         [("1", True), ("3", False)])
+        self.assertIn("test(/^cold_base::/)", calls1[-1]["args"])
+        self.assertIn("madsim: 2 seeds, 0 new failures, 0 known", said1)
+        self.assertIn("madsim: 2 seeds, 0 new failures, 0 known", said2)
+
+    def test_invalid_shard_is_refused(self):
+        (self.dir / "runs.json").write_text("{}")
+        for bad in ("0/2", "3/2", "1/0", "abc", "1/2/3"):
+            with self.assertRaises(SystemExit) as refused:
+                seeds.main(["--first", "1", "--count", "1", "--shard", bad])
+            self.assertIn("invalid --shard", str(refused.exception.code), bad)
+
     def test_a_rule_search_failing_unlisted_fails_the_run(self):
         lost = ("cladefs::madsim", "workloads::zombies::takes_needs_y",
                 panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))

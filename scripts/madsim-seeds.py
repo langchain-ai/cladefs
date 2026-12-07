@@ -235,13 +235,31 @@ def summary(seeds, found):
     return lines, not new
 
 
+def parse_shard(spec):
+    """Parses `K/N` (1-indexed shard K of N) for splitting phases across parallel CI jobs."""
+    match = re.fullmatch(r"(\d+)/(\d+)", spec)
+    if not match:
+        raise ValueError(f"invalid --shard {spec!r}: expected K/N with 1 <= K <= N")
+    index, total = int(match.group(1)), int(match.group(2))
+    if index < 1 or total < 1 or index > total:
+        raise ValueError(f"invalid --shard {spec!r}: expected K/N with 1 <= K <= N")
+    return index, total
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--first", type=int, required=True)
     parser.add_argument("--count", type=int, required=True)
     parser.add_argument("--no-searches", action="store_true",
                         help="skip the `*_needs_*` rule searches")
+    parser.add_argument("--shard", help="run only shard K/N of the phases (1-indexed)")
     options, args = parser.parse_known_args(argv)
+    shard = None
+    if options.shard is not None:
+        try:
+            shard = parse_shard(options.shard)
+        except ValueError as err:
+            sys.exit(f"madsim: {err}")
     if (arg := refused(args)) is not None:
         sys.exit(f"madsim: {arg}: each phase selects its own tests and every one must run; "
                  "run nextest itself for fewer")
@@ -263,6 +281,12 @@ def main(argv):
     phases.append((cold_seed, False, COLD_BASE))
     if not options.no_searches:
         phases.append((None, False, SEARCHES))
+    if shard is not None:
+        index, total = shard
+        phases = phases[index - 1::total]
+        ran_seeds = [seed for seed, _, sel in phases if sel is SIMULATED]
+    else:
+        ran_seeds = seeds
     for seed, is_checked, selection in phases:
         report = run(seed, args, is_checked, selection)
         if report is None:
@@ -278,7 +302,7 @@ def main(argv):
             else:
                 annotate("error", "madsim: a new failure", str(failure))
         found += failed
-    lines, passed = summary(seeds, found)
+    lines, passed = summary(ran_seeds, found)
     print("\n".join(lines), file=sys.stderr)
     return 0 if passed else 1
 

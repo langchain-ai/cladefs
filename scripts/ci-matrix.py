@@ -4,23 +4,32 @@
 # found in the LICENSE file.
 """Computes the CI job matrices and job flags for .github/workflows/ci.yml.
 
-On `push` (main) and `workflow_dispatch`, every Linux part, full macOS suite (workspace + guest),
-object-stores, soak, and musl-release run in full (200 madsim seeds + rule searches, Coccinelle).
+On `push` (main) and `workflow_dispatch`, every Linux part (full 2-way workspace, 2-way clippy,
+sim, 200-seed madsim + rule searches, shuttle, scripts with Coccinelle, guest, go, firecracker,
+worker), full macOS suite (workspace + guest), object-stores, soak, and musl-release run in full.
 
-On `pull_request`, only fast, path-relevant checks run so PR feedback completes in ~10-18 minutes
-instead of 70-125 minutes:
+On `pull_request`, PR feedback stays under 10 minutes wall-clock across all PR-triggered checks:
+- `macos` is skipped on PRs (full macOS workspace + guest run on `push: main` / `workflow_dispatch`,
+  and `macos (shuttle)` / `macos (madsim)` run in `nightly.yml`).
+- FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
+  runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
+  FUSE disk tests run via `scripts/test-fuse-disks.sh`).
 - `soak`, `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped
   on PRs and run on `push: main` / nightly (`hunt.yml` already runs soak 30m/night).
-- `macos` runs a single `unit` job on PRs when macOS-relevant paths change (avoiding 4-job macOS
-  runner queues); full `workspace` + `guest` run on `push: main`, and `macos (madsim)`/`macos
-  (shuttle)` run in `nightly.yml`.
-- `test (workspace)` is partitioned 2-way (`hash:1/2`, `hash:2/2`) so all workspace tests still run
-  on PRs in half the wall-clock time.
-- `test (madsim)` runs regression seeds + 20 fresh seeds and skips the 6-minute `*_needs_*` rule
-  searches on PRs (200 seeds + rule searches run on `push: main`; 2,000 seeds run nightly).
-- `test (scripts)` skips installing `coccinelle` unless guest C / cocci paths changed.
-- `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, `workspace`, and `macos`
-  are path-filtered on PRs.
+- Rust PRs run the fast `[profile.unit]` suite (~90% of workspace tests) split by package group
+  (`unit (core)` + `unit (daemon)` + `unit (cladefs)`) so each shard compiles and runs only its
+  slice of the workspace in ~5-7 minutes; slow fault/crash/density/stress integration tests run in
+  full `workspace` on `push: main`.
+- `clippy` runs in two parallel shards (`clippy (core)` and `clippy (extra)`) with full lint
+  coverage.
+- `test (madsim)` runs all regression seeds + 20 fresh seeds + `cold_base` sharded 2-way
+  (`madsim (1/2)`, `madsim (2/2)`) and skips the 6-minute `*_needs_*` rule searches on PRs
+  (200 seeds + rule searches run on `push: main`; 2,000 seeds run nightly).
+- `test (scripts)` skips `coccinelle` unless guest C / cocci paths changed, skips installing
+  `rustup`, and skips the redundant `firecracker-cargo.sh --check` (already gated by
+  `firecracker-lock`).
+- `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, and `unit` are
+  path-filtered on PRs, ignoring Bazel files, Markdown docs, and hand-mutants under `crates/`.
 """
 
 import argparse
@@ -28,8 +37,28 @@ import json
 import re
 import sys
 
-# Base apt packages required by Linux Rust test jobs.
-COMMON_PACKAGES = "clang elfutils sqlite3 fuse3 libseccomp-dev"
+# Base apt packages required by Linux Rust test jobs (no fuse3: nothing in ci.yml mounts FUSE).
+COMMON_PACKAGES = "clang elfutils sqlite3 libseccomp-dev"
+
+# Crate groups that disjointly partition `--workspace` for PR `unit` sharding:
+# `unit (core)` excludes the five top-level daemon/facade/adapter crates (so every newly added
+# crate is automatically covered by `unit (core)`), `unit (daemon)` builds and tests the daemon
+# and adapter crates, and `unit (cladefs)` builds and tests the `cladefs` integration suite alone
+# (splitting `cladefs`'s ~28 integration binaries from `cladefsd`'s unit test binary keeps every
+# shard well under 10 minutes).
+DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "virtio_extent")
+CLADEFS_UNIT_CRATES = ("cladefs",)
+UNIT_CORE_PACKAGES = "--workspace " + " ".join(
+    f"--exclude {c}" for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)
+)
+UNIT_DAEMON_PACKAGES = " ".join(f"-p {c}" for c in DAEMON_UNIT_CRATES)
+UNIT_CLADEFS_PACKAGES = " ".join(f"-p {c}" for c in CLADEFS_UNIT_CRATES)
+
+# Files under crates/ that do not affect Cargo builds or Rust/subsystem test runs:
+# Bazel build files, Markdown docs, and hand-mutant patches/runners (which `scripts` checks).
+NON_CARGO_IN_CRATES = re.compile(
+    r"^crates/(?:.*/)?(?:BUILD\.bazel$|[^/]+\.bzl$|[^/]+\.md$|mutants(?:\.sh|/.*)$)"
+)
 
 # Path patterns that trigger each subsystem on pull_request.
 # Always include .github/workflows/ci.yml and scripts/ci-matrix.py so CI changes self-test.
@@ -70,15 +99,39 @@ PATTERNS = {
     "scripts": re.compile(
         rf"^(scripts/|crates/.*/mutants|vendor/firecracker\.lock$|{CI_SELF})"
     ),
-    "macos": re.compile(
-        rf"^(crates/|formats/|scripts/macos-link\.sh$|{RUST_CORE}|{CI_SELF})"
-    ),
 }
 
 
 def matches_any(files, key):
     pat = PATTERNS[key]
-    return any(pat.search(path) for path in files)
+    if key == "scripts":
+        candidates = files
+    else:
+        candidates = [path for path in files if not NON_CARGO_IN_CRATES.search(path)]
+    return any(pat.search(path) for path in candidates)
+
+
+def linux_entry(name, parts, **overrides):
+    entry = {
+        "name": name,
+        "parts": parts,
+        "packages": "",
+        "extra_args": "",
+        "workspaces": ".",
+        "cache_key": parts,
+        "free_disk": False,
+        "submodules": False,
+        "skip_cocci": False,
+        "skip_firecracker_lock": False,
+        "skip_fuse": False,
+        "unit_packages": "",
+        "clippy_part": "",
+        "madsim_seeds": 20,
+        "madsim_searches": 0,
+        "madsim_shard": "",
+    }
+    entry.update(overrides)
+    return entry
 
 
 def compute(event, files):
@@ -89,146 +142,122 @@ def compute(event, files):
 
     linux = []
     if want("rust"):
-        for shard in (1, 2):
-            linux.append({
-                "name": f"workspace ({shard}/2)",
-                "parts": "workspace",
-                "packages": "",
-                "extra_args": f"--partition hash:{shard}/2",
-                "workspaces": ".",
-                "cache_key": "workspace",
-                "free_disk": True,
-                "skip_cocci": False,
-                "madsim_seeds": 20,
-                "madsim_searches": 0,
-            })
-        linux.append({
-            "name": "clippy",
-            "parts": "clippy",
-            "packages": "",
-            "extra_args": "",
-            "workspaces": ".",
-            "cache_key": "clippy",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        if full:
+            for shard in (1, 2):
+                linux.append(linux_entry(
+                    f"workspace ({shard}/2)",
+                    "workspace",
+                    extra_args=f"--partition hash:{shard}/2",
+                    cache_key="workspace",
+                    free_disk=True,
+                ))
+        else:
+            linux.append(linux_entry(
+                "unit (core)",
+                "unit",
+                cache_key="workspace",
+                free_disk=True,
+                skip_fuse=True,
+                unit_packages=UNIT_CORE_PACKAGES,
+            ))
+            linux.append(linux_entry(
+                "unit (daemon)",
+                "unit",
+                cache_key="workspace",
+                free_disk=True,
+                skip_fuse=True,
+                unit_packages=UNIT_DAEMON_PACKAGES,
+            ))
+            linux.append(linux_entry(
+                "unit (cladefs)",
+                "unit",
+                cache_key="workspace",
+                free_disk=True,
+                skip_fuse=True,
+                unit_packages=UNIT_CLADEFS_PACKAGES,
+            ))
+        linux.append(linux_entry(
+            "clippy (core)",
+            "clippy",
+            cache_key="clippy-core",
+            clippy_part="core",
+        ))
+        linux.append(linux_entry(
+            "clippy (extra)",
+            "clippy",
+            workspaces=".\n. -> target/madsim",
+            cache_key="clippy-extra",
+            clippy_part="extra",
+        ))
 
     if full:
-        linux.append({
-            "name": "sim",
-            "parts": "sim",
-            "packages": "",
-            "extra_args": "",
-            "workspaces": ".",
-            "cache_key": "sim",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry("sim", "sim"))
 
     if want("madsim"):
-        linux.append({
-            "name": "madsim",
-            "parts": "madsim",
-            "packages": "",
-            "extra_args": "",
-            "workspaces": ". -> target/madsim",
-            "cache_key": "madsim",
-            "free_disk": True,
-            "skip_cocci": False,
-            "madsim_seeds": 200 if full else 20,
-            "madsim_searches": 1 if full else 0,
-        })
+        if full:
+            linux.append(linux_entry(
+                "madsim",
+                "madsim",
+                workspaces=". -> target/madsim",
+                madsim_seeds=200,
+                madsim_searches=1,
+            ))
+        else:
+            for shard in (1, 2):
+                linux.append(linux_entry(
+                    f"madsim ({shard}/2)",
+                    "madsim",
+                    workspaces=". -> target/madsim",
+                    madsim_seeds=20,
+                    madsim_searches=0,
+                    madsim_shard=f"{shard}/2",
+                ))
 
     if want("shuttle"):
-        linux.append({
-            "name": "shuttle",
-            "parts": "shuttle",
-            "packages": "",
-            "extra_args": "",
-            "workspaces": ".",
-            "cache_key": "shuttle",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry("shuttle", "shuttle"))
 
     # Always run scripts when scripts/rust/guest/cocci changed, or on full runs.
     if full or want("scripts") or want("rust") or want("cocci"):
         need_cocci = want("cocci")
-        linux.append({
-            "name": "scripts",
-            "parts": "scripts",
-            "packages": "coccinelle" if need_cocci else "",
-            "extra_args": "",
-            "workspaces": "",
-            "cache_key": "",
-            "free_disk": False,
-            "skip_cocci": not need_cocci,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry(
+            "scripts",
+            "scripts",
+            packages="coccinelle" if need_cocci else "",
+            workspaces="",
+            cache_key="",
+            skip_cocci=not need_cocci,
+            skip_firecracker_lock=True,
+        ))
 
     if want("guest"):
-        linux.append({
-            "name": "guest",
-            "parts": "guest",
-            "packages": "xfsprogs",
-            "extra_args": "",
-            "workspaces": "guest/tests -> target",
-            "cache_key": "guest",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry(
+            "guest",
+            "guest",
+            packages="xfsprogs",
+            workspaces="guest/tests -> target",
+        ))
 
     if want("go"):
-        linux.append({
-            "name": "go",
-            "parts": "go",
-            "packages": "musl-tools",
-            "extra_args": "",
-            "workspaces": ".",
-            "cache_key": "go",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry(
+            "go",
+            "go",
+            packages="musl-tools",
+        ))
 
     if want("firecracker"):
-        linux.append({
-            "name": "firecracker",
-            "parts": "firecracker",
-            "packages": "libclang-dev",
-            "extra_args": "",
-            "workspaces": "",
-            "cache_key": "firecracker",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry(
+            "firecracker",
+            "firecracker",
+            packages="libclang-dev",
+            workspaces="",
+            submodules=True,
+        ))
 
     if want("worker"):
-        linux.append({
-            "name": "worker",
-            "parts": "worker",
-            "packages": "",
-            "extra_args": "",
-            "workspaces": ".",
-            "cache_key": "worker",
-            "free_disk": False,
-            "skip_cocci": False,
-            "madsim_seeds": 20,
-            "madsim_searches": 0,
-        })
+        linux.append(linux_entry("worker", "worker"))
 
+    # macOS runs full workspace + guest on push to main and workflow_dispatch (plus madsim/shuttle
+    # in nightly.yml), and is skipped on pull_request to keep PR wall-clock under 10 minutes.
     macos = []
     if full:
         macos.append({
@@ -242,13 +271,6 @@ def compute(event, files):
             "parts": "guest",
             "workspaces": "guest/tests -> target",
             "cache_key": "macos-guest",
-        })
-    elif want("macos"):
-        macos.append({
-            "name": "unit",
-            "parts": "unit",
-            "workspaces": ".",
-            "cache_key": "macos-workspace",
         })
 
     return {
