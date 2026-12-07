@@ -785,10 +785,18 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     /// (`vultr-ams-b0c0`) and exceeding the 120 s persist deadline (board 16725).
     const MAX_OVERSIZED_MIB: u64 = 32 * 1024;
 
-    fn oversized_ram_mib(physical_mib: u64) -> anyhow::Result<u32> {
+    fn oversized_ram_mib_for(physical_mib: u64, cgroup_enforced: bool) -> anyhow::Result<u32> {
         let rounded = ((physical_mib + 4096).div_ceil(1024)) * 1024;
-        u32::try_from(rounded.clamp(MIN_OVERSIZED_MIB, MAX_OVERSIZED_MIB))
-            .context("oversized_mib overflow")
+        // Only cap at 32 GiB when the OS cgroup limits (4 GiB VMM no-swap + 3 GiB daemon) are
+        // actively enforced; on platforms without cgroups (e.g. macOS), keep virtual RAM strictly
+        // larger than host physical RAM so the oversized condition is always exercised
+        // (review 884 #5197).
+        let chosen = if cgroup_enforced {
+            rounded.clamp(MIN_OVERSIZED_MIB, MAX_OVERSIZED_MIB)
+        } else {
+            rounded
+        };
+        u32::try_from(chosen).context("oversized_mib overflow")
     }
 
     impl TestLiveMigrationOversizedRam {
@@ -797,12 +805,19 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let dir = &test_setup.tmp_dir;
 
             let physical_mib = crate::common::host_memory()? / MIB;
-            let oversized_mib = oversized_ram_mib(physical_mib)?;
-            eprintln!(
-                "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
-                OVERSIZED_VMM_CGROUP_MAX / MIB,
-                OVERSIZED_DAEMON_HOST_MEMORY / MIB,
-            );
+            let cgroup_enforced = cfg!(target_os = "linux");
+            let oversized_mib = oversized_ram_mib_for(physical_mib, cgroup_enforced)?;
+            if cgroup_enforced {
+                eprintln!(
+                    "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
+                    OVERSIZED_VMM_CGROUP_MAX / MIB,
+                    OVERSIZED_DAEMON_HOST_MEMORY / MIB,
+                );
+            } else {
+                eprintln!(
+                    "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB (uncapped: no OS cgroup cap)"
+                );
+            }
 
             let bucket_dir = dir.join("shared-bucket");
             std::fs::create_dir_all(&bucket_dir)?;
@@ -956,19 +971,21 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         fn oversized_ram_mib_exceeds_small_hosts_and_caps_huge_hosts() {
             let combined_cgroup_mib =
                 (OVERSIZED_DAEMON_HOST_MEMORY + OVERSIZED_VMM_CGROUP_MAX) / MIB;
-            // Tiny host -> floored at 12 GiB (still strictly above combined 7 GiB cgroup cap).
-            assert_eq!(oversized_ram_mib(4 * 1024).unwrap(), 12 * 1024);
+            // Linux (cgroup-enforced): tiny host -> floored at 12 GiB (> 7 GiB combined cgroup).
+            assert_eq!(oversized_ram_mib_for(4 * 1024, true).unwrap(), 12 * 1024);
             // 8 GiB host (e.g. ubu2) -> 12 GiB.
-            assert_eq!(oversized_ram_mib(8 * 1024).unwrap(), 12 * 1024);
+            assert_eq!(oversized_ram_mib_for(8 * 1024, true).unwrap(), 12 * 1024);
             // 16 GiB runner -> 20 GiB.
-            assert_eq!(oversized_ram_mib(16 * 1024).unwrap(), 20 * 1024);
+            assert_eq!(oversized_ram_mib_for(16 * 1024, true).unwrap(), 20 * 1024);
             // 27 GiB host -> 31 GiB; 28 GiB host -> 32 GiB.
-            assert_eq!(oversized_ram_mib(27 * 1024).unwrap(), 31 * 1024);
-            assert_eq!(oversized_ram_mib(28 * 1024).unwrap(), 32 * 1024);
-            // 253 GiB host (e.g. vultr-ams-b0c0) -> capped at 32 GiB (> 7 GiB combined cgroup).
-            let huge = u64::from(oversized_ram_mib(253_224).unwrap());
+            assert_eq!(oversized_ram_mib_for(27 * 1024, true).unwrap(), 31 * 1024);
+            assert_eq!(oversized_ram_mib_for(28 * 1024, true).unwrap(), 32 * 1024);
+            // 253 GiB Linux host (vultr-ams-b0c0) -> capped at 32 GiB (> 7 GiB combined cgroup).
+            let huge = u64::from(oversized_ram_mib_for(253_224, true).unwrap());
             assert_eq!(huge, 32 * 1024);
             assert!(huge > combined_cgroup_mib);
+            // Non-Linux (e.g. 64 GiB macOS host, no OS cgroup cap) -> uncapped (68 GiB > 64 GiB).
+            assert_eq!(oversized_ram_mib_for(64 * 1024, false).unwrap(), 68 * 1024);
         }
     }
 }

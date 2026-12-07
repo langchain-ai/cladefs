@@ -674,7 +674,7 @@ fn spawn(
         (Memory::Fixed(bytes), _) => {
             cfg.memory.bytes = Some(cladefs::config::ByteSize(bytes));
         }
-        (Memory::Production | Memory::Host(_), Some(raw)) => {
+        (Memory::Production, Some(raw)) => {
             let s = raw.to_string_lossy();
             cfg.memory.bytes = Some(
                 cladefs::config::ByteSize::parse(&s)
@@ -682,9 +682,26 @@ fn spawn(
             );
         }
         (Memory::Production, None) => {}
+        // On Linux, always apply the simulated host's cgroup memory cap for `Memory::Host(bytes)`,
+        // even when `CLADEFSD_MEMORY` fixes the daemon's slab cache size (review 884 #5196).
         #[cfg(target_os = "linux")]
-        (Memory::Host(bytes), None) => {
+        (Memory::Host(bytes), maybe_raw) => {
+            if let Some(raw) = maybe_raw {
+                let s = raw.to_string_lossy();
+                cfg.memory.bytes = Some(
+                    cladefs::config::ByteSize::parse(&s)
+                        .map_err(|e| anyhow::anyhow!("CLADEFSD_MEMORY={s:?}: {e}"))?,
+                );
+            }
             crate::cgroups::Cgroup::new(name, Some(bytes))?.enter_on_exec(&mut command);
+        }
+        #[cfg(not(target_os = "linux"))]
+        (Memory::Host(_), Some(raw)) => {
+            let s = raw.to_string_lossy();
+            cfg.memory.bytes = Some(
+                cladefs::config::ByteSize::parse(&s)
+                    .map_err(|e| anyhow::anyhow!("CLADEFSD_MEMORY={s:?}: {e}"))?,
+            );
         }
         #[cfg(not(target_os = "linux"))]
         (Memory::Host(bytes), None) => {

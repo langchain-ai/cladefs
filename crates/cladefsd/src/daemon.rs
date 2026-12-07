@@ -548,13 +548,24 @@ impl Daemon {
     #[cfg(not(madsim))]
     pub fn serve_vm_socket(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
         use anyhow::Context;
+        let bound = crate::bind_daemon_socket(socket)
+            .with_context(|| format!("listening at {}", socket.display()))?;
+        self.serve_vm_socket_owned(bound)
+    }
+
+    /// Serves VM processes connecting to a pre-bound [`crate::OwnedListener`], keeping its
+    /// `.lock` flock held until after the accept thread closes the listener (review 884 #5194).
+    #[cfg(not(madsim))]
+    pub(crate) fn serve_vm_socket_owned(
+        self: &Arc<Self>,
+        bound: crate::OwnedListener,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
         let Some(accepting) = self.accepting_work.begin(self) else {
             anyhow::bail!("daemon is draining");
         };
         let stop =
             server::StopAccepting::new().context("making stop pipe for VM socket listener")?;
-        let bound = crate::bind_daemon_socket(socket)
-            .with_context(|| format!("listening at {}", socket.display()))?;
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
             server::serve_default_owned(&serving, bound, stop, accepting);

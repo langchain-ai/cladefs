@@ -88,14 +88,18 @@ enum Zpages {
     At(String),
 }
 
-/// cladefs: binds and serves `daemon`'s HTTP servers as TOML `[telemetry]` says (`metrics`,
-/// `zpages`): none, if it names no address; an address it can't bind to, an error, the daemon
-/// refusing to start.
+/// Bound HTTP listeners ready to serve metrics and/or z-pages once the rest of daemon boot
+/// succeeds (`prepare` binds synchronously without spawning threads so any earlier boot failure
+/// drops and closes the ports cleanly; review 884 #5195).
 #[cfg(not(madsim))]
-pub(super) fn start_on(
-    daemon: &Arc<Daemon>,
-    telemetry: &cladefs_config::TelemetryConfig,
-) -> anyhow::Result<()> {
+pub(super) struct Prepared {
+    listeners: Vec<(TcpListener, Pages)>,
+}
+
+/// cladefs: binds `daemon`'s HTTP listeners as TOML `[telemetry]` says (`metrics`, `zpages`)
+/// without starting accept loops yet. Call [`serve_prepared`] once fallible boot steps succeed.
+#[cfg(not(madsim))]
+pub(super) fn prepare(telemetry: &cladefs_config::TelemetryConfig) -> anyhow::Result<Prepared> {
     use anyhow::Context;
     fn non_empty(opt: &Option<String>) -> Option<&str> {
         opt.as_deref().filter(|v| !v.is_empty())
@@ -105,16 +109,11 @@ pub(super) fn start_on(
         Some("off") => Zpages::Off,
         Some(address) => Zpages::At(address.to_owned()),
     };
-    let serve = |address: &str, pages: Pages| -> anyhow::Result<()> {
+    let mut listeners = Vec::new();
+    let mut bind = |address: &str, pages: Pages| -> anyhow::Result<()> {
         let listener =
             TcpListener::bind(address).with_context(|| format!("serving HTTP at {address}"))?;
-        let daemon = Arc::clone(daemon);
-        // cladefs: outside the simulation: metrics and z-pages over HTTP (doc-24).
-        crate::run::thread("cladefsd http", move || {
-            if let Err(err) = serve_http_on(&daemon, listener, pages) {
-                log::error!("cladefsd: serving HTTP: {err}");
-            }
-        })?;
+        listeners.push((listener, pages));
         Ok(())
     };
     if let Some(metrics) = non_empty(&telemetry.metrics) {
@@ -122,12 +121,27 @@ pub(super) fn start_on(
             Zpages::WithMetrics => Pages::All,
             Zpages::Off | Zpages::At(_) => Pages::Metrics,
         };
-        serve(metrics, pages)?;
+        bind(metrics, pages)?;
     }
     match zpages {
-        Zpages::At(address) => serve(&address, Pages::Zpages)?,
+        Zpages::At(address) => bind(&address, Pages::Zpages)?,
         Zpages::Off => log::info!("cladefsd: z-pages off ([telemetry].zpages = \"off\")"),
         Zpages::WithMetrics => {}
+    }
+    Ok(Prepared { listeners })
+}
+
+/// Spawns HTTP accept threads for listeners previously bound by [`prepare`].
+#[cfg(not(madsim))]
+pub(super) fn serve_prepared(daemon: &Arc<Daemon>, prepared: Prepared) -> anyhow::Result<()> {
+    for (listener, pages) in prepared.listeners {
+        let daemon = Arc::clone(daemon);
+        // cladefs: outside the simulation: metrics and z-pages over HTTP (doc-24).
+        crate::run::thread("cladefsd http", move || {
+            if let Err(err) = serve_http_on(&daemon, listener, pages) {
+                log::error!("cladefsd: serving HTTP: {err}");
+            }
+        })?;
     }
     Ok(())
 }
