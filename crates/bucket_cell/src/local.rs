@@ -421,19 +421,25 @@ impl Local {
             }
         }
 
-        /// Ensures the hidden staging file is removed at most once on error or cancellation, only
-        /// after `create_new` established ownership so a nonce collision or retry can never unlink
-        /// another writer's staging file (review 905 #5319/#5320, review 910 #5332).
-        struct CancelGuard {
-            cancelled: Arc<AtomicBool>,
-            needs_unlink: Arc<AtomicBool>,
-            tmp: std::path::PathBuf,
+        /// Single-owner RAII handle for a staging file created with `create_new(true)`. Moving
+        /// this handle from the staging worker into `locked_write` transfers cleanup ownership so
+        /// caller cancellation can never unlink the staging path concurrently with a queued
+        /// publisher, and a nonce collision before `create_new` never constructs a handle to
+        /// another writer's file (review 905 #5319/#5320, review 910 #5332, review 913 #5337).
+        struct StagingFile(Option<std::path::PathBuf>);
+        impl StagingFile {
+            fn path(&self) -> &std::path::Path {
+                self.0.as_deref().expect("StagingFile still owned")
+            }
+            fn unlink_now(&mut self) {
+                if let Some(path) = self.0.take() {
+                    unlink_staging(&path);
+                }
+            }
         }
-        impl Drop for CancelGuard {
+        impl Drop for StagingFile {
             fn drop(&mut self) {
-                self.cancelled.store(true, Ordering::SeqCst);
-                if self.needs_unlink.swap(false, Ordering::SeqCst) {
-                    let path = self.tmp.clone();
+                if let Some(path) = self.0.take() {
                     #[cfg(madsim)]
                     host_fs::may_block(|| {
                         unlink_staging(&path);
@@ -451,6 +457,14 @@ impl Local {
                         });
                     }
                 }
+            }
+        }
+
+        /// Signals the staging blocking thread to stop early if the caller future is dropped.
+        struct CancelFlag(Arc<AtomicBool>);
+        impl Drop for CancelFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
             }
         }
 
@@ -480,20 +494,13 @@ impl Local {
             .to_owned();
         let tmp = parent.join(format!("{file_name}#{nonce}"));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let needs_unlink = Arc::new(AtomicBool::new(false));
-        let _guard = CancelGuard {
-            cancelled: Arc::clone(&cancelled),
-            needs_unlink: Arc::clone(&needs_unlink),
-            tmp: tmp.clone(),
-        };
-        let tmp_copy = tmp.clone();
+        let cancel_flag = CancelFlag(Arc::clone(&cancelled));
         let parent_copy = parent.clone();
         let loc_str = location.to_string();
         let cancelled_stage = Arc::clone(&cancelled);
-        let needs_unlink_stage = Arc::clone(&needs_unlink);
-        let stage = move || -> Result<()> {
+        let stage = move || -> Result<StagingFile> {
             host_fs::may_block(|| {
-                if cancelled_stage.load(Ordering::SeqCst) {
+                if cancelled_stage.load(Ordering::Acquire) {
                     return Err(generic(format!("upload of {loc_str} cancelled")));
                 }
                 std::fs::create_dir_all(&parent_copy)
@@ -501,15 +508,15 @@ impl Local {
                 let mut out = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&tmp_copy)
-                    .map_err(|err| generic(format!("create {}: {err}", tmp_copy.display())))?;
-                needs_unlink_stage.store(true, Ordering::SeqCst);
+                    .open(&tmp)
+                    .map_err(|err| generic(format!("create {}: {err}", tmp.display())))?;
+                let mut staging = StagingFile(Some(tmp));
                 let mut hasher = sha2::Sha256::new();
                 let mut buf = vec![0u8; CHUNK];
                 let mut offset = 0u64;
                 let res: Result<()> = (|| {
                     while offset < size {
-                        if cancelled_stage.load(Ordering::SeqCst) {
+                        if cancelled_stage.load(Ordering::Acquire) {
                             return Err(generic(format!("upload of {loc_str} cancelled")));
                         }
                         let take = (size - offset).min(CHUNK as u64) as usize;
@@ -518,7 +525,7 @@ impl Local {
                         })?;
                         hasher.update(&buf[..take]);
                         out.write_all(&buf[..take]).map_err(|err| {
-                            generic(format!("writing {}: {err}", tmp_copy.display()))
+                            generic(format!("writing {}: {err}", staging.path().display()))
                         })?;
                         offset = offset.saturating_add(take as u64);
                     }
@@ -531,43 +538,45 @@ impl Local {
                             ))),
                         });
                     }
-                    out.sync_data()
-                        .map_err(|err| generic(format!("sync {}: {err}", tmp_copy.display())))?;
+                    out.sync_data().map_err(|err| {
+                        generic(format!("sync {}: {err}", staging.path().display()))
+                    })?;
                     Ok(())
                 })();
                 drop(out);
-                if (res.is_err() || cancelled_stage.load(Ordering::SeqCst))
-                    && needs_unlink_stage.swap(false, Ordering::SeqCst)
-                {
-                    unlink_staging(&tmp_copy);
+                match res {
+                    Ok(()) if !cancelled_stage.load(Ordering::Acquire) => Ok(staging),
+                    Ok(()) => {
+                        staging.unlink_now();
+                        Err(generic(format!("upload of {loc_str} cancelled")))
+                    }
+                    Err(err) => {
+                        staging.unlink_now();
+                        Err(err)
+                    }
                 }
-                res
             })
         };
         #[cfg(madsim)]
-        stage()?;
+        let mut staging = stage()?;
         #[cfg(not(madsim))]
-        tokio::task::spawn_blocking(stage)
+        let mut staging = tokio::task::spawn_blocking(stage)
             .await
             .map_err(|err| generic(format!("staging {location}: {err}")))??;
+        drop(cancel_flag);
 
         let loc_clone = location.clone();
         let lock = lock_of(location.as_ref());
-        let tmp_link = tmp.clone();
         let dest_link = dest.clone();
         let parent_sync = parent.clone();
         let root_dir = Arc::clone(&self.dir);
-        let needs_unlink_lock = Arc::clone(&needs_unlink);
         self.locked_write(vec![lock], move |_this| async move {
             host_fs::may_block(|| {
-                let unlink_once = || {
-                    if needs_unlink_lock.swap(false, Ordering::SeqCst) {
-                        unlink_staging(&tmp_link);
-                    }
-                };
-                match std::fs::hard_link(&tmp_link, &dest_link) {
+                let res = std::fs::hard_link(staging.path(), &dest_link);
+                let tmp_display = staging.path().display().to_string();
+                staging.unlink_now();
+                match res {
                     Ok(()) => {
-                        unlink_once();
                         sync_dirs_to_root(&root_dir, &parent_sync)?;
                         let meta = std::fs::metadata(&dest_link).map_err(|err| {
                             generic(format!("stat {}: {err}", dest_link.display()))
@@ -579,7 +588,6 @@ impl Local {
                         })
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        unlink_once();
                         // Ensure directory durability even when colliding with an object
                         // created by an earlier attempt whose dir sync failed (review 865
                         // #5081).
@@ -589,14 +597,10 @@ impl Local {
                             source: Box::new(err),
                         })
                     }
-                    Err(err) => {
-                        unlink_once();
-                        Err(generic(format!(
-                            "link {} -> {}: {err}",
-                            tmp_link.display(),
-                            dest_link.display()
-                        )))
-                    }
+                    Err(err) => Err(generic(format!(
+                        "link {tmp_display} -> {}: {err}",
+                        dest_link.display()
+                    ))),
                 }
             })
         })
