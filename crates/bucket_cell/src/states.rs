@@ -21,8 +21,9 @@
 //! epoch past the record's is a take landed between the two, never corruption ([`Joined::Behind`]),
 //! and the record is read again (board 16361). One acting on states (a fork
 //! authorising a child, a pass deleting, a version given up as gone) reads them trusted
-//! ([`trusted`]): the record, the newest state, the record again, and acts only when the record's
-//! epoch is the newest state's and nothing changed between.
+//! ([`trusted`]): the record, the newest state, the record again once the listing that placed
+//! that state returned, and acts only when the record's epoch is the newest state's and nothing
+//! changed between.
 
 use crate::bucket::{self, Bucket};
 use crate::keys::Ring;
@@ -73,38 +74,65 @@ pub async fn newest(
 }
 
 /// `cell`'s newest state, of any epoch, if it has one, its `record` read first, at its object's
-/// `version`. cladefs: its epochs' paths listed, then each epoch's states from the newest epoch
-/// down, the first with any holding it: no order a listing gives is relied on (doc-33, Keys). What
-/// every reader of a record ever claimed reads ([`newest`]), and a take's freeze.
-///
-/// No listing is a snapshot (unordered, paged, its objects coming and going between pages), and an
-/// epoch read with none may write its first state just after, a pass then deleting the states of
-/// the epochs read after it (`states_fates`): what those hold is then none, or older than any state
-/// was (reviews 721, 728, 731, 734). A pass deletes a state only once a newer one stands, of a
-/// later epoch or a later one of its own (which a read of its epoch's states finds); and a state
-/// of an epoch past the record's stands only after a claim, a write of the record. So where an
-/// epoch above the one found showed none, every epoch above it through the record's (none before
-/// its first path) is read again by its key, oldest first, the newest found kept, no listing
-/// between; then the record again, by a GET: unchanged, no state past it was written, and what
-/// the pass found is the newest; changed, [`Newest::Taken`].
+/// `version`: placed by its listings ([`place_among`]), then read; listed again if it is gone
+/// between (deleted with its cell, or by a pass once a newer one stood). What every reader of a
+/// record ever claimed reads ([`newest`]), and a take's freeze.
 pub async fn newest_listed(
     bucket: &impl Bucket,
     cell: CellId,
     (version, record): (&bucket::Version, &Record),
 ) -> Result<Newest, Error> {
-    let epochs = crate::epochs::of(bucket, cell).await?;
-    newest_among(bucket, cell, (version, record), epochs, None).await
+    for _ in 0..RELISTS {
+        let epochs = crate::epochs::of(bucket, cell).await?;
+        let at = match place_among(bucket, cell, (version, record), epochs, None).await? {
+            Placed::Taken => return Ok(Newest::Taken),
+            Placed::At(None) => return Ok(Newest::Found(None)),
+            Placed::At(Some(at)) => at,
+        };
+        if let Some(state) = read_at(bucket, cell, at).await? {
+            return Ok(Newest::Found(Some(state)));
+        }
+    }
+    Err(listed_then_gone(cell))
 }
 
-/// [`newest`], `epochs` the cell's epochs with a path, listed; and, if `listed`, the newest state
-/// of one of them, listed already, its epoch's states not listed again ([`newest_trusting`]).
-async fn newest_among(
+/// A state's place among its cell's: its epoch, and its number in its epoch.
+type Place = (u64, u64);
+
+/// Where a cell's listings placed its newest state, under the record they were given
+/// ([`place_among`]).
+enum Placed {
+    /// The newest state's place, listed, not read yet; none if the cell has no state.
+    At(Option<Place>),
+    /// The record changed while the states were listed: a take landed, and the record is read
+    /// anew.
+    Taken,
+}
+
+/// The place of `cell`'s newest state, of any epoch, `record` read first, at its object's
+/// `version`, `epochs` its epochs with a path, listed; and, if `listed`, an epoch's newest state's
+/// place, its states listed already, not listed again. cladefs: each epoch's states listed from
+/// the newest epoch down, the first with any holding it: no order a listing gives is relied on
+/// (doc-33, Keys). Listings alone: the state is read by its caller ([`read_at`]), at its place,
+/// which a state written once and never again keeps.
+///
+/// No listing is a snapshot (unordered, paged, its objects coming and going between pages), and an
+/// epoch read with none may write its first state just after, a pass then deleting the states of
+/// the epochs read after it (`states_fates`): what those hold is then none, or older than any state
+/// was (reviews 721, 728, 731, 734). A pass deletes a state only once a newer one stands, of a
+/// later epoch or a later one of its own (which a listing of its epoch's states finds); and a state
+/// of an epoch past the record's stands only after a claim, a write of the record. So where an
+/// epoch above the one found showed none, every epoch above it through the record's (none before
+/// its first path) is listed again, oldest first, the newest found kept, no listing of the epochs
+/// between; then the record read again, by a GET: unchanged, no state past it was written, and
+/// what the listings found is the newest; changed, [`Placed::Taken`].
+async fn place_among(
     bucket: &impl Bucket,
     cell: CellId,
     (version, record): (&bucket::Version, &Record),
     mut epochs: Vec<u64>,
-    mut listed: Option<(u64, Option<EpochState>)>,
-) -> Result<Newest, Error> {
+    mut listed: Option<(u64, Option<Place>)>,
+) -> Result<Placed, Error> {
     failpoint!("states::epochs_listed");
     // An epoch whose states were listed holding one has a path, listed or not: its first object
     // may have landed after the epochs were.
@@ -113,45 +141,44 @@ async fn newest_among(
     {
         epochs.insert(at, *epoch);
     }
-    let (mut found, skipped) = newest_down(bucket, cell, &epochs, &mut listed).await?;
+    let (mut found, skipped) = place_down(bucket, cell, &epochs, &mut listed).await?;
     if !skipped {
-        return Ok(Newest::Found(found));
+        return Ok(Placed::At(found));
     }
     // A deleted cell's record names no epoch: its last is the newest with a path.
     let through = match record.deleted() {
         true => epochs.last().copied().unwrap_or(0),
         false => record.epoch,
     };
-    let above = found.as_ref().map_or(0, |state| state.epoch.saturating_add(1));
+    let above = found.map_or(0, |(epoch, _)| epoch.saturating_add(1));
     for epoch in above.max(record.paths_from)..=through {
-        if let Some(state) = newest_of(bucket, cell, epoch).await? {
-            found = Some(state);
+        if let Some(at) = place_of(bucket, cell, epoch).await? {
+            found = Some(at);
         }
     }
-    let again = bucket::get(bucket, &layout::head(cell)).await?;
-    if again.is_none_or(|again| again.meta.version != *version) {
-        return Ok(Newest::Taken);
+    match unchanged(bucket, cell, version).await? {
+        true => Ok(Placed::At(found)),
+        false => Ok(Placed::Taken),
     }
-    Ok(Newest::Found(found))
 }
 
-/// `cell`'s newest state among `epochs`' ([`newest`]): each epoch's states read from the newest
-/// epoch down, the first holding any, those of the epoch `listed` names as it found them; and
-/// whether an epoch above it showed none.
-async fn newest_down(
+/// The place of `cell`'s newest state among `epochs`' ([`place_among`]): each epoch's states
+/// listed from the newest epoch down, the first holding any, those of the epoch `listed` names as
+/// it found them; and whether an epoch above it showed none.
+async fn place_down(
     bucket: &impl Bucket,
     cell: CellId,
     epochs: &[u64],
-    listed: &mut Option<(u64, Option<EpochState>)>,
-) -> Result<(Option<EpochState>, bool), Error> {
+    listed: &mut Option<(u64, Option<Place>)>,
+) -> Result<(Option<Place>, bool), Error> {
     let mut skipped = false;
     for &epoch in epochs.iter().rev() {
         let newest = match listed.take_if(|(of, _)| *of == epoch) {
             Some((_, newest)) => newest,
-            None => newest_of(bucket, cell, epoch).await?,
+            None => place_of(bucket, cell, epoch).await?,
         };
         match newest {
-            Some(state) => return Ok((Some(state), skipped)),
+            Some(at) => return Ok((Some(at), skipped)),
             None => {
                 skipped = true;
                 failpoint!("states::epoch_read");
@@ -161,35 +188,45 @@ async fn newest_down(
     Ok((None, skipped))
 }
 
-/// The newest state of `cell`'s writer of `epoch`, if it wrote one.
-pub async fn newest_of(
-    bucket: &impl Bucket,
-    cell: CellId,
-    epoch: u64,
-) -> Result<Option<EpochState>, Error> {
-    newest_under(bucket, cell, &layout::states_of(cell, epoch)).await
+/// The place of the newest state of `cell`'s writer of `epoch`, if it wrote one: its highest
+/// numbered, listed.
+async fn place_of(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<Option<Place>, Error> {
+    let listed = bucket::list(bucket, &layout::states_of(cell, epoch)).await?;
+    Ok((listed.iter())
+        .filter_map(|meta| match layout::kind(&meta.key) {
+            Kind::State { cell: of, epoch, n } if of == cell => Some((epoch, n)),
+            _ => None,
+        })
+        .max())
 }
 
-async fn newest_under(
+/// `cell`'s state at its place `at`, if it is still there.
+async fn read_at(
     bucket: &impl Bucket,
     cell: CellId,
-    prefix: &str,
+    (epoch, n): Place,
 ) -> Result<Option<EpochState>, Error> {
-    for _ in 0..RELISTS {
-        let listed = bucket::list(bucket, prefix).await?;
-        let newest = (listed.iter())
-            .filter_map(|meta| match layout::kind(&meta.key) {
-                Kind::State { cell: of, epoch, n } if of == cell => Some((epoch, n)),
-                _ => None,
-            })
-            .max();
-        let Some((epoch, n)) = newest else { return Ok(None) };
-        // Gone since it was listed: listed again.
-        if let Some(object) = bucket::get(bucket, &layout::state(cell, epoch, n)).await? {
-            return EpochState::decode(cell, epoch, n, &object.bytes).map(Some);
-        }
+    match bucket::get(bucket, &layout::state(cell, epoch, n)).await? {
+        Some(object) => EpochState::decode(cell, epoch, n, &object.bytes).map(Some),
+        None => Ok(None),
     }
-    Err(Error::Lost(format!("{cell}: its newest state, listed, then gone, {RELISTS} times")))
+}
+
+/// Whether `cell`'s record is still at `version`, read again by a live GET: no take, deletion nor
+/// shred wrote it since it was read there.
+async fn unchanged(
+    bucket: &impl Bucket,
+    cell: CellId,
+    version: &bucket::Version,
+) -> Result<bool, Error> {
+    let again = bucket::get(bucket, &layout::head(cell)).await?;
+    Ok(again.is_some_and(|again| again.meta.version == *version))
+}
+
+/// What a read finding its newest state gone since it was listed, each time it listed, gives up
+/// with.
+fn listed_then_gone(cell: CellId) -> Error {
+    Error::Lost(format!("{cell}: its newest state, listed, then gone, {RELISTS} times"))
 }
 
 /// Creates `state`, `cell`'s, at its key: written once, one of its own landed though its answer
@@ -239,10 +276,14 @@ pub async fn count(bucket: &impl Bucket, cell: CellId, taking: (u64, u64)) -> Re
 }
 
 /// `cell`'s head, as a reader that acts on its states reads it (doc-33, Trusting a state): the
-/// record, the newest state, then the record again (rule `collector_reread`), read anew while the
-/// record changed between; none if it has none. A head of format 38 or older is one object, read
-/// once. What it returns may still be untrusted, a take mid-way ([`Head::trusted`]): a reader acts
-/// on its states only if it is trusted; [`trusted_waiting`] waits for one that is.
+/// record, the newest state, and the record again once the listing that placed that state returned
+/// (rules `collector_reread`, `reread_after_listing`), read anew while the record changed between;
+/// none if it has none. Three round trips in a row (board 16633): the record; the states of its
+/// epoch, listed as soon as it is read ([`read_first`]); then the newest state and the record again
+/// at once ([`newest_trusting`]). The cell's epochs' paths, which need nothing, are listed from
+/// the start, beside the first two ([`epochs_beside`]). A head of format 38 or older is one
+/// object, read once. What it returns may still be untrusted, a take mid-way ([`Head::trusted`]):
+/// a reader acts on its states only if it is trusted; [`trusted_waiting`] waits for one that is.
 ///
 /// Its progress reaches the newest state's end, never segments landed past it (rule
 /// `collector_to_state_end`): those may be uploaded and not yet acknowledged, relocating what the
@@ -252,22 +293,27 @@ pub async fn trusted(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>,
 }
 
 /// [`trusted`], with the version of the head object it read: of a record of 39, read twice,
-/// unchanged across its states.
+/// unchanged across the listing of its states.
 async fn trusted_found(
     bucket: &impl Bucket,
     cell: CellId,
 ) -> Result<Option<(bucket::Version, Head)>, Error> {
     let mut changed = 0;
     loop {
-        let Some(first) = bucket::get(bucket, &layout::head(cell)).await? else {
-            return Ok(None);
+        let (epochs, first) =
+            futures::future::join(epochs_beside(bucket, cell), read_first(bucket, cell)).await;
+        let (version, record, of_record) = match first? {
+            First::None => return Ok(None),
+            First::Head(version, head) => return Ok(Some((version, head))),
+            First::Record(version, record, of_record) => (version, record, of_record),
         };
-        if format_of(&first.bytes).is_none_or(|format| format < 39) {
-            return Ok(Some((first.meta.version, Head::decode(cell, &first.bytes)?)));
-        }
-        let record = Record::decode(cell, &first.bytes)?;
-        match trusted_after(bucket, cell, (&first.meta.version, record)).await? {
-            Some(head) => return Ok(Some((first.meta.version, head))),
+        let epochs = match epochs {
+            Some(epochs) => epochs?,
+            // A record of 39 through a bucket below the gate (routed to a member past it).
+            None => crate::epochs::of(bucket, cell).await?,
+        };
+        match trusted_from(bucket, cell, (&version, record), epochs, of_record).await? {
+            Some(head) => return Ok(Some((version, head))),
             None => {
                 changed += 1;
                 bucket.pause(changed).await;
@@ -276,36 +322,121 @@ async fn trusted_found(
     }
 }
 
+/// `cell`'s head object as a trusted read reads it first ([`read_first`]).
+enum First {
+    /// None: the cell has no head.
+    None,
+    /// A head of 38 or older, whole, and its object's version.
+    Head(bucket::Version, Head),
+    /// A record of 39, its object's version, and its epoch's states, listed once it was read.
+    Record(bucket::Version, Record, OfRecord),
+}
+
+/// `cell`'s head object read for a trusted read ([`trusted`]), and, a record of 39, the states of
+/// its epoch listed as soon as it is read ([`record_states`]).
+async fn read_first(bucket: &impl Bucket, cell: CellId) -> Result<First, Error> {
+    let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
+        return Ok(First::None);
+    };
+    if format_of(&object.bytes).is_none_or(|format| format < 39) {
+        return Ok(First::Head(object.meta.version, Head::decode(cell, &object.bytes)?));
+    }
+    let record = Record::decode(cell, &object.bytes)?;
+    failpoint!("states::record_read");
+    let of_record = record_states(bucket, cell, (&object.meta.version, &record)).await?;
+    Ok(First::Record(object.meta.version, record, of_record))
+}
+
+/// `cell`'s epochs with a path ([`crate::epochs::of`]), listed from the start of a trusted read,
+/// beside the record's read and its epoch's states' listing ([`trusted_found`]), if the bucket is
+/// ratcheted to layout 39, where its head may be a record of 39; else none, a head of 38, all a
+/// bucket below the gate holds, asking for no listing it has no use for.
+///
+/// Listed before the record is read or after, it finds the same: while the record read again is
+/// unchanged, no claim came between, and a state of an epoch past the record's E stands only after
+/// one (the record's epochs only grow), or is corrupt, there before both; and a state of an epoch
+/// below E is a writer's that E's claim took over before the record was read, landing whenever its
+/// PUT lands, so that one landing between the listing and the record's read is one landing after
+/// any listing. The epochs' listing is what finds a state past E (a take landed, or corruption,
+/// board 16361) and, E holding none, the newest of an epoch below it (a take mid-way).
+async fn epochs_beside(
+    bucket: &impl Bucket,
+    cell: CellId,
+) -> Option<Result<Vec<u64>, bucket::Refused>> {
+    match bucket.ratchet().storage() >= layout::STORAGE_EPOCH_STATES {
+        true => Some(crate::epochs::of(bucket, cell).await),
+        false => None,
+    }
+}
+
+/// What a trusted read's listing of the states of its record's epoch found ([`record_states`]).
+enum OfRecord {
+    /// The record's epoch and the place of its newest state, if any; none listed of a record never
+    /// claimed (epoch 0), whose epoch has none, nor of a deleted one, which names no epoch.
+    Listed(Option<(u64, Option<Place>)>),
+    /// The record, read again before the listing, changed (rule `reread_after_listing` off).
+    Taken,
+}
+
+/// The states of `record`'s epoch listed for a trusted read, `record` read at its object's
+/// `version`: the place of their newest, if any. Without rule `reread_after_listing` (a mutation),
+/// the record read again first, before the listing: [`OfRecord::Taken`] if it changed.
+async fn record_states(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, &Record),
+) -> Result<OfRecord, Error> {
+    let in_force = rules();
+    if !in_force.reread_after_listing {
+        if in_force.collector_reread && !unchanged(bucket, cell, version).await? {
+            return Ok(OfRecord::Taken);
+        }
+        failpoint!("states::between_listing_and_reread");
+    }
+    let Some(epoch) = (record.epoch > 0 && !record.deleted()).then_some(record.epoch) else {
+        return Ok(OfRecord::Listed(None));
+    };
+    Ok(OfRecord::Listed(Some((epoch, place_of(bucket, cell, epoch).await?))))
+}
+
 /// `cell`'s head, its record `record` read first, at its object's `version`, as one trusted read
-/// finds it (doc-33, Trusting a state): the newest state, then the record again, a live GET (rule
-/// `collector_reread`); none if the record changed between, which a reader then reads anew, or,
-/// the collector's pass, gives up on ([`crate::Left::Reread`]). Its progress reaches the newest
-/// state's end alone (rule `collector_to_state_end`).
+/// finds it (doc-33, Trusting a state): the newest state, and the record again, a live GET, after
+/// the listing that placed that state (rules `collector_reread`, `reread_after_listing`); none if
+/// the record changed between, which a reader then reads anew, or, the collector's pass, gives up
+/// on ([`crate::Left::Reread`]). The record's epoch's states and the cell's epochs' paths listed at
+/// once. Its progress reaches the newest state's end alone (rule `collector_to_state_end`).
 pub(crate) async fn trusted_after(
     bucket: &impl Bucket,
     cell: CellId,
     (version, record): (&bucket::Version, Record),
 ) -> Result<Option<Head>, Error> {
     failpoint!("states::record_read");
-    let reread = rules().collector_reread;
-    let newest = match reread {
-        true => newest_trusting(bucket, cell, (version, &record)).await?,
-        false => newest(bucket, cell, (version, &record)).await?,
-    };
+    let (epochs, of_record) = futures::future::join(
+        crate::epochs::of(bucket, cell),
+        record_states(bucket, cell, (version, &record)),
+    )
+    .await;
+    trusted_from(bucket, cell, (version, record), epochs?, of_record?).await
+}
+
+/// [`trusted_after`], `epochs` the cell's epochs with a path and `of_record` its record's epoch's
+/// states, listed.
+async fn trusted_from(
+    bucket: &impl Bucket,
+    cell: CellId,
+    (version, record): (&bucket::Version, Record),
+    epochs: Vec<u64>,
+    of_record: OfRecord,
+) -> Result<Option<Head>, Error> {
+    let newest = newest_trusting(bucket, cell, (version, &record), epochs, of_record).await?;
     let Newest::Found(state) = newest else {
         return Ok(None);
     };
-    if reread {
-        let again = bucket::get(bucket, &layout::head(cell)).await?;
-        if again.is_none_or(|again| again.meta.version != *version) {
-            return Ok(None);
-        }
-    }
     let head = match Head::joined(cell, record, state)? {
         Joined::Head(head) => head,
         // The record read again unchanged across the states: a state past it is no take's, as no
         // record before the claim of a state's epoch stands after it.
-        Joined::Behind if reread => {
+        Joined::Behind if rules().collector_reread => {
             return Err(Error::Corrupt(format!(
                 "{cell}: a state of an epoch past its record, which no take changed"
             )));
@@ -319,31 +450,66 @@ pub(crate) async fn trusted_after(
     Ok(Some(head))
 }
 
-/// `cell`'s newest state for a trusted read ([`trusted_after`]), which reads the record again
-/// after it: [`newest`], the record's epoch E's states listed beside the epochs' paths rather than
-/// after them, so that the read waits for doc-33's four round trips in a row (Readers: GET record,
-/// LIST `<C>e/E/state/`, GET newest state, GET record), not five. Each waits for the one before:
-/// the states are listed after the record, which says E and which they are joined to; the newest
-/// is read once listed; the record is read again after it. The epochs' listing, beside E's, is
-/// what finds a state of an epoch past E (a take landed, or corruption, board 16361) and, E
-/// holding none, the newest of an epoch below it (a take mid-way). Listed in either order: while
-/// the record read again is unchanged, no claim came between, and a state of an epoch past E is
-/// written only after one; E's walk, its states listed once, is [`newest`]'s.
+/// `cell`'s newest state for a trusted read ([`trusted_after`]), `record` read first, at its
+/// object's `version`, then read again (rule `collector_reread`): [`Newest::Taken`] if it changed.
+/// Placed by the listings, `epochs` the cell's epochs with a path and `of_record` its record's
+/// epoch's states ([`place_among`]); then the state read there and the record read again at once
+/// (board 16633). The record's second read follows the listing that placed the state, not the
+/// state's read (rule `reread_after_listing`): unchanged, no claim came between the record's two
+/// reads, nor so between the first and the listing, which found the states as they stood under
+/// that record; and a state is written once at its place, never again (`Writer::numbered`), so
+/// that whenever it is read it reads as it stood when listed. Without the rule, the record read
+/// again before the listing, a take landing between the two, then a late state of the writer taken
+/// over (a drop never counted), is read as the cell's. A state gone by its read (deleted by a pass,
+/// a newer one standing) is listed again.
 async fn newest_trusting(
     bucket: &impl Bucket,
     cell: CellId,
     (version, record): (&bucket::Version, &Record),
+    mut epochs: Vec<u64>,
+    mut of_record: OfRecord,
 ) -> Result<Newest, Error> {
-    if record.deleted() {
-        return newest(bucket, cell, (version, record)).await;
+    let in_force = rules();
+    let reread = in_force.collector_reread && in_force.reread_after_listing;
+    for _ in 0..RELISTS {
+        let OfRecord::Listed(listed) = of_record else { return Ok(Newest::Taken) };
+        let at = match place_among(bucket, cell, (version, record), epochs, listed).await? {
+            Placed::Taken => return Ok(Newest::Taken),
+            Placed::At(at) => at,
+        };
+        // Without rule `reread_after_listing`, its failpoint was where the record was read again,
+        // before the listing ([`record_states`]).
+        failpoint!("states::between_listing_and_reread");
+        let state = async {
+            match at {
+                Some(at) => read_at(bucket, cell, at).await,
+                None => Ok(None),
+            }
+        };
+        let kept = async {
+            match reread {
+                true => unchanged(bucket, cell, version).await,
+                false => Ok(true),
+            }
+        };
+        let (state, kept) = futures::future::join(state, kept).await;
+        if !kept? {
+            return Ok(Newest::Taken);
+        }
+        match (at, state?) {
+            (None, _) => return Ok(Newest::Found(None)),
+            (Some(_), Some(state)) => return Ok(Newest::Found(Some(state))),
+            // Gone since it was listed: listed again.
+            (Some(_), None) => {}
+        }
+        let (listed_epochs, listed_record) = futures::future::join(
+            crate::epochs::of(bucket, cell),
+            record_states(bucket, cell, (version, record)),
+        )
+        .await;
+        (epochs, of_record) = (listed_epochs?, listed_record?);
     }
-    let (epochs, of_record) = futures::future::join(
-        crate::epochs::of(bucket, cell),
-        newest_of(bucket, cell, record.epoch),
-    )
-    .await;
-    let listed = Some((record.epoch, of_record?));
-    newest_among(bucket, cell, (version, record), epochs?, listed).await
+    Err(listed_then_gone(cell))
 }
 
 /// [`trusted`], waiting out a take mid-way, a few times: a version is not gone while its cell is

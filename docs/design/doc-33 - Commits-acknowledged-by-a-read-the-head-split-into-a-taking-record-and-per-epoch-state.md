@@ -81,7 +81,8 @@ Numbers stay `Padded` base32 as today; references, marks and the collector's lea
 (under `<C>`, not per epoch). **Nothing depends on a LIST's order or on `StartAfter`**: a take lists
 `<C>e/<F>/` once (F's states and segments in one request) and sorts what it gets; the collector
 lists `<C>e/` with delimiter `/`, the epochs coming back as common prefixes, then each epoch it
-needs; readers list `<C>e/<E>/state/`. A tail too long for one page is paged by continuation token
+needs; readers list `<C>e/` by delimiter beside their GET of the record and `<C>e/<E>/state/` after
+it (Readers; boards 16604, 16633). A tail too long for one page is paged by continuation token
 and sorted whole; an epoch's objects are bounded by its writer's life, and states keep the walk
 short.
 
@@ -226,7 +227,8 @@ to be read is not left mid-take. Takes are rare
 `opened` none, no state) is one CAS that sets `opened` and opens at once, with no walk and no
 state until the writer's first: a warm fork's open stays at today's two round trips
 (`cladefs_core/src/bucket/lifecycle.rs`). Making a fork reads its parent's version as a trusted
-reader (below): cold and warm forks go from 4 round trips to about 7.
+reader (below): cold and warm forks go from 4 round trips to 6, 8 requests (board 16633;
+cladefs_core's `restores_of_layout_39_ask_the_bucket_what_doc_33_costs`).
 
 **The writer has a taken, not yet counted phase.** Steps 2-5 are the Writer's, not one call of
 `head::take`: a fast WAL takeover (`fast_wal::fence_and_recover`) fences and flushes between 3 and
@@ -512,9 +514,9 @@ Nothing of ours could have:
 | Reader | Today | After |
 |---|---|---|
 | Writer's own acknowledgement | CAS | GET |
-| Take | GET + CAS | GET + CAS + LIST + GET state + tail walk + state create + CAS |
-| Fork of a version (`fork_version`), `version_gone`, `materialize_shared_checkpoint` | GET head | trusted: GET record + LIST `<C>e/E/state/` + GET newest state + GET record |
-| Collector pass | GET head (+ re-read) | GET record, LIST states, GET state, **GET record again** |
+| Take | GET + CAS | GET + LIST `<C>e/` + LIST states + GET state, CAS, the freeze's LIST `<C>e/` + LIST states + GET state + LIST `<C>e/F/seg/` + tail walk, state create + GET (Costs) |
+| Fork of a version (`fork_version`), `version_gone`, `materialize_shared_checkpoint` | GET head | trusted: GET record, then LIST `<C>e/E/state/`, then GET newest state ∥ GET record, LIST `<C>e/` beside the first two: 5 requests in 3 round trips |
+| Collector pass | GET head (+ re-read) | GET record, then LIST `<C>e/` ∥ LIST `<C>e/E/state/`, then GET state ∥ **GET record again** |
 | Stats, `cladefsctl` | GET head | GET record + newest state; `end` a lower bound |
 | Browser client and gateway (`cladefs_wasm`) | swaps the head; the gateway validates each transition (`validate_head_transition`) | GET acks. The gateway validates each state create against the state before it: epoch the record's, `n` the next, `end` not lower, `runs` a prefix kept, versions dropped only by name, `fast_wal` not dropped while active; each record CAS as today, the claim refused when F's newest state names an active Linux fast WAL (`gateway.rs`'s guard, now on the state); a taker's first state's `closed_end` checked by the gateway's own walk of F; `materialize_shared_checkpoint` a trusted reader |
 
@@ -528,6 +530,25 @@ mid-take. The read after is a live GET, never a cached one (the collector's `Rem
 cache). A late state of a writer taken over (a
 share never counted) is otherwise newer than what the taker carries: a fork reading it would
 authorise a cross-tenant child of a version that was never shared in the cell's history.
+
+**Three round trips, in the order each needs** (board 16633, the user's agreement of 2026-12-06).
+A trusted read's requests depend on each other only so: the record's GET and the listing of the
+cell's epochs' paths (`<C>e/`, by delimiter: board 16604) need nothing, and go at once; the
+listing of `<C>e/E/state/` needs the record's epoch E, and goes as soon as the record is read, the
+epochs' listing going on beside it (on S3 a delimited LIST takes longer than a GET: waiting for it
+before the states' listing would cost more than it saves); the newest state's GET needs both,
+and so does the record's second GET (`collectorReread`), which **follows the listing that placed
+the state, not the state's GET** (`rereadAfterListing`), and so goes beside it. The record read
+again unchanged, no claim came between its two reads, so the listing found the states as they
+stood under the record; and a state is created once at its key and never written again
+(`Writer::numbered` hands each `n` out once), so its GET, whenever it is answered, reads what was
+listed. A state gone by its GET (a pass deleted it, a newer one standing) is listed again. The
+epochs' listing may go before the record's GET: a state of an epoch past E stands only after a
+claim, which the second GET finds (or it is corrupt, there before both); one of an epoch below E
+is a writer's taken over before the record was read, landing whenever its PUT lands. Read before
+the listing, the record misses a take landing between the two, then a late state of the writer
+taken over (NoRereadAfterListing). A cold copy-open, the checkpoint the state names read after,
+is 4 round trips.
 
 **A state newer than the record read before it** is a take landing between the two reads (its
 claim, then its first state), never corruption: record epochs only grow and a state of epoch E is
@@ -590,10 +611,12 @@ lands, the newest, closing E at p2.
 | Uploaded commit, S3 | PUT, CAS (2 RTTs, serialised) | PUT, GET (2 RTTs, GETs in parallel) |
 | Uploaded commit, GCS | PUT, then a CAS spaced up to ~1 s | PUT, GET |
 | Writes of a hot object | one per acknowledgement (grouped) | none |
-| Take | GET, CAS | GET, CAS, LIST `<C>e/F/`, GET state, tail walk (1+ GETs, or a LIST), state create, CAS: about +5 serial requests; on GCS the claim and open write one key, so the open waits out its ~1 s spacing |
+| Take | GET, CAS | the read: GET record, LIST `<C>e/` (board 16604), LIST `<C>e/F/state/`, GET state; CAS; the freeze: LIST `<C>e/`, LIST `<C>e/F/state/`, GET state, LIST `<C>e/F/seg/`, the tail walk's GETs at once; then the state create and a GET, on the first acknowledgement's (the lazy open). An epoch whose path holds no state (its claim opened it and it wrote none) has its states listed again and the record read again by each read (`states::place_among`): cladefs_core's `takes_of_layout_39_recover_their_cells_once_by_their_segments_tails` counts 4 GETs, 2 delimited and 6 plain LISTs, a CAS and a create beside the tails |
 | First take of a fork or a new cell | GET, CAS | the same: one CAS, no walk |
 | A version made | in the acknowledgement's CAS | the acknowledgement, then a state PUT and GET |
-| A reader of the cell's progress | 1 GET | 1 GET, 1 LIST, 1 GET; acting on it (trusted), a GET of the record more |
+| A reader of the cell's progress | 1 GET | GET record, LIST `<C>e/`, LIST `<C>e/E/state/`, GET state: 4 in a row (`head::read`) |
+| Acting on it (trusted): a fork, a version's opening, a collector pass | 1 GET | GET record, LIST `<C>e/E/state/`, GET state ∥ GET record, with LIST `<C>e/` beside the first two: 5 requests in 3 round trips; the `<C>e/` listing (board 16604) a request more, no round trip more |
+| Cold copy-open (a version opened on a host holding none of it) | 2 round trips | the trusted read, then the checkpoint's GET: 6 requests in 4 round trips |
 
 LIST costs like a PUT on S3 and GCS (class A), but only takes, forks and collector passes list, and
 they already list.
@@ -708,6 +731,7 @@ set of the cases each guards):
 | `prefixBeforeGet` | NoPrefixBeforeGet, NoAckedLost | ReachesLandedAfterGet |
 | `statesTrusted` | NoStatesTrusted, NothingNeededGone | ReachesMidTakeSkipped, ReachesLateState |
 | `collectorReread` | NoCollectorReread, NothingNeededGone | ReachesRereadChanged |
+| `rereadAfterListing` (the record read again after the states' listing, beside the state's GET; board 16633) | NoRereadAfterListing, NothingNeededGone | ReachesTakenAfterListing |
 | `contiguousPrefix` | NoContiguousPrefix, NothingNeededGone | ReachesPastEndWalked |
 | `droppedNamed` | NoDroppedNamed, DropsStay | ReachesDroppedPastEnd |
 | `collectorToStateEnd` | NoCollectorToStateEnd, NothingNeededGone | ReachesPastStateEnd |
@@ -715,6 +739,16 @@ set of the cases each guards):
 | `recordBeforeUpload` (cells made off the bucket path) | NoRecordBeforeUpload, NoAckedLost | ReachesLocalMade, ReachesPassOverUnmade, ReachesLocalForkFailed |
 | `stateBeforeAck` (lazy open: no acknowledgement before the first state counts) | NoStateBeforeAck, NoAckedLost | ReachesUploadBeforeState, ReachesAckOpened |
 | `walAcksAfterState` (lazy open only on a host whose WAL holds nothing of the cell) | NoWalAcksAfterState, NoAckedLost | ReachesEagerReturn, ReachesAckOpened, ReachesLazyLateState |
+
+A pass lists the states and reads the record again in one step but where a model names
+`"listSplit"` (BucketLateStates, BucketLazyOpenLate, BucketVersions, NoRereadAfterListing,
+ReachesTakenAfterListing): the listing (`GcList`, the states as it found them kept) then the
+record's second read beside the state's (`GcRecover`), anything landing between. A fork's trusted
+read stays one read of record and states (`TrustedFor`), which a record read again unchanged after
+the listing makes it. **Results (2026-12-06, board 16633, hotbed):** every specs/bucket model holds
+and every mutation and reachability model finds its case, NoRereadAfterListing NothingNeededGone in
+6-14 s; with the split, BucketLateStates 10.3M states in 35-76 s, BucketVersions 10.8M in 31 s,
+BucketLazyOpenLate 21.3M in 71 s; the largest of the rest 90 s.
 
 An acknowledgement's GET and its answer are one step but where a model names `"ackSplit"`, and a
 state lands and counts as it is written but where it names `"lateStates"`: the race models

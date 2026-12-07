@@ -851,6 +851,12 @@ pub struct Rules {
     /// states, then a late state of the epoch taken over, is read as the cell's.
     /// TLA+: `specs/bucket/mutations/NoCollectorReread.cfg`.
     pub collector_reread: bool,
+    /// cladefs: a trusted read's second read of the record is sent once the listing that placed
+    /// the newest state returned, beside that state's read ([`states::trusted`], doc-33, board
+    /// 16633): without it, the record read again before the listing, a take landing between the
+    /// two, then a late state of the epoch taken over, is read as the cell's.
+    /// TLA+: `specs/bucket/mutations/NoRereadAfterListing.cfg`.
+    pub reread_after_listing: bool,
     /// cladefs: a take's walk of the epoch it goes on from stops at its first segment missing
     /// ([`states::freeze`], doc-33): a segment past a gap was never acknowledged, its GET needing
     /// the gap's segment returned first. Without it, the take counts what lies past the gap.
@@ -937,6 +943,7 @@ impl Rules {
         prefix_before_get: true,
         states_trusted: true,
         collector_reread: true,
+        reread_after_listing: true,
         contiguous_prefix: true,
         dropped_named: true,
         collector_to_state_end: true,
@@ -991,6 +998,7 @@ impl Rules {
             "prefix_before_get" => rules.prefix_before_get = false,
             "states_trusted" => rules.states_trusted = false,
             "collector_reread" => rules.collector_reread = false,
+            "reread_after_listing" => rules.reread_after_listing = false,
             "contiguous_prefix" => rules.contiguous_prefix = false,
             "dropped_named" => rules.dropped_named = false,
             "collector_to_state_end" => rules.collector_to_state_end = false,

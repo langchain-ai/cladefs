@@ -4129,6 +4129,32 @@ mod tests {
         assert_eq!((taken.asked, taken.downloaded), (asked, taken.tails + taken.head));
     }
 
+    /// [`takes_recover_their_cells_once_by_their_segments_tails`] of layout 39 (storage 6), as the
+    /// code costs a take with board 16604's listings of the epochs' paths kept (doc-33, Operations:
+    /// Take; Costs). The lost writer wrote no state (its claim opened its epoch, and it neither
+    /// checkpointed nor closed), so each read of the newest state finds its epoch's path holding
+    /// none, lists its states again and reads the record again (`states::place_among`): the read
+    /// (a GET of the record, `<C>e/` listed by delimiter, the epoch's states listed twice, the
+    /// record again), the claim (a CAS), the freeze where the epoch it goes on from ends (the same
+    /// listings, the record again), F's segments listed and their tails read, all at once, each
+    /// once, by the walk that freezes where it ends, which the recovery reads no more; then its
+    /// first state created and counted by a GET of the record, nothing committing. What it
+    /// downloads: the tails, and the record twice before the claim and twice after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn takes_of_layout_39_recover_their_cells_once_by_their_segments_tails() {
+        let taken = take_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+        let asked = requests(&[
+            ("get", 4),
+            ("get-range", 4),
+            ("list", 6),
+            ("list-delimited", 2),
+            ("create", 1),
+            ("update", 1),
+        ]);
+        let downloaded = taken.tails + 2 * (taken.head + taken.taken_head);
+        assert_eq!((taken.asked, taken.downloaded), (asked, downloaded));
+    }
+
     /// What [`take_costs`] measured.
     struct Taken {
         /// The take's requests, by name ([`requests`]).
@@ -4139,6 +4165,8 @@ mod tests {
         tails: u64,
         /// The bytes of the cell's head object, before the take.
         head: u64,
+        /// And after it.
+        taken_head: u64,
     }
 
     /// A cell of four segments, uploaded, no checkpoint, its host lost, in a bucket whose hosts
@@ -4213,7 +4241,9 @@ mod tests {
         let extent = ExtentId { cell: cell.id, sequence: 4 };
         taken.read(extent, 0, &mut [crate::VolatileSliceMut::from(&mut data[..])]).await.unwrap();
         assert_eq!(data, noise(4, 1 << 20));
-        Taken { asked, downloaded: after.downloaded - before.downloaded, tails, head }
+        let taken_head = sizes[&layout::head(cell)];
+        let downloaded = after.downloaded - before.downloaded;
+        Taken { asked, downloaded, tails, head, taken_head }
     }
 
     /// As `cells_survive_their_hosts_loss`, in the bucket CLADEFS_S3_URL names: RustFS's

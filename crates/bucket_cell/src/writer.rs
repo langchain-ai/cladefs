@@ -1377,7 +1377,7 @@ impl<B: Bucket> Writer<B> {
     /// state numbered the same would find it at its key, other bytes, corrupt
     /// ([`states::create`]): the writer stopped for good (found by the simulation, board 16567).
     /// A number whose state never landed is a gap no reader minds: the newest state of an epoch is
-    /// its highest numbered ([`states::newest_of`]). Under `held`, as states are written one at a
+    /// its highest numbered ([`states::newest`]). Under `held`, as states are written one at a
     /// time.
     fn numbered(&self) -> u64 {
         let mut inner = self.inner();
@@ -3646,43 +3646,62 @@ mod tests {
         /// over, read as the cell's: the version gone, which its taker carries.
         #[test]
         fn trusted_reads_read_the_record_again() {
-            let reads = |rules: Rules| {
-                crate::set_rules(rules);
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                let read = runtime.unwrap().block_on(async {
-                    let bucket = ratcheted();
-                    lifecycle::create(&*bucket, CELL, 0).await.unwrap();
-                    let writer = Arc::new(Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap());
-                    cutting(&writer, 1, 0xa).await;
-                    writer.acknowledge().await.unwrap();
-                    let (late, bucket2, once) =
-                        (writer.clone(), bucket.clone(), AtomicBool::new(false));
-                    fail::cfg_callback("states::record_read", move || {
-                        if once.swap(true, Ordering::SeqCst) {
-                            return;
-                        }
-                        let (late, bucket) = (late.clone(), bucket2.clone());
-                        std::thread::spawn(move || {
-                            futures::executor::block_on(async {
-                                claim(&bucket, 11).await;
-                                let dropped = late.drop_versions(&BTreeSet::from([0xa])).await;
-                                assert_eq!(dropped, Err(Error::Fenced));
-                            })
-                        })
-                        .join()
-                        .unwrap();
-                    })
-                    .unwrap();
-                    let head = states::trusted(&*bucket, CELL).await.unwrap().unwrap();
-                    fail::remove("states::record_read");
-                    (head.trusted(), head.version(0xa).is_some())
-                });
-                crate::set_rules(Rules::ALL);
-                read
-            };
+            let reads = |rules| read_past_a_late_drop_at("states::record_read", rules);
             assert_eq!(reads(Rules::ALL), (false, false), "read again: a take mid-way");
             let once = Rules { collector_reread: false, ..Rules::ALL };
             assert_eq!(reads(once), (true, false), "a drop never counted, trusted");
+        }
+
+        /// Rule `reread_after_listing` (board 16633): a trusted read reads the record again once
+        /// the listing that placed the newest state returned, beside that state's read. Without
+        /// it, the record read again before the listing, a take landing between the two, then a
+        /// late drop of the writer taken over, read as the cell's: the version gone, which its
+        /// taker carries.
+        #[test]
+        fn trusted_reads_read_the_record_again_after_the_listing() {
+            let between = "states::between_listing_and_reread";
+            let reads = |rules| read_past_a_late_drop_at(between, rules);
+            assert_eq!(reads(Rules::ALL), (false, false), "read again after it: a take mid-way");
+            let before = Rules { reread_after_listing: false, ..Rules::ALL };
+            assert_eq!(reads(before), (true, false), "a drop never counted, trusted");
+        }
+
+        /// A trusted read of a cell under `rules`, a take landing at `failpoint` in it, then a
+        /// late drop of version 0xa by the writer taken over: whether the read is trusted, and
+        /// whether it names the version.
+        fn read_past_a_late_drop_at(failpoint: &'static str, rules: Rules) -> (bool, bool) {
+            crate::set_rules(rules);
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+            let read = runtime.unwrap().block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Arc::new(Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap());
+                cutting(&writer, 1, 0xa).await;
+                writer.acknowledge().await.unwrap();
+                let (late, bucket2, once) =
+                    (writer.clone(), bucket.clone(), AtomicBool::new(false));
+                fail::cfg_callback(failpoint, move || {
+                    if once.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let (late, bucket) = (late.clone(), bucket2.clone());
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            claim(&bucket, 11).await;
+                            let dropped = late.drop_versions(&BTreeSet::from([0xa])).await;
+                            assert_eq!(dropped, Err(Error::Fenced));
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let head = states::trusted(&*bucket, CELL).await.unwrap().unwrap();
+                fail::remove(failpoint);
+                (head.trusted(), head.version(0xa).is_some())
+            });
+            crate::set_rules(Rules::ALL);
+            read
         }
 
         /// board 16361: a take landing between a read's GET of the record and its listing of the

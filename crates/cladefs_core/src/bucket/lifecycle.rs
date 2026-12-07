@@ -738,6 +738,29 @@ async fn restores_ask_the_bucket_what_the_protocol_needs() {
     );
 }
 
+/// [`restores_ask_the_bucket_what_the_protocol_needs`] of layout 39 (storage 6), as doc-33 costs
+/// it (Readers, Costs; board 16633): a version's trusted read is the base's record read and its
+/// epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states listed,
+/// then the newest state read and the record read again at once: 5 requests in 3 round trips,
+/// where 38's head was one GET. So the cold copy-open reads that, then the checkpoint the state
+/// names, 6 in 4 (6 in 5 before board 16633, the record read again after the state's GET), and a
+/// fork 8 in 6 (8 in 7). A fork's first open, its record never claimed, has no state to look for:
+/// one CAS ("a warm fork's open stays at today's two round trips").
+#[tokio::test(flavor = "multi_thread")]
+async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
+    let costs = restore_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+    assert_eq!(
+        costs,
+        [
+            ("cold copy-open", (6, 4)),
+            ("cold fork", (8, 6)),
+            ("cold fork-open", (3, 3)),
+            ("warm fork", (8, 6)),
+            ("warm fork-open", (2, 2)),
+        ]
+    );
+}
+
 /// What a restore's phases ask of a bucket whose hosts are gated at `storage`, each its requests
 /// and round trips ([`restores_ask_the_bucket_what_the_protocol_needs`]).
 async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
