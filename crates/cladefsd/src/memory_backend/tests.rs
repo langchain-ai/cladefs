@@ -6696,11 +6696,16 @@ fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
     use std::os::fd::AsFd;
 
     let ps = page_size();
-    let nb = 16 * ps; // 64 KiB node
-    let ram_image = pattern(0x41, nb as usize);
+    let ram_image = pattern(0x41, (16 * ps) as usize);
     let versions = Versions::of(&ram_image, 4..8);
+    // Probe the real `BlockDevice` leaf node size (~680 KiB at 4 KiB pages) so each of the 80
+    // writes lands in a distinct `BlockDevice` node rather than offsets inside a few nodes
+    // (review 842 #4943).
+    let probe_path = versions.dir.path().join("reclaim-gt64-nodes-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
     let disk_path = versions.dir.path().join("reclaim-gt64-nodes-disk");
-    let total_nodes: u64 = 100;
+    let total_nodes: u64 = 80;
     let disk_size = total_nodes * nb;
     seed_disk_cell(&disk_path, disk_size, |_blocks| {});
 
@@ -6715,9 +6720,9 @@ fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
         .unwrap();
     let disk_cell = disk_embedded.open_cell().clone();
 
-    // Budget = 20 pages (`target = 15` pages). Dirtying 1 page in each of 100 distinct nodes
-    // puts 100 private pages across 100 nodes, requiring >= 85 nodes to be reclaimed in one pass
-    // (the old `MAX_RECLAIM_NODES_PER_COMMIT = 64` cap would leave 36 private pages).
+    // Budget = 20 pages (`target = 15` pages). Dirtying 1 page in each of 80 real nodes puts 80
+    // private pages across 80 distinct nodes, requiring >= 65 nodes to be reclaimed in one pass
+    // (the old `MAX_RECLAIM_NODES_PER_COMMIT = 64` cap would leave 16 private pages).
     let budget_pages: u64 = 20;
     let target_pages: u64 = budget_pages - budget_pages / 4;
     let limits = super::Limits {
@@ -6738,7 +6743,7 @@ fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
     assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
 
-    // Write a distinct pattern into page 0 of every node (100 nodes = 100 private pages).
+    // Write a distinct pattern into page 0 of every real node (80 nodes = 80 private pages).
     for node in 0..total_nodes {
         let data = pattern((node as u8).wrapping_add(1), ps as usize);
         // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
@@ -6777,7 +6782,7 @@ fn reclaim_disk_private_reclaims_more_than_64_nodes_in_single_commit() {
     );
 
     // Every committed node must still read back with its exact data after reclaim.
-    for node in [0u64, 1, 63, 64, 84, 99] {
+    for node in [0u64, 1, 63, 64, 70, 79] {
         let expected = pattern((node as u8).wrapping_add(1), ps as usize);
         assert_eq!(vmm.read_window(0, node * nb, node * nb + ps), expected);
     }
@@ -6992,11 +6997,16 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
     use std::os::fd::AsFd;
 
     let ps = page_size();
-    let nb = 16 * ps; // 64 KiB node
-    let ram_image = pattern(0x52, nb as usize);
+    let ram_image = pattern(0x52, (16 * ps) as usize);
     let versions = Versions::of(&ram_image, 4..8);
+    // Probe the real `BlockDevice` leaf node size (~680 KiB at 4 KiB pages) so each write lands
+    // in a distinct `BlockDevice` node and `reclaim_batch_nodes = Some(6)` genuinely exercises
+    // multi-batch draining across real nodes (review 842 #4943).
+    let probe_path = versions.dir.path().join("reclaim-multibatch-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
     let disk_path = versions.dir.path().join("reclaim-multibatch-disk");
-    let total_nodes: u64 = 100;
+    let total_nodes: u64 = 40;
     let disk_size = total_nodes * nb;
     seed_disk_cell(&disk_path, disk_size, |_blocks| {});
 
@@ -7011,16 +7021,16 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
         .unwrap();
     let disk_cell = disk_embedded.open_cell().clone();
 
-    // Budget = 20 pages (`target = 15`), per-batch cap = 16 nodes. With 100 dirty nodes
-    // (8 uncommitted in batch 1 + 92 committed), draining to `<= 15` pages requires >= 6 batches
-    // in a single `reclaim_disk_private` pass.
-    let budget_pages: u64 = 20;
+    // Budget = 12 pages (`target = 9`), per-batch cap = 6 real nodes. With 40 dirty real nodes
+    // (6 uncommitted filling batch 1 + 34 committed), draining to `<= 9` pages requires 7 batches
+    // in a single reclaim pass.
+    let budget_pages: u64 = 12;
     let target_pages: u64 = budget_pages - budget_pages / 4;
     let limits = super::Limits {
         persist: PERSIST_DEADLINE,
         disk_private_bytes: budget_pages * ps,
         disk_private_reclaim_on_pressure: false,
-        reclaim_batch_nodes: Some(16),
+        reclaim_batch_nodes: Some(6),
         ..super::Limits::default()
     };
     let (backend, serving) = versions.serve_fork_limited(
@@ -7039,9 +7049,9 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
     assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
 
-    // Write 1 page in each of 100 nodes; commit only nodes 8..100 so nodes 0..8 (the coldest
-    // batch!) contain uncommitted writes that `ReclaimVerify` must skip without stopping later
-    // batches from draining nodes 8..100 down to `<= target_pages`.
+    // Write 1 page in each of 40 real nodes; commit only nodes 6..40 so nodes 0..6 (the entire
+    // coldest batch!) contain uncommitted writes that `verify_reclaim_candidates` must skip
+    // without stopping later batches from draining nodes 6..40 down to `<= target_pages`.
     let mut committed_runs = Vec::new();
     for node in 0..total_nodes {
         let data = pattern((node as u8).wrapping_add(3), ps as usize);
@@ -7053,7 +7063,7 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
                 ps as usize,
             );
         }
-        if node >= 8 {
+        if node >= 6 {
             committed_runs.push(node * nb..node * nb + ps);
         }
     }
@@ -7084,9 +7094,9 @@ fn reclaim_disk_private_drains_across_multiple_batches_in_single_commit() {
          {remaining_pages} private pages"
     );
 
-    // Uncommitted nodes 0..8 must remain untouched and resident; committed nodes 8..100 must read
+    // Uncommitted nodes 0..6 must remain untouched and resident; committed nodes 6..40 must read
     // back with exact contents after multi-batch reclaim.
-    for node in [0u64, 3, 7, 8, 25, 64, 99] {
+    for node in [0u64, 2, 5, 6, 15, 25, 39] {
         let expected = pattern((node as u8).wrapping_add(3), ps as usize);
         assert_eq!(
             vmm.read_window(0, node * nb, node * nb + ps),
@@ -7631,6 +7641,548 @@ fn commit_vq_fast_path_reclaims_incrementally_across_batches_and_chunks() {
             expected,
             "node {node} corrupted after incremental coalesced reclaim (uncommitted={:?})",
             uncommitted.contains(&node)
+        );
+    }
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Review 842 #4936: (a) saturating every worker in `DiskReclaimPool` must not pause or stall any
+/// disk's `F_COMMIT_VQ` commits while reclaim awaits a pool permit, and (b) while disk A is
+/// deterministically held inside `verify_reclaim_candidates`, an unrelated disk B on the same VM
+/// must complete `F_COMMIT_VQ` commits immediately without waiting for disk A's verification.
+#[test]
+fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+
+    let ps = page_size();
+    let ram_size = 16 * ps;
+    let ram_image = pattern(0x75, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("vq-overlap-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let pages_per_node = nb / ps;
+    let disk_a_nodes: u64 = 6;
+    let disk_a_size = disk_a_nodes * nb;
+    let disk_b_size = 2 * nb;
+    let disk_a_path = versions.dir.path().join("vq-overlap-disk-a");
+    let disk_b_path = versions.dir.path().join("vq-overlap-disk-b");
+    seed_disk_cell(&disk_a_path, disk_a_size, |_blocks| {});
+    seed_disk_cell(&disk_b_path, disk_b_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, false);
+
+    let runtime = daemon.runtime().handle().clone();
+    let disk_a_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_a_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_b_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_b_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_a_cell = disk_a_embedded.open_cell().clone();
+    let disk_b_cell = disk_b_embedded.open_cell().clone();
+
+    let budget_pages: u64 = 2 * pages_per_node;
+    let target_pages: u64 = budget_pages - budget_pages / 4;
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: budget_pages * ps,
+        disk_private_reclaim_on_pressure: true,
+        reclaim_batch_nodes: Some(2),
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "vq-overlap-vm", limits, ram_size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        ram_size,
+        &[("disk_a", disk_a_size), ("disk_b", disk_b_size)],
+    ));
+    let (cq_tx, cq_rx) = std::sync::mpsc::channel();
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                match message {
+                    ToVmm::Map { id, region, entries } => {
+                        vmm_reader.apply(id, region, &entries, &fds);
+                    }
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {
+                        let _ = cq_tx.send(message);
+                    }
+                    ToVmm::Persisted { .. } | ToVmm::Ready => {}
+                }
+            }
+        });
+    }
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk_a", disk_a_cell.clone())), Ok(disk_a_size));
+    assert_eq!(runtime.block_on(window.disk("disk_b", disk_b_cell.clone())), Ok(disk_b_size));
+
+    let _ = vmm.read(0, 12 * ps);
+    let qsize: u16 = 8;
+
+    struct VqClient {
+        ram: *mut u8,
+        kick_fd: std::os::fd::OwnedFd,
+        call_fd: std::os::fd::OwnedFd,
+        base_gpa: u64,
+        ps: u64,
+        qsize: u16,
+        avail_idx: u16,
+    }
+    impl VqClient {
+        fn attach(
+            vmm: &FakeVmm,
+            cq_rx: &std::sync::mpsc::Receiver<ToVmm>,
+            id: u64,
+            device: &str,
+            base_gpa: u64,
+            ps: u64,
+            qsize: u16,
+        ) -> Self {
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let kick_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let call_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            protocol::send(
+                &vmm.stream,
+                &FromVmm::AttachCommitQueue {
+                    id,
+                    device: device.into(),
+                    size: qsize,
+                    desc_table: base_gpa,
+                    avail_ring: base_gpa + ps,
+                    used_ring: base_gpa + 2 * ps,
+                    next_avail: 0,
+                    next_used: 0,
+                },
+                &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+            )
+            .unwrap();
+            assert_eq!(
+                cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                ToVmm::CommitQueueAttached { id }
+            );
+            Self { ram: vmm.base.as_ptr(), kick_fd, call_fd, base_gpa, ps, qsize, avail_idx: 0 }
+        }
+
+        fn submit(&mut self, runs: &[(u64, u64)], timeout_ms: i32) {
+            let desc_gpa = self.base_gpa;
+            let avail_gpa = self.base_gpa + self.ps;
+            let req_gpa = self.base_gpa + 3 * self.ps;
+            let runs_gpa = self.base_gpa + 4 * self.ps;
+            let resp_gpa = self.base_gpa + 5 * self.ps;
+            let write_ram = |gpa: u64, bytes: &[u8]| {
+                // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        self.ram.add(gpa as usize),
+                        bytes.len(),
+                    );
+                }
+            };
+            let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&addr.to_le_bytes());
+                b[8..12].copy_from_slice(&len.to_le_bytes());
+                b[12..14].copy_from_slice(&flags.to_le_bytes());
+                b[14..16].copy_from_slice(&next.to_le_bytes());
+                write_ram(desc_gpa + u64::from(idx) * 16, &b);
+            };
+            let mut hdr = [0u8; 8];
+            hdr[0..4].copy_from_slice(
+                &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+            );
+            hdr[4..8].copy_from_slice(&(runs.len() as u32).to_le_bytes());
+            write_ram(req_gpa, &hdr);
+            let mut runs_raw = Vec::with_capacity(runs.len() * 16);
+            for &(at, len) in runs {
+                runs_raw.extend_from_slice(&at.to_le_bytes());
+                runs_raw.extend_from_slice(&len.to_le_bytes());
+            }
+            write_ram(runs_gpa, &runs_raw);
+            write_ram(resp_gpa, &0xFFFF_FFFFu32.to_le_bytes());
+            put_desc(0, req_gpa, 8, 1, 1);
+            put_desc(1, runs_gpa, runs_raw.len() as u32, 1, 2);
+            put_desc(2, resp_gpa, 4, 2, 0);
+            let slot = u64::from(self.avail_idx % self.qsize);
+            write_ram(avail_gpa + 4 + slot * 2, &0u16.to_le_bytes());
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            write_ram(avail_gpa + 2, &self.avail_idx.to_le_bytes());
+            let one = 1u64;
+            // SAFETY: Writes 8-byte increment to owned `kick_fd`.
+            let wrote =
+                unsafe { libc::write(self.kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
+            assert_eq!(wrote, 8);
+            let mut pfd =
+                libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned `call_fd`.
+            let polled = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            assert!(polled > 0, "timed out after {timeout_ms}ms waiting for VQ irq");
+            let mut count = 0u64;
+            // SAFETY: Reads 8-byte counter from owned `call_fd`.
+            let read =
+                unsafe { libc::read(self.call_fd.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
+            assert_eq!(read, 8);
+            let mut resp = [0u8; 4];
+            // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.ram.add(resp_gpa as usize),
+                    resp.as_mut_ptr(),
+                    4,
+                );
+            }
+            assert_eq!(u32::from_le_bytes(resp), 0, "VQ commit failed");
+        }
+    }
+
+    let mut vq_a = VqClient::attach(&vmm, &cq_rx, 1, "disk_a", 0, ps, qsize);
+    let mut vq_b = VqClient::attach(&vmm, &cq_rx, 2, "disk_b", 6 * ps, ps, qsize);
+
+    // Dirty 4 full nodes on `disk_a` (exceeding `budget_pages = 2 * pages_per_node`) and commit
+    // them via `F_COMMIT_VQ` A; dirty 1 page on `disk_b` and commit via `F_COMMIT_VQ` B.
+    for node in 0..4u64 {
+        let data = pattern((node as u8).wrapping_add(0x31), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_a_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    vq_a.submit(&[(0, 2 * nb)], 5000);
+    vq_a.submit(&[(2 * nb, 2 * nb)], 5000);
+    let b_initial = pattern(0x91, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_b_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            b_initial.as_ptr(),
+            vmm.window_addr(1, 0) as *mut u8,
+            ps as usize,
+        );
+    }
+    vq_b.submit(&[(0, ps)], 5000);
+
+    // Wait past `RSS_SCAN_INTERVAL` while unpressured.
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+
+    // Phase 1: saturate `DiskReclaimPool` completely, then engage pressure. `disk_a` completes
+    // scanning and wants to drain, but `try_acquire_permit()` returns `None` BEFORE pausing any
+    // commit queue, so VQ commits on BOTH `disk_a` and `disk_b` must still complete immediately.
+    let sat = super::handler::test_hooks::saturate_reclaim_pool_for_test();
+    crate::governor::set_pressured_for_test(daemon, true);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let t_sat = std::time::Instant::now();
+    vq_a.submit(&[(0, ps)], 1000);
+    vq_b.submit(&[(0, ps)], 1000);
+    assert!(
+        t_sat.elapsed() < std::time::Duration::from_millis(500),
+        "saturated reclaim pool stalled F_COMMIT_VQ commits for {:?}",
+        t_sat.elapsed()
+    );
+
+    // Phase 2: arm a deterministic gate inside `verify_reclaim_candidates` on `disk_a`, release
+    // pool saturation, and wait until `disk_a` is actively verifying on `DiskReclaimPool`. While
+    // `disk_a` is held inside verification, an `F_COMMIT_VQ` commit on unrelated `disk_b` must
+    // finish immediately without waiting for `disk_a`.
+    let base_a = vmm.window_addr(0, 0) as u64;
+    let (entered_rx, release_tx, _gate) =
+        super::handler::test_hooks::on_reclaim_verify_entered(base_a);
+    drop(sat);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_a did not enter verify_reclaim_candidates after pool freed");
+
+    let b_overlap = pattern(0xA7, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_b_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            b_overlap.as_ptr(),
+            vmm.window_addr(1, ps) as *mut u8,
+            ps as usize,
+        );
+    }
+    let t_overlap = std::time::Instant::now();
+    vq_b.submit(&[(ps, ps)], 1000);
+    assert!(
+        t_overlap.elapsed() < std::time::Duration::from_millis(500),
+        "unrelated disk_b F_COMMIT_VQ stalled for {:?} while disk_a was verifying reclaim",
+        t_overlap.elapsed()
+    );
+
+    // Release `disk_a`'s verification gate and confirm it finishes draining below `target_pages`
+    // while preserving exact contents on both disks.
+    let _ = release_tx.send(());
+    let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+    let count_a_private = || -> u64 {
+        super::pagemap::private_runs(&pagemap, base_a, base_a + disk_a_size)
+            .unwrap()
+            .iter()
+            .map(|r| (r.end - r.start) / ps)
+            .sum()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while count_a_private() > target_pages && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        count_a_private() <= target_pages,
+        "expected disk_a to drain <= {target_pages} pages after gate release, got {}",
+        count_a_private()
+    );
+    for node in 0..4u64 {
+        let expected = pattern((node as u8).wrapping_add(0x31), nb as usize);
+        assert_eq!(vmm.read_window(0, node * nb, (node + 1) * nb), expected);
+    }
+    assert_eq!(vmm.read_window(1, 0, ps), b_initial);
+    assert_eq!(vmm.read_window(1, ps, 2 * ps), b_overlap);
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+}
+
+/// Review 842 #4944: on a fast-path-only `F_COMMIT_VQ` disk (`commit_gen == 0`) with an
+/// uncommitted low-offset prefix that fills a pass's batch cap, `execute_reclaim_batch` must
+/// advance `disk.lru_gen` for skipped modified nodes so the next pass visits the unvisited clean
+/// tail first instead of re-scanning the same modified prefix forever.
+#[test]
+fn vq_only_reclaim_advances_past_modified_prefix_across_capped_passes() {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+
+    let ps = page_size();
+    let ram_size = 16 * ps;
+    let ram_image = pattern(0x83, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("vq-lru-tail-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let pages_per_node = nb / ps;
+    let total_nodes: u64 = 8;
+    let disk_size = total_nodes * nb;
+    let disk_path = versions.dir.path().join("vq-lru-tail-disk");
+    seed_disk_cell(&disk_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, false);
+
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    // 4 uncommitted prefix nodes (`0..4`) fill Pass 1 (`reclaim_batch_nodes = Some(2)` *
+    // `reclaim_max_batches_per_pass = Some(2)` = 4 nodes), leaving 4 clean tail nodes (`4..8`)
+    // unvisited in Pass 1. Pass 2 must advance past `0..4` and reclaim `4..8`.
+    let uncommitted_pages = 4 * pages_per_node;
+    let budget_pages: u64 = 5 * pages_per_node;
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: budget_pages * ps,
+        disk_private_reclaim_on_pressure: true,
+        reclaim_batch_nodes: Some(2),
+        reclaim_max_batches_per_pass: Some(2),
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "vq-lru-tail-vm", limits, ram_size);
+    let vmm =
+        std::sync::Arc::new(FakeVmm::start_with_wp(&backend, ram_size, &[("root", disk_size)]));
+    let (cq_tx, cq_rx) = std::sync::mpsc::channel();
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                match message {
+                    ToVmm::Map { id, region, entries } => {
+                        vmm_reader.apply(id, region, &entries, &fds);
+                    }
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {
+                        let _ = cq_tx.send(message);
+                    }
+                    ToVmm::Persisted { .. } | ToVmm::Ready => {}
+                }
+            }
+        });
+    }
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+    let kick_fd = unsafe {
+        std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC))
+    };
+    // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+    let call_fd = unsafe {
+        std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC))
+    };
+    let qsize: u16 = 8;
+    let desc_gpa = 0u64;
+    let avail_gpa = ps;
+    let used_gpa = 2 * ps;
+    let req_gpa = 3 * ps;
+    let runs_gpa = 4 * ps;
+    let resp_gpa = 5 * ps;
+    let _ = vmm.read(0, 6 * ps);
+    let ram = vmm.base.as_ptr();
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 1,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueAttached { id: 1 }
+    );
+
+    let write_ram = |gpa: u64, bytes: &[u8]| {
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ram.add(gpa as usize), bytes.len());
+        }
+    };
+    let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&addr.to_le_bytes());
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        b[12..14].copy_from_slice(&flags.to_le_bytes());
+        b[14..16].copy_from_slice(&next.to_le_bytes());
+        write_ram(desc_gpa + u64::from(idx) * 16, &b);
+    };
+    let mut avail_idx = 0u16;
+    let mut submit_vq = |runs: &[(u64, u64)]| {
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(
+            &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+        );
+        hdr[4..8].copy_from_slice(&(runs.len() as u32).to_le_bytes());
+        write_ram(req_gpa, &hdr);
+        let mut runs_raw = Vec::with_capacity(runs.len() * 16);
+        for &(at, len) in runs {
+            runs_raw.extend_from_slice(&at.to_le_bytes());
+            runs_raw.extend_from_slice(&len.to_le_bytes());
+        }
+        write_ram(runs_gpa, &runs_raw);
+        write_ram(resp_gpa, &0xFFFF_FFFFu32.to_le_bytes());
+        put_desc(0, req_gpa, 8, 1, 1);
+        put_desc(1, runs_gpa, runs_raw.len() as u32, 1, 2);
+        put_desc(2, resp_gpa, 4, 2, 0);
+        let slot = u64::from(avail_idx % qsize);
+        write_ram(avail_gpa + 4 + slot * 2, &0u16.to_le_bytes());
+        avail_idx = avail_idx.wrapping_add(1);
+        write_ram(avail_gpa + 2, &avail_idx.to_le_bytes());
+        let one = 1u64;
+        // SAFETY: Writes 8-byte increment to owned `kick_fd`.
+        let wrote = unsafe { libc::write(kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        assert_eq!(wrote, 8);
+        let mut pfd = libc::pollfd { fd: call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: Polls owned `call_fd`.
+        let polled = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        assert!(polled > 0, "timed out waiting for VQ irq");
+        let mut count = 0u64;
+        // SAFETY: Reads 8-byte counter from owned `call_fd`.
+        let read = unsafe { libc::read(call_fd.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
+        assert_eq!(read, 8);
+        let mut resp = [0u8; 4];
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+        unsafe { std::ptr::copy_nonoverlapping(ram.add(resp_gpa as usize), resp.as_mut_ptr(), 4) };
+        assert_eq!(u32::from_le_bytes(resp), 0, "VQ commit failed");
+    };
+
+    for node in 0..total_nodes {
+        let data = pattern((node as u8).wrapping_add(0x41), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    // Commit ONLY tail nodes `4..8` strictly via `F_COMMIT_VQ` fast path (`commit_gen` stays 0).
+    submit_vq(&[(4 * nb, 2 * nb)]);
+    submit_vq(&[(6 * nb, 2 * nb)]);
+
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    crate::governor::set_pressured_for_test(daemon, true);
+
+    let pagemap = std::fs::File::open("/proc/self/pagemap").unwrap();
+    let base = vmm.window_addr(0, 0) as u64;
+    let count_private = || -> u64 {
+        super::pagemap::private_runs(&pagemap, base, base + disk_size)
+            .unwrap()
+            .iter()
+            .map(|r| (r.end - r.start) / ps)
+            .sum()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while count_private() > uncommitted_pages && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let after = count_private();
+    assert_eq!(
+        after, uncommitted_pages,
+        "expected Pass 2 to advance past modified prefix 0..4 and reclaim all 4 clean tail nodes \
+         4..8 (leaving {uncommitted_pages} pages), got {after}"
+    );
+    for node in 0..total_nodes {
+        let expected = pattern((node as u8).wrapping_add(0x41), nb as usize);
+        assert_eq!(
+            vmm.read_window(0, node * nb, (node + 1) * nb),
+            expected,
+            "node {node} corrupted after cross-pass VQ-only reclaim"
         );
     }
 

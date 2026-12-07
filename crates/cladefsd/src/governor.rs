@@ -1274,8 +1274,12 @@ pub fn governed_disk_reclaim_watermarks(
 /// Hysteresis and previous-tick state carried across [`decide`] calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyState {
-    /// Whether the host was full on the previous tick.
+    /// Whether the host or daemon cgroup was full on the previous tick.
     pub full: bool,
+    /// Whether raw physical host memory was full on the previous tick, tracked independently of
+    /// `cladefsd`'s own cgroup limit so finite daemon cgroup caps preserve raw host fullness
+    /// hysteresis (board 16619, review 842 #4941).
+    pub host_full: bool,
     /// Whether the extent cache was thrashing on the previous tick.
     pub thrashing: bool,
     /// Whether `F_DISK` private-page reclaim was pressured on the previous tick (board 16619).
@@ -1395,13 +1399,13 @@ pub fn decide(
 
     let (disk_enter_watermark, disk_exit_watermark) =
         governed_disk_reclaim_watermarks(headroom, floor, held, sample.host.total);
-    // Only genuine host-wide fullness (never `cladefsd`'s own cgroup cap on a spacious host)
-    // triggers VM `F_DISK` private-page reclaim: reclaiming private pages charged to sibling VM
-    // cgroups frees zero room inside `cladefsd`'s own cgroup (board 16619).
-    let host_full = if sample.cgroup_available.is_none() {
-        base.full
-    } else {
-        held.saturating_add(sample.host_available).saturating_sub(headroom) < floor
+    // Only genuine raw host-wide fullness (never `cladefsd`'s own cgroup cap on a spacious host)
+    // triggers VM `F_DISK` private-page reclaim, with its own `floor` / `floor + floor / 4`
+    // hysteresis band independent of `cladefsd`'s cgroup fullness (board 16619, review 842 #4941).
+    let host_room = held.saturating_add(sample.host_available).saturating_sub(headroom);
+    let host_full = match state.host_full {
+        true => host_room < floor.saturating_add(floor / 4),
+        false => host_room < floor,
     };
     let disk_reclaim_pressured = match state.disk_reclaim_pressured {
         true => sample.host_available < disk_exit_watermark || host_full,
@@ -1410,6 +1414,7 @@ pub fn decide(
 
     let pressured = held > base.bytes || own_psi_pressured || thrashing;
     state.full = base.full;
+    state.host_full = host_full;
     state.thrashing = thrashing;
     state.disk_reclaim_pressured = disk_reclaim_pressured;
 

@@ -645,4 +645,32 @@ fn governed_disk_reclaim_pressure_ignores_warm_headroom_and_uses_hysteresis() {
     assert_eq!(cg_emergency.mode, ReclaimMode::Mapped { max_shrink_bytes: u64::MAX });
     assert!(cg_emergency.pressured);
     assert!(!cg_emergency.disk_reclaim_pressured);
+
+    // Review 842 #4941: with a nonbinding finite daemon cgroup cap (`cgroup_available = Some(...)`),
+    // raw host fullness still preserves `floor` / `floor + floor / 4` hysteresis independently of
+    // daemon-cgroup fullness so oscillating around `headroom + floor` does not flap every tick.
+    let h = 4 * GIB;
+    let f = 8 * GIB;
+    let mut hyst_state = PolicyState::default();
+    let mk_cg_host = |host_avail: u64| MemorySample {
+        host: HostMemory { total: 64 * GIB, available: host_avail },
+        host_available: host_avail,
+        cgroup_available: Some(32 * GIB),
+        host_psi: Some(MemoryPressure::default()),
+        cgroup_psi: Some(MemoryPressure::default()),
+        host_swap_free: 0,
+        host_swap_total: 0,
+    };
+    // 11.9 GiB -> host_room = 7.9 GiB < 8 GiB floor -> enters host_full + disk_reclaim_pressured.
+    let d1 = decide(0, mk_cg_host(12 * GIB - 100 * MIB), h, f, 0, INTERVAL, &mut hyst_state);
+    assert!(d1.disk_reclaim_pressured);
+    assert!(hyst_state.host_full);
+    // 12.1 GiB -> host_room = 8.1 GiB < 10 GiB (floor + floor/4) -> MUST stay pressured!
+    let d2 = decide(0, mk_cg_host(12 * GIB + 100 * MIB), h, f, 0, INTERVAL, &mut hyst_state);
+    assert!(d2.disk_reclaim_pressured, "cgroup cap must not drop host_full hysteresis");
+    assert!(hyst_state.host_full);
+    // 14 GiB -> host_room = 10 GiB == floor + floor/4 -> clears cleanly.
+    let d3 = decide(0, mk_cg_host(14 * GIB), h, f, 0, INTERVAL, &mut hyst_state);
+    assert!(!d3.disk_reclaim_pressured);
+    assert!(!hyst_state.host_full);
 }
