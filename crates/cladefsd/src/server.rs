@@ -345,21 +345,26 @@ fn serve_as_guarded_with_lock<L>(
     }
 }
 
-/// cladefs: a VM socket's listener served, in `daemon.accepting` until dropped, before the
-/// listener is: stopped at once if the daemon drains, as it may have as it came.
-struct Accepting {
+/// cladefs: a listener served on `daemon` (VM socket or HTTP listener, board 16769), in
+/// `daemon.accepting` until dropped, before the listener is: stopped at once if the daemon drains,
+/// as it may have as it came.
+pub(crate) struct Accepting {
     daemon: Arc<Daemon>,
     fd: std::os::fd::RawFd,
 }
 
 impl Accepting {
-    fn new(daemon: &Arc<Daemon>, listener: &UnixListener, stop: &Arc<StopAccepting>) -> Self {
+    pub(crate) fn new(
+        daemon: &Arc<Daemon>,
+        listener: &impl std::os::fd::AsFd,
+        stop: &Arc<StopAccepting>,
+    ) -> Self {
         use std::os::fd::AsRawFd;
         let mut accepting = daemon.accepting.lock().unwrap();
         if crate::drain::draining(daemon) {
             stop.stop(listener.as_fd());
         }
-        let fd = listener.as_raw_fd();
+        let fd = listener.as_fd().as_raw_fd();
         accepting.push((fd, Arc::clone(stop)));
         Self { daemon: Arc::clone(daemon), fd }
     }
@@ -408,6 +413,12 @@ pub(crate) struct StopAccepting {
     /// exits immediately rather than racing `shutdown(2)`'s `POLLHUP` against `accept(2)`
     /// (board 15746).
     stopping: AtomicBool,
+    /// Condvar notified on [`Self::wake`] so backoff pauses (`Self::pause`) wake immediately on
+    /// drain without needing any file descriptors or `poll(2)` (review 931 #5393).
+    stopped_wait: (Mutex<bool>, std::sync::Condvar),
+    /// Optional one-shot wake callback invoked when [`Self::wake`] fires (e.g. to wake HTTP
+    /// `Slots::take` waiters on drain; review 928 #5383).
+    on_wake: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The pipe's ends: readable once stopped.
     stopped: std::os::fd::OwnedFd,
     stop: std::os::fd::OwnedFd,
@@ -462,18 +473,62 @@ impl StopAccepting {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        Ok(Arc::new(Self { stopping: AtomicBool::new(false), stopped, stop }))
+        Ok(Arc::new(Self {
+            stopping: AtomicBool::new(false),
+            stopped_wait: (Mutex::new(false), std::sync::Condvar::new()),
+            on_wake: Mutex::new(None),
+            stopped,
+            stop,
+        }))
+    }
+
+    /// Registers a one-shot callback to run as soon as [`Self::wake`] fires (or immediately if
+    /// already stopped; review 928 #5383).
+    pub(crate) fn on_wake(&self, f: impl FnOnce() + Send + 'static) {
+        let mut slot = self.on_wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_stopped() {
+            drop(slot);
+            f();
+        } else {
+            *slot = Some(Box::new(f));
+        }
     }
 
     /// Whether this listener has been asked to stop accepting connections.
-    fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `dur` unless [`Self::wake`] stops this listener, returning `true` if still
+    /// running and `false` once stopped. Uses a condvar so transient `poll(2)` / descriptor-limit
+    /// errors can back off without needing any file descriptors (review 931 #5393).
+    pub(crate) fn pause(&self, dur: std::time::Duration) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let (lock, cv) = &self.stopped_wait;
+        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = cv
+            .wait_timeout_while(guard, dur, |stopped| !*stopped)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !*guard && !self.is_stopped()
     }
 
     /// Wakes the accepting thread's stop pipe without shutting down a descriptor directly.
     fn wake(&self) {
         use std::os::fd::AsRawFd;
         self.stopping.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &self.stopped_wait;
+            let mut stopped = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(f) =
+            self.on_wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        {
+            f();
+        }
         // SAFETY: Writes a byte to the pipe's end this owns. Full, it was written before: stopped.
         if unsafe { libc::write(self.stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) } < 0 {
             let err = std::io::Error::last_os_error();
@@ -492,13 +547,13 @@ impl StopAccepting {
 
     /// Waits until `listener` has a connection to accept: `true`; or until stopped or shut down:
     /// `false`.
-    fn accepting(&self, listener: &UnixListener) -> std::io::Result<bool> {
+    pub(crate) fn accepting(&self, listener: &impl std::os::fd::AsFd) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
         if self.is_stopped() {
             return Ok(false);
         }
         let mut polled = [
-            libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: listener.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.stopped.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         loop {

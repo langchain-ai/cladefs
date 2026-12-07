@@ -82,7 +82,7 @@ pub struct Left {
     /// cladefs: whether the health service was left saying SERVING, not having reported
     /// NOT_SERVING within [`REPORTING`] (board 8503).
     pub health: bool,
-    /// VM socket accept loops still shutting down.
+    /// VM socket, HTTP, and control listeners still shutting down.
     pub accepting: usize,
     /// VM processes' connections not yet gone, their cells open.
     pub connections: usize,
@@ -137,7 +137,7 @@ impl std::fmt::Display for Left {
             write!(f, ", and {peers} peer RPCs")?;
         }
         if *accepting > 0 {
-            write!(f, ", and {accepting} VM socket listeners")?;
+            write!(f, ", and {accepting} listeners")?;
         }
         if *cleanup > 0 {
             write!(f, ", and {cleanup} detached cell cleanups")?;
@@ -229,17 +229,25 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.host.local().makings_settled().await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-            (uploaders.wait_for(|uploading| *uploading == 0).await.is_ok(), undetached)
+            let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+            // Stop the published control API listener and wait for its socket + flock to release
+            // once all control RPCs and uploaders have drained (board 16769).
+            daemon.control_shutdown.send_replace(true);
+            daemon.control_listener_work.done().await;
+            (uploaded, undetached)
         })
         .await
     };
     let drained = drained.await;
+    // Always signal control listener shutdown even when the timed drain expired early so a
+    // lingering control server releases its Unix socket and `.lock` flock (review 928 #5387).
+    daemon.control_shutdown.send_replace(true);
     let exports_left = exports_failed.max(crate::export::count(daemon));
     match drained {
         Ok((true, 0)) if !health && !cas_failed && exports_left == 0 && fuse_failed == 0 => Ok(()),
         _ => Err(Left {
             health,
-            accepting: daemon.accepting_work.count(),
+            accepting: daemon.accepting_work.count() + daemon.control_listener_work.count(),
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),

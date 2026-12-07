@@ -84,10 +84,16 @@ pub struct Daemon {
     /// Whether the daemon has moved past export shutdown and is disconnecting established VM
     /// storage connections (board 16073, review 575 #3683).
     pub(super) closing_connections: watch::Sender<bool>,
-    /// Active VM socket accept loops counted for drain so `drain_daemon` waits until every
+    /// Signals the published control API listener to shut down and release its Unix socket / flock
+    /// at the end of `drain_daemon` (after health/calls/uploaders finish; board 16769).
+    pub(super) control_shutdown: watch::Sender<bool>,
+    /// Active VM socket and HTTP accept loops counted for drain so `drain_daemon` waits until every
     /// listening socket is actually closed (required on macOS where `shutdown(2)` on a listener is
-    /// a no-op; board 13065, board 15191).
+    /// a no-op; board 13065, board 15191, board 16769).
     pub(super) accepting_work: drain::Work,
+    /// Active control API listener task counted for drain so `drain_daemon` waits until the
+    /// control Unix listener and `.lock` flock are released (board 16769).
+    pub(super) control_listener_work: drain::Work,
     /// Active VM connections counted for drain.
     pub(super) connections_work: drain::Work,
     /// Active control API calls counted for drain.
@@ -250,7 +256,9 @@ impl Daemon {
             control_serving: AtomicBool::new(false),
             draining: watch::channel(false).0,
             closing_connections: watch::channel(false).0,
+            control_shutdown: watch::channel(false).0,
             accepting_work: drain::Work::new(),
+            control_listener_work: drain::Work::new(),
             connections_work: drain::Work::new(),
             calls_work: drain::Work::new(),
             peers_work: drain::Work::new(),

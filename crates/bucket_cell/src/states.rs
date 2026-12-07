@@ -229,7 +229,10 @@ async fn read_at(
 
 /// Whether `cell`'s record is still at `version`, read again by a live GET: no take, deletion nor
 /// shred wrote it since it was read there.
-async fn unchanged(
+/// Returns whether `cell`'s head object still carries `version` (used by trusted reads and
+/// closed-cell inspection to confirm no take claimed the cell while walking an epoch; board
+/// 16784).
+pub async fn unchanged(
     bucket: &impl Bucket,
     cell: CellId,
     version: &bucket::Version,

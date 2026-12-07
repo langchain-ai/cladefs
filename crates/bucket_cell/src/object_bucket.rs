@@ -3075,15 +3075,18 @@ async fn staged_multipart_create(
         });
     }
     // Arm the staging-object deletion guard BEFORE awaiting `complete()` so cancellation after the
-    // server commits the staging block list never strands the full-size staging blob (#5083).
+    // server commits the staging block list never strands the full-size staging blob (#5083). Keep
+    // `mp` inside `guard` across `complete().await` so cancellation while `complete()` is pending
+    // still triggers `MultipartAbortGuard::drop` to abort an incomplete multipart upload (board
+    // 16790).
     let mut staged_guard =
         StagedDeleteGuard { backend: Arc::clone(&backend), path: Some(staged.clone()) };
-    let mut mp = guard.0.take().unwrap();
-    if let Err(err) = mp.complete().await {
-        run_cleanup_uncancellable(abort_multipart(mp)).await;
+    if let Err(err) = guard.0.as_mut().unwrap().complete().await {
+        guard.abort_now().await;
         staged_guard.delete_now().await;
         return Err(err);
     }
+    guard.0 = None;
     let copy_status = Arc::new(std::sync::Mutex::new(None));
     let copied = crate::client::tracking_copy_status(
         Arc::clone(&copy_status),
@@ -8212,5 +8215,160 @@ pub(crate) mod tests {
         assert!(parse_s3_xml_doc(lt_in_attr).is_err());
         let unquoted_attr = "<CompleteMultipartUploadResult a=b><ETag>\"fake\"</ETag></CompleteMultipartUploadResult>";
         assert!(parse_s3_xml_doc(unquoted_attr).is_err());
+    }
+
+    /// Board 16790: dropping `staged_multipart_create` while `MultipartUpload::complete()` is
+    /// pending must keep the upload inside `MultipartAbortGuard` so `Drop` spawns `abort()`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn staged_multipart_create_cancellation_during_complete_aborts_upload() {
+        use futures::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+            path::Path,
+        };
+        use sha2::Digest as _;
+        use std::fmt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct PendingCompleteUpload {
+            entered: Arc<tokio::sync::Notify>,
+            aborted: Arc<AtomicBool>,
+            aborted_notify: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl MultipartUpload for PendingCompleteUpload {
+            fn put_part(&mut self, _data: PutPayload) -> UploadPart {
+                Box::pin(async { Ok(()) })
+            }
+
+            async fn complete(&mut self) -> object_store::Result<PutResult> {
+                self.entered.notify_waiters();
+                std::future::pending::<object_store::Result<PutResult>>().await
+            }
+
+            async fn abort(&mut self) -> object_store::Result<()> {
+                self.aborted.store(true, Ordering::SeqCst);
+                self.aborted_notify.notify_waiters();
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct PendingCompleteStore {
+            inner: Arc<InMemory>,
+            entered: Arc<tokio::sync::Notify>,
+            aborted: Arc<AtomicBool>,
+            aborted_notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl fmt::Display for PendingCompleteStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("PendingCompleteStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectStore for PendingCompleteStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                _location: &Path,
+                _opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                Ok(Box::new(PendingCompleteUpload {
+                    entered: Arc::clone(&self.entered),
+                    aborted: Arc::clone(&self.aborted),
+                    aborted_notify: Arc::clone(&self.aborted_notify),
+                }))
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let file_path = dir.path().join("pack.bin");
+            let payload = b"board-16790-multipart-payload";
+            std::fs::write(&file_path, payload).unwrap();
+            let expected: [u8; 32] = sha2::Sha256::digest(payload).into();
+            let file = Arc::new(host_fs::may_block(|| host_fs::File::open(&file_path).unwrap()));
+
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let aborted = Arc::new(AtomicBool::new(false));
+            let aborted_notify = Arc::new(tokio::sync::Notify::new());
+            let store: Arc<dyn ObjectStore> = Arc::new(PendingCompleteStore {
+                inner: Arc::new(InMemory::new()),
+                entered: Arc::clone(&entered),
+                aborted: Arc::clone(&aborted),
+                aborted_notify: Arc::clone(&aborted_notify),
+            });
+
+            let entered_wait = entered.notified();
+            let aborted_wait = aborted_notify.notified();
+            let dest = Path::from("cas/pack");
+            let task = tokio::spawn(async move {
+                staged_multipart_create(store, &dest, file, payload.len() as u64, expected, 1).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+                .await
+                .expect("complete() must be entered");
+            task.abort();
+            let _ = task.await;
+            if !aborted.load(Ordering::SeqCst) {
+                tokio::time::timeout(std::time::Duration::from_secs(5), aborted_wait)
+                    .await
+                    .expect("board 16790: cancelling during complete() must invoke abort()");
+            }
+            assert!(aborted.load(Ordering::SeqCst));
+        });
     }
 }

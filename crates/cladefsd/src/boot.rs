@@ -876,11 +876,24 @@ fn serve_control_owned(
     control: crate::OwnedListener,
     tenants: std::path::PathBuf,
 ) -> anyhow::Result<()> {
+    // Own `control` BEFORE `_listener_guard` in field drop order so the UnixListener and `.lock`
+    // flock ALWAYS drop before releasing `control_listener_work` (board 16769, review 928 #5386).
+    struct GuardedControl {
+        control: crate::OwnedListener,
+        _listener_guard: crate::drain::Doing,
+    }
+    let Some((listener_guard, control)) = daemon.control_listener_work.begin_with(daemon, control)
+    else {
+        anyhow::bail!("daemon is draining");
+    };
+    let guarded = GuardedControl { control, _listener_guard: listener_guard };
     let serving = Arc::clone(daemon);
     crate::run::service(daemon, "cladefsd ctl", move || async move {
+        let GuardedControl { control, _listener_guard } = guarded;
         let crate::OwnedListener { listener, _lock, .. } = control;
         let res = crate::control::serve_control_async(serving, listener, tenants).await;
         drop(_lock);
+        drop(_listener_guard);
         if let Err(err) = res {
             log::error!("cladefsd: serving the control API: {err}");
             std::process::exit(1);
@@ -1934,5 +1947,167 @@ mod tests {
         ));
         assert!(err.is_err());
         assert_eq!(refused_attempts.load(Ordering::Relaxed), 1);
+    }
+
+    /// Board 16769: when spawning the second HTTP listener thread fails (with separate metrics and
+    /// z-pages ports), rollback must stop the already-spawned first HTTP thread and release both
+    /// TCP ports, the VM socket, and the control lock so a subsequent boot on the exact same
+    /// addresses succeeds; and draining a booted daemon must also stop both HTTP threads and the
+    /// published control listener so all addresses and locks are immediately re-bindable.
+    #[cfg(not(madsim))]
+    #[test]
+    fn boot_rollback_stops_started_http_and_control_listeners() {
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("master.key");
+        std::fs::write(&key_path, "00".repeat(32)).unwrap();
+        let vm_sock = dir.path().join("vm.sock");
+        let control_sock = dir.path().join("control.sock");
+        let url = "memory://boot-http-rollback";
+
+        let probe_metrics = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics_addr = probe_metrics.local_addr().unwrap();
+        let probe_zpages = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let zpages_addr = probe_zpages.local_addr().unwrap();
+        drop(probe_metrics);
+        drop(probe_zpages);
+
+        let make_config = |disk_name: &str| {
+            let disk_dir = dir.path().join(disk_name);
+            std::fs::create_dir_all(&disk_dir).unwrap();
+            let mut config = cladefs_config::Config::default();
+            config.bucket.url = Some(url.to_owned());
+            config.daemon.token = Some(1);
+            config.daemon.vm_socket = Some(vm_sock.clone());
+            config.daemon.control_socket = Some(control_sock.clone());
+            config.telemetry.metrics = Some(metrics_addr.to_string());
+            config.telemetry.zpages = Some(zpages_addr.to_string());
+            config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+            config.disk.part_cache = false;
+            config.kms.master_key_file = Some(key_path.clone());
+            config.disks.push(cladefs_config::DiskEntryConfig {
+                id: Some("disk-0".to_owned()),
+                path: disk_dir,
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                placement: cladefs_config::PlacementSpec::default(),
+            });
+            config
+        };
+
+        // 1. Fail spawning the 2nd HTTP thread (z-pages) AFTER the 1st HTTP thread (metrics) and
+        //    VM socket accept loop have already started.
+        let failing = Daemon::new();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&failing.host, url, bucket);
+        let guard = fail::FailGuard::new("cladefsd::http_thread_spawn", "1*off->1*return").unwrap();
+        let err = failing
+            .block_on(boot_embedded(&failing, make_config("disk-fail")))
+            .expect_err("second HTTP thread spawn failure must fail boot");
+        drop(guard);
+        assert!(format!("{err:#}").contains("http_thread_spawn"), "unexpected error: {err:#}");
+        assert!(!failing.serving());
+
+        // Both TCP ports MUST already be released (the 1st HTTP thread stopped and dropped its
+        // TcpListener during rollback drain) and the control socket must be unlocked.
+        drop(
+            std::net::TcpListener::bind(metrics_addr).expect(
+                "board 16769: first HTTP port must be released after partial HTTP rollback",
+            ),
+        );
+        drop(
+            std::net::TcpListener::bind(zpages_addr).expect(
+                "board 16769: second HTTP port must be released after partial HTTP rollback",
+            ),
+        );
+        drop(failing);
+
+        // 2. Retrying boot on the exact same ports and sockets succeeds, and draining stops BOTH
+        //    HTTP listeners (even when all 4 HTTP slots are saturated with a 5th queued client,
+        //    review 928 #5383, with a 1s drain budget strictly below HTTP's 5s request deadline,
+        //    review 931 #5394) AND the published control listener + its accepted connections (even
+        //    with an open gRPC `Health/Watch` stream held on an independent runtime, verifying the
+        //    watch hits EOF/transport error and the old `Arc<Daemon>` drops while the client stays
+        //    open, review 928 #5385, review 931 #5392).
+        let client_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for attempt in 0..2 {
+            let daemon = Daemon::new();
+            let bucket = Arc::new(
+                ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+            );
+            cladefs_core::host_cell::use_bucket_on(&daemon.host, url, bucket);
+            daemon
+                .block_on(boot_embedded(&daemon, make_config(&format!("disk-ok-{attempt}"))))
+                .unwrap_or_else(|err| panic!("attempt {attempt} boot_embedded failed: {err:#}"));
+
+            // Saturate all 4 HTTP handler slots and queue a 5th client so the accept thread blocks
+            // inside `Slots::take()` before drain, and hold an open `Health/Watch` stream on an
+            // independent runtime across drain.
+            let held_http: Vec<_> = (0..5)
+                .map(|_| std::net::TcpStream::connect(metrics_addr).expect("connect metrics HTTP"))
+                .collect();
+            let mut held_watch = client_rt.block_on(async {
+                use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+                let channel = crate::control::channel(&control_sock).await.unwrap();
+                let mut stream = HealthClient::new(channel)
+                    .watch(HealthCheckRequest { service: String::new() })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let _ = stream.message().await.unwrap();
+                stream
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                daemon.control_listener_work.count() >= 2,
+                "attempt {attempt}: control listener + active Health/Watch connection must both be tracked"
+            );
+
+            // Budget 1s (< HTTP's 5s exchange timeout) so removing `Slots::stop()` causes drain to
+            // fail instead of waiting out the idle HTTP handlers (review 931 #5394).
+            daemon
+                .block_on(daemon.drain(Duration::from_secs(1)))
+                .unwrap_or_else(|left| panic!("attempt {attempt} drain left: {left}"));
+            assert_eq!(
+                daemon.control_listener_work.count(),
+                0,
+                "attempt {attempt}: control listener and accepted connections must all finish on drain"
+            );
+
+            // Verify the open `Health/Watch` stream terminates (EOF or transport error) while the
+            // client is still held open (review 931 #5392).
+            client_rt.block_on(async {
+                let ended = tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        match held_watch.message().await {
+                            Ok(Some(_)) => continue,
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+                assert!(
+                    ended.is_ok(),
+                    "attempt {attempt}: open Health/Watch stream must close on control shutdown"
+                );
+            });
+
+            drop(held_http);
+            drop(held_watch);
+            drop(daemon);
+            drop(
+                std::net::TcpListener::bind(metrics_addr)
+                    .expect("metrics port must be free after drain"),
+            );
+            drop(
+                std::net::TcpListener::bind(zpages_addr)
+                    .expect("zpages port must be free after drain"),
+            );
+        }
     }
 }

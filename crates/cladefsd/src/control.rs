@@ -77,9 +77,250 @@ pub(super) fn serve_control_on(
     listener: std::os::unix::net::UnixListener,
     tenants: impl Into<PathBuf>,
 ) -> std::io::Result<()> {
-    listener.set_nonblocking(true)?;
+    // Count direct `Daemon::serve_control` listeners in `control_listener_work` through listener
+    // destruction so `daemon.drain(...)` never returns while the socket is still bound (review 931
+    // #5396).
+    let Some((guard, listener)) = daemon.control_listener_work.begin_with(daemon, listener) else {
+        return Ok(());
+    };
+    struct GuardedListener {
+        listener: Option<std::os::unix::net::UnixListener>,
+        _guard: crate::drain::Doing,
+    }
+    let mut guarded = GuardedListener { listener: Some(listener), _guard: guard };
+    guarded.listener.as_ref().unwrap().set_nonblocking(true)?;
+    let listener = guarded.listener.take().unwrap();
     // cladefs: outside the simulation: blocking entry point for synchronous callers and tests.
-    daemon.block_on(serve_control_async(Arc::clone(daemon), listener, tenants.into()))
+    // `serve_control_async` owns `listener` and drops it before returning, so `guarded._guard`
+    // drops strictly AFTER the listener closes.
+    let res = daemon.block_on(serve_control_async(Arc::clone(daemon), listener, tenants.into()));
+    drop(guarded);
+    res
+}
+
+/// Broadcast cancellation signal that wakes and closes every detached tonic control connection
+/// task when `serve_control_with` stops (board 16769, review 931 #5392).
+#[cfg(not(madsim))]
+struct ControlForceClose {
+    closed: std::sync::atomic::AtomicBool,
+    event: event_listener::Event,
+}
+
+#[cfg(not(madsim))]
+impl ControlForceClose {
+    fn new() -> Self {
+        Self {
+            closed: std::sync::atomic::AtomicBool::new(false),
+            event: event_listener::Event::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.event.notify(usize::MAX);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn poll_closed(
+        &self,
+        slot: &mut Option<event_listener::EventListener>,
+        cx: &mut std::task::Context<'_>,
+    ) -> bool {
+        if self.is_closed() {
+            *slot = None;
+            return true;
+        }
+        loop {
+            let listener = slot.get_or_insert_with(|| self.event.listen());
+            if self.is_closed() {
+                *slot = None;
+                return true;
+            }
+            match std::future::Future::poll(std::pin::Pin::new(listener), cx) {
+                std::task::Poll::Pending => return false,
+                std::task::Poll::Ready(()) => {
+                    *slot = None;
+                    if self.is_closed() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(madsim))]
+struct ForceCloseOnDrop(Arc<ControlForceClose>);
+
+#[cfg(not(madsim))]
+impl Drop for ForceCloseOnDrop {
+    fn drop(&mut self) {
+        self.0.trigger();
+    }
+}
+
+/// Wraps an accepted control-API `UnixStream` so tonic's per-connection task closes its socket and
+/// drops its cloned `Routes` (`Arc<Daemon>`) as soon as `control_shutdown` stops the control
+/// server, keeping `daemon.control_listener_work` non-zero until the OS descriptor drops
+/// (review 931 #5392).
+#[cfg(not(madsim))]
+struct ShutdownUnixStream {
+    /// Underlying socket; declared BEFORE `_conn` so Rust closes the fd before releasing
+    /// `daemon.control_listener_work`.
+    inner: Option<tokio::net::UnixStream>,
+    connect_info: <tokio::net::UnixStream as tonic::transport::server::Connected>::ConnectInfo,
+    close: Arc<ControlForceClose>,
+    close_listener: Option<event_listener::EventListener>,
+    _conn: crate::drain::Doing,
+}
+
+#[cfg(not(madsim))]
+impl ShutdownUnixStream {
+    fn new(
+        io: tokio::net::UnixStream,
+        close: Arc<ControlForceClose>,
+        conn: crate::drain::Doing,
+    ) -> Self {
+        use tonic::transport::server::Connected as _;
+        let connect_info = io.connect_info();
+        Self { inner: Some(io), connect_info, close, close_listener: None, _conn: conn }
+    }
+
+    fn aborted() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "control API listener shutting down",
+        )
+    }
+
+    fn close_if_triggered(&mut self, cx: &mut std::task::Context<'_>) -> bool {
+        if self.close.poll_closed(&mut self.close_listener, cx) {
+            self.inner = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(madsim))]
+impl tonic::transport::server::Connected for ShutdownUnixStream {
+    type ConnectInfo = <tokio::net::UnixStream as tonic::transport::server::Connected>::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.connect_info.clone()
+    }
+}
+
+#[cfg(not(madsim))]
+impl tokio::io::AsyncRead for ShutdownUnixStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        match std::pin::Pin::new(inner).poll_read(cx, buf) {
+            std::task::Poll::Pending if self.close_if_triggered(cx) => {
+                std::task::Poll::Ready(Err(Self::aborted()))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(not(madsim))]
+impl tokio::io::AsyncWrite for ShutdownUnixStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        match std::pin::Pin::new(inner).poll_write(cx, buf) {
+            std::task::Poll::Pending if self.close_if_triggered(cx) => {
+                std::task::Poll::Ready(Err(Self::aborted()))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        match std::pin::Pin::new(inner).poll_flush(cx) {
+            std::task::Poll::Pending if self.close_if_triggered(cx) => {
+                std::task::Poll::Ready(Err(Self::aborted()))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Ok(()));
+        };
+        match std::pin::Pin::new(inner).poll_shutdown(cx) {
+            std::task::Poll::Pending if self.close_if_triggered(cx) => {
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.as_ref().is_some_and(tokio::io::AsyncWrite::is_write_vectored)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.close.is_closed() {
+            self.inner = None;
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        }
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Ready(Err(Self::aborted()));
+        };
+        match std::pin::Pin::new(inner).poll_write_vectored(cx, bufs) {
+            std::task::Poll::Pending if self.close_if_triggered(cx) => {
+                std::task::Poll::Ready(Err(Self::aborted()))
+            }
+            other => other,
+        }
+    }
 }
 
 /// Serves the control API for `daemon` to the callers that connect to `listener`, until accepting
@@ -112,13 +353,43 @@ pub(super) async fn serve_control_with(
     + 'static,
     tenants: PathBuf,
 ) -> std::io::Result<()> {
+    use futures::StreamExt as _;
     crate::rewind_faults::install();
+    let shutdown_daemon = Arc::clone(&daemon);
     let routes = routes(daemon, tenants).await;
     let failed = Arc::new(std::sync::OnceLock::new());
-    let incoming = crate::run::accepting("a control API caller's", incoming, failed.clone());
-    let served =
-        tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming).await;
-    crate::run::accepted_until("the control API's listener", served, failed)
+    let force_close = Arc::new(ControlForceClose::new());
+    let _force_close_guard = ForceCloseOnDrop(Arc::clone(&force_close));
+    let conn_daemon = Arc::clone(&shutdown_daemon);
+    let conn_close = Arc::clone(&force_close);
+    let incoming =
+        crate::run::accepting("a control API caller's", incoming, failed.clone()).map(move |res| {
+            res.map(|io| {
+                ShutdownUnixStream::new(
+                    io,
+                    Arc::clone(&conn_close),
+                    conn_daemon.control_listener_work.track(),
+                )
+            })
+        });
+    let shutdown = async {
+        let mut rx = shutdown_daemon.control_shutdown.subscribe();
+        let _ = rx.wait_for(|&stop| stop).await;
+    };
+    let server =
+        tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming);
+    // Cancel the tonic server once `control_shutdown` fires (which happens only after
+    // `stop_serving()` reported `NOT_SERVING` and `calls_work` reached 0), dropping `incoming`
+    // (closing the `UnixListener`) and triggering `force_close` so every already-accepted HTTP/2
+    // connection (including open `Health/Watch` streams) closes its socket and drops its cloned
+    // `Routes`/`Arc<Daemon>` immediately (board 16769, review 928 #5385, review 931 #5392).
+    let result = tokio::select! {
+        biased;
+        () = shutdown => Ok(()),
+        served = server => crate::run::accepted_until("the control API's listener", served, failed),
+    };
+    force_close.trigger();
+    result
 }
 
 /// cladefs: the control API's services for `daemon`, the sockets of the tenants it grants in the
@@ -3026,5 +3297,72 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         drop(blocker);
+    }
+
+    /// Review 931 #5392 & #5396: direct `serve_control_on` registers its listener in
+    /// `control_listener_work`, and `daemon.drain(...)` force-closes established control
+    /// connections (such as an open `Health/Watch` stream) so the client sees EOF/error AND the
+    /// old `Arc<Daemon>` drops even while the client stays open.
+    #[cfg(not(madsim))]
+    #[test]
+    fn serve_control_on_closes_established_watch_and_releases_daemon_on_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let tenants = dir.path().join("tenants");
+        std::fs::create_dir_all(&tenants).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let daemon = Daemon::new();
+        let weak_daemon = Arc::downgrade(&daemon);
+        let serve_daemon = Arc::clone(&daemon);
+        let handle = std::thread::spawn(move || serve_control_on(&serve_daemon, listener, tenants));
+
+        let client_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut held_watch = client_rt.block_on(async {
+            use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+            let channel = channel(&sock).await.unwrap();
+            let mut stream = HealthClient::new(channel)
+                .watch(HealthCheckRequest { service: String::new() })
+                .await
+                .unwrap()
+                .into_inner();
+            let _ = stream.message().await.unwrap();
+            stream
+        });
+
+        assert!(
+            daemon.control_listener_work.count() >= 2,
+            "direct serve_control_on listener + open Health/Watch must both be tracked"
+        );
+
+        daemon.block_on(daemon.drain(std::time::Duration::from_secs(1))).unwrap();
+        handle.join().unwrap().unwrap();
+        assert_eq!(daemon.control_listener_work.count(), 0);
+
+        client_rt.block_on(async {
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    match held_watch.message().await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "open Health/Watch stream must reach EOF/error on drain");
+        });
+
+        // Drop `daemon` BEFORE `held_watch` to prove tonic's detached connection task released its
+        // cloned `Routes` (`Arc<Daemon>`).
+        drop(daemon);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while weak_daemon.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            weak_daemon.upgrade().is_none(),
+            "drained daemon must drop even while Health/Watch client remains open"
+        );
+        drop(held_watch);
     }
 }
