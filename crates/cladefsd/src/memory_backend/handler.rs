@@ -2035,6 +2035,18 @@ struct VqSlowCommit {
     expected_disk_id: Option<u64>,
     runs: Vec<Range<u64>>,
     answer: mpsc::SyncSender<Result<(), Errno>>,
+    /// Per-worker wakeup pipe rung after sending on `answer` so `CommitVqWorker` can await slow
+    /// completions non-blockingly while continuing to service `VqWorkerCtrl::Barrier` (review 858
+    /// #5012).
+    reply_bell: Arc<Bell>,
+}
+
+#[cfg(target_os = "linux")]
+impl VqSlowCommit {
+    fn reply(self, outcome: Result<(), Errno>) {
+        let _ = self.answer.send(outcome);
+        self.reply_bell.ring();
+    }
 }
 
 /// Error returned by [`VqWorkerCtrl::Detach`], distinguishing a peer VMM that has already exited
@@ -2523,10 +2535,12 @@ struct Vm {
     /// Frames to the VM process, from this thread and the reader.
     writer: Arc<Mutex<UnixStream>>,
     filling: Filling,
-    /// Slow-path commits forwarded from `CommitVqWorker` threads to `Vm`. Dropped before
-    /// `commit_queues` so any worker blocked on `ans_rx.recv()` unblocks immediately on teardown.
+    /// Slow-path commits forwarded from `CommitVqWorker` threads to `Vm`. Unbounded because each
+    /// worker has at most one in-flight `pending_slow` request at a time, so `send` can never
+    /// block a worker from answering `VqWorkerCtrl::Barrier` (review 858 #5012). Dropped before
+    /// `commit_queues` so any waiting worker unblocks immediately on teardown.
     #[cfg(target_os = "linux")]
-    vq_slow_tx: mpsc::SyncSender<VqSlowCommit>,
+    vq_slow_tx: mpsc::Sender<VqSlowCommit>,
     #[cfg(target_os = "linux")]
     vq_slow_rx: Receiver<VqSlowCommit>,
     /// Conflicting slow-path VQ and window requests parked while an [`ActiveReclaimVerify`] job
@@ -2840,7 +2854,7 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let (cold_done_tx, cold_done_rx) = mpsc::channel();
         #[cfg(target_os = "linux")]
-        let (vq_slow_tx, vq_slow_rx) = mpsc::sync_channel(4);
+        let (vq_slow_tx, vq_slow_rx) = mpsc::channel();
         let bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
         let cell_key = crate::cells::cell_dir_key(cell.path());
         let mut vm = Self {
@@ -3930,7 +3944,10 @@ impl Vm {
         let Some(worker) = self.committer.take() else {
             return;
         };
-        worker.drain_blocking();
+        // Mark the dead committer closed before draining so any already-staged partial prefix
+        // (`unflushed_group`) rolls back via `BlockDevice::abort_staged()` and its outcome is
+        // harvested before discarding the worker (review 858 #5014).
+        worker.close_and_drain_blocking();
         for i in 0..self.regions.len() {
             let Some(disk_id) = self.regions[i].disk().map(|d| d.id) else {
                 continue;
@@ -4791,10 +4808,44 @@ impl Vm {
         }
     }
 
+    /// Parks a conflicting request in `self.deferred_reclaim_ops` and notifies test hooks
+    /// deterministically (review 857 #5008, review 858 #5017).
+    #[cfg(target_os = "linux")]
+    fn park_deferred_reclaim_op(&mut self, op: DeferredReclaimOp) {
+        #[cfg(test)]
+        let notify_base = self.active_reclaim.as_ref().map(|a| a.base);
+        self.deferred_reclaim_ops.push_back(op);
+        #[cfg(test)]
+        if let Some(base) = notify_base {
+            test_hooks::notify_reclaim_op_parked(base);
+        }
+    }
+
+    /// Rejects any parked slow-path VQ requests for `region_index` sitting in
+    /// `self.deferred_reclaim_ops` while preserving FIFO order for all other parked entries,
+    /// ensuring `revoke_commit_queue` / `join_stopped_commit_queue` never wait on a parked slow
+    /// request belonging to the revoked worker (review 858 #5012).
+    #[cfg(target_os = "linux")]
+    fn reject_deferred_vq_slow_for_region(&mut self, region_index: usize, errno: Errno) {
+        if self.deferred_reclaim_ops.is_empty() {
+            return;
+        }
+        let mut kept = std::collections::VecDeque::with_capacity(self.deferred_reclaim_ops.len());
+        while let Some(op) = self.deferred_reclaim_ops.pop_front() {
+            match op {
+                DeferredReclaimOp::VqSlow(slow) if slow.region_index == region_index => {
+                    slow.reply(Err(errno));
+                }
+                other => kept.push_back(other),
+            }
+        }
+        self.deferred_reclaim_ops = kept;
+    }
+
     /// Drains all parked conflicting requests in FIFO order once `self.active_reclaim` has
     /// finished (used before global barriers such as `persist`, `handle_swap`, and commit-queue
-    /// control so a parked `CommitVqWorker` unblocks before `VqWorkerCtrl::Barrier`/`Detach`;
-    /// review 857 #5008).
+    /// control so a parked `CommitVqWorker` unblocks before `VqWorkerCtrl::Sync`/`Detach`;
+    /// review 857 #5008, review 858 #5012).
     #[cfg(target_os = "linux")]
     fn drain_deferred_reclaim_ops(&mut self) -> Result<(), String> {
         debug_assert!(self.active_reclaim.is_none());
@@ -4827,7 +4878,7 @@ impl Vm {
                     } else {
                         Errno::EIO
                     };
-                    let _ = slow.answer.send(Err(err));
+                    slow.reply(Err(err));
                 }
                 DeferredReclaimOp::Window(req) => parked_windows.push(req),
             }
@@ -6175,7 +6226,10 @@ impl Vm {
         }
         self.commit_queues[q_idx].ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
-        match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, true) {
+        // `CommitVqWorker` answers `Barrier` without waiting on any `pending_slow` request, so
+        // `wait_for_vq_reply` does not drain `vq_slow_rx` here (avoiding re-entrancy or parking a
+        // conflicting slow request from the worker being fenced; review 858 #5012).
+        match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, false) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) | Err(err) => {
                 self.vq_broken.store(true, Ordering::Release);
@@ -6215,7 +6269,7 @@ impl Vm {
         }
         self.commit_queues[q_idx].ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
-        match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, true) {
+        match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, false) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) | Err(err) => {
                 self.vq_broken.store(true, Ordering::Release);
@@ -6278,19 +6332,20 @@ impl Vm {
     /// cleanly before `CommitQueueHandle::drop` runs (review 461 #2939).
     #[cfg(target_os = "linux")]
     fn join_stopped_commit_queue(&mut self, mut handle: CommitQueueHandle, region_index: usize) {
+        self.reject_deferred_vq_slow_for_region(region_index, Errno::EINVAL);
         handle.signal_stop();
         let deadline = Instant::now() + ANSWER;
         while !handle.is_finished() && Instant::now() < deadline {
             while let Ok(slow) = self.vq_slow_rx.try_recv() {
                 let err =
                     if slow.region_index == region_index { Errno::EINVAL } else { Errno::EIO };
-                let _ = slow.answer.send(Err(err));
+                slow.reply(Err(err));
             }
             let _ = handle.reply_bell.wait(2);
         }
         while let Ok(slow) = self.vq_slow_rx.try_recv() {
             let err = if slow.region_index == region_index { Errno::EINVAL } else { Errno::EIO };
-            let _ = slow.answer.send(Err(err));
+            slow.reply(Err(err));
         }
         drop(handle);
     }
@@ -6313,6 +6368,10 @@ impl Vm {
             fp.active = None;
             fp.epoch = fp.epoch.wrapping_add(1);
         }
+        // Fail any slow-path commit for `region_index` that was parked in `deferred_reclaim_ops`
+        // (e.g. behind a parked `DetachDisk`) before waiting on `VqWorkerCtrl::Detach` so the
+        // target worker unblocks and drains cleanly (review 858 #5012).
+        self.reject_deferred_vq_slow_for_region(region_index, Errno::EINVAL);
         if self.peer.has_exited() {
             self.join_stopped_commit_queue(handle, region_index);
             return RevokeOutcome::PeerExited;
@@ -6335,9 +6394,9 @@ impl Vm {
                 }
                 while let Ok(slow) = self.vq_slow_rx.try_recv() {
                     if slow.region_index == region_index {
-                        let _ = slow.answer.send(Err(Errno::EINVAL));
+                        slow.reply(Err(Errno::EINVAL));
                     } else if self.vq_slow_conflicts_with_active_reclaim(&slow) {
-                        self.deferred_reclaim_ops.push_back(DeferredReclaimOp::VqSlow(slow));
+                        self.park_deferred_reclaim_op(DeferredReclaimOp::VqSlow(slow));
                     } else if let Err(err) = self.serve_vq_slow_commit(slow) {
                         log::error!(
                             "cladefsd: slow commit failed during queue revocation on region \
@@ -6545,7 +6604,7 @@ impl Vm {
             if serve_slow {
                 while let Ok(slow) = self.vq_slow_rx.try_recv() {
                     if self.vq_slow_conflicts_with_active_reclaim(&slow) {
-                        self.deferred_reclaim_ops.push_back(DeferredReclaimOp::VqSlow(slow));
+                        self.park_deferred_reclaim_op(DeferredReclaimOp::VqSlow(slow));
                     } else {
                         self.serve_vq_slow_commit(slow)?;
                     }
@@ -6588,7 +6647,7 @@ impl Vm {
     /// Serves one slow-path `F_COMMIT_VQ` commit forwarded from a `CommitVqWorker` on `Vm`.
     #[cfg(target_os = "linux")]
     fn serve_vq_slow_commit(&mut self, req: VqSlowCommit) -> Result<(), String> {
-        let VqSlowCommit { region_index, expected_disk_id, runs, answer } = req;
+        let VqSlowCommit { region_index, expected_disk_id, runs, answer, reply_bell } = req;
         let result = match self.regions.get_mut(region_index).and_then(|r| r.disk_mut()) {
             None => Ok(Err(Errno::EINVAL)),
             Some(disk) => {
@@ -6620,6 +6679,7 @@ impl Vm {
             Err(err) => (Err(Errno::EIO), Err(err)),
         };
         let _ = answer.send(reply);
+        reply_bell.ring();
         ended
     }
 
@@ -6883,6 +6943,8 @@ impl Vm {
         let peer = self.peer.try_clone().map_err(|err| format!("cloning peer for VQ: {err}"))?;
         let ctrl_bell = Arc::new(Bell::new().map_err(|err| format!("VQ ctrl bell: {err}"))?);
         let reply_bell = Arc::new(Bell::new().map_err(|err| format!("VQ reply bell: {err}"))?);
+        let slow_reply_bell =
+            Arc::new(Bell::new().map_err(|err| format!("VQ slow reply bell: {err}"))?);
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let bound_disk_id = initial_state.as_ref().map(|s| s.disk_id);
         let fast_path = Arc::new(Mutex::new(VqDiskFastPath {
@@ -6910,6 +6972,7 @@ impl Vm {
             ctrl_rx,
             ctrl_bell: ctrl_bell.clone(),
             reply_bell: reply_bell.clone(),
+            slow_reply_bell,
             vm_bell: self.bell.clone(),
             vq_slow_tx: self.vq_slow_tx.clone(),
             fast_path: fast_path.clone(),
@@ -7160,7 +7223,7 @@ impl Vm {
             #[cfg(target_os = "linux")]
             if let Ok(slow) = self.vq_slow_rx.try_recv() {
                 if self.vq_slow_conflicts_with_active_reclaim(&slow) {
-                    self.deferred_reclaim_ops.push_back(DeferredReclaimOp::VqSlow(slow));
+                    self.park_deferred_reclaim_op(DeferredReclaimOp::VqSlow(slow));
                 } else {
                     self.serve_vq_slow_commit(slow)?;
                 }
@@ -7178,7 +7241,7 @@ impl Vm {
             {
                 #[cfg(target_os = "linux")]
                 if self.window_conflicts_with_active_reclaim(&request) {
-                    self.deferred_reclaim_ops.push_back(DeferredReclaimOp::Window(request));
+                    self.park_deferred_reclaim_op(DeferredReclaimOp::Window(request));
                 } else {
                     self.serve_window(request)?;
                 }
@@ -7292,7 +7355,21 @@ impl Vm {
     /// Serves one synchronous window request, coalescing consecutive `Commit` requests for the
     /// same `(device, cell)` into one `commit_disk` barrier while preserving per-device ordering.
     fn serve_window(&mut self, mut request: window::Request) -> Result<(), String> {
+        // Never coalesce from the live channel past any older parked same-device operation in
+        // `deferred_reclaim_ops` (such as a parked `DetachDisk`, `Discard`, or `VqSlow`; review
+        // 858 #5013).
+        #[cfg(target_os = "linux")]
+        let has_deferred_for_device = {
+            let req_region = self.window_of(&request.device);
+            self.deferred_reclaim_ops.iter().any(|op| match op {
+                DeferredReclaimOp::Window(r) => r.device == request.device,
+                DeferredReclaimOp::VqSlow(s) => req_region == Some(s.region_index),
+            })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let has_deferred_for_device = false;
         if matches!(request.change, window::Change::Commit { .. })
+            && !has_deferred_for_device
             && self.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
             && self.pending_windows.iter().all(|r| r.device != request.device)
         {
@@ -8991,7 +9068,17 @@ impl Vm {
         force_wp: bool,
     ) -> Result<(), String> {
         let ps = page_size();
-        let address = self.regions[index].described.base_host_virt_addr + offset;
+        let base = self.regions[index].described.base_host_virt_addr;
+        let address = base + offset;
+        #[cfg(test)]
+        {
+            let has_staged = self.regions[index].disk().is_some_and(|disk| {
+                self.committer
+                    .as_ref()
+                    .is_some_and(|w| w.has_pending(disk.id) && !w.has_queued_or_inflight(disk.id))
+            });
+            test_hooks::notify_backing_page_sync(base, offset, has_staged);
+        }
         // Drain only queued/in-flight entries (NOT `unflushed_group`) so a nested fault inside a
         // multi-chunk `commit_disk_at` cannot deadlock waiting for the suspended producer to
         // enqueue its final chunk (review 857 #5004). Any already-staged chunks are visible in
@@ -11437,6 +11524,21 @@ impl Drop for Vm {
             for queue in &mut self.commit_queues {
                 queue.signal_stop();
             }
+            // Drain parked reclaim ops and unread slow VQ requests before dropping `commit_queues`,
+            // releasing any parked window's `Arc<OpenCell>` asynchronously on `self.runtime` and
+            // waking waiting `CommitVqWorker` threads via `reply_bell` (review 858 #5012, #5015).
+            while let Some(op) = self.deferred_reclaim_ops.pop_front() {
+                match op {
+                    DeferredReclaimOp::VqSlow(slow) => slow.reply(Err(Errno::EIO)),
+                    DeferredReclaimOp::Window(req) => {
+                        release_cell_async(&self.runtime, req.cell);
+                        let _ = req.answer.send(Err(Errno::EIO));
+                    }
+                }
+            }
+            while let Ok(slow) = self.vq_slow_rx.try_recv() {
+                slow.reply(Err(Errno::EIO));
+            }
             self.abort_remaining_cold_faults();
             while self.cold_done_rx.try_recv().is_ok() {}
         }
@@ -12591,9 +12693,11 @@ struct QueuedCommit<B = CellBlocks> {
 
 /// Staged writes and discards already written into `BlockDevice` by earlier `flush: false` chunks
 /// of a large `Ordered` commit that is awaiting its final `flush: true` chunk (board 16673).
+/// Retains `blocks` so worker shutdown (`s.closed`) can always run `BlockDevice::abort_staged()`
+/// even if the producer exited before enqueueing another chunk (review 858 #5014).
 #[cfg(target_os = "linux")]
-#[derive(Default)]
-struct UnflushedGroup {
+struct UnflushedGroup<B = CellBlocks> {
+    blocks: B,
     ranges: Vec<Range<u64>>,
     discards: Vec<Range<u64>>,
 }
@@ -12682,7 +12786,7 @@ struct FlushState<B = CellBlocks> {
     /// Per-disk ranges and discards already written into `BlockDevice` by earlier `flush: false`
     /// chunks of an in-progress multi-chunk commit awaiting its final `flush: true` chunk
     /// (board 16673).
-    unflushed_group: HashMap<u64, UnflushedGroup>,
+    unflushed_group: HashMap<u64, UnflushedGroup<B>>,
     /// Precomputed sorted, disjoint net pending discard ranges per disk across `unflushed_group`,
     /// `in_flight`, and `queue`, letting [`CommitWorker::pending_discards`] serve cold lookups in
     /// O(1) via `Arc::clone` without scanning or sorting under the flush mutex (review 857 #5009).
@@ -13871,8 +13975,14 @@ where
                 return;
             }
             let now = Instant::now();
-            if !s.queue.is_empty() {
-                match s.linger_remaining(now, self.coalesce_window) {
+            let has_closed_staged = s.closed && !s.unflushed_group.is_empty();
+            if !s.queue.is_empty() || has_closed_staged {
+                let linger = if has_closed_staged {
+                    None
+                } else {
+                    s.linger_remaining(now, self.coalesce_window)
+                };
+                match linger {
                     None => {
                         #[cfg(test)]
                         {
@@ -13951,128 +14061,154 @@ where
                 let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
                 if s.queue.is_empty() {
+                    if s.closed
+                        && let Some(&target) = s.unflushed_group.keys().next()
+                    {
+                        // Producer exited after earlier `flush: false` chunks already staged into
+                        // `BlockDevice` with nothing left in `queue`: synthesize an `abort_staged`
+                        // rollback using the saved `blocks` handle (review 858 #5014).
+                        let group = s.unflushed_group.remove(&target).expect("key existed");
+                        batch.clear();
+                        batch.push(QueuedCommit {
+                            disk_id: target,
+                            blocks: group.blocks,
+                            discards: Vec::new(),
+                            slices: Vec::new(),
+                            bytes: Vec::new(),
+                            flush: false,
+                            abort_staged: true,
+                        });
+                        s.in_flight = Some(target);
+                        s.in_flight_flushes = false;
+                        s.in_flight_bytes = 0;
+                        s.in_flight_ranges.clear();
+                        s.in_flight_discard_ops.clear();
+                        (target, 0, false, false, true)
+                    } else {
+                        #[cfg(test)]
+                        {
+                            s.waiting_linger = false;
+                        }
+                        if s.buf_pool_cap > 0 {
+                            if s.closed || s.idle_shrink_at.is_some_and(|at| at <= now) {
+                                s.buf_pool.clear();
+                                s.buf_pool.shrink_to_fit();
+                                s.buf_pool_cap = 0;
+                                s.idle_shrink_at = None;
+                            } else if let Some(at) = s.idle_shrink_at {
+                                s.delayed_deadline = Some(at);
+                                next_delay = Some(at);
+                            }
+                        }
+                        s.worker_active = false;
+                        self.shared.condvar.notify_all();
+                        break;
+                    }
+                } else {
+                    if let Some(remaining) = s.linger_remaining(now, self.coalesce_window) {
+                        #[cfg(test)]
+                        {
+                            s.waiting_linger = true;
+                        }
+                        let at = now + remaining;
+                        s.delayed_deadline = Some(at);
+                        next_delay = Some(at);
+                        s.worker_active = false;
+                        self.shared.condvar.notify_all();
+                        break;
+                    }
                     #[cfg(test)]
                     {
                         s.waiting_linger = false;
                     }
-                    if s.buf_pool_cap > 0 {
-                        if s.closed || s.idle_shrink_at.is_some_and(|at| at <= now) {
-                            s.buf_pool.clear();
-                            s.buf_pool.shrink_to_fit();
-                            s.buf_pool_cap = 0;
-                            s.idle_shrink_at = None;
-                        } else if let Some(at) = s.idle_shrink_at {
-                            s.delayed_deadline = Some(at);
-                            next_delay = Some(at);
-                        }
-                    }
-                    s.worker_active = false;
-                    self.shared.condvar.notify_all();
-                    break;
-                }
-                if let Some(remaining) = s.linger_remaining(now, self.coalesce_window) {
-                    #[cfg(test)]
-                    {
-                        s.waiting_linger = true;
-                    }
-                    let at = now + remaining;
-                    s.delayed_deadline = Some(at);
-                    next_delay = Some(at);
-                    s.worker_active = false;
-                    self.shared.condvar.notify_all();
-                    break;
-                }
-                #[cfg(test)]
-                {
-                    s.waiting_linger = false;
-                }
-                let Some((target, mut batch_bytes, max_seq, had_urgent)) =
-                    s.pop_target_batch(&mut batch)
-                else {
-                    s.worker_active = false;
-                    self.shared.condvar.notify_all();
-                    break;
-                };
-                if s.failed_disks.contains(&target) {
-                    let mut pool_cap = s.buf_pool_cap;
-                    for item in batch.drain(..) {
-                        recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
-                    }
-                    s.buf_pool_cap = pool_cap;
-                    if s.buf_pool_cap > 0 {
-                        s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
-                    }
-                    self.shared.condvar.notify_all();
-                    drop(s);
-                    self.shared.ring_all();
-                    continue;
-                }
-                let mut batch_aborts = batch.len() == 1 && batch[0].abort_staged;
-                let batch_flushes = !batch_aborts && batch.last().is_some_and(|c| c.flush);
-                // On `CommitWorker::drop` (`s.closed`), no further chunks can ever arrive; discard
-                // any orphaned trailing `flush: false` chunks (converting to `abort_staged` if an
-                // earlier chunk already staged into `BlockDevice`).
-                if s.closed && !batch_flushes && !batch_aborts {
-                    let mut pool_cap = s.buf_pool_cap;
-                    if s.unflushed_group.contains_key(&target) {
-                        for item in batch.drain(1..) {
-                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
-                        }
-                        let bytes = std::mem::take(&mut batch[0].bytes);
-                        recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
-                        batch[0].discards.clear();
-                        batch[0].slices.clear();
-                        batch[0].abort_staged = true;
-                        batch_aborts = true;
-                        batch_bytes = 0;
-                        s.buf_pool_cap = pool_cap;
-                    } else {
+                    let Some((target, mut batch_bytes, max_seq, had_urgent)) =
+                        s.pop_target_batch(&mut batch)
+                    else {
+                        s.worker_active = false;
+                        self.shared.condvar.notify_all();
+                        break;
+                    };
+                    if s.failed_disks.contains(&target) {
+                        let mut pool_cap = s.buf_pool_cap;
                         for item in batch.drain(..) {
                             recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
                         }
                         s.buf_pool_cap = pool_cap;
-                        s.recompute_cached_pending_discards(target);
+                        if s.buf_pool_cap > 0 {
+                            s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
+                        }
                         self.shared.condvar.notify_all();
                         drop(s);
                         self.shared.ring_all();
                         continue;
                     }
-                }
-                s.in_flight = Some(target);
-                s.in_flight_flushes = batch_flushes;
-                s.in_flight_bytes = batch_bytes;
-                s.in_flight_ranges.clear();
-                s.in_flight_discard_ops.clear();
-                if !batch_aborts {
-                    let track_discards =
-                        s.unflushed_group.get(&target).is_some_and(|g| !g.discards.is_empty())
-                            || batch.iter().any(|c| !c.discards.is_empty());
-                    for item in &batch {
-                        for r in &item.discards {
-                            if !r.is_empty() {
-                                s.in_flight_ranges.push(r.clone());
+                    let mut batch_aborts = batch.len() == 1 && batch[0].abort_staged;
+                    let batch_flushes = !batch_aborts && batch.last().is_some_and(|c| c.flush);
+                    // On `CommitWorker::drop` (`s.closed`), no further chunks can ever arrive;
+                    // discard any orphaned trailing `flush: false` chunks (converting to
+                    // `abort_staged` if an earlier chunk already staged into `BlockDevice`).
+                    if s.closed && !batch_flushes && !batch_aborts {
+                        let mut pool_cap = s.buf_pool_cap;
+                        if s.unflushed_group.contains_key(&target) {
+                            for item in batch.drain(1..) {
+                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
                             }
-                        }
-                        let mut slice_ranges = if track_discards {
-                            Vec::with_capacity(item.slices.len())
+                            let bytes = std::mem::take(&mut batch[0].bytes);
+                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
+                            batch[0].discards.clear();
+                            batch[0].slices.clear();
+                            batch[0].abort_staged = true;
+                            batch_aborts = true;
+                            batch_bytes = 0;
+                            s.buf_pool_cap = pool_cap;
                         } else {
-                            Vec::new()
-                        };
-                        for &(at, len) in &item.slices {
-                            if len > 0 {
-                                let r = at..at.saturating_add(len as u64);
-                                s.in_flight_ranges.push(r.clone());
-                                if track_discards {
-                                    slice_ranges.push(r);
-                                }
+                            for item in batch.drain(..) {
+                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
                             }
-                        }
-                        if track_discards {
-                            s.in_flight_discard_ops.push((item.discards.clone(), slice_ranges));
+                            s.buf_pool_cap = pool_cap;
+                            s.recompute_cached_pending_discards(target);
+                            self.shared.condvar.notify_all();
+                            drop(s);
+                            self.shared.ring_all();
+                            continue;
                         }
                     }
+                    s.in_flight = Some(target);
+                    s.in_flight_flushes = batch_flushes;
+                    s.in_flight_bytes = batch_bytes;
+                    s.in_flight_ranges.clear();
+                    s.in_flight_discard_ops.clear();
+                    if !batch_aborts {
+                        let track_discards =
+                            s.unflushed_group.get(&target).is_some_and(|g| !g.discards.is_empty())
+                                || batch.iter().any(|c| !c.discards.is_empty());
+                        for item in &batch {
+                            for r in &item.discards {
+                                if !r.is_empty() {
+                                    s.in_flight_ranges.push(r.clone());
+                                }
+                            }
+                            let mut slice_ranges = if track_discards {
+                                Vec::with_capacity(item.slices.len())
+                            } else {
+                                Vec::new()
+                            };
+                            for &(at, len) in &item.slices {
+                                if len > 0 {
+                                    let r = at..at.saturating_add(len as u64);
+                                    s.in_flight_ranges.push(r.clone());
+                                    if track_discards {
+                                        slice_ranges.push(r);
+                                    }
+                                }
+                            }
+                            if track_discards {
+                                s.in_flight_discard_ops.push((item.discards.clone(), slice_ranges));
+                            }
+                        }
+                    }
+                    (target, max_seq, had_urgent, batch_flushes, batch_aborts)
                 }
-                (target, max_seq, had_urgent, batch_flushes, batch_aborts)
             };
             let batch_len = batch.len();
             let flush_started = Instant::now();
@@ -14089,14 +14225,20 @@ where
                     s.in_flight_bytes = 0;
                     let completed_ranges = std::mem::take(&mut s.in_flight_ranges);
                     let completed_discard_ops = std::mem::take(&mut s.in_flight_discard_ops);
+                    let mut staged_blocks: Option<B> = None;
                     let mut pool_cap = s.buf_pool_cap;
                     for item in batch.drain(..) {
                         recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                        if staged_blocks.is_none() {
+                            staged_blocks = Some(item.blocks);
+                        }
                     }
                     s.buf_pool_cap = pool_cap;
                     if s.buf_pool_cap > 0 {
                         s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
                     }
+                    #[cfg(test)]
+                    let mut staged_cell_key: Option<usize> = None;
                     match res {
                         Ok(stats) => {
                             if batch_aborts {
@@ -14119,9 +14261,41 @@ where
                                 s.recompute_cached_pending_discards(disk_id);
                             } else if !s.failed_disks.contains(&disk_id) {
                                 s.outcomes.entry(disk_id).or_default().stats.add(&stats);
-                                let group = s.unflushed_group.entry(disk_id).or_default();
-                                group.ranges.extend(completed_ranges);
-                                merge_ranges_in_place(&mut group.ranges);
+                                let group = match s.unflushed_group.entry(disk_id) {
+                                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                    std::collections::hash_map::Entry::Vacant(e) => {
+                                        e.insert(UnflushedGroup {
+                                            blocks: staged_blocks
+                                                .take()
+                                                .expect("non-empty batch carried blocks"),
+                                            ranges: Vec::new(),
+                                            discards: Vec::new(),
+                                        })
+                                    }
+                                };
+                                #[cfg(test)]
+                                {
+                                    staged_cell_key = (&group.blocks as &dyn std::any::Any)
+                                        .downcast_ref::<CellBlocks>()
+                                        .map(|b| Arc::as_ptr(b.cell()) as usize);
+                                }
+                                // Streamed chunks arrive in monotonically increasing offset order,
+                                // so coalesce against the tail in O(batch) instead of re-sorting
+                                // and reallocating all prior chunks under the flush mutex
+                                // (`pending_ranges` normalizes on read; review 858 #5018).
+                                for r in completed_ranges {
+                                    if r.is_empty() {
+                                        continue;
+                                    }
+                                    match group.ranges.last_mut() {
+                                        Some(last)
+                                            if r.start >= last.start && r.start <= last.end =>
+                                        {
+                                            last.end = last.end.max(r.end);
+                                        }
+                                        _ => group.ranges.push(r),
+                                    }
+                                }
                                 for (discards, slices) in completed_discard_ops {
                                     if !discards.is_empty() {
                                         union_ranges_bulk(&mut group.discards, &discards);
@@ -14162,6 +14336,10 @@ where
                     self.shared.condvar.notify_all();
                     drop(s);
                     self.shared.ring_all();
+                    #[cfg(test)]
+                    if let Some(cell_key) = staged_cell_key {
+                        test_hooks::notify_disk_unflushed_group_staged(cell_key);
+                    }
                 }
                 Err(_) => {
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -14550,24 +14728,26 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
     }
 
     fn pending_ranges(&self, disk_id: u64) -> Vec<Range<u64>> {
-        let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ranges: Vec<Range<u64>> = Vec::new();
-        if let Some(group) = s.unflushed_group.get(&disk_id) {
-            ranges.extend(group.ranges.iter().cloned());
-        }
-        if s.in_flight == Some(disk_id) {
-            ranges.extend(s.in_flight_ranges.iter().cloned());
-        }
-        for (c, _, _, _) in &s.queue {
-            if c.disk_id == disk_id {
-                for r in &c.discards {
-                    if !r.is_empty() {
-                        ranges.push(r.clone());
+        {
+            let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(group) = s.unflushed_group.get(&disk_id) {
+                ranges.extend(group.ranges.iter().cloned());
+            }
+            if s.in_flight == Some(disk_id) {
+                ranges.extend(s.in_flight_ranges.iter().cloned());
+            }
+            for (c, _, _, _) in &s.queue {
+                if c.disk_id == disk_id {
+                    for r in &c.discards {
+                        if !r.is_empty() {
+                            ranges.push(r.clone());
+                        }
                     }
-                }
-                for &(at, len) in &c.slices {
-                    if len > 0 {
-                        ranges.push(at..at.saturating_add(len as u64));
+                    for &(at, len) in &c.slices {
+                        if len > 0 {
+                            ranges.push(at..at.saturating_add(len as u64));
+                        }
                     }
                 }
             }
@@ -14599,6 +14779,28 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             s.urgent_flush = s.urgent_flush.saturating_sub(1);
         }
     }
+    /// Marks the flush worker closed and waits for every queued complete commit to flush AND every
+    /// already-staged partial prefix (`unflushed_group`) to roll back via `abort_staged` (review
+    /// 858 #5014).
+    fn close_and_drain_blocking(&self) {
+        {
+            let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.closed = true;
+            s.urgent_flush += 1;
+            self.flush.condvar.notify_all();
+        }
+        self.flush.notify_pool();
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !s.panicked
+            && (s.worker_active
+                || s.in_flight.is_some()
+                || !s.queue.is_empty()
+                || !s.unflushed_group.is_empty())
+        {
+            s = self.flush.condvar.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        s.urgent_flush = s.urgent_flush.saturating_sub(1);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -14606,7 +14808,8 @@ impl<J, O, B> Drop for CommitWorker<J, O, B> {
     fn drop(&mut self) {
         // Wait for any in-flight copy task for this VM first (after `Vm::drop` shut down the
         // socket and `filling` closed the userfaultfd), then mark closed and drain every
-        // already-snapshotted `Ordered` commit on `DiskFlushPool` before `Vm` drops.
+        // already-snapshotted `Ordered` commit (and abort any orphaned staged prefix) on
+        // `DiskFlushPool` before `Vm` drops (review 858 #5014).
         {
             let mut s = self.copy_state.0.lock().unwrap_or_else(PoisonError::into_inner);
             s.closed = true;
@@ -14622,7 +14825,12 @@ impl<J, O, B> Drop for CommitWorker<J, O, B> {
         }
         self.flush.notify_pool();
         let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !s.panicked && (s.worker_active || s.in_flight.is_some() || !s.queue.is_empty()) {
+        while !s.panicked
+            && (s.worker_active
+                || s.in_flight.is_some()
+                || !s.queue.is_empty()
+                || !s.unflushed_group.is_empty())
+        {
             s = self.flush.condvar.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
         s.buf_pool.clear();
@@ -14640,6 +14848,8 @@ fn read_runs_snapshot(
     runs: &[Range<u64>],
     mut buf: Vec<u8>,
 ) -> Result<(Vec<(u64, usize)>, Vec<u8>, u64), String> {
+    #[cfg(test)]
+    test_hooks::wait_disk_copy_snapshot_gate(base, runs);
     const MAX_IOV: usize = 64;
     let total_bytes: usize =
         runs.iter().map(|run| (run.end - run.start) as usize).fold(0usize, usize::saturating_add);
@@ -14858,6 +15068,13 @@ fn subtract_ranges_bulk(dst: &mut Vec<Range<u64>>, sub: &[Range<u64>]) {
             merge_ranges_in_place(&mut v);
             std::borrow::Cow::Owned(v)
         };
+    // Fast-path O(1) skip when every subtracted range begins at or after the highest discard end
+    // (common for later monotonically increasing chunks of a streamed commit; review 858 #5018).
+    if let (Some(first_sub), Some(last_dst)) = (sorted_sub.first(), dst.last())
+        && first_sub.start >= last_dst.end
+    {
+        return;
+    }
     let mut out = Vec::with_capacity(dst.len());
     let mut j = 0usize;
     for r in dst.iter() {
@@ -15390,8 +15607,9 @@ struct CommitVqWorkerConfig {
     ctrl_rx: Receiver<VqWorkerCtrl>,
     ctrl_bell: Arc<Bell>,
     reply_bell: Arc<Bell>,
+    slow_reply_bell: Arc<Bell>,
     vm_bell: Arc<Bell>,
-    vq_slow_tx: mpsc::SyncSender<VqSlowCommit>,
+    vq_slow_tx: mpsc::Sender<VqSlowCommit>,
     fast_path: Arc<Mutex<VqDiskFastPath>>,
     vq_broken: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -15450,6 +15668,15 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         flush: Arc<FlushShared>,
     }
 
+    /// One in-flight slow-path `VqSlowCommit` forwarded to `Vm` (at most one per worker at a time
+    /// so virtqueue ordering is preserved while `VqWorkerCtrl::Barrier` can still be answered
+    /// without blocking on `ans_rx.recv()`; review 858 #5012).
+    struct PendingVqSlowCompletion {
+        head: u16,
+        resp_info: Option<(u64, u64)>,
+        ans_rx: Receiver<Result<(), Errno>>,
+    }
+
     let ps = page_size();
     let desc_len = usize::from(cfg.size) * 16;
     let avail_ring_len = usize::from(cfg.size) * 2;
@@ -15465,6 +15692,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
     let mut broken_err: Option<VqDetachError> = None;
     let mut pending_durable: std::collections::VecDeque<PendingVqCompletion> =
         std::collections::VecDeque::new();
+    let mut pending_slow: Option<PendingVqSlowCompletion> = None;
     let mut cached_vq_bell: Option<(usize, Arc<Bell>)> = None;
 
     let peer_io_err = |peer: &Peer, context: &str, err: std::io::Error| -> VqDetachError {
@@ -15674,15 +15902,154 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             }
         };
 
+    let poll_pending_slow =
+        |cfg: &mut CommitVqWorkerConfig,
+         broken_err: &mut Option<VqDetachError>,
+         dirty_resp_pages: &mut BTreeSet<u64>,
+         dirty_all: &mut bool,
+         last_resp_page: &mut Option<u64>,
+         pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>,
+         pending_slow: &mut Option<PendingVqSlowCompletion>|
+         -> Result<bool, VqDetachError> {
+            if let Some(err) = broken_err.as_ref() {
+                return Err(clone_vq_err(err));
+            }
+            let outcome = match pending_slow.as_ref() {
+                None => return Ok(false),
+                Some(slow) => match slow.ans_rx.try_recv() {
+                    Ok(res) => res,
+                    Err(TryRecvError::Disconnected) => {
+                        if cfg.peer.has_exited() {
+                            *pending_slow = None;
+                            *broken_err = Some(VqDetachError::PeerExited);
+                            cfg.vm_bell.ring();
+                            return Err(VqDetachError::PeerExited);
+                        }
+                        Err(Errno::EIO)
+                    }
+                    Err(TryRecvError::Empty) => return Ok(false),
+                },
+            };
+            if !pending_durable.is_empty() {
+                drain_ready_durable(
+                    cfg,
+                    broken_err,
+                    dirty_resp_pages,
+                    dirty_all,
+                    last_resp_page,
+                    pending_durable,
+                )?;
+            }
+            let done = pending_slow.take().expect("checked Some above");
+            let status = match outcome {
+                Ok(()) => 0u32,
+                Err(errno) => errno.raw().cast_unsigned(),
+            };
+            let res = write_vq_completion(
+                cfg,
+                dirty_resp_pages,
+                dirty_all,
+                last_resp_page,
+                done.head,
+                status,
+                done.resp_info,
+            )
+            .and_then(|()| {
+                signal_eventfd_nonblocking(cfg.call_fd.as_raw_fd()).map_err(|err| {
+                    VqDetachError::Broken(format!("signaling commit queue call_fd: {err}"))
+                })
+            });
+            if let Err(ref err) = res {
+                *broken_err = Some(clone_vq_err(err));
+                if !matches!(err, VqDetachError::PeerExited) {
+                    cfg.vq_broken.store(true, Ordering::Release);
+                }
+                cfg.vm_bell.ring();
+            }
+            res.map(|()| true)
+        };
+
+    let wait_pending_slow =
+        |cfg: &mut CommitVqWorkerConfig,
+         broken_err: &mut Option<VqDetachError>,
+         dirty_resp_pages: &mut BTreeSet<u64>,
+         dirty_all: &mut bool,
+         last_resp_page: &mut Option<u64>,
+         pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>,
+         pending_slow: &mut Option<PendingVqSlowCompletion>|
+         -> Result<(), VqDetachError> {
+            let deadline = Instant::now() + ANSWER;
+            while pending_slow.is_some() {
+                if cfg.stop_flag.load(Ordering::Acquire) {
+                    return Err(if cfg.peer.has_exited() {
+                        VqDetachError::PeerExited
+                    } else {
+                        VqDetachError::Broken(
+                            "commit queue stopped while waiting for slow commit".into(),
+                        )
+                    });
+                }
+                if poll_pending_slow(
+                    cfg,
+                    broken_err,
+                    dirty_resp_pages,
+                    dirty_all,
+                    last_resp_page,
+                    pending_durable,
+                    pending_slow,
+                )? {
+                    return Ok(());
+                }
+                if cfg.peer.has_exited() {
+                    *pending_slow = None;
+                    *broken_err = Some(VqDetachError::PeerExited);
+                    cfg.vm_bell.ring();
+                    return Err(VqDetachError::PeerExited);
+                }
+                if Instant::now() >= deadline {
+                    let err = "timed out waiting for slow VQ commit completion".to_owned();
+                    *broken_err = Some(VqDetachError::Broken(err.clone()));
+                    cfg.vq_broken.store(true, Ordering::Release);
+                    cfg.vm_bell.ring();
+                    return Err(VqDetachError::Broken(err));
+                }
+                let mut polls = [
+                    libc::pollfd {
+                        fd: cfg.slow_reply_bell.fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: cfg.ctrl_bell.fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: Polls owned live descriptors `slow_reply_bell` and `ctrl_bell`.
+                let _ = unsafe { libc::poll(polls.as_mut_ptr(), 2, 10) };
+                if polls[0].revents & libc::POLLIN != 0 {
+                    cfg.slow_reply_bell.answer();
+                }
+                if polls[1].revents & libc::POLLIN != 0 {
+                    cfg.ctrl_bell.answer();
+                }
+            }
+            Ok(())
+        };
+
     let mut drain_ring = |cfg: &mut CommitVqWorkerConfig,
                           broken_err: &mut Option<VqDetachError>,
                           dirty_resp_pages: &mut BTreeSet<u64>,
                           dirty_all: &mut bool,
                           last_resp_page: &mut Option<u64>,
-                          pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>|
+                          pending_durable: &mut std::collections::VecDeque<PendingVqCompletion>,
+                          pending_slow: &mut Option<PendingVqSlowCompletion>|
      -> Result<(), VqDetachError> {
         if let Some(err) = broken_err.as_ref() {
             return Err(clone_vq_err(err));
+        }
+        if pending_slow.is_some() {
+            return Ok(());
         }
         let mut inner = || -> Result<(), VqDetachError> {
             // Drain kick eventfd counter with kernel-atomic `RWF_NOWAIT` (never blocks even if a
@@ -15722,6 +16089,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             enum VqStep {
                 Immediate(Result<(), Errno>),
                 Defer { disk_id: u64, target_seq: u64, flush: Arc<FlushShared> },
+                Slow(Receiver<Result<(), Errno>>),
             }
 
             let mut completed_any = false;
@@ -15970,20 +16338,20 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         };
                                         if !still_valid {
                                             flush.recycle_buf(bytes);
+                                            cfg.slow_reply_bell.answer();
                                             let (ans_tx, ans_rx) = mpsc::sync_channel(1);
                                             let req = VqSlowCommit {
                                                 region_index: cfg.region_index,
                                                 expected_disk_id: Some(disk_id),
                                                 runs: std::mem::take(&mut raw_runs),
                                                 answer: ans_tx,
+                                                reply_bell: cfg.slow_reply_bell.clone(),
                                             };
                                             if cfg.vq_slow_tx.send(req).is_err() {
                                                 return VqStep::Immediate(Err(Errno::EIO));
                                             }
                                             cfg.vm_bell.ring();
-                                            return VqStep::Immediate(
-                                                ans_rx.recv().unwrap_or(Err(Errno::EIO)),
-                                            );
+                                            return VqStep::Slow(ans_rx);
                                         }
                                         match flush.try_enqueue_bounded(
                                             QueuedCommit {
@@ -16034,20 +16402,20 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             }
                                             Ok(TryEnqueue::QueueFull(commit)) => {
                                                 flush.recycle_buf(commit.bytes);
+                                                cfg.slow_reply_bell.answer();
                                                 let (ans_tx, ans_rx) = mpsc::sync_channel(1);
                                                 let req = VqSlowCommit {
                                                     region_index: cfg.region_index,
                                                     expected_disk_id: Some(disk_id),
                                                     runs: std::mem::take(&mut raw_runs),
                                                     answer: ans_tx,
+                                                    reply_bell: cfg.slow_reply_bell.clone(),
                                                 };
                                                 if cfg.vq_slow_tx.send(req).is_err() {
                                                     return VqStep::Immediate(Err(Errno::EIO));
                                                 }
                                                 cfg.vm_bell.ring();
-                                                VqStep::Immediate(
-                                                    ans_rx.recv().unwrap_or(Err(Errno::EIO)),
-                                                )
+                                                VqStep::Slow(ans_rx)
                                             }
                                             Err(err) => {
                                                 log::error!(
@@ -16058,18 +16426,20 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         }
                                     }
                                     Plan::Slow { expected_disk_id } => {
+                                        cfg.slow_reply_bell.answer();
                                         let (ans_tx, ans_rx) = mpsc::sync_channel(1);
                                         let req = VqSlowCommit {
                                             region_index: cfg.region_index,
                                             expected_disk_id,
                                             runs: std::mem::take(&mut raw_runs),
                                             answer: ans_tx,
+                                            reply_bell: cfg.slow_reply_bell.clone(),
                                         };
                                         if cfg.vq_slow_tx.send(req).is_err() {
                                             return VqStep::Immediate(Err(Errno::EIO));
                                         }
                                         cfg.vm_bell.ring();
-                                        VqStep::Immediate(ans_rx.recv().unwrap_or(Err(Errno::EIO)))
+                                        VqStep::Slow(ans_rx)
                                     }
                                 }
                             })();
@@ -16108,6 +16478,10 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             flush,
                         });
                     }
+                    VqStep::Slow(ans_rx) => {
+                        *pending_slow = Some(PendingVqSlowCompletion { head, resp_info, ans_rx });
+                        break;
+                    }
                 }
             }
 
@@ -16133,8 +16507,10 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         res
     };
 
+    let mut need_drain_ring = false;
     loop {
-        // Complete any durable Fast WAL flushes that finished before checking control commands.
+        // Complete any durable Fast WAL flushes and answered slow-path commits before checking
+        // control commands.
         if broken_err.is_none() && !pending_durable.is_empty() {
             let _ = drain_ready_durable(
                 &mut cfg,
@@ -16145,8 +16521,27 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 &mut pending_durable,
             );
         }
+        if broken_err.is_none() && pending_slow.is_some() {
+            match poll_pending_slow(
+                &mut cfg,
+                &mut broken_err,
+                &mut dirty_resp_pages,
+                &mut dirty_all,
+                &mut last_resp_page,
+                &mut pending_durable,
+                &mut pending_slow,
+            ) {
+                Ok(true) => need_drain_ring = true,
+                Ok(false) => {}
+                Err(VqDetachError::Broken(err)) => {
+                    log::error!("cladefsd: commit virtqueue slow completion error: {err}");
+                }
+                Err(VqDetachError::PeerExited) => {}
+            }
+        }
 
-        // Process any pending control commands first.
+        // Process any pending control commands first. `Barrier` never waits on `pending_slow`
+        // (review 858 #5012), while `Sync`/`Detach` drain `pending_slow` and the full avail ring.
         let mut stop = false;
         while let Ok(ctrl) = cfg.ctrl_rx.try_recv() {
             match ctrl {
@@ -16176,15 +16571,31 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Sync { reply } => {
-                    let res = drain_ring(
-                        &mut cfg,
-                        &mut broken_err,
-                        &mut dirty_resp_pages,
-                        &mut dirty_all,
-                        &mut last_resp_page,
-                        &mut pending_durable,
-                    )
-                    .and_then(|()| {
+                    need_drain_ring = false;
+                    let res = (|| -> Result<(), VqDetachError> {
+                        loop {
+                            wait_pending_slow(
+                                &mut cfg,
+                                &mut broken_err,
+                                &mut dirty_resp_pages,
+                                &mut dirty_all,
+                                &mut last_resp_page,
+                                &mut pending_durable,
+                                &mut pending_slow,
+                            )?;
+                            drain_ring(
+                                &mut cfg,
+                                &mut broken_err,
+                                &mut dirty_resp_pages,
+                                &mut dirty_all,
+                                &mut last_resp_page,
+                                &mut pending_durable,
+                                &mut pending_slow,
+                            )?;
+                            if pending_slow.is_none() {
+                                break;
+                            }
+                        }
                         wait_all_durable(
                             &mut cfg,
                             &mut broken_err,
@@ -16194,7 +16605,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             &mut pending_durable,
                             &mut cached_vq_bell,
                         )
-                    })
+                    })()
                     .map(|()| {
                         let dirty: Vec<u64> = dirty_resp_pages.iter().copied().collect();
                         let all = dirty_all;
@@ -16208,20 +16619,36 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Detach { reply } => {
+                    need_drain_ring = false;
                     let res = if matches!(broken_err, Some(VqDetachError::PeerExited))
                         || cfg.peer.has_exited()
                     {
                         Err(VqDetachError::PeerExited)
                     } else {
-                        drain_ring(
-                            &mut cfg,
-                            &mut broken_err,
-                            &mut dirty_resp_pages,
-                            &mut dirty_all,
-                            &mut last_resp_page,
-                            &mut pending_durable,
-                        )
-                        .and_then(|()| {
+                        (|| -> Result<(), VqDetachError> {
+                            loop {
+                                wait_pending_slow(
+                                    &mut cfg,
+                                    &mut broken_err,
+                                    &mut dirty_resp_pages,
+                                    &mut dirty_all,
+                                    &mut last_resp_page,
+                                    &mut pending_durable,
+                                    &mut pending_slow,
+                                )?;
+                                drain_ring(
+                                    &mut cfg,
+                                    &mut broken_err,
+                                    &mut dirty_resp_pages,
+                                    &mut dirty_all,
+                                    &mut last_resp_page,
+                                    &mut pending_durable,
+                                    &mut pending_slow,
+                                )?;
+                                if pending_slow.is_none() {
+                                    break;
+                                }
+                            }
                             wait_all_durable(
                                 &mut cfg,
                                 &mut broken_err,
@@ -16231,7 +16658,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                 &mut pending_durable,
                                 &mut cached_vq_bell,
                             )
-                        })
+                        })()
                         .map(|()| {
                             let dirty: Vec<u64> = dirty_resp_pages.iter().copied().collect();
                             let all = dirty_all;
@@ -16254,6 +16681,21 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
         if stop || cfg.stop_flag.load(Ordering::Acquire) {
             break;
+        }
+        if need_drain_ring && broken_err.is_none() && pending_slow.is_none() {
+            need_drain_ring = false;
+            if let Err(VqDetachError::Broken(err)) = drain_ring(
+                &mut cfg,
+                &mut broken_err,
+                &mut dirty_resp_pages,
+                &mut dirty_all,
+                &mut last_resp_page,
+                &mut pending_durable,
+                &mut pending_slow,
+            ) {
+                log::error!("cladefsd: commit virtqueue error: {err}");
+            }
+            continue;
         }
 
         let flush_bell = if broken_err.is_none()
@@ -16288,25 +16730,38 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             None
         };
         let mut polls = [
-            libc::pollfd { fd: cfg.kick_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: if broken_err.is_none() && pending_slow.is_none() {
+                    cfg.kick_fd.as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
             libc::pollfd { fd: cfg.ctrl_bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd {
-                fd: flush_bell.as_ref().map_or(-1, |b| b.fd().as_raw_fd()),
+                fd: if broken_err.is_none() {
+                    flush_bell.as_ref().map_or(-1, |b| b.fd().as_raw_fd())
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if broken_err.is_none() && pending_slow.is_some() {
+                    cfg.slow_reply_bell.fd().as_raw_fd()
+                } else {
+                    -1
+                },
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        // Once broken, only poll `ctrl_bell` so we wait cleanly for `Sync`/`Detach`/`Stop`
-        // without spinning on `kick_fd`.
-        let (ptr, nfds) = if broken_err.is_some() {
-            (polls[1..2].as_mut_ptr(), 1)
-        } else if flush_bell.is_some() {
-            (polls.as_mut_ptr(), 3)
-        } else {
-            (polls.as_mut_ptr(), 2)
-        };
-        // SAFETY: Polls owned live descriptors `kick_fd`, `ctrl_bell`, and optional `flush.bell`.
-        let rc = unsafe { libc::poll(ptr, nfds, 100) };
+        // SAFETY: Polls owned live descriptors (`kick_fd`, `ctrl_bell`, optional `flush.bell`,
+        // optional `slow_reply_bell`; negative fds are ignored by POSIX `poll`).
+        let rc = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 100) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -16321,32 +16776,20 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
             cfg.ctrl_bell.answer();
         }
         if let Some(ref bell) = flush_bell
+            && polls[2].fd >= 0
             && (polls[2].revents & libc::POLLIN) != 0
         {
             bell.answer();
-            if let Err(VqDetachError::Broken(err)) = drain_ready_durable(
-                &mut cfg,
-                &mut broken_err,
-                &mut dirty_resp_pages,
-                &mut dirty_all,
-                &mut last_resp_page,
-                &mut pending_durable,
-            ) {
-                log::error!("cladefsd: commit virtqueue durable completion error: {err}");
-            }
+        }
+        if polls[3].fd >= 0 && (polls[3].revents & libc::POLLIN) != 0 {
+            cfg.slow_reply_bell.answer();
         }
         if broken_err.is_none()
+            && pending_slow.is_none()
+            && polls[0].fd >= 0
             && (polls[0].revents & libc::POLLIN) != 0
-            && let Err(VqDetachError::Broken(err)) = drain_ring(
-                &mut cfg,
-                &mut broken_err,
-                &mut dirty_resp_pages,
-                &mut dirty_all,
-                &mut last_resp_page,
-                &mut pending_durable,
-            )
         {
-            log::error!("cladefsd: commit virtqueue error: {err}");
+            need_drain_ring = true;
         }
     }
 }
@@ -16744,6 +17187,143 @@ pub(super) mod test_hooks {
         if let Some((entered_tx, release_rx)) = gate {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
+        }
+    }
+
+    static RECLAIM_OP_PARKED_HOOKS: LazyLock<Mutex<HashMap<u64, std::sync::mpsc::Sender<()>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearReclaimOpParkedHook(u64);
+    impl Drop for ClearReclaimOpParkedHook {
+        fn drop(&mut self) {
+            RECLAIM_OP_PARKED_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    /// Notifies the returned receiver every time `Vm` parks a conflicting op in
+    /// `deferred_reclaim_ops` for `window_base` while the guard stays alive (review 858 #5017).
+    pub(in crate::memory_backend) fn on_reclaim_op_parked(
+        window_base: u64,
+    ) -> (std::sync::mpsc::Receiver<()>, ClearReclaimOpParkedHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        RECLAIM_OP_PARKED_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).insert(window_base, tx);
+        (rx, ClearReclaimOpParkedHook(window_base))
+    }
+
+    pub(super) fn notify_reclaim_op_parked(window_base: u64) {
+        if let Some(tx) =
+            RECLAIM_OP_PARKED_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).get(&window_base)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    static DISK_STAGE_DONE_HOOKS: LazyLock<Mutex<HashMap<usize, std::sync::mpsc::Sender<()>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearDiskStageDoneHook(usize);
+    impl Drop for ClearDiskStageDoneHook {
+        fn drop(&mut self) {
+            DISK_STAGE_DONE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    /// Notifies the returned receiver once `FlushDriver` has recorded a staged `flush: false`
+    /// batch into `FlushState::unflushed_group` for `cell_key` (review 858 #5016).
+    pub(in crate::memory_backend) fn on_disk_unflushed_group_staged(
+        cell_key: usize,
+    ) -> (std::sync::mpsc::Receiver<()>, ClearDiskStageDoneHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        DISK_STAGE_DONE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).insert(cell_key, tx);
+        (rx, ClearDiskStageDoneHook(cell_key))
+    }
+
+    pub(super) fn notify_disk_unflushed_group_staged(cell_key: usize) {
+        if let Some(tx) =
+            DISK_STAGE_DONE_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&cell_key)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    type DiskCopySnapshotGate = (u64, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    static DISK_COPY_SNAPSHOT_GATES: LazyLock<Mutex<HashMap<u64, DiskCopySnapshotGate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearDiskCopySnapshotGate(u64);
+    impl Drop for ClearDiskCopySnapshotGate {
+        fn drop(&mut self) {
+            DISK_COPY_SNAPSHOT_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    /// Blocks `read_runs_snapshot` for `window_base` when `runs` contains `target_offset` until
+    /// the release sender fires, letting tests evict a page AFTER `pagemap::private_runs` selected
+    /// it and BEFORE `process_vm_readv` reads it (review 858 #5016).
+    pub(in crate::memory_backend) fn on_disk_copy_snapshot(
+        window_base: u64,
+        target_offset: u64,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>, ClearDiskCopySnapshotGate)
+    {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        DISK_COPY_SNAPSHOT_GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(window_base, (target_offset, entered_tx, release_rx));
+        (entered_rx, release_tx, ClearDiskCopySnapshotGate(window_base))
+    }
+
+    pub(super) fn wait_disk_copy_snapshot_gate(window_base: u64, runs: &[std::ops::Range<u64>]) {
+        let gate = {
+            let mut map = DISK_COPY_SNAPSHOT_GATES.lock().unwrap_or_else(|e| e.into_inner());
+            let matches = map.get(&window_base).is_some_and(|(target, _, _)| {
+                runs.iter().any(|r| r.start <= *target && *target < r.end)
+            });
+            if matches { map.remove(&window_base) } else { None }
+        };
+        if let Some((_, entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }
+    }
+
+    static BACKING_PAGE_SYNC_HOOKS: LazyLock<
+        Mutex<HashMap<(u64, u64), std::sync::mpsc::Sender<bool>>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearBackingPageSyncHook(u64, u64);
+    impl Drop for ClearBackingPageSyncHook {
+        fn drop(&mut self) {
+            BACKING_PAGE_SYNC_HOOKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(self.0, self.1));
+        }
+    }
+
+    /// Notifies the returned receiver when `install_backing_page_sync` runs for
+    /// `(window_base, target_offset)`, reporting whether the disk currently has a staged
+    /// `unflushed_group` prefix with no queued/in-flight commits (review 858 #5016).
+    pub(in crate::memory_backend) fn on_backing_page_sync(
+        window_base: u64,
+        target_offset: u64,
+    ) -> (std::sync::mpsc::Receiver<bool>, ClearBackingPageSyncHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        BACKING_PAGE_SYNC_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((window_base, target_offset), tx);
+        (rx, ClearBackingPageSyncHook(window_base, target_offset))
+    }
+
+    pub(super) fn notify_backing_page_sync(window_base: u64, offset: u64, has_staged: bool) {
+        if let Some(tx) = BACKING_PAGE_SYNC_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(window_base, offset))
+        {
+            let _ = tx.send(has_staged);
         }
     }
 
@@ -18979,22 +19559,77 @@ mod commit_worker_tests {
         assert_eq!(worker.pending_discards(7).as_deref(), Some([0..ps].as_slice()));
         let _ = d8_release_tx.send(());
         worker.drain_blocking();
-        assert!(
-            seen_batches
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|&(d, len, flushes, aborts)| d == 7 && len == 1 && flushes && !aborts),
-            "earlier complete commit on disk 7 was dropped by abort_partial_commit: {:?}",
-            seen_batches.lock().unwrap()
-        );
-        assert!(
-            !seen_batches.lock().unwrap().iter().any(|&(d, _, flushes, _)| d == 7 && !flushes),
-            "partial chunk on disk 7 must not have been written: {:?}",
-            seen_batches.lock().unwrap()
-        );
+        {
+            let batches = seen_batches.lock().unwrap().clone();
+            assert!(
+                batches
+                    .iter()
+                    .any(|&(d, len, flushes, aborts)| d == 7 && len == 1 && flushes && !aborts),
+                "earlier complete commit on disk 7 was dropped by abort_partial_commit: \
+                 {batches:?}"
+            );
+            assert!(
+                !batches.iter().any(|&(d, _, flushes, _)| d == 7 && !flushes),
+                "partial chunk on disk 7 must not have been written: {batches:?}"
+            );
+        }
         assert!(worker.pending_discards(7).is_none());
+
+        // Review 858 #5018 & #5014: stage multiple monotonically increasing fragmented `flush:
+        // false` chunks on disk 9 (coalescing in linear time under the flush lock and reporting
+        // exact merged `pending_ranges`), then drop `CommitWorker` while `queue` is empty and
+        // confirm shutdown still runs `abort_staged: true` rollbacks for every remaining staged
+        // prefix (both disk 8 and disk 9).
+        assert!(
+            worker
+                .enqueue(QueuedCommit {
+                    disk_id: 9,
+                    blocks: (),
+                    discards: Vec::new(),
+                    slices: vec![(0, ps_usize), (2 * ps, ps_usize)],
+                    bytes: vec![0x91; 2 * ps_usize],
+                    flush: false,
+                    abort_staged: false,
+                })
+                .unwrap()
+        );
+        assert!(
+            worker
+                .enqueue(QueuedCommit {
+                    disk_id: 9,
+                    blocks: (),
+                    discards: Vec::new(),
+                    slices: vec![(3 * ps, ps_usize), (5 * ps, ps_usize)],
+                    bytes: vec![0x92; 2 * ps_usize],
+                    flush: false,
+                    abort_staged: false,
+                })
+                .unwrap()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut disk9_staged = false;
+        while Instant::now() < deadline {
+            let s = shared.state.lock().unwrap();
+            if s.in_flight.is_none() && s.queue.is_empty() && s.unflushed_group.contains_key(&9) {
+                disk9_staged = true;
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(disk9_staged, "timed out waiting for disk 9 fragmented prefix to stage");
+        assert_eq!(
+            worker.pending_ranges(9),
+            vec![0..ps, 2 * ps..4 * ps, 5 * ps..6 * ps],
+            "fragmented staged chunks must report exact merged pending_ranges (#5018)"
+        );
         drop(worker);
+        let batches = seen_batches.lock().unwrap().clone();
+        assert!(
+            batches.contains(&(9, 1, false, true)) && batches.contains(&(8, 1, false, true)),
+            "CommitWorker::drop with empty queue must still run abort_staged on every staged \
+             prefix (#5014): {batches:?}"
+        );
 
         // (d) `flush_queued_batch` on a real `BlockDevice`: `flush: false` stages via
         //     `BlockDevice::stage()` (clearing dirty RAM into extents without committing a root),
