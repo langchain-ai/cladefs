@@ -3552,6 +3552,57 @@ mod tests {
             });
         }
 
+        /// Review 908: a trusted read lists the cell's epochs beside its first GET of the record,
+        /// which may answer after. A cell of 38 converted by a take, its taker's first state landing
+        /// after that listing, then a take after it claiming the record (its legacy let go, the
+        /// state counted) before the GET, leaves the epochs listed holding none and the record's
+        /// epoch no state: the epochs are listed again and the converting epoch's state found, a
+        /// take mid-way, never a trusted head naming no version (which the collector, abandoning a
+        /// fork of one, takes for dropped).
+        #[test]
+        fn converted_cells_states_landing_before_the_records_read_are_found() {
+            futures::executor::block_on(async {
+                let backend = Arc::new(InMemory::new());
+                let before = at(&backend, 5);
+                lifecycle::create(&*before, CELL, 0).await.unwrap();
+                let old = Writer::open(before.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&old, 1, 0xa).await;
+                old.acknowledge().await.unwrap();
+
+                let after = at(&backend, 6);
+                claim(&after, 11).await;
+                let converted = record(&after).await;
+                assert_eq!((converted.epoch, converted.paths_from, converted.opened), (2, 2, None));
+                let head = head::get(&*after, CELL).await.unwrap().unwrap();
+                assert_eq!(ids(&head), [0xa], "the legacy names the version");
+                let (landing, once) = (after.clone(), AtomicBool::new(false));
+                fail::cfg_callback("states::record_get", move || {
+                    if once.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let (bucket, head) = (landing.clone(), head.clone());
+                    std::thread::spawn(move || {
+                        futures::executor::block_on(async {
+                            let first = EpochState::of(&head, 2, 0);
+                            crate::states::create(&*bucket, CELL, &first).await.unwrap();
+                            claim(&bucket, 12).await;
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                })
+                .unwrap();
+                let read = states::trusted(&*after, CELL).await;
+                fail::remove("states::record_get");
+                let taken = record(&after).await;
+                assert_eq!((taken.epoch, taken.legacy, taken.opened), (3, None, None));
+                let head = read.unwrap().unwrap();
+                assert_eq!(head.state.map(|(epoch, _)| epoch), Some(2), "{head:?}");
+                assert!(!head.trusted(), "its taker's first state yet to land");
+                assert_eq!(ids(&head), [0xa]);
+            });
+        }
+
         /// Review 728: recovery on from a view keeps what it read only while the take's head keys
         /// it alike; an epoch moved since to its own path (doc-33, Keys: the record's line
         /// lowered) is read anew where it now is, never by the flat keys it left.

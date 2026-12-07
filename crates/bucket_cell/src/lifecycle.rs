@@ -558,7 +558,7 @@ mod full_ops {
         /// (at `origin.at`) directly instead of re-running recovery.
         State(&'a Arc<State>),
         /// The caller already observed or created `layout::checkpoint(origin.parent, origin.at,
-        /// origin.epoch)` in the bucket; once `head::get(parent)` confirms the version is still
+        /// origin.epoch)` in the bucket; once a trusted read of the parent confirms the version is still
         /// live at `(origin.at, origin.epoch)`, the collector retains that checkpoint, so no extra
         /// checkpoint probe is needed.
         Confirmed,
@@ -597,7 +597,10 @@ mod full_ops {
         let cell = origin.parent;
         let crosses = layout::crosses(cell, child.tenant);
         let mut parent_head = None;
-        let refused = match head::get(bucket, cell).await {
+        // cladefs: a trusted read (doc-33, Trusting a state), as `finish_fork`'s: a late state of
+        // a writer taken over, never counted, names a version or a share the cell's history may
+        // not hold (review 908).
+        let refused = match crate::states::trusted_waiting(bucket, cell).await {
             Err(error) => Some(error),
             // cladefs: a shredded cell's versions can never be forked into new cells, ephemeral or
             // bucket-backed, even on a host not yet told of the shred (board 14739).

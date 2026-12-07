@@ -126,6 +126,18 @@ enum Placed {
 /// its first path) is listed again, oldest first, the newest found kept, no listing of the epochs
 /// between; then the record read again, by a GET: unchanged, no state past it was written, and
 /// what the listings found is the newest; changed, [`Placed::Taken`].
+///
+/// The epochs listed beside a trusted read's first GET of the record may be listed before it
+/// ([`epochs_beside`]), missing the epoch of a state the record's claim counted, its epoch's first
+/// object landing after that listing. Elsewhere a state found older, or none, beside an epoch
+/// opened (a take mid-way) is untrusted; but a record converting a cell of 38 names no epoch it
+/// opened, and once a take after the conversion counted a state of 39 it keeps no legacy either.
+/// Then a head of none such would read as trusted, naming no version (review 908). So where none
+/// is found, the record's epoch was listed holding none and the record names no epoch opened nor
+/// any legacy, that epoch counts as one showing none: the epochs from the record's first path
+/// through its own are listed again. A record naming either reads as a take mid-way, or as a cell
+/// its first claim opened with nothing to miss, and lists nothing more (review 911): a cell opened
+/// and idle costs a pass no request more.
 async fn place_among(
     bucket: &impl Bucket,
     cell: CellId,
@@ -141,8 +153,11 @@ async fn place_among(
     {
         epochs.insert(at, *epoch);
     }
+    // A record naming nothing opened: what a missed epoch would hold, none would.
+    let unnamed =
+        matches!(listed, Some((_, None))) && record.opened.is_none() && record.legacy.is_none();
     let (mut found, skipped) = place_down(bucket, cell, &epochs, &mut listed).await?;
-    if !skipped {
+    if !skipped && (found.is_some() || !unnamed) {
         return Ok(Placed::At(found));
     }
     // A deleted cell's record names no epoch: its last is the newest with a path.
@@ -335,6 +350,8 @@ enum First {
 /// `cell`'s head object read for a trusted read ([`trusted`]), and, a record of 39, the states of
 /// its epoch listed as soon as it is read ([`record_states`]).
 async fn read_first(bucket: &impl Bucket, cell: CellId) -> Result<First, Error> {
+    // Over a bucket of memory, the epochs listed beside it already ([`epochs_beside`]).
+    failpoint!("states::record_get");
     let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
         return Ok(First::None);
     };
@@ -358,7 +375,10 @@ async fn read_first(bucket: &impl Bucket, cell: CellId) -> Result<First, Error> 
 /// below E is a writer's that E's claim took over before the record was read, landing whenever its
 /// PUT lands, so that one landing between the listing and the record's read is one landing after
 /// any listing. The epochs' listing is what finds a state past E (a take landed, or corruption,
-/// board 16361) and, E holding none, the newest of an epoch below it (a take mid-way).
+/// board 16361) and, E holding none, the newest of an epoch below it (a take mid-way). But the
+/// state E's claim counted may be its epoch's first object, landed after the listing and before
+/// the record's read: [`place_among`] lists the epochs again where that one alone would name what
+/// the cell holds (review 908).
 async fn epochs_beside(
     bucket: &impl Bucket,
     cell: CellId,
