@@ -52,6 +52,13 @@ bool_flag(
     build_setting_default = False,
 )
 
+# Opt-in in-process V8 engine for v8_wasm / unkernel_host (--config=v8); off by default so normal
+# builds and benchmarks don't compile V8's ~4,000 C++ files.
+bool_flag(
+    name = "v8",
+    build_setting_default = False,
+)
+
 config_setting(
     name = "madsim_enabled",
     flag_values = {":madsim": "true"},
@@ -96,6 +103,18 @@ config_setting(
         "//tools/platforms:gnu",
     ],
     flag_values = {":madsim": "false"},
+)
+
+config_setting(
+    name = "linux_gnu_native_v8",
+    constraint_values = [
+        "@platforms//os:linux",
+        "//tools/platforms:gnu",
+    ],
+    flag_values = {
+        ":madsim": "false",
+        ":v8": "true",
+    },
 )
 
 config_setting(
