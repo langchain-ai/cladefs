@@ -4330,6 +4330,9 @@ impl Cas {
                     let mut held_final: Option<(u64, Vec<u8>)> = None;
                     let mut ok = true;
                     while pos < digest.size {
+                        if tx.is_closed() {
+                            return;
+                        }
                         let take = (digest.size - pos).min(format::STREAM_CHUNK as u64) as usize;
                         let Some(file_off) = local.stored.offset.checked_add(pos) else {
                             if sent_any {
@@ -5959,27 +5962,28 @@ impl Cas {
                                 checks.push(async move {
                                     let seen_gen =
                                         live_suffix_gen.unwrap_or_else(|| self.quarantine_gen());
-                                    match remote::read_at_gen(self, &digest, &remote, seen_gen)
+                                    match remote::verify_at_gen(self, &digest, &remote, seen_gen)
                                         .await
                                     {
-                                        Ok(remote::ReadAtGen::Found(outcome))
-                                            if outcome.confirmed
-                                                || (live_suffix_gen.is_some()
-                                                    && outcome.verified_direct) =>
+                                        Ok(remote::VerifyAtGen::Found {
+                                            confirmed,
+                                            verified_direct,
+                                        }) if confirmed
+                                            || (live_suffix_gen.is_some() && verified_direct) =>
                                         {
                                             Ok((digest, Some(remote), false))
                                         }
-                                        Ok(remote::ReadAtGen::Found(_))
+                                        Ok(remote::VerifyAtGen::Found { .. })
                                             if live_suffix_gen.is_some() =>
                                         {
                                             Ok((digest, None, true))
                                         }
-                                        Ok(remote::ReadAtGen::Superseded) => {
+                                        Ok(remote::VerifyAtGen::Superseded) => {
                                             Ok((digest, None, true))
                                         }
                                         Ok(
-                                            remote::ReadAtGen::Found(_)
-                                            | remote::ReadAtGen::Missing,
+                                            remote::VerifyAtGen::Found { .. }
+                                            | remote::VerifyAtGen::Missing,
                                         ) => Ok((digest, None, false)),
                                         Err(err) => Err(err),
                                     }

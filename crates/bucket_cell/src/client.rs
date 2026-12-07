@@ -260,6 +260,26 @@ tokio::task_local! {
     /// or response body read error) so internal `object_store` SDK retries (e.g. S3
     /// `bulk_delete_request` retrying a 504) never hide an ambiguous attempt (review 479 #3029).
     static TRACKED_DELETE_AMBIGUOUS: Arc<std::sync::atomic::AtomicBool>;
+
+    /// Last `x-ms-copy-status` response header seen on a bucket request inside
+    /// [`tracking_copy_status`] so Azure async `CopyBlob` callers wait for copy completion before
+    /// deleting the staging blob or acknowledging durability (review 865 #5072).
+    static TRACKED_COPY_STATUS: Arc<std::sync::Mutex<Option<String>>>;
+}
+
+/// cladefs: runs `fut` while capturing the latest `x-ms-copy-status` response header observed on
+/// successful bucket requests through [`Connector`] (review 865 #5072).
+pub(crate) async fn tracking_copy_status<T>(
+    status: Arc<std::sync::Mutex<Option<String>>>,
+    fut: impl Future<Output = T>,
+) -> T {
+    TRACKED_COPY_STATUS.scope(status, fut).await
+}
+
+fn note_tracked_copy_status(value: &str) {
+    let _ = TRACKED_COPY_STATUS.try_with(|slot| {
+        *slot.lock().unwrap() = Some(value.to_ascii_lowercase());
+    });
 }
 
 /// cladefs: runs `fut` while marking `ambiguous` if any HTTP request to the bucket through
@@ -728,6 +748,13 @@ impl object_store::client::HttpService for Watched {
         // As it arrived, headers read: a failure's response is dated as well as any.
         if let Some(date) = response.headers().get(reqwest::header::DATE).filter(|_| dated) {
             self.clock.heard(date.as_bytes(), std::time::Instant::now());
+        }
+        if dated
+            && response.status().is_success()
+            && let Some(copy_status) =
+                response.headers().get("x-ms-copy-status").and_then(|v| v.to_str().ok())
+        {
+            note_tracked_copy_status(copy_status);
         }
         // Outside a tracked DELETE's scope: none to mark.
         let tracked_ambiguous =

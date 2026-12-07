@@ -1204,15 +1204,18 @@ impl Store {
         })
     }
 
-    /// Copies verified entries from `old` into a fresh standalone `Kind::Own` pack on disk in
+    /// Copies and verifies entries from `old` into a fresh standalone `Kind::Own` pack on disk in
     /// bounded `STREAM_CHUNK` slices without buffering the full pack in memory (used when a large
-    /// pack hits `Put::Taken` or `force_repack`; board 15908).
+    /// pack hits `Put::Taken` or `force_repack`; board 15908). Validates every entry's CRC32C and
+    /// SHA-256 (or full unpack for compressed entries) during the copy so transient read corruption
+    /// aborts replacement while `old` is still intact (review 865 #5080).
     pub(crate) fn repack_streaming(
         &self,
         old: &Pack,
         entries: &[(Sha, Stored)],
         admitted: u64,
     ) -> io::Result<Arc<Pack>> {
+        use sha2::Digest as _;
         let src = old.open(false)?;
         let (pack, file) = self.make(Kind::Own)?;
         let written = (|| {
@@ -1230,17 +1233,69 @@ impl Store {
                 );
                 direct::write_at(&file, &mut tail, &header, out_at)?;
                 let data_start = out_at.saturating_add(format::HEADER);
-                let mut pos = 0u64;
-                while pos < stored.len {
-                    let take = (stored.len - pos).min(format::STREAM_CHUNK as u64) as usize;
-                    direct::read_at(&src, &mut buf[..take], stored.offset.saturating_add(pos))?;
-                    direct::write_at(
-                        &file,
-                        &mut tail,
-                        &buf[..take],
-                        data_start.saturating_add(pos),
-                    )?;
-                    pos = pos.saturating_add(take as u64);
+                match stored.encoding {
+                    format::Encoding::Raw => {
+                        if stored.len != stored.raw_len {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("repack {}: raw length mismatch", format::hex(&sha)),
+                            ));
+                        }
+                        let mut crc = extent_frame::Crc::new();
+                        let mut hasher = sha2::Sha256::new();
+                        let mut pos = 0u64;
+                        while pos < stored.len {
+                            let take = (stored.len - pos).min(format::STREAM_CHUNK as u64) as usize;
+                            direct::read_at(
+                                &src,
+                                &mut buf[..take],
+                                stored.offset.saturating_add(pos),
+                            )?;
+                            crc.update(&buf[..take]);
+                            hasher.update(&buf[..take]);
+                            direct::write_at(
+                                &file,
+                                &mut tail,
+                                &buf[..take],
+                                data_start.saturating_add(pos),
+                            )?;
+                            pos = pos.saturating_add(take as u64);
+                        }
+                        let actual_crc = crc.finish();
+                        let actual_sha: Sha = hasher.finalize().into();
+                        if actual_crc != stored.crc || actual_sha != sha {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "repack {}: corrupt bytes read from source pack",
+                                    format::hex(&sha)
+                                ),
+                            ));
+                        }
+                    }
+                    format::Encoding::Zstd => {
+                        if stored.len > format::MAX_UNARY_BLOB
+                            || stored.raw_len > format::MAX_UNARY_BLOB
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "repack {}: compressed entry exceeds unary cap",
+                                    format::hex(&sha)
+                                ),
+                            ));
+                        }
+                        let len = usize::try_from(stored.len).map_err(io::Error::other)?;
+                        let mut raw = vec![0u8; len];
+                        direct::read_at(&src, &mut raw, stored.offset)?;
+                        stored.unpack(&sha, &raw).map_err(|err| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("repack {}: {err}", format::hex(&sha)),
+                            )
+                        })?;
+                        direct::write_at(&file, &mut tail, &raw, data_start)?;
+                    }
                 }
                 out_entries.push((sha, Stored { offset: data_start, ..stored }));
                 out_at = data_start.saturating_add(stored.len);
@@ -1252,12 +1307,33 @@ impl Store {
         })();
         if let Err(err) = written {
             drop(file);
-            self.drop_pack(&pack);
+            self.drop_uncommitted_pack(&pack);
             return Err(err);
         }
         pack.durable.store(true, Ordering::Release);
         bucket_cell::buggify::probe("cas_pack_large_blob");
         Ok(pack)
+    }
+
+    /// Removes an uncommitted pack (e.g. an aborted [`StreamingPack`] or failed repack) through
+    /// [`Store::remove`] so a failed `unlink` keeps the pack counted in `packs.bytes` and
+    /// `packs.evictable_bytes` and queued on `packs.evictable` for retry rather than leaking
+    /// untracked disk space (review 865 #5084).
+    pub(crate) fn drop_uncommitted_pack(&self, pack: &Arc<Pack>) {
+        {
+            let mut packs = self.packs.lock().unwrap();
+            if packs.by_id.remove(&pack.id).is_none() {
+                return;
+            }
+            pack.durable.store(false, Ordering::Release);
+            if pack.kind == Kind::Cache {
+                let pinned = pack.admitted.swap(0, Ordering::Relaxed);
+                packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
+            }
+            packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
+            packs.sync_disk(&self.disk);
+        }
+        self.remove(vec![Arc::clone(pack)]);
     }
 
     /// Forgets `pack`, which failed as it was made or holds nothing, and removes its file.
@@ -2380,7 +2456,7 @@ impl StreamingPack {
         if !self.finished {
             self.finished = true;
             self.file.take();
-            self.store.drop_pack(&self.pack);
+            self.store.drop_uncommitted_pack(&self.pack);
             self.reservation.take();
         }
     }
@@ -2466,7 +2542,7 @@ impl Drop for StreamingPack {
             #[cfg(madsim)]
             {
                 host_fs::may_block(move || {
-                    store.drop_pack(&pack);
+                    store.drop_uncommitted_pack(&pack);
                     drop(reservation);
                 });
             }
@@ -2475,13 +2551,13 @@ impl Drop for StreamingPack {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn_blocking(move || {
                         host_fs::may_block(move || {
-                            store.drop_pack(&pack);
+                            store.drop_uncommitted_pack(&pack);
                             drop(reservation);
                         });
                     });
                 } else {
                     host_fs::may_block(move || {
-                        store.drop_pack(&pack);
+                        store.drop_uncommitted_pack(&pack);
                         drop(reservation);
                     });
                 }

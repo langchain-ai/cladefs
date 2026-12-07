@@ -612,10 +612,13 @@ pub(crate) enum PeerStreamOutcome {
 }
 
 /// Streams a single blob (or byte range `[req_offset .. req_offset + req_len]`) from peer
+/// Streams `req_len` bytes starting at `req_offset` of `digest` from the peer holding it at
 /// `address` directly into `tx` in `<= STREAM_CHUNK` pieces without buffering the blob whole in
-/// memory (board 15908, hotbed question 710). When reading the full blob (`req_offset == 0 &&
-/// req_len == digest.size`), verifies incremental SHA-256 and holds back the final chunk until
-/// verification succeeds.
+/// memory (board 15908, hotbed question 710). Always requests the full blob (`offset: 0, limit: 0`)
+/// so the peer streams chunks immediately (avoiding inter-frame timeouts while scanning slow disks;
+/// review 865 #5088), independently verifies full-blob SHA-256 on the receiver even for ranged and
+/// EOF reads (#5076), holds back the final requested chunk (or empty EOF chunk) until SHA-256
+/// succeeds, and stops immediately if the local caller cancels (#5085).
 pub(crate) async fn read_blob_stream(
     cas: &Cas,
     address: &str,
@@ -627,21 +630,32 @@ pub(crate) async fn read_blob_stream(
 ) -> Result<PeerStreamOutcome, CallError> {
     use sha2::Digest as _;
     ensure_member(cas, address, peer_gen)?;
-    let full_verify = req_offset == 0 && req_len == digest.size;
+    if tx.is_closed() {
+        return Ok(PeerStreamOutcome::Cancelled);
+    }
     let request = proto::CasReadRequest {
         asker: Some(cas.mesh.asker()?),
         digests: vec![digest.sha.to_vec()],
-        offset: req_offset,
-        limit: if full_verify { 0 } else { req_len },
+        offset: 0,
+        limit: 0,
     };
     let mut stream = cas.mesh.read(address, peer_gen, request).await?;
-    let mut hasher = full_verify.then(sha2::Sha256::new);
-    let mut expected_off = req_offset;
-    let end_off = req_offset.saturating_add(req_len);
+    let mut hasher = sha2::Sha256::new();
+    let mut expected_off = 0u64;
+    let req_end = req_offset.saturating_add(req_len);
+    let mut held_final: Option<(u64, Vec<u8>)> = None;
     let mut saw_any = false;
     let mut sent_any = false;
     let mut saw_eof = false;
-    while let Some(item) = stream.next().await {
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            () = tx.closed() => return Ok(PeerStreamOutcome::Cancelled),
+            item = stream.next() => item,
+        };
+        let Some(item) = next_item else {
+            break;
+        };
         let chunk = match item {
             Ok(chunk) => chunk,
             Err(err) => {
@@ -664,8 +678,8 @@ pub(crate) async fn read_blob_stream(
             let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
             return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
         }
-        let bad = |msg: String| async {
-            if !sent_any {
+        let bad = |already_sent: bool, msg: String| async move {
+            if !already_sent {
                 Err(CallError::Transient(msg))
             } else {
                 let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
@@ -673,66 +687,89 @@ pub(crate) async fn read_blob_stream(
             }
         };
         if !chunk.eof && chunk.data.is_empty() {
-            return bad("peer sent empty non-final CasRead chunk".to_owned()).await;
+            return bad(sent_any, "peer sent empty non-final CasRead chunk".to_owned()).await;
         }
         let Ok(sha) = sha_of(&chunk.digest) else {
-            return bad("peer sent invalid digest".to_owned()).await;
+            return bad(sent_any, "peer sent invalid digest".to_owned()).await;
         };
         if sha != digest.sha || chunk.total_size != digest.size {
-            return bad("peer sent mismatched digest or size".to_owned()).await;
+            return bad(sent_any, "peer sent mismatched digest or size".to_owned()).await;
         }
         if chunk.data.len() > format::STREAM_CHUNK {
-            return bad("peer chunk exceeded STREAM_CHUNK".to_owned()).await;
+            return bad(sent_any, "peer chunk exceeded STREAM_CHUNK".to_owned()).await;
         }
         if chunk.offset != expected_off {
-            return bad(format!("peer chunk offset {} != expected {expected_off}", chunk.offset))
-                .await;
+            return bad(
+                sent_any,
+                format!("peer chunk offset {} != expected {expected_off}", chunk.offset),
+            )
+            .await;
         }
         let Some(next_off) = expected_off.checked_add(chunk.data.len() as u64) else {
-            return bad("peer chunk offset overflow".to_owned()).await;
+            return bad(sent_any, "peer chunk offset overflow".to_owned()).await;
         };
-        if next_off > end_off {
-            return bad("peer chunk past requested range end".to_owned()).await;
+        if next_off > digest.size {
+            return bad(sent_any, "peer chunk past blob size".to_owned()).await;
         }
         saw_any = true;
-        expected_off = next_off;
-        if let Some(h) = hasher.as_mut() {
-            h.update(&chunk.data);
-        }
-        if chunk.eof {
-            saw_eof = true;
-            if expected_off != end_off {
-                return bad("peer ended stream short of requested range".to_owned()).await;
-            }
-            if let Some(h) = hasher.take() {
-                let actual: Sha = h.finalize().into();
-                if actual != digest.sha {
-                    bucket_cell::buggify::probe("cas_corrupt_detected");
-                    cas.counts.corrupt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let msg = "peer streamed bytes failing SHA-256".to_owned();
-                    if !sent_any {
-                        return Err(CallError::Transient(msg));
-                    }
-                    let _ = tx.send(Err(Status::data_loss(msg.clone()))).await;
-                    return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
+        hasher.update(&chunk.data);
+        let emit_start = expected_off.max(req_offset);
+        let emit_end = next_off.min(req_end);
+        if emit_start < emit_end {
+            let sub_start = (emit_start - expected_off) as usize;
+            let sub_end = (emit_end - expected_off) as usize;
+            let data = if sub_start == 0 && sub_end == chunk.data.len() {
+                chunk.data
+            } else {
+                chunk.data[sub_start..sub_end].to_vec()
+            };
+            if emit_end == req_end {
+                held_final = Some((emit_start, data));
+            } else {
+                sent_any = true;
+                if tx
+                    .send(Ok(super::proto::GetBlobResponse { data, offset: emit_start }))
+                    .await
+                    .is_err()
+                {
+                    return Ok(PeerStreamOutcome::Cancelled);
                 }
             }
-            sent_any = true;
-            if tx
-                .send(Ok(super::proto::GetBlobResponse { data: chunk.data, offset: chunk.offset }))
-                .await
-                .is_err()
-            {
-                return Ok(PeerStreamOutcome::Cancelled);
+        }
+        expected_off = next_off;
+        if chunk.eof {
+            saw_eof = true;
+            if expected_off != digest.size {
+                return bad(sent_any, "peer ended stream short of blob size".to_owned()).await;
             }
-        } else {
-            sent_any = true;
-            if tx
-                .send(Ok(super::proto::GetBlobResponse { data: chunk.data, offset: chunk.offset }))
-                .await
-                .is_err()
-            {
-                return Ok(PeerStreamOutcome::Cancelled);
+            let actual: Sha = std::mem::take(&mut hasher).finalize().into();
+            if actual != digest.sha {
+                bucket_cell::buggify::probe("cas_corrupt_detected");
+                cas.counts.corrupt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let msg = "peer streamed bytes failing SHA-256".to_owned();
+                if !sent_any {
+                    return Err(CallError::Transient(msg));
+                }
+                let _ = tx.send(Err(Status::data_loss(msg.clone()))).await;
+                return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
+            }
+            if req_len == 0 {
+                sent_any = true;
+                if tx
+                    .send(Ok(super::proto::GetBlobResponse {
+                        data: Vec::new(),
+                        offset: req_offset,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return Ok(PeerStreamOutcome::Cancelled);
+                }
+            } else if let Some((off, data)) = held_final.take() {
+                sent_any = true;
+                if tx.send(Ok(super::proto::GetBlobResponse { data, offset: off })).await.is_err() {
+                    return Ok(PeerStreamOutcome::Cancelled);
+                }
             }
         }
     }
@@ -1068,6 +1105,9 @@ pub(crate) async fn serve_read(
                 let mut pos = 0u64;
                 let mut held_final: Option<(u64, Vec<u8>)> = None;
                 while pos < total_size {
+                    if tx.is_closed() {
+                        return;
+                    }
                     let take = (total_size - pos).min(format::STREAM_CHUNK as u64) as usize;
                     let Some(file_off) = local.stored.offset.checked_add(pos) else {
                         if sent_for_blob {

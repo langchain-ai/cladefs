@@ -353,9 +353,18 @@ impl Gcs {
     }
 
     async fn delete_one(&self, path: Path) -> object_store::Result<Path> {
+        self.delete_one_with_gen(path, None).await
+    }
+
+    async fn delete_one_with_gen(
+        &self,
+        path: Path,
+        if_generation_match: Option<i64>,
+    ) -> object_store::Result<Path> {
         let request = v2::DeleteObjectRequest {
             bucket: self.inner.bucket.clone(),
             object: path.as_ref().to_owned(),
+            if_generation_match,
             ..Default::default()
         };
         let request = self.request(request, false).await?;

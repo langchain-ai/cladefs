@@ -397,8 +397,9 @@ impl Local {
     }
     /// Streams `size` bytes from `file` into a hidden temporary file (`<dest>#<digits>`) in
     /// bounded 1 MiB slices while verifying `expected_sha256`, then atomically publishes it at
-    /// `location` with create-if-absent (`hard_link` under [`Self::locked_write`]), never
-    /// overwriting an existing object (board 15908, review 861 #5034/#5037).
+    /// `location` with create-if-absent (`hard_link` under [`Self::locked_write`]), syncing parent
+    /// directories and cleaning up the hidden temp file on error or future cancellation (board
+    /// 15908, review 861 #5034/#5037, review 865 #5081/#5082).
     pub(crate) async fn put_file_create(
         &self,
         location: &Path,
@@ -408,7 +409,53 @@ impl Local {
     ) -> Result<PutResult> {
         use sha2::Digest as _;
         use std::io::Write as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
         const CHUNK: usize = 1 << 20;
+
+        /// Ensures the hidden staging file is removed if the caller is cancelled at any `.await`
+        /// (both mid-staging via `cancelled` and after staging completes before unlink).
+        struct CancelGuard {
+            cancelled: Arc<AtomicBool>,
+            tmp: Option<std::path::PathBuf>,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                self.cancelled.store(true, Ordering::Release);
+                if let Some(path) = self.tmp.take() {
+                    #[cfg(madsim)]
+                    host_fs::may_block(|| {
+                        let _ = std::fs::remove_file(&path);
+                    });
+                    #[cfg(not(madsim))]
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            host_fs::may_block(|| {
+                                let _ = std::fs::remove_file(&path);
+                            });
+                        });
+                    } else {
+                        host_fs::may_block(|| {
+                            let _ = std::fs::remove_file(&path);
+                        });
+                    }
+                }
+            }
+        }
+
+        fn sync_dirs_to_root(root: &std::path::Path, dir: &std::path::Path) -> Result<()> {
+            let mut cur = Some(dir);
+            while let Some(d) = cur {
+                let fd = std::fs::File::open(d)
+                    .map_err(|err| generic(format!("open dir {}: {err}", d.display())))?;
+                fd.sync_all().map_err(|err| generic(format!("sync dir {}: {err}", d.display())))?;
+                if d == root {
+                    break;
+                }
+                cur = d.parent();
+            }
+            Ok(())
+        }
+
         let dest = self.files.path_to_filesystem(location)?;
         let parent = dest
             .parent()
@@ -421,9 +468,12 @@ impl Local {
             .to_owned();
         let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
         let tmp = parent.join(format!("{file_name}#{nonce}"));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelGuard { cancelled: Arc::clone(&cancelled), tmp: Some(tmp.clone()) };
         let tmp_copy = tmp.clone();
         let parent_copy = parent.clone();
         let loc_str = location.to_string();
+        let cancelled_stage = Arc::clone(&cancelled);
         let stage = move || -> Result<()> {
             host_fs::may_block(|| {
                 std::fs::create_dir_all(&parent_copy)
@@ -438,6 +488,9 @@ impl Local {
                 let mut offset = 0u64;
                 let res: Result<()> = (|| {
                     while offset < size {
+                        if cancelled_stage.load(Ordering::Acquire) {
+                            return Err(generic(format!("upload of {loc_str} cancelled")));
+                        }
                         let take = (size - offset).min(CHUNK as u64) as usize;
                         crate::direct::read_at(&file, &mut buf[..take], offset).map_err(|err| {
                             generic(format!("reading source pack at {offset}: {err}"))
@@ -462,7 +515,7 @@ impl Local {
                     Ok(())
                 })();
                 drop(out);
-                if res.is_err() {
+                if res.is_err() || cancelled_stage.load(Ordering::Acquire) {
                     let _ = std::fs::remove_file(&tmp_copy);
                 }
                 res
@@ -480,55 +533,48 @@ impl Local {
         let tmp_link = tmp.clone();
         let dest_link = dest.clone();
         let parent_sync = parent.clone();
+        let root_dir = Arc::clone(&self.dir);
         let res = self
             .locked_write(vec![lock], move |_this| async move {
                 host_fs::may_block(|| {
                     match std::fs::hard_link(&tmp_link, &dest_link) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&tmp_link);
+                            sync_dirs_to_root(&root_dir, &parent_sync)?;
+                            let meta = std::fs::metadata(&dest_link).map_err(|err| {
+                                generic(format!("stat {}: {err}", dest_link.display()))
+                            })?;
+                            Ok(PutResult {
+                                e_tag: Some(local_etag(&meta)),
+                                version: None,
+                                extensions: Default::default(),
+                            })
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                             let _ = std::fs::remove_file(&tmp_link);
-                            return Err(object_store::Error::AlreadyExists {
+                            // Ensure directory durability even when colliding with an object
+                            // created by an earlier attempt whose dir sync failed (review 865
+                            // #5081).
+                            sync_dirs_to_root(&root_dir, &parent_sync)?;
+                            Err(object_store::Error::AlreadyExists {
                                 path: loc_clone.to_string(),
                                 source: Box::new(err),
-                            });
+                            })
                         }
                         Err(err) => {
                             let _ = std::fs::remove_file(&tmp_link);
-                            return Err(generic(format!(
+                            Err(generic(format!(
                                 "link {} -> {}: {err}",
                                 tmp_link.display(),
                                 dest_link.display()
-                            )));
+                            )))
                         }
                     }
-                    let _ = std::fs::remove_file(&tmp_link);
-                    if let Ok(dir_fd) = std::fs::File::open(&parent_sync) {
-                        let _ = dir_fd.sync_all();
-                    }
-                    let meta = std::fs::metadata(&dest_link)
-                        .map_err(|err| generic(format!("stat {}: {err}", dest_link.display())))?;
-                    Ok(PutResult {
-                        e_tag: Some(local_etag(&meta)),
-                        version: None,
-                        extensions: Default::default(),
-                    })
                 })
             })
             .await;
-        if res.is_err() {
-            let tmp_rm = tmp;
-            #[cfg(madsim)]
-            host_fs::may_block(|| {
-                let _ = std::fs::remove_file(&tmp_rm);
-            });
-            #[cfg(not(madsim))]
-            let _ = tokio::task::spawn_blocking(move || {
-                host_fs::may_block(|| {
-                    let _ = std::fs::remove_file(&tmp_rm);
-                })
-            })
-            .await;
-        }
+        // `locked_write` always unlinked `tmp_link` before returning.
+        guard.tmp = None;
         res
     }
 }

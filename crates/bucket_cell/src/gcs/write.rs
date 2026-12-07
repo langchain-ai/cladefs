@@ -381,7 +381,8 @@ pub(super) async fn put_file_create(
                 object_store::Error::AlreadyExists { source, .. }
                 | object_store::Error::Precondition { source, .. },
             )) => {
-                abandon(gcs, &staged).await;
+                // Create collision means another upload owns `staged`: never delete it (review 865
+                // #5087); return a retryable error so the next attempt picks a fresh nonce.
                 return Err(object_store::Error::Generic {
                     store: STORE,
                     source: format!("staging {staged}: {source}").into(),
@@ -394,7 +395,11 @@ pub(super) async fn put_file_create(
         };
         let moved = moved(gcs, &staged, object.generation, path, Mode::Create).await;
         if moved.is_err() {
-            abandon(gcs, &staged).await;
+            if let Err(error) =
+                gcs.delete_one_with_gen(staged.clone(), Some(object.generation)).await
+            {
+                log::debug!("cladefs: deleting staged {staged}@{}: {error}", object.generation);
+            }
         }
         return moved;
     }
