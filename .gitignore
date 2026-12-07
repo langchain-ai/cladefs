@@ -5,7 +5,6 @@ guide/dist/
 guide/dist-single/
 guide/src/generated/
 .agent-role
-.agent-name
 # What a mutant runner stopped by SIGKILL left in the tree (scripts/lib/patches.sh).
 .mutant-in
 # libmachine's Python bindings: uv's environment and the extension maturin builds into the package.

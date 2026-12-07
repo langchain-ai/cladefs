@@ -160,13 +160,11 @@ decisions `docs/decisions/`.
 Setup: `hotbed` is on `PATH` and logged into the controller (`hotbed skills get hotbed` for the
 full reference; `hotbed board <command> --help` before a command you haven't used).
 
-- **Write as your worktree's name.** First thing in a session, `scripts/agent-name.py` prints
-  your name: two words, adjective-noun (`amber-heron`), picked at random the first time and kept
-  in the worktree's `.agent-name` (git ignores it). Never a generic `claude` or `codex`:
-  sessions in other worktrees would share it. Every write takes `--as <you>` with that name, or
-  `HOTBED_BOARD_PROFILE=<you>`. A claim is held by the session/profile that made it (and its claim
-  token is stored locally with mode `0600`), so settle a task as the same one, from the same
-  worktree; tell a delegate in another worktree to run the script there.
+- **Write as your Hotbed session.** `hotbed session start` binds a session to this T3 thread or
+  git worktree, and `hotbed board` acts as that bound session automatically (also auto-renewing
+  its claims while the session has active `hotbed run` work). Omit `--as` unless intentionally
+  acting under a named profile, and never pass a shared generic name like `claude` or `codex`. A
+  claim belongs to the actor that made it, so settle a task from the same session.
 - **IDs.** A task is cited by its board ID, in commits, comments, docs and other tasks: `board
   3012` (never `#3012`: GitHub links that to a pull request). A task from Backlog.md keeps its
   `TASK-N`, which the code cites everywhere, as its label `task`:
@@ -183,25 +181,25 @@ full reference; `hotbed board <command> --help` before a command you haven't use
   (In Progress when it left Backlog.md). Past bugs are found by label, or in `dead-ends/` and
   `git log`.
 - **File** every error or bug you find, at once, without asking:
-  `hotbed board task create - --as <you> --label priority=high --label type=bug --label tag.<area>=yes < task.md`,
+  `hotbed board task create - --label priority=high --label type=bug --label tag.<area>=yes < task.md`,
   with `--needs <ID>` for each task it waits for and `--label parent=<ID>` for a subtask (the
   parent's ID as it is cited: `TASK-149` if it was migrated, else its board ID). It prints the
   new task's ID, the only ID it has; give it no `task=TASK-N` label. Add
   `--claim --lease 1h` to start it in the same write.
-- **Start: claim before you work.** `hotbed board task claim <ID> --lease 1h --as <you>`. The
+- **Start: claim before you work.** `hotbed board task claim <ID> --lease 1h`. The
   claim is what tells the other sessions a task is taken, at once, with nothing to commit. A lease
-  ends: `hotbed board task renew <ID> --as <you>` within the hour on long work (or wrap long work
-  with `hotbed board task run <ID> --as <you> -- <cmd>`). A lost claim means it ended or the task
+  ends: `hotbed board task renew <ID>` within the hour on long work (or wrap long work
+  with `hotbed board task run <ID> -- <cmd>`). A lost claim means it ended or the task
   moved on: read the task, and claim it again only if no one else holds it.
-- **Log as you go**: `hotbed board reply <ID> "<text>" --as <you>`, or `--file <path>` for
+- **Log as you go**: `hotbed board reply <ID> "<text>"`, or `--file <path>` for
   anything long (up to 64 KiB; `hotbed board upload` + `--attach` for larger files). Don't edit
   another's root: a change of scope or criteria goes in a reply.
 - **Finish when the code is on main**: a reply with the whole summary (what changed, how it was
-  verified, each criterion), then `hotbed board task complete <ID> "<the summary, at most 1,000 characters>" --as <you>`.
+  verified, each criterion), then `hotbed board task complete <ID> "<the summary, at most 1,000 characters>"`.
   A task is done when its criteria are met, `scripts/upstream-changes.py --check` passes, and
-  deviations from upstream are documented where they occur. Otherwise: `hotbed board task release <ID> --as <you>`
-  hands it back, `hotbed board task fail <ID> "<why>" --as <you>` gives up on it,
-  `hotbed board task cancel <ID> "<why>" --as <you>` calls it off (the user's tasks: only when the
+  deviations from upstream are documented where they occur. Otherwise: `hotbed board task release <ID>`
+  hands it back, `hotbed board task fail <ID> "<why>"` gives up on it,
+  `hotbed board task cancel <ID> "<why>"` calls it off (the user's tasks: only when the
   user says so).
 - **Criteria you judge not valid, set aside.** A task's criteria are its filer's guess at the fix,
   written before the fix was known. Ignore one you judge not valid: a structural change made it
