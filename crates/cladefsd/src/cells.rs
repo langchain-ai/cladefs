@@ -1450,7 +1450,8 @@ async fn opened_at(
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(arena);
         // A stat that fails is no answer: nothing made over what may be there (board 14795).
         let there = match new {
-            Some(_) => local_cell::upload::blocking(|| host_fs::exists(path))
+            Some(_) => host_fs::blocking_async(|| host_fs::exists(path))
+                .await
                 .map_err(|err| cladefs_core::Error::new(err).context("a stat of the cell"))?,
             None => true,
         };
@@ -1934,17 +1935,20 @@ async fn take_cell_detailed(
 ) -> Result<OpenCell, CellError> {
     let cell = match cell {
         Some(cell) => cell,
-        None => local_cell::upload::blocking(|| -> Result<CellId, CellError> {
-            if !exists(path)? {
-                return Err(Errno::ENOENT.into());
-            }
-            local_cell::host_cell(path).map_err(|err| {
-                error_of(
-                    format_args!("reading cell description {}", path.display()),
-                    cladefs_core::Error::new(err),
-                )
+        None => {
+            host_fs::blocking_async(|| -> Result<CellId, CellError> {
+                if !exists(path)? {
+                    return Err(Errno::ENOENT.into());
+                }
+                local_cell::host_cell(path).map_err(|err| {
+                    error_of(
+                        format_args!("reading cell description {}", path.display()),
+                        cladefs_core::Error::new(err),
+                    )
+                })
             })
-        })?,
+            .await?
+        }
     };
     bucket_cell::buggify::maybe_yield("cells::take_cell").await;
     // The take boxed, made in this closure's frame alone (board 16360): awaited inline, it would be
@@ -2235,9 +2239,11 @@ async fn opened_version(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key);
-    } else if local_cell::upload::blocking(|| {
+    } else if host_fs::blocking_async(|| {
         Ok::<_, Errno>(exists(&dir)? && !unmade_on(&daemon.host, &dir)?)
-    })? {
+    })
+    .await?
+    {
         return Ok((dir, None));
     }
     let held = close_kept_for_caller(daemon, held).await?;
@@ -2471,7 +2477,7 @@ pub(super) async fn fork_of_version(
 ) -> Result<CellId, CellError> {
     let _child = hold_to_fork(daemon, &to).await?;
     fork_version_detailed(daemon, (cell, version), 0, (&to, tenant, None)).await?;
-    local_cell::upload::blocking(|| local_cell::host_cell(&to)).map_err(|err| {
+    host_fs::blocking_async(|| local_cell::host_cell(&to)).await.map_err(|err| {
         error_of(
             format_args!("reading forked cell {}", to.display()),
             cladefs_core::Error::new(err),
@@ -3107,7 +3113,7 @@ async fn fork_from_cell(
     let key = cell_dir_key(from);
     // A new cell of `tenant`'s, or of the cell's tenant's (TASK-364).
     let from_cell =
-        local_cell::upload::blocking(|| local_cell::host_cell(from)).map_err(|_| Errno::ENOENT)?;
+        host_fs::blocking_async(|| local_cell::host_cell(from)).await.map_err(|_| Errno::ENOENT)?;
     let tenant = tenant.unwrap_or(from_cell.tenant);
     let was_kept = kept(daemon, &key).is_some();
     match fork_held(daemon, from, to, tenant, &key).await {
@@ -4873,7 +4879,7 @@ pub(super) async fn resize(
                             if let Some(held) = hold.take() {
                                 hold = Some(close_kept_for_caller(daemon, held).await?);
                             }
-                            if !local_cell::upload::blocking(|| exists(&key))? {
+                            if !host_fs::blocking_async(|| exists(&key)).await? {
                                 return Err(Errno::ENOENT);
                             }
                             Arc::new(open_here(daemon, &key).await?)
@@ -5358,13 +5364,15 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
     let stat_path = path.clone();
-    if local_cell::upload::blocking(move || {
+    if host_fs::blocking_async(move || {
         Ok::<bool, Errno>(
             !exists(&stat_path)?
                 || local_cell::deleting_host(&stat_path)
                     .map_err(|err| stat_failed(&stat_path, err))?,
         )
-    })? {
+    })
+    .await?
+    {
         return Err(Errno::ENOENT);
     }
     let inspected = inspect_closed(daemon, &path, held).await?;
@@ -5404,13 +5412,15 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
     let stat_path = path.clone();
-    if local_cell::upload::blocking(move || {
+    if host_fs::blocking_async(move || {
         Ok::<bool, Errno>(
             !exists(&stat_path)?
                 || local_cell::deleting_host(&stat_path)
                     .map_err(|err| stat_failed(&stat_path, err))?,
         )
-    })? {
+    })
+    .await?
+    {
         return Err(Errno::ENOENT);
     }
     let inspected = inspect_closed(daemon, &path, held).await?;

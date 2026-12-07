@@ -815,8 +815,15 @@ impl Opened {
     /// holds the cell open, which may be opened again at once (TASK-685.3).
     pub async fn close(self) {
         let Opened { local, bucket, uploader, .. } = self;
-        drop((local, bucket));
+        // Mark closing before any `.await` so concurrent openers wait, stop the uploader while
+        // `local` is still open so final uploads finish, then close `local` asynchronously so
+        // `LocalCell::drop` never blocks an async worker thread.
+        local.closing();
         uploader.close().await;
+        if let Err(err) = local.close().await {
+            log::error!("cladefs: closing an extent store: {err:#}");
+        }
+        drop((local, bucket));
     }
 
     /// cladefs: its close ([`Opened::close`]), the cell marked closing now, so that an opening of
@@ -853,7 +860,7 @@ pub async fn bucket_at_loaded_on(
     path: &Path,
 ) -> anyhow::Result<Option<Arc<RoutedBucket>>> {
     let path = path.to_owned();
-    let url = upload::blocking(move || match local_cell::host_bucket(&path) {
+    let url = host_fs::blocking_async(move || match local_cell::host_bucket(&path) {
         Ok(url) => Ok(url),
         Err(err)
             if err
@@ -870,7 +877,8 @@ pub async fn bucket_at_loaded_on(
             }
         }
         Err(err) => Err(err),
-    })?;
+    })
+    .await?;
     match url {
         Some(url) => Ok(Some(bucket_loaded_on(host, &url).await?)),
         None => Ok(None),
@@ -909,7 +917,7 @@ pub async fn create_on(
         .owned_bucket_child
         .then_some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: opened.holder });
     let token = opened.token;
-    if let Err(err) = upload::blocking(|| opened.made()) {
+    if let Err(err) = host_fs::blocking_async(|| opened.made()).await {
         opened.close().await;
         // Its making's last step failing may have left it looking made (`UNMADE` gone, not
         // durably): retire any owned head before discarding the local directory, and bind cleanup
@@ -972,23 +980,24 @@ pub async fn create_unmade_with_kind_on(
     let mut created_cell: Option<CellId> = None;
     let mut created_owned_head: Option<bucket_cell::lifecycle::UnmadeHead> = None;
     let keeping_token = keeping.token;
-    let create_dir = || -> Result<Option<(u64, u64)>, Failure> {
-        upload::blocking(|| {
+    let create_dir = || async {
+        host_fs::blocking_async(|| {
             local_cell::create_cell_dir_inode(path)
                 .map_err(|err| Failure::local(err, format!("creating {}", path.display())))
         })
+        .await
     };
     let made = async {
         match of {
             CellOf::New(_) | CellOf::Minted(_) => {
-                created_dir_inode = create_dir()?;
+                created_dir_inode = create_dir().await?;
                 created_dir = true;
             }
             CellOf::Named(_) | CellOf::Taken(_) => {
                 // Check the directory entry itself with `symlink_metadata` (not `exists`, which
                 // follows symlinks) so dangling symlinks still fail `AlreadyExists` immediately
                 // before consulting the bucket (board 14867, hotbed review 261).
-                match upload::blocking(|| host_fs::symlink_metadata(path)) {
+                match host_fs::blocking_async(|| host_fs::symlink_metadata(path)).await {
                     Ok(_) => {
                         return Err(Failure::local(
                             std::io::Error::from(std::io::ErrorKind::AlreadyExists),
@@ -1053,12 +1062,12 @@ pub async fn create_unmade_with_kind_on(
                         // disk (board 14867) so stale, deleted, shredded, promoting, or wrong-kind
                         // cells fail immediately with zero local disk I/O or R2 recovery.
                         read.head()?;
-                        created_dir_inode = create_dir()?;
+                        created_dir_inode = create_dir().await?;
                         created_dir = true;
                         (cell, kind, Some(read), false)
                     }
                     None => {
-                        created_dir_inode = create_dir()?;
+                        created_dir_inode = create_dir().await?;
                         created_dir = true;
                         // Use the conditional `Start::Create` result from `keys::make` so a
                         // losing concurrent `Named` creator never marks another creator's bucket
@@ -1077,7 +1086,7 @@ pub async fn create_unmade_with_kind_on(
                         let kind = expected_kind
                             .unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::RemovedFxfs));
                         check_disk_gate(kind)?;
-                        created_dir_inode = create_dir()?;
+                        created_dir_inode = create_dir().await?;
                         created_dir = true;
                         (cell, kind, Some(read), false)
                     }
@@ -1094,7 +1103,7 @@ pub async fn create_unmade_with_kind_on(
         let intended_holder = owned_bucket_child.then(next_holder);
         created_owned_head =
             intended_holder.map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder });
-        let recovering = upload::blocking(|| -> Result<_, Failure> {
+        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
             let description = Description { block_size: BLOCK_SIZE, capacity, cell };
             if let Some(head) = created_owned_head {
                 local_cell::create_host_owned_head_with_on(
@@ -1114,7 +1123,8 @@ pub async fn create_unmade_with_kind_on(
                 .and_then(|parent| parent.sync_all());
             synced.map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
             Ok(LocalCell::recover_unmade(host_dir_on(host, path)?)?)
-        })?;
+        })
+        .await?;
         // Taking an existing cell (`initial_head.is_some()`) remains cancellable until the cell
         // opens; a newly created cell (`initial_head.is_none()`) has already allocated its bucket
         // head/keys and runs to completion (board 5599, board 14867).
@@ -1242,9 +1252,10 @@ pub async fn inspect_on(
     keeping: upload::Options,
 ) -> Result<local_cell::InspectedMetadata, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
-    let claimed = upload::blocking(|| -> Result<_, Failure> {
+    let claimed = host_fs::blocking_async(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
-    })?;
+    })
+    .await?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
     let bucket = crate::caller::until_gone(bucket_loaded_on(host, &url))
@@ -1274,9 +1285,10 @@ pub async fn open_with_head_on(
 ) -> Result<Opened, Failure> {
     // cladefs: a close of it on this host waited for first, holding no thread (doc-24).
     closed_on(host, path).await?;
-    let recovered = upload::blocking(|| -> Result<_, Failure> {
+    let recovered = host_fs::blocking_async(|| -> Result<_, Failure> {
         Ok(LocalCell::recover(host_dir_on(host, path)?)?)
-    });
+    })
+    .await;
     match recovered {
         Ok(recovering) => {
             // If opening a freshly forked `OwnedUntaken` child directory for the first time (e.g.
@@ -1284,7 +1296,7 @@ pub async fn open_with_head_on(
             // `holder` in `UNMADE` before `head::take` so a crash or error after the epoch-1 take
             // can still retire our own take without matching any other host's writer (review 444
             // #2812).
-            let intended_holder = upload::blocking(|| -> Result<Option<u64>, Failure> {
+            let intended_holder = host_fs::blocking_async(|| -> Result<Option<u64>, Failure> {
                 match local_cell::unmade_ownership_host(path) {
                     Ok(local_cell::UnmadeOwnership::OwnedUntaken) => {
                         let holder = next_holder();
@@ -1303,7 +1315,8 @@ pub async fn open_with_head_on(
                         format!("reading unmade marker at {}", path.display()),
                     )),
                 }
-            })?;
+            })
+            .await?;
             let first = upload::First::Read(initial_head);
             opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder).await
         }
@@ -1350,7 +1363,7 @@ pub async fn take_with_head_on(
 ) -> Result<Opened, Failure> {
     match open_with_head_on(host, path, keeping.clone(), initial_head).await {
         Err(Failure::Bucket(bucket_cell::Error::Diverged)) => {
-            let recovering = upload::blocking(|| -> Result<_, Failure> {
+            let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
                 let mut recovering = LocalCell::recover(host_dir_on(host, path)?)?;
                 log::warn!(
                     "cladefs: dropping {}'s write-ahead log: another writer moved cell {} past it",
@@ -1359,7 +1372,8 @@ pub async fn take_with_head_on(
                 );
                 recovering.drop_wal()?;
                 Ok(recovering)
-            })?;
+            })
+            .await?;
             opened_on(host, recovering, keeping).await
         }
         opened => opened,
@@ -1495,7 +1509,7 @@ pub async fn retire_and_discard_created_on(
                 // On a transient bucket error, preserve our verified directory with `owned_head`
                 // via its open descriptor when `store` exists so a later retry (or boot staging
                 // reaper) can still retire the bucket head (review 439 #2797, review 444 #2814).
-                let preserved = upload::blocking(|| {
+                let preserved = host_fs::blocking_async(|| {
                     local_cell::preserve_created_unmade_with_store_on(
                         host.local(),
                         path,
@@ -1503,16 +1517,18 @@ pub async fn retire_and_discard_created_on(
                         expected_cell,
                         head_kind,
                     )
-                });
+                })
+                .await;
                 if preserved {
                     return;
                 }
             }
         }
     }
-    upload::blocking(|| {
+    host_fs::blocking_async(|| {
         discard_created_on(host, path, expected_inode, expected_cell, owned_head);
-    });
+    })
+    .await;
 }
 
 /// Removes what a cell creation that failed left at `path` on `host` via descriptor-bound cleanup
@@ -1647,20 +1663,17 @@ async fn fork_local_with_on(
     keeping: upload::Options,
     fork: upload::LocalFork,
 ) -> Result<Opened, Error> {
-    let created_inode =
-        upload::blocking(|| local_cell::create_cell_dir_inode(path)).map_err(|err| {
-            match err.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
-                }
-                _ => Error::new(
-                    anyhow::Error::new(err).context(format!("creating {}", path.display())),
-                ),
-            }
-        })?;
+    let created_inode = host_fs::blocking_async(|| local_cell::create_cell_dir_inode(path))
+        .await
+        .map_err(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
+        }
+        _ => Error::new(anyhow::Error::new(err).context(format!("creating {}", path.display()))),
+    })?;
     let cell = child.cell;
     let opened = async {
-        upload::blocking(|| -> anyhow::Result<()> {
+        host_fs::blocking_async(|| -> anyhow::Result<()> {
             make_child_on(host, local, path, cell, prepare)
                 .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
             if let Some(token) = token {
@@ -1668,10 +1681,12 @@ async fn fork_local_with_on(
             }
             Ok(())
         })
+        .await
         .map_err(Error::new)?;
-        let recovering = upload::blocking(|| -> Result<_, Failure> {
+        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
             Ok(LocalCell::recover(host_dir_on(host, path)?)?)
-        })?;
+        })
+        .await?;
         let keeping = upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
         let first = upload::First::Fork(Box::new(fork));
         let opening = opened_with_head_and_holder_on(host, recovering, keeping, first, None);
@@ -1680,7 +1695,7 @@ async fn fork_local_with_on(
     }
     .await;
     if opened.is_err() {
-        upload::blocking(|| discard_created_on(host, path, created_inode, None, None));
+        host_fs::blocking_async(|| discard_created_on(host, path, created_inode, None, None)).await;
     }
     opened
 }
@@ -1701,17 +1716,14 @@ where
 {
     may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
     let inheriting = uploader.inheriting(child).await?;
-    let created_inode =
-        upload::blocking(|| local_cell::create_cell_dir_inode(path)).map_err(|err| {
-            match err.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
-                }
-                _ => Error::new(
-                    anyhow::Error::new(err).context(format!("creating {}", path.display())),
-                ),
-            }
-        })?;
+    let created_inode = host_fs::blocking_async(|| local_cell::create_cell_dir_inode(path))
+        .await
+        .map_err(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
+        }
+        _ => Error::new(anyhow::Error::new(err).context(format!("creating {}", path.display()))),
+    })?;
     let cell = child.cell;
     let failed = |err| fork_failure(cell, err);
     let mut pre_write_refusal = false;
@@ -1721,13 +1733,17 @@ where
                 matches!(err, Failure::Bucket(bucket_cell::Error::FormatGated { .. }));
             Err(failed(err))
         }
-        Ok(()) => upload::blocking(|| -> anyhow::Result<()> {
-            failpoint!("fork::recorded");
-            make_child_on(host, local, path, cell, prepare)
-                .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
-            failpoint!("fork::made");
-            Ok(())
-        }),
+        Ok(()) => {
+            host_fs::blocking_async(|| -> anyhow::Result<()> {
+                failpoint!("fork::recorded");
+                make_child_on(host, local, path, cell, prepare).with_context(|| {
+                    format!("forking to cell {cell}: making its cell directory")
+                })?;
+                failpoint!("fork::made");
+                Ok(())
+            })
+            .await
+        }
     };
     let Err(err) = made else { return Ok(()) };
     // Leave nothing half made behind: discard our created directory via descriptor-bound cleanup
@@ -1736,11 +1752,12 @@ where
     // fork was refused before any bucket write (review 453 #2903: never tombstone an unwritten
     // child ID on `FormatGated`).
     if pre_write_refusal {
-        upload::blocking(|| {
+        host_fs::blocking_async(|| {
             discard_created_on(host, path, created_inode, None, None);
-        });
+        })
+        .await;
     } else {
-        upload::blocking(|| {
+        host_fs::blocking_async(|| {
             discard_created_on(
                 host,
                 path,
@@ -1748,7 +1765,8 @@ where
                 Some(cell),
                 Some(bucket_cell::lifecycle::UnmadeHead::Untaken),
             );
-        });
+        })
+        .await;
         if let Err(why) = uploader.unfork(child).await {
             log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
         }
@@ -1910,36 +1928,41 @@ pub async fn fork_ephemeral_on(
         epoch: 0,
         migrating: None,
     };
-    let made = match upload::blocking(|| host.note(&entry)) {
+    let made = match host_fs::blocking_async(|| host.note(&entry)).await {
         Err(err) => Err(err),
         Ok(()) => match uploader.forked_ephemeral(child, inheriting, host.incarnation()).await {
             Err(err) => Err(fork_failure(cell, err)),
-            Ok((checkpoint, ring)) => upload::blocking(|| -> anyhow::Result<()> {
-                let capacity = local.description().capacity;
-                let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-                local_cell::create_host_ephemeral_on(
-                    host_ctx.local(),
-                    path,
-                    description,
-                    &entry.bucket,
-                    kind,
-                    &checkpoint,
-                    ring.try_encrypting()?,
-                    |making| {
-                        prepare(making)?;
-                        durable_in_parent(making, path);
-                        Ok(())
-                    },
-                )
-                .with_context(|| format!("forking to ephemeral cell {cell}: its cell directory"))?;
-                local_cell::made_host_on(host_ctx.local(), path)?;
-                Ok(())
-            }),
+            Ok((checkpoint, ring)) => {
+                host_fs::blocking_async(|| -> anyhow::Result<()> {
+                    let capacity = local.description().capacity;
+                    let description = Description { block_size: BLOCK_SIZE, capacity, cell };
+                    local_cell::create_host_ephemeral_on(
+                        host_ctx.local(),
+                        path,
+                        description,
+                        &entry.bucket,
+                        kind,
+                        &checkpoint,
+                        ring.try_encrypting()?,
+                        |making| {
+                            prepare(making)?;
+                            durable_in_parent(making, path);
+                            Ok(())
+                        },
+                    )
+                    .with_context(|| {
+                        format!("forking to ephemeral cell {cell}: its cell directory")
+                    })?;
+                    local_cell::made_host_on(host_ctx.local(), path)?;
+                    Ok(())
+                })
+                .await
+            }
         },
     };
     let Err(err) = made else { return Ok(()) };
     log::warn!("cladefs: forking ephemeral cell {cell} at {}: {err:#}", path.display());
-    upload::blocking(|| discard_on(host_ctx, path));
+    host_fs::blocking_async(|| discard_on(host_ctx, path)).await;
     if let Err(why) = host.retire(&entry).await {
         log::warn!("cladefs: retiring ephemeral cell {cell}'s reference, its fork failed: {why:#}");
     }
@@ -1993,9 +2016,10 @@ pub async fn create_ephemeral_unmade_on(
         node_local::sim_random_u64().unwrap_or_else(rand::random),
     )
     .await?;
-    upload::blocking(|| local_cell::create_cell_dir(path))
+    host_fs::blocking_async(|| local_cell::create_cell_dir(path))
+        .await
         .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
-    let made = upload::blocking(|| -> anyhow::Result<LocalCell<HostDir>> {
+    let made = host_fs::blocking_async(|| -> anyhow::Result<LocalCell<HostDir>> {
         let description = Description { block_size: BLOCK_SIZE, capacity, cell };
         local_cell::create_host_ephemeral_on(
             host.local(),
@@ -2022,11 +2046,12 @@ pub async fn create_ephemeral_unmade_on(
             held: keeping.held.clone(),
         };
         recovering.open_ephemeral(options(), opening)
-    });
+    })
+    .await;
     match made {
         Ok(local) => Ok((Arc::new(local), bucket, ring_hold)),
         Err(err) => {
-            upload::blocking(|| discard_on(host, path));
+            host_fs::blocking_async(|| discard_on(host, path)).await;
             Err(Failure::from(err))
         }
     }
@@ -2044,11 +2069,11 @@ pub async fn create_ephemeral_on(
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<RoutedBucket>, bucket_cell::keys::RingHold), Failure> {
     let (local, bucket, ring_hold) =
         create_ephemeral_unmade_on(host, path, capacity, tenant, kind, keeping).await?;
-    if let Err(err) = upload::blocking(|| local.made()) {
+    if let Err(err) = host_fs::blocking_async(|| local.made()).await {
         // Error path: best-effort close before discarding the unmade directory.
         let _ = local.close().await;
         drop((local, bucket, ring_hold));
-        upload::blocking(|| discard_on(host, path));
+        host_fs::blocking_async(|| discard_on(host, path)).await;
         return Err(Failure::from(err));
     }
     Ok((local, bucket, ring_hold))
@@ -2069,7 +2094,7 @@ pub async fn open_ephemeral_on(
     Failure,
 > {
     closed_on(host, path).await?;
-    let recovering = upload::blocking(|| -> Result<_, Failure> {
+    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
         let dir = host_dir_on(host, path)?;
         // cladefs (board 15089, review 318 #1838, review 319 #1846-#1849, review 323 #1896):
         // before claiming or settling the directory, verify ephemeral ownership. Forked ephemeral
@@ -2111,7 +2136,8 @@ pub async fn open_ephemeral_on(
             Err(err) => return Err(err.into()),
         }
         Ok(LocalCell::recover(dir)?)
-    })?;
+    })
+    .await?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, recovering.cell());
     let url = recovering.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
@@ -2270,10 +2296,10 @@ async fn retire_deleted_ephemeral(
     eph: &crate::ephemeral_host::Host,
     existing: &crate::ephemeral_host::Entry,
 ) -> anyhow::Result<()> {
-    upload::blocking(|| host_fs::sync_dir(dir))?;
+    host_fs::blocking_async(|| host_fs::sync_dir(dir)).await?;
     eph.retire_reference(existing).await?;
-    upload::blocking(|| local_cell::remove_local_checkpoint_host(dir))?;
-    upload::blocking(|| eph.forget(existing.child))?;
+    host_fs::blocking_async(|| local_cell::remove_local_checkpoint_host(dir)).await?;
+    host_fs::blocking_async(|| eph.forget(existing.child)).await?;
     Ok(())
 }
 
@@ -2339,7 +2365,7 @@ pub async fn delete_on_target(
     // If a promotion was prepared and aborted earlier (`PROMOTE_PREPARED_MARKER` /
     // `PROMOTING_MARKER`), end any unpromoted bucket `Head` (`end == 0`) first so `cladefs-gc`
     // reclaims its pre-copied segments and clone reference (board 14975).
-    if upload::blocking(|| is_ephemeral(path))? {
+    if host_fs::blocking_async(|| is_ephemeral(path)).await? {
         delete_with_on(host_ctx, path, async |dir, cell| {
             let not_found = |err: &anyhow::Error| {
                 err.chain().any(|cause| {
@@ -2348,8 +2374,10 @@ pub async fn delete_on_target(
                         .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
                 })
             };
-            let unmade = upload::blocking(|| local_cell::unmade_host_on(host_ctx.local(), dir))
-                .map_err(anyhow::Error::from)?;
+            let unmade =
+                host_fs::blocking_async(|| local_cell::unmade_host_on(host_ctx.local(), dir))
+                    .await
+                    .map_err(anyhow::Error::from)?;
             // 1. Check journal ownership FIRST — before any bucket writes (`delete_unpromoted`)
             //    and even when an `unmade` fork is missing `local-checkpoint` (board 15089,
             //    review 323 #1893, review 331 #1959-#1961):
@@ -2362,11 +2390,13 @@ pub async fn delete_on_target(
             //      or bucket for a forked cell.
             let (journal_err, owned_entry) = match crate::ephemeral_host::host_on(host_ctx) {
                 Ok(eph) => {
-                    let existing = upload::blocking(|| eph.entry(cell))
+                    let existing = host_fs::blocking_async(|| eph.entry(cell))
+                        .await
                         .map_err(|err| Failure::msg(format!("{err:#}")))?;
                     match existing {
                         Some(existing)
-                            if upload::blocking(|| same_dir(&existing.path, dir))
+                            if host_fs::blocking_async(|| same_dir(&existing.path, dir))
+                                .await
                                 .map_err(anyhow::Error::from)? =>
                         {
                             if existing.migrating.is_some() {
@@ -2394,9 +2424,11 @@ pub async fn delete_on_target(
                 }
                 Err(errno) => (Some(errno), None),
             };
-            let checkpoint = match upload::blocking(|| {
+            let checkpoint = match host_fs::blocking_async(|| {
                 local_cell::host_local_checkpoint_on(host_ctx.local(), dir)
-            }) {
+            })
+            .await
+            {
                 Ok(Some(checkpoint)) => Some(checkpoint),
                 Ok(None) if unmade => None,
                 Err(err) if unmade && not_found(&err) => None,
@@ -2429,12 +2461,13 @@ pub async fn delete_on_target(
             //    journal entry or standalone cell, review 331 #1959) and refuse deleting if
             //    already promoted (`end > 0`, board 15065).
             let (has_prepared, has_promoting) =
-                upload::blocking(|| -> anyhow::Result<(bool, bool)> {
+                host_fs::blocking_async(|| -> anyhow::Result<(bool, bool)> {
                     Ok((
                         host_fs::exists(dir.join(local_cell::PROMOTE_PREPARED_MARKER))?,
                         host_fs::exists(dir.join(local_cell::PROMOTING_MARKER))?,
                     ))
-                })?;
+                })
+                .await?;
             if (owned_entry.is_some() || standalone)
                 && (has_prepared || has_promoting)
                 && let Some(checkpoint) = checkpoint.as_ref()
@@ -2442,7 +2475,7 @@ pub async fn delete_on_target(
                 let promote_keys = upload::ephemeral_promote_keys(checkpoint)?;
                 let opened_bucket = match bucket {
                     Some(_) => None,
-                    None => match upload::blocking(|| local_cell::host_bucket(dir))? {
+                    None => match host_fs::blocking_async(|| local_cell::host_bucket(dir)).await? {
                         Some(url) => Some(
                             bucket_loaded_on(host_ctx, &url)
                                 .await
@@ -2493,7 +2526,8 @@ pub async fn delete_on_target(
             //    pending retirement with finished retirement (review 337 #2006/#2007, review 339
             //    #2020/#2021).
             if let Some((eph, existing)) = owned_entry {
-                upload::blocking(|| local_cell::commit_delete_host(dir))
+                host_fs::blocking_async(|| local_cell::commit_delete_host(dir))
+                    .await
                     .map_err(anyhow::Error::from)?;
                 retire_deleted_ephemeral(dir, &eph, &existing)
                     .await
@@ -2509,20 +2543,24 @@ pub async fn delete_on_target(
     // retirement for this directory before finishing directory removal, refusing to delete if
     // `local-checkpoint` still names a parent and no matching owning journal entry is available
     // (review 337 #2006/#2007, review 339 #2020/#2021).
-    let described = upload::blocking(|| host_fs::exists(path.join(local_cell::DESCRIPTION)))
+    let described = host_fs::blocking_async(|| host_fs::exists(path.join(local_cell::DESCRIPTION)))
+        .await
         .map_err(Error::new)?;
     if !described
         && let Some((cell, bucket_url)) =
-            upload::blocking(|| local_cell::host_deleted_ephemeral_cell(path))
+            host_fs::blocking_async(|| local_cell::host_deleted_ephemeral_cell(path))
+                .await
                 .map_err(Error::new)?
     {
         let mut owned_incarnation = None;
         let mut retired_from_journal = false;
         if let Ok(eph) = crate::ephemeral_host::host_on(host_ctx) {
             owned_incarnation = Some(eph.incarnation());
-            let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
+            let existing = host_fs::blocking_async(|| eph.entry(cell)).await.map_err(Error::new)?;
             if let Some(existing) = existing
-                && upload::blocking(|| same_dir(&existing.path, path)).map_err(Error::new)?
+                && host_fs::blocking_async(|| same_dir(&existing.path, path))
+                    .await
+                    .map_err(Error::new)?
             {
                 if existing.migrating.is_some() {
                     return Err(Errno::EBUSY.into());
@@ -2542,7 +2580,8 @@ pub async fn delete_on_target(
         //   and allow directory removal to complete (review 341 #2029).
         if !retired_from_journal
             && let Some(origin) =
-                upload::blocking(|| deleted_ephemeral_parent_origin(host_ctx, path))
+                host_fs::blocking_async(|| deleted_ephemeral_parent_origin(host_ctx, path))
+                    .await
                     .map_err(Error::new)?
         {
             // Always prefer the bucket URL recorded in `store.deleted` over any caller-supplied
@@ -2638,12 +2677,14 @@ async fn delete_tombstoned_on(
     token: &impl Fn() -> Result<u64, Failure>,
 ) -> Result<DeleteOutcome, Error> {
     let Some(tombstoned) =
-        upload::blocking(|| local_cell::TombstonedDir::lock_on(host_ctx.local(), path))
+        host_fs::blocking_async(|| local_cell::TombstonedDir::lock_on(host_ctx.local(), path))
+            .await
             .map_err(map_tombstone_err)?
     else {
         return Err(Errno::ENOENT.into());
     };
-    let kind = upload::blocking(|| tombstoned.deleted_kind()).map_err(map_tombstone_err)?;
+    let kind =
+        host_fs::blocking_async(|| tombstoned.deleted_kind()).await.map_err(map_tombstone_err)?;
     match kind {
         local_cell::DeletedKind::Ephemeral(_, _) => {
             // An ephemeral tombstone appeared after our initial check; refuse `EBUSY` so the
@@ -2655,7 +2696,8 @@ async fn delete_tombstoned_on(
             // `TombstonedDir` descriptor so local-only removal cannot erase an uncompleted bucket
             // deletion intent and bucket deletion honors its persisted target bucket & token
             // (review 866 findings 5093, 5094).
-            let intent = upload::blocking(|| tombstoned.delete_bucket_intent())
+            let intent = host_fs::blocking_async(|| tombstoned.delete_bucket_intent())
+                .await
                 .map_err(map_tombstone_err)?;
             if let Some(ref intent) = intent {
                 let valid = version.is_none()
@@ -2704,9 +2746,10 @@ async fn delete_tombstoned_on(
                     },
                 )?;
             }
-            let removed = upload::blocking(move || {
+            let removed = host_fs::blocking_async(move || {
                 tombstoned.remove(host_ctx.local(), local_cell::ExpectedTombstone::BucketCell(cell))
-            });
+            })
+            .await;
             if removed.is_ok()
                 || removed.as_ref().is_err_and(local_cell::local_removed_despite_error)
             {
@@ -2719,11 +2762,13 @@ async fn delete_tombstoned_on(
             Ok(DeleteOutcome::Deleted)
         }
         local_cell::DeletedKind::None => {
-            let unmade = upload::blocking(|| tombstoned.unmade_marked(host_ctx.local()))
+            let unmade = host_fs::blocking_async(|| tombstoned.unmade_marked(host_ctx.local()))
+                .await
                 .map_err(Error::new)?;
-            let removed = upload::blocking(move || {
+            let removed = host_fs::blocking_async(move || {
                 tombstoned.remove(host_ctx.local(), local_cell::ExpectedTombstone::NoneOnly)
-            });
+            })
+            .await;
             if removed.is_ok()
                 || removed.as_ref().is_err_and(local_cell::local_removed_despite_error)
             {
@@ -2771,7 +2816,7 @@ async fn delete_live_with_on(
     path: &Path,
     elsewhere: impl AsyncFnOnce(&Path, local_cell::LiveCellMeta) -> Result<(), Failure>,
 ) -> Result<bool, Error> {
-    if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+    if !host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
     let cell_id = std::sync::Mutex::new(None);
@@ -2821,7 +2866,7 @@ async fn delete_with_known_on(
     known_cell: Option<CellId>,
     elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
 ) -> Result<(), Error> {
-    if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+    if !host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
     let cell_id = std::sync::Mutex::new(None);

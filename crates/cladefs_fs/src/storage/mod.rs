@@ -84,7 +84,7 @@ impl Storage {
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
             let context = || format!("opening {}", dir.display());
-            if local_cell::upload::blocking(|| host_cell::is_ephemeral(&dir))? {
+            if host_fs::blocking_async(|| host_cell::is_ephemeral(&dir)).await? {
                 let opening = Opening::keeping_on(task_host.clone(), keeping).for_host();
                 let cell =
                     Arc::new(opening.open(&dir).await.map_err(|err| err.context(context()))?);
@@ -230,7 +230,7 @@ impl Storage {
             );
             let opened = opened.await?;
             if whole {
-                local_cell::upload::blocking(|| opened.made()).map_err(Error::new)?;
+                host_fs::blocking_async(|| opened.made()).await.map_err(Error::new)?;
             }
             Self::opened_on(&task_host, path, opened, keeping).await
         })
@@ -333,7 +333,8 @@ impl Storage {
                 host_cell::bucket_at_loaded_on(&task_host, &path).await.map_err(Error::new)?;
             if bucket.is_none()
                 && let Some((_, _, _, Some(url))) =
-                    local_cell::upload::blocking(|| local_cell::host_deleted_bucket_cell(&path))
+                    host_fs::blocking_async(|| local_cell::host_deleted_bucket_cell(&path))
+                        .await
                         .map_err(Error::new)?
             {
                 bucket =

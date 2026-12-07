@@ -406,9 +406,9 @@ impl Host {
     /// cladefs: fails first if the host's incarnation was decommissioned, as the bucket of any
     /// entry's reference says ([`Host::refuse_decommissioned`], board 8519).
     pub async fn retire_stale(&self) -> Result<usize, Error> {
-        let (entries, accepted_cells) = local_cell::upload::blocking(|| {
-            Ok::<_, Error>((self.entries()?, self.accepted_cells()?))
-        })?;
+        let (entries, accepted_cells) =
+            host_fs::blocking_async(|| Ok::<_, Error>((self.entries()?, self.accepted_cells()?)))
+                .await?;
         self.refuse_decommissioned(&entries).await?;
         let mut retired = 0;
         for entry in entries {
@@ -463,14 +463,14 @@ impl Host {
         // A migration it accepted, crashed before it noted the cell taken: taken, as the
         // hand-over did (TASK-713); the cell its, as its source let it go.
         let accepted = match entry.receiving() {
-            Some((migration, _)) => local_cell::upload::blocking(|| self.accepted(migration))?,
+            Some((migration, _)) => host_fs::blocking_async(|| self.accepted(migration)).await?,
             None => false,
         };
         if accepted {
             let reason = self.verify_held(&entry).await?;
             if reason.is_none() {
                 let taken = Entry { migrating: None, ..entry };
-                local_cell::upload::blocking(|| self.note(&taken))?;
+                host_fs::blocking_async(|| self.note(&taken)).await?;
                 return Ok(false);
             }
             // Only retire an accepted `Receiving` entry if the cell on disk was genuinely
@@ -479,12 +479,13 @@ impl Host {
             // journal entry intact so a retried `MigrateHandOver` sees `Some(Receiving)` and
             // defers with `UNAVAILABLE` instead of seeing `None` and falsely acknowledging `true`
             // to the source (board 15554, review 394 #2391).
-            let promoted = local_cell::upload::blocking(|| {
+            let promoted = host_fs::blocking_async(|| {
                 Ok::<_, Error>(
                     local_cell::host_ephemeral(&entry.path).is_ok_and(|eph| !eph)
                         && local_cell::host_cell(&entry.path).is_ok_and(|id| id == entry.child),
                 )
-            })?;
+            })
+            .await?;
             if promoted {
                 self.retire(&entry).await?;
                 return Ok(true);
@@ -500,12 +501,12 @@ impl Host {
         }
         // A migration being taken, which the daemon's going stopped: given up (TASK-698.4).
         if let Some((migration, _)) = entry.receiving() {
-            self.drop_moved(&entry)?;
+            host_fs::blocking_async(|| self.drop_moved(&entry)).await?;
             // Its entry and reference, then its files: dropped part way, a staging an entry names
             // is one a retry of its migration may take for whole (board 5721).
             self.retire(&entry).await?;
             let staged = staging(&entry.path, migration);
-            local_cell::upload::blocking(|| {
+            host_fs::blocking_async(|| {
                 let dropped = match host_fs::exists(&staged) {
                     Ok(false) => Ok(()),
                     Ok(true) => local_cell::remove_dir_all_on(&self.local, &staged),
@@ -514,23 +515,25 @@ impl Host {
                 if let Err(err) = dropped {
                     log::warn!("cladefsd: dropping {}, given up: {err}", staged.display());
                 }
-            });
+            })
+            .await;
             return Ok(true);
-        } else if self.holds(&entry)? {
+        } else if host_fs::blocking_async(|| self.holds(&entry)).await? {
             return Ok(false);
         }
         // If `entry.path` was committed to deletion (`store.deleted`), ensure the rename is synced
         // before retiring the bucket reference, and unlink `local-checkpoint` before forgetting
         // the journal entry so retries never confuse pending and finished retirement (review 339
         // #2020/#2021).
-        let deleting = local_cell::upload::blocking(|| local_cell::deleting_host(&entry.path))?;
+        let deleting = host_fs::blocking_async(|| local_cell::deleting_host(&entry.path)).await?;
         if !deleting && accepted_cells.contains(&entry.child) {
-            let promoted = local_cell::upload::blocking(|| {
+            let promoted = host_fs::blocking_async(|| {
                 Ok::<_, Error>(
                     local_cell::host_ephemeral(&entry.path).is_ok_and(|eph| !eph)
                         && local_cell::host_cell(&entry.path).is_ok_and(|id| id == entry.child),
                 )
-            })?;
+            })
+            .await?;
             if !promoted {
                 log::warn!(
                     "cladefsd: accepted cell {} at {} is not held on disk while acceptance record \
@@ -542,10 +545,11 @@ impl Host {
             }
         }
         if deleting {
-            local_cell::upload::blocking(|| host_fs::sync_dir(&entry.path))?;
+            host_fs::blocking_async(|| host_fs::sync_dir(&entry.path)).await?;
             self.retire_reference(&entry).await?;
-            local_cell::upload::blocking(|| local_cell::remove_local_checkpoint_host(&entry.path))?;
-            local_cell::upload::blocking(|| self.forget(entry.child))?;
+            host_fs::blocking_async(|| local_cell::remove_local_checkpoint_host(&entry.path))
+                .await?;
+            host_fs::blocking_async(|| self.forget(entry.child)).await?;
         } else {
             self.retire(&entry).await?;
         }
@@ -556,7 +560,7 @@ impl Host {
     /// finishes it.
     pub async fn retire(&self, entry: &Entry) -> Result<(), Error> {
         self.retire_reference(entry).await?;
-        local_cell::upload::blocking(|| self.forget(entry.child))
+        host_fs::blocking_async(|| self.forget(entry.child)).await
     }
 
     /// Retires the bucket reference, leaving the caller to forget the journal entry.
@@ -630,7 +634,7 @@ impl Host {
         #[cfg(any(test, feature = "testing"))]
         self.verify_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let check = || async {
-            let exists = local_cell::upload::blocking(|| host_fs::exists(&entry.path))?;
+            let exists = host_fs::blocking_async(|| host_fs::exists(&entry.path)).await?;
             if !exists {
                 return Ok(Some(format!("{} does not exist", entry.path.display())));
             }
@@ -1331,12 +1335,13 @@ async fn verify_ephemeral_dir_on(
 ) -> Result<Option<String>, Error> {
     let child = expected.child();
     let dir_buf = dir.to_path_buf();
-    let unverified = match local_cell::upload::blocking(|| {
-        read_unverified_checkpoint(host_ctx, &dir_buf, expected)
-    })? {
-        Ok(unverified) => unverified,
-        Err(reason) => return Ok(Some(reason)),
-    };
+    let unverified =
+        match host_fs::blocking_async(|| read_unverified_checkpoint(host_ctx, &dir_buf, expected))
+            .await?
+        {
+            Ok(unverified) => unverified,
+            Err(reason) => return Ok(Some(reason)),
+        };
     let ring = match unwrap_ephemeral_ring(
         host_ctx,
         dir,
@@ -1352,9 +1357,10 @@ async fn verify_ephemeral_dir_on(
     };
     let dir_buf = dir.to_path_buf();
     let checkpoint_bytes = unverified.checkpoint_bytes;
-    local_cell::upload::blocking(move || {
+    host_fs::blocking_async(move || {
         verify_ephemeral_segments_under(&dir_buf, child, &checkpoint_bytes, &ring)
     })
+    .await
 }
 
 /// Why the cell directory at `dir` is not `entry`'s ephemeral cell, whole, authenticated under its

@@ -2239,7 +2239,7 @@ impl<B: Bucket> Fetcher<B> {
         let tail = match tail {
             Some(tail) => tail,
             None => {
-                let Some(raw) = self.shared.kept_tail(key)? else {
+                let Some(raw) = self.shared.kept_tail(key).await? else {
                     return Ok(None);
                 };
                 self.shared.memory.found_tail(Source::PartCache);
@@ -2291,14 +2291,18 @@ impl<B: Bucket> Fetcher<B> {
             {
                 // Review 492 #3097: unpack Zstd directly from the reused direct-I/O bounce buffer
                 // without allocating an intermediate `Vec<u8>` for the ciphertext.
-                match self.shared.kept_with(key, number, |cached_stored, bytes| {
-                    unpack_slice_in_place(
-                        &opened_part,
-                        bytes,
-                        cached_stored == opened_part.stored,
-                        &self.shared.memory.recent,
-                    )
-                })? {
+                match self
+                    .shared
+                    .kept_with(key, number, |cached_stored, bytes| {
+                        unpack_slice_in_place(
+                            &opened_part,
+                            bytes,
+                            cached_stored == opened_part.stored,
+                            &self.shared.memory.recent,
+                        )
+                    })
+                    .await?
+                {
                     Some(Ok(plain)) => {
                         self.shared.memory.found_part(
                             Source::PartCache,
@@ -2308,13 +2312,14 @@ impl<B: Bucket> Fetcher<B> {
                         LocalPart::DiskUnpacked(plain)
                     }
                     Some(Err(extent_frame::Error::Corrupt(err))) => {
-                        self.shared.forget_kept(key, number);
+                        self.shared.forget_kept(key, number).await;
                         return Err(Error::Corrupt(format!("part {number} of {key}: {err}")));
                     }
                     Some(Err(err)) => return Err(Error::from(err)),
                     None => return Ok(None),
                 }
-            } else if let Some((cached_stored, stored)) = self.shared.kept_meta(key, number)? {
+            } else if let Some((cached_stored, stored)) = self.shared.kept_meta(key, number).await?
+            {
                 // Review 477 #3014: treat unverified `PartCache` entries as cache misses for
                 // keyless `Authenticated` readers (preserving zero remote I/O in
                 // `read_local_cached`).
@@ -2400,7 +2405,7 @@ impl<B: Bucket> Fetcher<B> {
                     let crc_verified = cached_stored == opened_part.stored;
                     let plain = if opened_part.as_is() {
                         if !crc_verified && let Err(err) = opened_part.stored.check(&stored) {
-                            self.shared.forget_kept(key, number);
+                            self.shared.forget_kept(key, number).await;
                             return Err(Error::Corrupt(format!("part {number} of {key}: {err}")));
                         }
                         PartBytes::from_box(stored.into_boxed_slice())
@@ -2416,7 +2421,7 @@ impl<B: Bucket> Fetcher<B> {
                                 // Review 477 #3014: evict detected bad `PartCache` entry even on
                                 // the local-only read path so subsequent reads don't repeat the
                                 // corruption error.
-                                self.shared.forget_kept(key, number);
+                                self.shared.forget_kept(key, number).await;
                                 return Err(Error::Corrupt(format!(
                                     "part {number} of {key}: {err}"
                                 )));
@@ -2573,7 +2578,8 @@ impl<B: Bucket> Fetcher<B> {
             let cache = cache.clone();
             let key_owned = key.to_owned();
             let raw_tail = tail.raw.clone();
-            let kept_tail = blocking(move || cache.keep_tail(&key_owned, &raw_tail));
+            let kept_tail =
+                host_fs::blocking_async(move || cache.keep_tail(&key_owned, &raw_tail)).await;
             if let Err(err) = kept_tail {
                 log::warn!("cladefs: keeping tail of {key} before range hydration: {err}");
                 return Ok(Hydrated::default());
@@ -2606,7 +2612,9 @@ impl<B: Bucket> Fetcher<B> {
                     let bytes_len = stored_bytes.len() as u64;
                     let stored_meta = opened.stored;
                     let raw_tail = tail.raw.clone();
-                    if blocking(move || {
+                    // Best-effort hydration: cache write failures already log and count on the
+                    // shard; skip incrementing hydrated totals on error.
+                    if host_fs::blocking_async(move || {
                         cache.keep_part_verified(
                             &key_owned,
                             part,
@@ -2615,7 +2623,8 @@ impl<B: Bucket> Fetcher<B> {
                             &raw_tail,
                         )
                     })
-                    .unwrap_or(false)
+                    .await
+                    .is_ok_and(|kept| kept)
                     {
                         total.parts += 1;
                         total.bytes += bytes_len;
@@ -3060,7 +3069,7 @@ impl<B: Bucket> Fetcher<B> {
                 // Rare race: we joined a local demand flight after it already began unpacking in
                 // place, or it hit an already-unpacked `PartMemory` entry. The flight wrote stored
                 // bytes to `PartCache` via `keep()` before unpacking, so read them locally first.
-                if let Some((cached_stored, bytes)) = self.shared.kept_meta(key, part)? {
+                if let Some((cached_stored, bytes)) = self.shared.kept_meta(key, part).await? {
                     let (corrupt, unverified_auth) =
                         match tail.opened(&self.shared.memory.keys, key) {
                             Ok(opened_parts) => {
@@ -3082,7 +3091,7 @@ impl<B: Bucket> Fetcher<B> {
                             "cladefs: part {part} of {key} in PartCache fails its authentication \
                              tag on stored_part; evicting and refetching"
                         );
-                        self.shared.forget_kept(key, part);
+                        self.shared.forget_kept(key, part).await;
                     } else if !unverified_auth {
                         self.shared.memory.found_part(
                             Source::PartCache,
@@ -3274,9 +3283,10 @@ impl<B: Bucket> Fetcher<B> {
                     let raw_tail = tail.raw.clone();
                     // Best-effort disk hydration from already-verified stored bytes; errors leave
                     // `cache.holds(key, part) == false` for accurate accounting.
-                    let _ = blocking(move || {
+                    let _ = host_fs::blocking_async(move || {
                         cache_bg.keep_part_verified(&key_owned, part, &bytes, &stored, &raw_tail)
-                    });
+                    })
+                    .await;
                 }
                 if new && cache.holds(key, part) {
                     total.parts += 1;
@@ -3325,24 +3335,6 @@ impl Drop for HydratingGuard<'_> {
                 removed.budget.cancel(ticket);
             }
         }
-    }
-}
-
-/// Runs `io`, which blocks on files, as a task of a multi-threaded runtime may: in
-/// `block_in_place`, which hands the runtime's other tasks to another of its threads meanwhile, as
-/// those of the runtime a host's cells share need, which their fetches and uploads run on
-/// (TASK-92.21). On an executor of another kind, or none, it runs as it is.
-#[allow(clippy::disallowed_methods, reason = "the work waits on files alone")]
-fn blocking<T>(io: impl FnOnce() -> T) -> T {
-    // TASK-685.1: madsim's one thread runs it as it is.
-    #[cfg(madsim)]
-    return host_fs::may_block(io);
-    #[cfg(not(madsim))]
-    match tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
-            tokio::task::block_in_place(|| host_fs::may_block(io))
-        }
-        _ => host_fs::may_block(io),
     }
 }
 
@@ -3640,14 +3632,17 @@ impl<B: Bucket> Fetching<B> {
             let opened_part = part_of(&opened_parts, key, part)?;
             if opened_part.is_keyed_open() && !opened_part.as_is() {
                 tried_zstd_in_place = true;
-                match self.kept_with(key, part, |cached_stored, bytes| {
-                    unpack_slice_in_place(
-                        &opened_part,
-                        bytes,
-                        cached_stored == opened_part.stored,
-                        &self.memory.recent,
-                    )
-                })? {
+                match self
+                    .kept_with(key, part, |cached_stored, bytes| {
+                        unpack_slice_in_place(
+                            &opened_part,
+                            bytes,
+                            cached_stored == opened_part.stored,
+                            &self.memory.recent,
+                        )
+                    })
+                    .await?
+                {
                     Some(Ok(plain)) => {
                         let priority = self
                             .memory
@@ -3671,7 +3666,7 @@ impl<B: Bucket> Fetching<B> {
                             "cladefs: part {part} of {key} in PartCache fails its authentication \
                              tag: {err}; evicting and refetching"
                         );
-                        self.forget_kept(key, part);
+                        self.forget_kept(key, part).await;
                     }
                     Some(Err(err)) => return Err(Error::from(err)),
                     None => {}
@@ -3681,7 +3676,7 @@ impl<B: Bucket> Fetching<B> {
         let cached_disk = if tried_zstd_in_place {
             None
         } else {
-            match self.kept_meta(key, part)? {
+            match self.kept_meta(key, part).await? {
                 Some((cached_stored, bytes)) => {
                     // Review 473 #2983 & board 2530 (TASK-567): if we hold the key, verify cached
                     // bytes against the AEAD/GMAC tag before serving them, unpacking owned
@@ -3734,7 +3729,7 @@ impl<B: Bucket> Fetching<B> {
                                 "cladefs: part {part} of {key} in PartCache fails its \
                                  authentication tag: {err}; evicting and refetching"
                             );
-                            self.forget_kept(key, part);
+                            self.forget_kept(key, part).await;
                             None
                         }
                         Err(None) => None,
@@ -3836,7 +3831,7 @@ impl<B: Bucket> Fetching<B> {
                     }
                 };
                 let Some(fetched) = fetched else { return Ok(FetchedPart::Gone) };
-                self.keep(key, part, &fetched, &stored, &tail.raw);
+                self.keep(key, part, &fetched, &stored, &tail.raw).await;
                 (fetched, source)
             }
         };
@@ -3930,7 +3925,7 @@ impl<B: Bucket> Fetching<B> {
                     let fetched = fetched?;
                     if let Some(bytes) = fetched {
                         shared.memory.found_part(Source::Bucket, stored.len, priority);
-                        shared.keep(&key, part, &bytes, &stored, &tail.raw);
+                        shared.keep(&key, part, &bytes, &stored, &tail.raw).await;
                         Ok(Some(Arc::<[u8]>::from(bytes)))
                     } else {
                         Ok(None)
@@ -4020,7 +4015,7 @@ impl<B: Bucket> Fetching<B> {
         self.memory.found_tail(Source::Bucket);
         self.memory.tails.lock().unwrap().insert_ready(key, Arc::new(parsed_tail), tail_size);
         let key_owned = key.to_owned();
-        let (parts_kept, bytes_kept) = blocking(|| {
+        let (parts_kept, bytes_kept) = host_fs::blocking_async(|| {
             if let Err(err) = cache.keep_tail(&key_owned, &raw_tail) {
                 log::warn!("cladefs: keeping hydrated tail of {key_owned} in the cache: {err}");
                 return (0u64, 0u64);
@@ -4053,7 +4048,8 @@ impl<B: Bucket> Fetching<B> {
                 }
             }
             (count, written_bytes)
-        });
+        })
+        .await;
         // Release the full object buffer BEFORE releasing the budget byte reservation (review 372 #2211).
         drop(bytes);
         drop(slot);
@@ -4232,7 +4228,7 @@ impl<B: Bucket> Fetching<B> {
             self.memory.record_bucket_get(BucketGetKind::Coalesced, fetched.len() as u64);
             let slices = validate_coalesced_run(key, start, &fetched, &claimed_run)?;
             let key_owned = key.to_owned();
-            let (parts_kept, bytes_kept) = blocking(|| {
+            let (parts_kept, bytes_kept) = host_fs::blocking_async(|| {
                 let mut count = 0u64;
                 let mut bytes = 0u64;
                 for ((part, range), &(_, stored)) in slices.iter().zip(claimed_run.iter()) {
@@ -4255,7 +4251,8 @@ impl<B: Bucket> Fetching<B> {
                     }
                 }
                 (count, bytes)
-            });
+            })
+            .await;
             drop(fetched);
             drop(slot);
             for &(_, stored) in &claimed_run {
@@ -4323,11 +4320,11 @@ impl<B: Bucket> Fetching<B> {
         self.memory.recent.get_bucket_stored_entry(key, part, expected)
     }
 
-    /// What `io` does with the files of its cache, if it keeps one: as a task that blocks may,
-    /// holding up none of the runtime's others ([`blocking`]).
-    fn cached<T>(&self, io: impl FnOnce(&Cache) -> T) -> Option<T> {
+    /// What `io` does with the files of its cache, if it keeps one: behind the unified async disk
+    /// boundary ([`host_fs::blocking_async`]).
+    async fn cached<T>(&self, io: impl FnOnce(&Cache) -> T) -> Option<T> {
         let cache = self.cache.as_deref()?;
-        Some(blocking(|| io(cache)))
+        Some(host_fs::blocking_async(|| io(cache)).await)
     }
 
     /// The stored bytes of part `part` of the object at `key`, along with the `Stored` descriptor
@@ -4336,12 +4333,15 @@ impl<B: Bucket> Fetching<B> {
     /// treated as cache misses so the discovering read falls back to the bucket instead of failing
     /// (board 15093, review 318 #1845), while unexpected non-disk local errors (e.g. `EISDIR`)
     /// fail hard so bugs do not silently turn into bucket traffic (TASK-528).
-    fn kept_meta(
+    async fn kept_meta(
         &self,
         key: &str,
         part: u64,
     ) -> Result<Option<(extent_frame::Stored, Vec<u8>)>, Error> {
-        match self.cached(|cache| cache.part_meta(key, part)).unwrap_or(Ok(None)) {
+        let Some(result) = self.cached(|cache| cache.part_meta(key, part)).await else {
+            return Ok(None);
+        };
+        match result {
             Ok(found) => Ok(found),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
@@ -4359,13 +4359,16 @@ impl<B: Bucket> Fetching<B> {
     /// Reads part `part` of `key` from `PartCache` directly into a reused direct-I/O bounce buffer
     /// and invokes `f(cached_stored, bytes)` in place without allocating an intermediate `Vec<u8>`
     /// (board 2530 / TASK-567, review 492 #3097).
-    fn kept_with<R>(
+    async fn kept_with<R>(
         &self,
         key: &str,
         part: u64,
         f: impl FnMut(extent_frame::Stored, &mut [u8]) -> R,
     ) -> Result<Option<R>, Error> {
-        match self.cached(|cache| cache.with_part(key, part, f)).unwrap_or(Ok(None)) {
+        let Some(result) = self.cached(|cache| cache.with_part(key, part, f)).await else {
+            return Ok(None);
+        };
+        match result {
             Ok(found) => Ok(found),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
@@ -4531,8 +4534,8 @@ impl<B: Bucket> Fetching<B> {
 
     /// Evicts a corrupted or tag-invalid cached part from the local `PartCache` (review 473
     /// #2983).
-    fn forget_kept(&self, key: &str, part: u64) {
-        if let Some(Err(err)) = self.cached(|cache| cache.forget_part(key, part)) {
+    async fn forget_kept(&self, key: &str, part: u64) {
+        if let Some(Err(err)) = self.cached(|cache| cache.forget_part(key, part)).await {
             log::warn!("cladefs: evicting corrupt part {part} of {key} from the cache: {err}");
         }
     }
@@ -4540,7 +4543,7 @@ impl<B: Bucket> Fetching<B> {
     /// Keeps `bytes`, part `part`'s stored bytes (already verified against `stored`), in the
     /// cache, re-keeping `tail` first if the cache evicted or forgot `key`'s tail while it stayed
     /// in fetcher RAM (board 2528 / TASK-566, board 2530 / TASK-567).
-    fn keep(
+    async fn keep(
         &self,
         key: &str,
         part: u64,
@@ -4549,7 +4552,7 @@ impl<B: Bucket> Fetching<B> {
         tail: &object::Tail,
     ) {
         if let Some(Err(err)) =
-            self.cached(|cache| cache.keep_part_verified(key, part, bytes, stored, tail))
+            self.cached(|cache| cache.keep_part_verified(key, part, bytes, stored, tail)).await
         {
             log::warn!("cladefs: keeping part {part} of {key} in the cache: {err}");
         }
@@ -4602,7 +4605,7 @@ impl<B: Bucket> Fetching<B> {
         key: &str,
         given: impl Future<Output = Slot>,
     ) -> Result<Option<(Arc<Tail>, u64)>, Error> {
-        let tail = match self.kept_tail(key)? {
+        let tail = match self.kept_tail(key).await? {
             Some(tail) => {
                 trace::note(Some(Source::PartCache));
                 self.memory.found_tail(Source::PartCache);
@@ -4621,7 +4624,7 @@ impl<B: Bucket> Fetching<B> {
                     .bytes
                     .fetch_add(wire_bytes, Ordering::Relaxed);
                 self.memory.found_tail(Source::Bucket);
-                self.keep_tail(key, &tail);
+                self.keep_tail(key, &tail).await;
                 tail
             }
         };
@@ -4634,8 +4637,11 @@ impl<B: Bucket> Fetching<B> {
     /// the cache ([`Cache::tail`]). Hardware disk I/O errors already recorded against shard health
     /// fall back to the bucket (board 15093, review 318 #1845); unexpected non-disk local errors
     /// fail hard (TASK-528).
-    fn kept_tail(&self, key: &str) -> Result<Option<object::Tail>, Error> {
-        match self.cached(|cache| cache.tail(key)).unwrap_or(Ok(None)) {
+    async fn kept_tail(&self, key: &str) -> Result<Option<object::Tail>, Error> {
+        let Some(result) = self.cached(|cache| cache.tail(key)).await else {
+            return Ok(None);
+        };
+        match result {
             Ok(tail) => Ok(tail),
             Err(err) if crate::cache::is_disk_io_error(&err) => {
                 log::warn!(
@@ -4649,8 +4655,8 @@ impl<B: Bucket> Fetching<B> {
     }
 
     /// Keeps `tail`, the tail of the object at `key`, as read, in the cache.
-    fn keep_tail(&self, key: &str, tail: &object::Tail) {
-        if let Some(Err(err)) = self.cached(|cache| cache.keep_tail(key, tail)) {
+    async fn keep_tail(&self, key: &str, tail: &object::Tail) {
+        if let Some(Err(err)) = self.cached(|cache| cache.keep_tail(key, tail)).await {
             log::warn!("cladefs: keeping the tail of {key} in the cache: {err}");
         }
     }

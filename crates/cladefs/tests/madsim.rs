@@ -1438,6 +1438,19 @@ async fn uploaded_commits_survive_attrition() {
     survives(Profile::PLAIN).await;
 }
 
+/// Multi-daemon attrition with realistic NVMe disk latency and pre-op yields active on every
+/// async disk boundary (`host_fs::blocking_async`), exercising task interleavings across disk I/O
+/// and slow fsyncs.
+#[madsim::test]
+async fn uploaded_commits_survive_attrition_with_disk_latency() {
+    survives(Profile {
+        kept: Kept::peers(3),
+        disk_latency: host_fs::faults::Latency::NVME,
+        ..Profile::PLAIN
+    })
+    .await;
+}
+
 /// cladefs: doc-34, board 16533: the attrition profile, its cold bucket Cloud Storage's regional
 /// bucket over the simulated network, every request a gRPC call of the production client to the
 /// simulated GCS, its hosts cut off it at times.
@@ -1914,6 +1927,8 @@ struct Profile {
     /// cladefs: whether its bucket is Cloud Storage's, of this layout, over the simulated network
     /// ([`gcs_world`], doc-34).
     grpc_gcs: Option<bucket_cell::gcs_server::Layout>,
+    /// Simulated per-op disk latency for async disk scopes (`host_fs::blocking_async`).
+    disk_latency: host_fs::faults::Latency,
 }
 
 impl Profile {
@@ -1939,6 +1954,7 @@ impl Profile {
         large: false,
         gcs: false,
         grpc_gcs: None,
+        disk_latency: host_fs::faults::Latency::NONE,
     };
 
     /// cladefs: the bucket spacing its writes of one key as GCS does (board 16307): every rule of
@@ -2000,6 +2016,11 @@ impl Profile {
             // Drawn last, so that the draws before it are as they were.
             large: rng.gen_bool(0.3),
             grpc_gcs: None,
+            disk_latency: if rng.gen_bool(0.3) {
+                host_fs::faults::Latency::NVME
+            } else {
+                host_fs::faults::Latency::NONE
+            },
         };
         eprintln!("swarm: {profile:?}");
         profile
@@ -2381,6 +2402,20 @@ async fn attrition(profile: Profile) -> Result<(), String> {
 
 /// [`attrition`], on the node it runs on.
 async fn attrition_of(profile: Profile) -> Result<(), String> {
+    struct ResetLatency(bool);
+    impl Drop for ResetLatency {
+        fn drop(&mut self) {
+            if self.0 {
+                host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+            }
+        }
+    }
+    let _reset_latency = if profile.disk_latency != host_fs::faults::Latency::NONE {
+        host_fs::faults::set_latency(profile.disk_latency);
+        ResetLatency(true)
+    } else {
+        ResetLatency(false)
+    };
     use madsim::rand::Rng as _;
     const ROUNDS: u64 = 5;
     const WRITES: u64 = 6;

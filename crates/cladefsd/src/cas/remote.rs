@@ -906,7 +906,7 @@ pub(crate) async fn read_at_gen(
     };
     let unpack = || stored.unpack(&digest.sha, &bytes);
     let unpacked = match stored.len >= 1 << 20 {
-        true => local_cell::upload::blocking(unpack),
+        true => host_fs::blocking_async(unpack).await,
         false => unpack(),
     };
     match unpacked {

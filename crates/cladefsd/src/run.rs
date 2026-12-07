@@ -165,7 +165,7 @@ impl Runtime {
         #[cfg(not(madsim))]
         drop(self.handle.spawn_blocking(move || host_fs::may_block(work)));
         #[cfg(madsim)]
-        drop(tokio::spawn(async move { host_fs::may_block(work) }));
+        drop(tokio::spawn(async move { host_fs::blocking_async(work).await }));
     }
 }
 
@@ -241,8 +241,11 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
         return done.map_err(|err| err.to_string());
     }
     #[cfg(madsim)]
-    return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host_fs::may_block(work)))
-        .map_err(|_| "it panicked".to_owned());
+    return host_fs::blocking_async(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .map_err(|_| "it panicked".to_owned())
+    })
+    .await;
 }
 
 /// Runs `work`, which blocks on the host's disk, during a `Drop` cleanup: off the current Tokio

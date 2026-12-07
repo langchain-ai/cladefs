@@ -151,6 +151,75 @@ async fn hosts_whose_cache_disk_died_boot_again() {
     }
 }
 
+/// A stalled or slow part-cache shard (`stall_disk` / `slow_disk`) blocks or slows only async
+/// disk scopes touching that mount; operations on healthy shards and daemon control calls continue
+/// serving until the stalled disk is released.
+#[madsim::test]
+async fn stalled_cache_disk_does_not_stall_healthy_host_or_shard() {
+    let (bucket, _) = crate::world();
+    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let host = nodes[0].id();
+    let _daemon = served(host, crate::STARTED_WITHIN).await.unwrap();
+    let handle = madsim::runtime::Handle::current();
+    let node = handle.get_node(host).unwrap();
+
+    let cache0 = roots[0].join("part-cache");
+    let cache1_mount = roots[0].join("cache1");
+    let cache1 = cache1_mount.join("part-cache");
+    host_fs::faults::stall_disk(host, &cache1_mount);
+
+    let stalled_path = cache1.join("stall-probe");
+    let stalled_task = node.spawn(async move {
+        host_fs::blocking_async(move || host_fs::write(&stalled_path, b"probe")).await.unwrap();
+    });
+
+    // Give the stalled task a chance to hit the stalled mount.
+    madsim::time::sleep(Duration::from_millis(20)).await;
+    assert!(!stalled_task.is_finished(), "task touching stalled cache1 must remain blocked");
+
+    // Healthy shard cache0 completes promptly while cache1 is stalled.
+    let healthy_path = cache0.join("healthy-probe");
+    node.spawn(async move {
+        host_fs::blocking_async(move || host_fs::write(&healthy_path, b"ok")).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(!stalled_task.is_finished(), "stalled cache1 task stays blocked until unstalled");
+
+    // Releasing the stall unblocks the waiting task promptly.
+    host_fs::faults::unstall_disk(host, &cache1_mount);
+    stalled_task.await.unwrap();
+
+    // Slowing cache1 adds virtual latency only to scopes touching cache1, not cache0.
+    let extra = Duration::from_millis(40);
+    host_fs::faults::slow_disk(host, &cache1_mount, extra);
+    let slow_path = cache1.join("slow-probe");
+    let fast_path = cache0.join("fast-probe");
+    let (slow_elapsed, fast_elapsed) = node
+        .spawn(async move {
+            let t0 = madsim::time::Instant::now();
+            host_fs::blocking_async(move || host_fs::write(&slow_path, b"slow")).await.unwrap();
+            let slow_elapsed = t0.elapsed();
+
+            let t1 = madsim::time::Instant::now();
+            host_fs::blocking_async(move || host_fs::write(&fast_path, b"fast")).await.unwrap();
+            let fast_elapsed = t1.elapsed();
+            (slow_elapsed, fast_elapsed)
+        })
+        .await
+        .unwrap();
+    host_fs::faults::heal_slow_disk(host, &cache1_mount);
+    assert!(
+        slow_elapsed >= extra,
+        "slow cache1 op took only {slow_elapsed:?}, expected >= {extra:?}"
+    );
+    assert!(
+        fast_elapsed < extra,
+        "healthy cache0 op should not inherit cache1 delay: {fast_elapsed:?}"
+    );
+}
+
 /// Board 15049: a failed part-cache eviction (`Evicted::Punch` / `Evicted::Remove` EIO) restores
 /// parts or objects to memory (or queues pending removal) so nothing is left unaccounted on disk.
 #[test]

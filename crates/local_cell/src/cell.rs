@@ -2597,7 +2597,7 @@ impl<D: Dir> LocalCell<D> {
         let flushed = match &mut flushing {
             Some(_) if !self.flush_pending() => Ok(()),
             Some(flushing) => {
-                crate::upload::blocking(|| self.flush_locked(flushing, &mut Flush::default()))
+                host_fs::blocking_async(|| self.flush_locked(flushing, &mut Flush::default())).await
             }
             // With the rule off, as if the commits a flush in flight took were durable.
             None if !self.durability.with(Mutex::lock).queued() => Ok(()),
@@ -2606,7 +2606,7 @@ impl<D: Dir> LocalCell<D> {
         // cladefs: its durability deferred, and no flush to make it durable, made durable as it
         // closes, whether or not its flush failed, as a fork's making would have: whole on the
         // disk for its next opening (board 7420).
-        let settled = crate::upload::blocking(|| self.dir.settle());
+        let settled = host_fs::blocking_async(|| self.dir.settle()).await;
         let mut flushed = match (flushed, settled) {
             (Ok(()), settled) => {
                 settled.context("making the cell durable as it closes, its durability deferred")
@@ -2658,7 +2658,8 @@ impl<D: Dir> LocalCell<D> {
                 && let Some(flushing) = &mut final_flushing
                 && self.flush_pending()
                 && let Err(error) =
-                    crate::upload::blocking(|| self.flush_locked(flushing, &mut Flush::default()))
+                    host_fs::blocking_async(|| self.flush_locked(flushing, &mut Flush::default()))
+                        .await
             {
                 self.lock().fail(&error);
                 if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
@@ -2686,7 +2687,7 @@ impl<D: Dir> LocalCell<D> {
                     true => Vec::new(),
                 }
             };
-            crate::upload::blocking(|| self.remove_raw(raw));
+            host_fs::blocking_async(|| self.remove_raw(raw)).await;
             // cladefs: clear open reserve while still holding the directory claim so a closed
             // LocalCell kept alive by a reader never wipes a reopened store's reserve on drop
             // (board 5442).
@@ -2754,7 +2755,7 @@ impl<D: Dir> LocalCell<D> {
         // Not while a commit, or a closing between commits, waits for the writes in progress.
         loop {
             if let Some(write) =
-                crate::upload::blocking(|| self.try_begin_write(extent, offset, len))?
+                host_fs::blocking_async(|| self.try_begin_write(extent, offset, len)).await?
             {
                 return Ok(write);
             }
@@ -3609,7 +3610,7 @@ impl<D: Dir> LocalCell<D> {
                 drop(committing);
                 continue;
             }
-            crate::upload::blocking(|| self.check_framing_backpressure())?;
+            host_fs::blocking_async(|| self.check_framing_backpressure()).await?;
             return Ok(committing);
         }
     }
@@ -5459,7 +5460,8 @@ impl<D: Dir> LocalCell<D> {
             let mut timed = Flush::default();
             timed.phases.took(flush::WAIT, asked);
             // Its syncs on the disk, holding the thread: handed its other tasks meanwhile.
-            let flushed = crate::upload::blocking(|| self.flush_locked(&mut logs, &mut timed));
+            let flushed =
+                host_fs::blocking_async(|| self.flush_locked(&mut logs, &mut timed)).await;
             drop(_turn);
             drop(logs);
             timed.phases.runnable_us = waits.us();
@@ -5942,7 +5944,7 @@ impl<D: Dir> LocalCell<D> {
     ) -> Result<(), Error> {
         let write = self.begin_write(extent, offset, len).await?;
         let piece = (piece as u64 / SECTOR).max(1) * SECTOR;
-        crate::upload::blocking(|| -> Result<(), Error> {
+        host_fs::blocking_async(|| -> Result<(), Error> {
             let need = len.min(piece) as usize;
             let mut run = |scratch: &mut [u8]| -> Result<(), Error> {
                 let mut at = 0;
@@ -5985,6 +5987,7 @@ impl<D: Dir> LocalCell<D> {
             write.finish();
             Ok(())
         })
+        .await
     }
 
     /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth, so

@@ -1505,8 +1505,8 @@ fn receive(
                     };
                     connection.daemon().spawn(receive(connection.clone(), receiver, gone));
                     // The task does nothing more: its receiving goes on in another. Inline under
-                    // madsim, which has one thread (`upload::blocking`, doc-24 step 11).
-                    local_cell::upload::blocking(move || connection.serve_in_turn(work));
+                    // madsim, which has one thread (`host_fs::blocking_async`, doc-24 step 11).
+                    host_fs::blocking_async(move || connection.serve_in_turn(work)).await;
                     return;
                 }
                 Ok(None) => break,
@@ -3505,9 +3505,10 @@ impl Connection {
         // restore forked, holds the version's state, or is refused, as it is (TASK-194).
         let mut there = None;
         if let codec::Opening::ForkOf { tenant, cell, version, capacity } = *how
-            && local_cell::upload::blocking(|| {
+            && host_fs::blocking_async(|| {
                 Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
-            })?
+            })
+            .await?
         {
             let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
             let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
@@ -3625,9 +3626,10 @@ impl Connection {
                 open_cell
             }
             (None, &codec::Opening::LocalEphemeral { tenant, cell, committed, capacity: _ }) => {
-                let exists = local_cell::upload::blocking(|| {
+                let exists = host_fs::blocking_async(|| {
                     Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
-                })?;
+                })
+                .await?;
                 if !exists {
                     return Err(Errno::ENOENT);
                 }
@@ -3664,9 +3666,10 @@ impl Connection {
                 open_cell
             }
             (None, &codec::Opening::ExistingEphemeralMemory { tenant, cell, capacity: _ }) => {
-                let exists = local_cell::upload::blocking(|| {
+                let exists = host_fs::blocking_async(|| {
                     Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
-                })?;
+                })
+                .await?;
                 if !exists {
                     return Err(Errno::ENOENT);
                 }

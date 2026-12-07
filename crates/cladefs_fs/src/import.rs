@@ -158,7 +158,7 @@ pub async fn import_memory_keeping_on(
     }
     let page = cladefs_core::OpenCell::BLOCK_SIZE as u64;
     let source_path = file.to_owned();
-    let (mut source, size) = local_cell::upload::blocking(move || -> Result<_, Error> {
+    let (mut source, size) = host_fs::blocking_async(move || -> Result<_, Error> {
         let (opened, metadata) = open_regular_file(&source_path, false).map_err(Error::new)?;
         let size = metadata.len();
         if size == 0 || !size.is_multiple_of(page) {
@@ -168,10 +168,11 @@ pub async fn import_memory_keeping_on(
             )));
         }
         Ok((opened, size))
-    })?;
-    if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
+    })
+    .await?;
+    if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
         Storage::delete_on(host, path).await?;
-    } else if local_cell::upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+    } else if host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
         return Err(Error::new(Errno::EEXIST));
     }
     let capacity = memory_capacity(size);
@@ -251,7 +252,7 @@ pub async fn import_memory_keeping_on(
         None
     };
     cladefs_core::open_cell::release(open_cell).await;
-    if let Err(err) = local_cell::upload::blocking(|| Storage::made_on(host, path)) {
+    if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
         unfinished.delete().await;
         return Err(err);
     }

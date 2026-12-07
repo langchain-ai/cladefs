@@ -965,9 +965,9 @@ pub(crate) async fn serve_read(
                 .collect()
         };
         if !missed.is_empty() {
-            let hits = local_cell::upload::blocking(|| {
-                cas.store.lookup_local_batch(&missed, &cas.settings)
-            });
+            let hits =
+                host_fs::blocking_async(|| cas.store.lookup_local_batch(&missed, &cas.settings))
+                    .await;
             for (&sha, &(pack, stored, own, ref remote_key)) in &hits {
                 if cas.place(sha, stored.raw_len, pack, stored, own) {
                     placements.insert(sha, super::Local { pack, stored, own });
@@ -1119,7 +1119,7 @@ pub(crate) async fn serve_read(
                     };
                     let pack_ref = Arc::clone(&pack);
                     let read =
-                        local_cell::upload::blocking(move || pack_ref.read_slice(file_off, take));
+                        host_fs::blocking_async(move || pack_ref.read_slice(file_off, take)).await;
                     let buf = match read {
                         Ok(buf) => buf,
                         Err(err) => {

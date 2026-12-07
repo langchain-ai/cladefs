@@ -106,6 +106,14 @@ fn run_plain(seed: u64) -> Result<(), String> {
     runtime.block_on(attrition(Profile::PLAIN))
 }
 
+fn run_plain_nvme(seed: u64) -> Result<(), String> {
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+    runtime.block_on(attrition(Profile {
+        disk_latency: host_fs::faults::Latency::NVME,
+        ..Profile::PLAIN
+    }))
+}
+
 fn run_peers_cache(seed: u64) -> Result<(), String> {
     let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
     runtime.block_on(attrition(Profile {
@@ -143,6 +151,7 @@ fn madsim_perf_baseline() {
 
     let rows = [
         measure_seeds("plain", count, run_plain),
+        measure_seeds("plain_nvme", count, run_plain_nvme),
         measure_seeds("peers_cache", count, run_peers_cache),
         measure_seeds("bases", count, run_bases),
         measure_seeds("ephemeral", count, run_ephemeral),

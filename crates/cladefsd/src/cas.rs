@@ -1500,7 +1500,7 @@ pub(crate) async fn start_on(
     )
     .await
     .map_err(|err| failed(format!("reading bucket identity: {err}")))?;
-    let (cas, tasks) = local_cell::upload::blocking(|| {
+    let (cas, tasks) = host_fs::blocking_async(|| {
         let disk = HostDisk::of_on(daemon.host.bucket_host(), &root)?;
         Cas::open(
             mesh,
@@ -1513,6 +1513,7 @@ pub(crate) async fn start_on(
             runtime,
         )
     })
+    .await
     .map_err(|err| failed(format!("its packs in {}: {err}", dir.display())))?;
     if daemon.cas.set(Arc::clone(&cas)).is_err() {
         return Err(failed("started already".to_owned()));
@@ -3709,7 +3710,7 @@ impl Cas {
         let total: u64 = blobs.iter().map(|(_, data)| data.len() as u64).sum();
         let check = || blobs.iter().map(check_blob).collect::<Vec<_>>();
         let mut answers = match total >= 1 << 20 {
-            true => local_cell::upload::blocking(check),
+            true => host_fs::blocking_async(check).await,
             false => check(),
         };
         let push_below = self.settings.push_below_bytes;
@@ -3767,7 +3768,7 @@ impl Cas {
                 continue;
             }
             let record =
-                local_cell::upload::blocking(|| format::Record::of(digest.sha, &data, level));
+                host_fs::blocking_async(|| format::Record::of(digest.sha, &data, level)).await;
             let packed = store::packed_bytes(std::slice::from_ref(&record));
             let retained_large =
                 || {
@@ -3833,9 +3834,10 @@ impl Cas {
                     continue;
                 }
             }
-            let written = local_cell::upload::blocking(|| {
+            let written = host_fs::blocking_async(|| {
                 self.store.pack_of(std::slice::from_ref(&record), reservation.total())
-            });
+            })
+            .await;
             match written {
                 Ok(pack) => {
                     let _ = reservation.commit();
@@ -3860,12 +3862,13 @@ impl Cas {
             let written = match self.store.check_writable() {
                 Err(refused) => Err(refused),
                 Ok(()) => {
-                    let records = local_cell::upload::blocking(|| {
+                    let records = host_fs::blocking_async(|| {
                         small
                             .iter()
                             .map(|(_, digest, data)| format::Record::of(digest.sha, data, level))
                             .collect::<Vec<_>>()
-                    });
+                    })
+                    .await;
                     let records_bytes = store::records_disk_bytes(&records);
                     // Charge EVERY buffer retained across both `reclaim_cache().await` and
                     // `writer.append_with_permit(...).await` BEFORE awaiting the writer (review
@@ -4137,16 +4140,17 @@ impl Cas {
             return Err(refused);
         }
         let mut streaming_pack =
-            local_cell::upload::blocking(|| self.store.begin_stream_pack(digest.size, reservation))
+            host_fs::blocking_async(|| self.store.begin_stream_pack(digest.size, reservation))
+                .await
                 .map_err(|err| {
                     Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
                 })?;
         let mut written = first.data.len() as u64;
         if !first.data.is_empty()
             && let Err(err) =
-                local_cell::upload::blocking(|| streaming_pack.write_chunk(&first.data))
+                host_fs::blocking_async(|| streaming_pack.write_chunk(&first.data)).await
         {
-            local_cell::upload::blocking(|| streaming_pack.abort());
+            host_fs::blocking_async(|| streaming_pack.abort()).await;
             return Err(Status::unavailable(format!("keeping the blob on the host's disk: {err}")));
         }
         loop {
@@ -4154,19 +4158,19 @@ impl Cas {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(status) => {
-                    local_cell::upload::blocking(|| streaming_pack.abort());
+                    host_fs::blocking_async(|| streaming_pack.abort()).await;
                     return Err(status);
                 }
             };
             if let Err(status) = check_next(&next, written) {
-                local_cell::upload::blocking(|| streaming_pack.abort());
+                host_fs::blocking_async(|| streaming_pack.abort()).await;
                 return Err(status);
             }
             if !next.data.is_empty() {
                 if let Err(err) =
-                    local_cell::upload::blocking(|| streaming_pack.write_chunk(&next.data))
+                    host_fs::blocking_async(|| streaming_pack.write_chunk(&next.data)).await
                 {
-                    local_cell::upload::blocking(|| streaming_pack.abort());
+                    host_fs::blocking_async(|| streaming_pack.abort()).await;
                     return Err(Status::unavailable(format!(
                         "keeping the blob on the host's disk: {err}"
                     )));
@@ -4174,7 +4178,7 @@ impl Cas {
                 written += next.data.len() as u64;
             }
         }
-        let pack = match local_cell::upload::blocking(|| streaming_pack.finish(digest.sha)) {
+        let pack = match host_fs::blocking_async(|| streaming_pack.finish(digest.sha)).await {
             Ok(pack) => pack,
             Err(store::StreamFinishError::Mismatch(msg)) => {
                 return Err(Status::invalid_argument(msg));
@@ -4297,9 +4301,9 @@ impl Cas {
         let mut local = self.index.lock().unwrap().get(&digest.sha).and_then(|entry| entry.local);
         if local.is_none() && self.index_has_evictions() {
             let missed = HashSet::from([digest.sha]);
-            let hits = local_cell::upload::blocking(|| {
-                self.store.lookup_local_batch(&missed, &self.settings)
-            });
+            let hits =
+                host_fs::blocking_async(|| self.store.lookup_local_batch(&missed, &self.settings))
+                    .await;
             if let Some(&(pack, stored, own, ref remote_key)) = hits.get(&digest.sha) {
                 self.place(digest.sha, stored.raw_len, pack, stored, own);
                 if let Some((key, remote_verified)) = remote_key {
@@ -4345,9 +4349,9 @@ impl Cas {
                             break;
                         };
                         let pack_ref = Arc::clone(&pack);
-                        let read = local_cell::upload::blocking(move || {
-                            pack_ref.read_slice(file_off, take)
-                        });
+                        let read =
+                            host_fs::blocking_async(move || pack_ref.read_slice(file_off, take))
+                                .await;
                         let buf = match read {
                             Ok(buf) => buf,
                             Err(err) => {
@@ -4847,7 +4851,7 @@ impl Cas {
             let again = std::mem::take(&mut *cas.announcing.failed.lock().unwrap());
             let located: Vec<(Sha, peer::proto::CasLocation)> = match changed {
                 true => {
-                    let dirty = local_cell::upload::blocking(|| cas.store.dirty_entries());
+                    let dirty = host_fs::blocking_async(|| cas.store.dirty_entries()).await;
                     let digests =
                         dirty.into_iter().map(|(sha, stored)| Digest { sha, size: stored.raw_len });
                     digests
@@ -4885,9 +4889,9 @@ impl Cas {
                 .filter(|at| found[*at].is_none())
                 .map(|at| wanted[at].sha)
                 .collect();
-            let hits = local_cell::upload::blocking(|| {
-                self.store.lookup_local_batch(&missed, &self.settings)
-            });
+            let hits =
+                host_fs::blocking_async(|| self.store.lookup_local_batch(&missed, &self.settings))
+                    .await;
             if !hits.is_empty() {
                 bucket_cell::buggify::probe("cas_local_batch_fallback");
                 for (&sha, &(pack, stored, own, ref remote_key)) in &hits {
@@ -5482,7 +5486,7 @@ impl Cas {
                     return;
                 };
                 let level = cas.settings.level;
-                local_cell::upload::blocking(|| format::Record::of(digest.sha, &blob, level))
+                host_fs::blocking_async(|| format::Record::of(digest.sha, &blob, level)).await
             };
             // Synchronously reclaim sealed evictable packs if needed so best-effort cache fills
             // never combine with sealed packs and concurrent puts to exceed `disk_bytes` or
@@ -5877,9 +5881,10 @@ impl Cas {
             // `missing.len() > index_entries` (boards 15954, 15979, review 562 #3605/#3610/#3611).
             if !missing.is_empty() && self.index_has_evictions() {
                 let missed: HashSet<Sha> = missing.iter().map(|d| d.sha).collect();
-                let hits = local_cell::upload::blocking(|| {
+                let hits = host_fs::blocking_async(|| {
                     self.store.lookup_local_batch(&missed, &self.settings)
-                });
+                })
+                .await;
                 if !hits.is_empty() {
                     bucket_cell::buggify::probe("cas_local_batch_fallback");
                     missing.retain(|digest| {

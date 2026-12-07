@@ -687,7 +687,8 @@ impl Daemon {
     ) -> anyhow::Result<tonic::service::Routes> {
         use anyhow::Context;
         let made = tenants.clone();
-        local_cell::upload::blocking(move || host_fs::create_dir_all_durably(&made))
+        host_fs::blocking_async(move || host_fs::create_dir_all_durably(&made))
+            .await
             .with_context(|| format!("making {}", tenants.display()))?;
         Ok(control::routes(Arc::clone(self), tenants).await)
     }

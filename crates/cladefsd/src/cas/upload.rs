@@ -1083,7 +1083,7 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
                         false => Instant::now().checked_add(ACTIONS_EVERY),
                     };
                 }
-                if local_cell::upload::blocking(|| cas.store.rename_uploaded()) {
+                if host_fs::blocking_async(|| cas.store.rename_uploaded()).await {
                     log::warn!("cladefsd: CAS: packs uploaded not yet renamed so: tried again");
                 }
                 cas.reannounce();
@@ -1331,7 +1331,7 @@ async fn put_pack_file(cas: &Cas, key: &str, pack: &Pack, size: u64, pack_sha: [
     if bucket_cell::buggify!(0.05) {
         return Put::Taken;
     }
-    let file = match local_cell::upload::blocking(|| pack.open_read()) {
+    let file = match host_fs::blocking_async(|| pack.open_read()).await {
         Ok(file) => Arc::new(file),
         Err(err) => return Put::Failed(format!("opening pack for streaming upload: {err}")),
     };
@@ -1385,11 +1385,12 @@ async fn same_object_file(
         }
         let take = (end - at) as usize;
         let file_ref = Arc::clone(file);
-        let here = local_cell::upload::blocking(move || {
+        let here = host_fs::blocking_async(move || {
             let mut buf = vec![0u8; take];
             bucket_cell::direct::read_at(&file_ref, &mut buf, at)?;
             Ok::<_, std::io::Error>(buf)
         })
+        .await
         .map_err(|err| err.to_string())?;
         if there.as_slice() != here.as_slice() {
             return Ok(false);
@@ -1551,7 +1552,7 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
     };
     loop {
         let key = pack.key(&cas.settings);
-        let checked = local_cell::upload::blocking(|| check(&cas, &pack));
+        let checked = host_fs::blocking_async(|| check(&cas, &pack)).await;
         enum RepackKind {
             InMemory(Vec<Record>),
             Streaming(Vec<(Sha, format::Stored)>),
@@ -1733,10 +1734,10 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
         };
         let repacked_res = match &repack_kind {
             RepackKind::InMemory(records) => {
-                local_cell::upload::blocking(|| repack(&cas, &pack, records))
+                host_fs::blocking_async(|| repack(&cas, &pack, records)).await
             }
             RepackKind::Streaming(entries) => {
-                local_cell::upload::blocking(|| repack_stream(&cas, &pack, entries))
+                host_fs::blocking_async(|| repack_stream(&cas, &pack, entries)).await
             }
         };
         match repacked_res {
@@ -2215,11 +2216,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 continue;
                             }
                             if let Some(pack) = &item.pack {
-                                local_cell::upload::blocking(|| {
+                                host_fs::blocking_async(|| {
                                     let _unlink = cas.unlink_lock.lock().unwrap();
                                     cas.store.discard(pack);
                                     cas.forget_local_pack(pack);
-                                });
+                                })
+                                .await;
                             }
                             continue;
                         }
@@ -2230,11 +2232,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 continue;
                             }
                             if let Some(pack) = &item.pack {
-                                local_cell::upload::blocking(|| {
+                                host_fs::blocking_async(|| {
                                     let _unlink = cas.unlink_lock.lock().unwrap();
                                     cas.store.discard(pack);
                                     cas.forget_local_pack(pack);
-                                });
+                                })
+                                .await;
                             }
                             continue;
                         }
@@ -2252,11 +2255,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                                 continue;
                             }
                             if let Some(pack) = &item.pack {
-                                local_cell::upload::blocking(|| {
+                                host_fs::blocking_async(|| {
                                     let _unlink = cas.unlink_lock.lock().unwrap();
                                     cas.store.discard(pack);
                                     cas.forget_local_pack(pack);
-                                });
+                                })
+                                .await;
                             }
                             if !manifest_published {
                                 continue;
@@ -2382,7 +2386,7 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                     ) {
                         super::ConfirmUpload::Confirmed(_) => {
                             if let Err(err) =
-                                local_cell::upload::blocking(|| cas.store.rename_manifested(&pack))
+                                host_fs::blocking_async(|| cas.store.rename_manifested(&pack)).await
                             {
                                 log::warn!(
                                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: \
@@ -2431,13 +2435,14 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                     }
                     if let Some(pack) = &pack {
                         if corrupt_local {
-                            local_cell::upload::blocking(|| {
+                            host_fs::blocking_async(|| {
                                 let _unlink = cas.unlink_lock.lock().unwrap();
                                 cas.store.discard(pack);
-                            });
+                            })
+                            .await;
                         } else {
                             if let Err(err) =
-                                local_cell::upload::blocking(|| cas.store.manifested(pack))
+                                host_fs::blocking_async(|| cas.store.manifested(pack)).await
                             {
                                 log::warn!(
                                     "cladefsd: CAS: renaming {key} uploaded on the host's disk: \
@@ -2467,11 +2472,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                     if let Some(pack) = &pack {
-                        local_cell::upload::blocking(|| {
+                        host_fs::blocking_async(|| {
                             let _unlink = cas.unlink_lock.lock().unwrap();
                             cas.store.discard(pack);
                             cas.forget_local_pack(pack);
-                        });
+                        })
+                        .await;
                     }
                     // Publish a follow-up manifest with the replacement table so cold readers
                     // whose `known.packs` observed the earlier manifest still learn the
@@ -2514,11 +2520,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                     if let Some(pack) = &pack {
-                        local_cell::upload::blocking(|| {
+                        host_fs::blocking_async(|| {
                             let _unlink = cas.unlink_lock.lock().unwrap();
                             cas.store.discard(pack);
                             cas.forget_local_pack(pack);
-                        });
+                        })
+                        .await;
                     }
                 }
                 Ok(super::remote::ReconciledTable::Corrupt) => {
@@ -2533,11 +2540,12 @@ async fn write_manifests(cas: &Arc<Cas>) -> (bool, Vec<(u64, Arc<Pack>, bool, bo
                         continue;
                     }
                     if let Some(pack) = &pack {
-                        local_cell::upload::blocking(|| {
+                        host_fs::blocking_async(|| {
                             let _unlink = cas.unlink_lock.lock().unwrap();
                             cas.store.discard(pack);
                             cas.forget_local_pack(pack);
-                        });
+                        })
+                        .await;
                     }
                 }
                 Err(err) => {

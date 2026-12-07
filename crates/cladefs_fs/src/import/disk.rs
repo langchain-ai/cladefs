@@ -230,29 +230,31 @@ pub async fn import_disk_keeping_on(
         if options.fs == DiskFs::Raw {
             let source_check = source.to_owned();
             let ref_check = reference.map(str::to_owned);
-            local_cell::upload::blocking(|| {
+            host_fs::blocking_async(|| {
                 validate_raw_image_source(&source_check, ref_check.as_deref(), disk_size)
-            })?;
+            })
+            .await?;
         } else {
             #[cfg(target_os = "linux")]
             {
                 let source_check = source.to_owned();
                 let ref_check = reference.map(str::to_owned);
-                local_cell::upload::blocking(|| {
+                host_fs::blocking_async(|| {
                     validate_fs_image_source(&source_check, ref_check.as_deref())
-                })?;
+                })
+                .await?;
             }
         }
         // And on an `mke2fs` that can't read the tar an ext4 import streams it (board 16112).
         #[cfg(target_os = "linux")]
         if options.fs == DiskFs::Ext4 {
-            local_cell::upload::blocking(|| mke2fs::checked(path.parent())).map_err(Error::new)?;
+            host_fs::blocking_async(|| mke2fs::checked(path.parent())).await.map_err(Error::new)?;
         }
         let source_owned = source.to_owned();
         let ref_owned = reference.map(str::to_owned);
-        if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
+        if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
             Storage::delete_on(host, path).await?;
-        } else if local_cell::upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+        } else if host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
             return Err(Error::new(Errno::EEXIST));
         }
 
@@ -330,7 +332,7 @@ pub async fn import_disk_keeping_on(
             None
         };
         cladefs_core::open_cell::release(open_cell).await;
-        if let Err(err) = local_cell::upload::blocking(|| Storage::made_on(host, path)) {
+        if let Err(err) = host_fs::blocking_async(|| Storage::made_on(host, path)).await {
             unfinished.delete().await;
             return Err(err);
         }

@@ -120,7 +120,7 @@ pub(super) async fn boot_embedded(
     let disk_entries = config.disks.clone();
     let disk_defaults = config.disk.clone();
     let pool = Arc::new(
-        local_cell::upload::blocking(|| {
+        host_fs::blocking_async(|| {
             crate::disks::DiskPool::open(
                 daemon.host.bucket_host(),
                 &disk_entries,
@@ -128,10 +128,11 @@ pub(super) async fn boot_embedded(
                 enable_part_cache,
             )
         })
+        .await
         .map_err(anyhow::Error::msg)?,
     );
     let (reaped, pending_owned) =
-        local_cell::upload::blocking(|| pool.reap_staging_with_pending(daemon.host.local()));
+        host_fs::blocking_async(|| pool.reap_staging_with_pending(daemon.host.local())).await;
     let retired = crate::cells::reap_owned_staging(daemon, pending_owned).await;
     if reaped + retired > 0 {
         log::info!(
@@ -148,9 +149,10 @@ pub(super) async fn boot_embedded(
     if enable_part_cache {
         let cache_dirs = pool.part_cache_dirs();
         let cache_cap = config.disk.cache_cap.map_or(u64::MAX, |b| b.bytes());
-        local_cell::upload::blocking(|| {
+        host_fs::blocking_async(|| {
             crate::storage::open_part_cache_with(daemon, &cache_dirs, cache_cap)
         })
+        .await
         .map_err(anyhow::Error::msg)?;
     }
 
@@ -160,9 +162,9 @@ pub(super) async fn boot_embedded(
     crate::disk::start_on(daemon, disk_cfg).map_err(anyhow::Error::msg)?;
 
     if let Some(dir) = &config.disk.ephemeral_journal {
-        let ephemeral = local_cell::upload::blocking(|| {
-            cladefs_core::ephemeral_host::open_on(&daemon.host, dir)
-        })?;
+        let ephemeral =
+            host_fs::blocking_async(|| cladefs_core::ephemeral_host::open_on(&daemon.host, dir))
+                .await?;
         let let_go = crate::migration::let_go_handed_over_on(daemon, &ephemeral).await?;
         log::info!("cladefsd: let go of {let_go} ephemeral cells handed over");
         let retired = ephemeral.retire_stale().await?;
@@ -227,7 +229,8 @@ pub(super) async fn boot_embedded(
                 Some(dir) => dir.clone(),
                 None => control.with_file_name("tenants"),
             };
-            local_cell::upload::blocking(|| host_fs::create_dir_all_durably(&tenants))
+            host_fs::blocking_async(|| host_fs::create_dir_all_durably(&tenants))
+                .await
                 .with_context(|| format!("making {}", tenants.display()))?;
             Some((control.clone(), tenants))
         }

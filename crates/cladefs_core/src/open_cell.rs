@@ -1522,7 +1522,7 @@ impl OpenCell {
     /// open cell holds it without its data.
     async fn read_stored(&self, extent: ExtentId, offset: u64, data: &mut [u8]) -> Result<()> {
         stats::add(Counter::ReadStoredBytes, data.len() as u64);
-        match local_cell::upload::blocking(|| self.local.read(extent, offset, data)) {
+        match host_fs::blocking_async(|| self.local.read(extent, offset, data)).await {
             Err(ref error)
                 if let Some(in_bucket) = error.downcast_ref::<local_cell::BucketData>() =>
             {

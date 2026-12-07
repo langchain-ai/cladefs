@@ -111,13 +111,14 @@ impl Opening {
         let span = trace::Span::start("store.inspect");
         span.set_with(trace::STORE, || path.display().to_string());
         let inspected = async {
-            let (ephemeral, busy) = local_cell::upload::blocking(|| -> Result<_, Error> {
+            let (ephemeral, busy) = host_fs::blocking_async(|| -> Result<_, Error> {
                 let ephemeral = host_cell::is_ephemeral(path)?;
                 let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
                     || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
                         .map_err(Error::new)?;
                 Ok((ephemeral, busy))
-            })?;
+            })
+            .await?;
             if busy {
                 return Err(Errno::EBUSY.into());
             }
@@ -129,9 +130,10 @@ impl Opening {
             if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
                 return Err(Errno::EACCES.into());
             }
-            let public = local_cell::upload::blocking(|| -> Result<_, Error> {
+            let public = host_fs::blocking_async(|| -> Result<_, Error> {
                 Ok(cell_dir::public_cells(path)?.contains(&meta.cell.id))
-            })?;
+            })
+            .await?;
             let cell = InspectedCell {
                 cell: meta.cell,
                 kind: meta.kind,
@@ -218,13 +220,14 @@ impl Opening {
             // given up to a live migration or mid-promotion opens here no more (TASK-698.4, board
             // 11369, board 14975). A `stat` of its marker that fails refuses the opening: a cell
             // given up opened again here, beside its target's, is two owners (board 14722).
-            let (ephemeral, busy) = local_cell::upload::blocking(|| -> Result<_, Error> {
+            let (ephemeral, busy) = host_fs::blocking_async(|| -> Result<_, Error> {
                 let ephemeral = host_cell::is_ephemeral(path)?;
                 let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
                     || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
                         .map_err(Error::new)?;
                 Ok((ephemeral, busy))
-            })?;
+            })
+            .await?;
             if busy {
                 return Err(Errno::EBUSY.into());
             }
@@ -342,7 +345,7 @@ impl Opening {
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
-        let existing = local_cell::upload::blocking(|| -> Result<Option<CellId>, Error> {
+        let existing = host_fs::blocking_async(|| -> Result<Option<CellId>, Error> {
             if !host_fs::exists(path).map_err(Error::new)? {
                 return Ok(None);
             }
@@ -354,7 +357,8 @@ impl Opening {
                 return Err(Errno::EBUSY.into());
             }
             Ok(Some(local_cell::host_cell(path).map_err(Error::new)?))
-        })?;
+        })
+        .await?;
         let opened = if existing.is_none() {
             let kept = self.keeping.clone();
             let of = CellOf::Taken(cell);
@@ -364,7 +368,7 @@ impl Opening {
             return Err(Error::new(anyhow::Error::new(Errno::EEXIST).context(refused)));
         } else {
             if let Some(token) = token {
-                local_cell::upload::blocking(|| OpenCell::place_on(&self.host, path, token))?;
+                host_fs::blocking_async(|| OpenCell::place_on(&self.host, path, token)).await?;
             }
             host_cell::take_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
                 .await?
@@ -388,7 +392,7 @@ impl Opening {
         let opened =
             host_cell::create_unmade_on(&self.host, path, capacity, of, kept.0, kept.1, kept.2)
                 .await?;
-        local_cell::upload::blocking(|| opened.made()).map_err(Error::new)?;
+        host_fs::blocking_async(|| opened.made()).await.map_err(Error::new)?;
         OpenCell::new(path, opened, self).await
     }
 }
@@ -516,7 +520,7 @@ impl OpenCell {
             .map(|f| f.origin)
             .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
-        let made = local_cell::upload::blocking(|| -> Result<_, Error> {
+        let made = host_fs::blocking_async(|| -> Result<_, Error> {
             // An opening failing once its uploader started, a fork's making perhaps begun (hotbed
             // review 701 #4352).
             fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
@@ -532,7 +536,8 @@ impl OpenCell {
                 Some(local.description().cell.id),
             )?;
             Ok((public, forked_from, fetcher))
-        });
+        })
+        .await;
         let (public, forked_from, fetcher) = match made {
             Ok(made) => made,
             Err(err) => {
@@ -759,7 +764,7 @@ impl OpenCell {
             .owned_bucket_child
             .then_some(bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder: opened.holder });
         let retire_token = token.unwrap_or(opened.token);
-        let placed = local_cell::upload::blocking(|| {
+        let placed = host_fs::blocking_async(|| {
             if let Some(token) = token {
                 opened.place(host, token).map_err(Error::new)?;
             }
@@ -767,7 +772,8 @@ impl OpenCell {
                 opened.made().map_err(Error::new)?;
             }
             Ok(())
-        });
+        })
+        .await;
         if let Err(err) = placed {
             opened.close().await;
             host_cell::retire_and_discard_created_on(
@@ -801,9 +807,10 @@ impl OpenCell {
         bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
     ) -> Result<(), Error> {
         let path = path.as_ref();
-        let meta = local_cell::upload::blocking(|| {
+        let meta = host_fs::blocking_async(|| {
             local_cell::place_host_local_on(host.local(), path, token, false)
         })
+        .await
         .map_err(Error::new)?;
         if meta.version.is_none() {
             local_cell::upload::place_cell_on(

@@ -1824,7 +1824,7 @@ async fn retire_if_noted(daemon: &Daemon, cell: CellId) -> Result<bool, Status> 
     let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
         return Ok(false);
     };
-    let entry = upload::blocking(|| host.entry(cell)).map_err(|err| {
+    let entry = host_fs::blocking_async(|| host.entry(cell)).await.map_err(|err| {
         log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
         control_errno(Errno::EIO)
     })?;

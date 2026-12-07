@@ -759,7 +759,8 @@ pub(super) async fn migrate_on(
         let Some(_taking) = target::taking_unless_draining(daemon, cell).await else {
             return Err(draining_status());
         };
-        let entry = local_cell::upload::blocking(|| host.entry(cell))
+        let entry = host_fs::blocking_async(|| host.entry(cell))
+            .await
             .map_err(|err| {
                 log::warn!("cladefsd: the journal: {err:#}");
                 control_errno(Errno::EIO)
@@ -772,7 +773,7 @@ pub(super) async fn migrate_on(
         // The cell's next epoch, noted before any target hears of it: newer than every
         // migration of the cell before, this host's restarted too.
         let entry = Entry { epoch: entry.epoch + 1, ..entry };
-        local_cell::upload::blocking(|| host.note(&entry)).map_err(|err| {
+        host_fs::blocking_async(|| host.note(&entry)).await.map_err(|err| {
             log::warn!("cladefsd: noting {}'s epoch: {err:#}", entry.child);
             control_errno(Errno::EIO)
         })?;
@@ -1764,7 +1765,7 @@ pub(super) async fn wait_hand_over_on(
                         // verification for both finalized forked entries and standalone cells.
                         let local = Arc::clone(daemon.host.local());
                         let check_dir_for_markers = check_dir.clone();
-                        let blocked_by_marker = local_cell::upload::blocking(move || {
+                        let blocked_by_marker = host_fs::blocking_async(move || {
                             Ok::<bool, Errno>(
                                 crate::cells::exists(
                                     &check_dir_for_markers.join(crate::migration::MARKER),
@@ -1773,30 +1774,32 @@ pub(super) async fn wait_hand_over_on(
                                 )?,
                             )
                         })
+                        .await
                         .map_err(control_errno)?;
                         let ready_on_disk = if blocked_by_marker {
                             false
                         } else {
-                            let entry = local_cell::upload::blocking(|| host.entry(cell))
+                            let entry = host_fs::blocking_async(|| host.entry(cell))
+                                .await
                                 .map_err(|err| status("reading ephemeral journal entry", err))?;
                             match entry {
                                 Some(entry) if entry.migrating.is_none() => {
                                     let entry_path = entry.path.clone();
                                     let check_dir_for_same = check_dir.clone();
-                                    let same = local_cell::upload::blocking(move || {
+                                    let same = host_fs::blocking_async(move || {
                                         crate::cells::same_dir_checked(
                                             &entry_path,
                                             &check_dir_for_same,
                                         )
                                     })
+                                    .await
                                     .map_err(control_errno)?;
                                     if !same {
                                         false
                                     } else if migration != 0
-                                        && local_cell::upload::blocking(|| {
-                                            host.accepted_cell(migration)
-                                        })
-                                        .map_err(|err| status("reading its acceptance", err))?
+                                        && host_fs::blocking_async(|| host.accepted_cell(migration))
+                                            .await
+                                            .map_err(|err| status("reading its acceptance", err))?
                                             != Some(cell)
                                     {
                                         false
@@ -1805,7 +1808,7 @@ pub(super) async fn wait_hand_over_on(
                                     {
                                         let entry_path = entry.path.clone();
                                         let local_chk = Arc::clone(&local);
-                                        local_cell::upload::blocking(move || {
+                                        host_fs::blocking_async(move || {
                                             Ok::<bool, anyhow::Error>(
                                                 !local_cell::unmade_host_on(
                                                     &local_chk,
@@ -1814,6 +1817,7 @@ pub(super) async fn wait_hand_over_on(
                                                     && local_cell::host_cell(&entry_path)? == cell,
                                             )
                                         })
+                                        .await
                                         .map_err(
                                             |err| {
                                                 status("verifying ephemeral hand-over state", err)
@@ -1830,10 +1834,10 @@ pub(super) async fn wait_hand_over_on(
                                 }
                                 Some(_) => false,
                                 None if migration == 0 => {
-                                    let has_accepted = local_cell::upload::blocking(|| {
-                                        host.has_accepted_for(cell)
-                                    })
-                                    .map_err(|err| status("reading acceptances", err))?;
+                                    let has_accepted =
+                                        host_fs::blocking_async(|| host.has_accepted_for(cell))
+                                            .await
+                                            .map_err(|err| status("reading acceptances", err))?;
                                     if has_accepted {
                                         false
                                     } else {
@@ -2192,7 +2196,7 @@ pub(super) async fn let_go_handed_over_on(
     host: &Arc<ephemeral_host::Host>,
 ) -> anyhow::Result<usize> {
     let mut let_go_of = 0;
-    for entry in local_cell::upload::blocking(|| host.entries())? {
+    for entry in host_fs::blocking_async(|| host.entries()).await? {
         if !matches!(entry.migrating, Some(Migrating::HandedOver { .. })) {
             continue;
         }
@@ -2443,7 +2447,7 @@ pub(super) mod target {
     ) -> Result<Option<Entry>, Status> {
         // As the request served before this one left it.
         let Some(entry) =
-            local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
+            host_fs::blocking_async(|| host.receiving(migration)).await.map_err(journal)?
         else {
             return Ok(None);
         };
@@ -2471,7 +2475,7 @@ pub(super) mod target {
         migration: u64,
     ) -> Result<Option<(Taking, Entry)>, Status> {
         let Some(entry) =
-            local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
+            host_fs::blocking_async(|| host.receiving(migration)).await.map_err(journal)?
         else {
             return Ok(None);
         };
@@ -2516,7 +2520,7 @@ pub(super) mod target {
         migration: u64,
         purpose: NotePurpose,
     ) -> Result<Option<(Entry, bool)>, Status> {
-        let Some(entry) = local_cell::upload::blocking(|| host.entry(child)).map_err(journal)?
+        let Some(entry) = host_fs::blocking_async(|| host.entry(child)).await.map_err(journal)?
         else {
             daemon.migrations.clear_verified_accepted(migration, child);
             return Ok(None);
@@ -2543,7 +2547,7 @@ pub(super) mod target {
             Ephemeral { unmade: bool, cell: Option<CellId> },
             Promoted,
         }
-        let kind = local_cell::upload::blocking(move || -> Result<EphemeralKind, Status> {
+        let kind = host_fs::blocking_async(move || -> Result<EphemeralKind, Status> {
             match local_cell::host_ephemeral(&path_for_check) {
                 Ok(true) => {
                     // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk
@@ -2584,7 +2588,8 @@ pub(super) mod target {
                     path_for_check.display()
                 ))),
             }
-        })?;
+        })
+        .await?;
         match kind {
             EphemeralKind::Promoted => {
                 daemon.migrations.clear_verified_accepted(migration, child);
@@ -2623,9 +2628,8 @@ pub(super) mod target {
             }
         }
         let taken = Entry { migrating: None, ..entry };
-        local_cell::upload::blocking(|| {
-            host.note(&taken).map_err(|err| status("noting the cell", err))
-        })?;
+        host_fs::blocking_async(|| host.note(&taken).map_err(|err| status("noting the cell", err)))
+            .await?;
         daemon.migrations.note_verified_accepted(migration, child);
         Ok(Some((taken, from_receiving)))
     }
@@ -2856,7 +2860,7 @@ pub(super) mod target {
         daemon: &Arc<Daemon>,
         request: MigratePrepareRequest,
     ) -> Result<(u64, u64), Status> {
-        let prepare = local_cell::upload::blocking(|| Prepare::decode(daemon, request))?;
+        let prepare = host_fs::blocking_async(|| Prepare::decode(daemon, request)).await?;
         to_the_end(daemon, take(Arc::clone(daemon), prepare)).await
     }
 
@@ -2887,14 +2891,15 @@ pub(super) mod target {
             return Err(Status::unavailable("buggify: target prepare unavailable"));
         }
         // Its source has its answer: asked again, late.
-        if local_cell::upload::blocking(|| host.accepted(migration))
+        if host_fs::blocking_async(|| host.accepted(migration))
+            .await
             .map_err(|err| status("reading its acceptance", err))?
         {
             return Err(Status::already_exists(format!("migration {migration:x} accepted")));
         }
         // Another cell's migration going to the same path: the later rename would fail, or find
         // the other cell there.
-        let entries = local_cell::upload::blocking(|| host.entries()).map_err(journal)?;
+        let entries = host_fs::blocking_async(|| host.entries()).await.map_err(journal)?;
         if let Some(other) = entries
             .iter()
             .find(|other| other.path == path && other.child != child && other.receiving().is_some())
@@ -2935,7 +2940,7 @@ pub(super) mod target {
                 // supersede or delete its moved cell directory (board 15088): release our per-cell
                 // lock so `finish_accepted` -> `noted_taken` can finish noting it taken without
                 // self-deadlocking, then refuse the superseding prepare.
-                if local_cell::upload::blocking(|| host.accepted(*older)).map_err(journal)? {
+                if host_fs::blocking_async(|| host.accepted(*older)).await.map_err(journal)? {
                     let older = *older;
                     drop(_taking);
                     finish_accepted(&daemon, &host, older).await?;
@@ -2980,9 +2985,10 @@ pub(super) mod target {
             // #2393) so a preserved acceptance entry with a missing directory is never retired or
             // replaced before the source's retry is answered.
             Some((found, None))
-                if !local_cell::upload::blocking(|| host_fs::exists(&found.path)).map_err(
+                if !host_fs::blocking_async(|| host_fs::exists(&found.path)).await.map_err(
                     |err| status(format_args!("a stat of {}", found.path.display()), err),
-                )? && !local_cell::upload::blocking(|| host.has_accepted_for(found.child))
+                )? && !host_fs::blocking_async(|| host.has_accepted_for(found.child))
+                    .await
                     .map_err(journal)?
                     && matches!(host.holds(found), Ok(false)) =>
             {
@@ -3020,18 +3026,20 @@ pub(super) mod target {
         };
         if token.is_none()
             && let Some(pool) = daemon.disk_pool()
-            && let Some(existing) = local_cell::upload::blocking(|| pool.find_cell(child))
+            && let Some(existing) = host_fs::blocking_async(|| pool.find_cell(child))
+                .await
                 .map_err(|errno| status(format_args!("finding existing cell {child}"), errno))?
         {
             return Err(Status::already_exists(format!("{} is there", existing.display())));
         }
         // Anything there, a link to nowhere among them, which the rename would replace.
         if token.is_none()
-            && local_cell::upload::blocking(|| match host_fs::symlink_metadata(&path) {
+            && host_fs::blocking_async(|| match host_fs::symlink_metadata(&path) {
                 Ok(_) => Ok(true),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(err) => Err(err),
             })
+            .await
             .map_err(|err| status(format_args!("a stat of {}", path.display()), err))?
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
@@ -3040,7 +3048,8 @@ pub(super) mod target {
             token.unwrap_or_else(|| node_local::sim_random_u64().unwrap_or_else(rand::random) | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
         let entry = Entry { child, origin, path, bucket, epoch, migrating };
-        local_cell::upload::blocking(|| host.note(&entry))
+        host_fs::blocking_async(|| host.note(&entry))
+            .await
             .map_err(|err| status("noting the cell", err))?;
         heard_prepared(&daemon, migration);
         // The older migration's files dropped once no entry names it: dropped part way, a staging
@@ -3049,7 +3058,7 @@ pub(super) mod target {
             forget(&daemon, older_id);
             daemon.migrations.note_incoming_superseded(child, older_id);
             if let Err(err) =
-                local_cell::upload::blocking(|| drop_staged(daemon.host.local(), &older))
+                host_fs::blocking_async(|| drop_staged(daemon.host.local(), &older)).await
             {
                 log::warn!("cladefsd: dropping {}, superseded: {err}", older.display());
             }
@@ -3080,7 +3089,7 @@ pub(super) mod target {
         // reaping (board 8443).
         let staged = staging(&entry.path, migration);
         let already_prepared = prepared(&migration);
-        let staging = local_cell::upload::blocking(|| {
+        let staging = host_fs::blocking_async(|| {
             if !already_prepared {
                 drop_staged(daemon.host.local(), &staged)?;
             }
@@ -3089,7 +3098,8 @@ pub(super) mod target {
                 std::io::ErrorKind::AlreadyExists if host_fs::is_dir(&staged)? => Ok(()),
                 _ => Err(err),
             })
-        });
+        })
+        .await;
         if let Err(err) = staging {
             refuse(&daemon, &host, &entry, Errno::EIO, &format!("staging failed: {err}")).await?;
             return Err(status("staging", err));
@@ -3203,13 +3213,13 @@ pub(super) mod target {
             }
             let remote_ok = remote.is_ok();
             let retired = match remote {
-                Ok(()) => local_cell::upload::blocking(|| host_bg.forget(entry_bg.child)),
+                Ok(()) => host_fs::blocking_async(|| host_bg.forget(entry_bg.child)).await,
                 Err(err) => Err(err),
             };
             let entry_gone = retired.is_ok()
                 || (remote_ok
                     && matches!(
-                        local_cell::upload::blocking(|| host_bg.entry(entry_bg.child)),
+                        host_fs::blocking_async(|| host_bg.entry(entry_bg.child)).await,
                         Ok(None)
                     ));
             // For `RetireKind::Supersede`, complete supersession bookkeeping and drop staging
@@ -3222,9 +3232,10 @@ pub(super) mod target {
                     forget(&daemon_bg, migration);
                     daemon_bg.migrations.note_incoming_superseded(child, migration);
                     let staged = staging(&entry_bg.path, migration);
-                    if let Err(err) = local_cell::upload::blocking(|| {
-                        drop_staged(daemon_bg.host.local(), &staged)
-                    }) {
+                    if let Err(err) =
+                        host_fs::blocking_async(|| drop_staged(daemon_bg.host.local(), &staged))
+                            .await
+                    {
                         log::warn!("cladefsd: dropping {}, superseded: {err}", staged.display());
                     }
                     true
@@ -3242,7 +3253,7 @@ pub(super) mod target {
                 // holding `_guard` (review 473 #2986, review 479 #3031).
                 let staged = staging(&entry_bg.path, migration);
                 let _ =
-                    local_cell::upload::blocking(|| drop_staged(daemon_bg.host.local(), &staged));
+                    host_fs::blocking_async(|| drop_staged(daemon_bg.host.local(), &staged)).await;
             }
         });
         match tokio::time::timeout(BUCKET_BOUND, rx).await {
@@ -3302,7 +3313,7 @@ pub(super) mod target {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         };
         let Some(entry) =
-            local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?
+            host_fs::blocking_async(|| host.receiving(migration)).await.map_err(journal)?
         else {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         };
@@ -3569,7 +3580,8 @@ pub(super) mod target {
                 host.incarnation()
             )));
         }
-        if local_cell::upload::blocking(|| host.accepted(migration))
+        if host_fs::blocking_async(|| host.accepted(migration))
+            .await
             .map_err(|err| status("reading its acceptance", err))?
         {
             finish_accepted(&daemon, &host, migration).await?;
@@ -3579,7 +3591,8 @@ pub(super) mod target {
             // An overlapping hand-over may have durably accepted the cell and cleared `Receiving`
             // while we waited for the per-cell lock: recheck durable acceptance so we never reply
             // `false` (refused) after acceptance (review 273 #1512).
-            if local_cell::upload::blocking(|| host.accepted(migration))
+            if host_fs::blocking_async(|| host.accepted(migration))
+                .await
                 .map_err(|err| status("reading its acceptance", err))?
             {
                 finish_accepted(&daemon, &host, migration).await?;
@@ -3826,7 +3839,7 @@ pub(super) mod target {
         // the acceptance's writing left it there but not for good; answered yes at once, a
         // crash then lost it, and its entry, its cell's source having let the cell go.
         let Some(child) =
-            local_cell::upload::blocking(|| host.accepted_cell(migration)).map_err(journal)?
+            host_fs::blocking_async(|| host.accepted_cell(migration)).await.map_err(journal)?
         else {
             forget(daemon, migration);
             return Ok(());
@@ -3842,13 +3855,14 @@ pub(super) mod target {
         // guest writer (review 355 #2093), never skipping `transfer_promotion` (review 356 #2103),
         // and always durably finalizing a `Receiving` journal entry (review 356 #2104).
         let _taking = taking(daemon, child).await;
-        let still_accepted = local_cell::upload::blocking(|| -> Result<bool, Status> {
+        let still_accepted = host_fs::blocking_async(|| -> Result<bool, Status> {
             if !host.accepted(migration).map_err(journal)? {
                 return Ok(false);
             }
             host.accept(migration, child).map_err(|err| status("remembering it accepted", err))?;
             Ok(true)
-        })?;
+        })
+        .await?;
         // Ensure renewable state is cleared even when resuming acceptance after a prior failure
         // (review 337 #2010).
         forget(daemon, migration);
@@ -3922,7 +3936,8 @@ pub(super) mod target {
 
     async fn give_up(daemon: Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        if local_cell::upload::blocking(|| host.accepted(migration))
+        if host_fs::blocking_async(|| host.accepted(migration))
+            .await
             .map_err(|err| status("reading its acceptance", err))?
         {
             return Ok(());
@@ -3959,7 +3974,8 @@ pub(super) mod target {
             // acknowledge a migration once refusal starts (from `prepare`, `held`, `take_over`,
             // `abort`, or `reap_idle`, review 330 #1955, review 331 #1963).
             mark_retiring(daemon, migration);
-            if local_cell::upload::blocking(|| host.accepted(migration))
+            if host_fs::blocking_async(|| host.accepted(migration))
+                .await
                 .map_err(|err| status("reading its acceptance", err))?
             {
                 log::warn!("cladefsd: migration {migration:x} accepted: noted taken, not given up");
@@ -3967,10 +3983,11 @@ pub(super) mod target {
                 // writing may have failed past its rename, before its directory's sync, which a crash
                 // then undid, the cell noted taken here while its source, refused, served it again
                 // (Codex's review, hotbed review 86).
-                local_cell::upload::blocking(|| {
+                host_fs::blocking_async(|| {
                     host.accept(migration, entry.child)
                         .map_err(|err| status("remembering it accepted", err))
-                })?;
+                })
+                .await?;
                 // Run the same held-state validation as `finish_accepted` before finalizing the
                 // journal entry or publishing a successful `WaitEphemeralHandOver` outcome so idle
                 // reaping never finalizes a damaged `Receiving` cell (review 394 #2392).
@@ -4007,7 +4024,7 @@ pub(super) mod target {
             if retired.is_ok() {
                 let staged = staging(&entry.path, migration);
                 if let Err(err) =
-                    local_cell::upload::blocking(|| drop_staged(daemon.host.local(), &staged))
+                    host_fs::blocking_async(|| drop_staged(daemon.host.local(), &staged)).await
                 {
                     log::warn!("cladefsd: dropping {}, refused: {err}", staged.display());
                 }
@@ -4061,12 +4078,12 @@ pub(super) mod target {
         // discards an active `Receiving` transfer or races to unlink a concurrent `host.accept`
         // before `host.note(&taken)` runs (review 339 #2024, review 341 #2026).
         let Some(child) =
-            local_cell::upload::blocking(|| host.accepted_cell(migration)).map_err(journal)?
+            host_fs::blocking_async(|| host.accepted_cell(migration)).await.map_err(journal)?
         else {
             return Ok(());
         };
         let _taking = taking(daemon, child).await;
-        if !local_cell::upload::blocking(|| host.accepted(migration)).map_err(journal)? {
+        if !host_fs::blocking_async(|| host.accepted(migration)).await.map_err(journal)? {
             return Ok(());
         }
         // `_taking` serializes against `hand_over_on`, `abort_on`, `migrate_on`,
@@ -4077,7 +4094,8 @@ pub(super) mod target {
         let _ = note_taken_held(daemon, &host, child, migration, NotePurpose::Release).await?;
         daemon.migrations.clear_verified_accepted(migration, child);
         forget(daemon, migration);
-        local_cell::upload::blocking(|| host.release(migration))
+        host_fs::blocking_async(|| host.release(migration))
+            .await
             .map_err(|err| status("forgetting it accepted", err))
     }
 
@@ -4115,7 +4133,8 @@ pub(super) mod target {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
             return Ok(());
         };
-        let ephemeral_taken: Vec<u64> = local_cell::upload::blocking(|| host.entries())
+        let ephemeral_taken: Vec<u64> = host_fs::blocking_async(|| host.entries())
+            .await
             .map_err(journal)?
             .iter()
             .filter_map(Entry::receiving)
