@@ -2005,8 +2005,11 @@ enum RevokeOutcome {
 /// Control messages sent from `Vm` to a per-queue `CommitVqWorker` thread.
 #[cfg(target_os = "linux")]
 enum VqWorkerCtrl {
-    /// Wait for any in-flight fast-path copy to complete (does not drain new avail entries).
-    Barrier { reply: mpsc::SyncSender<Result<(), String>> },
+    /// Wait for any in-flight fast-path copy/enqueue to complete (does not drain new avail
+    /// entries). When `wait_durable` is `true`, also waits for all pending Fast WAL durability
+    /// completions; `false` is used by background reclaim so a slow Fast WAL flush on a disjoint
+    /// range cannot stall or time out the VM backend (review 852 #4992).
+    Barrier { wait_durable: bool, reply: mpsc::SyncSender<Result<(), String>> },
     /// Drain all currently available ring entries and report
     /// `(next_avail, next_used, dirty_pages, dirty_all)` without exiting.
     Sync { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), String>> },
@@ -4622,10 +4625,12 @@ impl Vm {
             return Ok(false);
         };
 
-        // Pause ONLY disk `index`'s commit queue; `self.reclaim_wp` preserves disk `index`'s
-        // UFFD-WP freeze even if unrelated disks run faults or `wait_for_flush_condition`
-        // concurrently (board 15781, review 842 #4936).
-        self.pause_commit_queue(index)?;
+        // Pause ONLY disk `index`'s fast-path copies/enqueues (without waiting on unrelated
+        // pending Fast WAL durability completions, which `pending_ranges` excludes safely;
+        // review 852 #4992). `self.reclaim_wp` preserves disk `index`'s UFFD-WP freeze even if
+        // unrelated disks run faults or `wait_for_flush_condition` concurrently (board 15781,
+        // review 842 #4936).
+        self.pause_commit_queue_for_reclaim(index)?;
         let batch_outcome: Result<bool, String> = (|| {
             // Re-check cold faults after the pause barrier before arming UFFD-WP (review 849
             // #4970).
@@ -5369,10 +5374,30 @@ impl Vm {
     }
 
     /// Pauses the fast path on `region_index`'s commit queue (if attached) and waits for any
-    /// in-flight fast-path copy to finish so `Vm` can safely execute a barrier operation
-    /// (`ResizeDisk`, `Discard`, `reclaim_disk_private`, `vsock commit_disk`, or `Persist`).
+    /// in-flight fast-path copy and pending Fast WAL durability completions to finish so `Vm` can
+    /// safely execute a full barrier operation (`ResizeDisk`, `Discard`, `vsock commit_disk`, or
+    /// `Persist`).
     #[cfg(target_os = "linux")]
     fn pause_commit_queue(&mut self, region_index: usize) -> Result<(), String> {
+        self.pause_commit_queue_inner(region_index, true)
+    }
+
+    /// Pauses the fast path on `region_index`'s commit queue (if attached) and fences in-flight
+    /// fast-path copies/enqueues without waiting for pending Fast WAL durability completions
+    /// (background reclaim excludes pending commit byte ranges via `pending_disk_commit_ranges`,
+    /// so a slow Fast WAL flush on a disjoint range cannot stall or time out the VM backend;
+    /// review 852 #4992).
+    #[cfg(target_os = "linux")]
+    fn pause_commit_queue_for_reclaim(&mut self, region_index: usize) -> Result<(), String> {
+        self.pause_commit_queue_inner(region_index, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pause_commit_queue_inner(
+        &mut self,
+        region_index: usize,
+        wait_durable: bool,
+    ) -> Result<(), String> {
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
         else {
             return Ok(());
@@ -5387,7 +5412,7 @@ impl Vm {
         let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
         if self.commit_queues[q_idx]
             .ctrl_tx
-            .send(VqWorkerCtrl::Barrier { reply: reply_tx })
+            .send(VqWorkerCtrl::Barrier { wait_durable, reply: reply_tx })
             .is_err()
         {
             return Ok(());
@@ -14580,16 +14605,27 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         let mut stop = false;
         while let Ok(ctrl) = cfg.ctrl_rx.try_recv() {
             match ctrl {
-                VqWorkerCtrl::Barrier { reply } => {
-                    let res = wait_all_durable(
-                        &mut cfg,
-                        &mut broken_err,
-                        &mut dirty_resp_pages,
-                        &mut dirty_all,
-                        &mut last_resp_page,
-                        &mut pending_durable,
-                        &mut cached_vq_bell,
-                    )
+                VqWorkerCtrl::Barrier { wait_durable, reply } => {
+                    let res = if wait_durable {
+                        wait_all_durable(
+                            &mut cfg,
+                            &mut broken_err,
+                            &mut dirty_resp_pages,
+                            &mut dirty_all,
+                            &mut last_resp_page,
+                            &mut pending_durable,
+                            &mut cached_vq_bell,
+                        )
+                    } else {
+                        drain_ready_durable(
+                            &mut cfg,
+                            &mut broken_err,
+                            &mut dirty_resp_pages,
+                            &mut dirty_all,
+                            &mut last_resp_page,
+                            &mut pending_durable,
+                        )
+                    }
                     .map_err(vq_err_string);
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
