@@ -406,11 +406,20 @@ impl Local {
         file: Arc<host_fs::File>,
         size: u64,
         expected_sha256: [u8; 32],
+        nonce: u64,
     ) -> Result<PutResult> {
         use sha2::Digest as _;
         use std::io::Write as _;
         use std::sync::atomic::{AtomicBool, Ordering};
         const CHUNK: usize = 1 << 20;
+
+        fn unlink_staging(path: &std::path::Path) {
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("cladefs: removing local bucket staging file {}: {err}", path.display());
+            }
+        }
 
         /// Ensures the hidden staging file is removed if the caller is cancelled at any `.await`
         /// (both mid-staging via `cancelled` and after staging completes before unlink).
@@ -424,18 +433,18 @@ impl Local {
                 if let Some(path) = self.tmp.take() {
                     #[cfg(madsim)]
                     host_fs::may_block(|| {
-                        let _ = std::fs::remove_file(&path);
+                        unlink_staging(&path);
                     });
                     #[cfg(not(madsim))]
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn_blocking(move || {
                             host_fs::may_block(|| {
-                                let _ = std::fs::remove_file(&path);
+                                unlink_staging(&path);
                             });
                         });
                     } else {
                         host_fs::may_block(|| {
-                            let _ = std::fs::remove_file(&path);
+                            unlink_staging(&path);
                         });
                     }
                 }
@@ -466,7 +475,6 @@ impl Local {
             .and_then(|n| n.to_str())
             .ok_or_else(|| generic(format!("{}: invalid file name", dest.display())))?
             .to_owned();
-        let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
         let tmp = parent.join(format!("{file_name}#{nonce}"));
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut guard = CancelGuard { cancelled: Arc::clone(&cancelled), tmp: Some(tmp.clone()) };
@@ -516,7 +524,7 @@ impl Local {
                 })();
                 drop(out);
                 if res.is_err() || cancelled_stage.load(Ordering::Acquire) {
-                    let _ = std::fs::remove_file(&tmp_copy);
+                    unlink_staging(&tmp_copy);
                 }
                 res
             })
@@ -539,7 +547,7 @@ impl Local {
                 host_fs::may_block(|| {
                     match std::fs::hard_link(&tmp_link, &dest_link) {
                         Ok(()) => {
-                            let _ = std::fs::remove_file(&tmp_link);
+                            unlink_staging(&tmp_link);
                             sync_dirs_to_root(&root_dir, &parent_sync)?;
                             let meta = std::fs::metadata(&dest_link).map_err(|err| {
                                 generic(format!("stat {}: {err}", dest_link.display()))
@@ -551,7 +559,7 @@ impl Local {
                             })
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let _ = std::fs::remove_file(&tmp_link);
+                            unlink_staging(&tmp_link);
                             // Ensure directory durability even when colliding with an object
                             // created by an earlier attempt whose dir sync failed (review 865
                             // #5081).
@@ -562,7 +570,7 @@ impl Local {
                             })
                         }
                         Err(err) => {
-                            let _ = std::fs::remove_file(&tmp_link);
+                            unlink_staging(&tmp_link);
                             Err(generic(format!(
                                 "link {} -> {}: {err}",
                                 tmp_link.display(),

@@ -2539,29 +2539,10 @@ impl Drop for StreamingPack {
             };
             let pack = Arc::clone(&self.pack);
             let reservation = self.reservation.take();
-            #[cfg(madsim)]
-            {
-                host_fs::may_block(move || {
-                    store.drop_uncommitted_pack(&pack);
-                    drop(reservation);
-                });
-            }
-            #[cfg(not(madsim))]
-            {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn_blocking(move || {
-                        host_fs::may_block(move || {
-                            store.drop_uncommitted_pack(&pack);
-                            drop(reservation);
-                        });
-                    });
-                } else {
-                    host_fs::may_block(move || {
-                        store.drop_uncommitted_pack(&pack);
-                        drop(reservation);
-                    });
-                }
-            }
+            crate::run::blocking_in_drop(move || {
+                store.drop_uncommitted_pack(&pack);
+                drop(reservation);
+            });
         }
     }
 }

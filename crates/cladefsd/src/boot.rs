@@ -819,9 +819,11 @@ struct BoundSocket {
 #[cfg(not(madsim))]
 impl BoundSocket {
     fn bind(path: &std::path::Path) -> anyhow::Result<Self> {
-        use std::os::unix::fs::MetadataExt as _;
         let bound = crate::bind_daemon_socket(path)
             .with_context(|| format!("listening at {}", path.display()))?;
+        // Real host Unix domain socket metadata sits outside the simulation (madsim has no Unix
+        // sockets; guests connect in memory).
+        use std::os::unix::fs::MetadataExt as _;
         let dev_ino = std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
         Ok(Self { path: path.to_owned(), dev_ino, bound: Some(bound) })
     }
@@ -838,13 +840,15 @@ impl BoundSocket {
 #[cfg(not(madsim))]
 impl Drop for BoundSocket {
     fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt as _;
         if let Some(bound) = self.bound.take() {
+            // Real host Unix domain socket cleanup sits outside the simulation.
+            use std::os::unix::fs::MetadataExt as _;
             if let Some(expected) = self.dev_ino
                 && std::fs::symlink_metadata(&self.path)
                     .ok()
                     .is_some_and(|m| (m.dev(), m.ino()) == expected)
             {
+                // Real host Unix domain socket unlink sits outside the simulation.
                 let _ = std::fs::remove_file(&self.path);
             }
             drop(bound);

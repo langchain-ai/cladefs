@@ -283,8 +283,7 @@ pub(super) async fn put(
             }
             continue;
         }
-        // madsim's seeded draw inside the simulation; the process's RNG outside the simulation.
-        let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
+        let nonce = staging_nonce();
         let staged = Path::from(format!("{STAGING}/{nonce:016x}"));
         let object =
             match written(gcs, &staged, &parts, Mode::Create, true, routing_token.as_deref()).await
@@ -357,7 +356,7 @@ pub(super) async fn put_file_create(
             }
             continue;
         }
-        let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
+        let nonce = staging_nonce();
         let staged = Path::from(format!("{STAGING}/{nonce:016x}"));
         let object = match written_file(
             gcs,
@@ -456,6 +455,7 @@ async fn written_file(
                 return;
             }
             let whole = crc.finalize() as u32;
+            // Receiver dropped: `stream_requests` already ended with its own error.
             let _ = tx
                 .send(v2::BidiWriteObjectRequest {
                     first_message: Some(
@@ -557,7 +557,12 @@ async fn written_file(
     let done = |written: &Written| matches!(written, Written::Object(object) if object.finalize_time.is_some() || !appendable);
     let result = stream_requests(gcs, messages, appendable, routing_token, done).await;
     producer.abort();
-    let _ = producer.await;
+    match producer.await {
+        Ok(()) => {}
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        // Expected cancellation from `producer.abort()` above.
+        Err(_) => {}
+    }
     if let Some(err) = producer_err.lock().unwrap().take() {
         return Err(Attempt::Failed(err));
     }
@@ -575,6 +580,12 @@ async fn written_file(
         }
         Err(Failure::Store(error)) => Err(Attempt::Failed(error)),
     }
+}
+
+/// Draws a staging object nonce: madsim's seeded RNG inside the simulation, process RNG outside.
+fn staging_nonce() -> u64 {
+    // madsim's seeded draw inside the simulation; the process's RNG outside the simulation.
+    node_local::sim_random_u64().unwrap_or_else(rand::random)
 }
 
 /// Deletes the staging object at `staged`, if it is still there; a failure to, the bucket's

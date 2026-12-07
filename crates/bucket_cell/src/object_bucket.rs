@@ -1758,18 +1758,17 @@ fn cloud<V: AsRef<str>>(
                     .is_some_and(|v| {
                         v.eq_ignore_ascii_case("requester") || is_truthy_config(Some(&v))
                     });
-                let sse_type = "aws_server_side_encryption"
-                    .parse::<object_store::aws::AmazonS3ConfigKey>()
-                    .ok()
-                    .and_then(|k| builder.get_config_value(&k));
-                let sse_kms_key_id = "aws_sse_kms_key_id"
-                    .parse::<object_store::aws::AmazonS3ConfigKey>()
-                    .ok()
-                    .and_then(|k| builder.get_config_value(&k));
-                let sse_bucket_key = "aws_sse_bucket_key_enabled"
-                    .parse::<object_store::aws::AmazonS3ConfigKey>()
-                    .ok()
-                    .and_then(|k| builder.get_config_value(&k));
+                let sse_type = builder.get_config_value(
+                    &"aws_server_side_encryption"
+                        .parse::<object_store::aws::AmazonS3ConfigKey>()?,
+                );
+                let sse_kms_key_id = builder.get_config_value(
+                    &"aws_sse_kms_key_id".parse::<object_store::aws::AmazonS3ConfigKey>()?,
+                );
+                let sse_bucket_key = builder.get_config_value(
+                    &"aws_sse_bucket_key_enabled"
+                        .parse::<object_store::aws::AmazonS3ConfigKey>()?,
+                );
                 let mut encryption_headers = Vec::new();
                 let mut ssec_configured = false;
                 if let Some(enc) = sse_type.as_deref() {
@@ -2660,7 +2659,7 @@ impl ObjectBucket {
         }
         let res = match &self.file_create {
             FileCreate::Local(local) => {
-                local.put_file_create(&path, file, size, expected_sha256).await
+                local.put_file_create(&path, file, size, expected_sha256, self.random_u64()).await
             }
             FileCreate::Gcs { gcs, faults } => {
                 let admit = match faults {
@@ -2700,8 +2699,15 @@ impl ObjectBucket {
                 .await
             }
             FileCreate::Staged => {
-                staged_multipart_create(self.backend.clone(), &path, file, size, expected_sha256)
-                    .await
+                staged_multipart_create(
+                    self.backend.clone(),
+                    &path,
+                    file,
+                    size,
+                    expected_sha256,
+                    self.random_u64(),
+                )
+                .await
             }
         };
         if let Some(slot) = slot {
@@ -2711,6 +2717,7 @@ impl ObjectBucket {
             && let Some(mismatch) = source.downcast_ref::<IntegrityMismatch>()
         {
             let msg = mismatch.0.clone();
+            // Record failure metrics/timing before returning the unwrapped integrity error.
             let _ = timed.answered(res, |_| 0);
             return Err(PutFileError::Integrity(msg));
         }
@@ -2935,16 +2942,37 @@ async fn in_process_put_file_create(
         .await
 }
 
+async fn abort_multipart(mut mp: Box<dyn object_store::MultipartUpload>) {
+    if let Err(err) = mp.abort().await {
+        log::debug!("cladefs: aborting staged multipart upload: {err}");
+    }
+}
+
+async fn delete_staged(backend: &Arc<dyn ObjectStore>, path: &Path) {
+    use object_store::ObjectStoreExt as _;
+    if let Err(err) = backend.delete(path).await
+        && !matches!(err, object_store::Error::NotFound { .. })
+    {
+        log::debug!("cladefs: deleting staged upload {path}: {err}");
+    }
+}
+
 struct MultipartAbortGuard(Option<Box<dyn object_store::MultipartUpload>>);
+
+impl MultipartAbortGuard {
+    async fn abort_now(&mut self) {
+        if let Some(mp) = self.0.take() {
+            abort_multipart(mp).await;
+        }
+    }
+}
 
 impl Drop for MultipartAbortGuard {
     fn drop(&mut self) {
-        if let Some(mut mp) = self.0.take()
+        if let Some(mp) = self.0.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            handle.spawn(async move {
-                let _ = mp.abort().await;
-            });
+            handle.spawn(abort_multipart(mp));
         }
     }
 }
@@ -2958,22 +2986,20 @@ struct StagedDeleteGuard {
 
 impl StagedDeleteGuard {
     async fn delete_now(&mut self) {
-        use object_store::ObjectStoreExt as _;
         if let Some(path) = self.path.take() {
-            let _ = self.backend.delete(&path).await;
+            delete_staged(&self.backend, &path).await;
         }
     }
 }
 
 impl Drop for StagedDeleteGuard {
     fn drop(&mut self) {
-        use object_store::ObjectStoreExt as _;
         if let Some(path) = self.path.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let backend = Arc::clone(&self.backend);
             handle.spawn(async move {
-                let _ = backend.delete(&path).await;
+                delete_staged(&backend, &path).await;
             });
         }
     }
@@ -2990,12 +3016,12 @@ async fn staged_multipart_create(
     file: Arc<host_fs::File>,
     size: u64,
     expected_sha256: [u8; 32],
+    nonce: u64,
 ) -> object_store::Result<object_store::PutResult> {
     use object_store::ObjectStoreExt as _;
     use sha2::Digest as _;
     const PART_BYTES: usize = 8 << 20;
     const COPY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
-    let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
     let staged = Path::from(format!(".cladefs-staging/{nonce:016x}"));
     let mp =
         backend.put_multipart_opts(&staged, object_store::PutMultipartOptions::default()).await?;
@@ -3007,9 +3033,7 @@ async fn staged_multipart_create(
         let buf = match read_file_slice(&file, offset, take).await {
             Ok(buf) => buf,
             Err(err) => {
-                if let Some(mut mp) = guard.0.take() {
-                    let _ = mp.abort().await;
-                }
+                guard.abort_now().await;
                 return Err(err);
             }
         };
@@ -3017,18 +3041,14 @@ async fn staged_multipart_create(
         if let Err(err) =
             guard.0.as_mut().unwrap().put_part(PutPayload::from(bytes::Bytes::from(buf))).await
         {
-            if let Some(mut mp) = guard.0.take() {
-                let _ = mp.abort().await;
-            }
+            guard.abort_now().await;
             return Err(err);
         }
         offset = offset.saturating_add(take as u64);
     }
     let actual: [u8; 32] = hasher.finalize().into();
     if actual != expected_sha256 {
-        if let Some(mut mp) = guard.0.take() {
-            let _ = mp.abort().await;
-        }
+        guard.abort_now().await;
         return Err(object_store::Error::Generic {
             store: "ObjectBucket",
             source: Box::new(IntegrityMismatch(format!(
@@ -3042,7 +3062,7 @@ async fn staged_multipart_create(
         StagedDeleteGuard { backend: Arc::clone(&backend), path: Some(staged.clone()) };
     let mut mp = guard.0.take().unwrap();
     if let Err(err) = mp.complete().await {
-        let _ = mp.abort().await;
+        abort_multipart(mp).await;
         staged_guard.delete_now().await;
         return Err(err);
     }
@@ -3455,7 +3475,7 @@ impl S3AbortState {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let _ = s3_send_signed(
+        match s3_send_signed(
             &self.s3,
             &self.client,
             &self.region,
@@ -3467,7 +3487,22 @@ impl S3AbortState {
             &enc,
             bytes::Bytes::new(),
         )
-        .await;
+        .await
+        {
+            Ok(resp)
+                if resp.status().is_success()
+                    || resp.status() == reqwest::StatusCode::NOT_FOUND => {}
+            Ok(resp) => {
+                log::debug!(
+                    "cladefs: S3 AbortMultipartUpload {} returned {}",
+                    self.upload_id,
+                    resp.status()
+                );
+            }
+            Err(err) => {
+                log::debug!("cladefs: S3 AbortMultipartUpload {}: {err}", self.upload_id);
+            }
+        }
     }
 }
 
@@ -3641,7 +3676,10 @@ async fn s3_multipart_create(
         };
         if !part_resp.status().is_success() {
             let status = part_resp.status();
-            let text = part_resp.text().await.unwrap_or_default();
+            let text = match part_resp.text().await {
+                Ok(text) => text,
+                Err(err) => format!("<unreadable error body: {err}>"),
+            };
             guard.abort_now().await;
             return Err(object_store::Error::Generic {
                 store: "cladefs",
@@ -3649,17 +3687,22 @@ async fn s3_multipart_create(
                     .into(),
             });
         }
-        let etag = part_resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let Some(etag) = etag else {
-            guard.abort_now().await;
-            return Err(object_store::Error::Generic {
-                store: "cladefs",
-                source: format!("{path}: UploadPart {part_number} missing ETag").into(),
-            });
+        let etag = match part_resp.headers().get(reqwest::header::ETAG).map(|v| v.to_str()) {
+            Some(Ok(etag)) => etag.to_owned(),
+            Some(Err(err)) => {
+                guard.abort_now().await;
+                return Err(object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!("{path}: UploadPart {part_number} invalid ETag: {err}").into(),
+                });
+            }
+            None => {
+                guard.abort_now().await;
+                return Err(object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!("{path}: UploadPart {part_number} missing ETag").into(),
+                });
+            }
         };
         parts.push((part_number, etag));
         offset = offset.saturating_add(take as u64);
@@ -3710,11 +3753,7 @@ async fn s3_multipart_create(
         }
     };
     let status = complete_resp.status();
-    let version = complete_resp
-        .headers()
-        .get("x-amz-version-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let raw_version = complete_resp.headers().get("x-amz-version-id").cloned();
     // S3 can return HTTP 200 and then reset the connection or emit an embedded `<Error>` while
     // completing: propagate body read failures and require a parsed
     // `<CompleteMultipartUploadResult>` with non-empty `<ETag>` before acknowledging durability
@@ -3796,6 +3835,20 @@ async fn s3_multipart_create(
         });
     };
     guard.disarm();
+    let version = match raw_version {
+        Some(v) => Some(
+            v.to_str()
+                .map_err(|err| object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!(
+                        "{path}: CompleteMultipartUpload invalid x-amz-version-id: {err}"
+                    )
+                    .into(),
+                })?
+                .to_owned(),
+        ),
+        None => None,
+    };
     Ok(object_store::PutResult { e_tag: Some(e_tag), version, extensions: Default::default() })
 }
 

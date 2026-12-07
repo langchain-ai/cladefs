@@ -277,6 +277,7 @@ pub(crate) async fn tracking_copy_status<T>(
 }
 
 fn note_tracked_copy_status(value: &str) {
+    // Outside a tracked Azure CopyBlob scope: no caller is awaiting copy status.
     let _ = TRACKED_COPY_STATUS.try_with(|slot| {
         *slot.lock().unwrap() = Some(value.to_ascii_lowercase());
     });
@@ -751,10 +752,11 @@ impl object_store::client::HttpService for Watched {
         }
         if dated
             && response.status().is_success()
-            && let Some(copy_status) =
-                response.headers().get("x-ms-copy-status").and_then(|v| v.to_str().ok())
+            && let Some(copy_status) = response.headers().get("x-ms-copy-status")
         {
-            note_tracked_copy_status(copy_status);
+            // Lossy conversion preserves any non-ASCII header as a non-"success" value so callers
+            // fail closed instead of mistaking a malformed header for an absent one.
+            note_tracked_copy_status(&String::from_utf8_lossy(copy_status.as_bytes()));
         }
         // Outside a tracked DELETE's scope: none to mark.
         let tracked_ambiguous =

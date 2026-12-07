@@ -244,3 +244,17 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
     return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host_fs::may_block(work)))
         .map_err(|_| "it panicked".to_owned());
 }
+
+/// Runs `work`, which blocks on the host's disk, during a `Drop` cleanup: off the current Tokio
+/// runtime's workers if dropped inside one (outside madsim), or inline otherwise and under madsim
+/// (where the simulated disk is memory).
+pub(super) fn blocking_in_drop(work: impl FnOnce() + Send + 'static) {
+    #[cfg(madsim)]
+    host_fs::may_block(work);
+    #[cfg(not(madsim))]
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || host_fs::may_block(work)));
+    } else {
+        host_fs::may_block(work);
+    }
+}
