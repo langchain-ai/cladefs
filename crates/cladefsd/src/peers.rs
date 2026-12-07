@@ -1682,6 +1682,7 @@ impl proto::peer_server::Peer for Server {
             incarnation,
             token,
             site: self.site.clone(),
+            streaming_migrate_file: true,
         }))
     }
 

@@ -3144,12 +3144,205 @@ async fn staged_multipart_create(
     })
 }
 
-fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(&xml[start..end])
+/// Unescapes standard XML character references inside element text.
+fn xml_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &rest[..semi];
+        match entity {
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "amp" => out.push('&'),
+            _ => {
+                if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                    && let Ok(code) = u32::from_str_radix(hex, 16)
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                } else if let Some(dec) = entity.strip_prefix('#')
+                    && let Ok(code) = dec.parse::<u32>()
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+        }
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strips an optional XML namespace prefix (`ns:Tag` -> `Tag`).
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// Advances past an XML tag's attributes (respecting quoted values) up to `>` or `/>`.
+/// Returns `(rest_after_gt, self_closing)`.
+fn xml_skip_attrs(s: &str) -> Result<(&str, bool), &'static str> {
+    let mut quote: Option<u8> = None;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'>' => {
+                let self_closing = i > 0 && bytes[i - 1] == b'/';
+                return Ok((&s[i + 1..], self_closing));
+            }
+            _ => i += 1,
+        }
+    }
+    Err("unterminated XML tag")
+}
+
+/// Strictly parses an S3 XML document, validating the root element tag, balanced nesting,
+/// comments, CDATA sections, and absence of trailing content. Returns `(root_local_name,
+/// direct_children)` where `direct_children` collects `(child_local_name, text)` ONLY for scalar
+/// direct child elements of the root (depth 2), ignoring CDATA/tags inside other elements or
+/// nested descendants (review 868 #5098).
+fn parse_s3_xml_doc(xml: &str) -> Result<(String, Vec<(String, String)>), &'static str> {
+    let mut s = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("<?") {
+            let end = rest.find("?>").ok_or("unterminated XML processing instruction")?;
+            s = &rest[end + 2..];
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            let end = rest.find("-->").ok_or("unterminated XML comment")?;
+            s = &rest[end + 3..];
+        } else {
+            break;
+        }
+    }
+    let rest = s.strip_prefix('<').ok_or("missing XML root element")?;
+    if rest.starts_with(['/', '!', '?']) {
+        return Err("invalid XML root element");
+    }
+    let name_end = rest
+        .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        .ok_or("unterminated XML root tag")?;
+    if name_end == 0 {
+        return Err("empty XML root tag");
+    }
+    let root_raw = &rest[..name_end];
+    let root_local = xml_local_name(root_raw).to_owned();
+    let (mut s, self_closing) = xml_skip_attrs(&rest[name_end..])?;
+    let mut children: Vec<(String, String)> = Vec::new();
+    if !self_closing {
+        let mut stack: Vec<String> = vec![root_raw.to_owned()];
+        let mut current_child: Option<(String, String)> = None;
+        while !stack.is_empty() {
+            let lt = s.find('<').ok_or("unclosed XML element")?;
+            if lt > 0
+                && stack.len() == 2
+                && let Some((_, ref mut text)) = current_child
+            {
+                text.push_str(&xml_unescape(&s[..lt]));
+            }
+            s = &s[lt..];
+            if let Some(after) = s.strip_prefix("<!--") {
+                let end = after.find("-->").ok_or("unterminated XML comment")?;
+                s = &after[end + 3..];
+            } else if let Some(after) = s.strip_prefix("<![CDATA[") {
+                let end = after.find("]]>").ok_or("unterminated XML CDATA")?;
+                if stack.len() == 2
+                    && let Some((_, ref mut text)) = current_child
+                {
+                    text.push_str(&after[..end]);
+                }
+                s = &after[end + 3..];
+            } else if let Some(after) = s.strip_prefix("<?") {
+                let end = after.find("?>").ok_or("unterminated XML processing instruction")?;
+                s = &after[end + 2..];
+            } else if let Some(after) = s.strip_prefix("</") {
+                let gt = after.find('>').ok_or("unterminated XML end tag")?;
+                let close_name = after[..gt].trim();
+                let expected = stack.pop().ok_or("unexpected XML end tag")?;
+                if close_name != expected {
+                    return Err("mismatched XML end tag");
+                }
+                if stack.len() == 1
+                    && let Some(done) = current_child.take()
+                {
+                    children.push(done);
+                }
+                s = &after[gt + 1..];
+            } else if let Some(after) = s.strip_prefix('<') {
+                if after.starts_with('!') {
+                    return Err("unsupported XML declaration inside element");
+                }
+                let tag_end = after
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .ok_or("unterminated XML start tag")?;
+                if tag_end == 0 {
+                    return Err("empty XML start tag");
+                }
+                let tag_raw = &after[..tag_end];
+                let (next_s, is_self_closing) = xml_skip_attrs(&after[tag_end..])?;
+                if is_self_closing {
+                    if stack.len() == 1 {
+                        children.push((xml_local_name(tag_raw).to_owned(), String::new()));
+                    } else if stack.len() == 2 {
+                        current_child = None;
+                    }
+                } else {
+                    if stack.len() == 1 {
+                        current_child = Some((xml_local_name(tag_raw).to_owned(), String::new()));
+                    } else if stack.len() == 2 {
+                        // A direct child that contains nested elements is not a scalar child.
+                        current_child = None;
+                    }
+                    stack.push(tag_raw.to_owned());
+                }
+                s = next_s;
+            } else {
+                return Err("invalid XML token");
+            }
+        }
+    }
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("<!--") {
+            let end = rest.find("-->").ok_or("unterminated trailing XML comment")?;
+            s = &rest[end + 3..];
+        } else {
+            break;
+        }
+    }
+    if !s.is_empty() {
+        return Err("trailing content after XML root element");
+    }
+    Ok((root_local, children))
+}
+
+fn s3_xml_child<'a>(children: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    children.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
 }
 
 fn s3_object_url(bucket_endpoint: &str, path: &Path) -> object_store::Result<reqwest::Url> {
@@ -3339,7 +3532,23 @@ async fn s3_multipart_create(
             .into(),
         });
     }
-    let upload_id = xml_tag(&create_body, "UploadId")
+    let (create_root, create_children) =
+        parse_s3_xml_doc(&create_body).map_err(|reason| object_store::Error::Generic {
+            store: "cladefs",
+            source: format!("{path}: CreateMultipartUpload invalid XML ({reason}): {create_body}")
+                .into(),
+        })?;
+    if create_root != "InitiateMultipartUploadResult" {
+        return Err(object_store::Error::Generic {
+            store: "cladefs",
+            source: format!(
+                "{path}: CreateMultipartUpload unexpected XML root <{create_root}>: {create_body}"
+            )
+            .into(),
+        });
+    }
+    let upload_id = s3_xml_child(&create_children, "UploadId")
+        .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| object_store::Error::Generic {
             store: "cladefs",
             source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
@@ -3491,13 +3700,22 @@ async fn s3_multipart_create(
             });
         }
     };
+    // Parse the XML document strictly so `<Error ...>` with attributes or diagnostic CDATA
+    // containing `<CompleteMultipartUploadResult><ETag>...` can never be mistaken for durable
+    // completion (review 865 #5071, review 868 #5098).
+    let parsed = parse_s3_xml_doc(&body);
+    let error_code = match &parsed {
+        Ok((root, children)) if root == "Error" => {
+            s3_xml_child(children, "Code").map(str::to_owned)
+        }
+        _ => None,
+    };
     if status == reqwest::StatusCode::PRECONDITION_FAILED
         || status == reqwest::StatusCode::CONFLICT
-        || (body.contains("<Error>")
-            && matches!(
-                xml_tag(&body, "Code"),
-                Some("PreconditionFailed" | "ConditionalRequestConflict")
-            ))
+        || matches!(
+            error_code.as_deref(),
+            Some("PreconditionFailed" | "ConditionalRequestConflict")
+        )
     {
         guard.abort_now().await;
         return Err(object_store::Error::AlreadyExists {
@@ -3506,26 +3724,44 @@ async fn s3_multipart_create(
                 .into(),
         });
     }
-    if !status.is_success() || body.contains("<Error>") {
+    if !status.is_success() {
         guard.abort_now().await;
         return Err(object_store::Error::Generic {
             store: "cladefs",
             source: format!("{path}: CompleteMultipartUpload failed ({status}): {body}").into(),
         });
     }
-    let e_tag = if body.contains("<CompleteMultipartUploadResult")
-        && body.contains("</CompleteMultipartUploadResult>")
-    {
-        xml_tag(&body, "ETag").map(|e| e.replace("&quot;", "\"")).filter(|e| !e.trim().is_empty())
-    } else {
-        None
+    let e_tag = match parsed {
+        Ok((root, children)) if root == "CompleteMultipartUploadResult" => {
+            s3_xml_child(&children, "ETag").filter(|e| !e.trim().is_empty()).map(str::to_owned)
+        }
+        Ok((root, _)) => {
+            guard.abort_now().await;
+            return Err(object_store::Error::Generic {
+                store: "cladefs",
+                source: format!(
+                    "{path}: CompleteMultipartUpload returned unexpected XML root <{root}> ({status}): {body}"
+                )
+                .into(),
+            });
+        }
+        Err(reason) => {
+            guard.abort_now().await;
+            return Err(object_store::Error::Generic {
+                store: "cladefs",
+                source: format!(
+                    "{path}: CompleteMultipartUpload invalid XML ({reason}) ({status}): {body}"
+                )
+                .into(),
+            });
+        }
     };
     let Some(e_tag) = e_tag else {
         guard.abort_now().await;
         return Err(object_store::Error::Generic {
             store: "cladefs",
             source: format!(
-                "{path}: CompleteMultipartUpload missing CompleteMultipartUploadResult/ETag ({status}): {body}"
+                "{path}: CompleteMultipartUpload missing direct <ETag> child ({status}): {body}"
             )
             .into(),
         });
@@ -7813,5 +8049,53 @@ pub(crate) mod tests {
                 "review 769 #4621: interior bytes from shrunk-then-restored suffix fallback must fail with Precondition, got {err:?}"
             );
         });
+    }
+
+    /// Review 868 #5098: S3 multipart completion XML parsing validates the actual root element
+    /// and direct `<ETag>` child, rejecting `<Error ...>` documents with attributes or diagnostic
+    /// CDATA containing quoted `<CompleteMultipartUploadResult>` fragments, nested `<ETag>` tags,
+    /// and truncated XML.
+    #[test]
+    fn s3_multipart_xml_parser_rejects_error_root_and_cdata_spoofing() {
+        let ok_xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+            "<Location>https://example/bucket/k</Location>",
+            "<Bucket>bucket</Bucket>",
+            "<Key>k</Key>",
+            "<ETag>&quot;abc-2&quot;</ETag>",
+            "</CompleteMultipartUploadResult>\n"
+        );
+        let (root, children) = parse_s3_xml_doc(ok_xml).unwrap();
+        assert_eq!(root, "CompleteMultipartUploadResult");
+        assert_eq!(s3_xml_child(&children, "ETag"), Some("\"abc-2\""));
+
+        // Error root with attributes + CDATA containing a fake CompleteMultipartUploadResult.
+        let spoofed_err = concat!(
+            "<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+            "<Code>InternalError</Code>",
+            "<Message><![CDATA[<CompleteMultipartUploadResult><ETag>\"fake\"</ETag></CompleteMultipartUploadResult>]]></Message>",
+            "</Error>"
+        );
+        let (root, children) = parse_s3_xml_doc(spoofed_err).unwrap();
+        assert_eq!(root, "Error");
+        assert_eq!(s3_xml_child(&children, "Code"), Some("InternalError"));
+        assert_eq!(s3_xml_child(&children, "ETag"), None);
+
+        // PreconditionFailed inside an Error root carrying attributes.
+        let precond = "<Error attr=\"1\"><Code>PreconditionFailed</Code></Error>";
+        let (root, children) = parse_s3_xml_doc(precond).unwrap();
+        assert_eq!(root, "Error");
+        assert_eq!(s3_xml_child(&children, "Code"), Some("PreconditionFailed"));
+
+        // Nested ETag inside another child is not a direct child of CompleteMultipartUploadResult.
+        let nested = "<CompleteMultipartUploadResult><Other><ETag>\"nested\"</ETag></Other></CompleteMultipartUploadResult>";
+        let (root, children) = parse_s3_xml_doc(nested).unwrap();
+        assert_eq!(root, "CompleteMultipartUploadResult");
+        assert_eq!(s3_xml_child(&children, "ETag"), None);
+
+        // Truncated document (no closing root tag) must fail to parse.
+        let truncated = "<CompleteMultipartUploadResult><ETag>\"abc\"</ETag>";
+        assert!(parse_s3_xml_doc(truncated).is_err());
     }
 }

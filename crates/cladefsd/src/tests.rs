@@ -9668,6 +9668,7 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
         #[allow(deprecated)]
         bucket_backed: false,
         site: String::new(),
+        streaming_migrate_file: true,
     };
     let bucket = crate::cells::daemon_bucket().unwrap();
     let buckets = control(bucket.ephemeral_buckets()).unwrap();

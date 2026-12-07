@@ -798,44 +798,47 @@ pub(super) async fn migrate_on(
         #[allow(deprecated)]
         bucket_backed: false,
         site: crate::peers::site_on(daemon).to_owned(),
+        streaming_migrate_file: true,
     };
-    let MigratePrepareResponse { incarnation, token, site: target_site } =
-        match prepare_retrying(daemon, &mut client, prepare).await {
-            PrepareOutcome::Prepared(prepared) => prepared,
-            PrepareOutcome::Draining { attempted } => {
-                log::info!(
-                    "cladefsd: migration {migration:x} to {peer} interrupted by daemon drain"
-                );
-                if attempted {
-                    if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
-                        log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
-                    }
-                    count(&COUNTS.aborted, 1);
-                }
-                return Err(draining_status());
-            }
-            PrepareOutcome::Refused(refused) => {
-                log::warn!("cladefsd: preparing migration {migration:x} at {peer}: {refused}");
-                // Prepared there or not, its answer lost: aborted by ID, as this host pursues it
-                // no more. Not delivered, the target gives it up as it starts, idle, or at the
-                // cell's next prepare there (specs/ephemeral, `SourceLoses`, `TargetAbort`,
-                // `supersedes`).
+    let MigratePrepareResponse {
+        incarnation,
+        token,
+        site: target_site,
+        streaming_migrate_file: target_streaming_migrate_file,
+    } = match prepare_retrying(daemon, &mut client, prepare).await {
+        PrepareOutcome::Prepared(prepared) => prepared,
+        PrepareOutcome::Draining { attempted } => {
+            log::info!("cladefsd: migration {migration:x} to {peer} interrupted by daemon drain");
+            if attempted {
                 if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
                     log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
                 }
                 count(&COUNTS.aborted, 1);
-                if crate::drain::draining(daemon) {
-                    return Err(draining_status());
-                }
-                let errno = refusal(&refused);
-                let message = if refused.message().is_empty() {
-                    format!("{errno:?}")
-                } else {
-                    refused.message().chars().take(512).collect()
-                };
-                return Err(crate::control::saying(errno, message));
             }
-        };
+            return Err(draining_status());
+        }
+        PrepareOutcome::Refused(refused) => {
+            log::warn!("cladefsd: preparing migration {migration:x} at {peer}: {refused}");
+            // Prepared there or not, its answer lost: aborted by ID, as this host pursues it
+            // no more. Not delivered, the target gives it up as it starts, idle, or at the
+            // cell's next prepare there (specs/ephemeral, `SourceLoses`, `TargetAbort`,
+            // `supersedes`).
+            if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
+                log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
+            }
+            count(&COUNTS.aborted, 1);
+            if crate::drain::draining(daemon) {
+                return Err(draining_status());
+            }
+            let errno = refusal(&refused);
+            let message = if refused.message().is_empty() {
+                format!("{errno:?}")
+            } else {
+                refused.message().chars().take(512).collect()
+            };
+            return Err(crate::control::saying(errno, message));
+        }
+    };
     let our_site = crate::peers::site_on(daemon);
     if !our_site.is_empty() && target_site != our_site {
         // Older targets ignore `MigratePrepareRequest.site` and return an empty `site` field;
@@ -849,6 +852,22 @@ pub(super) async fn migrate_on(
         count(&COUNTS.aborted, 1);
         return Err(Status::failed_precondition(
             "migration target did not confirm matching peer site (older daemon or foreign site)",
+        ));
+    }
+    if !target_streaming_migrate_file {
+        // Older unary-MigrateFile targets ignore extra frames on a client-streaming call and
+        // zero-extend the file to its declared length (review 868 #5097): abort before transferring
+        // any cell data.
+        log::warn!(
+            "cladefsd: migration {migration:x} to {peer}: target does not confirm streaming \
+             MigrateFile support; aborting"
+        );
+        if let Err(err) = abort_respecting_drain(daemon, &mut client, migration).await {
+            log::info!("cladefsd: aborting migration {migration:x} at {peer}: {err}");
+        }
+        count(&COUNTS.aborted, 1);
+        return Err(Status::failed_precondition(
+            "migration target does not support streaming MigrateFile (older daemon)",
         ));
     }
     if crate::drain::draining(daemon) {
@@ -2739,6 +2758,7 @@ pub(super) mod target {
                 versions,
                 bucket_backed,
                 site,
+                streaming_migrate_file,
             } = request;
             if bucket_backed {
                 return Err(Status::failed_precondition(
@@ -2746,6 +2766,12 @@ pub(super) mod target {
                      the bucket: SyncCell on source, CreateCell + PlaceCell on target, PUT \
                      /snapshot/load, then DropCell on source",
                 ));
+            }
+            if !streaming_migrate_file {
+                return Err(Status::failed_precondition(format!(
+                    "migration {migration:x}: source does not support streaming MigrateFile \
+                     (older build): refused"
+                )));
             }
             crate::peers::check_site(&site).map_err(Status::invalid_argument)?;
             if site != crate::peers::site_on(daemon) {
@@ -4370,6 +4396,7 @@ pub(super) mod target {
                 #[allow(deprecated)]
                 bucket_backed: false,
                 site: String::new(),
+                streaming_migrate_file: true,
             }
         }
 
@@ -4416,6 +4443,19 @@ pub(super) mod target {
                 Err((
                     Code::FailedPrecondition,
                     "migration 11: the source named no format versions (older build): refused"
+                        .to_owned()
+                ))
+            );
+            // Review 868 #5097: an older source that does not advertise streaming `MigrateFile`
+            // is refused at `MigratePrepare` before any file transfer begins.
+            assert_eq!(
+                refused(MigratePrepareRequest {
+                    streaming_migrate_file: false,
+                    ..prepare_of(0x11, &cell)
+                }),
+                Err((
+                    Code::FailedPrecondition,
+                    "migration 11: source does not support streaming MigrateFile (older build): refused"
                         .to_owned()
                 ))
             );
@@ -8433,6 +8473,218 @@ pub(super) mod target {
                         .expect_err("migrate_on on draining daemon must fail immediately");
                 assert_eq!(fast_err.code(), tonic::Code::Unavailable, "{fast_err:?}");
                 assert_eq!(fast_err.message(), "draining");
+
+                server_task.abort();
+            });
+        }
+
+        /// Review 868 #5097: when a rolling-upgrade target returns `streaming_migrate_file: false`
+        /// in `MigratePrepareResponse` (as an older unary-`MigrateFile` daemon does), `migrate_on`
+        /// must abort the migration before calling `MigrateFile` and fail with
+        /// `FAILED_PRECONDITION`, preventing silent truncation of multi-piece files.
+        #[cfg(not(madsim))]
+        #[test]
+        fn source_aborts_before_streaming_when_target_lacks_streaming_migrate_file() {
+            struct LegacyUnaryPeer {
+                aborted: Arc<std::sync::atomic::AtomicUsize>,
+                files_called: Arc<std::sync::atomic::AtomicUsize>,
+            }
+
+            #[tonic::async_trait]
+            impl crate::peers::proto::peer_server::Peer for LegacyUnaryPeer {
+                async fn migrate_prepare(
+                    &self,
+                    _request: tonic::Request<MigratePrepareRequest>,
+                ) -> Result<tonic::Response<MigratePrepareResponse>, Status> {
+                    Ok(tonic::Response::new(MigratePrepareResponse {
+                        incarnation: 1,
+                        token: 1,
+                        site: String::new(),
+                        streaming_migrate_file: false,
+                    }))
+                }
+
+                async fn migrate_file(
+                    &self,
+                    _request: tonic::Request<tonic::Streaming<MigrateFileRequest>>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateFileResponse>, Status>
+                {
+                    self.files_called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(tonic::Response::new(crate::peers::proto::MigrateFileResponse {}))
+                }
+
+                async fn migrate_hand_over(
+                    &self,
+                    _request: tonic::Request<MigrateHandOverRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateHandOverResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn migrate_abort(
+                    &self,
+                    _request: tonic::Request<MigrateAbortRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateAbortResponse>, Status>
+                {
+                    self.aborted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(tonic::Response::new(crate::peers::proto::MigrateAbortResponse {}))
+                }
+
+                async fn migrate_renew(
+                    &self,
+                    _request: tonic::Request<MigrateRenewRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateRenewResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn migrate_release(
+                    &self,
+                    _request: tonic::Request<MigrateReleaseRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::MigrateReleaseResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn get_part(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::GetPartRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::GetPartResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                type CasReadStream = std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<
+                                Item = Result<crate::peers::proto::CasReadChunk, Status>,
+                            > + Send
+                            + 'static,
+                    >,
+                >;
+
+                async fn cas_read(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasReadRequest>,
+                ) -> Result<tonic::Response<Self::CasReadStream>, Status> {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_locate(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasLocateRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasLocateResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_announce(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasAnnounceRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasAnnounceResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_get_action(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasGetActionRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasGetActionResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+
+                async fn cas_put_action(
+                    &self,
+                    _request: tonic::Request<crate::peers::proto::CasPutActionRequest>,
+                ) -> Result<tonic::Response<crate::peers::proto::CasPutActionResponse>, Status>
+                {
+                    Err(Status::unimplemented("unused in test"))
+                }
+            }
+
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+
+            let child = CellId { tenant: 1, id: 702 };
+            let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
+            let cell_path = root.join("legacy-target-migrate-cell");
+            std::fs::create_dir_all(&cell_path).unwrap();
+            let store_bytes = format!(
+                "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
+                 ephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            );
+            std::fs::write(cell_path.join(local_cell::DESCRIPTION), store_bytes).unwrap();
+            std::fs::write(
+                cell_path.join(local_cell::LOCAL_CHECKPOINT),
+                make_checkpoint_bytes(child, origin),
+            )
+            .unwrap();
+            host.note(&Entry {
+                child,
+                path: cell_path.clone(),
+                origin,
+                bucket: "memory:///cells".into(),
+                epoch: 1,
+                migrating: None,
+            })
+            .unwrap();
+
+            let tls_dir = std::env::var("CLADEFS_PEER_TLS_DIR")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../cladefs/tests/peer-tls")
+                });
+            let ca = tonic::transport::Certificate::from_pem(
+                std::fs::read(tls_dir.join("ca.crt")).unwrap(),
+            );
+            let identity = tonic::transport::Identity::from_pem(
+                std::fs::read(tls_dir.join("peer.crt")).unwrap(),
+                std::fs::read(tls_dir.join("peer.key")).unwrap(),
+            );
+            let server_tls =
+                tonic::transport::ServerTlsConfig::new().identity(identity).client_ca_root(ca);
+
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let peer_addr = listener.local_addr().unwrap().to_string();
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                let aborted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let files_called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let server_task = tokio::spawn({
+                    let aborted = Arc::clone(&aborted);
+                    let files_called = Arc::clone(&files_called);
+                    async move {
+                        let _ = tonic::transport::Server::builder()
+                            .tls_config(server_tls)
+                            .unwrap()
+                            .add_service(crate::peers::proto::peer_server::PeerServer::new(
+                                LegacyUnaryPeer { aborted, files_called },
+                            ))
+                            .serve_with_incoming(incoming)
+                            .await;
+                    }
+                });
+
+                let err = super::super::migrate_on(&daemon, cell_path.clone(), peer_addr)
+                    .await
+                    .expect_err("source must refuse target without streaming_migrate_file");
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+                assert_eq!(
+                    files_called.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "MigrateFile must never be called when target lacks streaming_migrate_file"
+                );
+                assert!(
+                    aborted.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                    "MigrateAbort must be called to clean up prepared state on legacy target"
+                );
 
                 server_task.abort();
             });
