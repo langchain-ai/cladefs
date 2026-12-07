@@ -439,9 +439,9 @@ Invariants:
 | `watchdog` | NoWatchdog | a frozen VM process holds its slabs for good (`QuarantineDrains`) |
 
 Models: PartSlabs (453,468 states), PartSlabsAround (two pages a window, faults installing the
-rest of the part: 248,274), PartSlabsLive (85,724), and PartSlabsWide, deep (two pages a window,
-three MAPs, two evictors, freezes: 99 million states, about 15 minutes, before fault-around was
-added). One part an arena: a slab refilled with another part's bytes is modelled by the punch's
+rest of the part: 248,274), PartSlabsLive (PartSlabs's bounds, fair: 453,468), and PartSlabsWide (two pages a window,
+three MAPs, two evictors, freezes: 99 million states, 23 s on tlx; a deep model while Java TLC
+took 15 minutes for it). One part an arena: a slab refilled with another part's bytes is modelled by the punch's
 zeros, which stand for any bytes but the part's. `ArenasHeld` and `PrivateWithinMax` hold by the
 model's construction and are kept as checks. specs/dax-cow keeps the guest's side
 (dirty sets, writeback, rebinding, install-as-named), which this spec takes as given.

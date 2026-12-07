@@ -772,8 +772,9 @@ the GET finding a later claim).
 **The lazy open** (`"openLazy"`, the user's decision, 2026-12-06): a take with something to carry
 opens at `RecoverRead` (`Opened` reading nothing), its first state written by `LazyState` while it
 commits, counted by its first acknowledgement's GET (`AckGet`/`AckApplyWith`, `first`) or by
-`StateCount`; `WriteState` waits for it. BucketLazyOpen (BucketTakeovers' size), BucketLazyOpenLate
-(BucketLateStates'), BucketLazyOpenStrays (BucketStrays') and BucketLazyOpenRace (a lazy taker
+`StateCount`; `WriteState` waits for it. BucketLazyOpen (three hosts, PUTs landing in any order;
+it took over BucketLazyOpenStrays's runs on 2026-12-06), BucketLazyOpenLate (BucketLateStates'
+size) and BucketLazyOpenRace (a lazy taker
 superseded while its first state or GET is in flight, review 708) check it. TLC's first run found
 `walAcksAfterState` missing (doc's Take, step 5).
 
@@ -786,6 +787,20 @@ cell (no fork makes a second), BucketRelocationsForks and BucketVersions one pas
 segments and 2 commits (its 6 were for fences gone with TASK-407), BucketTakeovers 3 takings and 4
 segments, BucketVersionsTakeovers and BucketLateStates no checkpoints (checkpoints with a pass
 were the blow-up; BucketVersions, NoStatesTrusted and NoCollectorReread keep them).
+
+**Limits revisited on tlx (2026-12-06, hotbed, ubu1):** those cuts were sized for Java TLC. On tlx
+BucketTakeovers lands PUTs in any order, with split acknowledgements and late states (15M states,
+122 s; `"landInOrder"` is gone from the spec, BucketLazyOpen and BucketRelocationsForks landing in
+any order too; BucketStrays and BucketLazyOpenStrays, the same two models on two hosts landing in
+any order, are deleted, as the three-host models now check every behaviour of theirs),
+BucketCompaction has split acknowledgements and late states (13M, 44 s), and BucketRelocationsForks
+runs by default (8.3M, 77 s). A loaded host takes up to three times as long (BucketCompaction 306
+s, two passes of BucketVersions 892 s), so a limit came back only where the model stays near two
+minutes on a quiet one. Left as they were: two passes in BucketVersions (77M, 270 s quiet),
+checkpoints in BucketVersionsTakeovers (65M, 287 s), in BucketLateStates and in
+BucketLazyOpenRace (each unfinished in 15 minutes), four takings in BucketTakeovers (55M, 666 s),
+two passes in BucketRelocationsForks (47M, 611 s), 5 segments and 3 commits on two hosts (23M,
+425 s).
 
 specs/fast-wal (FastWal.tla): the cold head becomes `rec` (`epoch`, and `opened` for a first claim)
 and `states` (each epoch's active WAL and the history closed before it, the newest the opened); cold segments land whenever (`coldIF`); a cold acknowledgement

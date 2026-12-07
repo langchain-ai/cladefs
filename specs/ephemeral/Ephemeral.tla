@@ -74,7 +74,7 @@
 (*   (NoBoundToPrepare).                                                   *)
 (* - abortAsksTarget: a source given up that aborts serves again only on  *)
 (*   its target's answer, never on its own word: the target may have      *)
-(*   accepted (NoAbortAsksTarget, of EphemeralAborts).                    *)
+(*   accepted (NoAbortAsksTarget, of EphemeralThree).                     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -312,7 +312,7 @@ SourceLoses(s, c) ==
 \* The source, its hand-over asked, the cell given up, aborts the migration (AbortMigration, board
 \* 8577): it tells the target to give it up, by ID, and stays given up, asking again as before, the
 \* target's answer saying where the cell is: refused, served here again; accepted, the target's.
-\* Only in the models that set AbortsHanding (EphemeralAborts): it triples the states.
+\* Only in the models that set AbortsHanding (EphemeralThree): it triples the states.
 SourceAbortsHanding(s, c) ==
     /\ AbortsHanding
     /\ phase[s] = "serving" /\ st[s][c] = "handing"

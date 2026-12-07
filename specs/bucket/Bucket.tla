@@ -334,7 +334,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
-           "deleteRoot", "landInOrder", "version", "dropVersion", "state", "ackSplit", "lateStates",
+           "deleteRoot", "version", "dropVersion", "state", "ackSplit", "lateStates",
            "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit"}
 
 ASSUME Rules \subseteq AllRules
@@ -1133,16 +1133,14 @@ Upload(h, b) ==
                       placed, errors>>
 
 \* A PUT lands, whenever, though its writer has gone: at its key, its writer's alone, over what
-\* is there (nothing, or its own); its writer, if it still is, told. With "landInOrder", a
-\* writer's PUTs land in the order it made them, the earliest first: a model of more writers kept
-\* to a size TLC exhausts (BucketTakeovers), BucketStrays landing them in any order.
+\* is there (nothing, or its own); its writer, if it still is, told. A writer's PUTs land in any
+\* order, in every model ("landInOrder", which landed them earliest first to keep BucketTakeovers
+\* to a size Java TLC exhausted, went with tlx, 2026-12-06).
 Land(m) ==
     LET s == ses[m.h][m.b]
         mine == s # None /\ s.gen = m.g /\ s.pc # "stopped"
         k == SegKey(m.b, m.s, m.o.epoch)
-    IN /\ "landInOrder" \notin Can
-          \/ \A n \in inflight : n.h = m.h /\ n.b = m.b /\ n.g = m.g => n.s >= m.s
-       /\ inflight' = inflight \ {m}
+    IN /\ inflight' = inflight \ {m}
        /\ seg' = [seg EXCEPT ![m.b][m.s][k[4]] = m.o]
        /\ written' = written \cup {<<k, m.o>>}
        /\ ses' = IF mine THEN [ses EXCEPT ![m.h][m.b].done = @ \cup {m.s}] ELSE ses

@@ -111,8 +111,11 @@ ensure_tlx() {
 
     # Run from $root with --manifest-path so rustup uses cladefs's pinned toolchain (rust-toolchain.toml)
     # rather than downloading vendor/tlx's older pinned toolchain.
+    # A command substitution runs without errexit, so a failed build is refused here: the binary
+    # of an earlier build would otherwise check the models of this one (review 872).
     (cd "$root" && cargo build --release --locked --manifest-path "$tlx_src/Cargo.toml" \
-        --target-dir "$target_dir" --bin tlx) >&2
+        --target-dir "$target_dir" --bin tlx) >&2 ||
+        { echo "check-tla.sh: building $tlx_src failed" >&2; exit 2; }
     [[ -x $bin ]] || { echo "cargo build succeeded but $bin is missing" >&2; exit 2; }
     echo "$bin"
 }
