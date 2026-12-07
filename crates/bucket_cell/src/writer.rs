@@ -303,8 +303,10 @@ struct Inner {
     /// cladefs: the versions dropped, which no acknowledgement names, local ones among them, cut
     /// by segments not yet acknowledged (TASK-476).
     dropped: BTreeSet<u64>,
-    /// cladefs (layout 39): dropped IDs inherited from `held.head.dropped` when continuing on the
-    /// same epoch (if any), kept distinct from retried drops of already-gone IDs (review 853 #5000).
+    /// cladefs (layout 39): dropped IDs inherited from `held.head.dropped` across takes or
+    /// same-epoch continuations so cuts not yet uploaded to the bucket stay suppressed when local
+    /// WAL replays on a new epoch, while fresh retries of already-gone IDs are omitted (review 853
+    /// #5000, review 855 #5003).
     inherited_dropped: BTreeSet<u64>,
     /// cladefs: a fast WAL head update (`head.fast_wal`) applied atomically in the same head swap
     /// that acknowledges `through >= through_segment` ([`Writer::activate_fast_wal_past`], doc-29).
@@ -493,12 +495,7 @@ impl<B: Bucket> Writer<B> {
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let (states, holder, paths) = (held.head.of_states(), held.head.holder, held.head.paths);
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
-        let inherited_dropped: BTreeSet<u64> = if held.head.state.is_some_and(|(of, _)| of == epoch)
-        {
-            held.head.dropped.iter().copied().collect()
-        } else {
-            BTreeSet::new()
-        };
+        let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
         // A cell with an active fast WAL opens eagerly (doc-33, Take: its takeover's replay is
         // not modelled against the lazy open).
@@ -1559,11 +1556,11 @@ impl<B: Bucket> Writer<B> {
         }
         next.dropped = match rules().dropped_named {
             true => {
-                // Only emit `EpochState::dropped` tombstones for versions that may actually appear
-                // in an un-acknowledged segment at or past `end` (or were inherited on a same-epoch
-                // continuation): retried drops of already-gone versions and drops of already-named
-                // versions (`at < end`) need no persistent tombstone (review 850 #4988, review 853
-                // #5000).
+                // Only emit `EpochState::dropped` tombstones for versions that may still appear
+                // in an un-acknowledged segment at or past `end` (or were inherited across a take
+                // before local WAL replay uploaded their cutting segment): retried drops of
+                // already-gone versions and drops of already-named versions (`at < end`) need no
+                // persistent tombstone (review 850 #4988, review 853 #5000, review 855 #5003).
                 let inner = self.inner();
                 inner
                     .dropped
@@ -1571,8 +1568,10 @@ impl<B: Bucket> Writer<B> {
                     .copied()
                     .filter(|id| {
                         !removed_named.contains(id)
-                            && (inner.cut_at.get(id).is_some_and(|&at| at >= end)
-                                || inner.inherited_dropped.contains(id))
+                            && match inner.cut_at.get(id) {
+                                Some(&at) => at >= end,
+                                None => inner.inherited_dropped.contains(id),
+                            }
                     })
                     .collect()
             }
@@ -1636,6 +1635,7 @@ impl<B: Bucket> Writer<B> {
         for id in covered {
             inner.cut_at.remove(&id);
             inner.dropped.remove(&id);
+            inner.inherited_dropped.remove(&id);
         }
         for id in removed_named {
             inner.dropped.remove(&id);
@@ -4432,6 +4432,59 @@ mod tests {
                  pruned version 0xd"
             );
             assert_eq!(head2.end, e + 1);
+        }
+
+        /// Review 855 #5003: a version dropped before its cutting segment is uploaded must stay
+        /// suppressed across an epoch change when the surviving local WAL replays that cut with
+        /// `keep_last = Some(1)`, preserving previously named versions and retiring the tombstone
+        /// once the replayed segment is acknowledged past `end`.
+        #[test]
+        fn inherited_drop_survives_epoch_change_until_local_wal_replays() {
+            futures::executor::block_on(async {
+                let bucket = ratcheted();
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                cutting(&writer, 1, 0xa).await;
+                writer.acknowledge().await.unwrap();
+                assert_eq!(ids(&writer.head().await), vec![0xa]);
+
+                // Add a local segment cutting `0xb` with `keep_last = Some(1)` WITHOUT uploading
+                // it, then drop `0xb` so the writer persists `0xb` in `EpochState::dropped`.
+                let _local_seg = cut(&writer, 2, version(0xb, Some(1))).unwrap();
+                writer.drop_versions(&BTreeSet::from([0xb])).await.unwrap();
+                assert!(
+                    writer.head().await.dropped.contains(&0xb),
+                    "dropped unuploaded cut must be persisted in EpochState::dropped"
+                );
+
+                // Restart on a new epoch: freeze stops before the unuploaded segment, so the new
+                // writer's first state must preserve `0xb` in `dropped`.
+                let reopened = Writer::open(bucket.clone(), CELL, 11, 0).await.unwrap();
+                assert_eq!(ids(&reopened.head().await), vec![0xa]);
+                assert!(
+                    reopened.head().await.dropped.contains(&0xb),
+                    "review 855 #5003: new epoch must preserve inherited drop for unuploaded cut"
+                );
+
+                // Replay the local WAL segment cutting `0xb` (`keep_last = Some(1)`) on the new
+                // epoch: `0xb` must remain suppressed (so `0xa` is NOT pruned), and once
+                // acknowledged past `end`, `0xb`'s tombstone is retired.
+                let replayed = cut(&reopened, 2, version(0xb, Some(1))).unwrap();
+                reopened.upload(replayed).await.unwrap();
+                reopened.acknowledge().await.unwrap();
+                let after = reopened.head().await;
+                assert_eq!(
+                    ids(&after),
+                    vec![0xa],
+                    "review 855 #5003: replaying dropped cut on new epoch must not name 0xb or \
+                     prune 0xa"
+                );
+                assert!(
+                    after.dropped.is_empty(),
+                    "review 855 #5003: tombstone must retire once replayed cut is past end: {:?}",
+                    after.dropped
+                );
+            });
         }
     }
 }
