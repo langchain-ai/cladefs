@@ -156,7 +156,8 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     // `restart_on_panic_matching` timer could otherwise reboot a non-owner mid-sweep,
     // writing an unreferenced segment right before `uncollected` checks (board 16324, review 696
     // #4333).
-    if !(healed.profile.zombies || healed.profile.stale) {
+    let quiesced = !(healed.profile.zombies || healed.profile.stale);
+    if quiesced {
         for node in healed.nodes.iter().skip(1) {
             crate::fence_host(node.id()).await;
         }
@@ -174,21 +175,53 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         .unwrap()
         .map(drop)
         .map_err(|errno| format!("syncing cell {cell} before the last sweeps: {errno:?}"))?;
+    if quiesced {
+        // Drain and fence host 1 before the final sweeps so background local-fork protocol tasks
+        // (`madsim::fork_version` / `workloads::forks` unborn cells on host 1, board 16305) finish
+        // writing their version checkpoints, references, and heads before `collect_until_quiet` and
+        // cannot land a new version checkpoint between `collect_until_quiet` and `uncollected`
+        // (board 16729).
+        let handle = madsim::runtime::Handle::current();
+        let owner = handle.get_node(healed.nodes[0].id()).unwrap();
+        let drained = owner
+            .spawn(async move {
+                match crate::current_daemon() {
+                    Some(daemon) => daemon.drain(Duration::from_secs(60)).await,
+                    None => Ok(()),
+                }
+            })
+            .await
+            .unwrap();
+        if let Err(left) = drained {
+            return Err(format!("draining host 1 before the last sweeps left work: {left}"));
+        }
+        crate::fence_host(healed.nodes[0].id()).await;
+    }
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
     let sweeping =
         async move { bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop) };
-    node.spawn(sweeping)
-        .await
-        .unwrap()
-        .map_err(|error| format!("the last sweeps of the collector, the bucket whole: {error}"))?;
-    if !(healed.profile.zombies || healed.profile.stale) {
+    let swept = node.spawn(sweeping).await.unwrap();
+    let left = if quiesced && swept.is_ok() {
         let bucket = healed.bucket.clone();
-        let left = node.spawn(async move { bucket_cell::testing::uncollected(&*bucket).await });
-        let left = left.await.unwrap();
-        if !left.is_empty() {
-            return Err(format!("the collector's last sweeps left garbage: {left:?}"));
-        }
+        Some(
+            node.spawn(async move { bucket_cell::testing::uncollected(&*bucket).await })
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    if quiesced {
+        crate::unfence_host(healed.nodes[0].id());
+        node_local::start(healed.nodes[0].id());
+    }
+    swept
+        .map_err(|error| format!("the last sweeps of the collector, the bucket whole: {error}"))?;
+    if let Some(left) = left
+        && !left.is_empty()
+    {
+        return Err(format!("the collector's last sweeps left garbage: {left:?}"));
     }
     // cladefs: the cell's head a taking record of layout 39, its progress per-epoch states (doc-33,
     // board 16342): what the sweeps went over.

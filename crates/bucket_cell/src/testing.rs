@@ -973,8 +973,9 @@ pub async fn collect_until_quiet(
         let (report, left) = collector.collect_with_left(bucket, 1 << 40 | sweep).await?;
         total += report;
         // A sweep that left a cell (`Error::Left`, e.g. because a concurrent uploader/writer
-        // updated its head mid-pass) did not establish quiescence (board 16472).
-        quiet = if report.deleted == 0 && left == 0 { quiet + 1 } else { 0 };
+        // updated its head mid-pass) or retired a reference (which frees objects under the
+        // parent cell for the next sweep) did not establish quiescence (board 16472, board 16729).
+        quiet = if report.deleted == 0 && report.retired == 0 && left == 0 { quiet + 1 } else { 0 };
         if quiet == 2 {
             return Ok(total);
         }

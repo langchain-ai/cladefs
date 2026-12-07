@@ -41,3 +41,4 @@
 14      board 16324: stale non-owner host cold uploader waking after sweep_until_quiet uploaded an old-epoch segment flagged as leftover garbage
 70005   board 14718: a zombies crash task, its host's restart not waited for by the heal, killed host 1 after the last take, its disk lost: the check's open found no cell (ENOENT)
 202612060354 board 16727: SipHash rendezvous hashing over 32 parts across 4 peers assigned 17 parts to host2 (peer=15, bucket=17, 0 fallbacks), tripping an overly tight per-host peer > bucket assertion
+202612060333 board 16729: an unborn local fork on host 1 finished writing its parent version checkpoint after collect_until_quiet returned, obsoleting older checkpoints/segments right before uncollected() ran
