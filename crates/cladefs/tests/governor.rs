@@ -11,9 +11,9 @@ use cladefs::cladefsd::governor::{
     PolicyState, REFAULT_THRASH_ENTER, REFAULT_THRASH_EXIT, ReclaimMode, RefaultWindow,
     VM_RECLAIM_MIN_RESIDENT, VM_RECLAIM_MIN_SWAP_FREE, VM_RECLAIM_PASS_MAX,
     VM_RECLAIM_PSI_LIMIT_BPS, VM_RECLAIM_STEP_MAX, VM_RECLAIM_STEP_MIN, VmCgroupStats, allowance,
-    cgroup_v2_path_of, decide, floor_of, has_cap_dac_override, headroom_of, mglru_enabled_of,
-    psi_of, swap_free_of, swap_total_of, vm_reclaim_pass_budget, vm_reclaim_swap_reserve,
-    vm_reclaim_target, vm_reclaim_watermark,
+    cgroup_v2_path_of, decide, floor_of, governed_disk_reclaim_watermarks, has_cap_dac_override,
+    headroom_of, mglru_enabled_of, psi_of, swap_free_of, swap_total_of, vm_reclaim_pass_budget,
+    vm_reclaim_swap_reserve, vm_reclaim_target, vm_reclaim_watermark,
 };
 use cladefs::slabs::SLAB;
 use std::time::Duration;
@@ -520,4 +520,129 @@ fn swap_free_and_cgroup_v2_path_parsers_reject_malformed_inputs() {
     assert!(!has_cap_dac_override("CapEff:\t0000000000000021\n"));
     assert!(!has_cap_dac_override("CapEff:\t0000000000000000\n"));
     assert!(!has_cap_dac_override("CapPrm:\t0000000000000002\n"));
+}
+
+/// Board 16619: a warm governed daemon intentionally holds `MemAvailable` near `headroom`
+/// (`limit / 16`), so `disk_reclaim_pressured` must stay false at and softly below `headroom`
+/// (including `ReclaimMode::IdleOnly` dips and `cladefsd`'s own cgroup cap on a spacious host),
+/// entering only below `headroom / 2` (or host-wide `full`) and exiting with hysteresis at
+/// `3/4 * headroom`.
+#[test]
+fn governed_disk_reclaim_pressure_ignores_warm_headroom_and_uses_hysteresis() {
+    let total = 377 * GIB;
+    let headroom = headroom_of(total, None).unwrap(); // ~23.56 GiB
+    let floor = floor_of(total, None).unwrap(); // ~47.12 GiB
+    let warm_held = 110 * GIB;
+
+    let (enter, exit) = governed_disk_reclaim_watermarks(headroom, floor, warm_held, total);
+    assert_eq!(enter, headroom / 2);
+    assert_eq!(exit, headroom / 2 + headroom / 4);
+    assert!(
+        exit < headroom,
+        "exit watermark ({exit}) must stay strictly below headroom ({headroom})"
+    );
+
+    let mk_sample = |host_avail: u64, cgroup_avail: Option<u64>| MemorySample {
+        host: HostMemory {
+            total,
+            available: cgroup_avail.map_or(host_avail, |c| host_avail.min(c)),
+        },
+        host_available: host_avail,
+        cgroup_available: cgroup_avail,
+        host_psi: Some(MemoryPressure::default()),
+        cgroup_psi: Some(MemoryPressure::default()),
+        host_swap_free: 16 * GIB,
+        host_swap_total: 16 * GIB,
+    };
+
+    let mut state = PolicyState::default();
+
+    // Warm node with 40 GiB available (< old broken `2 * headroom` = 47 GiB): unpressured.
+    let plenty =
+        decide(warm_held, mk_sample(40 * GIB, None), headroom, floor, 0, INTERVAL, &mut state);
+    assert!(!plenty.disk_reclaim_pressured);
+
+    // Warm node right at `headroom` and on a soft `IdleOnly` dip (18 GiB, `pressured == true`):
+    // must NOT trigger `F_DISK` private-page reclaim.
+    let at_headroom =
+        decide(warm_held, mk_sample(headroom, None), headroom, floor, 0, INTERVAL, &mut state);
+    assert!(!at_headroom.disk_reclaim_pressured);
+    let soft_dip =
+        decide(warm_held, mk_sample(18 * GIB, None), headroom, floor, 0, INTERVAL, &mut state);
+    assert_eq!(soft_dip.mode, ReclaimMode::IdleOnly);
+    assert!(soft_dip.pressured);
+    assert!(!soft_dip.disk_reclaim_pressured);
+
+    // Dropping below `enter` (`headroom / 2` ~ 11.8 GiB) enters disk reclaim pressure.
+    let low =
+        decide(warm_held, mk_sample(enter - MIB, None), headroom, floor, 0, INTERVAL, &mut state);
+    assert!(low.disk_reclaim_pressured);
+
+    // Hysteresis: stays pressured between `enter` and `exit`, clears cleanly at `exit`.
+    let band =
+        decide(warm_held, mk_sample(exit - MIB, None), headroom, floor, 0, INTERVAL, &mut state);
+    assert!(band.disk_reclaim_pressured);
+    let recovered =
+        decide(warm_held, mk_sample(exit, None), headroom, floor, 0, INTERVAL, &mut state);
+    assert!(!recovered.disk_reclaim_pressured);
+
+    // Cold daemon (`held == 0`): watermarks rise by `floor`, and host-wide `full` engages disk
+    // reclaim until the host exits `full` and recovers above `exit`.
+    let (cold_enter, cold_exit) = governed_disk_reclaim_watermarks(headroom, floor, 0, total);
+    assert_eq!(cold_enter, headroom / 2 + floor);
+    assert_eq!(cold_exit, headroom / 2 + floor + headroom / 4);
+    let mut cold_state = PolicyState::default();
+    let cold_ok =
+        decide(0, mk_sample(100 * GIB, None), headroom, floor, 0, INTERVAL, &mut cold_state);
+    assert!(!cold_ok.full);
+    assert!(!cold_ok.disk_reclaim_pressured);
+    let cold_full = decide(
+        0,
+        mk_sample(headroom + floor - MIB, None),
+        headroom,
+        floor,
+        0,
+        INTERVAL,
+        &mut cold_state,
+    );
+    assert!(cold_full.full);
+    assert!(cold_full.disk_reclaim_pressured);
+    let cold_recovered = decide(
+        0,
+        mk_sample(headroom + floor + floor / 4 + MIB, None),
+        headroom,
+        floor,
+        0,
+        INTERVAL,
+        &mut cold_state,
+    );
+    assert!(!cold_recovered.full);
+    assert!(!cold_recovered.disk_reclaim_pressured);
+
+    // Cgroup-limited `cladefsd` (8 GiB cap) on a spacious 256 GiB host: own cgroup emergency/full
+    // must NOT trigger sibling-VM `F_DISK` private-page reclaim while host RAM is plentiful.
+    let cg_limit = 8 * GIB;
+    let cg_headroom = headroom_of(cg_limit, None).unwrap();
+    let cg_floor = floor_of(cg_limit, None).unwrap();
+    let mut cg_state = PolicyState::default();
+    let cg_emergency = decide(
+        4 * GIB,
+        MemorySample {
+            host: HostMemory { total: 256 * GIB, available: 128 * MIB },
+            host_available: 64 * GIB,
+            cgroup_available: Some(128 * MIB),
+            host_psi: Some(MemoryPressure::default()),
+            cgroup_psi: Some(MemoryPressure::default()),
+            host_swap_free: 0,
+            host_swap_total: 0,
+        },
+        cg_headroom,
+        cg_floor,
+        0,
+        INTERVAL,
+        &mut cg_state,
+    );
+    assert_eq!(cg_emergency.mode, ReclaimMode::Mapped { max_shrink_bytes: u64::MAX });
+    assert!(cg_emergency.pressured);
+    assert!(!cg_emergency.disk_reclaim_pressured);
 }

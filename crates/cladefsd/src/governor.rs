@@ -215,18 +215,19 @@ pub(crate) fn disk_reclaim_watermark(limit: u64) -> u64 {
 }
 
 /// Whether the host or daemon governor is currently under memory pressure warranting `F_DISK`
-/// private-page reclaim (board 15816).
+/// private-page reclaim (board 15816, board 16619).
 ///
-/// - When governed (`floor > 0`), reads the governor's atomic flags updated every 100 ms.
-/// - When ungoverned (fixed `[memory].bytes` cap), caches a lightweight `/proc/meminfo` check for
-///   250 ms and triggers when raw host `MemAvailable` falls below [`disk_reclaim_watermark`].
+/// - When governed (`floor > 0`), reads `governor.disk_reclaim_pressured` updated every 100 ms
+///   by [`decide`] from raw host `MemAvailable` against [`governed_disk_reclaim_watermarks`] and
+///   host-wide fullness (ignoring soft `ReclaimMode::IdleOnly` cache dips and `cladefsd`'s own
+///   cgroup cap on a spacious host).
+/// - When ungoverned (fixed `[memory].bytes` cap), honors `disk_reclaim_pressured` (e.g. tests)
+///   and otherwise caches a lightweight `/proc/meminfo` check for 250 ms, triggering when raw host
+///   `MemAvailable` falls below [`disk_reclaim_watermark`].
 #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
 pub(crate) fn disk_reclaim_pressured_on(daemon: &Daemon) -> bool {
     let g = &daemon.governor;
-    if g.pressured.load(Ordering::Relaxed)
-        || g.full.load(Ordering::Relaxed)
-        || g.disk_reclaim_pressured.load(Ordering::Relaxed)
-    {
+    if g.disk_reclaim_pressured.load(Ordering::Relaxed) {
         return true;
     }
     if g.floor.load(Ordering::Relaxed) > 0 {
@@ -1248,6 +1249,28 @@ pub enum ReclaimMode {
     },
 }
 
+/// Host `MemAvailable` watermarks `(enter, exit)` for `F_DISK` private-page reclaim on a governed
+/// daemon (board 16619).
+///
+/// A warm governed daemon (`held >= floor`) intentionally expands its DAX cache until host
+/// `MemAvailable` sits near `headroom`. Setting `enter = headroom / 2` (matching [`decide`]'s
+/// critical watermark) and `exit = 3/4 * headroom` keeps healthy warm nodes unpressured while
+/// shedding VM private DAX pages proactively before host OOM; when cold (`held < floor`), both
+/// watermarks rise by `floor - held` (capped at `host_total / 2`) so VMs shed clean private DAX
+/// pages before `allowance()` trips `full`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn governed_disk_reclaim_watermarks(
+    headroom: u64,
+    floor: u64,
+    held: u64,
+    host_total: u64,
+) -> (u64, u64) {
+    let cap = host_total / 2;
+    let enter = (headroom / 2).saturating_add(floor.saturating_sub(held)).min(cap);
+    let exit = enter.saturating_add(headroom / 4).min(cap);
+    (enter, exit)
+}
+
 /// Hysteresis and previous-tick state carried across [`decide`] calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyState {
@@ -1255,6 +1278,8 @@ pub struct PolicyState {
     pub full: bool,
     /// Whether the extent cache was thrashing on the previous tick.
     pub thrashing: bool,
+    /// Whether `F_DISK` private-page reclaim was pressured on the previous tick (board 16619).
+    pub disk_reclaim_pressured: bool,
     /// Previous own-cgroup PSI `some_total_us` for instantaneous stall deltas.
     pub prev_cgroup_some_us: Option<u64>,
     /// Previous host-wide PSI `some_total_us` for instantaneous stall deltas.
@@ -1275,6 +1300,9 @@ pub struct Decision {
     pub pressured: bool,
     /// Whether active DAX refault thrashing is detected.
     pub thrashing: bool,
+    /// Whether raw host memory pressure warrants reclaiming clean `F_DISK` private DAX pages
+    /// (board 16619).
+    pub disk_reclaim_pressured: bool,
 }
 
 fn psi_delta_us(psi: Option<MemoryPressure>, prev: &mut Option<u64>) -> u64 {
@@ -1365,11 +1393,34 @@ pub fn decide(
         ReclaimMode::IdleOnly
     };
 
+    let (disk_enter_watermark, disk_exit_watermark) =
+        governed_disk_reclaim_watermarks(headroom, floor, held, sample.host.total);
+    // Only genuine host-wide fullness (never `cladefsd`'s own cgroup cap on a spacious host)
+    // triggers VM `F_DISK` private-page reclaim: reclaiming private pages charged to sibling VM
+    // cgroups frees zero room inside `cladefsd`'s own cgroup (board 16619).
+    let host_full = if sample.cgroup_available.is_none() {
+        base.full
+    } else {
+        held.saturating_add(sample.host_available).saturating_sub(headroom) < floor
+    };
+    let disk_reclaim_pressured = match state.disk_reclaim_pressured {
+        true => sample.host_available < disk_exit_watermark || host_full,
+        false => sample.host_available < disk_enter_watermark || host_full,
+    };
+
     let pressured = held > base.bytes || own_psi_pressured || thrashing;
     state.full = base.full;
     state.thrashing = thrashing;
+    state.disk_reclaim_pressured = disk_reclaim_pressured;
 
-    Decision { allowance: base.bytes, mode, full: base.full, pressured, thrashing }
+    Decision {
+        allowance: base.bytes,
+        mode,
+        full: base.full,
+        pressured,
+        thrashing,
+        disk_reclaim_pressured,
+    }
 }
 
 struct GovernorLoop {
@@ -1430,11 +1481,10 @@ impl GovernorLoop {
         let reported_psi = sample.cgroup_psi.or(sample.host_psi).unwrap_or_default();
         daemon.governor.pressured.store(decision.pressured, Ordering::Relaxed);
         daemon.governor.thrashing.store(decision.thrashing, Ordering::Relaxed);
-        let disk_reclaim_watermark = self.headroom.saturating_mul(2).min(sample.host.total / 2);
-        daemon.governor.disk_reclaim_pressured.store(
-            decision.pressured || decision.full || sample.host_available < disk_reclaim_watermark,
-            Ordering::Relaxed,
-        );
+        daemon
+            .governor
+            .disk_reclaim_pressured
+            .store(decision.disk_reclaim_pressured, Ordering::Relaxed);
         daemon.governor.target.store(decision.allowance, Ordering::Relaxed);
         daemon.governor.refaults_per_sec.store(refaults_per_sec, Ordering::Relaxed);
         daemon
