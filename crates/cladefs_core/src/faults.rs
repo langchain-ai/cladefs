@@ -48,7 +48,7 @@ pub fn crash(name: &str) -> ! {
 /// acknowledgement, which names the version in the head; then the fork of the version, as a
 /// restore's steps (TASK-508.3); then the version dropped, its child made, which fails the fork no
 /// more (TASK-609).
-pub const FORK_STEPS: [&str; 18] = [
+pub const FORK_STEPS: [&str; 17] = [
     "version::committed",
     "upload::gather",
     "writer::upload",
@@ -56,7 +56,6 @@ pub const FORK_STEPS: [&str; 18] = [
     "writer::acknowledge",
     "writer::acknowledged",
     "upload::acknowledged",
-    "upload::released",
     "fork::uploaded",
     "upload::forked",
     "version::record",
@@ -68,6 +67,12 @@ pub const FORK_STEPS: [&str; 18] = [
     "fork::made",
     "upload::drop_versions",
 ];
+
+/// The steps an upload takes behind a fork's path: its local record of the bucket's
+/// acknowledgement, which no commit's waiter waits for, told at the acknowledgement itself (board
+/// 16616). Failing there stops the uploader; the fork is made or fails as that comes before or after
+/// it.
+pub const BEHIND_STEPS: [&str; 1] = ["upload::released"];
 
 /// The steps of a restore: a fork of a version, in the order it takes them, on any host holding a
 /// copy of it (doc-7, Versions): its child's record, its reference under the version's origin's
@@ -102,7 +107,7 @@ const FAILING: u64 = 8;
 /// same, which the `fail` crate's chances, drawn from no seed, do not.
 pub fn plan(seed: u64) -> Vec<(&'static str, String)> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let steps = FORK_STEPS.into_iter().chain(DAEMON_STEPS).chain(CLEANUP_STEPS);
+    let steps = FORK_STEPS.into_iter().chain(BEHIND_STEPS).chain(DAEMON_STEPS).chain(CLEANUP_STEPS);
     let chosen = steps.filter(|_| rng.random_range(0..FAILING) == 0).collect::<Vec<_>>();
     let failing = |step| (step, format!("{}*off->1*return", rng.random_range(0..3)));
     chosen.into_iter().map(failing).collect()
@@ -146,7 +151,7 @@ mod tests {
         let plans: Vec<_> = (0..64).map(plan).collect();
         assert_ne!(plans[0], plans[1]);
         for (step, actions) in plans.iter().flatten() {
-            let known = [&FORK_STEPS[..], &DAEMON_STEPS, &CLEANUP_STEPS].concat();
+            let known = [&FORK_STEPS[..], &BEHIND_STEPS, &DAEMON_STEPS, &CLEANUP_STEPS].concat();
             assert!(known.contains(step), "{step}");
             assert!(actions.ends_with("*off->1*return"), "{actions}");
         }

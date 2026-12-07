@@ -23,7 +23,7 @@
 //! nothing, as the extents of `bucket`'s other tests are, which no open cell's are.
 
 use super::tests::{Gated, Mishap, idle, kept_in, naming, pattern, reopened, restart, uploaded};
-use crate::faults::{CLEANUP_STEPS, FORK_STEPS, plan};
+use crate::faults::{BEHIND_STEPS, CLEANUP_STEPS, FORK_STEPS, plan};
 use crate::{Errno, ExtentId, OpenCell, VolatileSlice, VolatileSliceMut};
 use bucket_cell::layout::{self, Kind};
 use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
@@ -605,6 +605,21 @@ async fn hosts_dying_at_each_step_of_a_fork() {
     host();
     all(FORK_STEPS.into_iter().flat_map(|step| {
         [Leftover::Deleted, Leftover::Opened].map(|leftover| (vec![Fault::Dies(step)], leftover))
+    }))
+    .await;
+}
+
+/// An upload's local record of the bucket's acknowledgement, behind a fork's path ([`BEHIND_STEPS`],
+/// board 16616): failing there, the fork is made or fails as the uploader's stop comes after or
+/// before it; a host dying there leaves what breaks nothing, deleted or opened. What must hold holds
+/// either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn forks_whatever_befalls_an_uploads_local_record() {
+    host();
+    all(BEHIND_STEPS.into_iter().flat_map(|step| {
+        let dies = [Leftover::Deleted, Leftover::Opened]
+            .map(|leftover| (vec![Fault::Dies(step)], leftover));
+        std::iter::once((vec![Fault::Fails(step)], Leftover::Deleted)).chain(dies)
     }))
     .await;
 }
