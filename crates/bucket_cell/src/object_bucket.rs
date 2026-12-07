@@ -2942,6 +2942,20 @@ async fn in_process_put_file_create(
         .await
 }
 
+/// Runs a cleanup future on a detached task so cancellation of the caller mid-cleanup cannot
+/// interrupt an in-flight multipart abort or staged-object delete (review 905 #5321).
+async fn run_cleanup_uncancellable(fut: impl Future<Output = ()> + Send + 'static) {
+    match tokio::spawn(fut).await {
+        Ok(()) => {}
+        #[cfg(not(madsim))]
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        #[cfg(madsim)]
+        Err(err) if err.is_panic() => panic!("bucket cleanup task panicked: {err}"),
+        // Only reachable if the runtime itself is shutting down.
+        Err(_) => {}
+    }
+}
+
 async fn abort_multipart(mut mp: Box<dyn object_store::MultipartUpload>) {
     if let Err(err) = mp.abort().await {
         log::debug!("cladefs: aborting staged multipart upload: {err}");
@@ -2962,7 +2976,7 @@ struct MultipartAbortGuard(Option<Box<dyn object_store::MultipartUpload>>);
 impl MultipartAbortGuard {
     async fn abort_now(&mut self) {
         if let Some(mp) = self.0.take() {
-            abort_multipart(mp).await;
+            run_cleanup_uncancellable(abort_multipart(mp)).await;
         }
     }
 }
@@ -2987,7 +3001,11 @@ struct StagedDeleteGuard {
 impl StagedDeleteGuard {
     async fn delete_now(&mut self) {
         if let Some(path) = self.path.take() {
-            delete_staged(&self.backend, &path).await;
+            let backend = Arc::clone(&self.backend);
+            run_cleanup_uncancellable(async move {
+                delete_staged(&backend, &path).await;
+            })
+            .await;
         }
     }
 }
@@ -3062,7 +3080,7 @@ async fn staged_multipart_create(
         StagedDeleteGuard { backend: Arc::clone(&backend), path: Some(staged.clone()) };
     let mut mp = guard.0.take().unwrap();
     if let Err(err) = mp.complete().await {
-        abort_multipart(mp).await;
+        run_cleanup_uncancellable(abort_multipart(mp)).await;
         staged_guard.delete_now().await;
         return Err(err);
     }
@@ -3517,7 +3535,7 @@ impl S3AbortGuard {
 
     async fn abort_now(&mut self) {
         if let Some(state) = self.0.take() {
-            state.abort().await;
+            run_cleanup_uncancellable(state.abort()).await;
         }
     }
 }

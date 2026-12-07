@@ -422,15 +422,20 @@ impl Local {
         }
 
         /// Ensures the hidden staging file is removed if the caller is cancelled at any `.await`
-        /// (both mid-staging via `cancelled` and after staging completes before unlink).
+        /// (both mid-staging via `cancelled` and after staging completes before unlink), and only
+        /// once `create_new` established ownership so a nonce collision never unlinks another
+        /// writer's staging file (review 905 #5319/#5320).
         struct CancelGuard {
             cancelled: Arc<AtomicBool>,
+            created: Arc<AtomicBool>,
             tmp: Option<std::path::PathBuf>,
         }
         impl Drop for CancelGuard {
             fn drop(&mut self) {
-                self.cancelled.store(true, Ordering::Release);
-                if let Some(path) = self.tmp.take() {
+                self.cancelled.store(true, Ordering::SeqCst);
+                if self.created.load(Ordering::SeqCst)
+                    && let Some(path) = self.tmp.take()
+                {
                     #[cfg(madsim)]
                     host_fs::may_block(|| {
                         unlink_staging(&path);
@@ -477,13 +482,22 @@ impl Local {
             .to_owned();
         let tmp = parent.join(format!("{file_name}#{nonce}"));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut guard = CancelGuard { cancelled: Arc::clone(&cancelled), tmp: Some(tmp.clone()) };
+        let created = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelGuard {
+            cancelled: Arc::clone(&cancelled),
+            created: Arc::clone(&created),
+            tmp: Some(tmp.clone()),
+        };
         let tmp_copy = tmp.clone();
         let parent_copy = parent.clone();
         let loc_str = location.to_string();
         let cancelled_stage = Arc::clone(&cancelled);
+        let created_stage = Arc::clone(&created);
         let stage = move || -> Result<()> {
             host_fs::may_block(|| {
+                if cancelled_stage.load(Ordering::SeqCst) {
+                    return Err(generic(format!("upload of {loc_str} cancelled")));
+                }
                 std::fs::create_dir_all(&parent_copy)
                     .map_err(|err| generic(format!("mkdir {}: {err}", parent_copy.display())))?;
                 let mut out = std::fs::OpenOptions::new()
@@ -491,12 +505,13 @@ impl Local {
                     .create_new(true)
                     .open(&tmp_copy)
                     .map_err(|err| generic(format!("create {}: {err}", tmp_copy.display())))?;
+                created_stage.store(true, Ordering::SeqCst);
                 let mut hasher = sha2::Sha256::new();
                 let mut buf = vec![0u8; CHUNK];
                 let mut offset = 0u64;
                 let res: Result<()> = (|| {
                     while offset < size {
-                        if cancelled_stage.load(Ordering::Acquire) {
+                        if cancelled_stage.load(Ordering::SeqCst) {
                             return Err(generic(format!("upload of {loc_str} cancelled")));
                         }
                         let take = (size - offset).min(CHUNK as u64) as usize;
@@ -523,7 +538,7 @@ impl Local {
                     Ok(())
                 })();
                 drop(out);
-                if res.is_err() || cancelled_stage.load(Ordering::Acquire) {
+                if res.is_err() || cancelled_stage.load(Ordering::SeqCst) {
                     unlink_staging(&tmp_copy);
                 }
                 res
@@ -542,12 +557,15 @@ impl Local {
         let dest_link = dest.clone();
         let parent_sync = parent.clone();
         let root_dir = Arc::clone(&self.dir);
+        let unlinked = Arc::new(AtomicBool::new(false));
+        let unlinked_in_lock = Arc::clone(&unlinked);
         let res = self
             .locked_write(vec![lock], move |_this| async move {
                 host_fs::may_block(|| {
                     match std::fs::hard_link(&tmp_link, &dest_link) {
                         Ok(()) => {
                             unlink_staging(&tmp_link);
+                            unlinked_in_lock.store(true, Ordering::Release);
                             sync_dirs_to_root(&root_dir, &parent_sync)?;
                             let meta = std::fs::metadata(&dest_link).map_err(|err| {
                                 generic(format!("stat {}: {err}", dest_link.display()))
@@ -560,6 +578,7 @@ impl Local {
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                             unlink_staging(&tmp_link);
+                            unlinked_in_lock.store(true, Ordering::Release);
                             // Ensure directory durability even when colliding with an object
                             // created by an earlier attempt whose dir sync failed (review 865
                             // #5081).
@@ -571,6 +590,7 @@ impl Local {
                         }
                         Err(err) => {
                             unlink_staging(&tmp_link);
+                            unlinked_in_lock.store(true, Ordering::Release);
                             Err(generic(format!(
                                 "link {} -> {}: {err}",
                                 tmp_link.display(),
@@ -581,8 +601,11 @@ impl Local {
                 })
             })
             .await;
-        // `locked_write` always unlinked `tmp_link` before returning.
-        guard.tmp = None;
+        // Only disarm `guard` if `locked_write` actually entered the closure and unlinked
+        // `tmp_link`; if lock acquisition itself failed, `guard` removes `tmp` on drop (#5319).
+        if unlinked.load(Ordering::Acquire) {
+            guard.tmp = None;
+        }
         res
     }
 }

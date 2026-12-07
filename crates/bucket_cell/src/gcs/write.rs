@@ -559,7 +559,10 @@ async fn written_file(
     producer.abort();
     match producer.await {
         Ok(()) => {}
+        #[cfg(not(madsim))]
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        #[cfg(madsim)]
+        Err(err) if err.is_panic() => panic!("GCS file upload producer panicked: {err}"),
         // Expected cancellation from `producer.abort()` above.
         Err(_) => {}
     }

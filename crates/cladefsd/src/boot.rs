@@ -812,7 +812,7 @@ fn listen(address: &str) -> anyhow::Result<crate::peers::Listening> {
 #[cfg(not(madsim))]
 struct BoundSocket {
     path: std::path::PathBuf,
-    dev_ino: Option<(u64, u64)>,
+    dev_ino: (u64, u64),
     bound: Option<crate::OwnedListener>,
 }
 
@@ -824,8 +824,9 @@ impl BoundSocket {
         // Real host Unix domain socket metadata sits outside the simulation (madsim has no Unix
         // sockets; guests connect in memory).
         use std::os::unix::fs::MetadataExt as _;
-        let dev_ino = std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()));
-        Ok(Self { path: path.to_owned(), dev_ino, bound: Some(bound) })
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("stat bound socket {}", path.display()))?;
+        Ok(Self { path: path.to_owned(), dev_ino: (meta.dev(), meta.ino()), bound: Some(bound) })
     }
 
     fn listener(&self) -> &std::os::unix::net::UnixListener {
@@ -843,13 +844,26 @@ impl Drop for BoundSocket {
         if let Some(bound) = self.bound.take() {
             // Real host Unix domain socket cleanup sits outside the simulation.
             use std::os::unix::fs::MetadataExt as _;
-            if let Some(expected) = self.dev_ino
-                && std::fs::symlink_metadata(&self.path)
-                    .ok()
-                    .is_some_and(|m| (m.dev(), m.ino()) == expected)
-            {
-                // Real host Unix domain socket unlink sits outside the simulation.
-                let _ = std::fs::remove_file(&self.path);
+            match std::fs::symlink_metadata(&self.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.dev_ino => {
+                    // Real host Unix domain socket unlink sits outside the simulation.
+                    if let Err(err) = std::fs::remove_file(&self.path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        log::warn!(
+                            "cladefsd: removing bound socket {}: {err}",
+                            self.path.display()
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: inspecting bound socket {} during rollback: {err}",
+                        self.path.display()
+                    );
+                }
             }
             drop(bound);
         }
