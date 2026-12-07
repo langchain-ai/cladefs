@@ -416,8 +416,8 @@ const ROOTS: &str = "/hosts";
 /// How often the bucket lets a waiting request go ([`bucket_cell::faults::Seeded::schedule`]).
 const SCHEDULED_EVERY: Duration = Duration::from_micros(200);
 
-/// How the buckets' requests fail, as the seed draws it: the cold bucket's ([`world`]) and the fast
-/// WAL buckets' ([`fast_buckets`]).
+/// How the buckets' requests fail, as the seed draws it: the in-memory bucket's ([`world`]) and the
+/// simulated GCS node's ([`gcs_world`]).
 const ODDS: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
     fail_before: 0.05,
     fail_after: 0.05,
@@ -1077,13 +1077,17 @@ struct Told {
     /// write one (`epoch_sequences`, local_cell::sim's `minted`).
     minted: std::sync::Mutex<std::collections::HashMap<cladefs::ExtentId, u64>>,
     /// cladefs: whether writers commit in bursts, as the seed says, blocks committed ordered and the
-    /// burst's last uploaded, all told durable by it alone (board 14565): what a fast WAL writer's
-    /// batch dropped while degraded leaves a gap in, a later batch's durability covering it
-    /// (`wal_contiguous`). cladefs: and, for the collector's family, segments holding several
-    /// blocks, which frees leave sparse, under half live, for writers to relocate out of
+    /// burst's last uploaded, all told durable by it alone (board 14565): for the collector's
+    /// family, segments holding several blocks, which frees leave sparse, under half live, for writers to relocate out of
     /// (board 14568, `workloads::collector`): a block a commit, uploaded, is a segment of its own,
     /// which a free leaves empty, never sparse.
     bursts: bool,
+    /// cladefs: whether writers write a large extent now and then, as the seed says
+    /// ([`LARGE_ODDS`]): a block repeated to the cells' `large_extent` ([`large_extent`]), which
+    /// the daemon uploads as an object of its own before the segment naming it, so that a pass of
+    /// the collector may list it first (local_cell::sim's `taken`). Noted by its first block, which
+    /// the checks read back: the object gone, that read fails.
+    large: bool,
 }
 
 /// cladefs: notes that the run found done what none may, `lost`: to fail it once healed
@@ -1203,6 +1207,15 @@ fn block_of(round: u64, sequence: u64) -> Vec<u8> {
     (0..4096u64).map(|at| ((round * 31 + sequence * 7 + at) % 251) as u8).collect()
 }
 
+/// cladefs: the odds that a writer of a profile writing large extents ([`Told::large`]) writes one.
+const LARGE_ODDS: f64 = 0.2;
+
+/// cladefs: how many bytes make an extent large, as the daemon's cells have it
+/// (`local_cell::Options::large_extent`): written whole, it is an object of its own.
+fn large_extent() -> usize {
+    usize::try_from(local_cell::Options::default().large_extent).unwrap()
+}
+
 /// A writer guest's round on its host: opens `existing` if given (taken there already) or makes a
 /// new cell, and writes blocks from its cell's next sequence on, each committed uploaded and noted
 /// in `told` once the daemon says so, `writes` of them, or until a write or commit fails, as a
@@ -1248,7 +1261,10 @@ async fn write_round(
     for sequence in first..first + writes {
         let block = block_of(round, sequence);
         let extent = cladefs::ExtentId { cell, sequence };
-        if let Err(errno) = guest.write(extent, 0, &block).await {
+        // cladefs: now and then, a large extent, its first block this one (`Told::large`).
+        let large = (told.large && madsim::rand::thread_rng().gen_bool(LARGE_ODDS))
+            .then(|| block.repeat(large_extent() / block.len()));
+        if let Err(errno) = guest.write(extent, 0, large.as_deref().unwrap_or(&block)).await {
             log::info!("round {round}: writing {sequence} of cell {cell}: {errno:?}");
             break;
         }
@@ -1355,12 +1371,10 @@ async fn take(host: u8, cell: u64, token: u64) {
 }
 
 /// cladefs: what a take's refusal says that is a loss, not a refusal to try again (board 14565):
-/// the cell's recovery finding an object it needs gone or corrupt, or a fast WAL it can never
-/// fence, which local_cell::sim counted as violations.
+/// the cell's recovery finding an object it needs gone or corrupt, which local_cell::sim counted as
+/// violations.
 fn a_loss(message: &str) -> bool {
-    ["lost:", "corrupt:", "missing during recovery", "can be fenced never"]
-        .iter()
-        .any(|loss| message.contains(loss))
+    ["lost:", "corrupt:", "missing during recovery"].iter().any(|loss| message.contains(loss))
 }
 
 /// cladefs: takes `cell` onto host `host`, as [`take`] does, but says what went wrong rather than
@@ -1886,6 +1900,9 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// cladefs: whether writers write a large extent now and then ([`Told::large`]), an object of
+    /// its own uploaded ahead of the segment naming it, which a pass may list first.
+    large: bool,
     /// cladefs: whether the bucket spaces its writes of one key as GCS does, a second apart
     /// ([`world_spaced`], board 16307), so that what waits for it shows in simulated time.
     gcs: bool,
@@ -1914,6 +1931,7 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        large: false,
         gcs: false,
         grpc_gcs: None,
     };
@@ -1974,6 +1992,8 @@ impl Profile {
             forks: rng.gen_bool(0.3),
             collector_dies: rng.gen_bool(0.3),
             gcs: rng.gen_bool(0.3),
+            // Drawn last, so that the draws before it are as they were.
+            large: rng.gen_bool(0.3),
             grpc_gcs: None,
         };
         eprintln!("swarm: {profile:?}");
@@ -2375,7 +2395,13 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
     let bursts = profile.collector_dies;
-    let told = Arc::new(Told { versioning: versions, freeing: frees, bursts, ..Told::default() });
+    let told = Arc::new(Told {
+        versioning: versions,
+        freeing: frees,
+        bursts,
+        large: profile.large,
+        ..Told::default()
+    });
     let manager = manager();
     let mut cell = None;
     // A host's node as it is now: one started again is a node anew, which a handle of the one

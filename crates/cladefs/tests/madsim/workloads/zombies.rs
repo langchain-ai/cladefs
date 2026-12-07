@@ -145,8 +145,10 @@ pub(crate) const ZOMBIES: Profile = Profile { zombies: true, ..Profile::PLAIN };
 
 /// cladefs: [`ZOMBIES`] with frees, versions and the collector's passes, which delete what a
 /// zombie's late create recreates: a segment a pass deleted, created again holding other extents
-/// than readers look for there. (local_cell::sim's `recreated`.)
-pub(crate) const RECREATED: Profile = Profile { zombies: true, ..Profile::COLLECTED };
+/// than readers look for there; and large extents now and then (`Profile::large`), objects of
+/// their own uploaded ahead of their segments, which a pass lists between the two, of a writer
+/// live or taken over. (local_cell::sim's `recreated` and `taken`.)
+pub(crate) const RECREATED: Profile = Profile { zombies: true, large: true, ..Profile::COLLECTED };
 
 /// cladefs: board 14565: the attrition with rivals taking the cell as its writers write, and writes
 /// held: every block told uploaded reads back once healed. (local_cell::sim's
@@ -180,3 +182,21 @@ needs!(takeovers_needs_epoch_sequences, epoch_sequences, ZOMBIES);
 // The collector keeping what a live cell's head may yet name (TASK-407): deleted, a writer's swap
 // names what is gone, a zombie's late create recreating it with other extents (TASK-79.18).
 needs!(recreated_collection_needs_epochs, collector_epochs, RECREATED);
+
+/// cladefs: from local_cell::sim's `takeovers_racing_collection` (board 16603): some seed of
+/// [`RECREATED`] has a pass of the collector's, holding its cell's lease, list an extent's own
+/// object without the segment its key says names it, uploaded before it
+/// (`bucket_cell::collector::extents_before_segments_passed`, hotbed review 874), and keeps what is
+/// live, as [`zombie_creates_landing_past_collection_keep_what_is_live`] checks
+/// ([`super::collector::reached`]).
+#[test]
+fn takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment() {
+    super::collector::reached(
+        &crate::test_path(
+            module_path!(),
+            "takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment",
+        ),
+        RECREATED,
+        bucket_cell::collector::extents_before_segments_passed,
+    );
+}

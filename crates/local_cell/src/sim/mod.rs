@@ -514,7 +514,8 @@ fn recreated() -> Profile {
 test_holds!(stale_creates_landing_past_deletions, recreated, [453]);
 
 /// Takeovers while collectors run: an extent of the writer taken over, uploaded, its segment not
-/// yet.
+/// yet. cladefs: a swarm's base alone; its test is the madsim world's (board 16603,
+/// `workloads::zombies::takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment`).
 fn taken() -> Profile {
     let mut profile = weights(|weights| {
         weights.takeover = 8;
@@ -526,10 +527,6 @@ fn taken() -> Profile {
     profile.fail_after = 0.1;
     profile
 }
-
-// cladefs: kept until a madsim seed shows a pass between the extent's upload and its segment's
-// (hotbed review 760).
-test_holds!(takeovers_racing_collection, taken);
 
 /// Case 5: crashes between a segment's upload and the next, and amid restores. Case 6: frees in
 /// commits never made durable.

@@ -1702,7 +1702,9 @@ extent_store's and their uploaders `extent_store::upload`'s, on its own clock.
   3. a fork racing collection and compaction (the madsim world's `workloads::collector`, board
      14568);
   4. a takeover while the old writer is still uploading (the madsim world's
-     `uploaded_commits_survive_zombie_writers`; `takeovers_racing_collection`);
+     `uploaded_commits_survive_zombie_writers`; its large extents listed by a pass ahead of their
+     segments, `takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment`,
+     board 16603);
   5. crashes between uploads, and between a fork and its record (the madsim world's attrition
      and `workloads::forks`' killed and abandoned forks, board 16564);
   6. frees in commits a crash lost (the madsim world's unsure blocks, its search
