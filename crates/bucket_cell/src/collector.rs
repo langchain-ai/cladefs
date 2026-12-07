@@ -257,11 +257,13 @@ pub fn forking_passes() -> u64 {
 static EXTENTS_BEFORE_SEGMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// cladefs: the objects of extents stored on their own that this process's collectors listed,
-/// holding their cells' leases, without the segment their keys say names them
-/// ([`layout::Kind::Extent`]): uploaded before it, by a writer live or taken over, which has not
-/// uploaded it yet or never will. Not an extent freed, its segment listed beside it. What tells a
-/// simulation its passes met extents racing their segments (board 16603, hotbed review 874, the
-/// madsim world's `takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment`).
+/// holding their cells' leases, before the segment their keys say names them
+/// ([`layout::Kind::Extent`]) was uploaded: its head may yet name them, of its epoch and past its
+/// end ([`Ended::ahead`]), and their segment is not listed, which, with rule `collector_epochs`,
+/// no pass deletes while it is so (hotbed reviews 874, 875: not a freed extent's, its segment
+/// beside it, nor one a checkpoint kept past its segment, which the head names). What tells a
+/// simulation its passes met extents racing their segments (board 16603, the madsim world's
+/// `takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment`).
 pub fn extents_before_segments_passed() -> u64 {
     EXTENTS_BEFORE_SEGMENTS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2113,8 +2115,8 @@ impl Pass {
         self.cells.get(&cell).into_iter().flatten().any(|ended| ended.ahead(kind))
     }
 
-    /// cladefs: how many objects of extents stored on their own it listed without the segment
-    /// their keys say names them ([`extents_before_segments_passed`]).
+    /// cladefs: how many objects of extents stored on their own it listed before the segment
+    /// their keys say names them was uploaded ([`extents_before_segments_passed`]).
     fn extents_before_segments(&self) -> u64 {
         let kinds = || self.objects.keys().map(|key| layout::kind(key));
         let segments: rustc_hash::FxHashSet<(CellId, u64, u64)> = kinds()
@@ -2123,9 +2125,9 @@ impl Pass {
                 _ => None,
             })
             .collect();
-        let before = kinds().filter(|kind| match *kind {
+        let before = kinds().filter(|&kind| match kind {
             Kind::Extent { cell, epoch, segment, .. } => {
-                !segments.contains(&(cell, epoch, segment))
+                self.ahead(kind) && !segments.contains(&(cell, epoch, segment))
             }
             _ => false,
         });
