@@ -230,9 +230,10 @@ proptest! {
         zstd in any::<bool>(),
     ) {
         let encoding = if zstd { Encoding::Zstd } else { Encoding::Raw };
-        let fits = raw_len <= MAX_BLOB
-            && match encoding { Encoding::Raw => len == raw_len, Encoding::Zstd => len < raw_len }
-            && offset >= HEADER
+        let fits = match encoding {
+            Encoding::Raw => raw_len <= MAX_BLOB && len == raw_len,
+            Encoding::Zstd => raw_len <= MAX_UNARY_BLOB && len < raw_len,
+        } && offset >= HEADER
             && offset.checked_add(len).is_some_and(|end| end <= MAX_PACK);
         prop_assert_eq!(Stored::checked(offset, len, raw_len, encoding, 0).is_ok(), fits);
     }

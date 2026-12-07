@@ -2445,81 +2445,77 @@ impl ObjectBucket {
     }
 
     /// Streams `size` bytes from `file` (bypassing the host OS page cache via `direct::read_at`)
-    /// into `key` via multipart upload in 8 MiB parts so multi-hundred-MiB / GiB CAS packs are
-    /// never buffered whole in memory (board 15908). Aborts the multipart upload on any read or
-    /// upload failure.
-    pub async fn put_multipart_file(
+    /// into `key` with atomic create-if-absent semantics across every supported backend (`Local`,
+    /// `Gcs`, S3/R2/S3 Express, `InMemory`, and Azure/generic `ObjectStore`) while verifying
+    /// `expected_sha256` before finalizing so multi-hundred-MiB / GiB CAS packs are never buffered
+    /// whole in memory, never overwrite an existing key, and never publish bytes that flipped on
+    /// disk between verification and upload (board 15908, review 861 #5034/#5035/#5037/#5051).
+    pub async fn put_file_create(
         &self,
         key: &str,
         file: Arc<host_fs::File>,
         size: u64,
-    ) -> Result<Version, Error> {
-        const PART_BYTES: usize = 8 << 20;
+        expected_sha256: [u8; 32],
+    ) -> Result<Version, PutFileError> {
         let path = self.path(key);
         let upload_kind = Upload::of(key);
         self.rewrites.wait(&path).await;
         let _turn = self.counts.turns[Request::Create as usize].turn().await;
         let timed = self.counts.request(Request::Create, Some(&path));
-        let mut mp = match self
-            .backend
-            .put_multipart_opts(&path, object_store::PutMultipartOptions::default())
-            .await
-        {
-            Ok(mp) => mp,
-            Err(err) => return timed.answered(Err(err), |_| 0),
-        };
-        let mut offset = 0u64;
-        while offset < size {
-            let take = (size - offset).min(PART_BYTES as u64) as usize;
-            let file_ref = Arc::clone(&file);
-            #[cfg(madsim)]
-            let read_res: Result<std::io::Result<Vec<u8>>, std::io::Error> =
-                Ok(host_fs::may_block(|| {
-                    let mut buf = vec![0u8; take];
-                    crate::direct::read_at(&file_ref, &mut buf, offset)?;
-                    Ok(buf)
-                }));
-            #[cfg(not(madsim))]
-            let read_res = tokio::task::spawn_blocking(move || {
-                host_fs::may_block(|| {
-                    let mut buf = vec![0u8; take];
-                    crate::direct::read_at(&file_ref, &mut buf, offset)?;
-                    Ok::<_, std::io::Error>(buf)
-                })
-            })
-            .await;
-            let buf = match read_res {
-                Ok(Ok(buf)) => buf,
-                Ok(Err(err)) => {
-                    let _ = mp.abort().await;
-                    return timed.answered(
-                        Err(object_store::Error::Generic {
-                            store: "ObjectBucket",
-                            source: Box::new(err),
-                        }),
-                        |_| 0,
-                    );
-                }
-                Err(err) => {
-                    let _ = mp.abort().await;
-                    return timed.answered(
-                        Err(object_store::Error::Generic {
-                            store: "ObjectBucket",
-                            source: Box::new(err),
-                        }),
-                        |_| 0,
-                    );
-                }
-            };
-            if let Err(err) = mp.put_part(PutPayload::from(bytes::Bytes::from(buf))).await {
-                let _ = mp.abort().await;
-                return timed.answered(Err(err), |_| 0);
+        let res = match &self.appends {
+            Appends::Local(local) => {
+                local.put_file_create(&path, file, size, expected_sha256).await
             }
-            offset += take as u64;
-        }
-        let result = mp.complete().await;
+            Appends::Gcs { gcs, faults } => {
+                let admit = match faults {
+                    Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, size)
+                        .await
+                        .map(|_| ()),
+                    None => Ok(()),
+                };
+                match admit {
+                    Ok(()) => gcs.put_file_create(&path, file, size, expected_sha256).await,
+                    Err(err) => Err(err),
+                }
+            }
+            Appends::HttpS3 { s3, client, region, s3_express, skip_signature, .. } => {
+                s3_multipart_create(
+                    s3,
+                    client,
+                    region,
+                    *s3_express,
+                    *skip_signature,
+                    &path,
+                    file,
+                    size,
+                    expected_sha256,
+                )
+                .await
+            }
+            Appends::InProcess(_) => {
+                in_process_put_file_create(
+                    self.backend.as_ref(),
+                    &path,
+                    file,
+                    size,
+                    expected_sha256,
+                )
+                .await
+            }
+            Appends::Refused(_) => {
+                staged_multipart_create(self.backend.as_ref(), &path, file, size, expected_sha256)
+                    .await
+            }
+        };
         self.rewrites.wrote(&path);
-        let result = timed.answered(result, |_| size as usize)?;
+        if let Err(object_store::Error::Generic { source, .. }) = &res
+            && let Some(mismatch) = source.downcast_ref::<IntegrityMismatch>()
+        {
+            let msg = mismatch.0.clone();
+            let _ = timed.answered(res, |_| 0);
+            return Err(PutFileError::Integrity(msg));
+        }
+        let result = timed.answered(res, |_| size as usize).map_err(PutFileError::Bucket)?;
         self.counts.uploaded[upload_kind as usize].fetch_add(size, Ordering::Relaxed);
         Ok(Version { e_tag: result.e_tag, version: result.version })
     }
@@ -2628,6 +2624,507 @@ impl ObjectBucket {
             timed.answered(deleted, |_| 0)
         }
     }
+}
+
+/// Sentinel error wrapped inside `object_store::Error::Generic` when bytes read from a local pack
+/// file during streaming upload fail to match the pre-verified SHA-256 digest (review 861 #5037).
+#[derive(Debug)]
+pub(crate) struct IntegrityMismatch(pub(crate) String);
+
+impl std::fmt::Display for IntegrityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IntegrityMismatch {}
+
+/// Error returned by [`ObjectBucket::put_file_create`].
+#[derive(Debug)]
+pub enum PutFileError {
+    /// Bucket-level error (including `Error::AlreadyExists` when create-if-absent collided).
+    Bucket(Error),
+    /// The local file's contents changed or failed SHA-256 verification before upload completion
+    /// (review 861 #5037): callers must re-check/repair the local file rather than confirming it.
+    Integrity(String),
+}
+
+async fn read_file_slice(
+    file: &Arc<host_fs::File>,
+    offset: u64,
+    take: usize,
+) -> object_store::Result<Vec<u8>> {
+    let file_ref = Arc::clone(file);
+    #[cfg(madsim)]
+    let read_res: Result<std::io::Result<Vec<u8>>, std::io::Error> = Ok(host_fs::may_block(|| {
+        let mut buf = vec![0u8; take];
+        crate::direct::read_at(&file_ref, &mut buf, offset)?;
+        Ok(buf)
+    }));
+    #[cfg(not(madsim))]
+    let read_res = tokio::task::spawn_blocking(move || {
+        host_fs::may_block(|| {
+            let mut buf = vec![0u8; take];
+            crate::direct::read_at(&file_ref, &mut buf, offset)?;
+            Ok::<_, std::io::Error>(buf)
+        })
+    })
+    .await;
+    match read_res {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(err)) => {
+            Err(object_store::Error::Generic { store: "ObjectBucket", source: Box::new(err) })
+        }
+        Err(err) => {
+            Err(object_store::Error::Generic { store: "ObjectBucket", source: Box::new(err) })
+        }
+    }
+}
+
+async fn in_process_put_file_create(
+    backend: &dyn ObjectStore,
+    path: &Path,
+    file: Arc<host_fs::File>,
+    size: u64,
+    expected_sha256: [u8; 32],
+) -> object_store::Result<object_store::PutResult> {
+    use sha2::Digest as _;
+    const CHUNK: usize = 1 << 20;
+    let cap = usize::try_from(size).map_err(|_| object_store::Error::Generic {
+        store: "ObjectBucket",
+        source: format!("{path}: object size {size} exceeds memory").into(),
+    })?;
+    let mut out = Vec::with_capacity(cap);
+    let mut hasher = sha2::Sha256::new();
+    let mut offset = 0u64;
+    while offset < size {
+        let take = (size - offset).min(CHUNK as u64) as usize;
+        let buf = read_file_slice(&file, offset, take).await?;
+        hasher.update(&buf);
+        out.extend_from_slice(&buf);
+        offset = offset.saturating_add(take as u64);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected_sha256 {
+        return Err(object_store::Error::Generic {
+            store: "ObjectBucket",
+            source: Box::new(IntegrityMismatch(format!(
+                "pack content changed on disk before upload of {path}"
+            ))),
+        });
+    }
+    backend
+        .put_opts(
+            path,
+            PutPayload::from(bytes::Bytes::from(out)),
+            PutOptions { mode: object_store::PutMode::Create, ..PutOptions::default() },
+        )
+        .await
+}
+
+struct MultipartAbortGuard(Option<Box<dyn object_store::MultipartUpload>>);
+
+impl Drop for MultipartAbortGuard {
+    fn drop(&mut self) {
+        if let Some(mut mp) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = mp.abort().await;
+            });
+        }
+    }
+}
+
+/// Streams `file` via `put_multipart_opts` into a unique staging key, verifies `expected_sha256`
+/// before `complete()`, aborts on any failure (including completion failure or cancellation),
+/// then atomically publishes via `copy_opts(..., CopyMode::Create)` and deletes the staging key
+/// (review 861 #5034/#5037/#5051).
+async fn staged_multipart_create(
+    backend: &dyn ObjectStore,
+    path: &Path,
+    file: Arc<host_fs::File>,
+    size: u64,
+    expected_sha256: [u8; 32],
+) -> object_store::Result<object_store::PutResult> {
+    use object_store::ObjectStoreExt as _;
+    use sha2::Digest as _;
+    const PART_BYTES: usize = 8 << 20;
+    let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
+    let staged = Path::from(format!(".cladefs-staging/{nonce:016x}"));
+    let mp =
+        backend.put_multipart_opts(&staged, object_store::PutMultipartOptions::default()).await?;
+    let mut guard = MultipartAbortGuard(Some(mp));
+    let mut hasher = sha2::Sha256::new();
+    let mut offset = 0u64;
+    while offset < size {
+        let take = (size - offset).min(PART_BYTES as u64) as usize;
+        let buf = match read_file_slice(&file, offset, take).await {
+            Ok(buf) => buf,
+            Err(err) => {
+                if let Some(mut mp) = guard.0.take() {
+                    let _ = mp.abort().await;
+                }
+                return Err(err);
+            }
+        };
+        hasher.update(&buf);
+        if let Err(err) =
+            guard.0.as_mut().unwrap().put_part(PutPayload::from(bytes::Bytes::from(buf))).await
+        {
+            if let Some(mut mp) = guard.0.take() {
+                let _ = mp.abort().await;
+            }
+            return Err(err);
+        }
+        offset = offset.saturating_add(take as u64);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected_sha256 {
+        if let Some(mut mp) = guard.0.take() {
+            let _ = mp.abort().await;
+        }
+        return Err(object_store::Error::Generic {
+            store: "ObjectBucket",
+            source: Box::new(IntegrityMismatch(format!(
+                "pack content changed on disk before upload of {path}"
+            ))),
+        });
+    }
+    let mut mp = guard.0.take().unwrap();
+    let completed = match mp.complete().await {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = mp.abort().await;
+            return Err(err);
+        }
+    };
+    let copied = backend
+        .copy_opts(
+            &staged,
+            path,
+            object_store::CopyOptions {
+                mode: object_store::CopyMode::Create,
+                ..Default::default()
+            },
+        )
+        .await;
+    let _ = backend.delete(&staged).await;
+    copied?;
+    Ok(completed)
+}
+
+fn xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(&xml[start..end])
+}
+
+async fn s3_send_signed(
+    s3: &Arc<object_store::aws::AmazonS3>,
+    client: &reqwest::Client,
+    region: &str,
+    s3_express: bool,
+    skip_signature: bool,
+    method: hyper::Method,
+    url: reqwest::Url,
+    extra_headers: &[(&'static str, &'static str)],
+    body: bytes::Bytes,
+) -> object_store::Result<reqwest::Response> {
+    let mut http_req = hyper::Request::builder().method(method.clone()).uri(url.as_str());
+    for &(name, val) in extra_headers {
+        http_req = http_req.header(name, val);
+    }
+    let mut http_req = http_req
+        .body(object_store::client::HttpRequestBody::from(body.clone()))
+        .map_err(|err| object_store::Error::Generic { store: "cladefs", source: Box::new(err) })?;
+    if !skip_signature {
+        let cred = s3.credentials().get_credential().await?;
+        let service = if s3_express { "s3express" } else { "s3" };
+        object_store::aws::AwsAuthorizer::new(&cred, service, region)
+            .try_authorize(&mut http_req, None)?;
+    }
+    let (parts, _) = http_req.into_parts();
+    let mut req = client.request(method, url).body(body);
+    for (header_name, header_value) in parts.headers {
+        if let Some(header_name) = header_name {
+            req = req.header(header_name, header_value);
+        }
+    }
+    req.send().await.map_err(|err| object_store::Error::Generic {
+        store: "cladefs",
+        source: Box::new(err.without_url()),
+    })
+}
+
+struct S3AbortState {
+    s3: Arc<object_store::aws::AmazonS3>,
+    client: reqwest::Client,
+    region: String,
+    s3_express: bool,
+    skip_signature: bool,
+    base: reqwest::Url,
+    upload_id: String,
+}
+
+impl S3AbortState {
+    async fn abort(self) {
+        let mut url = self.base;
+        url.query_pairs_mut().append_pair("uploadId", &self.upload_id);
+        let _ = s3_send_signed(
+            &self.s3,
+            &self.client,
+            &self.region,
+            self.s3_express,
+            self.skip_signature,
+            hyper::Method::DELETE,
+            url,
+            &[],
+            bytes::Bytes::new(),
+        )
+        .await;
+    }
+}
+
+/// Ensures an in-flight S3 multipart upload is aborted on error OR future cancellation (review 861
+/// #5051).
+struct S3AbortGuard(Option<S3AbortState>);
+
+impl S3AbortGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    async fn abort_now(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.abort().await;
+        }
+    }
+}
+
+impl Drop for S3AbortGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(state.abort());
+        }
+    }
+}
+
+/// Streams `size` bytes from `file` to S3/R2/S3 Express via native multipart upload in 8 MiB parts,
+/// verifying `expected_sha256` before `CompleteMultipartUpload`, enforcing atomic create-if-absent
+/// via `If-None-Match: *` on `CompleteMultipartUpload`, and aborting unfinished uploads on any
+/// error or cancellation (board 15908, review 861 #5034/#5037/#5051).
+#[allow(clippy::too_many_arguments)]
+async fn s3_multipart_create(
+    s3: &Arc<object_store::aws::AmazonS3>,
+    client: &reqwest::Client,
+    region: &str,
+    s3_express: bool,
+    skip_signature: bool,
+    path: &Path,
+    file: Arc<host_fs::File>,
+    size: u64,
+    expected_sha256: [u8; 32],
+) -> object_store::Result<object_store::PutResult> {
+    use object_store::signer::Signer as _;
+    use sha2::Digest as _;
+    const PART_BYTES: usize = 8 << 20;
+
+    let mut base =
+        s3.signed_url(hyper::Method::PUT, path, std::time::Duration::from_secs(60)).await?;
+    base.set_query(None);
+
+    // 1. CreateMultipartUpload (`POST /{key}?uploads`).
+    let mut create_url = base.clone();
+    create_url.set_query(Some("uploads="));
+    let create_resp = s3_send_signed(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        hyper::Method::POST,
+        create_url,
+        &[],
+        bytes::Bytes::new(),
+    )
+    .await?;
+    let create_status = create_resp.status();
+    let create_body = create_resp.text().await.unwrap_or_default();
+    if !create_status.is_success() {
+        return Err(object_store::Error::Generic {
+            store: "cladefs",
+            source: format!(
+                "{path}: CreateMultipartUpload failed with {create_status}: {create_body}"
+            )
+            .into(),
+        });
+    }
+    let upload_id = xml_tag(&create_body, "UploadId")
+        .ok_or_else(|| object_store::Error::Generic {
+            store: "cladefs",
+            source: format!("{path}: CreateMultipartUpload missing <UploadId>").into(),
+        })?
+        .to_owned();
+
+    let mut guard = S3AbortGuard(Some(S3AbortState {
+        s3: Arc::clone(s3),
+        client: client.clone(),
+        region: region.to_owned(),
+        s3_express,
+        skip_signature,
+        base: base.clone(),
+        upload_id: upload_id.clone(),
+    }));
+
+    // 2. UploadPart (`PUT /{key}?partNumber={n}&uploadId={id}`) in 8 MiB slices while hashing.
+    let mut hasher = sha2::Sha256::new();
+    let mut parts: Vec<(u32, String)> = Vec::new();
+    let mut offset = 0u64;
+    let mut part_number = 1u32;
+    loop {
+        let take = (size - offset).min(PART_BYTES as u64) as usize;
+        let buf = if take == 0 {
+            Vec::new()
+        } else {
+            match read_file_slice(&file, offset, take).await {
+                Ok(buf) => buf,
+                Err(err) => {
+                    guard.abort_now().await;
+                    return Err(err);
+                }
+            }
+        };
+        hasher.update(&buf);
+        let mut part_url = base.clone();
+        part_url
+            .query_pairs_mut()
+            .append_pair("partNumber", &part_number.to_string())
+            .append_pair("uploadId", &upload_id);
+        let part_resp = match s3_send_signed(
+            s3,
+            client,
+            region,
+            s3_express,
+            skip_signature,
+            hyper::Method::PUT,
+            part_url,
+            &[],
+            bytes::Bytes::from(buf),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                guard.abort_now().await;
+                return Err(err);
+            }
+        };
+        if !part_resp.status().is_success() {
+            let status = part_resp.status();
+            let text = part_resp.text().await.unwrap_or_default();
+            guard.abort_now().await;
+            return Err(object_store::Error::Generic {
+                store: "cladefs",
+                source: format!("{path}: UploadPart {part_number} failed with {status}: {text}")
+                    .into(),
+            });
+        }
+        let etag = part_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let Some(etag) = etag else {
+            guard.abort_now().await;
+            return Err(object_store::Error::Generic {
+                store: "cladefs",
+                source: format!("{path}: UploadPart {part_number} missing ETag").into(),
+            });
+        };
+        parts.push((part_number, etag));
+        offset = offset.saturating_add(take as u64);
+        part_number = part_number.saturating_add(1);
+        if offset >= size {
+            break;
+        }
+    }
+
+    // 3. Verify whole-pack SHA-256 BEFORE calling CompleteMultipartUpload.
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected_sha256 {
+        guard.abort_now().await;
+        return Err(object_store::Error::Generic {
+            store: "cladefs",
+            source: Box::new(IntegrityMismatch(format!(
+                "pack content changed on disk before upload of {path}"
+            ))),
+        });
+    }
+
+    // 4. CompleteMultipartUpload (`POST /{key}?uploadId={id}`) with `If-None-Match: *`.
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (num, etag) in &parts {
+        xml.push_str(&format!("<Part><PartNumber>{num}</PartNumber><ETag>{etag}</ETag></Part>"));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    let mut complete_url = base.clone();
+    complete_url.query_pairs_mut().append_pair("uploadId", &upload_id);
+    let complete_resp = match s3_send_signed(
+        s3,
+        client,
+        region,
+        s3_express,
+        skip_signature,
+        hyper::Method::POST,
+        complete_url,
+        &[("if-none-match", "*")],
+        bytes::Bytes::from(xml),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            guard.abort_now().await;
+            return Err(err);
+        }
+    };
+    let status = complete_resp.status();
+    let version = complete_resp
+        .headers()
+        .get("x-amz-version-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = complete_resp.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::PRECONDITION_FAILED
+        || status == reqwest::StatusCode::CONFLICT
+        || (body.contains("<Error>")
+            && matches!(
+                xml_tag(&body, "Code"),
+                Some("PreconditionFailed" | "ConditionalRequestConflict")
+            ))
+    {
+        guard.abort_now().await;
+        return Err(object_store::Error::AlreadyExists {
+            path: path.to_string(),
+            source: format!("CompleteMultipartUpload precondition failed ({status}): {body}")
+                .into(),
+        });
+    }
+    if !status.is_success() || body.contains("<Error>") {
+        guard.abort_now().await;
+        return Err(object_store::Error::Generic {
+            store: "cladefs",
+            source: format!("{path}: CompleteMultipartUpload failed ({status}): {body}").into(),
+        });
+    }
+    guard.disarm();
+    let e_tag = xml_tag(&body, "ETag").map(|e| e.replace("&quot;", "\""));
+    Ok(object_store::PutResult { e_tag, version, extensions: Default::default() })
 }
 
 /// cladefs: the longest a write is held by [`zombie_hold`].

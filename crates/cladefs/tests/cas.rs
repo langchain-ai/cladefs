@@ -728,49 +728,76 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
     let _ = acceptor.join();
 }
 
-/// Board 15908 / hotbed question 710: a blob larger than the old 48 MiB unary cap (56 MiB) is
-/// streamed chunk-by-chunk through `PutBlob`, read peer-first via streaming `Peer.CasRead` ->
-/// `GetBlob` before reaching the bucket, flushed via multipart upload, and then read by a clean
-/// host from the bucket via ranged GETs (both full and ranged `GetBlob`), never held whole in a
-/// single gRPC message.
+/// Reads a Linux process's peak resident set size (`VmHWM`) in bytes from `/proc/<pid>/status`.
+fn peak_rss_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kib: u64 = rest.split_whitespace().next().unwrap().parse().unwrap();
+            return kib * 1024;
+        }
+    }
+    panic!("VmHWM not found in /proc/{pid}/status");
+}
+
+/// Board 15908 / hotbed question 710: a 1 GiB blob (far past the old 48 MiB unary cap) is streamed
+/// chunk-by-chunk through `PutBlob`, read peer-first via streaming `Peer.CasRead` -> `GetBlob`
+/// while bucket uploads are deterministically gated, flushed via streaming create-if-absent upload,
+/// and then read by a clean host from the bucket (full, ranged, and zero-length at EOF), while
+/// proving peak daemon RSS (`VmHWM`) stays well below 1 GiB on every host (AC #1, review 861
+/// #5039/#5040/#5049). Also verifies that corrupt bytes in the bucket fail ranged `GetBlob` and a
+/// vanished pack fails `offset == size` with `NOT_FOUND`.
 #[test]
 fn large_blob_past_48mib_streams_peer_first_and_from_bucket() {
     const CHUNK: usize = 1 << 20;
-    const TOTAL_CHUNKS: usize = 56; // 56 MiB > 48 MiB old unary cap
+    const TOTAL_CHUNKS: usize = 1024; // 1 GiB (Board 15908 AC #1)
     const TOTAL_BYTES: u64 = (CHUNK * TOTAL_CHUNKS) as u64;
+    const RSS_CEILING: u64 = 512 << 20; // strictly < half the 1 GiB blob size
     let dir = tempfile::tempdir().unwrap();
     let bucket = dir.path().join("bucket");
+    // Deterministically block bucket pack creation (works even as root) while verifying peer-first
+    // streaming so the background uploader cannot race the peer assertions (review 861 #5049).
+    let packs_blocker = bucket.join("_cas/packs");
+    std::fs::create_dir_all(packs_blocker.parent().unwrap()).unwrap();
+    std::fs::write(&packs_blocker, b"block-dir-creation").unwrap();
+
     let peers = addresses(2);
     let writer = Daemon::start(&dir.path().join("writer"), &bucket, Some((&peers, 0)), NEVER);
     let peer = Daemon::start(&dir.path().join("peer"), &bucket, Some((&peers, 1)), NEVER);
 
-    // Deterministic chunk generator so neither test nor daemon needs to hold all 56 MiB in one buffer.
-    let make_chunk = |idx: usize| -> Vec<u8> {
-        let mut block = vec![0u8; CHUNK];
-        let pat = ((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_1234_5678_9abc)
-            .to_le_bytes();
-        for (i, slot) in block.chunks_exact_mut(8).enumerate() {
-            let v = u64::from_le_bytes(pat).wrapping_add(i as u64);
-            slot.copy_from_slice(&v.to_le_bytes());
+    // Fast deterministic incompressible 1 MiB chunk generator (base pattern + per-chunk header).
+    let base_pattern: Vec<u8> = noise(0x55aa_1234_5678_9abc, CHUNK);
+    let fill_chunk = |idx: usize, dst: &mut [u8]| {
+        dst.copy_from_slice(&base_pattern);
+        let tag = (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
+        for off in (0..CHUNK).step_by(4096) {
+            dst[off..off + 8].copy_from_slice(&tag);
         }
-        block
     };
     let mut full_hasher = sha2::Sha256::new();
+    let mut scratch = vec![0u8; CHUNK];
     for idx in 0..TOTAL_CHUNKS {
-        full_hasher.update(&make_chunk(idx));
+        fill_chunk(idx, &mut scratch);
+        full_hasher.update(&scratch);
     }
     let expected_sha = full_hasher.finalize().to_vec();
     let d = Digest { sha256: expected_sha.clone(), size: TOTAL_BYTES };
 
-    // 1. Stream-put 56 MiB in 1 MiB chunks on `writer`.
+    // 1. Stream-put 1 GiB in 1 MiB chunks on `writer`.
     let d_put = d.clone();
+    let base_for_put = base_pattern.clone();
     writer.cas().run(async |cas| {
         let (tx, rx) = tokio::sync::mpsc::channel::<PutBlobRequest>(4);
         let prod = tokio::spawn(async move {
             for idx in 0..TOTAL_CHUNKS {
+                let mut block = base_for_put.clone();
+                let tag = (idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
+                for off in (0..CHUNK).step_by(4096) {
+                    block[off..off + 8].copy_from_slice(&tag);
+                }
                 let req = PutBlobRequest {
                     digest: (idx == 0).then(|| d_put.clone()),
-                    data: make_chunk(idx),
+                    data: block,
                     offset: (idx * CHUNK) as u64,
                 };
                 tx.send(req).await.unwrap();
@@ -780,8 +807,8 @@ fn large_blob_past_48mib_streams_peer_first_and_from_bucket() {
         prod.await.unwrap();
     });
 
-    // 2. Stream-read peer-first on `peer` BEFORE flushing to the bucket.
-    assert!(packs(&bucket).is_empty(), "nothing in bucket yet");
+    // 2. Stream-read peer-first on `peer` while bucket pack directory is blocked (zero race).
+    assert!(packs(&bucket).is_empty(), "bucket pack uploads must be blocked during peer test");
     let verify_stream = |cas: &Cas, hint: &str| {
         let req = GetBlobRequest {
             digest: Some(d.clone()),
@@ -808,19 +835,27 @@ fn large_blob_past_48mib_streams_peer_first_and_from_bucket() {
     };
     verify_stream(&peer.cas(), &peers[0]);
     verify_stream(&peer.cas(), "");
+    assert!(packs(&bucket).is_empty(), "peer reads must succeed with nothing in the bucket");
 
-    // 3. Flush to bucket (multipart upload) and stream-read from a clean peerless host.
+    // 3. Ungate bucket, flush to bucket (streaming create-if-absent), and stream-read from a clean
+    //    peerless host.
+    std::fs::remove_file(&packs_blocker).unwrap();
     flush(&writer.cas());
-    assert!(!packs(&bucket).is_empty());
+    let uploaded_packs = packs(&bucket);
+    assert!(!uploaded_packs.is_empty());
     let clean = Daemon::start(&dir.path().join("clean"), &bucket, None, NEVER);
     verify_stream(&clean.cas(), "");
 
-    // 4. Ranged `GetBlob` from bucket: read 1.5 MiB starting at chunk 50 + 123 bytes.
-    let range_off = (50 * CHUNK + 123) as u64;
+    // 4. Ranged `GetBlob` from bucket: read 1.5 MiB starting at chunk 900 + 123 bytes.
+    let range_off = (900 * CHUNK + 123) as u64;
     let range_len = (CHUNK + CHUNK / 2) as u64;
+    let mut c900 = vec![0u8; CHUNK];
+    let mut c901 = vec![0u8; CHUNK];
+    fill_chunk(900, &mut c900);
+    fill_chunk(901, &mut c901);
     let mut expected_range = Vec::new();
-    expected_range.extend_from_slice(&make_chunk(50)[123..]);
-    expected_range.extend_from_slice(&make_chunk(51)[..(range_len as usize - (CHUNK - 123))]);
+    expected_range.extend_from_slice(&c900[123..]);
+    expected_range.extend_from_slice(&c901[..(range_len as usize - (CHUNK - 123))]);
     let got_range = clean.cas().run(async |client| {
         let mut stream = client
             .get_blob(GetBlobRequest {
@@ -840,4 +875,77 @@ fn large_blob_past_48mib_streams_peer_first_and_from_bucket() {
         out
     });
     assert_eq!(got_range, expected_range);
+
+    // 5. Verify bounded memory across every daemon (Board 15908 AC #1).
+    for (name, daemon) in [("writer", &writer), ("peer", &peer), ("clean", &clean)] {
+        let pid = daemon.process.as_ref().unwrap().id();
+        let hwm = peak_rss_bytes(pid);
+        assert!(
+            hwm < RSS_CEILING,
+            "{name} peak RSS {hwm} bytes exceeded {RSS_CEILING} bytes for 1 GiB streaming blob"
+        );
+    }
+
+    // 6. Corrupt a byte inside the bucket pack and confirm a ranged `GetBlob` rejects it rather
+    //    than returning unverified corrupt bytes with Ok (review 861 #5039).
+    let pack_path = &uploaded_packs[0];
+    {
+        use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(pack_path).unwrap();
+        f.seek(SeekFrom::Start(64 + range_off + 16)).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0xff;
+        f.seek(SeekFrom::Start(64 + range_off + 16)).unwrap();
+        f.write_all(&b).unwrap();
+    }
+    let corrupt_host = Daemon::start(&dir.path().join("corrupt-reader"), &bucket, None, NEVER);
+    let corrupt_err = corrupt_host.cas().run(async |client| {
+        let mut stream = client
+            .get_blob(GetBlobRequest {
+                digest: Some(d.clone()),
+                hint_peer: String::new(),
+                offset: range_off,
+                limit: range_len,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        loop {
+            match stream.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return None,
+                Err(status) => return Some(status.code()),
+            }
+        }
+    });
+    assert!(
+        matches!(corrupt_err, Some(Code::DataLoss | Code::NotFound)),
+        "corrupt ranged bucket read must fail, got {corrupt_err:?}"
+    );
+
+    // 7. Remove the pack from the bucket and confirm a zero-length read at `offset == size` on
+    //    `clean` (whose index still holds the manifest coordinate for the deleted pack) does not
+    //    return Ok(empty) for a vanished pack (review 861 #5040).
+    std::fs::remove_file(pack_path).unwrap();
+    let eof_missing = clean.cas().run(async |client| {
+        let mut stream = client
+            .get_blob(GetBlobRequest {
+                digest: Some(d.clone()),
+                hint_peer: String::new(),
+                offset: TOTAL_BYTES,
+                limit: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        loop {
+            match stream.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return None,
+                Err(status) => return Some(status.code()),
+            }
+        }
+    });
+    assert_eq!(eof_missing, Some(Code::NotFound));
 }

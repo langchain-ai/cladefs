@@ -1114,8 +1114,10 @@ enum Checked {
     /// Small/medium pack (<= `MAX_UNARY_BLOB`) verified whole in memory.
     Whole(Vec<u8>),
     /// Large pack (> `MAX_UNARY_BLOB`) verified by streaming `STREAM_CHUNK` slices directly from
-    /// disk without buffering the full pack in memory (board 15908).
-    StreamWhole(u64),
+    /// disk without buffering the full pack in memory, carrying its verified whole-pack SHA-256
+    /// so the upload stream detects any disk bit-flip before finalizing (board 15908, review 861
+    /// #5037).
+    StreamWhole(u64, [u8; 32]),
     /// Not: the records of the blobs that are whole (for small packs), and how many are not.
     Damaged(Vec<Record>, usize),
     /// Large pack with damaged entries: the surviving `(Sha, Stored)` coordinates to stream-copy
@@ -1124,13 +1126,20 @@ enum Checked {
 }
 
 /// Verifies a single `(sha, stored)` entry directly from `file` in bounded `STREAM_CHUNK` slices
-/// without allocating the full blob in memory (board 15908).
-fn verify_entry_stream(file: &host_fs::File, sha: &Sha, stored: &format::Stored) -> bool {
+/// without allocating the full blob in memory (board 15908). Propagates transient disk I/O errors
+/// as `Err` rather than treating them as checksum damage so a temporary read failure can never
+/// discard the only copy of an acknowledged blob (review 861 #5036).
+fn verify_entry_stream(
+    file: &host_fs::File,
+    sha: &Sha,
+    stored: &format::Stored,
+    mut pack_hasher: Option<&mut sha2::Sha256>,
+) -> std::io::Result<bool> {
     use sha2::Digest as _;
     match stored.encoding {
         format::Encoding::Raw => {
             if stored.len != stored.raw_len {
-                return false;
+                return Ok(false);
             }
             let mut crc = extent_frame::Crc::new();
             let mut hasher = sha2::Sha256::new();
@@ -1138,58 +1147,107 @@ fn verify_entry_stream(file: &host_fs::File, sha: &Sha, stored: &format::Stored)
             let mut pos = 0u64;
             while pos < stored.len {
                 let take = (stored.len - pos).min(format::STREAM_CHUNK as u64) as usize;
-                let Some(at) = stored.offset.checked_add(pos) else { return false };
-                if bucket_cell::direct::read_at(file, &mut buf[..take], at).is_err() {
-                    return false;
+                let Some(at) = stored.offset.checked_add(pos) else {
+                    return Ok(false);
+                };
+                bucket_cell::direct::read_at(file, &mut buf[..take], at)?;
+                if let Some(ph) = pack_hasher.as_deref_mut() {
+                    ph.update(&buf[..take]);
                 }
                 crc.update(&buf[..take]);
                 hasher.update(&buf[..take]);
                 pos = pos.saturating_add(take as u64);
             }
             let actual_sha: Sha = hasher.finalize().into();
-            crc.finish() == stored.crc && actual_sha == *sha
+            Ok(crc.finish() == stored.crc && actual_sha == *sha)
         }
         format::Encoding::Zstd => {
-            let Ok(len) = usize::try_from(stored.len) else { return false };
-            if stored.len > format::MAX_UNARY_BLOB {
-                return false;
+            let Ok(len) = usize::try_from(stored.len) else {
+                return Ok(false);
+            };
+            if stored.len > format::MAX_UNARY_BLOB || stored.raw_len > format::MAX_UNARY_BLOB {
+                return Ok(false);
             }
             let mut buf = vec![0u8; len];
-            if bucket_cell::direct::read_at(file, &mut buf, stored.offset).is_err() {
-                return false;
+            bucket_cell::direct::read_at(file, &mut buf, stored.offset)?;
+            if let Some(ph) = pack_hasher.as_deref_mut() {
+                ph.update(&buf);
             }
-            stored.unpack(sha, &buf).is_ok()
+            Ok(stored.unpack(sha, &buf).is_ok())
         }
     }
 }
 
+/// Computes the whole-file SHA-256 of `file` (`size` bytes) in bounded `STREAM_CHUNK` slices.
+fn hash_file_stream(file: &host_fs::File, size: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; format::STREAM_CHUNK];
+    let mut pos = 0u64;
+    while pos < size {
+        let take = (size - pos).min(format::STREAM_CHUNK as u64) as usize;
+        bucket_cell::direct::read_at(file, &mut buf[..take], pos)?;
+        hasher.update(&buf[..take]);
+        pos = pos.saturating_add(take as u64);
+    }
+    Ok(hasher.finalize().into())
+}
+
 /// Stream-verifies a large pack (`size > MAX_UNARY_BLOB`) directly on disk: checks its suffix
-/// table against `pack.table()` and verifies every entry's CRC32C and SHA-256 in bounded 1 MiB
-/// slices (board 15908).
+/// table against `pack.table()`, verifies every entry's CRC32C and SHA-256 in bounded 1 MiB
+/// slices, and computes the verified whole-pack SHA-256 for upload integrity verification
+/// (board 15908, review 861 #5036/#5037).
 fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
+    use sha2::Digest as _;
     let size = pack.size();
     let table = pack.table();
     let file = pack.open_read()?;
     let suffix_len =
         (table.entries.len() as u64).saturating_mul(format::ENTRY).saturating_add(format::TRAILER);
+    let mut suffix_bytes = None;
     let table_ok = if suffix_len <= size {
         let mut suffix = vec![0u8; usize::try_from(suffix_len).map_err(std::io::Error::other)?];
         bucket_cell::direct::read_at(&file, &mut suffix, size - suffix_len)?;
-        Table::decode(&suffix, size).is_ok_and(|read| read == table)
+        let ok = Table::decode(&suffix, size).is_ok_and(|read| read == table);
+        suffix_bytes = Some(suffix);
+        ok
     } else {
         false
     };
+    // Common case for standalone large packs: one contiguous raw record covering
+    // `HEADER .. size - suffix_len`, allowing single-pass verification + whole-pack SHA-256.
+    if table_ok
+        && table.entries.len() == 1
+        && let Some(suffix) = suffix_bytes.as_ref()
+    {
+        let (sha, stored) = table.entries[0];
+        if stored.offset == format::HEADER
+            && format::HEADER.saturating_add(stored.len).saturating_add(suffix_len) == size
+        {
+            let mut header = [0u8; format::HEADER as usize];
+            bucket_cell::direct::read_at(&file, &mut header, 0)?;
+            let mut pack_hasher = sha2::Sha256::new();
+            pack_hasher.update(&header);
+            if verify_entry_stream(&file, &sha, &stored, Some(&mut pack_hasher))? {
+                pack_hasher.update(suffix);
+                let pack_sha: [u8; 32] = pack_hasher.finalize().into();
+                return Ok(Checked::StreamWhole(size, pack_sha));
+            }
+            return Ok(Checked::StreamDamaged(Vec::new(), 1));
+        }
+    }
     let mut intact = Vec::with_capacity(table.entries.len());
     let mut damaged = 0usize;
     for &(sha, stored) in &table.entries {
-        if verify_entry_stream(&file, &sha, &stored) {
+        if verify_entry_stream(&file, &sha, &stored, None)? {
             intact.push((sha, stored));
         } else {
             damaged += 1;
         }
     }
     if damaged == 0 && table_ok {
-        return Ok(Checked::StreamWhole(size));
+        let pack_sha = hash_file_stream(&file, size)?;
+        return Ok(Checked::StreamWhole(size, pack_sha));
     }
     Ok(Checked::StreamDamaged(intact, damaged))
 }
@@ -1264,58 +1322,56 @@ async fn put_pack(cas: &Cas, key: &str, bytes: &bucket_cell::Bytes) -> Put {
     }
 }
 
-/// Streams a large pack file from disk into `key` via multipart upload so multi-hundred-MiB / GiB
-/// packs are never buffered whole in memory (board 15908). Checks `head(key)` first to preserve
-/// create-only idempotency (`same_object_file` -> `Put::Uploaded` or `Put::Taken`).
-async fn put_pack_file(cas: &Cas, key: &str, pack: &Pack, size: u64) -> Put {
+/// Streams a large pack file from disk into `key` using atomic create-if-absent publication and
+/// pre-finalize `pack_sha` verification so multi-hundred-MiB / GiB packs are never buffered whole
+/// in memory, never overwrite an existing key, and never publish bytes that flipped on disk after
+/// verification (board 15908, review 861 #5034/#5035/#5037).
+async fn put_pack_file(cas: &Cas, key: &str, pack: &Pack, size: u64, pack_sha: [u8; 32]) -> Put {
     if bucket_cell::buggify!(0.05) {
         return Put::Taken;
     }
     let file = match local_cell::upload::blocking(|| pack.open_read()) {
         Ok(file) => Arc::new(file),
-        Err(err) => return Put::Failed(format!("opening pack for multipart upload: {err}")),
+        Err(err) => return Put::Failed(format!("opening pack for streaming upload: {err}")),
     };
-    match cas.bucket.head(key).await {
-        Ok(meta) => match same_object_file(cas, key, &file, size, meta.size).await {
-            Ok(true) => {
-                bucket_cell::buggify::probe("cas_pack_upload_idempotent");
-                return Put::Uploaded;
-            }
-            Ok(false) => return Put::Taken,
-            Err(err) => return Put::Failed(err.to_string()),
-        },
-        Err(Error::NotFound) => {}
-        Err(err) => return Put::Failed(err.to_string()),
-    }
-    match cas.bucket.put_multipart_file(key, Arc::clone(&file), size).await {
+    match cas.bucket.put_file_create(key, Arc::clone(&file), size, pack_sha).await {
         Ok(_) => Put::Uploaded,
-        Err(Error::AlreadyExists) => match cas.bucket.head(key).await {
-            Ok(meta) => match same_object_file(cas, key, &file, size, meta.size).await {
-                Ok(true) => {
-                    bucket_cell::buggify::probe("cas_pack_upload_idempotent");
-                    Put::Uploaded
+        Err(bucket_cell::object_bucket::PutFileError::Bucket(Error::AlreadyExists)) => {
+            match cas.bucket.head(key).await {
+                Ok(meta) => {
+                    match same_object_file(cas, key, &file, size, meta.size, pack_sha).await {
+                        Ok(true) => {
+                            bucket_cell::buggify::probe("cas_pack_upload_idempotent");
+                            Put::Uploaded
+                        }
+                        Ok(false) => Put::Taken,
+                        Err(err) => Put::Failed(err),
+                    }
                 }
-                Ok(false) => Put::Taken,
                 Err(err) => Put::Failed(err.to_string()),
-            },
-            Err(err) => Put::Failed(err.to_string()),
-        },
-        Err(err) => Put::Failed(err.to_string()),
+            }
+        }
+        Err(bucket_cell::object_bucket::PutFileError::Integrity(msg)) => Put::Failed(msg),
+        Err(bucket_cell::object_bucket::PutFileError::Bucket(err)) => Put::Failed(err.to_string()),
     }
 }
 
 /// Compares the bucket object at `key` (of length `remote_size`) against local `file` (`size`
-/// bytes) in `COMPARED_AT_ONCE` slices without buffering the full pack in memory (board 15908).
+/// bytes) in `COMPARED_AT_ONCE` slices without buffering the full pack in memory, also confirming
+/// the local bytes match `expected_sha` (board 15908, review 861 #5037).
 async fn same_object_file(
     cas: &Cas,
     key: &str,
     file: &Arc<host_fs::File>,
     size: u64,
     remote_size: u64,
+    expected_sha: [u8; 32],
 ) -> Result<bool, String> {
+    use sha2::Digest as _;
     if remote_size != size {
         return Ok(false);
     }
+    let mut hasher = sha2::Sha256::new();
     let mut at = 0u64;
     while at < size {
         let end = at.saturating_add(COMPARED_AT_ONCE).min(size);
@@ -1335,7 +1391,12 @@ async fn same_object_file(
         if there.as_slice() != here.as_slice() {
             return Ok(false);
         }
+        hasher.update(&here);
         at = end;
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected_sha {
+        return Err(format!("{key}: local pack failed SHA-256 while comparing existing object"));
     }
     Ok(true)
 }
@@ -1563,14 +1624,14 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
                     }
                 }
             }
-            Ok(Checked::StreamWhole(size)) => {
+            Ok(Checked::StreamWhole(size, pack_sha)) => {
                 let table = pack.table();
                 if force_repack {
                     schedule_corrective(&cas, &key, &mut key_manifest_published);
                     (RepackKind::Streaming(table.entries), None)
                 } else {
                     let fence = cas.pack_upload_fence();
-                    match put_pack_file(&cas, &key, &pack, size).await {
+                    match put_pack_file(&cas, &key, &pack, size, pack_sha).await {
                         Put::Uploaded => {
                             let mut manifested = false;
                             if !super::remote::is_recent_day(&cas, pack.date()) {

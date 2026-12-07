@@ -363,6 +363,7 @@ pub(crate) const MOST_BYTES: u64 = format::MAX_UNARY_BLOB;
 /// Outcome of attempting to stream a blob from one peer into a caller's `GetBlob` stream.
 enum PeerStreamAttempt {
     Streamed,
+    Cancelled,
     FailedAfterPartial,
     NotFound,
 }
@@ -3694,6 +3695,17 @@ impl Cas {
         self: &Arc<Self>,
         blobs: Vec<(Digest, Vec<u8>)>,
     ) -> Vec<Result<(), Status>> {
+        self.put_with_permit(blobs, None).await
+    }
+
+    /// Implementation of [`Self::put`] that optionally adopts an already-acquired writer memory
+    /// permit (used by streaming `PutBlob` so small-blob buffering stays charged to the writer's
+    /// budget with zero gap; review 861 #5045).
+    async fn put_with_permit(
+        self: &Arc<Self>,
+        blobs: Vec<(Digest, Vec<u8>)>,
+        mut pre_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Vec<Result<(), Status>> {
         let total: u64 = blobs.iter().map(|(_, data)| data.len() as u64).sum();
         let check = || blobs.iter().map(check_blob).collect::<Vec<_>>();
         let mut answers = match total >= 1 << 20 {
@@ -3871,7 +3883,13 @@ impl Cas {
                         .fold(0u64, |acc, (_, loc)| acc.saturating_add(loc.data.capacity() as u64));
                     let retained_bytes =
                         raw_retained.saturating_add(records_retained).saturating_add(told_retained);
-                    match self.writer.try_reserve_memory(retained_bytes) {
+                    let reserved_permit = match pre_permit.take() {
+                        Some(existing) => {
+                            self.writer.upgrade_memory_permit(existing, retained_bytes)
+                        }
+                        None => self.writer.try_reserve_memory(retained_bytes),
+                    };
+                    match reserved_permit {
                         Err(err) => Err(Status::resource_exhausted(err.to_string())),
                         Ok(mem_permit) => {
                             let admitted = match self.store.admit_for_open(
@@ -4022,22 +4040,32 @@ impl Cas {
             }
             Ok(())
         };
-        // Small blobs (`< large_blob_bytes`, default 2 MiB): collect bounded buffer and delegate
-        // to the group-commit `put()` path.
+        // Small blobs (`< large_blob_bytes`, default 2 MiB): reserve writer backlog memory upfront
+        // so slow/overlapping streams cannot hold uncharged buffers outside the writer's memory
+        // limit, then transfer the permit directly into `put_with_permit` (review 861 #5045).
         if digest.size < self.settings.large_blob_bytes {
+            let stream_permit = self
+                .writer
+                .try_reserve_memory(digest.size)
+                .map_err(|err| Status::resource_exhausted(err.to_string()))?;
             let mut buf = Vec::with_capacity(digest.size as usize);
             buf.extend_from_slice(&first.data);
             while let Some(chunk) = stream.message().await? {
                 check_next(&chunk, buf.len() as u64)?;
                 buf.extend_from_slice(&chunk.data);
             }
-            let answer = self.put(vec![(digest, buf)]).await.into_iter().next();
+            let answer = self
+                .put_with_permit(vec![(digest, buf)], Some(stream_permit))
+                .await
+                .into_iter()
+                .next();
             return answer.unwrap_or_else(|| Err(Status::internal("no answer for the blob")));
         }
         // Large blobs (`>= large_blob_bytes`): check whether already durably kept first. If so,
         // still drain and verify the incoming stream's length + SHA-256 in O(1) RAM before
-        // deduplicating so corrupt bytes are always refused.
-        let (kept, dirty) = {
+        // deduplicating so corrupt bytes are always refused, then re-verify durability after drain
+        // so a concurrent retirement cannot lose the only copy (review 861 #5050).
+        let is_durably_kept = || {
             let index = self.index.lock().unwrap();
             let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size);
             let local_own_pack =
@@ -4050,6 +4078,7 @@ impl Cas {
                 !remote && local_own_pack.is_some_and(|pack| self.store.is_dirty_own_pack(pack));
             (own_dirty || remote, own_dirty)
         };
+        let (kept, _) = is_durably_kept();
         if kept {
             let mut hasher = sha2::Sha256::new();
             let mut written = first.data.len() as u64;
@@ -4074,9 +4103,16 @@ impl Cas {
                     format::hex(&actual)
                 )));
             }
+            let (kept_still, dirty_still) = is_durably_kept();
+            if !kept_still {
+                return Err(Status::aborted(format!(
+                    "{}: existing durable copy disappeared during streaming PutBlob; retry",
+                    format::hex(&digest.sha)
+                )));
+            }
             bucket_cell::buggify::probe("cas_put_dedup");
             self.counts.kept_already.fetch_add(1, Ordering::Relaxed);
-            if dirty {
+            if dirty_still {
                 self.announce(vec![(digest.sha, peer::location(&digest, None, None))]).await;
             }
             return Ok(());
@@ -4100,44 +4136,56 @@ impl Cas {
             drop(reservation);
             return Err(refused);
         }
-        let mut streaming_pack = local_cell::upload::blocking(|| {
-            self.store.begin_stream_pack(digest.size, reservation.total())
-        })
-        .map_err(|err| {
-            Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
-        })?;
+        let mut streaming_pack =
+            local_cell::upload::blocking(|| self.store.begin_stream_pack(digest.size, reservation))
+                .map_err(|err| {
+                    Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
+                })?;
         let mut written = first.data.len() as u64;
-        if !first.data.is_empty() {
-            local_cell::upload::blocking(|| streaming_pack.write_chunk(&first.data)).map_err(
-                |err| Status::unavailable(format!("keeping the blob on the host's disk: {err}")),
-            )?;
+        if !first.data.is_empty()
+            && let Err(err) =
+                local_cell::upload::blocking(|| streaming_pack.write_chunk(&first.data))
+        {
+            local_cell::upload::blocking(|| streaming_pack.abort());
+            return Err(Status::unavailable(format!("keeping the blob on the host's disk: {err}")));
         }
-        while let Some(chunk) = stream.message().await? {
-            check_next(&chunk, written)?;
-            if !chunk.data.is_empty() {
-                local_cell::upload::blocking(|| streaming_pack.write_chunk(&chunk.data)).map_err(
-                    |err| {
-                        Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
-                    },
-                )?;
-                written += chunk.data.len() as u64;
+        loop {
+            let next = match stream.message().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(status) => {
+                    local_cell::upload::blocking(|| streaming_pack.abort());
+                    return Err(status);
+                }
+            };
+            if let Err(status) = check_next(&next, written) {
+                local_cell::upload::blocking(|| streaming_pack.abort());
+                return Err(status);
+            }
+            if !next.data.is_empty() {
+                if let Err(err) =
+                    local_cell::upload::blocking(|| streaming_pack.write_chunk(&next.data))
+                {
+                    local_cell::upload::blocking(|| streaming_pack.abort());
+                    return Err(Status::unavailable(format!(
+                        "keeping the blob on the host's disk: {err}"
+                    )));
+                }
+                written += next.data.len() as u64;
             }
         }
         let pack = match local_cell::upload::blocking(|| streaming_pack.finish(digest.sha)) {
             Ok(pack) => pack,
             Err(store::StreamFinishError::Mismatch(msg)) => {
-                drop(reservation);
                 return Err(Status::invalid_argument(msg));
             }
             Err(store::StreamFinishError::Io(err)) => {
-                drop(reservation);
                 log::error!("cladefsd: CAS: keeping {}: {err}", format::hex(&digest.sha));
                 return Err(Status::unavailable(format!(
                     "keeping the blob on the host's disk: {err}"
                 )));
             }
         };
-        let _ = reservation.commit();
         self.learn_pack(&pack);
         self.uploads.sealed(pack);
         self.counts.puts.fetch_add(1, Ordering::Relaxed);
@@ -4215,7 +4263,7 @@ impl Cas {
         tx: &tokio::sync::mpsc::Sender<Result<proto::GetBlobResponse, Status>>,
     ) {
         use sha2::Digest as _;
-        let full_verify = offset == 0 && want == digest.size;
+        let req_end = offset.saturating_add(want);
         // 1. Local memory hit.
         let mem_blob = self.memory.lock().unwrap().get(&digest.sha).cloned();
         if let Some(blob) = mem_blob
@@ -4267,87 +4315,85 @@ impl Cas {
         if let Some(local) = local
             && local.stored.raw_len == digest.size
         {
-            if local.stored.encoding == format::Encoding::Raw
-                && local.stored.len == local.stored.raw_len
-                && let Some(pack) = self.store.pack(local.pack)
-                && let Ok(file) = local_cell::upload::blocking(|| pack.open_read())
-            {
-                if want == 0 {
-                    bucket_cell::buggify::probe("cas_hit_disk");
-                    self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
-                    let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
-                    return;
-                }
-                let file = Arc::new(file);
-                let mut crc = full_verify.then(extent_frame::Crc::new);
-                let mut hasher = full_verify.then(sha2::Sha256::new);
-                let mut sent_any = false;
-                let mut pos = 0u64;
-                let mut held_final: Option<(u64, Vec<u8>)> = None;
-                let mut ok = true;
-                while pos < want {
-                    let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
-                    let Some(file_off) =
-                        local.stored.offset.checked_add(offset).and_then(|v| v.checked_add(pos))
-                    else {
-                        if sent_any {
-                            let _ =
-                                tx.send(Err(Status::data_loss("local pack offset overflow"))).await;
-                            return;
-                        }
-                        ok = false;
-                        break;
-                    };
-                    let file_ref = Arc::clone(&file);
-                    let read = local_cell::upload::blocking(move || {
-                        let mut buf = vec![0u8; take];
-                        bucket_cell::direct::read_at(&file_ref, &mut buf, file_off)?;
-                        Ok::<_, std::io::Error>(buf)
-                    });
-                    let buf = match read {
-                        Ok(buf) => buf,
-                        Err(err) => {
-                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                                self.forget_placed(&digest.sha, local.pack, local.stored);
-                            }
+            if local.stored.encoding == format::Encoding::Raw {
+                // Keep raw reads strictly on the bounded streaming path (never fall back to
+                // `here_with` whole-blob allocation; review 861 #5044), read via per-slice
+                // `Pack::read_slice` so no FD is pinned across `.await` (#5048), and verify
+                // full-blob CRC32C + SHA-256 even for ranged/zero-length reads (#5039/#5040).
+                if local.stored.len == local.stored.raw_len
+                    && let Some(pack) = self.store.pack(local.pack)
+                {
+                    let mut crc = extent_frame::Crc::new();
+                    let mut hasher = sha2::Sha256::new();
+                    let mut sent_any = false;
+                    let mut pos = 0u64;
+                    let mut held_final: Option<(u64, Vec<u8>)> = None;
+                    let mut ok = true;
+                    while pos < digest.size {
+                        let take = (digest.size - pos).min(format::STREAM_CHUNK as u64) as usize;
+                        let Some(file_off) = local.stored.offset.checked_add(pos) else {
                             if sent_any {
                                 let _ = tx
-                                    .send(Err(Status::unavailable(format!(
-                                        "reading local pack mid-stream: {err}"
-                                    ))))
+                                    .send(Err(Status::data_loss("local pack offset overflow")))
                                     .await;
                                 return;
                             }
                             ok = false;
                             break;
+                        };
+                        let pack_ref = Arc::clone(&pack);
+                        let read = local_cell::upload::blocking(move || {
+                            pack_ref.read_slice(file_off, take)
+                        });
+                        let buf = match read {
+                            Ok(buf) => buf,
+                            Err(err) => {
+                                if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                    self.forget_placed(&digest.sha, local.pack, local.stored);
+                                }
+                                if sent_any {
+                                    let _ = tx
+                                        .send(Err(Status::unavailable(format!(
+                                            "reading local pack mid-stream: {err}"
+                                        ))))
+                                        .await;
+                                    return;
+                                }
+                                ok = false;
+                                break;
+                            }
+                        };
+                        crc.update(&buf);
+                        hasher.update(&buf);
+                        let slice_end = pos + take as u64;
+                        let emit_start = pos.max(offset);
+                        let emit_end = slice_end.min(req_end);
+                        if emit_start < emit_end {
+                            let sub_start = (emit_start - pos) as usize;
+                            let sub_end = (emit_end - pos) as usize;
+                            let data = if sub_start == 0 && sub_end == buf.len() {
+                                buf
+                            } else {
+                                buf[sub_start..sub_end].to_vec()
+                            };
+                            if emit_end == req_end {
+                                held_final = Some((emit_start, data));
+                            } else {
+                                sent_any = true;
+                                if tx
+                                    .send(Ok(proto::GetBlobResponse { data, offset: emit_start }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                         }
-                    };
-                    if let Some(c) = crc.as_mut() {
-                        c.update(&buf);
+                        pos += take as u64;
                     }
-                    if let Some(h) = hasher.as_mut() {
-                        h.update(&buf);
-                    }
-                    let chunk_off = offset + pos;
-                    let is_last = pos + take as u64 == want;
-                    if full_verify && is_last {
-                        held_final = Some((chunk_off, buf));
-                    } else {
-                        sent_any = true;
-                        if tx
-                            .send(Ok(proto::GetBlobResponse { data: buf, offset: chunk_off }))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    pos += take as u64;
-                }
-                if ok {
-                    if full_verify {
-                        let actual_crc = crc.unwrap().finish();
-                        let actual_sha: Sha = hasher.unwrap().finalize().into();
+                    if ok {
+                        let actual_crc = crc.finish();
+                        let actual_sha: Sha = hasher.finalize().into();
                         if actual_crc != local.stored.crc || actual_sha != digest.sha {
                             bucket_cell::buggify::probe("cas_corrupt_detected");
                             self.counts.corrupt.fetch_add(1, Ordering::Relaxed);
@@ -4361,17 +4407,23 @@ impl Cas {
                                     .await;
                                 return;
                             }
-                            ok = false;
-                        } else if let Some((chunk_off, buf)) = held_final {
-                            let _ = tx
-                                .send(Ok(proto::GetBlobResponse { data: buf, offset: chunk_off }))
-                                .await;
+                        } else {
+                            if want == 0 {
+                                let _ = tx
+                                    .send(Ok(proto::GetBlobResponse { data: Vec::new(), offset }))
+                                    .await;
+                            } else if let Some((chunk_off, buf)) = held_final {
+                                let _ = tx
+                                    .send(Ok(proto::GetBlobResponse {
+                                        data: buf,
+                                        offset: chunk_off,
+                                    }))
+                                    .await;
+                            }
+                            bucket_cell::buggify::probe("cas_hit_disk");
+                            self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
+                            return;
                         }
-                    }
-                    if ok {
-                        bucket_cell::buggify::probe("cas_hit_disk");
-                        self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
-                        return;
                     }
                 }
             } else if let Some(blob) = self.here_with(&digest, Some(local)).await {
@@ -4406,7 +4458,7 @@ impl Cas {
                     self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                PeerStreamAttempt::FailedAfterPartial => return,
+                PeerStreamAttempt::Cancelled | PeerStreamAttempt::FailedAfterPartial => return,
                 PeerStreamAttempt::NotFound => {}
             }
         }
@@ -4447,15 +4499,18 @@ impl Cas {
                         self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
-                    PeerStreamAttempt::FailedAfterPartial => return,
+                    PeerStreamAttempt::Cancelled | PeerStreamAttempt::FailedAfterPartial => return,
                     PeerStreamAttempt::NotFound => {}
                 }
             }
         }
-        // 5. Bucket fallback (streaming ranged GETs via `remote::read_stream`).
+        // 5. Bucket fallback (streaming ranged GETs via `remote::read_stream`, sharing `get()`'s
+        //    targeted retired-pack absence proofs and bounded alternate-pack recovery; review 861
+        //    #5041).
         bucket_cell::buggify::probe("cas_peer_miss_bucket_fallback");
         self.indexed().await;
         let mut last_err: Option<String> = None;
+        let mut failed_coord = false;
         let initial_remote = {
             let index = self.index.lock().unwrap();
             let retired_packs = self.retired_packs.lock().unwrap();
@@ -4468,7 +4523,9 @@ impl Cas {
             match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await {
                 remote::StreamReadOutcome::Streamed => return,
                 remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
-                remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {
+                    failed_coord = true;
+                }
             }
         }
         if last_err.is_none() {
@@ -4486,43 +4543,161 @@ impl Cas {
                 {
                     remote::StreamReadOutcome::Streamed => return,
                     remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
-                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {
+                        failed_coord = true;
+                    }
                 }
             }
         }
+        let mut prioritized_retired: HashMap<Sha, Vec<Arc<str>>> = HashMap::new();
+        let mut retired_baseline = 0u64;
         if last_err.is_none() {
-            if let Err(err) = self.refresher.refresh_packs().await {
-                last_err = Some(err);
-            }
-            let auth_remote = {
-                let index = self.index.lock().unwrap();
-                let retired_packs = self.retired_packs.lock().unwrap();
-                index.peek(&digest.sha).and_then(|e| e.live_remote(&retired_packs).cloned())
-            };
-            if let Some(remote) = auth_remote {
-                let seen_gen = self.quarantine_gen();
-                match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await
+            retired_baseline = self.refresher.retired_probe_pass();
+            prioritized_retired = self.collect_retired_pack_keys_for_digests([digest]);
+            let mut last_progress = Instant::now();
+            let mut passes = 0usize;
+            loop {
+                let mut unproved_keys: Vec<Arc<str>> = Vec::new();
+                if let Some(keys) = prioritized_retired.get(&digest.sha) {
+                    for key in keys {
+                        if self.is_pack_not_found_retired(key)
+                            && !self
+                                .refresher
+                                .was_retired_pack_proved_absent_since(key, retired_baseline)
+                        {
+                            unproved_keys.push(Arc::clone(key));
+                        }
+                    }
+                }
+                if passes > 0 && unproved_keys.is_empty() {
+                    break;
+                }
+                let unproved_before = unproved_keys.len();
+                if !unproved_keys.is_empty() {
+                    self.refresher.prioritize_retired_probes(unproved_keys);
+                }
+                if let Err(err) = self.refresher.refresh_packs().await {
+                    last_err.get_or_insert(err);
+                }
+                passes += 1;
+                let auth_remote = {
+                    let index = self.index.lock().unwrap();
+                    let retired_packs = self.retired_packs.lock().unwrap();
+                    index.peek(&digest.sha).and_then(|e| e.live_remote(&retired_packs).cloned())
+                };
+                if let Some(remote) = auth_remote {
+                    let seen_gen = self.quarantine_gen();
+                    match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx)
+                        .await
+                    {
+                        remote::StreamReadOutcome::Streamed => return,
+                        remote::StreamReadOutcome::Failed(err) => {
+                            last_err = Some(err);
+                            break;
+                        }
+                        remote::StreamReadOutcome::Missing
+                        | remote::StreamReadOutcome::Superseded => {
+                            failed_coord = true;
+                        }
+                    }
+                }
+                if last_err.is_some() || unproved_before == 0 {
+                    break;
+                }
+                let mut unproved_after = 0usize;
+                let mut real_io_err = false;
+                if let Some(keys) = prioritized_retired.get(&digest.sha) {
+                    for key in keys {
+                        if self.is_pack_not_found_retired(key)
+                            && !self
+                                .refresher
+                                .was_retired_pack_proved_absent_since(key, retired_baseline)
+                        {
+                            unproved_after += 1;
+                            if self
+                                .refresher
+                                .retired_probe_error_info(key)
+                                .is_some_and(|(_, deferred)| !deferred)
+                            {
+                                real_io_err = true;
+                            }
+                        }
+                    }
+                }
+                if unproved_after < unproved_before {
+                    last_progress = Instant::now();
+                }
+                if unproved_after == 0
+                    || real_io_err
+                    || (unproved_after >= unproved_before && passes > 1)
+                    || Instant::now() >= last_progress + remote::REFRESH_WAIT / 2
                 {
-                    remote::StreamReadOutcome::Streamed => return,
-                    remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
-                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                    break;
                 }
             }
         }
-        if last_err.is_none() {
-            let wanted_set = HashSet::from([digest]);
-            let tried = HashSet::new();
-            let (recovered, err) = remote::lookup_evicted(self, &wanted_set, &tried).await;
-            if let Some(err) = err {
-                last_err = Some(err);
-            } else if let Some(remote) = recovered.get(&digest).cloned() {
+        let scan_all_evicted = self.index_has_evictions()
+            || self.has_reject_all_replaced_packs()
+            || self.pending_alternate_lookup_overflowed();
+        if last_err.is_none()
+            && (scan_all_evicted || failed_coord || self.needs_alternate_lookup(&digest))
+        {
+            let mut tried: HashSet<(Sha, Remote)> = HashSet::new();
+            for round in 0..MAX_EVICTED_RETRIES {
+                if last_err.is_some() {
+                    break;
+                }
+                let alt_gen = self.pending_alternate_lookup_gen();
+                if !self.refresher.might_be_in_bucket(&digest) {
+                    bucket_cell::buggify::probe("cas_bloom_reject");
+                    self.clear_pending_alternate_lookup_if_before(&digest, alt_gen);
+                    break;
+                }
+                let wanted_set = HashSet::from([digest]);
+                let (recovered, err) = remote::lookup_evicted(self, &wanted_set, &tried).await;
+                if let Some(err) = err {
+                    last_err.get_or_insert(err);
+                    break;
+                }
+                let Some(remote) = recovered.get(&digest).cloned() else {
+                    self.clear_pending_alternate_lookup_if_before(&digest, alt_gen);
+                    break;
+                };
                 self.learn_remote(digest.sha, remote.clone());
+                tried.insert((digest.sha, remote.clone()));
                 let seen_gen = self.quarantine_gen();
                 match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await
                 {
                     remote::StreamReadOutcome::Streamed => return,
-                    remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
-                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                    remote::StreamReadOutcome::Failed(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {
+                        if round + 1 == MAX_EVICTED_RETRIES {
+                            last_err = Some(format!(
+                                "evicted coordinate recovery exhausted {MAX_EVICTED_RETRIES} \
+                                 stale-candidate retries"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if last_err.is_none()
+            && let Some(keys) = prioritized_retired.get(&digest.sha)
+        {
+            for key in keys {
+                if self.is_pack_not_found_retired(key)
+                    && !self.refresher.was_retired_pack_proved_absent_since(key, retired_baseline)
+                {
+                    let err = self.refresher.retired_probe_error(key).unwrap_or_else(|| {
+                        format!(
+                            "checking retired pack {key}: not conclusively probed during refresh"
+                        )
+                    });
+                    last_err = Some(err);
+                    break;
                 }
             }
         }
@@ -4563,6 +4738,12 @@ impl Cas {
             Ok(peer::PeerStreamOutcome::Missing) => {
                 guard.succeeded();
                 PeerStreamAttempt::NotFound
+            }
+            Ok(peer::PeerStreamOutcome::Cancelled) => {
+                // Drop `guard` without calling `succeeded()` or `failed()` so a half-open probe
+                // slot is released without marking an unverified peer healthy (review 861 #5047).
+                drop(guard);
+                PeerStreamAttempt::Cancelled
             }
             Ok(peer::PeerStreamOutcome::FailedAfterPartial(err)) => {
                 guard.failed(self, err);
@@ -5420,9 +5601,9 @@ impl Cas {
         let mut reading = Vec::with_capacity(hinted.len());
         for (digest, remote) in hinted {
             reading.push(async move {
-                // Read, it is noted; not there, forgotten; the bucket out of reach, read again
-                // as it is looked at next.
-                if let Err(err) = remote::read(self, &digest, &remote).await {
+                // Verified, it is noted (without materializing multi-GiB raw blobs; review 861
+                // #5042); not there, forgotten; the bucket out of reach, checked again next time.
+                if let Err(err) = remote::verify(self, &digest, &remote).await {
                     log::warn!("cladefsd: CAS: checking where a peer says a blob is: {err}");
                 }
             });
@@ -5544,9 +5725,8 @@ impl Cas {
                 let Some(remote) = remote.clone() else { continue };
                 let digest = Digest { sha: *sha, size: wanted[ats[0]].size };
                 reading.push(async move {
-                    let read = remote::read(self, &digest, &remote).await;
-                    matches!(read, Ok(Some(outcome)) if outcome.confirmed)
-                        .then_some((digest.sha, remote))
+                    let verified = remote::verify(self, &digest, &remote).await;
+                    matches!(verified, Ok(Some(true))).then_some((digest.sha, remote))
                 });
             }
             let read_map: HashMap<Sha, Remote> = futures::stream::iter(reading)

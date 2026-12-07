@@ -204,13 +204,13 @@ pub(crate) struct Stored {
 
 impl Stored {
     /// Whether `len` stored bytes may be of a blob of `raw_len` so encoded, as this module writes:
-    /// raw, alike; compressed, fewer (a blob that doesn't compress is stored raw).
+    /// raw, alike (up to `MAX_BLOB`); compressed, strictly smaller and bounded by `MAX_UNARY_BLOB`
+    /// so `zstd::bulk::decompress` never allocates past 48 MiB (review 861 #5043).
     fn plausible(len: u64, raw_len: u64, encoding: Encoding) -> bool {
-        raw_len <= MAX_BLOB
-            && match encoding {
-                Encoding::Raw => len == raw_len,
-                Encoding::Zstd => len < raw_len,
-            }
+        match encoding {
+            Encoding::Raw => raw_len <= MAX_BLOB && len == raw_len,
+            Encoding::Zstd => raw_len <= MAX_UNARY_BLOB && len < raw_len,
+        }
     }
 
     /// The place a peer says a blob of `raw_len` bytes is stored at, `len` bytes at `offset` of a
@@ -247,6 +247,9 @@ impl Stored {
         let raw = match self.encoding {
             Encoding::Raw => stored.to_vec(),
             Encoding::Zstd => {
+                if self.raw_len > MAX_UNARY_BLOB {
+                    return Err(corrupt("blob", "compressed blob exceeds MAX_UNARY_BLOB"));
+                }
                 let most =
                     usize::try_from(self.raw_len).map_err(|_| corrupt("blob", "too long"))?;
                 zstd::bulk::decompress(stored, most)

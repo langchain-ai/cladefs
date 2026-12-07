@@ -395,6 +395,142 @@ impl Local {
         let opts = PutOptions { mode: PutMode::Overwrite, ..opts };
         self.files.put_opts(location, payload, opts).await
     }
+    /// Streams `size` bytes from `file` into a hidden temporary file (`<dest>#<digits>`) in
+    /// bounded 1 MiB slices while verifying `expected_sha256`, then atomically publishes it at
+    /// `location` with create-if-absent (`hard_link` under [`Self::locked_write`]), never
+    /// overwriting an existing object (board 15908, review 861 #5034/#5037).
+    pub(crate) async fn put_file_create(
+        &self,
+        location: &Path,
+        file: Arc<host_fs::File>,
+        size: u64,
+        expected_sha256: [u8; 32],
+    ) -> Result<PutResult> {
+        use sha2::Digest as _;
+        use std::io::Write as _;
+        const CHUNK: usize = 1 << 20;
+        let dest = self.files.path_to_filesystem(location)?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| generic(format!("{}: no parent directory", dest.display())))?
+            .to_path_buf();
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| generic(format!("{}: invalid file name", dest.display())))?
+            .to_owned();
+        let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
+        let tmp = parent.join(format!("{file_name}#{nonce}"));
+        let tmp_copy = tmp.clone();
+        let parent_copy = parent.clone();
+        let loc_str = location.to_string();
+        let stage = move || -> Result<()> {
+            host_fs::may_block(|| {
+                std::fs::create_dir_all(&parent_copy)
+                    .map_err(|err| generic(format!("mkdir {}: {err}", parent_copy.display())))?;
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_copy)
+                    .map_err(|err| generic(format!("create {}: {err}", tmp_copy.display())))?;
+                let mut hasher = sha2::Sha256::new();
+                let mut buf = vec![0u8; CHUNK];
+                let mut offset = 0u64;
+                let res: Result<()> = (|| {
+                    while offset < size {
+                        let take = (size - offset).min(CHUNK as u64) as usize;
+                        crate::direct::read_at(&file, &mut buf[..take], offset).map_err(|err| {
+                            generic(format!("reading source pack at {offset}: {err}"))
+                        })?;
+                        hasher.update(&buf[..take]);
+                        out.write_all(&buf[..take]).map_err(|err| {
+                            generic(format!("writing {}: {err}", tmp_copy.display()))
+                        })?;
+                        offset = offset.saturating_add(take as u64);
+                    }
+                    let actual: [u8; 32] = hasher.finalize().into();
+                    if actual != expected_sha256 {
+                        return Err(object_store::Error::Generic {
+                            store: "Local",
+                            source: Box::new(crate::object_bucket::IntegrityMismatch(format!(
+                                "pack content changed on disk before upload of {loc_str}"
+                            ))),
+                        });
+                    }
+                    out.sync_data()
+                        .map_err(|err| generic(format!("sync {}: {err}", tmp_copy.display())))?;
+                    Ok(())
+                })();
+                drop(out);
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&tmp_copy);
+                }
+                res
+            })
+        };
+        #[cfg(madsim)]
+        stage()?;
+        #[cfg(not(madsim))]
+        tokio::task::spawn_blocking(stage)
+            .await
+            .map_err(|err| generic(format!("staging {location}: {err}")))??;
+
+        let loc_clone = location.clone();
+        let lock = lock_of(location.as_ref());
+        let tmp_link = tmp.clone();
+        let dest_link = dest.clone();
+        let parent_sync = parent.clone();
+        let res = self
+            .locked_write(vec![lock], move |_this| async move {
+                host_fs::may_block(|| {
+                    match std::fs::hard_link(&tmp_link, &dest_link) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let _ = std::fs::remove_file(&tmp_link);
+                            return Err(object_store::Error::AlreadyExists {
+                                path: loc_clone.to_string(),
+                                source: Box::new(err),
+                            });
+                        }
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&tmp_link);
+                            return Err(generic(format!(
+                                "link {} -> {}: {err}",
+                                tmp_link.display(),
+                                dest_link.display()
+                            )));
+                        }
+                    }
+                    let _ = std::fs::remove_file(&tmp_link);
+                    if let Ok(dir_fd) = std::fs::File::open(&parent_sync) {
+                        let _ = dir_fd.sync_all();
+                    }
+                    let meta = std::fs::metadata(&dest_link)
+                        .map_err(|err| generic(format!("stat {}: {err}", dest_link.display())))?;
+                    Ok(PutResult {
+                        e_tag: Some(local_etag(&meta)),
+                        version: None,
+                        extensions: Default::default(),
+                    })
+                })
+            })
+            .await;
+        if res.is_err() {
+            let tmp_rm = tmp;
+            #[cfg(madsim)]
+            host_fs::may_block(|| {
+                let _ = std::fs::remove_file(&tmp_rm);
+            });
+            #[cfg(not(madsim))]
+            let _ = tokio::task::spawn_blocking(move || {
+                host_fs::may_block(|| {
+                    let _ = std::fs::remove_file(&tmp_rm);
+                })
+            })
+            .await;
+        }
+        res
+    }
 }
 
 /// The lock file `path`, locked, by blocking the calling thread: held until it is dropped.
@@ -1268,6 +1404,68 @@ mod tests {
                 .unwrap();
             let keys: Vec<&str> = page.objects.iter().map(|m| m.key.as_str()).collect();
             assert_eq!(keys, vec!["sub/real.txt"]);
+        });
+    }
+
+    /// Review 861 #5034/#5037: `ObjectBucket::put_file_create` on a local file bucket creates
+    /// atomically without overwriting an existing object, and refuses publication when the file's
+    /// contents fail `expected_sha256`.
+    #[test]
+    fn put_file_create_is_atomic_create_only_and_verifies_sha256() {
+        use sha2::Digest as _;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_path = src_dir.path().join("pack.bin");
+        let payload = vec![0x42u8; (2 << 20) + 123];
+        std::fs::write(&src_path, &payload).unwrap();
+        let expected_sha: [u8; 32] = sha2::Sha256::digest(&payload).into();
+        let mut wrong_sha = expected_sha;
+        wrong_sha[0] ^= 0xff;
+
+        let bucket = file(dir.path());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let f1 = Arc::new(host_fs::may_block(|| host_fs::File::open(&src_path).unwrap()));
+            let err = bucket
+                .put_file_create("packs/bad.pack", f1, payload.len() as u64, wrong_sha)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, crate::object_bucket::PutFileError::Integrity(_)),
+                "mismatched sha must fail with Integrity, got {err:?}"
+            );
+            assert!(matches!(
+                bucket.get("packs/bad.pack").await,
+                Err(crate::bucket::Error::NotFound)
+            ));
+
+            let f2 = Arc::new(host_fs::may_block(|| host_fs::File::open(&src_path).unwrap()));
+            bucket
+                .put_file_create("packs/good.pack", f2, payload.len() as u64, expected_sha)
+                .await
+                .unwrap();
+            assert_eq!(bucket.get("packs/good.pack").await.unwrap().bytes.as_ref(), payload);
+
+            // Second create at the same key with different contents must return AlreadyExists
+            // without overwriting the existing object.
+            let other_path = src_dir.path().join("other.bin");
+            let other_payload = b"other-pack-bytes".to_vec();
+            std::fs::write(&other_path, &other_payload).unwrap();
+            let other_sha: [u8; 32] = sha2::Sha256::digest(&other_payload).into();
+            let f3 = Arc::new(host_fs::may_block(|| host_fs::File::open(&other_path).unwrap()));
+            let clash = bucket
+                .put_file_create("packs/good.pack", f3, other_payload.len() as u64, other_sha)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    clash,
+                    crate::object_bucket::PutFileError::Bucket(crate::bucket::Error::AlreadyExists)
+                ),
+                "expected AlreadyExists on collision, got {clash:?}"
+            );
+            assert_eq!(bucket.get("packs/good.pack").await.unwrap().bytes.as_ref(), payload);
         });
     }
 }
