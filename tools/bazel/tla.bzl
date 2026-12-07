@@ -7,8 +7,9 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # The cores each model's test reserves (Bazel's `cpu:N`) and its TLC workers take (TLA_WORKERS,
-# which check-tla.sh caps at the host's cores): a host runs as many models at once as it has this
-# many cores for, none oversubscribing them (board 16748).
+# which check-tla.sh caps at the cores it may run on): a host runs about as many models at once as
+# it has this many cores for (board 16748). Bazel admits a test while 0.6 of its request is free,
+# so models may overlap by up to that much, not each running on as many workers as all of them.
 _WORKERS = 16
 
 def _model(cfg):

@@ -58,12 +58,13 @@ source "$root/scripts/lib/user-cache.sh"
 tlx_src=${TLX_SRC:-$root/vendor/tlx}
 cache=$(user_cache tla)
 export TLX_CACHE=${TLX_CACHE:-$cache/tlx-cache}
-# TLC's workers: TLA_WORKERS, at most the host's cores (Bazel's model tests set it to the cores
-# each reserves, board 16748), else as many as the host has.
+# TLC's workers: TLA_WORKERS, at most the cores this process may run on (Bazel's model tests set it
+# to the cores each reserves, board 16748), else as many as tlx finds it may. nproc counts the
+# cores of the process's affinity, as tlx's own count does; macOS has no nproc, nor affinity.
 workers=${TLA_WORKERS:-auto}
 if [[ $workers != auto ]]; then
-    [[ $workers =~ ^[1-9][0-9]*$ ]] || { echo "TLA_WORKERS is no count: $workers" >&2; exit 2; }
-    cores=$(getconf _NPROCESSORS_ONLN)
+    [[ $workers =~ ^[1-9][0-9]{0,3}$ ]] || { echo "TLA_WORKERS is no count: $workers" >&2; exit 2; }
+    cores=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN)
     (( workers <= cores )) || workers=$cores
 fi
 
