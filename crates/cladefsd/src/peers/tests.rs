@@ -65,18 +65,23 @@ fn serving_in_site(
     region: Option<Region>,
     site: &str,
 ) -> String {
+    serving_by(Daemon::process().clone(), bucket, dir, region, site)
+}
+
+/// [`serving_in_site`], by `daemon`'s peer server.
+fn serving_by(
+    daemon: Arc<Daemon>,
+    bucket: &Arc<RoutedBucket>,
+    dir: &std::path::Path,
+    region: Option<Region>,
+    site: &str,
+) -> String {
     let cache = Arc::new(Cache::open(dir, u64::MAX).unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let serving = cladefs_core::bucket::serving_peers(bucket.clone(), cache).unwrap();
-    let server = Server {
-        daemon: Daemon::process().clone(),
-        bucket: URL.to_owned(),
-        region,
-        site: site.to_owned(),
-        serving,
-    };
+    let server = Server { daemon, bucket: URL.to_owned(), region, site: site.to_owned(), serving };
     // On a runtime of its own, as the daemon serves its peers (`super::super::run::service`).
     let serving = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     std::thread::spawn(move || serving.block_on(serve(listener, server, None)));
@@ -547,6 +552,40 @@ fn peers_unauthenticated_are_refused_every_call() {
     assert_eq!(ask(&served.address, URL, part_asked), Ok(Some(expected_bytes)));
 }
 
+/// `[peers].insecure_disable_mtls`: a daemon so set, holding no credentials, serves its peers in
+/// the clear and asks them in the clear; a host of mTLS and it can't speak, either way round.
+#[test]
+fn peers_without_mtls_serve_and_ask_in_the_clear() {
+    let (bucket, location) = holding(&noise(layout::PART));
+    let (part_asked, expected_bytes) = asked(&bucket, &location, 0);
+    let runtime = cladefs_core::bucket::bucket_runtime().unwrap();
+    let plaintext = Daemon::new();
+    plaintext.peer_insecure_disable_mtls.set(true).unwrap();
+    let _ = plaintext.peer_channels.set(Channels::new(runtime.clone()));
+    assert!(matches!(security_on(&plaintext), Ok(Security::Plaintext)));
+    let (plain_dir, mtls_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let plain_address = serving_by(plaintext.clone(), &bucket, plain_dir.path(), None, "");
+    let mtls_address = serving(&bucket, mtls_dir.path());
+    let _entered = runtime.enter();
+    let ask_by = |daemon: &Daemon, address: &str| {
+        runtime.block_on(link(daemon, address, (URL, None, "")).get(part_asked.clone()))
+    };
+
+    // In the clear, both sides.
+    assert_eq!(ask_by(&plaintext, &plain_address), Ok(Some(expected_bytes.clone())));
+    // A client in the clear, as any on the network may be, is answered by the service itself:
+    // GetPart's refusal of a bucket not its own, not its transport's.
+    let mut client = client_of(&plain_address, None);
+    let answered = runtime.block_on(within_answers(client.get_part(GetPartRequest::default())));
+    let code = answered.map(drop).map_err(|status| status.code());
+    assert_eq!(code, Err(Code::FailedPrecondition));
+    // An mTLS host asking it, and it asking an mTLS host, fail at their transports.
+    for (daemon, address) in [(Daemon::process(), &plain_address), (&plaintext, &mtls_address)] {
+        let answer = ask_by(daemon, address);
+        assert!(matches!(answer, Err(Refusal::Failed(_))), "{address}: {answer:?}");
+    }
+}
+
 /// cladefs: `answers`, failing the test if they take more than 30 s.
 async fn within_answers<T>(answers: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), answers).await.expect("a call hung")
@@ -989,10 +1028,7 @@ fn drain_stops_peer_server_and_waits_for_in_flight_peer_rpcs() {
     assert_eq!(ask(&address, URL, part0.clone()), Ok(Some(bytes0)));
 
     let mut existing = runtime.block_on(async {
-        let tls = credentials_on(&daemon).unwrap().client;
-        let endpoint =
-            Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap();
-        PeerClient::new(endpoint.connect().await.unwrap())
+        PeerClient::new(endpoint_on(&daemon, &address).unwrap().connect().await.unwrap())
     });
 
     // Review 460 #2922: cancelling a `GetPart` RPC cancels the backend fetch and releases
@@ -1201,10 +1237,7 @@ fn fatal_accept_error_returns_immediately_with_active_rpc() {
 
     // Establish an HTTP/2 connection and warm the tail with part 0.
     let mut client = runtime.block_on(async {
-        let tls = credentials_on(&daemon).unwrap().client;
-        let endpoint =
-            Endpoint::from_shared(format!("https://{address}")).unwrap().tls_config(tls).unwrap();
-        PeerClient::new(endpoint.connect().await.unwrap())
+        PeerClient::new(endpoint_on(&daemon, &address).unwrap().connect().await.unwrap())
     });
     let reply = runtime
         .block_on(client.get_part(GetPartRequest {
@@ -1754,7 +1787,10 @@ fn cas_channel_one_shot_forbids_silent_reconnect_to_replacement_daemon() {
     rt.block_on(async {
         let daemon = Daemon::new();
         let _ = daemon.peer_channels.set(super::Channels::new(rt.handle().clone()));
-        let credentials = super::credentials_on(&daemon).expect("test mTLS credentials");
+        let Security::Mtls(credentials) = super::security_on(&daemon).expect("test credentials")
+        else {
+            panic!("the tests' peers authenticate by mTLS");
+        };
 
         let spawn_peer = |listener: std::net::TcpListener, site: &str| {
             let locates = Arc::new(AtomicUsize::new(0));

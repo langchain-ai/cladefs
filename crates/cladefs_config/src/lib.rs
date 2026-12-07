@@ -417,9 +417,16 @@ pub struct PeersConfig {
     /// Initial peer `HOST:PORT` list (same site as this host).
     #[serde(default)]
     pub peers: Vec<String>,
-    /// Directory containing mTLS credentials (`ca.crt`, `peer.crt`, `peer.key`).
+    /// Directory containing mTLS credentials (`ca.crt`, `peer.crt`, `peer.key`). Required with
+    /// `address` unless `insecure_disable_mtls`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
+    /// Serve and make peer calls in the clear, unauthenticated, with no `tls_dir`: only on a
+    /// network every host of which is trusted, as whoever reaches `address` may make any peer
+    /// call (live migrations' included) and read peer traffic. Every host sharing the bucket must
+    /// set it alike. Off by default.
+    #[serde(default)]
+    pub insecure_disable_mtls: bool,
     /// Seconds an idle incoming migration is kept before timing out.
     #[serde(default)]
     pub migration_idle_secs: Option<u64>,
@@ -1161,6 +1168,10 @@ impl Config {
         }
         if !self.peers.peers.is_empty() && self.peers.address.is_none() {
             return Err("peers.peers is set, but peers.address is unset".to_owned());
+        }
+        if self.peers.insecure_disable_mtls && self.peers.tls_dir.is_some() {
+            return Err("peers.insecure_disable_mtls is set, but so is peers.tls_dir: choose one"
+                .to_owned());
         }
         if let Some(0) = self.peers.migration_idle_secs {
             return Err("peers.migration_idle_secs must be positive".to_owned());

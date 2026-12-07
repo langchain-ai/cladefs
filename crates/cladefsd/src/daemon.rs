@@ -156,8 +156,10 @@ pub struct Daemon {
     pub(super) disk_pool: OnceLock<Arc<crate::disks::DiskPool>>,
     /// Mutual TLS credentials directory for peer gRPC (`[peers].tls_dir`).
     pub(super) peer_tls_dir: OnceLock<Option<PathBuf>>,
-    /// Mutual TLS credentials for peer gRPC (`[peers].tls_dir`).
-    pub(super) peer_credentials: Mutex<Option<peers::Credentials>>,
+    /// Whether peer gRPC goes in the clear, unauthenticated (`[peers].insecure_disable_mtls`).
+    pub(super) peer_insecure_disable_mtls: OnceLock<bool>,
+    /// How peer gRPC is secured, decided once (`peers::security_on`).
+    pub(super) peer_security: Mutex<Option<peers::Security>>,
     /// Shared HTTP/2 peer gRPC channel pool across GetPart and migration (board
     /// 11713, board 11659).
     pub(super) peer_channels: OnceLock<peers::Channels>,
@@ -280,7 +282,8 @@ impl Daemon {
             disk: disk::State::new(),
             disk_pool: OnceLock::new(),
             peer_tls_dir: OnceLock::new(),
-            peer_credentials: Mutex::new(None),
+            peer_insecure_disable_mtls: OnceLock::new(),
+            peer_security: Mutex::new(None),
             peer_channels: OnceLock::new(),
             peers_generation: Mutex::new(peers::PeerGeneration::default()),
             peers_update: tokio::sync::Mutex::new(()),

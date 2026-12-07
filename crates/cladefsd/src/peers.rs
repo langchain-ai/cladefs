@@ -11,7 +11,8 @@
 //!
 //! cladefs: peers are untrusted until they authenticate (board 8437, AGENTS.md's Trust boundaries):
 //! the service and its clients authenticate each other by mutual TLS ([`Credentials`]), every call
-//! GetPart's too, before any is served; a host holds at most so many connections of a peer and of
+//! GetPart's too, before any is served, unless `[peers].insecure_disable_mtls` has them speak in
+//! the clear, unauthenticated ([`Security::Plaintext`]); a host holds at most so many connections of a peer and of
 //! all ([`Connections`]), so many streams on each, and each call's messages to what it needs
 //! ([`Limited`]). A refusal says nothing of this host's bucket.
 
@@ -319,8 +320,9 @@ pub(super) async fn prepare_on(
     let url = cladefs_core::bucket::Host::from_host(&daemon.host)?.bucket;
     let failed = |what: &str| format!("serving peers: {what}");
     // cladefs: the peers' credentials, which every connection's both sides authenticate with: none
-    // given, or none that parse, the daemon refuses to start (board 8437).
-    credentials_on(daemon).map_err(|err| failed(&err))?;
+    // given, or none that parse, the daemon refuses to start (board 8437), unless
+    // `[peers].insecure_disable_mtls` has it serve in the clear.
+    security_on(daemon).map_err(|err| failed(&err))?;
     let bucket =
         crate::storage::daemon_bucket_on(daemon).map_err(|err| failed(&format!("{err:?}")))?;
     let cache = crate::storage::part_cache(daemon).map_err(|err| failed(&format!("{err:?}")))?;
@@ -677,22 +679,23 @@ async fn serve(
 /// unanswered within [`CONNECT`], as a member's client pings its member (board 8575): a writer's
 /// host lost without a word leaves no stream of appends, its task and its connection, for good.
 /// Each connection authenticated both ways by mutual TLS ([`Credentials`], board 8437) before any
-/// call of it is served, its streams [`STREAMS_MOST`] at most, each call's messages to what it
+/// call of it is served (unless [`Security::Plaintext`]), its streams [`STREAMS_MOST`] at most, each call's messages to what it
 /// needs ([`Limited`]), and its calls tracked for graceful drain (`control::Drained`, board 5380,
 /// review 460 #2922).
 #[cfg(not(madsim))]
 fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
     let daemon = Arc::clone(&server.daemon);
-    let credentials = credentials_on(&daemon).map_err(std::io::Error::other)?;
+    let security = security_on(&daemon).map_err(std::io::Error::other)?;
     let mut builder = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(CONNECT))
         .initial_connection_window_size(Some(PEER_H2_CONN_WINDOW))
         .initial_stream_window_size(Some(PEER_H2_STREAM_WINDOW))
         .tcp_nodelay(true)
-        .max_concurrent_streams(Some(STREAMS_MOST))
-        .tls_config(credentials.server)
-        .map_err(std::io::Error::other)?;
+        .max_concurrent_streams(Some(STREAMS_MOST));
+    if let Security::Mtls(credentials) = security {
+        builder = builder.tls_config(credentials.server).map_err(std::io::Error::other)?;
+    }
     // cladefs: its calls counted, traced, and drained on SIGTERM (boards 5380, 8565, 8569).
     Ok(builder.add_service(Served::new(Limited::new(&daemon, server))))
 }
@@ -702,7 +705,7 @@ fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
 #[cfg(madsim)]
 fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
     let daemon = Arc::clone(&server.daemon);
-    credentials_on(&daemon).map_err(std::io::Error::other)?;
+    security_on(&daemon).map_err(std::io::Error::other)?;
     let service = PeerServer::new(server)
         .max_decoding_message_size(MESSAGE_MOST)
         .max_encoding_message_size(MESSAGE_MOST);
@@ -797,9 +800,10 @@ where
 /// hotbed question 486): by mutual TLS, each side's certificate signed by the hosts' CA, for
 /// [`PEER_NAME`], from the directory `CLADEFSD_PEER_TLS` names: `ca.crt`, the CA's certificate,
 /// `peer.crt` and `peer.key`, the host's certificate and key, in PEM. Required of a daemon serving
-/// peers: none, or none that parse, refuses its start, as no call of a peer's is served or made in
-/// the clear. GetPart's too: its parts are the bucket's, but each a fetch from the bucket a peer
-/// asks this host to make for it.
+/// peers, unless `[peers].insecure_disable_mtls` ([`Security::Plaintext`]): none, or none that
+/// parse, refuses its start, as no call of a peer's is served or made in the clear. GetPart's too:
+/// its parts are the bucket's, but each a fetch from the bucket a peer asks this host to make for
+/// it.
 #[derive(Clone)]
 pub(crate) struct Credentials {
     #[cfg(not(madsim))]
@@ -849,12 +853,34 @@ impl Credentials {
     }
 }
 
-/// cladefs: `daemon`'s peer credentials, from the directory `[peers].tls_dir` names, read the
-/// first time they are asked for: why not, if it names none, or what it holds is no credentials.
-pub(crate) fn credentials_on(daemon: &Daemon) -> Result<Credentials, String> {
-    let mut read = daemon.peer_credentials.lock().unwrap();
-    if let Some(credentials) = &*read {
-        return Ok(credentials.clone());
+/// cladefs: how `daemon`'s peer connections are secured, both the service's and its clients'.
+#[derive(Clone)]
+pub(crate) enum Security {
+    /// Mutual TLS with the hosts' CA ([`Credentials`], board 8437): the default.
+    Mtls(Credentials),
+    /// In the clear, unauthenticated: `[peers].insecure_disable_mtls`, for a network every host of
+    /// which is trusted. Whoever reaches the peer address may make any peer call, live
+    /// migrations' included, and read what goes between peers; every host sharing the bucket
+    /// must set it alike, as an mTLS host and a plaintext one can't speak.
+    Plaintext,
+}
+
+/// cladefs: how `daemon`'s peer connections are secured ([`Security`]), decided the first time it
+/// is asked for: in the clear if `[peers].insecure_disable_mtls`, else by the credentials in the
+/// directory `[peers].tls_dir` names; why not, if it names none, or what it holds is no
+/// credentials.
+pub(crate) fn security_on(daemon: &Daemon) -> Result<Security, String> {
+    let mut read = daemon.peer_security.lock().unwrap();
+    if let Some(security) = &*read {
+        return Ok(security.clone());
+    }
+    if daemon.peer_insecure_disable_mtls.get().copied().unwrap_or(false) {
+        log::warn!(
+            "cladefsd: peers.insecure_disable_mtls: peer calls are served and made in the clear, \
+             unauthenticated"
+        );
+        *read = Some(Security::Plaintext);
+        return Ok(Security::Plaintext);
     }
     #[cfg(test)]
     let test_fallback: Option<std::path::PathBuf> = if daemon.peer_tls_dir.get().is_none() {
@@ -879,31 +905,38 @@ pub(crate) fn credentials_on(daemon: &Daemon) -> Result<Credentials, String> {
     let dir = dir.or(test_fallback.as_ref());
     let dir = dir.ok_or_else(|| {
         "peers.tls_dir names no directory of the hosts' peer credentials (ca.crt, peer.crt, \
-         peer.key): peers authenticate each other by mutual TLS, never in the clear (board 8437)"
+         peer.key): peers authenticate each other by mutual TLS, never in the clear (board 8437), \
+         unless peers.insecure_disable_mtls = true"
             .to_owned()
     })?;
     let credentials = Credentials::from_dir(dir)
         .map_err(|err| format!("the peer credentials in {}: {err}", dir.display()))?;
-    *read = Some(credentials.clone());
-    Ok(credentials)
+    let security = Security::Mtls(credentials);
+    *read = Some(security.clone());
+    Ok(security)
 }
 
-/// cladefs: an endpoint of the peer at `address`, authenticating it, and authenticated by it, with
-/// `daemon`'s credentials ([`Credentials`]): under madsim, whose network has no TLS, in the
-/// clear.
+/// cladefs: an endpoint of the peer at `address`, secured as `daemon`'s [`Security`] says: by
+/// mutual TLS, authenticating it and authenticated by it, or in the clear. Under madsim, whose
+/// network has no TLS, in the clear either way.
 fn endpoint_on(daemon: &Daemon, address: &str) -> Result<Endpoint, String> {
-    let credentials = credentials_on(daemon)?;
+    let security = security_on(daemon)?;
     #[cfg(not(madsim))]
     {
-        let endpoint = Endpoint::from_shared(format!("https://{address}"))
-            .map_err(|err| format!("peer {address:?}: {err}"))?;
-        endpoint.tls_config(credentials.client).map_err(|err| format!("peer {address:?}: {err}"))
+        let at = |err: tonic::transport::Error| format!("peer {address:?}: {err}");
+        match security {
+            Security::Mtls(credentials) => Endpoint::from_shared(format!("https://{address}"))
+                .map_err(at)?
+                .tls_config(credentials.client)
+                .map_err(at),
+            Security::Plaintext => Endpoint::from_shared(format!("http://{address}")).map_err(at),
+        }
     }
     #[cfg(madsim)]
     {
-        // Under madsim `Credentials` is a non-Drop unit struct; `credentials()?` above still
+        // Under madsim `Credentials` is a non-Drop unit struct; `security_on` above still
         // enforces `CLADEFSD_PEER_TLS`.
-        let _ = credentials;
+        let _ = security;
         Endpoint::from_shared(format!("http://{address}"))
             .map_err(|err| format!("peer {address:?}: {err}"))
     }

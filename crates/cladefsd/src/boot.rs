@@ -53,6 +53,7 @@ pub(super) async fn boot_embedded(
     daemon.host.configure(&config).map_err(anyhow::Error::msg)?;
     let _ = daemon.stats_file.set(config.telemetry.stats_file.clone());
     let _ = daemon.peer_tls_dir.set(config.peers.tls_dir.clone());
+    let _ = daemon.peer_insecure_disable_mtls.set(config.peers.insecure_disable_mtls);
     daemon.exports.configure(config.serve_9p.clone(), config.serve_nfs.clone());
     let _ = daemon.migration_idle.set(
         config.peers.migration_idle_secs.map(Duration::from_secs).unwrap_or(crate::migration::IDLE),

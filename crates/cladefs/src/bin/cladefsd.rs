@@ -98,7 +98,10 @@
 //! cladefs: peers authenticate each other by mutual TLS (board 8437): `CLADEFSD_PEER_TLS` names a
 //! directory of the hosts' credentials, `ca.crt` (the hosts' CA), `peer.crt` and `peer.key` (this
 //! host's certificate, for `cladefs-peer`, and its key, PEM), without which a daemon serving peers
-//! refuses to start; every call, served or made, is of a peer whose certificate the CA signed. What
+//! refuses to start; every call, served or made, is of a peer whose certificate the CA signed.
+//! `[peers].insecure_disable_mtls = true` instead serves and makes peer calls in the clear,
+//! unauthenticated, with no credentials: for a network every host of which is trusted, set alike
+//! on every host sharing the bucket. What
 //! a peer gives is checked against the CRCs of the asker's own tail of the object; on any
 //! failure a part comes from the bucket, and the peer is asked nothing for 30 seconds. cladefs:
 //! peers are of one cloud region (TASK-633.4, backlog doc-23): a host's region is its home
