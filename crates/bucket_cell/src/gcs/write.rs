@@ -562,11 +562,8 @@ async fn written_file(
         return Err(Attempt::Failed(err));
     }
     match result {
-        Ok(Written::Object(object)) => {
-            gcs.inner.forget(path);
-            Ok(object)
-        }
-        Ok(Written::Persisted(_)) => Err(Attempt::Failed(object_store::Error::Generic {
+        Ok(Written::Object(object)) => Ok(object),
+        Ok(Written::Persisted) => Err(Attempt::Failed(object_store::Error::Generic {
             store: STORE,
             source: format!("{path}: a write finished unanswered by its object").into(),
         })),
