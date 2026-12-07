@@ -2883,14 +2883,12 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
     uploader.uploaded(c1).await.unwrap();
 
     let writer = uploader.shared.writer().unwrap();
-    let v1_at = writer
-        .head()
-        .await
-        .versions
-        .iter()
-        .find(|v| v.id == 1)
-        .expect("version 1 named in head")
-        .at;
+    let parent_head = writer.head().await;
+    let v1_at =
+        parent_head.versions.iter().find(|v| v.id == 1).expect("version 1 named in head").at;
+    let v1_epoch = parent_head.epoch_of(v1_at).expect("epoch of v1_at");
+    let expected_ckpt = parent_head.paths.checkpoint(CELL, v1_at, v1_epoch);
+    let parent_head_key = bucket_cell::layout::head(CELL);
     assert!(
         v1_at > 0,
         "version 1 should be cut past segment 0 so segment-0 check cannot mask bugs"
@@ -2915,9 +2913,12 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
     //    - 0 `GET_RANGE` (no segment footer reads)
     //    - 0 `LIST`/`LIST_DELIM` on any `ckpt` prefix (no checkpoint discovery listings)
     //    - 0 `GET` on any `ckpt` or `seg` key (no checkpoint or segment recovery reads)
-    //    The only remaining parent reads are the required doc-18 version-fencing read
-    //    (`states::trusted_waiting`: head + epoch state list/get) and the single exact-key `HEAD`
-    //    on `ckpt/<v1_at>` before creating the checkpoint from `CheckpointHint::State`.
+    //    - Exactly 1 doc-18/doc-33 version-fencing parent scan (`states::trusted_waiting`: on
+    //      layout 39, `head::read` brackets the epoch-state read with 2 parent head GETs + 1
+    //      `e` delimiter list + 1 `e/*/state` list + 1 `e/*/state/*` GET; on layout 38, 1 parent
+    //      head GET and 0 epoch-state reads)
+    //    - Exactly 1 exact-key `HEAD` on `expected_ckpt` (for `CELL` at `v1_at`), followed by
+    //      `PUT` of `expected_ckpt` built directly from `CheckpointHint::State` (review 834 #4919).
     store.ops.lock().unwrap().clear();
     let child_id = CellId { tenant: CELL.tenant, id: CELL.id + 1 };
     let child = bucket_cell::layout::Child { cell: child_id, owner: 0 };
@@ -2941,11 +2942,36 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
             .any(|(op, key)| *op == "GET" && (key.contains("ckpt") || key.contains("seg"))),
         "board 16540: live fork_version must not GET checkpoints or segments: {recorded:?}"
     );
-    let ckpt_heads =
-        recorded.iter().filter(|(op, key)| *op == "HEAD" && key.contains("ckpt")).count();
+    let state_lists = recorded
+        .iter()
+        .filter(|(op, key)| (*op == "LIST" || *op == "LIST_DELIM") && key.contains("/state"))
+        .count();
+    let state_gets =
+        recorded.iter().filter(|(op, key)| *op == "GET" && key.contains("/state/")).count();
+    assert!(
+        state_lists <= 1 && state_gets <= 1,
+        "board 16540: live fork_version must perform at most 1 epoch-state list+get for version fencing (got lists={state_lists}, gets={state_gets}): {recorded:?}"
+    );
+    let expected_head_gets = if state_lists > 0 { 2 } else { 1 };
+    let parent_head_gets =
+        recorded.iter().filter(|(op, key)| *op == "GET" && key == &parent_head_key).count();
     assert_eq!(
-        ckpt_heads, 1,
-        "board 16540: checkpoint_at_with should only exact-key HEAD the target checkpoint once: {recorded:?}"
+        parent_head_gets, expected_head_gets,
+        "board 16540: live fork_version must perform exactly one trusted parent head read ({expected_head_gets} head GETs): {recorded:?}"
+    );
+    let ckpt_heads: Vec<&str> = recorded
+        .iter()
+        .filter(|(op, key)| *op == "HEAD" && key.contains("ckpt"))
+        .map(|(_, key)| key.as_str())
+        .collect();
+    assert_eq!(
+        ckpt_heads,
+        vec![expected_ckpt.as_str()],
+        "board 16540: checkpoint_at_with must exact-key HEAD only the target checkpoint {expected_ckpt}: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|(op, key)| *op == "PUT" && key == &expected_ckpt),
+        "board 16540: checkpoint_at_with must PUT the target checkpoint {expected_ckpt}: {recorded:?}"
     );
 
     // Recover the child cell from its fork origin and confirm it sees exactly version 1's extents

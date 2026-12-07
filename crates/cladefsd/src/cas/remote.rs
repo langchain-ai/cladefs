@@ -882,6 +882,14 @@ pub(crate) async fn read_at_gen(
             bucket_cell::buggify::probe("cas_hit_bucket");
             cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
             let outcome = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
+            #[cfg(test)]
+            {
+                let pause = cas.after_bucket_read_pause.lock().unwrap().take();
+                if let Some((entered, proceed)) = pause {
+                    let _ = entered.send(());
+                    let _ = proceed.await;
+                }
+            }
             Ok(ReadAtGen::Found(ReadOutcome {
                 bytes: blob.into(),
                 confirmed: outcome.confirmed,
@@ -2574,7 +2582,7 @@ async fn poll_recent_manifests(cas: &Cas, known: &mut Known) -> (usize, Option<S
 /// Maximum historical `404 NotFound`-retired pack keys probed per `poll_recent_packs` pass
 /// (board 16551, review 781 #4657): keeps foreground refreshes strictly bounded well below
 /// `REFRESH_WAIT` (10 s) even when thousands of deleted historical packs remain in `retired_packs`.
-pub(super) const RETIRED_PROBE_BUDGET: usize = 32;
+const RETIRED_PROBE_BUDGET: usize = 32;
 
 /// Maximum priority slots per pass when round-robin keys exist, reserving at least 8 slots for
 /// cursor advancement so priority traffic cannot starve background recovery (board 16551, review

@@ -504,41 +504,44 @@ fn start_bucket_warm(
     let handle = daemon.spawn(async move {
         let _work = work;
         let warm = async {
-            let timed = tokio::time::timeout(
+            let probe_fut = async {
+                bucket
+                    .probed(node_local::sim_random_u64().unwrap_or_else(rand::random))
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!("home bucket conditional-write probe failed: {err}")
+                    })
+            };
+            let ids_fut = async {
+                match bucket.warm_objectid().await {
+                    Ok(()) => Ok(()),
+                    Err(err) if bucket_cell::identity::unreached(&err) => {
+                        log::warn!(
+                            "cladefsd: startup objectid warm-up deferred (bucket unreachable): \
+                             {err}"
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(anyhow::anyhow!("home bucket object-ID warm-up failed: {err}")),
+                }
+            };
+            // Use `try_join` inside the timeout so a permanent probe or allocator failure
+            // short-circuits immediately instead of being masked if the sibling arm keeps
+            // retrying `Unavailable` until `STARTUP_WARM_TIMEOUT` expires (review 834 #4913).
+            match tokio::time::timeout(
                 STARTUP_WARM_TIMEOUT,
-                futures::future::join(
-                    bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
-                    bucket.warm_objectid(),
-                ),
+                futures::future::try_join(probe_fut, ids_fut),
             )
-            .await;
-            match timed {
+            .await
+            {
+                Ok(Ok(((), ()))) => Ok(()),
+                Ok(Err(err)) => Err(err),
                 Err(_) => {
                     log::warn!(
                         "cladefsd: startup home bucket warm-up timed out after {}s; deferring to \
                          first RPC",
                         STARTUP_WARM_TIMEOUT.as_secs()
                     );
-                    Ok(())
-                }
-                Ok((probed, ids)) => {
-                    if let Err(err) = probed {
-                        return Err(anyhow::anyhow!(
-                            "home bucket conditional-write probe failed: {err}"
-                        ));
-                    }
-                    if let Err(err) = ids {
-                        if bucket_cell::identity::unreached(&err) {
-                            log::warn!(
-                                "cladefsd: startup objectid warm-up deferred (bucket unreachable): \
-                                 {err}"
-                            );
-                        } else {
-                            return Err(anyhow::anyhow!(
-                                "home bucket object-ID warm-up failed: {err}"
-                            ));
-                        }
-                    }
                     Ok(())
                 }
             }
@@ -574,62 +577,60 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         let _ = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
         return;
     }
-    let (formats_res, identity_res, registry_res) = futures::future::join3(
-        bucket_cell::gates::get_once(&*home_bucket.own()),
-        bucket_cell::identity::get_once(&*home_bucket.own()),
-        bucket_cell::identity::registry_once(&*home_bucket.own()),
-    )
-    .await;
-    let (Ok(Some(gates)), Ok(Some(identity)), mut registry) =
-        (formats_res, identity_res, registry_res.ok().flatten())
-    else {
-        return;
-    };
-    if registry.is_none() {
-        registry = bucket_cell::identity::registry_once(&*home_bucket.own()).await.ok().flatten();
-    }
-    let Some(registry) = registry else {
-        return;
-    };
-    let Some(entry) = registry.bucket(identity.number) else {
-        return;
-    };
-    if bucket_cell::identity::verified(entry, Some(identity)).is_err() {
-        return;
-    }
-    let Ok((home_bucket, effective_gates)) = cladefs_core::host_cell::install_home_bucket_on(
-        &daemon.host,
-        &host_cfg.bucket,
-        home_bucket,
-        gates,
-    ) else {
-        return;
-    };
-    let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
-    home_bucket.seed_home_metadata(identity.number, effective_gates.storage);
-    match tokio::time::timeout(
-        STARTUP_WARM_TIMEOUT,
-        futures::future::join(
+    if tokio::time::timeout(STARTUP_WARM_TIMEOUT, async {
+        let (formats_res, identity_res, registry_res) = futures::future::join3(
+            bucket_cell::gates::get_once(&*home_bucket.own()),
+            bucket_cell::identity::get_once(&*home_bucket.own()),
+            bucket_cell::identity::registry_once(&*home_bucket.own()),
+        )
+        .await;
+        let (Ok(Some(gates)), Ok(Some(identity)), mut registry) =
+            (formats_res, identity_res, registry_res.ok().flatten())
+        else {
+            return;
+        };
+        if registry.is_none() {
+            registry =
+                bucket_cell::identity::registry_once(&*home_bucket.own()).await.ok().flatten();
+        }
+        let Some(registry) = registry else {
+            return;
+        };
+        let Some(entry) = registry.bucket(identity.number) else {
+            return;
+        };
+        if bucket_cell::identity::verified(entry, Some(identity)).is_err() {
+            return;
+        }
+        let Ok((home_bucket, effective_gates)) = cladefs_core::host_cell::install_home_bucket_on(
+            &daemon.host,
+            &host_cfg.bucket,
+            home_bucket,
+            gates,
+        ) else {
+            return;
+        };
+        let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
+        home_bucket.seed_home_metadata(identity.number, effective_gates.storage);
+        let (probed, ids) = futures::future::join(
             home_bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
             home_bucket.warm_objectid(),
-        ),
-    )
+        )
+        .await;
+        if let Err(err) = probed {
+            log::warn!("cladefsd: home bucket probe warm-up failed: {err}");
+        }
+        if let Err(err) = ids {
+            log::warn!("cladefsd: home bucket objectid warm-up failed: {err}");
+        }
+    })
     .await
+    .is_err()
     {
-        Ok((probed, ids)) => {
-            if let Err(err) = probed {
-                log::warn!("cladefsd: home bucket probe warm-up failed: {err}");
-            }
-            if let Err(err) = ids {
-                log::warn!("cladefsd: home bucket objectid warm-up failed: {err}");
-            }
-        }
-        Err(_) => {
-            log::warn!(
-                "cladefsd: home bucket warm-up timed out after {}s; deferring to first RPC",
-                STARTUP_WARM_TIMEOUT.as_secs()
-            );
-        }
+        log::warn!(
+            "cladefsd: home bucket warm-up timed out after {}s; deferring to first RPC",
+            STARTUP_WARM_TIMEOUT.as_secs()
+        );
     }
 }
 
@@ -872,7 +873,122 @@ mod tests {
     #[cfg(not(madsim))]
     #[test]
     fn boot_warms_formatted_home_bucket_with_no_redundant_metadata_reads() {
-        use bucket_cell::object_bucket::{ObjectBucket, Request};
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        #[derive(Debug)]
+        struct CountingStore {
+            inner: object_store::memory::InMemory,
+            gets: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl std::fmt::Display for CountingStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "CountingStore")
+            }
+        }
+
+        impl object_store::ObjectStore for CountingStore {
+            fn put_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                location: &'life1 object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::PutResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.put_opts(location, payload, opts)
+            }
+
+            fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                location: &'life1 object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<Box<dyn object_store::MultipartUpload>>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.put_multipart_opts(location, opts)
+            }
+
+            fn get_opts<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                location: &'life1 object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::GetResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                if !options.head {
+                    self.gets.lock().unwrap().push(location.to_string());
+                }
+                self.inner.get_opts(location, options)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                prefix: Option<&'life1 object_store::path::Path>,
+            ) -> futures::future::BoxFuture<
+                'async_trait,
+                object_store::Result<object_store::ListResult>,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.list_with_delimiter(prefix)
+            }
+
+            fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                from: &'life1 object_store::path::Path,
+                to: &'life2 object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                self.inner.copy_opts(from, to, options)
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let disk_dir = dir.path().join("disk");
@@ -880,7 +996,10 @@ mod tests {
         let key_path = dir.path().join("master.key");
         std::fs::write(&key_path, [0x42u8; 32]).unwrap();
 
-        let store = Arc::new(object_store::memory::InMemory::new());
+        let store = Arc::new(CountingStore {
+            inner: object_store::memory::InMemory::new(),
+            gets: std::sync::Mutex::new(Vec::new()),
+        });
         // Pre-format the bucket as a real cluster bucket before booting the fresh daemon.
         let formatter = ObjectBucket::new(store.clone(), "");
         futures::executor::block_on(bucket_cell::identity::format(
@@ -888,8 +1007,60 @@ mod tests {
             &bucket_cell::identity::Details::default(),
         ))
         .unwrap();
+        store.gets.lock().unwrap().clear();
 
         let url = "memory:///boot-16544-warm";
+        // 1. Verify `load_home_bucket_metadata` + `start_bucket_warm` read `formats`, `identity`,
+        //    and `buckets` exactly once each (isolated from `events::start_on`'s background tick).
+        let meta_daemon = Daemon::new();
+        let meta_bucket = Arc::new(ObjectBucket::new(store.clone(), "").unrouted());
+        cladefs_core::host_cell::use_bucket_on(&meta_daemon.host, url, meta_bucket.clone());
+        let mut meta_cfg = cladefs_config::Config::default();
+        meta_cfg.bucket.url = Some(url.to_owned());
+        meta_cfg.daemon.token = Some(1);
+        meta_daemon.host.configure(&meta_cfg).unwrap();
+        let (entry, warm) = meta_daemon
+            .block_on(load_home_bucket_metadata(&meta_daemon))
+            .expect("load_home_bucket_metadata succeeds");
+        assert!(entry.is_some());
+        let warm = warm.expect("formatted home bucket must schedule startup warm-up");
+        meta_daemon
+            .block_on(start_bucket_warm(&meta_daemon, warm).finish())
+            .expect("startup warm-up succeeds");
+        assert!(meta_bucket.is_warm());
+        let gets = store.gets.lock().unwrap().clone();
+        assert_eq!(
+            gets.iter().filter(|k| k.as_str() == bucket_cell::layout::FORMATS).count(),
+            1,
+            "boot metadata + warm-up must read formats once (got {gets:?})"
+        );
+        assert_eq!(
+            gets.iter().filter(|k| k.as_str() == bucket_cell::layout::IDENTITY).count(),
+            1,
+            "boot metadata + warm-up must read identity once (got {gets:?})"
+        );
+        assert_eq!(
+            gets.iter().filter(|k| k.as_str() == bucket_cell::layout::BUCKETS).count(),
+            1,
+            "boot metadata + warm-up must read buckets registry once (got {gets:?})"
+        );
+        // Subsequent first-RPC setup calls (`probed`, `new_objectid`) on the warmed handle must
+        // issue zero bucket requests of any kind.
+        let before_rpc = meta_bucket.stats();
+        meta_daemon.block_on(async {
+            meta_bucket.probed(42).await.unwrap();
+            let id = meta_bucket.new_objectid().await.unwrap();
+            assert_ne!(id, 0);
+        });
+        assert_eq!(
+            meta_bucket.stats(),
+            before_rpc,
+            "first RPC after startup warm-up must pay zero bucket setup requests"
+        );
+        meta_daemon.block_on(meta_daemon.drain(Duration::from_secs(5))).unwrap();
+
+        // 2. Verify full `boot_embedded` completes warm-up before returning so `fresh_bucket` is
+        //    already probed and holds an allocated object-ID block before serving RPCs.
         let daemon = Daemon::new();
         let fresh_bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
         cladefs_core::host_cell::use_bucket_on(&daemon.host, url, fresh_bucket.clone());
@@ -911,27 +1082,33 @@ mod tests {
         });
 
         daemon.block_on(boot_embedded(&daemon, config)).expect("boot_embedded succeeds");
-        let after_boot = fresh_bucket.stats();
-        assert_eq!(
-            after_boot.requests(Request::Get),
-            3,
-            "boot must read formats, identity, and buckets once each (no duplicates)"
-        );
         assert!(
             fresh_bucket.is_warm(),
             "home bucket must be probed and object-ID warmed before boot_embedded returns"
         );
-
-        // Subsequent first-RPC setup calls (`probed`, `new_objectid`) must issue zero bucket requests.
+        let before_boot_rpc = fresh_bucket.stats();
         daemon.block_on(async {
             fresh_bucket.probed(42).await.unwrap();
             let id = fresh_bucket.new_objectid().await.unwrap();
             assert_ne!(id, 0);
         });
+        let after_boot_rpc = fresh_bucket.stats();
+        // Background `events::start_on` may perform unrelated GET polls concurrently, so assert
+        // zero setup mutations (PUT/DELETE/HEAD/LIST) on the first RPC.
         assert_eq!(
-            fresh_bucket.stats(),
-            after_boot,
-            "first RPC after boot must pay zero bucket setup requests"
+            after_boot_rpc.requests(bucket_cell::object_bucket::Request::Create),
+            before_boot_rpc.requests(bucket_cell::object_bucket::Request::Create),
+            "first RPC after boot_embedded must not run probe/objectid Create requests"
+        );
+        assert_eq!(
+            after_boot_rpc.requests(bucket_cell::object_bucket::Request::Update),
+            before_boot_rpc.requests(bucket_cell::object_bucket::Request::Update),
+            "first RPC after boot_embedded must not run probe Update requests"
+        );
+        assert_eq!(
+            after_boot_rpc.requests(bucket_cell::object_bucket::Request::Delete),
+            before_boot_rpc.requests(bucket_cell::object_bucket::Request::Delete),
+            "first RPC after boot_embedded must not run probe Delete requests"
         );
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
     }

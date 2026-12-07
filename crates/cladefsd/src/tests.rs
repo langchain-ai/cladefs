@@ -5148,7 +5148,7 @@ fn vm_processes_that_stop_reading_hold_up_no_other() {
     // (board 16570).
     let daemon = crate::Daemon::with_host(std::sync::Arc::clone(cladefs_core::Host::process()));
     let serving = std::sync::Arc::clone(&daemon);
-    std::thread::spawn(move || serving.serve(listener));
+    let serve_handle = std::thread::spawn(move || serving.serve(listener));
 
     // Measure an unstalled cell open on this host so the deadlock bound scales under heavy CI
     // load rather than depending on a fixed 10 s wall-clock budget (board 16570).
@@ -5201,6 +5201,8 @@ fn vm_processes_that_stop_reading_hold_up_no_other() {
         "stalled VM connection must still have unread reply bytes after both opens completed"
     );
     drop((sender, receiver, stream));
+    daemon.block_on(daemon.drain(std::time::Duration::from_secs(5))).unwrap();
+    let _ = serve_handle.join();
 }
 
 /// TASK-79.16: a VM process that leaves what the daemon sends it unread, past what a connection

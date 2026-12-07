@@ -227,6 +227,30 @@ impl VersionSnapshot {
     }
 }
 
+fn capture_version_snapshot(inner: &mut Inner) -> Option<VersionSnapshot> {
+    if inner.state.spent.len() > MAX_VERSION_STATE_SPENT_RUNS
+        || inner.state.root.as_ref().map_or(0, Vec::len) > MAX_VERSION_STATE_ROOT_BYTES
+    {
+        return None;
+    }
+    let spent =
+        Arc::clone(inner.cached_spent.get_or_insert_with(|| Arc::new(inner.state.spent.clone())));
+    let root =
+        inner.cached_root.get_or_insert_with(|| inner.state.root.as_deref().map(Arc::from)).clone();
+    Some(VersionSnapshot {
+        cell: inner.state.cell,
+        extents: inner.state.extents.clone(),
+        next_sequence: inner.state.next_sequence,
+        root,
+        last_commit: inner.state.last_commit,
+        through: inner.state.through,
+        spent,
+        capacity: inner.state.capacity,
+        begun: inner.state.begun.clone(),
+        lengths: inner.state.lengths.clone(),
+    })
+}
+
 fn insert_version_snapshot(inner: &mut Inner, id: u64, snapshot: VersionSnapshot) {
     if inner.version_states.insert(id, snapshot).is_some() {
         inner.version_state_order.retain(|&existing| existing != id);
@@ -241,17 +265,11 @@ fn insert_version_snapshot(inner: &mut Inner, id: u64, snapshot: VersionSnapshot
 }
 
 fn prune_version_states(inner: &mut Inner, head: &layout::Head) {
-    inner.version_states.retain(|id, _| {
-        !inner.dropped.contains(id)
-            && (head.version(*id).is_some() || inner.cuts.iter().any(|(_, cut)| cut.id == *id))
-    });
-    inner.version_state_order.retain(|id| inner.version_states.contains_key(id));
-}
-
-fn prune_version_states_through(inner: &mut Inner, through: u64, kept: &BTreeSet<u64>) {
     inner.version_states.retain(|id, snap| {
         !inner.dropped.contains(id)
-            && (snap.through.is_some_and(|at| at > through) || kept.contains(id))
+            && (snap.through.is_some_and(|at| at >= head.end)
+                || head.version(*id).is_some()
+                || inner.cuts.iter().any(|(_, cut)| cut.id == *id))
     });
     inner.version_state_order.retain(|id| inner.version_states.contains_key(id));
 }
@@ -658,30 +676,30 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// Returns the authenticated [`State`] bound to `(self.cell, at)` for `version`, if this
-    /// writer holds it in memory (either captured when `version`'s cutting segment was
-    /// acknowledged, or because `self.state()` is still at `at`) (board 16540).
+    /// writer holds it in memory within the bounded snapshot caps (either captured when
+    /// `version`'s cutting segment was acknowledged, or because `self.state()` is still at `at`)
+    /// (board 16540).
     ///
-    /// Only O(1) structurally shared clones occur under the writer mutex; materializing owned
-    /// `Spent` / `root` buffers happens after releasing the lock (review 826 #4877).
+    /// Only bounded, structurally shared [`VersionSnapshot`] clones occur under the writer mutex;
+    /// materializing owned `Spent` / `root` buffers happens after releasing the lock, and states
+    /// exceeding the inline caps return `None` so callers fall back to bucket recovery outside the
+    /// lock (review 826 #4877, review 834 #4915).
     pub fn version_state(&self, version: u64, at: u64) -> Option<Arc<State>> {
         let snapshot = {
-            let inner = self.inner();
+            let mut inner = self.inner();
             if let Some(snap) = inner
                 .version_states
                 .get(&version)
                 .filter(|snap| snap.cell == self.cell && snap.through == Some(at))
             {
-                Some(Ok(snap.clone()))
+                Some(snap.clone())
             } else if inner.state.cell == self.cell && inner.state.through == Some(at) {
-                Some(Err(inner.state.clone()))
+                capture_version_snapshot(&mut inner)
             } else {
                 None
             }
         }?;
-        Some(match snapshot {
-            Ok(snap) => snap.into_state(),
-            Err(state) => Arc::new(state),
-        })
+        Some(snapshot.into_state())
     }
 
     /// Number of version snapshots currently cached in this writer (for tests verifying rolling
@@ -1104,7 +1122,7 @@ impl<B: Bucket> Writer<B> {
         // Waited for before the head is held, which its other changes and readers wait for: its
         // store's turn for a write of the head (TASK-690).
         self.bucket.rewritable(&layout::head(self.cell)).await;
-        let (through, kept_versions) = {
+        let (through, pruned_ids) = {
             let mut held = self.held.lock().await;
             let Some(Naming { through, cuts, fast_wal_switch }) = self.naming()? else {
                 return Ok(self.inner().state.through);
@@ -1138,13 +1156,29 @@ impl<B: Bucket> Writer<B> {
                     self.inner().fast_wal_switch = None;
                 }
             }
-            let kept: BTreeSet<u64> = held.head.versions.iter().map(|v| v.id).collect();
-            (through, kept)
+            // Only check snapshot survival when this acknowledgment actually cut versions (and
+            // only over the bounded cached/cut candidates rather than rebuilding a full set of all
+            // retained head versions on every data-only swap; review 834 #4920).
+            let pruned_ids: Option<Vec<u64>> = if cuts.is_empty() {
+                None
+            } else {
+                let mut candidates: Vec<u64> = {
+                    let inner = self.inner();
+                    inner.version_states.keys().copied().collect()
+                };
+                candidates.extend(cuts.iter().map(|(_, cut)| cut.id));
+                candidates.retain(|&id| held.head.version(id).is_none());
+                (!candidates.is_empty()).then_some(candidates)
+            };
+            (through, pruned_ids)
         };
         self.retire(through)?;
-        {
+        if let Some(pruned_ids) = pruned_ids {
             let mut inner = self.inner();
-            prune_version_states_through(&mut inner, through, &kept_versions);
+            for id in &pruned_ids {
+                inner.version_states.remove(id);
+            }
+            inner.version_state_order.retain(|id| !pruned_ids.contains(id));
         }
         failpoint!("writer::acknowledged");
         Ok(self.inner().state.through)
@@ -1156,10 +1190,13 @@ impl<B: Bucket> Writer<B> {
     /// review 738).
     fn retire(&self, through: u64) -> Result<(), Error> {
         let mut inner = self.inner();
+        self.retire_locked(&mut inner, through)
+    }
+
+    fn retire_locked(&self, inner: &mut Inner, through: u64) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
         }
-        let inner = &mut *inner;
         while let Some(entry) = inner.pending.first_entry() {
             if *entry.key() > through {
                 break;
@@ -1177,28 +1214,8 @@ impl<B: Bucket> Writer<B> {
             inner.state.apply(&footer, data_len, self.paths);
             inner.since_state = inner.since_state.saturating_add(1);
             if !footer.contents.versions.is_empty()
-                && inner.state.spent.len() <= MAX_VERSION_STATE_SPENT_RUNS
-                && inner.state.root.as_ref().map_or(0, Vec::len) <= MAX_VERSION_STATE_ROOT_BYTES
+                && let Some(snapshot) = capture_version_snapshot(inner)
             {
-                let spent = Arc::clone(
-                    inner.cached_spent.get_or_insert_with(|| Arc::new(inner.state.spent.clone())),
-                );
-                let root = inner
-                    .cached_root
-                    .get_or_insert_with(|| inner.state.root.as_deref().map(Arc::from))
-                    .clone();
-                let snapshot = VersionSnapshot {
-                    cell: inner.state.cell,
-                    extents: inner.state.extents.clone(),
-                    next_sequence: inner.state.next_sequence,
-                    root,
-                    last_commit: inner.state.last_commit,
-                    through: inner.state.through,
-                    spent,
-                    capacity: inner.state.capacity,
-                    begun: inner.state.begun.clone(),
-                    lengths: inner.state.lengths.clone(),
-                };
                 for cut in &footer.contents.versions {
                     if !inner.dropped.contains(&cut.id) {
                         insert_version_snapshot(inner, cut.id, snapshot.clone());
@@ -1250,11 +1267,12 @@ impl<B: Bucket> Writer<B> {
             },
         };
         let due = {
-            // The versions cut by the segments this acknowledgement lets go of, those another
-            // let go of first left to it.
-            let before = self.inner().state.through;
-            self.retire(through)?;
+            // Retire segments and publish their cuts under the same `inner` lock so a concurrent
+            // `landed_state` cannot observe the snapshot before its cut is in `inner.cuts`
+            // (review 834 #4916).
             let mut inner = self.inner();
+            let before = inner.state.through;
+            self.retire_locked(&mut inner, through)?;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
             let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
             inner.cuts.extend(fresh);
