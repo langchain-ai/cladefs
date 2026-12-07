@@ -276,6 +276,13 @@ const MAX_RECLAIM_SPAN_BYTES_PER_BATCH: u64 = 16 << 20;
 #[cfg(target_os = "linux")]
 const MAX_RECLAIM_SCAN_BYTES_PER_TURN: u64 = 64 << 20;
 
+/// Maximum coldest candidate nodes retained in memory per incremental `ReclaimScan` pass: covers
+/// >5.5 GiB of real 680 KiB `BlockDevice` nodes (exceeding `MAX_RECLAIM_BATCHES_PER_PASS *
+/// MAX_RECLAIM_SPAN_BYTES_PER_BATCH = 4 GiB`) while keeping final candidate sorting O(1)-bounded
+/// on `Vm::run` regardless of disk size (review 849 #4972).
+#[cfg(target_os = "linux")]
+const MAX_RECLAIM_PASS_CANDIDATES: usize = 8192;
+
 /// Maximum cold nodes verified and reclaimed in one incremental UFFD-WP batch inside
 /// `step_reclaim_disk_private` (board 15790, board 15796, board 16619).
 #[cfg(target_os = "linux")]
@@ -1007,8 +1014,10 @@ impl PinnedLease {
 }
 
 /// Incremental `PAGEMAP_SCAN` phase of a background `F_DISK` private-page reclaim pass, bounded
-/// to [`MAX_RECLAIM_SCAN_BYTES_PER_TURN`] of materialized VA per `Vm::run` turn (review 842
-/// #4937, #4939).
+/// to [`MAX_RECLAIM_SCAN_BYTES_PER_TURN`] of materialized VA per `Vm::run` turn and retaining only
+/// the coldest [`MAX_RECLAIM_PASS_CANDIDATES`] nodes incrementally in a bounded max-heap so the
+/// final turn never allocates or sorts a whole-disk collection (review 842 #4937/#4939, review 849
+/// #4972/#4975).
 #[cfg(target_os = "linux")]
 struct ReclaimScan {
     /// `disk.lru_gen` when scanning started; nodes dirtied/modified at a higher generation are
@@ -1022,8 +1031,78 @@ struct ReclaimScan {
     disk_size: u64,
     nb: u64,
     total_private_pages: u64,
-    node_pages: HashMap<u64, u64>,
+    /// Accumulator for the highest node index seen so far (handles a single node straddling a
+    /// 64 MiB scan-slice boundary without keeping a whole-disk map).
+    current_node: Option<(u64, u64)>,
+    /// Bounded max-heap of the coldest `<= MAX_RECLAIM_PASS_CANDIDATES` candidates
+    /// `(last_gen, node, pages)`; `peek()` is the hottest retained entry so eviction is O(log K)
+    /// and `into_sorted_vec()` yields coldest-first order in O(K log K).
+    coldest: std::collections::BinaryHeap<(u64, u64, u64)>,
+    /// True if more than `MAX_RECLAIM_PASS_CANDIDATES` eligible nodes were observed.
+    truncated: bool,
     work_ns: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ReclaimScan {
+    fn push_candidate(&mut self, node: u64, pages: u64, last_gen: u64, cap: usize) {
+        if pages == 0 || cap == 0 {
+            return;
+        }
+        let item = (last_gen, node, pages);
+        if self.coldest.len() < cap {
+            self.coldest.push(item);
+        } else if let Some(&top) = self.coldest.peek() {
+            self.truncated = true;
+            if (last_gen, node) < (top.0, top.1) {
+                let _ = self.coldest.pop();
+                self.coldest.push(item);
+            }
+        }
+    }
+
+    fn flush_current_node(&mut self, disk: &Disk, cap: usize) {
+        let Some((node, pages)) = self.current_node.take() else {
+            return;
+        };
+        let start = node * self.nb;
+        let end = ((node + 1) * self.nb).min(self.disk_size);
+        if start >= end || disk.is_lazy(start) || disk.dirty.range(start..end).next().is_some() {
+            return;
+        }
+        let last_gen = disk.node_last_gen.get(&node).copied().unwrap_or(0);
+        self.push_candidate(node, pages, last_gen, cap);
+    }
+
+    /// Removes already-scanned candidates overlapping `node_range` (on `discard_disk`) without
+    /// resetting `cursor_offset`, keeping scan progress intact across disjoint discards (review
+    /// 849 #4975).
+    fn prune_nodes(&mut self, node_range: Range<u64>) {
+        if let Some((node, pages)) = self.current_node
+            && node_range.contains(&node)
+        {
+            self.current_node = None;
+            self.total_private_pages = self.total_private_pages.saturating_sub(pages);
+        }
+        if self.coldest.is_empty() {
+            return;
+        }
+        let mut removed_pages = 0u64;
+        let kept: Vec<(u64, u64, u64)> = self
+            .coldest
+            .drain()
+            .filter(|&(_, node, pages)| {
+                if node_range.contains(&node) {
+                    removed_pages = removed_pages.saturating_add(pages);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        self.total_private_pages = self.total_private_pages.saturating_sub(removed_pages);
+        self.coldest = std::collections::BinaryHeap::from(kept);
+    }
 }
 
 /// Incremental background `F_DISK` private-page reclaim pass state held on [`Disk`] across
@@ -1034,17 +1113,42 @@ struct ReclaimPass {
     /// `disk.lru_gen` when `PAGEMAP_SCAN` started; nodes touched at a higher generation between
     /// batches are skipped as freshly hot (review 842 #4944).
     scan_lru_gen: u64,
-    /// Coldest-first `(last_gen, node, private_pages)` candidates from the initial `PAGEMAP_SCAN`.
+    /// Coldest-first `(last_gen, node, private_pages)` candidates from the incremental scan.
     candidates: Vec<(u64, u64, u64)>,
     cursor: usize,
     remaining: u64,
     target: u64,
+    truncated: bool,
     batches_done: usize,
     reclaimed_nodes: u64,
     reclaimed_pages: u64,
     /// Cumulative active reclaim time (initial `PAGEMAP_SCAN` + executed batches), excluding
     /// yield intervals between batches.
     work_ns: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl ReclaimPass {
+    /// Removes unvisited candidates overlapping `node_range` (on `discard_disk`) without resetting
+    /// `cursor` (review 849 #4975).
+    fn prune_nodes(&mut self, node_range: Range<u64>) {
+        if self.cursor >= self.candidates.len() {
+            return;
+        }
+        let mut removed_pages = 0u64;
+        let mut write = self.cursor;
+        for read in self.cursor..self.candidates.len() {
+            let item @ (_, node, pages) = self.candidates[read];
+            if node_range.contains(&node) {
+                removed_pages = removed_pages.saturating_add(pages);
+            } else {
+                self.candidates[write] = item;
+                write += 1;
+            }
+        }
+        self.candidates.truncate(write);
+        self.remaining = self.remaining.saturating_sub(removed_pages);
+    }
 }
 
 /// Two-phase state machine for incremental background `F_DISK` private-page reclaim (board 16619,
@@ -2377,6 +2481,10 @@ struct Vm {
     /// (board 16619).
     #[cfg(target_os = "linux")]
     turns_since_reclaim_check: u32,
+    /// Round-robin starting region index for [`Vm::next_reclaim_disk`] so a continuously-due first
+    /// disk cannot starve later disks on the same VM (review 849 #4974).
+    #[cfg(target_os = "linux")]
+    next_reclaim_region: usize,
     /// In-flight asynchronous cold UFFD faults running on `self.runtime` (board 15558).
     #[cfg(target_os = "linux")]
     inflight_faults: HashMap<u64, PendingColdFault>,
@@ -2706,6 +2814,8 @@ impl Vm {
             reclaim_wp: None,
             #[cfg(target_os = "linux")]
             turns_since_reclaim_check: 0,
+            #[cfg(target_os = "linux")]
+            next_reclaim_region: 0,
             #[cfg(target_os = "linux")]
             commit_runs_buf: Vec::new(),
             #[cfg(target_os = "linux")]
@@ -3917,12 +4027,38 @@ impl Vm {
         pressured
     }
 
+    /// Waits for a capacity-bounded [`DiskReclaimPermit`] (used only by synchronous eager
+    /// `private_budget_pages == 0` reclaim) while continuing to serve UFFD faults so eager jobs
+    /// never oversubscribe [`DiskReclaimPool`] or steal workers reserved by background passes
+    /// (review 849 #4976).
+    #[cfg(target_os = "linux")]
+    fn wait_for_reclaim_permit(
+        &mut self,
+        pool: &Arc<DiskReclaimPool>,
+    ) -> Result<DiskReclaimPermit, String> {
+        loop {
+            if let Some(permit) = pool.try_acquire_permit() {
+                return Ok(permit);
+            }
+            while let Some(fault) = self.pending_faults.pop_front() {
+                self.fault_sync(fault)?;
+            }
+            match self.uffd().next(10, None) {
+                Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
+                Ok(Next::Also | Next::Nothing) => {}
+                Err(err) => return Err(format!("its faults: {err}")),
+            }
+        }
+    }
+
     /// Executes one bounded UFFD-WP verify-and-remap batch for `chosen` victim nodes on disk
-    /// region `index`, assuming disk `index`'s commit queue is paused and `drain_inflight_faults`
-    /// + `drain_disk(index)` have already fenced pending async commits for disk `index`.
+    /// region `index`, assuming disk `index`'s commit queue is paused and `inflight_faults` +
+    /// disk `index`'s async flush queue are empty.
     ///
-    /// Returns `(reclaimed_nodes, reclaimed_pages, stop_pass)` where `stop_pass` is `true` if no
-    /// victims fit within `self.budget.windows` or the verification worker panicked/disconnected.
+    /// Returns `(reclaimed_nodes, reclaimed_pages, stop_pass)` where `stop_pass` is `true` only
+    /// when the disk failed or the verification worker disconnected (an unfittable batch returns
+    /// `stop_pass = false` so the pass can advance to later reclaimable candidates; review 849
+    /// #4973).
     #[cfg(target_os = "linux")]
     fn execute_reclaim_batch(
         &mut self,
@@ -3932,9 +4068,20 @@ impl Vm {
         permit: DiskReclaimPermit,
     ) -> Result<(u64, u64, bool), String> {
         chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
-        let (chosen, _) = self.fit_reclaim_budget(index, chosen);
+        let (chosen, dropped) = self.fit_reclaim_budget(index, chosen);
+        if !dropped.is_empty()
+            && let Some(disk) = self.regions[index].disk_mut()
+        {
+            let skip_gen = disk.next_lru_gen();
+            for (node, _, _, _) in dropped {
+                disk.note_touched_node(node, skip_gen);
+            }
+        }
         if chosen.is_empty() {
-            return Ok((0, 0, true));
+            // Advance past this unfittable batch rather than stopping the entire pass so later
+            // candidates that fit 1-for-1 within `budget.windows` are still reclaimed (review 849
+            // #4973).
+            return Ok((0, 0, false));
         }
         let Some((blocks, pending_discards)) = self.regions[index]
             .disk()
@@ -4009,12 +4156,21 @@ impl Vm {
         }
         // Re-check `fit_reclaim_budget` unconditionally whenever `!clean.is_empty()`: skipping
         // dirty victims may split a contiguous range, AND a concurrent sync fault on another disk
-        // during `run_reclaim_verify_task` may have consumed window VMA budget (review 842 #4936).
+        // during `run_reclaim_verify_task` may have consumed window VMA budget (review 842 #4936,
+        // review 849 #4973).
         if !clean.is_empty() {
             let (fit, over_budget) = self.fit_reclaim_budget(index, clean);
             clean = fit;
-            for (_, start, end, _) in over_budget {
-                skipped.push(start..end);
+            if !over_budget.is_empty() {
+                let skip_gen = self.regions[index].disk_mut().map(Disk::next_lru_gen);
+                for (node, start, end, _) in over_budget {
+                    if let (Some(disk), Some(touch_gen)) =
+                        (self.regions[index].disk_mut(), skip_gen)
+                    {
+                        disk.note_touched_node(node, touch_gen);
+                    }
+                    skipped.push(start..end);
+                }
             }
         }
         for r in &skipped {
@@ -4144,7 +4300,7 @@ impl Vm {
         }
         chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
         let pool = DiskReclaimPool::global()?;
-        let permit = pool.acquire_unreserved_permit();
+        let permit = self.wait_for_reclaim_permit(&pool)?;
         let res = self.execute_reclaim_batch(index, chosen, &pool, permit);
         let (reclaimed_nodes, reclaimed_pages, early_err) = match res {
             Ok((nodes, pages, _)) => (nodes, pages, None),
@@ -4169,29 +4325,56 @@ impl Vm {
     }
 
     /// Selects the next disk eligible for incremental background private-page reclaim on `Vm::run`,
-    /// preferring a disk that already has an active [`ReclaimState`] in progress (board 16619).
+    /// preferring a disk that already has a ready [`ReclaimState`] in progress and rotating across
+    /// attached disks starting at `self.next_reclaim_region` so a continuously-due first disk
+    /// cannot starve later disks and a draining disk waiting on cold faults or pending flushes
+    /// does not block other disks (board 16619, review 849 #4970/#4974).
     #[cfg(target_os = "linux")]
     fn next_reclaim_disk(&self) -> Option<usize> {
-        if let Some(idx) = self.regions.iter().position(|r| {
-            r.disk().is_some_and(|d| {
-                !d.failed && d.private_budget_pages > 0 && d.reclaim_state.is_some()
-            })
-        }) {
-            return Some(idx);
+        let n = self.regions.len();
+        if n == 0 {
+            return None;
         }
-        self.regions.iter().position(|r| {
-            r.disk().is_some_and(|d| {
+        let start = self.next_reclaim_region % n;
+        let has_cold_faults =
+            !self.inflight_faults.is_empty() || !self.deferred_cold_faults.is_empty();
+        for off in 0..n {
+            let idx = (start + off) % n;
+            if let Some(d) = self.regions[idx].disk()
+                && !d.failed
+                && d.private_budget_pages > 0
+            {
+                let ready = match &d.reclaim_state {
+                    Some(ReclaimState::Scanning(_)) => true,
+                    Some(ReclaimState::Draining(_)) => {
+                        !has_cold_faults && !self.has_pending_disk_commits(idx)
+                    }
+                    None => false,
+                };
+                if ready {
+                    return Some(idx);
+                }
+            }
+        }
+        for off in 0..n {
+            let idx = (start + off) % n;
+            if self.regions[idx].disk().is_some_and(|d| {
                 !d.failed
                     && d.private_budget_pages > 0
+                    && d.reclaim_state.is_none()
                     && (d.commit_gen > 0
                         || d.vq_fast_commit_gen.load(Ordering::Acquire) > d.empty_scan_vq_gen)
                     && d.rss_scan_due()
-            })
-        })
+            }) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     /// True when any non-failed disk currently has an in-progress [`ReclaimState`] (e.g., waiting
-    /// for a [`DiskReclaimPool`] permit to free up; review 842 #4936).
+    /// for a [`DiskReclaimPool`] permit, cold fault, or pending flush to finish; review 842 #4936,
+    /// review 849 #4970).
     #[cfg(target_os = "linux")]
     fn has_active_reclaim(&self) -> bool {
         self.regions.iter().any(|r| {
@@ -4208,8 +4391,8 @@ impl Vm {
     ///
     /// Returns `Ok(true)` if a scan slice or batch ran so `Vm::run` yields to faults, swaps, and
     /// commits before running the next step, or `Ok(false)` when idle, unpressured, or waiting for
-    /// a [`DiskReclaimPool`] permit without pausing any commit queue (board 16619, review 842
-    /// #4936/#4937/#4938/#4939/#4944).
+    /// cold faults, pending flushes, or a [`DiskReclaimPool`] permit without pausing any commit
+    /// queue (board 16619, review 842 #4936-#4944, review 849 #4970-#4977).
     #[cfg(target_os = "linux")]
     fn step_reclaim_disk_private(&mut self, index: usize) -> Result<bool, String> {
         let ps = page_size();
@@ -4232,6 +4415,7 @@ impl Vm {
                 disk.vq_fast_bytes_since_rss_scan.swap(0, Ordering::AcqRel);
                 disk.reclaim_backlog = false;
             }
+            self.next_reclaim_region = (index + 1) % self.regions.len().max(1);
             return Ok(false);
         }
         if !is_draining {
@@ -4257,7 +4441,9 @@ impl Vm {
                             disk_size: disk.size,
                             nb: node_bytes(&disk.blocks),
                             total_private_pages: 0,
-                            node_pages: HashMap::new(),
+                            current_node: None,
+                            coldest: std::collections::BinaryHeap::new(),
+                            truncated: false,
                             work_ns: 0,
                         }
                     }
@@ -4269,18 +4455,37 @@ impl Vm {
                 scan.disk_size,
                 MAX_RECLAIM_SCAN_BYTES_PER_TURN,
             )?;
-            for r in priv_runs {
-                let mut at = r.start;
-                while at < r.end {
-                    let node = at / scan.nb;
-                    let node_end = ((node + 1) * scan.nb).min(r.end);
-                    let pages = (node_end - at) / ps;
-                    scan.total_private_pages += pages;
-                    *scan.node_pages.entry(node).or_default() += pages;
-                    at = node_end;
+            {
+                let Some(disk) = self.regions[index].disk() else {
+                    return Ok(false);
+                };
+                if disk.failed {
+                    return Ok(false);
+                }
+                for r in priv_runs {
+                    let mut at = r.start;
+                    while at < r.end {
+                        let node = at / scan.nb;
+                        let node_end = ((node + 1) * scan.nb).min(r.end);
+                        let pages = (node_end - at) / ps;
+                        scan.total_private_pages += pages;
+                        match scan.current_node {
+                            Some((cur, ref mut cur_pages)) if cur == node => {
+                                *cur_pages += pages;
+                            }
+                            _ => {
+                                scan.flush_current_node(disk, MAX_RECLAIM_PASS_CANDIDATES);
+                                scan.current_node = Some((node, pages));
+                            }
+                        }
+                        at = node_end;
+                    }
+                }
+                scan.cursor_offset = next_offset;
+                if scan.cursor_offset >= scan.disk_size {
+                    scan.flush_current_node(disk, MAX_RECLAIM_PASS_CANDIDATES);
                 }
             }
-            scan.cursor_offset = next_offset;
             scan.work_ns = scan.work_ns.saturating_add(t_scan.elapsed().as_nanos() as u64);
             if scan.cursor_offset < scan.disk_size {
                 if let Some(disk) = self.regions[index].disk_mut() {
@@ -4288,8 +4493,9 @@ impl Vm {
                 }
                 return Ok(true);
             }
-            // Scan reached `disk_size`: either finish immediately if within budget, or build the
-            // sorted `ReclaimPass` and yield once to `Vm::run` before executing batch 1.
+            // Scan reached `disk_size`: either finish immediately if within budget, or sort the
+            // bounded top-K heap (`<= MAX_RECLAIM_PASS_CANDIDATES`) and yield once to `Vm::run`
+            // before executing batch 1 (review 849 #4972).
             if scan.total_private_pages <= budget_pages {
                 if let Some(disk) = self.regions[index].disk_mut() {
                     disk.last_rss_scan = Some(Instant::now());
@@ -4298,39 +4504,18 @@ impl Vm {
                         disk.empty_scan_vq_gen = disk.empty_scan_vq_gen.max(scan.start_vq_gen);
                     }
                 }
+                self.next_reclaim_region = (index + 1) % self.regions.len().max(1);
                 return Ok(true);
             }
-            let Some(disk) = self.regions[index].disk() else {
-                return Ok(false);
-            };
-            if disk.failed {
-                return Ok(false);
-            }
-            let mut candidates: Vec<(u64, u64, u64)> = scan
-                .node_pages
-                .into_iter()
-                .filter_map(|(node, pages)| {
-                    let start = node * scan.nb;
-                    let end = ((node + 1) * scan.nb).min(scan.disk_size);
-                    if start >= end
-                        || disk.is_lazy(start)
-                        || disk.dirty.range(start..end).next().is_some()
-                    {
-                        return None;
-                    }
-                    let last_gen = disk.node_last_gen.get(&node).copied().unwrap_or(0);
-                    Some((last_gen, node, pages))
-                })
-                .collect();
+            let candidates = scan.coldest.into_sorted_vec();
             if candidates.is_empty() {
                 if let Some(disk) = self.regions[index].disk_mut() {
                     disk.last_rss_scan = Some(Instant::now());
                     disk.reclaim_backlog = false;
                 }
+                self.next_reclaim_region = (index + 1) % self.regions.len().max(1);
                 return Ok(true);
             }
-            // Coldest (least-recently-dirtied/modified) nodes first; tie-break by node index.
-            candidates.sort_unstable_by_key(|&(last_gen, node, _)| (last_gen, node));
             let target = budget_pages - budget_pages / 4;
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.reclaim_state = Some(ReclaimState::Draining(ReclaimPass {
@@ -4339,6 +4524,7 @@ impl Vm {
                     cursor: 0,
                     remaining: scan.total_private_pages,
                     target,
+                    truncated: scan.truncated,
                     batches_done: 0,
                     reclaimed_nodes: 0,
                     reclaimed_pages: 0,
@@ -4348,25 +4534,45 @@ impl Vm {
             return Ok(true);
         }
 
+        // Defer draining while cold UFFD faults (anywhere on the VM) or queued/in-flight
+        // `Ordered` commits on disk `index` are outstanding so we never hold a `DiskReclaimPool`
+        // permit or pause disk `index`'s commit queue waiting behind unrelated I/O (review 849
+        // #4970).
+        if !self.inflight_faults.is_empty()
+            || !self.deferred_cold_faults.is_empty()
+            || self.has_pending_disk_commits(index)
+        {
+            return Ok(false);
+        }
+
         // Acquire a `DiskReclaimPool` worker permit BEFORE pausing disk `index`'s commit queue or
         // arming UFFD-WP, so a saturated pool never stalls guest `fsync()` behind queued workers
         // (review 842 #4936).
         let pool = DiskReclaimPool::global()?;
         let Some(permit) = pool.try_acquire_permit() else {
+            #[cfg(test)]
+            test_hooks::notify_reclaim_permit_busy(
+                self.regions[index].described.base_host_virt_addr,
+            );
             return Ok(false);
         };
 
-        // Pause ONLY disk `index`'s commit queue and drain ONLY disk `index`'s queued async
-        // commits; `self.reclaim_wp` preserves disk `index`'s UFFD-WP freeze even if unrelated
-        // disks run faults or `wait_for_flush_condition` concurrently (board 15781, review 842
-        // #4936).
+        // Pause ONLY disk `index`'s commit queue; `self.reclaim_wp` preserves disk `index`'s
+        // UFFD-WP freeze even if unrelated disks run faults or `wait_for_flush_condition`
+        // concurrently (board 15781, review 842 #4936).
         self.pause_commit_queue(index)?;
         let batch_outcome: Result<bool, String> = (|| {
-            if !self.drain_inflight_faults()? {
+            // Re-check after the pause barrier before arming UFFD-WP: if a cold fault or new
+            // async commit raced in while `pause_commit_queue` fenced, release the queue and
+            // permit immediately instead of blocking on unbounded I/O (review 849 #4970).
+            if !self.inflight_faults.is_empty()
+                || !self.deferred_cold_faults.is_empty()
+                || self.has_pending_disk_commits(index)
+            {
                 return Ok(false);
             }
             bucket_cell::buggify::maybe_yield_sync("mem::reclaim_disk_private");
-            self.drain_disk(index)?;
+            self.harvest_disk_outcomes(index)?;
             let Some(mut pass) =
                 self.regions[index].disk_mut().and_then(|d| match d.reclaim_state.take() {
                     Some(ReclaimState::Draining(pass)) => Some(pass),
@@ -4448,6 +4654,9 @@ impl Vm {
             Ok(true)
         })();
         self.resume_commit_queue(index);
+        if self.regions[index].disk().is_none_or(|d| d.reclaim_state.is_none()) {
+            self.next_reclaim_region = (index + 1) % self.regions.len().max(1);
+        }
         // Unblock any WP faults deferred on skipped nodes during this batch immediately instead of
         // waiting across multiple `Vm::run` turns.
         if matches!(batch_outcome, Ok(true)) {
@@ -4519,9 +4728,16 @@ impl Vm {
         else {
             return Ok(Err(Errno::EINVAL));
         };
+        let node_bytes = node_bytes(&disk.blocks);
+        // Prune only candidates overlapping `at..end` from any in-progress reclaim scan/pass so
+        // repeated disjoint trims never reset scan or drain progress (review 849 #4975).
         #[cfg(target_os = "linux")]
-        if let Some(state) = disk.reclaim_state.take() {
-            finish_reclaim_state(disk, state, ps);
+        if let Some(state) = disk.reclaim_state.as_mut() {
+            let discarded_nodes = at / node_bytes..end.div_ceil(node_bytes);
+            match state {
+                ReclaimState::Scanning(scan) => scan.prune_nodes(discarded_nodes),
+                ReclaimState::Draining(pass) => pass.prune_nodes(discarded_nodes),
+            }
         }
         bucket_cell::buggify::maybe_yield_sync("mem::discard_disk");
         bucket_cell::buggify::probe("fdisk_discard");
@@ -4529,7 +4745,6 @@ impl Vm {
         // `disk.pending_discards` and overlaying them on reads) so an online `resize_disk` can
         // durably flush `new_size` without committing uncommitted discards ahead of uncommitted
         // guest writes (board 15269, board 15661).
-        let node_bytes = node_bytes(&disk.blocks);
         let mut entries: Vec<Entry> = Vec::new();
         let mut affected_nodes: Vec<u64> = Vec::new();
         for node in at / node_bytes..end.div_ceil(node_bytes) {
@@ -11944,15 +12159,6 @@ impl DiskReclaimPool {
         Some(DiskReclaimPermit { state: Arc::clone(&self.state) })
     }
 
-    /// Acquires a permit unconditionally (for synchronous `private_budget_pages == 0` eager
-    /// reclaim) while still charging `active_permits` so background callers do not pause behind it.
-    fn acquire_unreserved_permit(&self) -> DiskReclaimPermit {
-        let (lock, _) = &*self.state;
-        let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        s.active_permits += 1;
-        DiskReclaimPermit { state: Arc::clone(&self.state) }
-    }
-
     fn enqueue(&self, job: ReclaimWorkItem) {
         let (lock, cv) = &*self.state;
         let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -12128,7 +12334,7 @@ fn finish_reclaim_pass(disk: &mut Disk, pass: ReclaimPass, ps: u64) {
     }
     disk.reclaim_backlog = pass.reclaimed_pages > 0
         && pass.remaining > pass.target
-        && pass.cursor < pass.candidates.len();
+        && (pass.cursor < pass.candidates.len() || pass.truncated);
 }
 
 #[cfg(target_os = "linux")]
@@ -14666,6 +14872,34 @@ pub(super) mod test_hooks {
         }
     }
 
+    static RECLAIM_PERMIT_BUSY_HOOKS: LazyLock<Mutex<HashMap<u64, std::sync::mpsc::Sender<()>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearReclaimPermitBusyHook(u64);
+    impl Drop for ClearReclaimPermitBusyHook {
+        fn drop(&mut self) {
+            RECLAIM_PERMIT_BUSY_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    /// Notifies the returned receiver the first time `step_reclaim_disk_private` for `window_base`
+    /// observes `DiskReclaimPool::try_acquire_permit() == None` (review 849 #4977).
+    pub(in crate::memory_backend) fn on_reclaim_permit_busy(
+        window_base: u64,
+    ) -> (std::sync::mpsc::Receiver<()>, ClearReclaimPermitBusyHook) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        RECLAIM_PERMIT_BUSY_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).insert(window_base, tx);
+        (rx, ClearReclaimPermitBusyHook(window_base))
+    }
+
+    pub(super) fn notify_reclaim_permit_busy(window_base: u64) {
+        if let Some(tx) =
+            RECLAIM_PERMIT_BUSY_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&window_base)
+        {
+            let _ = tx.send(());
+        }
+    }
+
     /// Occupies every worker slot in [`super::DiskReclaimPool`] until the returned guard drops,
     /// letting tests verify that a saturated reclaim pool never pauses or stalls guest commits
     /// (review 842 #4936).
@@ -16200,6 +16434,7 @@ mod commit_worker_tests {
             cursor: 0,
             remaining: total_nodes,
             target: 0,
+            truncated: false,
             batches_done: 0,
             reclaimed_nodes: 0,
             reclaimed_pages: 0,
@@ -16232,6 +16467,58 @@ mod commit_worker_tests {
             |_, _, _| true,
         );
         assert_eq!(oversized.len(), 1);
+    }
+
+    /// Review 849 #4972 & #4975: [`ReclaimScan`] retains at most `cap` coldest candidates in
+    /// ascending `(last_gen, node)` order, and `prune_nodes` on both [`ReclaimScan`] and
+    /// [`ReclaimPass`] removes discarded nodes without resetting scan/drain cursors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reclaim_scan_top_k_and_discard_pruning_preserve_progress() {
+        let mut scan = ReclaimScan {
+            scan_lru_gen: 10,
+            start_vq_gen: 1,
+            cursor_offset: 64 << 20,
+            disk_size: 256 << 20,
+            nb: 170 * 4096,
+            total_private_pages: 0,
+            current_node: Some((99, 5)),
+            coldest: std::collections::BinaryHeap::new(),
+            truncated: false,
+            work_ns: 0,
+        };
+        scan.total_private_pages = 5;
+        for (node, last_gen, pages) in [(10, 5, 3), (2, 1, 4), (7, 1, 2), (4, 3, 6), (1, 0, 8)] {
+            scan.total_private_pages += pages;
+            scan.push_candidate(node, pages, last_gen, 3);
+        }
+        assert!(scan.truncated, "exceeding cap=3 must mark scan truncated");
+        // Prune node 2 and current_node 99 (disjoint from cursor_offset and nodes 1 & 7).
+        scan.prune_nodes(2..3);
+        scan.prune_nodes(99..100);
+        assert_eq!(scan.cursor_offset, 64 << 20, "discard pruning must preserve cursor_offset");
+        assert!(scan.current_node.is_none());
+        let sorted = scan.coldest.into_sorted_vec();
+        assert_eq!(sorted, vec![(0, 1, 8), (1, 7, 2)]);
+
+        // `ReclaimPass::prune_nodes` removes only unvisited nodes overlapping the discard range
+        // while keeping `cursor` and already-visited prefix intact.
+        let mut pass = ReclaimPass {
+            scan_lru_gen: 10,
+            candidates: vec![(0, 1, 8), (1, 5, 4), (1, 7, 2), (2, 9, 6)],
+            cursor: 1,
+            remaining: 12,
+            target: 0,
+            truncated: false,
+            batches_done: 1,
+            reclaimed_nodes: 1,
+            reclaimed_pages: 8,
+            work_ns: 0,
+        };
+        pass.prune_nodes(5..8);
+        assert_eq!(pass.cursor, 1);
+        assert_eq!(pass.remaining, 6);
+        assert_eq!(&pass.candidates[pass.cursor..], &[(2, 9, 6)]);
     }
 
     /// Board 16619: [`verify_reclaim_candidates`] coalesces reads across contiguous nodes up to

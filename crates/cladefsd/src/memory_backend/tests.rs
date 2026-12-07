@@ -7892,15 +7892,19 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     }
     vq_b.submit(&[(0, ps)], 5000);
 
-    // Wait past `RSS_SCAN_INTERVAL` while unpressured.
-    std::thread::sleep(std::time::Duration::from_millis(1050));
-
-    // Phase 1: saturate `DiskReclaimPool` completely, then engage pressure. `disk_a` completes
-    // scanning and wants to drain, but `try_acquire_permit()` returns `None` BEFORE pausing any
-    // commit queue, so VQ commits on BOTH `disk_a` and `disk_b` must still complete immediately.
+    // Phase 1: arm a deterministic hook for `try_acquire_permit() == None`, saturate
+    // `DiskReclaimPool` completely, then engage pressure and wait until `disk_a` finishes scanning,
+    // enters `ReclaimState::Draining`, and actually hits the saturated permit check (never relying
+    // on a wall-clock sleep that could miss a fresh cooldown; review 849 #4977). Because
+    // `try_acquire_permit()` runs BEFORE pausing any commit queue, VQ commits on BOTH `disk_a` and
+    // `disk_b` must still complete immediately while every reclaim worker stays held.
+    let base_a = vmm.window_addr(0, 0) as u64;
+    let (busy_rx, _busy_guard) = super::handler::test_hooks::on_reclaim_permit_busy(base_a);
     let sat = super::handler::test_hooks::saturate_reclaim_pool_for_test();
     crate::governor::set_pressured_for_test(daemon, true);
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    busy_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_a did not attempt reclaim permit acquisition under pool saturation");
 
     let t_sat = std::time::Instant::now();
     vq_a.submit(&[(0, ps)], 1000);
@@ -7915,7 +7919,6 @@ fn reclaim_verification_and_saturated_pool_do_not_stall_unrelated_vq_commits() {
     // pool saturation, and wait until `disk_a` is actively verifying on `DiskReclaimPool`. While
     // `disk_a` is held inside verification, an `F_COMMIT_VQ` commit on unrelated `disk_b` must
     // finish immediately without waiting for `disk_a`.
-    let base_a = vmm.window_addr(0, 0) as u64;
     let (entered_rx, release_tx, _gate) =
         super::handler::test_hooks::on_reclaim_verify_entered(base_a);
     drop(sat);
