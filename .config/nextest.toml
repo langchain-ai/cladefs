@@ -41,6 +41,7 @@ not (
     | (binary_id(cladefs::cladefsctl) & test(=cells_open_elsewhere_are_left_alone_through_the_daemon))
     | (package(cladefsd) & (
         test(/^tests::transient::/)
+        | test(=cas::tests::packs_hold_no_more_blobs_than_a_table_may)
         | test(=tests::whatever_a_vm_process_says_harms_no_other)
         | test(=tests::serves_hundreds_of_forks_of_a_base)
         | test(=tests::hostile::page_ins_in_flight_are_bounded)

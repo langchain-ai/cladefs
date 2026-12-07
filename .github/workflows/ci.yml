@@ -179,15 +179,18 @@ jobs:
           shared-key: linux-${{ matrix.cache_key }}
           cache-on-failure: true
       # Firecracker builds in target/firecracker/build/cargo_target using vendor/firecracker.lock.
+      # Test executables and incremental state are pruned after scripts/test.sh so this cache stays
+      # well under 1 GiB instead of ~3.5 GiB.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.parts == 'firecracker'
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
             target/firecracker/build/cargo_target
-          key: cargo-${{ runner.os }}-firecracker-${{ hashFiles('vendor/firecracker.lock') }}
-          restore-keys: cargo-${{ runner.os }}-firecracker-
+          key: cargo-v2-${{ runner.os }}-firecracker-${{ hashFiles('vendor/firecracker.lock') }}
+          restore-keys: cargo-v2-${{ runner.os }}-firecracker-
       # The guest's half for its own target too, as the guest agent is built (scripts/test-e2e.sh):
       # its tests run on the host's in scripts/test.sh.
       - name: Compile the guest tests for the guest
@@ -219,6 +222,20 @@ jobs:
             sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" scripts/test.sh --no-fail-fast $EXTRA_ARGS
           else
             scripts/test.sh --no-fail-fast $EXTRA_ARGS
+          fi
+      # guest runs scripts/test.sh under sudo, leaving root-owned files in ~/.cargo and
+      # guest/tests/target that Post Swatinem/rust-cache cannot tar without reclaiming ownership.
+      - name: Reclaim guest cache ownership for rust-cache
+        if: always() && matrix.parts == 'guest'
+        run: sudo chown -R "$USER" ~/.cargo guest/tests/target
+      # Drop unstripped Firecracker test binaries and incremental state before actions/cache saves
+      # (keeps .rlib/.rmeta/.so deps and build-script outputs, shrinking cache from ~3.5 GiB).
+      - name: Prune Firecracker cache bloat
+        if: always() && matrix.parts == 'firecracker'
+        run: |
+          if [[ -d target/firecracker/build/cargo_target/debug ]]; then
+            rm -rf target/firecracker/build/cargo_target/debug/incremental
+            find target/firecracker/build/cargo_target/debug -maxdepth 2 -type f -executable ! -name '*.so' -delete
           fi
 
   # On PRs, run a single macos (unit) job (2,690/2,770 tests) to catch macOS compile & platform
