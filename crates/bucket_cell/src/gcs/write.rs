@@ -185,10 +185,23 @@ async fn stream(
     routing_token: Option<&str>,
     done: impl Fn(&Written) -> bool,
 ) -> Result<Written, Failure> {
+    stream_requests(gcs, futures::stream::iter(messages), appendable, routing_token, done).await
+}
+
+async fn stream_requests<S>(
+    gcs: &Gcs,
+    messages: S,
+    appendable: bool,
+    routing_token: Option<&str>,
+    done: impl Fn(&Written) -> bool,
+) -> Result<Written, Failure>
+where
+    S: futures::Stream<Item = v2::BidiWriteObjectRequest> + Send + 'static,
+{
     let progress = Progress::new();
     let stall = gcs.inner.stall;
     let taken = progress.clone();
-    let requests = futures::stream::iter(messages).inspect(move |_| taken.moved());
+    let requests = messages.inspect(move |_| taken.moved());
     let mut request = gcs.request(requests, appendable).await.map_err(Failure::Store)?;
     gcs.routed(&mut request, appendable, routing_token).map_err(Failure::Store)?;
     let answer = watched(stall, &progress, gcs.client().bidi_write_object(request))
@@ -309,6 +322,259 @@ pub(super) async fn put(
         store: STORE,
         source: format!("{path}: redirected {REDIRECTS} times").into(),
     })
+}
+
+/// Streams `size` bytes from `file` to `path` with atomic create-if-absent (`Mode::Create`) in
+/// bounded `MAX_WRITE_CHUNK` (2 MiB) slices over `BidiWriteObject`, verifying `expected_sha256`
+/// before finalizing so large CAS packs never buffer whole in memory and corrupt reads never land
+/// in GCS (board 15908, review 861 #5034/#5035/#5037).
+pub(super) async fn put_file_create(
+    gcs: &Gcs,
+    path: &Path,
+    file: std::sync::Arc<host_fs::File>,
+    size: u64,
+    expected_sha256: [u8; 32],
+) -> object_store::Result<v2::Object> {
+    let zonal = gcs.layout().await? == Layout::Zonal;
+    let mut routing_token = None::<String>;
+    for _ in 0..=REDIRECTS {
+        if !zonal {
+            match written_file(
+                gcs,
+                path,
+                std::sync::Arc::clone(&file),
+                size,
+                expected_sha256,
+                Mode::Create,
+                false,
+                routing_token.as_deref(),
+            )
+            .await
+            {
+                Ok(object) => return Ok(object),
+                Err(Attempt::Redirected(token)) => routing_token = Some(token),
+                Err(Attempt::Failed(error)) => return Err(error),
+            }
+            continue;
+        }
+        let nonce = node_local::sim_random_u64().unwrap_or_else(rand::random);
+        let staged = Path::from(format!("{STAGING}/{nonce:016x}"));
+        let object = match written_file(
+            gcs,
+            &staged,
+            std::sync::Arc::clone(&file),
+            size,
+            expected_sha256,
+            Mode::Create,
+            true,
+            routing_token.as_deref(),
+        )
+        .await
+        {
+            Ok(object) => object,
+            Err(Attempt::Redirected(token)) => {
+                abandon(gcs, &staged).await;
+                routing_token = Some(token);
+                continue;
+            }
+            Err(Attempt::Failed(
+                object_store::Error::AlreadyExists { source, .. }
+                | object_store::Error::Precondition { source, .. },
+            )) => {
+                // Create collision means another upload owns `staged`: never delete it (review 865
+                // #5087); return a retryable error so the next attempt picks a fresh nonce.
+                return Err(object_store::Error::Generic {
+                    store: STORE,
+                    source: format!("staging {staged}: {source}").into(),
+                });
+            }
+            Err(Attempt::Failed(error)) => {
+                abandon(gcs, &staged).await;
+                return Err(error);
+            }
+        };
+        let moved = moved(gcs, &staged, object.generation, path, Mode::Create).await;
+        if moved.is_err() {
+            if let Err(error) =
+                gcs.delete_one_with_gen(staged.clone(), Some(object.generation)).await
+            {
+                log::debug!("cladefs: deleting staged {staged}@{}: {error}", object.generation);
+            }
+        }
+        return moved;
+    }
+    Err(object_store::Error::Generic {
+        store: STORE,
+        source: format!("{path}: redirected {REDIRECTS} times").into(),
+    })
+}
+
+async fn written_file(
+    gcs: &Gcs,
+    path: &Path,
+    file: std::sync::Arc<host_fs::File>,
+    size: u64,
+    expected_sha256: [u8; 32],
+    mode: Mode,
+    appendable: bool,
+    routing_token: Option<&str>,
+) -> Result<v2::Object, Attempt> {
+    use sha2::Digest as _;
+    let size_i64 = i64::try_from(size).map_err(|_| {
+        Attempt::Failed(object_store::Error::Generic {
+            store: STORE,
+            source: format!("{path}: object size {size} exceeds i64").into(),
+        })
+    })?;
+    let spec = v2::WriteObjectSpec {
+        resource: Some(v2::Object {
+            name: path.as_ref().to_owned(),
+            bucket: gcs.inner.bucket.clone(),
+            ..Default::default()
+        }),
+        if_generation_match: mode.generation_match(),
+        object_size: (!appendable).then_some(size_i64),
+        appendable: appendable.then_some(true),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<v2::BidiWriteObjectRequest>(2);
+    let producer_err = std::sync::Arc::new(std::sync::Mutex::new(None::<object_store::Error>));
+    let producer_err_task = std::sync::Arc::clone(&producer_err);
+    let path_str = path.to_string();
+    let producer = tokio::spawn(async move {
+        let mut crc = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
+        let mut sha = sha2::Sha256::new();
+        if size == 0 {
+            let actual: [u8; 32] = sha.finalize().into();
+            if actual != expected_sha256 {
+                *producer_err_task.lock().unwrap() = Some(object_store::Error::Generic {
+                    store: STORE,
+                    source: Box::new(crate::object_bucket::IntegrityMismatch(format!(
+                        "pack content changed on disk before upload of {path_str}"
+                    ))),
+                });
+                return;
+            }
+            let whole = crc.finalize() as u32;
+            let _ = tx
+                .send(v2::BidiWriteObjectRequest {
+                    first_message: Some(
+                        v2::bidi_write_object_request::FirstMessage::WriteObjectSpec(spec),
+                    ),
+                    write_offset: 0,
+                    data: Some(v2::bidi_write_object_request::Data::ChecksummedData(
+                        v2::ChecksummedData { content: Bytes::new(), crc32c: Some(crc32c(&[])) },
+                    )),
+                    object_checksums: Some(v2::ObjectChecksums {
+                        crc32c: Some(whole),
+                        ..Default::default()
+                    }),
+                    finish_write: true,
+                    flush: appendable,
+                    ..Default::default()
+                })
+                .await;
+            return;
+        }
+        let mut offset = 0u64;
+        let mut first = Some(spec);
+        while offset < size {
+            let take = (size - offset).min(MAX_WRITE_CHUNK as u64) as usize;
+            let file_ref = std::sync::Arc::clone(&file);
+            let read_off = offset;
+            #[cfg(madsim)]
+            let read_res: Result<std::io::Result<Vec<u8>>, std::io::Error> =
+                Ok(host_fs::may_block(|| {
+                    let mut buf = vec![0u8; take];
+                    crate::direct::read_at(&file_ref, &mut buf, read_off)?;
+                    Ok(buf)
+                }));
+            #[cfg(not(madsim))]
+            let read_res = tokio::task::spawn_blocking(move || {
+                host_fs::may_block(|| {
+                    let mut buf = vec![0u8; take];
+                    crate::direct::read_at(&file_ref, &mut buf, read_off)?;
+                    Ok::<_, std::io::Error>(buf)
+                })
+            })
+            .await;
+            let buf = match read_res {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(err)) => {
+                    *producer_err_task.lock().unwrap() =
+                        Some(object_store::Error::Generic { store: STORE, source: Box::new(err) });
+                    return;
+                }
+                Err(err) => {
+                    *producer_err_task.lock().unwrap() =
+                        Some(object_store::Error::Generic { store: STORE, source: Box::new(err) });
+                    return;
+                }
+            };
+            crc.update(&buf);
+            sha.update(&buf);
+            let is_last = offset + (take as u64) == size;
+            let object_checksums = if is_last {
+                let actual: [u8; 32] = sha.clone().finalize().into();
+                if actual != expected_sha256 {
+                    *producer_err_task.lock().unwrap() = Some(object_store::Error::Generic {
+                        store: STORE,
+                        source: Box::new(crate::object_bucket::IntegrityMismatch(format!(
+                            "pack content changed on disk before upload of {path_str}"
+                        ))),
+                    });
+                    return;
+                }
+                Some(v2::ObjectChecksums {
+                    crc32c: Some(crc.clone().finalize() as u32),
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+            let chunk_crc = crc32c(&buf);
+            let msg = v2::BidiWriteObjectRequest {
+                first_message: first
+                    .take()
+                    .map(v2::bidi_write_object_request::FirstMessage::WriteObjectSpec),
+                write_offset: offset as i64,
+                data: Some(v2::bidi_write_object_request::Data::ChecksummedData(
+                    v2::ChecksummedData { content: Bytes::from(buf), crc32c: Some(chunk_crc) },
+                )),
+                object_checksums,
+                finish_write: is_last,
+                flush: appendable && is_last,
+                ..Default::default()
+            };
+            if tx.send(msg).await.is_err() {
+                return;
+            }
+            offset += take as u64;
+        }
+    });
+    let messages =
+        futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|msg| (msg, rx)) });
+    let done = |written: &Written| matches!(written, Written::Object(object) if object.finalize_time.is_some() || !appendable);
+    let result = stream_requests(gcs, messages, appendable, routing_token, done).await;
+    producer.abort();
+    let _ = producer.await;
+    if let Some(err) = producer_err.lock().unwrap().take() {
+        return Err(Attempt::Failed(err));
+    }
+    match result {
+        Ok(Written::Object(object)) => Ok(object),
+        Ok(Written::Persisted) => Err(Attempt::Failed(object_store::Error::Generic {
+            store: STORE,
+            source: format!("{path}: a write finished unanswered by its object").into(),
+        })),
+        Err(Failure::Status(status)) => {
+            match redirected(&status).and_then(|redirect| redirect.routing_token) {
+                Some(token) => Err(Attempt::Redirected(token)),
+                None => Err(Attempt::Failed(mode.failed(status, path))),
+            }
+        }
+        Err(Failure::Store(error)) => Err(Attempt::Failed(error)),
+    }
 }
 
 /// Deletes the staging object at `staged`, if it is still there; a failure to, the bucket's

@@ -37,14 +37,12 @@ for seed in 1 2 3; do
     echo "seed $seed of the other tests in $(($(date +%s) - start)) s"
 done
 
-# Each rule of bucket_cell::Rules but the fast WAL's (board 14495 brings fast WAL cells here), with
-# the profile whose steps reach it.
+# Each rule of bucket_cell::Rules, with the profile whose steps reach it.
 searches="head_swap plain
 epoch_keys plain
 epoch_sequences plain
 tokens plain
 wal_follows plain
-installs_own plain
 collector_epochs collected
 candidates_first collected
 versions_kept collected
@@ -60,8 +58,7 @@ references_held bases
 references_relisted bases
 origins_kept bases
 clones_record_first bases
-retirements_marked bases
-protect_wal_epoch collected"
+retirements_marked bases"
 
 search() {
     local rule=$1 profile=$2 start found

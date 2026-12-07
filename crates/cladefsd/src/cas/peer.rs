@@ -16,10 +16,20 @@
 use super::format::{self, ActionResult, Encoding, Output, Sha, Stored};
 use super::{Cas, Digest, Located, MOST_BYTES, MOST_PEER_DIGESTS, Remote, add_holders, sha_of};
 use crate::Daemon;
-use std::collections::HashSet;
+use futures::StreamExt as _;
+use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tonic::Status;
+
+/// Server-side stream returned by `Peer.CasRead` (board 15908, hotbed question 710).
+pub(crate) type CasReadStream =
+    Pin<Box<dyn futures::Stream<Item = Result<proto::CasReadChunk, Status>> + Send + 'static>>;
+
+/// Client-side stream returned by [`Mesh::read`].
+pub(crate) type MeshReadStream =
+    Pin<Box<dyn futures::Stream<Item = Result<proto::CasReadChunk, CallError>> + Send + 'static>>;
 
 /// The peer service's messages.
 pub(crate) use crate::peers::proto;
@@ -188,7 +198,7 @@ pub(crate) trait Mesh: Send + Sync {
         address: &str,
         peer_gen: u64,
         request: proto::CasReadRequest,
-    ) -> Result<proto::CasReadResponse, CallError>;
+    ) -> Result<MeshReadStream, CallError>;
 
     async fn locate(
         &self,
@@ -306,6 +316,24 @@ impl DaemonMesh {
     }
 }
 
+/// Classifies a gRPC `Status` from a peer CAS RPC for circuit breaking and foreign-peer exclusion.
+fn classify_status(status: Status) -> CallError {
+    if status.code() == tonic::Code::FailedPrecondition {
+        let msg = status.message().to_owned();
+        if msg.contains("keeps no blobs") {
+            CallError::Disabled(msg)
+        } else if msg.contains("shares its bucket with") {
+            // Transient rolling-SetPeers membership skew on CasAnnounce: retry after backoff
+            // rather than permanently marking the peer foreign.
+            CallError::Transient(msg)
+        } else {
+            CallError::Foreign(msg)
+        }
+    } else {
+        CallError::Transient(format!("{:?}: {}", status.code(), status.message()))
+    }
+}
+
 /// `call`'s answer within `deadline`, classified for circuit breaking and foreign-peer exclusion.
 async fn answered<T>(
     deadline: Duration,
@@ -313,21 +341,7 @@ async fn answered<T>(
 ) -> Result<T, CallError> {
     match tokio::time::timeout(deadline, call).await {
         Ok(Ok(response)) => Ok(response.into_inner()),
-        Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {
-            let msg = status.message().to_owned();
-            if msg.contains("keeps no blobs") {
-                Err(CallError::Disabled(msg))
-            } else if msg.contains("shares its bucket with") {
-                // Transient rolling-SetPeers membership skew on CasAnnounce: retry after backoff
-                // rather than permanently marking the peer foreign.
-                Err(CallError::Transient(msg))
-            } else {
-                Err(CallError::Foreign(msg))
-            }
-        }
-        Ok(Err(status)) => {
-            Err(CallError::Transient(format!("{:?}: {}", status.code(), status.message())))
-        }
+        Ok(Err(status)) => Err(classify_status(status)),
         Err(_) => Err(CallError::Transient(format!("no answer within {deadline:?}"))),
     }
 }
@@ -389,12 +403,35 @@ impl Mesh for DaemonMesh {
         address: &str,
         peer_gen: u64,
         request: proto::CasReadRequest,
-    ) -> Result<proto::CasReadResponse, CallError> {
+    ) -> Result<MeshReadStream, CallError> {
         let (daemon, channel) = self.channel_at(address, peer_gen)?;
         Self::require_verified_on(&daemon, address, peer_gen, &channel)?;
         let mut client = Self::connect_client(&daemon, address, READ_DEADLINE, &channel).await?;
         let res = answered(READ_DEADLINE, client.cas_read(request)).await;
-        Self::finish_call(&daemon, address, &channel, res)
+        let streaming = Self::finish_call(&daemon, address, &channel, res)?;
+        let addr = address.to_owned();
+        let stream = futures::stream::try_unfold(
+            (streaming, daemon, channel, addr),
+            |(mut streaming, daemon, channel, addr)| async move {
+                match tokio::time::timeout(READ_DEADLINE, streaming.message()).await {
+                    Ok(Ok(Some(chunk))) => Ok(Some((chunk, (streaming, daemon, channel, addr)))),
+                    Ok(Ok(None)) => Ok(None),
+                    Ok(Err(status)) => {
+                        let err = classify_status(status);
+                        let res: Result<(), CallError> = Err(err);
+                        let err = Self::finish_call(&daemon, &addr, &channel, res).unwrap_err();
+                        Err(err)
+                    }
+                    Err(_) => {
+                        let res: Result<(), CallError> =
+                            Err(CallError::Transient(format!("no chunk within {READ_DEADLINE:?}")));
+                        let err = Self::finish_call(&daemon, &addr, &channel, res).unwrap_err();
+                        Err(err)
+                    }
+                }
+            },
+        );
+        Ok(Box::pin(stream))
     }
 
     async fn locate(
@@ -474,7 +511,8 @@ impl Mesh for DaemonMesh {
     }
 }
 
-/// The blobs of `shas` the peer at `address` holds: unchecked, its caller checks each.
+/// The blobs of `shas` (small/batch reads, `<= MOST_BYTES` total) the peer at `address` holds,
+/// streamed over `Peer.CasRead` and reassembled per blob: unchecked, its caller checks each.
 pub(crate) async fn read(
     cas: &Cas,
     address: &str,
@@ -482,18 +520,271 @@ pub(crate) async fn read(
     shas: &[Sha],
 ) -> Result<Vec<(Sha, Arc<[u8]>)>, CallError> {
     ensure_member(cas, address, peer_gen)?;
+    let mut remaining: HashSet<Sha> = shas.iter().copied().collect();
     let request = proto::CasReadRequest {
         asker: Some(cas.mesh.asker()?),
         digests: shas.iter().map(|sha| sha.to_vec()).collect(),
+        offset: 0,
+        limit: 0,
     };
-    let answer = cas.mesh.read(address, peer_gen, request).await?;
-    let mut given = Vec::with_capacity(answer.blobs.len());
-    for blob in answer.blobs {
-        let sha = sha_of(&blob.digest)
+    let mut stream = cas.mesh.read(address, peer_gen, request).await?;
+    let mut given = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut current: Option<(Sha, u64, Vec<u8>)> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let sha = sha_of(&chunk.digest)
             .map_err(|status| CallError::Transient(status.message().to_owned()))?;
-        given.push((sha, blob.data.into()));
+        if !remaining.contains(&sha) {
+            return Err(CallError::Transient(
+                "peer sent unrequested or duplicate digest".to_owned(),
+            ));
+        }
+        if !chunk.eof && chunk.data.is_empty() {
+            return Err(CallError::Transient("peer sent empty non-final CasRead chunk".to_owned()));
+        }
+        if chunk.data.len() > format::STREAM_CHUNK {
+            return Err(CallError::Transient(format!(
+                "peer chunk {} bytes past {}",
+                chunk.data.len(),
+                format::STREAM_CHUNK
+            )));
+        }
+        if chunk.total_size > MOST_BYTES {
+            return Err(CallError::Transient(format!(
+                "peer blob {} bytes past batch limit {MOST_BYTES}",
+                chunk.total_size
+            )));
+        }
+        let (cur_sha, cur_total, mut buf) = match current.take() {
+            Some((s, t, b)) if s == sha && t == chunk.total_size => (s, t, b),
+            Some(_) => {
+                return Err(CallError::Transient("peer interleaved incomplete blob".to_owned()));
+            }
+            None => {
+                if total_bytes.saturating_add(chunk.total_size) > MOST_BYTES {
+                    return Err(CallError::Transient("peer exceeded batch byte limit".to_owned()));
+                }
+                total_bytes = total_bytes.saturating_add(chunk.total_size);
+                (sha, chunk.total_size, Vec::with_capacity(chunk.total_size as usize))
+            }
+        };
+        if chunk.offset != buf.len() as u64 {
+            return Err(CallError::Transient(format!(
+                "peer chunk offset {} != expected {}",
+                chunk.offset,
+                buf.len()
+            )));
+        }
+        if buf.len().saturating_add(chunk.data.len()) > cur_total as usize {
+            return Err(CallError::Transient("peer chunk past declared total_size".to_owned()));
+        }
+        buf.extend_from_slice(&chunk.data);
+        if chunk.eof {
+            if buf.len() as u64 != cur_total {
+                return Err(CallError::Transient("peer eof before total_size".to_owned()));
+            }
+            remaining.remove(&cur_sha);
+            given.push((cur_sha, Arc::from(buf)));
+        } else {
+            current = Some((cur_sha, cur_total, buf));
+        }
+    }
+    if current.is_some() {
+        return Err(CallError::Transient("peer stream ended mid-blob".to_owned()));
     }
     Ok(given)
+}
+
+/// Outcome of [`read_blob_stream`].
+pub(crate) enum PeerStreamOutcome {
+    /// Complete requested bytes were verified (when full-blob) and forwarded to `tx`.
+    Streamed,
+    /// Peer returned an empty stream (did not hold the blob) before any byte was sent to `tx`.
+    Missing,
+    /// Downstream caller disconnected before the peer stream completed: do not mark the peer
+    /// healthy or failed (review 861 #5047).
+    Cancelled,
+    /// Peer failed or sent invalid/corrupt data after at least one chunk had already been
+    /// forwarded to `tx`: a terminal error was sent on `tx` so the caller must stop without
+    /// falling back, while the circuit breaker still records the peer failure.
+    FailedAfterPartial(CallError),
+}
+
+/// Streams a single blob (or byte range `[req_offset .. req_offset + req_len]`) from peer
+/// Streams `req_len` bytes starting at `req_offset` of `digest` from the peer holding it at
+/// `address` directly into `tx` in `<= STREAM_CHUNK` pieces without buffering the blob whole in
+/// memory (board 15908, hotbed question 710). Always requests the full blob (`offset: 0, limit: 0`)
+/// so the peer streams chunks immediately (avoiding inter-frame timeouts while scanning slow disks;
+/// review 865 #5088), independently verifies full-blob SHA-256 on the receiver even for ranged and
+/// EOF reads (#5076), holds back the final requested chunk (or empty EOF chunk) until SHA-256
+/// succeeds, and stops immediately if the local caller cancels (#5085).
+pub(crate) async fn read_blob_stream(
+    cas: &Cas,
+    address: &str,
+    peer_gen: u64,
+    digest: &Digest,
+    req_offset: u64,
+    req_len: u64,
+    tx: &tokio::sync::mpsc::Sender<Result<super::proto::GetBlobResponse, Status>>,
+) -> Result<PeerStreamOutcome, CallError> {
+    use sha2::Digest as _;
+    ensure_member(cas, address, peer_gen)?;
+    if tx.is_closed() {
+        return Ok(PeerStreamOutcome::Cancelled);
+    }
+    let request = proto::CasReadRequest {
+        asker: Some(cas.mesh.asker()?),
+        digests: vec![digest.sha.to_vec()],
+        offset: 0,
+        limit: 0,
+    };
+    let mut stream = cas.mesh.read(address, peer_gen, request).await?;
+    let mut hasher = sha2::Sha256::new();
+    let mut expected_off = 0u64;
+    let req_end = req_offset.saturating_add(req_len);
+    let mut held_final: Option<(u64, Vec<u8>)> = None;
+    let mut saw_any = false;
+    let mut sent_any = false;
+    let mut saw_eof = false;
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            () = tx.closed() => return Ok(PeerStreamOutcome::Cancelled),
+            item = stream.next() => item,
+        };
+        let Some(item) = next_item else {
+            break;
+        };
+        let chunk = match item {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                if !sent_any {
+                    return Err(err);
+                }
+                let _ = tx
+                    .send(Err(Status::unavailable(format!(
+                        "peer {address} failed mid-stream: {err:?}"
+                    ))))
+                    .await;
+                return Ok(PeerStreamOutcome::FailedAfterPartial(err));
+            }
+        };
+        if saw_eof {
+            let msg = "peer sent chunk after eof".to_owned();
+            if !sent_any {
+                return Err(CallError::Transient(msg));
+            }
+            let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
+            return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
+        }
+        let bad = |already_sent: bool, msg: String| async move {
+            if !already_sent {
+                Err(CallError::Transient(msg))
+            } else {
+                let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
+                Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)))
+            }
+        };
+        if !chunk.eof && chunk.data.is_empty() {
+            return bad(sent_any, "peer sent empty non-final CasRead chunk".to_owned()).await;
+        }
+        let Ok(sha) = sha_of(&chunk.digest) else {
+            return bad(sent_any, "peer sent invalid digest".to_owned()).await;
+        };
+        if sha != digest.sha || chunk.total_size != digest.size {
+            return bad(sent_any, "peer sent mismatched digest or size".to_owned()).await;
+        }
+        if chunk.data.len() > format::STREAM_CHUNK {
+            return bad(sent_any, "peer chunk exceeded STREAM_CHUNK".to_owned()).await;
+        }
+        if chunk.offset != expected_off {
+            return bad(
+                sent_any,
+                format!("peer chunk offset {} != expected {expected_off}", chunk.offset),
+            )
+            .await;
+        }
+        let Some(next_off) = expected_off.checked_add(chunk.data.len() as u64) else {
+            return bad(sent_any, "peer chunk offset overflow".to_owned()).await;
+        };
+        if next_off > digest.size {
+            return bad(sent_any, "peer chunk past blob size".to_owned()).await;
+        }
+        saw_any = true;
+        hasher.update(&chunk.data);
+        let emit_start = expected_off.max(req_offset);
+        let emit_end = next_off.min(req_end);
+        if emit_start < emit_end {
+            let sub_start = (emit_start - expected_off) as usize;
+            let sub_end = (emit_end - expected_off) as usize;
+            let data = if sub_start == 0 && sub_end == chunk.data.len() {
+                chunk.data
+            } else {
+                chunk.data[sub_start..sub_end].to_vec()
+            };
+            if emit_end == req_end {
+                held_final = Some((emit_start, data));
+            } else {
+                sent_any = true;
+                if tx
+                    .send(Ok(super::proto::GetBlobResponse { data, offset: emit_start }))
+                    .await
+                    .is_err()
+                {
+                    return Ok(PeerStreamOutcome::Cancelled);
+                }
+            }
+        }
+        expected_off = next_off;
+        if chunk.eof {
+            saw_eof = true;
+            if expected_off != digest.size {
+                return bad(sent_any, "peer ended stream short of blob size".to_owned()).await;
+            }
+            let actual: Sha = std::mem::take(&mut hasher).finalize().into();
+            if actual != digest.sha {
+                bucket_cell::buggify::probe("cas_corrupt_detected");
+                cas.counts.corrupt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let msg = "peer streamed bytes failing SHA-256".to_owned();
+                if !sent_any {
+                    return Err(CallError::Transient(msg));
+                }
+                let _ = tx.send(Err(Status::data_loss(msg.clone()))).await;
+                return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
+            }
+            if req_len == 0 {
+                sent_any = true;
+                if tx
+                    .send(Ok(super::proto::GetBlobResponse {
+                        data: Vec::new(),
+                        offset: req_offset,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return Ok(PeerStreamOutcome::Cancelled);
+                }
+            } else if let Some((off, data)) = held_final.take() {
+                sent_any = true;
+                if tx.send(Ok(super::proto::GetBlobResponse { data, offset: off })).await.is_err() {
+                    return Ok(PeerStreamOutcome::Cancelled);
+                }
+            }
+        }
+    }
+    if !saw_any {
+        return Ok(PeerStreamOutcome::Missing);
+    }
+    if !saw_eof {
+        let msg = "peer closed CasRead stream without eof".to_owned();
+        if !sent_any {
+            return Err(CallError::Transient(msg));
+        }
+        let _ = tx.send(Err(Status::unavailable(msg.clone()))).await;
+        return Ok(PeerStreamOutcome::FailedAfterPartial(CallError::Transient(msg)));
+    }
+    Ok(PeerStreamOutcome::Streamed)
 }
 
 /// What the host at `address` knows of where each of `shas` is: each it knows of, once, of those
@@ -635,22 +926,29 @@ fn admitted(cas: &Cas, asker: Option<&proto::CasAsker>) -> Result<Arc<str>, Stat
     Ok(address.into())
 }
 
-/// Serves a peer's `CasRead`: the blobs asked this host holds, checked, [`MOST_BYTES`] of them at
-/// most. Snapshots initial local index placements for the whole batch and runs ONE batched
-/// off-worker local pack scan for misses when the bounded digest index has evictions so placing
-/// recovered hits cannot evict an initial hit in the same batch (review 562 #3612, review 563
-/// #3626, review 564 #3630).
+/// Serves a peer's streaming `CasRead`: validates admission/digests synchronously, snapshots
+/// local placements (running ONE batched pack-table lookup if the bounded index has evictions so
+/// recovering an evicted entry never evicts an indexed entry in the same batch; review 562 #3612,
+/// review 563 #3626, review 564 #3630), and streams each held blob in `<= STREAM_CHUNK` (1 MiB)
+/// slices without buffering large raw blobs whole in memory (board 15908, hotbed question 710).
 pub(crate) async fn serve_read(
     cas: &Arc<Cas>,
     request: proto::CasReadRequest,
-) -> Result<proto::CasReadResponse, Status> {
+) -> Result<CasReadStream, Status> {
+    use sha2::Digest as _;
     admitted(cas, request.asker.as_ref())?;
     let shas = digests(&request.digests)?;
+    let ranged = request.offset != 0 || request.limit != 0;
+    if ranged && shas.len() != 1 {
+        return Err(Status::invalid_argument(
+            "ranged CasRead (non-zero offset or limit) requires exactly one digest",
+        ));
+    }
     // Capture every initially indexed local placement BEFORE `cas.place` can evict entries from a
     // tiny bounded index (#3630).
     let (mut placements, has_evictions) = {
         let index = cas.index.lock().unwrap();
-        let mut map = std::collections::HashMap::new();
+        let mut map = HashMap::new();
         for &sha in &shas {
             if let Some(local) = index.peek(&sha).and_then(|entry| entry.local) {
                 map.insert(sha, local);
@@ -684,22 +982,294 @@ pub(crate) async fn serve_read(
             }
         }
     }
-    let mut blobs = Vec::new();
-    let mut bytes = 0u64;
-    for sha in shas {
-        let fallback = placements.get(&sha).copied();
-        let Some(blob) = cas.held_with(&sha, fallback).await else { continue };
-        let more = blob.len() as u64;
-        if bytes.saturating_add(more) > MOST_BYTES {
-            break;
+    let cas_task = Arc::clone(cas);
+    let req_offset = request.offset;
+    let req_limit = request.limit;
+    let multi = shas.len() > 1;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<proto::CasReadChunk, Status>>(4);
+    cas.spawn(async move {
+        let cas = cas_task;
+        let mut batch_bytes = 0u64;
+        let mut streamed_any = false;
+        'shas: for sha in shas {
+            // Fast path: blob in memory.
+            let mem_blob = cas.memory.lock().unwrap().get(&sha).cloned();
+            if let Some(blob) = mem_blob {
+                let total_size = blob.len() as u64;
+                if ranged && req_offset > total_size {
+                    let _ = tx
+                        .send(Err(Status::out_of_range(format!(
+                            "offset {req_offset} past blob size {total_size}"
+                        ))))
+                        .await;
+                    return;
+                }
+                let start = if ranged { req_offset } else { 0 };
+                let want = if ranged && req_limit != 0 {
+                    req_limit.min(total_size - start)
+                } else {
+                    total_size - start
+                };
+                if multi {
+                    if want > MOST_BYTES {
+                        continue;
+                    }
+                    if batch_bytes > 0 && batch_bytes.saturating_add(want) > MOST_BYTES {
+                        break;
+                    }
+                }
+                batch_bytes = batch_bytes.saturating_add(want);
+                streamed_any = true;
+                if want == 0 {
+                    if tx
+                        .send(Ok(proto::CasReadChunk {
+                            digest: sha.to_vec(),
+                            total_size,
+                            offset: start,
+                            data: Vec::new(),
+                            eof: true,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                let mut pos = 0u64;
+                while pos < want {
+                    let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
+                    let off = start + pos;
+                    let eof = pos + take as u64 == want;
+                    let slice = &blob[off as usize..off as usize + take];
+                    if tx
+                        .send(Ok(proto::CasReadChunk {
+                            digest: sha.to_vec(),
+                            total_size,
+                            offset: off,
+                            data: slice.to_vec(),
+                            eof,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    pos += take as u64;
+                }
+                continue;
+            }
+            // Local disk path: stream raw blobs straight from their pack file in 1 MiB slices!
+            let local = cas
+                .index
+                .lock()
+                .unwrap()
+                .get(&sha)
+                .and_then(|entry| entry.local)
+                .or_else(|| placements.get(&sha).copied());
+            let Some(local) = local else { continue };
+            let total_size = local.stored.raw_len;
+            if ranged && req_offset > total_size {
+                let _ = tx
+                    .send(Err(Status::out_of_range(format!(
+                        "offset {req_offset} past blob size {total_size}"
+                    ))))
+                    .await;
+                return;
+            }
+            let start = if ranged { req_offset } else { 0 };
+            let want = if ranged && req_limit != 0 {
+                req_limit.min(total_size - start)
+            } else {
+                total_size - start
+            };
+            if multi {
+                if want > MOST_BYTES {
+                    continue;
+                }
+                if batch_bytes > 0 && batch_bytes.saturating_add(want) > MOST_BYTES {
+                    break;
+                }
+            }
+            if local.stored.encoding == Encoding::Raw {
+                if local.stored.len != local.stored.raw_len {
+                    continue;
+                }
+                let Some(pack) = cas.store.pack(local.pack) else {
+                    continue;
+                };
+                let req_end = start.saturating_add(want);
+                let mut crc = extent_frame::Crc::new();
+                let mut hasher = sha2::Sha256::new();
+                let mut sent_for_blob = false;
+                let mut pos = 0u64;
+                let mut held_final: Option<(u64, Vec<u8>)> = None;
+                while pos < total_size {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    let take = (total_size - pos).min(format::STREAM_CHUNK as u64) as usize;
+                    let Some(file_off) = local.stored.offset.checked_add(pos) else {
+                        if sent_for_blob {
+                            let _ =
+                                tx.send(Err(Status::data_loss("local pack offset overflow"))).await;
+                            return;
+                        }
+                        continue 'shas;
+                    };
+                    let pack_ref = Arc::clone(&pack);
+                    let read =
+                        local_cell::upload::blocking(move || pack_ref.read_slice(file_off, take));
+                    let buf = match read {
+                        Ok(buf) => buf,
+                        Err(err) => {
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                cas.forget_placed(&sha, local.pack, local.stored);
+                            }
+                            if sent_for_blob {
+                                let _ = tx
+                                    .send(Err(Status::unavailable(format!(
+                                        "reading local pack mid-stream: {err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                            continue 'shas;
+                        }
+                    };
+                    crc.update(&buf);
+                    hasher.update(&buf);
+                    let slice_end = pos + take as u64;
+                    let emit_start = pos.max(start);
+                    let emit_end = slice_end.min(req_end);
+                    if emit_start < emit_end {
+                        let sub_start = (emit_start - pos) as usize;
+                        let sub_end = (emit_end - pos) as usize;
+                        let data = if sub_start == 0 && sub_end == buf.len() {
+                            buf
+                        } else {
+                            buf[sub_start..sub_end].to_vec()
+                        };
+                        if emit_end == req_end {
+                            held_final = Some((emit_start, data));
+                        } else {
+                            sent_for_blob = true;
+                            streamed_any = true;
+                            if tx
+                                .send(Ok(proto::CasReadChunk {
+                                    digest: sha.to_vec(),
+                                    total_size,
+                                    offset: emit_start,
+                                    data,
+                                    eof: false,
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    pos += take as u64;
+                }
+                let actual_crc = crc.finish();
+                let actual_sha: Sha = hasher.finalize().into();
+                if actual_crc != local.stored.crc || actual_sha != sha {
+                    bucket_cell::buggify::probe("cas_corrupt_detected");
+                    cas.counts.corrupt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cas.forget_placed(&sha, local.pack, local.stored);
+                    if sent_for_blob {
+                        let _ = tx
+                            .send(Err(Status::data_loss(format!(
+                                "{}: corrupt local pack mid-stream",
+                                format::hex(&sha)
+                            ))))
+                            .await;
+                        return;
+                    }
+                    continue;
+                }
+                if want == 0 {
+                    streamed_any = true;
+                    if tx
+                        .send(Ok(proto::CasReadChunk {
+                            digest: sha.to_vec(),
+                            total_size,
+                            offset: start,
+                            data: Vec::new(),
+                            eof: true,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                } else if let Some((chunk_off, buf)) = held_final {
+                    streamed_any = true;
+                    if tx
+                        .send(Ok(proto::CasReadChunk {
+                            digest: sha.to_vec(),
+                            total_size,
+                            offset: chunk_off,
+                            data: buf,
+                            eof: true,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                batch_bytes = batch_bytes.saturating_add(want);
+                continue;
+            }
+            // Compressed local blob (always <= MAX_UNARY_BLOB): unpack and slice into 1 MiB chunks.
+            let Some(blob) = cas.held_with(&sha, Some(local)).await else { continue };
+            batch_bytes = batch_bytes.saturating_add(want);
+            streamed_any = true;
+            if want == 0 {
+                if tx
+                    .send(Ok(proto::CasReadChunk {
+                        digest: sha.to_vec(),
+                        total_size,
+                        offset: start,
+                        data: Vec::new(),
+                        eof: true,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            let mut pos = 0u64;
+            while pos < want {
+                let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
+                let off = start + pos;
+                let eof = pos + take as u64 == want;
+                let slice = &blob[off as usize..off as usize + take];
+                if tx
+                    .send(Ok(proto::CasReadChunk {
+                        digest: sha.to_vec(),
+                        total_size,
+                        offset: off,
+                        data: slice.to_vec(),
+                        eof,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                pos += take as u64;
+            }
         }
-        bytes = bytes.saturating_add(more);
-        blobs.push(proto::CasBlob { digest: sha.to_vec(), data: blob.to_vec() });
-    }
-    if !blobs.is_empty() {
-        bucket_cell::buggify::probe("cas_serve_peer_read");
-    }
-    Ok(proto::CasReadResponse { blobs })
+        if streamed_any {
+            bucket_cell::buggify::probe("cas_serve_peer_read");
+        }
+    });
+    Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
 }
 
 /// Serves a peer's `CasLocate`: what this host knows of where each blob asked is, itself among

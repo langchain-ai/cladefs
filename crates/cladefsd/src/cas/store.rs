@@ -27,6 +27,7 @@ use super::format::{self, MAX_ENTRIES, Record, Sha, Stored, Table};
 use super::{Cas, Settings};
 use bucket_cell::direct;
 use bucket_cell::host_disk::HostDisk;
+use sha2::Digest as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -281,6 +282,22 @@ impl Pack {
         }
         named.removed = true;
         Ok(())
+    }
+
+    /// Its file, opened read-only bypassing the host's page cache, for streaming chunk reads and
+    /// multipart uploads (board 15908).
+    pub(crate) fn open_read(&self) -> io::Result<host_fs::File> {
+        self.open(false)
+    }
+
+    /// Reads `len` bytes starting at `offset` from this pack file and closes the descriptor before
+    /// returning so streaming readers never pin an unlinked inode across async sends (review 861
+    /// #5048). Must be called inside a blocking context (`local_cell::upload::blocking`).
+    pub(crate) fn read_slice(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let file = self.open(false)?;
+        let mut buf = vec![0u8; len];
+        direct::read_at(&file, &mut buf, offset)?;
+        Ok(buf)
     }
 
     /// Its file, opened (to write too, if `write`), bypassing the host's page cache; renamed as it
@@ -1140,6 +1157,185 @@ impl Store {
         Ok(pack)
     }
 
+    /// Returns the live [`Pack`] handle for `id`, if still present in the store (for streaming
+    /// chunked reads of large raw blobs; board 15908).
+    pub(crate) fn pack(&self, id: PackId) -> Option<Arc<Pack>> {
+        self.packs.lock().unwrap().by_id.get(&id).cloned()
+    }
+
+    /// Begins a standalone `Kind::Own` pack whose single `Encoding::Raw` blob is streamed directly
+    /// to disk chunk-by-chunk while hashing SHA-256 and CRC32C, never holding the blob whole in
+    /// memory (board 15908). Owns `reservation` until [`StreamingPack::finish`] commits it or
+    /// [`StreamingPack::abort`] / `Drop` finishes unlinking the partial `.open` file (review 861
+    /// #5038).
+    pub(crate) fn begin_stream_pack(
+        &self,
+        expected_size: u64,
+        reservation: DirtyReservation,
+    ) -> io::Result<StreamingPack> {
+        let admitted = reservation.total();
+        let (pack, file) = self.make(Kind::Own)?;
+        let mut tail = direct::Tail::default();
+        let placeholder = [0u8; format::HEADER as usize];
+        if let Err(err) = direct::write_at(&file, &mut tail, &placeholder, 0) {
+            drop(file);
+            self.drop_pack(&pack);
+            return Err(err);
+        }
+        pack.admitted.store(admitted, Ordering::Relaxed);
+        self.resized(&pack, format::HEADER);
+        Ok(StreamingPack {
+            store: Store {
+                dir: self.dir.clone(),
+                disk: Arc::clone(&self.disk),
+                most: self.most,
+                packs: Arc::clone(&self.packs),
+            },
+            pack,
+            file: Some(file),
+            tail,
+            offset: format::HEADER,
+            written: 0,
+            expected_size,
+            crc: extent_frame::Crc::new(),
+            sha: sha2::Sha256::new(),
+            reservation: Some(reservation),
+            finished: false,
+        })
+    }
+
+    /// Copies and verifies entries from `old` into a fresh standalone `Kind::Own` pack on disk in
+    /// bounded `STREAM_CHUNK` slices without buffering the full pack in memory (used when a large
+    /// pack hits `Put::Taken` or `force_repack`; board 15908). Validates every entry's CRC32C and
+    /// SHA-256 (or full unpack for compressed entries) during the copy so transient read corruption
+    /// aborts replacement while `old` is still intact (review 865 #5080).
+    pub(crate) fn repack_streaming(
+        &self,
+        old: &Pack,
+        entries: &[(Sha, Stored)],
+        admitted: u64,
+    ) -> io::Result<Arc<Pack>> {
+        use sha2::Digest as _;
+        let src = old.open(false)?;
+        let (pack, file) = self.make(Kind::Own)?;
+        let written = (|| {
+            let mut tail = direct::Tail::default();
+            let mut out_entries = Vec::with_capacity(entries.len());
+            let mut out_at = 0u64;
+            let mut buf = vec![0u8; format::STREAM_CHUNK];
+            for &(sha, stored) in entries {
+                let header = format::Record::encode_header(
+                    sha,
+                    stored.raw_len,
+                    stored.len,
+                    stored.encoding,
+                    stored.crc,
+                );
+                direct::write_at(&file, &mut tail, &header, out_at)?;
+                let data_start = out_at.saturating_add(format::HEADER);
+                match stored.encoding {
+                    format::Encoding::Raw => {
+                        if stored.len != stored.raw_len {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("repack {}: raw length mismatch", format::hex(&sha)),
+                            ));
+                        }
+                        let mut crc = extent_frame::Crc::new();
+                        let mut hasher = sha2::Sha256::new();
+                        let mut pos = 0u64;
+                        while pos < stored.len {
+                            let take = (stored.len - pos).min(format::STREAM_CHUNK as u64) as usize;
+                            direct::read_at(
+                                &src,
+                                &mut buf[..take],
+                                stored.offset.saturating_add(pos),
+                            )?;
+                            crc.update(&buf[..take]);
+                            hasher.update(&buf[..take]);
+                            direct::write_at(
+                                &file,
+                                &mut tail,
+                                &buf[..take],
+                                data_start.saturating_add(pos),
+                            )?;
+                            pos = pos.saturating_add(take as u64);
+                        }
+                        let actual_crc = crc.finish();
+                        let actual_sha: Sha = hasher.finalize().into();
+                        if actual_crc != stored.crc || actual_sha != sha {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "repack {}: corrupt bytes read from source pack",
+                                    format::hex(&sha)
+                                ),
+                            ));
+                        }
+                    }
+                    format::Encoding::Zstd => {
+                        if stored.len > format::MAX_UNARY_BLOB
+                            || stored.raw_len > format::MAX_UNARY_BLOB
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "repack {}: compressed entry exceeds unary cap",
+                                    format::hex(&sha)
+                                ),
+                            ));
+                        }
+                        let len = usize::try_from(stored.len).map_err(io::Error::other)?;
+                        let mut raw = vec![0u8; len];
+                        direct::read_at(&src, &mut raw, stored.offset)?;
+                        stored.unpack(&sha, &raw).map_err(|err| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("repack {}: {err}", format::hex(&sha)),
+                            )
+                        })?;
+                        direct::write_at(&file, &mut tail, &raw, data_start)?;
+                    }
+                }
+                out_entries.push((sha, Stored { offset: data_start, ..stored }));
+                out_at = data_start.saturating_add(stored.len);
+            }
+            *pack.entries.lock().unwrap() = out_entries;
+            pack.admitted.store(admitted, Ordering::Relaxed);
+            self.resized(&pack, out_at);
+            self.seal(&pack, &file, &mut tail, out_at)
+        })();
+        if let Err(err) = written {
+            drop(file);
+            self.drop_uncommitted_pack(&pack);
+            return Err(err);
+        }
+        pack.durable.store(true, Ordering::Release);
+        bucket_cell::buggify::probe("cas_pack_large_blob");
+        Ok(pack)
+    }
+
+    /// Removes an uncommitted pack (e.g. an aborted [`StreamingPack`] or failed repack) through
+    /// [`Store::remove`] so a failed `unlink` keeps the pack counted in `packs.bytes` and
+    /// `packs.evictable_bytes` and queued on `packs.evictable` for retry rather than leaking
+    /// untracked disk space (review 865 #5084).
+    pub(crate) fn drop_uncommitted_pack(&self, pack: &Arc<Pack>) {
+        {
+            let mut packs = self.packs.lock().unwrap();
+            if packs.by_id.remove(&pack.id).is_none() {
+                return;
+            }
+            pack.durable.store(false, Ordering::Release);
+            if pack.kind == Kind::Cache {
+                let pinned = pack.admitted.swap(0, Ordering::Relaxed);
+                packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
+            }
+            packs.evictable_bytes = packs.evictable_bytes.saturating_add(pack.size());
+            packs.sync_disk(&self.disk);
+        }
+        self.remove(vec![Arc::clone(pack)]);
+    }
+
     /// Forgets `pack`, which failed as it was made or holds nothing, and removes its file.
     fn drop_pack(&self, pack: &Pack) {
         let mut packs = self.packs.lock().unwrap();
@@ -1579,6 +1775,37 @@ impl Writer {
         self.append_kib.clone().try_acquire_many_owned(needed_kib).map_err(|_| {
             io::Error::new(io::ErrorKind::WouldBlock, "CAS writer backlog memory limit exceeded")
         })
+    }
+
+    /// Expands an already-held `existing` writer memory permit (e.g. acquired before buffering a
+    /// streaming `PutBlob`) so it covers at least `retained_bytes` without double-charging or
+    /// releasing the permit in between (review 861 #5045).
+    pub(crate) fn upgrade_memory_permit(
+        &self,
+        mut existing: OwnedSemaphorePermit,
+        retained_bytes: u64,
+    ) -> io::Result<OwnedSemaphorePermit> {
+        let needed_kib = bytes_to_kib(retained_bytes);
+        if needed_kib > self.append_limit_kib {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "CAS writer backlog memory limit exceeded",
+            ));
+        }
+        let held_kib = u32::try_from(existing.num_permits()).unwrap_or(u32::MAX);
+        if needed_kib > held_kib {
+            let extra =
+                self.append_kib.clone().try_acquire_many_owned(needed_kib - held_kib).map_err(
+                    |_| {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "CAS writer backlog memory limit exceeded",
+                        )
+                    },
+                )?;
+            existing.merge(extra);
+        }
+        Ok(existing)
     }
 
     /// Appends `records`, blobs given with owned `reservation` and pre-acquired memory `permit`
@@ -2172,6 +2399,169 @@ fn close(cas: &Arc<Cas>, mut current: Open) -> Result<(), (Unsealed, io::Error)>
             let Open { pack, file, end, .. } = current;
             drop(file);
             Err((Unsealed { pack, end }, err))
+        }
+    }
+}
+
+/// Outcome of [`StreamingPack::finish`].
+pub(crate) enum StreamFinishError {
+    /// Received byte count or SHA-256 digest did not match what the caller declared.
+    Mismatch(String),
+    /// Disk I/O failure finalizing or syncing the pack.
+    Io(io::Error),
+}
+
+/// Standalone `Kind::Own` pack written directly to disk chunk-by-chunk while streaming a large
+/// `PutBlob` RPC (board 15908). Owns its [`DirtyReservation`] and unlinks the partial `.open` file
+/// inside a blocking context before releasing accounting on [`StreamingPack::abort`] or `Drop`
+/// (review 861 #5038).
+pub(crate) struct StreamingPack {
+    store: Store,
+    pack: Arc<Pack>,
+    file: Option<host_fs::File>,
+    tail: direct::Tail,
+    offset: u64,
+    written: u64,
+    expected_size: u64,
+    crc: extent_frame::Crc,
+    sha: sha2::Sha256,
+    reservation: Option<DirtyReservation>,
+    finished: bool,
+}
+
+impl StreamingPack {
+    /// Appends `chunk` to the pack file on disk (bypassing the host OS page cache) and updates the
+    /// incremental SHA-256 and CRC32C hashers.
+    pub(crate) fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let file = self.file.as_ref().ok_or_else(|| io::Error::other("stream pack closed"))?;
+        self.sha.update(chunk);
+        self.crc.update(chunk);
+        direct::write_at(file, &mut self.tail, chunk, self.offset)?;
+        self.offset = self.offset.saturating_add(chunk.len() as u64);
+        self.written = self.written.saturating_add(chunk.len() as u64);
+        self.store.resized(&self.pack, self.offset);
+        Ok(())
+    }
+
+    /// Synchronously closes and unlinks the partial `.open` pack and releases its disk
+    /// reservation. Must be called inside a blocking context (`local_cell::upload::blocking`).
+    pub(crate) fn abort(mut self) {
+        self.abort_blocking();
+    }
+
+    fn abort_blocking(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.file.take();
+            self.store.drop_uncommitted_pack(&self.pack);
+            self.reservation.take();
+        }
+    }
+
+    /// Verifies total length and SHA-256 against `(expected_size, expected_sha)`, writes the final
+    /// 64-byte record header at offset 0, seals (table + trailer + `sync_data` + rename `.open ->
+    /// .pack` + `sync_dir`), marks the pack durable, and commits its [`DirtyReservation`]. Must be
+    /// called inside `local_cell::upload::blocking`.
+    pub(crate) fn finish(mut self, expected_sha: Sha) -> Result<Arc<Pack>, StreamFinishError> {
+        let result = (|| {
+            if self.written != self.expected_size {
+                return Err(StreamFinishError::Mismatch(format!(
+                    "{}: {} bytes given, not {}",
+                    format::hex(&expected_sha),
+                    self.written,
+                    self.expected_size
+                )));
+            }
+            let actual: Sha = std::mem::take(&mut self.sha).finalize().into();
+            if actual != expected_sha {
+                return Err(StreamFinishError::Mismatch(format!(
+                    "{}: the bytes given are {}, not it",
+                    format::hex(&expected_sha),
+                    format::hex(&actual)
+                )));
+            }
+            let stored_crc = std::mem::take(&mut self.crc).finish();
+            let header = format::Record::encode_header(
+                expected_sha,
+                self.expected_size,
+                self.expected_size,
+                format::Encoding::Raw,
+                stored_crc,
+            );
+            let stored = Stored {
+                offset: format::HEADER,
+                len: self.expected_size,
+                raw_len: self.expected_size,
+                encoding: format::Encoding::Raw,
+                crc: stored_crc,
+            };
+            let file = self
+                .file
+                .as_ref()
+                .ok_or_else(|| StreamFinishError::Io(io::Error::other("stream pack closed")))?;
+            // Overwrite placeholder header at offset 0 (merges the first 4 KiB direct block
+            // safely) and seal the pack at `self.offset`.
+            self.tail.clear();
+            direct::write_at(file, &mut self.tail, &header, 0).map_err(StreamFinishError::Io)?;
+            *self.pack.entries.lock().unwrap() = vec![(expected_sha, stored)];
+            self.tail.clear();
+            self.store
+                .seal(&self.pack, file, &mut self.tail, self.offset)
+                .map_err(StreamFinishError::Io)?;
+            self.pack.durable.store(true, Ordering::Release);
+            self.finished = true;
+            if let Some(reservation) = self.reservation.take() {
+                let _ = reservation.commit();
+            }
+            bucket_cell::buggify::probe("cas_pack_large_blob");
+            Ok(Arc::clone(&self.pack))
+        })();
+        if result.is_err() {
+            self.abort_blocking();
+        }
+        result
+    }
+}
+
+impl Drop for StreamingPack {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.file.take();
+            let store = Store {
+                dir: self.store.dir.clone(),
+                disk: Arc::clone(&self.store.disk),
+                most: self.store.most,
+                packs: Arc::clone(&self.store.packs),
+            };
+            let pack = Arc::clone(&self.pack);
+            let reservation = self.reservation.take();
+            #[cfg(madsim)]
+            {
+                host_fs::may_block(move || {
+                    store.drop_uncommitted_pack(&pack);
+                    drop(reservation);
+                });
+            }
+            #[cfg(not(madsim))]
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        host_fs::may_block(move || {
+                            store.drop_uncommitted_pack(&pack);
+                            drop(reservation);
+                        });
+                    });
+                } else {
+                    host_fs::may_block(move || {
+                        store.drop_uncommitted_pack(&pack);
+                        drop(reservation);
+                    });
+                }
+            }
         }
     }
 }

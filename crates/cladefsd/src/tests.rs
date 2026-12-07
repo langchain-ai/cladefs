@@ -9668,6 +9668,7 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
         #[allow(deprecated)]
         bucket_backed: false,
         site: String::new(),
+        streaming_migrate_file: true,
     };
     let bucket = crate::cells::daemon_bucket().unwrap();
     let buckets = control(bucket.ephemeral_buckets()).unwrap();
@@ -13202,5 +13203,754 @@ fn metadata_lookup_does_not_fence_remote_writer() {
             "Host 2 must remain the sole head holder throughout"
         );
         cladefs_core::open_cell::release(writer2).await;
+    });
+}
+
+/// Boards 16430 & 16431:
+/// 1. Deleting an unborn cell whose directory carries a stale placement token (< unborn token)
+///    must return `ESTALE` before committing `store.deleted` or giving up `unborn` (board 16431).
+/// 2. Deleting an unborn cell with a valid placement token must durably commit
+///    `store -> store.deleted` before returning `Ok`, make `StatCell`/`PlaceCell` immediately
+///    return `ENOENT`, protect `store.deleted` against `DropCell` (`EBUSY`), end the head in the
+///    background with the directory's token, and resume tombstoned deletions on daemon restart
+///    (board 16430).
+#[cfg(not(madsim))]
+#[test]
+fn board_16430_16431_unborn_delete_checks_dir_token_and_persists_tombstone() {
+    use bucket_cell::object_bucket::ObjectBucket;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct GateHeadPutStore {
+        inner: object_store::memory::InMemory,
+        put_gate: std::sync::Mutex<
+            Option<(String, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>,
+        >,
+    }
+    impl std::fmt::Display for GateHeadPutStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GateHeadPutStore")
+        }
+    }
+    impl object_store::ObjectStore for GateHeadPutStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let key = location.to_string();
+            let gate = {
+                let mut g = self.put_gate.lock().unwrap();
+                if g.as_ref().is_some_and(|(suffix, ..)| key.ends_with(suffix)) {
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            let loc = location.clone();
+            Box::pin(async move {
+                if let Some((_, sem, notify)) = gate {
+                    notify.notify_one();
+                    sem.acquire().await.unwrap().forget();
+                }
+                self.inner.put_opts(&loc, payload, opts).await
+            })
+        }
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let store = Arc::new(GateHeadPutStore {
+        inner: object_store::memory::InMemory::new(),
+        put_gate: std::sync::Mutex::new(None),
+    });
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "board-16430").unrouted());
+    let bucket_url = format!("memory:///board-16430-{:p}", Arc::as_ptr(&bucket));
+
+    let daemon = crate::Daemon::with_host(cladefs_core::Host::new());
+    cladefs_core::host_cell::use_bucket_on(&daemon.host, &bucket_url, Arc::clone(&bucket));
+    let pool = Arc::new(
+        crate::disks::DiskPool::from_roots(
+            daemon.host.bucket_host(),
+            std::slice::from_ref(&disk_root),
+        )
+        .unwrap(),
+    );
+    let _ = daemon.disk_pool.set(Arc::clone(&pool));
+
+    control(async move {
+        let keeping_10 = local_cell::upload::Options {
+            token: 10,
+            ..cladefs_core::host_cell::keeping_on(&daemon.host).unwrap()
+        };
+
+        // 1. Board 16431: unborn cell started at token 10, closed unborn, directory rewritten to
+        //    stale token 9 -> DeleteCell must refuse with ESTALE without mutating or deleting.
+        let sem1 = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered1 = Arc::new(tokio::sync::Notify::new());
+        *store.put_gate.lock().unwrap() =
+            Some(("/head".to_owned(), Arc::clone(&sem1), Arc::clone(&entered1)));
+        let path1 = dir.path().join("unborn-stale");
+        let c1 = cladefs_core::Opening::keeping_on(Arc::clone(&daemon.host), keeping_10.clone())
+            .create_kept(&path1, 64 << 20, cladefs_core::CellOf::New(0), &bucket_url)
+            .await
+            .unwrap();
+        let id1 = c1.cell();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered1.notified()).await.unwrap();
+        c1.close().await;
+        let p1_place = path1.clone();
+        let lhost1 = daemon.host.local().clone();
+        local_cell::upload::blocking(move || {
+            local_cell::place_host_on(&lhost1, &p1_place, 9, false)
+        })
+        .unwrap();
+        let stale_res = crate::cells::delete_result(&daemon, path1.clone()).await;
+        assert_eq!(
+            stale_res.outcome.unwrap_err().errno,
+            Errno::ESTALE,
+            "board 16431: unborn DeleteCell with stale directory token 9 must return ESTALE"
+        );
+        assert!(path1.join(local_cell::DESCRIPTION).exists(), "store must remain intact");
+        assert!(!path1.join("store.deleted").exists(), "store.deleted must not be created");
+        assert!(daemon.host.local().holds_unborn(id1, Some(&bucket_url)));
+        sem1.add_permits(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            daemon.host.local().makings_settled(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bucket_cell::head::live(&*bucket, id1).await.unwrap().unwrap().token,
+            10,
+            "board 16431: refused stale unborn delete must leave token-10 head live"
+        );
+
+        // 2. Board 16430: valid unborn DeleteCell commits store -> store.deleted immediately,
+        //    makes StatCell/PlaceCell return ENOENT, blocks DropCell with EBUSY, returns Ok on
+        //    idempotent DeleteCell retry, and ends head + removes dir once making completes.
+        let sem2 = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered2 = Arc::new(tokio::sync::Notify::new());
+        *store.put_gate.lock().unwrap() =
+            Some(("/head".to_owned(), Arc::clone(&sem2), Arc::clone(&entered2)));
+        let path2 = dir.path().join("unborn-durable-del");
+        let c2 = cladefs_core::Opening::keeping_on(Arc::clone(&daemon.host), keeping_10.clone())
+            .create_kept(&path2, 64 << 20, cladefs_core::CellOf::New(0), &bucket_url)
+            .await
+            .unwrap();
+        let id2 = c2.cell();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered2.notified()).await.unwrap();
+        c2.close().await;
+        let p2_place = path2.clone();
+        let lhost2 = daemon.host.local().clone();
+        local_cell::upload::blocking(move || {
+            local_cell::place_host_on(&lhost2, &p2_place, 10, false)
+        })
+        .unwrap();
+        let del2 = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::cells::delete_result(&daemon, path2.clone()),
+        )
+        .await
+        .expect("unborn DeleteCell must return without waiting for bucket head PUT");
+        del2.outcome.unwrap();
+        assert!(!del2.local_removed, "directory must keep store.deleted until FINAL lands");
+        assert!(path2.join("store.deleted").exists(), "board 16430: store.deleted must be durable");
+        assert!(!path2.join(local_cell::DESCRIPTION).exists());
+        assert_eq!(crate::cells::stat(&daemon, path2.clone()).await.unwrap_err(), Errno::ENOENT);
+        assert_eq!(
+            crate::cells::place(&daemon, path2.clone(), 11).await.unwrap_err().errno,
+            Errno::ENOENT
+        );
+        assert_eq!(
+            crate::cells::drop_here_result(&daemon, path2.clone()).await.outcome.unwrap_err().errno,
+            Errno::EBUSY,
+            "board 16430: DropCell must not remove store.deleted while unborn delete is in flight"
+        );
+        crate::cells::delete_result(&daemon, path2.clone()).await.outcome.unwrap();
+        sem2.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), daemon.cleanup_work.done())
+            .await
+            .unwrap();
+        assert!(!path2.exists(), "tombstoned dir must be removed after FINAL lands");
+        assert!(
+            bucket_cell::head::live(&*bucket, id2).await.unwrap().is_none(),
+            "board 16430: unborn cell's head must be ended in bucket"
+        );
+
+        // 3. Board 16430 crash-recovery (review 859 findings 5020, 5021):
+        //    (a) id3: crashed DeleteCell (`delete.bucket` + `store.deleted` at token 10) -> boot
+        //        recovery ends the head and removes the dir.
+        //    (b) id4: crashed local-only DropCell (`store.deleted` WITHOUT `delete.bucket`) ->
+        //        boot recovery MUST leave the live bucket head untouched (finding 5020).
+        //    (c) id5: crashed DeleteCell originally accepted at host token 9 (`delete.bucket`
+        //        persisting token 9 on a never-placed directory), while another host took at token
+        //        10 and the daemon reboots configured at host token 11 -> boot recovery MUST
+        //        submit persisted token 9 (NOT 11!) and leave the live token-10 head intact
+        //        (finding 5021).
+        let id3 = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 500 };
+        let id4 = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 501 };
+        let id5 = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 502 };
+        let id6 = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 503 };
+        let (path3, path4, path5, path6) = {
+            let disk = &pool.disks()[0];
+            let _ =
+                local_cell::upload::blocking(|| crate::disks::DiskPool::ensure_tenant_dir(disk, 0))
+                    .unwrap();
+            (
+                crate::disks::DiskPool::cell_path(disk, id3),
+                crate::disks::DiskPool::cell_path(disk, id4),
+                crate::disks::DiskPool::cell_path(disk, id5),
+                crate::disks::DiskPool::cell_path(disk, id6),
+            )
+        };
+        let c3 = cladefs_core::Opening::keeping_on(Arc::clone(&daemon.host), keeping_10.clone())
+            .create_kept(&path3, 64 << 20, cladefs_core::CellOf::Named(id3), &bucket_url)
+            .await
+            .unwrap();
+        c3.close().await;
+        let c4 = cladefs_core::Opening::keeping_on(Arc::clone(&daemon.host), keeping_10.clone())
+            .create_kept(&path4, 64 << 20, cladefs_core::CellOf::Named(id4), &bucket_url)
+            .await
+            .unwrap();
+        c4.close().await;
+        let keeping_9 = local_cell::upload::Options { token: 9, ..keeping_10.clone() };
+        let c5 = cladefs_core::Opening::keeping_on(Arc::clone(&daemon.host), keeping_9)
+            .create_kept(&path5, 64 << 20, cladefs_core::CellOf::Named(id5), &bucket_url)
+            .await
+            .unwrap();
+        c5.close().await;
+        let c6 = cladefs_core::Opening::keeping_on(Arc::clone(&daemon.host), keeping_10.clone())
+            .create_kept(&path6, 64 << 20, cladefs_core::CellOf::Named(id6), &bucket_url)
+            .await
+            .unwrap();
+        c6.close().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            daemon.host.local().makings_settled(),
+        )
+        .await
+        .unwrap();
+        assert!(bucket_cell::head::live(&*bucket, id3).await.unwrap().is_some());
+        assert!(bucket_cell::head::live(&*bucket, id4).await.unwrap().is_some());
+        assert!(bucket_cell::head::live(&*bucket, id5).await.unwrap().is_some());
+        assert!(bucket_cell::head::live(&*bucket, id6).await.unwrap().is_some());
+        // Another host claims id5 at token 10 before our rebooted daemon replays its token-9 intent.
+        let kms = cladefs_core::bucket::kms_on(&daemon.host).unwrap();
+        let _remote_id5 =
+            bucket_cell::Writer::open_under(bucket.clone(), id5, (888, 10), &kms).await.unwrap();
+        assert_eq!(bucket_cell::head::live(&*bucket, id5).await.unwrap().unwrap().token, 10);
+
+        // Persist durable crash states:
+        // - path3: DeleteCell intent (token 10) + store.deleted
+        // - path4: DropCell only (store.deleted, NO delete.bucket)
+        // - path5: DeleteCell intent (token 9 on never-placed dir) + store.deleted
+        let url_clone = bucket_url.clone();
+        let (p3_c, p4_c, p5_c) = (path3.clone(), path4.clone(), path5.clone());
+        local_cell::upload::blocking(move || {
+            local_cell::write_delete_bucket_intent(
+                &p3_c,
+                &local_cell::DeleteBucketIntent {
+                    cell: id3,
+                    token: 10,
+                    bucket: Some(url_clone.clone()),
+                },
+            )?;
+            local_cell::commit_delete_host(&p3_c)?;
+            local_cell::commit_delete_host(&p4_c)?;
+            local_cell::write_delete_bucket_intent(
+                &p5_c,
+                &local_cell::DeleteBucketIntent { cell: id5, token: 9, bucket: Some(url_clone) },
+            )?;
+            local_cell::commit_delete_host(&p5_c)?;
+            Ok::<_, std::io::Error>(())
+        })
+        .unwrap();
+        // Simulate daemon crash/exit releasing the exclusive disk lock before rebooting.
+        drop(daemon);
+        drop(pool);
+
+        // Reboot a fresh daemon configured with a HIGHER default host token (11).
+        let restarted = crate::Daemon::with_host(cladefs_core::Host::new());
+        cladefs_core::host_cell::use_bucket_on(&restarted.host, &bucket_url, Arc::clone(&bucket));
+        restarted.host.set_token(11);
+        let restarted_pool = Arc::new(
+            local_cell::upload::blocking(|| {
+                crate::disks::DiskPool::from_roots(
+                    restarted.host.bucket_host(),
+                    std::slice::from_ref(&disk_root),
+                )
+            })
+            .unwrap(),
+        );
+        let _ = restarted.disk_pool.set(restarted_pool);
+        crate::cells::resume_tombstoned_deletions(&restarted).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), restarted.cleanup_work.done())
+            .await
+            .unwrap();
+        assert!(
+            !path3.exists(),
+            "board 16430: boot recovery must remove tombstoned DeleteCell dir"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id3).await.unwrap().is_none(),
+            "board 16430: boot recovery must end the live bucket head of DeleteCell intent"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id4).await.unwrap().is_some(),
+            "finding 5020: boot recovery must NOT turn an interrupted local DropCell into a \
+             bucket deletion"
+        );
+        assert_eq!(
+            bucket_cell::head::live(&*bucket, id5).await.unwrap().unwrap().token,
+            10,
+            "finding 5021: boot recovery must replay persisted token 9 (not new host token 11) \
+             and leave the token-10 head live"
+        );
+
+        // 4. Findings 5027 & 5028 in cladefsd: `cells::place` on the fresh restarted daemon
+        //    (empty Takings) synchronously raises id6's bucket head from 10 to 15 before returning.
+        crate::cells::place(&restarted, path6.clone(), 15).await.unwrap();
+        assert_eq!(
+            bucket_cell::head::live(&*bucket, id6).await.unwrap().unwrap().token,
+            15,
+            "finding 5027/5028: cells::place on restarted daemon must synchronously fence head"
+        );
+        assert!(
+            matches!(
+                bucket_cell::Writer::open_under(bucket.clone(), id6, (999, 14), &kms).await,
+                Err(bucket_cell::Error::Stale)
+            ),
+            "finding 5027/5028: token 14 must be refused immediately after cells::place(15)"
+        );
+
+        // 5. Finding 5024: exercise BOTH sides of the unborn tombstone rename with I/O faults:
+        //    (a) Failure BEFORE rename: restores unborn taking, leaves `store` intact without
+        //        `delete.bucket` or `store.deleted`.
+        //    (b) Failure in `sync_dir` AFTER rename: returns EIO, does NOT restore unborn taking,
+        //        leaves `store.deleted` + `delete.bucket` protected from DropCell (`EBUSY`), and
+        //        converges in the background to end the head and remove the directory.
+        let sem5 = Arc::new(tokio::sync::Semaphore::new(0));
+        let entered5 = Arc::new(tokio::sync::Notify::new());
+        *store.put_gate.lock().unwrap() =
+            Some(("/head".to_owned(), Arc::clone(&sem5), Arc::clone(&entered5)));
+        let path_io = dir.path().join("unborn-io-faults");
+        let keeping_11 = local_cell::upload::Options {
+            token: 11,
+            ..cladefs_core::host_cell::keeping_on(&restarted.host).unwrap()
+        };
+        let c_io = cladefs_core::Opening::keeping_on(Arc::clone(&restarted.host), keeping_11)
+            .create_kept(&path_io, 64 << 20, cladefs_core::CellOf::New(0), &bucket_url)
+            .await
+            .unwrap();
+        let id_io = c_io.cell();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered5.notified()).await.unwrap();
+        c_io.close().await;
+        // (a) Pre-rename failure:
+        fail::cfg("local_cell::rename_before_commit_delete", "1*return").unwrap();
+        let pre_err = crate::cells::delete_result(&restarted, path_io.clone()).await;
+        fail::remove("local_cell::rename_before_commit_delete");
+        assert_eq!(pre_err.outcome.unwrap_err().errno, Errno::EIO);
+        assert!(path_io.join(local_cell::DESCRIPTION).exists(), "store must remain intact");
+        assert!(!path_io.join("store.deleted").exists());
+        assert!(!path_io.join(local_cell::DELETE_BUCKET_INTENT).exists());
+        assert!(
+            restarted.host.local().holds_unborn(id_io, Some(&bucket_url)),
+            "finding 5024: pre-rename I/O failure must restore unborn taking"
+        );
+        // (b) Post-rename sync_dir failure (findings 5024 & 5053): while `tombstoned_sync_dir`
+        //     keeps failing, `PendingDeleteDurability` remains `Syncing` so a repeated
+        //     `DeleteCell` MUST return `EIO` (not premature `Ok`) and `DropCell` returns `EBUSY`.
+        fail::cfg("local_cell::tombstoned_sync_dir", "return").unwrap();
+        fail::cfg("local_cell::sync_dir_after_commit_delete", "1*return").unwrap();
+        let post_err = crate::cells::delete_result(&restarted, path_io.clone()).await;
+        fail::remove("local_cell::sync_dir_after_commit_delete");
+        assert_eq!(post_err.outcome.unwrap_err().errno, Errno::EIO);
+        assert!(path_io.join("store.deleted").exists());
+        assert!(path_io.join(local_cell::DELETE_BUCKET_INTENT).exists());
+        assert!(
+            !restarted.host.local().holds_unborn(id_io, Some(&bucket_url)),
+            "finding 5024: post-rename sync failure must NOT restore unborn taking"
+        );
+        assert_eq!(
+            crate::cells::delete_result(&restarted, path_io.clone())
+                .await
+                .outcome
+                .unwrap_err()
+                .errno,
+            Errno::EIO,
+            "finding 5053: repeated DeleteCell must return EIO while tombstone sync is pending"
+        );
+        assert_eq!(
+            crate::cells::drop_here_result(&restarted, path_io.clone())
+                .await
+                .outcome
+                .unwrap_err()
+                .errno,
+            Errno::EBUSY,
+            "finding 5024: DropCell must be blocked while post-rename sync recovery runs"
+        );
+        fail::remove("local_cell::tombstoned_sync_dir");
+        sem5.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), restarted.cleanup_work.done())
+            .await
+            .unwrap();
+        assert!(!path_io.exists(), "finding 5024: background worker must finish local cleanup");
+        assert!(
+            bucket_cell::head::live(&*bucket, id_io).await.unwrap().is_none(),
+            "finding 5024: background worker must end the bucket head after post-rename sync EIO"
+        );
+
+        // 6. Review 862 findings 5052, 5054, and 5058 on boot recovery:
+        //    (a) Finding 5052: stray `delete.bucket` beside live `store` (uncommitted pre-rename
+        //        crash) is durably removed on boot so a subsequent `DropCell` cannot activate it,
+        //        leaving the cell's bucket head live.
+        //    (b) Finding 5054: mismatched `delete.bucket` (naming live `id_a`) beside
+        //        `store.deleted` (naming `id_b`) MUST NOT end `id_a` in the bucket or loop.
+        //    (c) Finding 5058: State-4 post-FINAL directory (`delete.bucket` WITHOUT `store` or
+        //        `store.deleted`) is cleaned up on boot without touching the bucket.
+        let id_stray = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 600 };
+        let id_mismatch_target = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 601 };
+        let id_mismatch_dir = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 602 };
+        let id_state4 = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 603 };
+        let (path_stray, path_mismatch_target, path_mismatch_dir, path_state4) = {
+            let disk = &restarted.disk_pool().unwrap().disks()[0];
+            (
+                crate::disks::DiskPool::cell_path(disk, id_stray),
+                crate::disks::DiskPool::cell_path(disk, id_mismatch_target),
+                crate::disks::DiskPool::cell_path(disk, id_mismatch_dir),
+                crate::disks::DiskPool::cell_path(disk, id_state4),
+            )
+        };
+        let keeping_12 = local_cell::upload::Options {
+            token: 12,
+            ..cladefs_core::host_cell::keeping_on(&restarted.host).unwrap()
+        };
+        for (p, cid) in [
+            (&path_stray, id_stray),
+            (&path_mismatch_target, id_mismatch_target),
+            (&path_mismatch_dir, id_mismatch_dir),
+            (&path_state4, id_state4),
+        ] {
+            let c =
+                cladefs_core::Opening::keeping_on(Arc::clone(&restarted.host), keeping_12.clone())
+                    .create_kept(p, 64 << 20, cladefs_core::CellOf::Named(cid), &bucket_url)
+                    .await
+                    .unwrap();
+            c.close().await;
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            restarted.host.local().makings_settled(),
+        )
+        .await
+        .unwrap();
+        let (ps_c, pmd_c, ps4_c, url_c) = (
+            path_stray.clone(),
+            path_mismatch_dir.clone(),
+            path_state4.clone(),
+            bucket_url.clone(),
+        );
+        local_cell::upload::blocking(move || {
+            // (a) Stray `delete.bucket` beside live `store`:
+            local_cell::write_delete_bucket_intent(
+                &ps_c,
+                &local_cell::DeleteBucketIntent {
+                    cell: id_stray,
+                    token: 12,
+                    bucket: Some(url_c.clone()),
+                },
+            )?;
+            // (b) Mismatched `delete.bucket` naming `id_mismatch_target` beside `store.deleted`
+            //     of `id_mismatch_dir`:
+            local_cell::commit_delete_host(&pmd_c)?;
+            local_cell::write_delete_bucket_intent(
+                &pmd_c,
+                &local_cell::DeleteBucketIntent {
+                    cell: id_mismatch_target,
+                    token: 12,
+                    bucket: Some(url_c.clone()),
+                },
+            )?;
+            // (c) State 4: `store.deleted` already unlinked, only `delete.bucket` remains:
+            host_fs::remove_file(ps4_c.join(local_cell::DESCRIPTION))?;
+            local_cell::write_delete_bucket_intent(
+                &ps4_c,
+                &local_cell::DeleteBucketIntent { cell: id_state4, token: 12, bucket: Some(url_c) },
+            )?;
+            Ok::<_, std::io::Error>(())
+        })
+        .unwrap();
+        let _ = path_mismatch_target;
+        crate::cells::resume_tombstoned_deletions(&restarted).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), restarted.cleanup_work.done())
+            .await
+            .unwrap();
+        assert!(
+            !path_stray.join(local_cell::DELETE_BUCKET_INTENT).exists(),
+            "finding 5052: boot scan must durably unlink stray delete.bucket beside live store"
+        );
+        assert!(
+            path_stray.join(local_cell::DESCRIPTION).exists(),
+            "finding 5052: live store must remain intact"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id_stray).await.unwrap().is_some(),
+            "finding 5052: live cell with stray delete.bucket must stay live in bucket"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id_mismatch_target).await.unwrap().is_some(),
+            "finding 5054: mismatched delete.bucket must NOT end the named cell in the bucket"
+        );
+        assert!(
+            !path_state4.exists(),
+            "finding 5058: State-4 directory with only delete.bucket must be cleaned up on boot"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id_state4).await.unwrap().is_some(),
+            "finding 5058: State-4 cleanup must NOT touch the bucket"
+        );
+
+        // 7. Review 866 findings 5093, 5094, and 5095:
+        //    (a) Finding 5093: token mismatch (`store.deleted` placed at 9 vs `delete.bucket`
+        //        claiming 19) MUST NOT end a live token-10 head on boot.
+        //    (b) Finding 5094: local-only `OpenCell::delete_on(..., None)` MUST refuse `EBUSY` on
+        //        a tombstoned directory carrying a valid `delete.bucket` intent (never discarding
+        //        the pair while the bucket head is live).
+        //    (c) Finding 5095: a stale `pending_unborn_deletes` entry carrying an old inode MUST
+        //        NOT fast-acknowledge `DeleteCell` on a replacement directory at the same path.
+        let id_tok_mismatch = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 610 };
+        let id_local_guard = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 611 };
+        let id_replace = bucket_cell::layout::CellId { tenant: 0, id: id2.id + 612 };
+        let (path_tok_mismatch, path_local_guard, path_replace) = {
+            let disk = &restarted.disk_pool().unwrap().disks()[0];
+            (
+                crate::disks::DiskPool::cell_path(disk, id_tok_mismatch),
+                crate::disks::DiskPool::cell_path(disk, id_local_guard),
+                crate::disks::DiskPool::cell_path(disk, id_replace),
+            )
+        };
+        for (p, cid) in [
+            (&path_tok_mismatch, id_tok_mismatch),
+            (&path_local_guard, id_local_guard),
+            (&path_replace, id_replace),
+        ] {
+            let c =
+                cladefs_core::Opening::keeping_on(Arc::clone(&restarted.host), keeping_12.clone())
+                    .create_kept(p, 64 << 20, cladefs_core::CellOf::Named(cid), &bucket_url)
+                    .await
+                    .unwrap();
+            c.close().await;
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            restarted.host.local().makings_settled(),
+        )
+        .await
+        .unwrap();
+        let p_tm = path_tok_mismatch.clone();
+        let p_lg = path_local_guard.clone();
+        let p_rep = path_replace.clone();
+        let lhost_r = restarted.host.local().clone();
+        let url_r = bucket_url.clone();
+        local_cell::upload::blocking(move || {
+            // (a) Place at token 9, tombstone, then corrupt delete.bucket to token 19:
+            local_cell::place_host_on(&lhost_r, &p_tm, 9, false)?;
+            local_cell::commit_delete_host(&p_tm)?;
+            local_cell::write_delete_bucket_intent(
+                &p_tm,
+                &local_cell::DeleteBucketIntent {
+                    cell: id_tok_mismatch,
+                    token: 19,
+                    bucket: Some(url_r.clone()),
+                },
+            )?;
+            // (b) Valid tombstone + intent at token 12:
+            local_cell::place_host_on(&lhost_r, &p_lg, 12, false)?;
+            local_cell::write_delete_bucket_intent(
+                &p_lg,
+                &local_cell::DeleteBucketIntent {
+                    cell: id_local_guard,
+                    token: 12,
+                    bucket: Some(url_r),
+                },
+            )?;
+            local_cell::commit_delete_host(&p_lg)?;
+            // (c) Place replacement directory at token 12 so DeleteCell matches its head token:
+            local_cell::place_host_on(&lhost_r, &p_rep, 12, false)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .unwrap();
+        // (b) Direct local-only OpenCell::delete_on(..., None) must refuse with EBUSY:
+        let local_only_err =
+            cladefs_core::OpenCell::delete_on(&restarted.host, &path_local_guard, None)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            local_only_err.errno(),
+            Some(Errno::EBUSY),
+            "finding 5094: local-only OpenCell::delete_on must refuse to discard delete.bucket"
+        );
+        assert!(path_local_guard.join(local_cell::DELETE_BUCKET_INTENT).exists());
+        assert!(bucket_cell::head::live(&*bucket, id_local_guard).await.unwrap().is_some());
+        // Finding 5091: boot scan must fsync the locked tombstone directory before marking it
+        // durable or resuming remote deletion, propagating sync failure.
+        fail::cfg("local_cell::tombstoned_sync_dir", "1*return").unwrap();
+        assert!(
+            crate::cells::resume_tombstoned_deletions(&restarted).await.is_err(),
+            "finding 5091: boot scan must fail when TombstonedDir::sync_dir fails"
+        );
+        fail::remove("local_cell::tombstoned_sync_dir");
+        assert!(
+            restarted.pending_unborn_deletes.lock().unwrap().is_empty(),
+            "finding 5091: failed boot sync must not register tombstone as durable"
+        );
+        // (a) Boot recovery must ignore the token-mismatched pair and still finish id_local_guard:
+        crate::cells::resume_tombstoned_deletions(&restarted).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), restarted.cleanup_work.done())
+            .await
+            .unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, id_tok_mismatch).await.unwrap().is_some(),
+            "finding 5093: boot recovery must reject delete.bucket whose token disagrees with \
+             store.deleted"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id_local_guard).await.unwrap().is_none(),
+            "finding 5094: boot recovery still completes valid tombstoned intent"
+        );
+        // (c) Findings 5095, 5100, and 5101:
+        //     - Finding 5100: `place_host_local_on` uses `LockedLiveDir` (`flock` + `Host::dirs`),
+        //       so while a live lock is held it refuses (`WouldBlock`), and on a tombstoned dir it
+        //       refuses (`NotFound`) without recreating `store`.
+        //     - Findings 5095 & 5101: even if a stale `pending_unborn_deletes` entry carries the
+        //       EXACT same `(dev, ino)` as a live replacement directory at `path_replace`
+        //       (worst-case OS inode reuse), `DeleteCell` MUST NOT fast-ack and must delete the
+        //       replacement directory and its bucket head.
+        let p_lock_check = path_replace.clone();
+        let lhost_lock = restarted.host.local().clone();
+        let replace_inode = local_cell::upload::blocking(move || {
+            let live_lock = local_cell::LockedLiveDir::lock_on(&lhost_lock, &p_lock_check)
+                .unwrap()
+                .expect("path_replace is live");
+            let inode = live_lock.dir_id();
+            assert!(
+                local_cell::place_host_local_on(&lhost_lock, &p_lock_check, 13, false).is_err(),
+                "finding 5100: place_host_local_on must refuse when LockedLiveDir is held"
+            );
+            drop(live_lock);
+            Ok::<_, anyhow::Error>(inode)
+        })
+        .unwrap();
+        let p_tomb_place = path_tok_mismatch.clone();
+        let lhost_tp = restarted.host.local().clone();
+        local_cell::upload::blocking(move || {
+            assert!(
+                local_cell::place_host_local_on(&lhost_tp, &p_tomb_place, 13, false).is_err(),
+                "finding 5100: place_host_local_on must refuse tombstoned dir lacking store"
+            );
+            assert!(
+                !p_tomb_place.join(local_cell::DESCRIPTION).exists(),
+                "finding 5100: refused placement must never recreate store beside store.deleted"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .unwrap();
+        let replace_key = crate::cells::cell_dir_key(&path_replace);
+        restarted.pending_unborn_deletes.lock().unwrap().insert(
+            replace_key.clone(),
+            crate::cells::PendingUnbornDelete {
+                orig_inode: replace_inode,
+                durability: crate::cells::PendingDeleteDurability::Durable,
+            },
+        );
+        let del_rep = crate::cells::delete_result(&restarted, path_replace.clone()).await;
+        del_rep.outcome.unwrap();
+        assert!(
+            del_rep.local_removed && !path_replace.exists(),
+            "findings 5095/5101: DeleteCell must actually delete live replacement directory even \
+             if stale pending entry carries the same (dev, ino)"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id_replace).await.unwrap().is_none(),
+            "findings 5095/5101: DeleteCell must end replacement cell's bucket head"
+        );
+        restarted.pending_unborn_deletes.lock().unwrap().remove(&replace_key);
     });
 }

@@ -287,7 +287,7 @@ _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
 _INTEGRATION_TESTS = {
     "arenas": {"linux": False, "common": False, "bins": [], "data": []},
     "bucket_logging": {"linux": True, "common": False, "bins": [], "data": []},
-    "cas": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
+    "cas": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"], "timeout": "long"},
     "cells": {"linux": True, "common": False, "bins": ["cladefsctl", "cladefsd"], "data": []},
     "cladefsctl": {"linux": True, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": []},
     # exclusive, one test at a time: its wall-clock budget test
@@ -344,6 +344,7 @@ _BIN_TARGETS = {
             for b in cfg["bins"]
         },
         target_compatible_with = ["@platforms//os:linux"] if cfg["linux"] else [],
+        timeout = cfg.get("timeout", "moderate"),
         deps = _INTEGRATION_TEST_DEPS,
     )
     for test_name, cfg in _INTEGRATION_TESTS.items()

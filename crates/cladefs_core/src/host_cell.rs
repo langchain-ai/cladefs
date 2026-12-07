@@ -804,6 +804,13 @@ impl Opened {
         self.local.made()
     }
 
+    /// cladefs: places this already-open cell at `token` through its held directory lock
+    /// (review 869 finding 5100).
+    pub fn place(&self, host: &crate::Host, token: u64) -> anyhow::Result<()> {
+        local_cell::place_open_cell(host.local(), &self.local, token, false)?;
+        Ok(())
+    }
+
     /// cladefs: closes it, its uploader stopped (`Uploader::close`), and returns once nothing of it
     /// holds the cell open, which may be opened again at once (TASK-685.3).
     pub async fn close(self) {
@@ -853,7 +860,14 @@ pub async fn bucket_at_loaded_on(
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
         {
-            Ok(None)
+            // When `store` was already renamed to `store.deleted` (board 16430 / interrupted
+            // deletion), fall back to the bucket URL recorded in `store.deleted` so deletion
+            // resume resolves the cell's bucket even without a default daemon bucket.
+            match local_cell::host_deleted_bucket_cell(&path) {
+                Ok(Some((_, _, _, url))) => Ok(url),
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            }
         }
         Err(err) => Err(err),
     })?;
@@ -2557,12 +2571,36 @@ async fn delete_tombstoned_on(
             Err(Errno::EBUSY.into())
         }
         local_cell::DeletedKind::Bucket { cell, token: placed, version, bucket: bucket_url } => {
+            // Read and validate any `delete.bucket` intent directly through the locked
+            // `TombstonedDir` descriptor so local-only removal cannot erase an uncompleted bucket
+            // deletion intent and bucket deletion honors its persisted target bucket & token
+            // (review 866 findings 5093, 5094).
+            let intent = upload::blocking(|| tombstoned.delete_bucket_intent())
+                .map_err(map_tombstone_err)?;
+            if let Some(ref intent) = intent {
+                let valid = version.is_none()
+                    && intent.cell == cell
+                    && placed.is_none_or(|t| intent.token == t)
+                    && bucket_url.as_deref().is_none_or(|b| intent.bucket.as_deref() == Some(b));
+                if !valid {
+                    return Err(Error::new(anyhow::Error::new(Errno::EIO).context(format!(
+                        "mismatched delete.bucket intent in {} for tombstoned cell {cell}",
+                        path.display()
+                    ))));
+                }
+                if matches!(target, DeleteTarget::LocalOnly) {
+                    return Err(Errno::EBUSY.into());
+                }
+            }
             if let DeleteTarget::Bucket(fallback_bucket) = target
                 && version.is_none()
             {
-                let opened_bucket = match bucket_url {
+                let effective_url = bucket_url
+                    .as_deref()
+                    .or_else(|| intent.as_ref().and_then(|i| i.bucket.as_deref()));
+                let opened_bucket = match effective_url {
                     Some(url) => Some(
-                        bucket_loaded_on(host_ctx, &url)
+                        bucket_loaded_on(host_ctx, url)
                             .await
                             .with_context(|| format!("opening bucket {url}"))
                             .map_err(Error::new)?,
@@ -2575,7 +2613,10 @@ async fn delete_tombstoned_on(
                         path.display()
                     ))));
                 };
-                let token = placed.map_or_else(token, Ok).map_err(Error::from)?;
+                let token = placed
+                    .or_else(|| intent.as_ref().map(|i| i.token))
+                    .map_or_else(token, Ok)
+                    .map_err(Error::from)?;
                 local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
                     |failure| match crate::bucket::errno(&failure) {
                         Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
@@ -2616,6 +2657,14 @@ async fn delete_tombstoned_on(
             })
         }
     }
+}
+
+/// Clears path-local version bookkeeping and owned cache entries after removing a tombstoned cell
+/// directory directly through `local_cell::TombstonedDir` (board 16430, review 859 finding 5025).
+pub fn forget_removed_cell_on(host: &crate::Host, path: &Path, cell: CellId) {
+    host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+    // Best-effort cache eviction after directory removal; cache cleanup errors are non-fatal.
+    let _ = host.cache().evict_owned_cell(cell, None);
 }
 
 fn map_delete_host_err(err: anyhow::Error) -> Error {

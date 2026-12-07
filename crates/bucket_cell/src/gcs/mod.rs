@@ -353,9 +353,18 @@ impl Gcs {
     }
 
     async fn delete_one(&self, path: Path) -> object_store::Result<Path> {
+        self.delete_one_with_gen(path, None).await
+    }
+
+    async fn delete_one_with_gen(
+        &self,
+        path: Path,
+        if_generation_match: Option<i64>,
+    ) -> object_store::Result<Path> {
         let request = v2::DeleteObjectRequest {
             bucket: self.inner.bucket.clone(),
             object: path.as_ref().to_owned(),
+            if_generation_match,
             ..Default::default()
         };
         let request = self.request(request, false).await?;
@@ -416,6 +425,23 @@ impl Gcs {
             }
         })
         .boxed()
+    }
+    /// Streams `size` bytes from `file` to `path` with atomic create-if-absent (`Mode::Create`)
+    /// and pre-finalize `expected_sha256` verification (board 15908, review 861 #5034/#5035/#5037).
+    pub(crate) async fn put_file_create(
+        &self,
+        path: &Path,
+        file: Arc<host_fs::File>,
+        size: u64,
+        expected_sha256: [u8; 32],
+    ) -> object_store::Result<PutResult> {
+        let object = write::put_file_create(self, path, file, size, expected_sha256).await?;
+        let generation = Some(object.generation.to_string());
+        Ok(PutResult {
+            e_tag: generation.clone(),
+            version: generation,
+            extensions: Default::default(),
+        })
     }
 }
 

@@ -151,9 +151,9 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     let cell = healed.cell;
     // Fence and stop any non-owner hosts (`nodes[1..]`) before the final sweeps when checking zero
-    // leftover garbage: earlier rounds that finished on fast WAL or timed out without killing their
-    // host can leave stale old-epoch cold uploaders sleeping on their upload interval, and a
-    // delayed `restart_on_panic_matching` timer could otherwise reboot a non-owner mid-sweep,
+    // leftover garbage: earlier rounds that timed out without killing their host can leave stale
+    // old-epoch cold uploaders sleeping on their upload interval, and a delayed
+    // `restart_on_panic_matching` timer could otherwise reboot a non-owner mid-sweep,
     // writing an unreferenced segment right before `uncollected` checks (board 16324, review 696
     // #4333).
     if !(healed.profile.zombies || healed.profile.stale) {

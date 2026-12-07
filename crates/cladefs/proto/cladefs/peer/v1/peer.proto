@@ -56,10 +56,11 @@ service Peer {
   // (ABORTED); one it takes it gives up for a newer (supersedes), unless that one goes to another
   // path (FAILED_PRECONDITION). UNAVAILABLE if its bucket calls timed out, what it noted undone.
   rpc MigratePrepare(MigratePrepareRequest) returns (MigratePrepareResponse);
-  // A piece of a file of the cell being migrated, or its holes: 4 MiB of it, and 12 MiB of holes,
-  // at most. What it adds to the disk admitted by the disk governor first (RESOURCE_EXHAUSTED if
-  // there is no room, board 8451), its length, holes and all, among it.
-  rpc MigrateFile(MigrateFileRequest) returns (MigrateFileResponse);
+  // Streams a file (or directory) of the cell being migrated as chunks of up to 1 MiB and hole
+  // batches on a single client stream (hotbed question 710). What each chunk adds to the disk is
+  // admitted by the disk governor first (RESOURCE_EXHAUSTED if there is no room, board 8451), its
+  // length, holes and all, among it.
+  rpc MigrateFile(stream MigrateFileRequest) returns (MigrateFileResponse);
   // Takes the migrated cell over, if this host holds every file named whole (openAtNamed), and the
   // cell they make opens as the cell prepared, of this build's format, its origin and bucket the
   // prepare's (board 8455): its cell put at its path, durably, and the migration remembered as accepted (remembersAccepted)
@@ -86,9 +87,11 @@ service Peer {
   // host keeping no blobs (no `[cas]`). Digests are 32 bytes each (INVALID_ARGUMENT otherwise), 4096
   // of them at most a call.
   //
-  // The blobs of those named this host holds, on its disk or in its memory, their bytes, checked
-  // against their digests: 48 MiB of them at most, the asker asking again for the rest.
-  rpc CasRead(CasReadRequest) returns (CasReadResponse);
+  // Streams the blobs of those named this host holds, on its disk or in its memory, in chunks of
+  // at most 1 MiB (board 15908, hotbed question 710), checked against their digests. Multi-digest
+  // calls stop once MOST_BYTES of blobs have been streamed; single-digest calls stream blobs of
+  // arbitrary size (up to MAX_BLOB) and honor optional byte range (`offset`, `limit`).
+  rpc CasRead(CasReadRequest) returns (stream CasReadChunk);
   // What this host knows, as their owner, of where each blob named is: the peers that hold it, where
   // in the bucket it is, and its bytes, if small. None for one it knows nothing of.
   rpc CasLocate(CasLocateRequest) returns (CasLocateResponse);
@@ -166,6 +169,9 @@ message MigratePrepareRequest {
   // The source host's peer site (`[peers].site`): live migration is strictly intra-site, refused
   // (FAILED_PRECONDITION) if different from this host's. Empty for the default unscoped site.
   string site = 14;
+  // Set true by sources using client-streaming `MigrateFile` (hotbed question 710, review 868
+  // #5097): targets refuse `false` (older unary-MigrateFile sources) with FAILED_PRECONDITION.
+  bool streaming_migrate_file = 15;
 }
 
 // A migration prepared.
@@ -178,6 +184,10 @@ message MigratePrepareResponse {
   // This target host's peer site (`[peers].site`), echoed so a site-scoped source can verify the
   // target enforced intra-site admission even during rolling upgrades against older daemons.
   string site = 3;
+  // Set true by targets serving client-streaming `MigrateFile` (hotbed question 710, review 868
+  // #5097): sources abort before sending any files if `false` (older unary-MigrateFile target
+  // that would silently drop chunks after the first frame).
+  bool streaming_migrate_file = 4;
 }
 
 // A range of a file.
@@ -335,20 +345,25 @@ message CasReadRequest {
   CasAsker asker = 1;
   // The SHA-256 of each.
   repeated bytes digests = 2;
+  // Optional byte offset for ranged single-blob reads (requires `digests.len() == 1`).
+  uint64 offset = 3;
+  // Optional byte limit for ranged single-blob reads (0 = to end of blob; requires
+  // `digests.len() == 1`).
+  uint64 limit = 4;
 }
 
-// A blob's bytes.
-message CasBlob {
-  // Its SHA-256.
+// One streamed chunk of a blob read from a peer (at most 1 MiB per message).
+message CasReadChunk {
+  // Its SHA-256 (32 bytes).
   bytes digest = 1;
-  // Its bytes.
-  bytes data = 2;
-}
-
-// The blobs asked that the peer holds.
-message CasReadResponse {
-  // Each it holds, of those asked, as many as fit.
-  repeated CasBlob blobs = 1;
+  // Total uncompressed length of the blob in bytes.
+  uint64 total_size = 2;
+  // Byte offset within the blob where `data` starts.
+  uint64 offset = 3;
+  // Chunk bytes (at most 1 MiB; empty for a 0-byte blob).
+  bytes data = 4;
+  // True on the final chunk of this blob (or of the requested range).
+  bool eof = 5;
 }
 
 // What a blob's owner knows of where it is, or what a host tells it.

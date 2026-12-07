@@ -253,6 +253,21 @@ pub fn forking_passes() -> u64 {
     FORKING_PASSES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// The process's count, as [`FORKING_PASSES`] is.
+static EXTENTS_BEFORE_SEGMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// cladefs: the objects of extents stored on their own that this process's collectors listed,
+/// holding their cells' leases, before the segment their keys say names them
+/// ([`layout::Kind::Extent`]) was uploaded: its head may yet name them, of its epoch and past its
+/// end ([`Ended::ahead`]), and their segment is not listed, which, with rule `collector_epochs`,
+/// no pass deletes while it is so (hotbed reviews 874, 875: not a freed extent's, its segment
+/// beside it, nor one a checkpoint kept past its segment, which the head names). What tells a
+/// simulation its passes met extents racing their segments (board 16603, the madsim world's
+/// `takeovers_racing_collection_needs_a_pass_over_an_extent_before_its_segment`).
+pub fn extents_before_segments_passed() -> u64 {
+    EXTENTS_BEFORE_SEGMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// cladefs: one pass of the collector over `cell`, as `holder`, which must differ from every other
 /// pass's over the cell: of a collector of its own, which remembers nothing of it; tests', as
 /// [`collect`] is.
@@ -863,6 +878,8 @@ impl Collector {
         if !self.renew(bucket, cell, taken).await? {
             return Ok((report, None));
         }
+        let before = pass.extents_before_segments();
+        EXTENTS_BEFORE_SEGMENTS.fetch_add(before, std::sync::atomic::Ordering::Relaxed);
         let doomed = pass.fates(bucket, &self.shredded)?;
         let retired_ephemeral =
             self.retired_ephemeral(bucket, cell, &pass.objects, prechecked.as_ref()).await?;
@@ -2096,6 +2113,25 @@ impl Pass {
             _ => return false,
         };
         self.cells.get(&cell).into_iter().flatten().any(|ended| ended.ahead(kind))
+    }
+
+    /// cladefs: how many objects of extents stored on their own it listed before the segment
+    /// their keys say names them was uploaded ([`extents_before_segments_passed`]).
+    fn extents_before_segments(&self) -> u64 {
+        let kinds = || self.objects.keys().map(|key| layout::kind(key));
+        let segments: rustc_hash::FxHashSet<(CellId, u64, u64)> = kinds()
+            .filter_map(|kind| match kind {
+                Kind::Segment { cell, segment, epoch } => Some((cell, epoch, segment)),
+                _ => None,
+            })
+            .collect();
+        let before = kinds().filter(|&kind| match kind {
+            Kind::Extent { cell, epoch, segment, .. } => {
+                self.ahead(kind) && !segments.contains(&(cell, epoch, segment))
+            }
+            _ => false,
+        });
+        u64::try_from(before.count()).unwrap()
     }
 
     /// What goes: everything listed that the live cells and the origins kept do not need, in

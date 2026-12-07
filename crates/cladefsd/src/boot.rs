@@ -208,6 +208,10 @@ pub(super) async fn boot_embedded(
         task.finish().await?;
     }
 
+    // Resume any bucket-backed cell deletions whose durable `delete.bucket` + `store.deleted`
+    // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
+    crate::cells::resume_tombstoned_deletions(daemon).await?;
+
     if let Some(control) = &config.daemon.control_socket {
         let tenants = match &config.daemon.tenants_dir {
             Some(dir) => dir.clone(),

@@ -42,9 +42,17 @@ pub(crate) const SHA_LEN: usize = 32;
 /// A blob's name: its SHA-256.
 pub(crate) type Sha = [u8; SHA_LEN];
 
-/// The largest blob kept: what one call carries, under the control API's and peers' 64 MiB
-/// messages with room for the rest.
-pub(crate) const MAX_BLOB: u64 = 48 << 20;
+/// Maximum blob/batch size carried in a single unary `BatchPutBlobs` / `BatchGetBlobs` call or
+/// multi-digest `CasRead` response, under the 64 MiB gRPC message cap with room for metadata.
+pub(crate) const MAX_UNARY_BLOB: u64 = 48 << 20;
+
+/// Maximum streamed chunk payload size on `PutBlob`, `GetBlob`, and `CasRead` (1 MiB, matching
+/// `bucket_cell::direct`'s thread-local bounce buffer; board 15908, hotbed question 710).
+pub(crate) const STREAM_CHUNK: usize = 1 << 20;
+
+/// The largest blob kept (4 GiB, streamed via `PutBlob`/`GetBlob`/`CasRead` without ever holding
+/// the blob whole in memory; board 15908).
+pub(crate) const MAX_BLOB: u64 = 4 << 30;
 
 /// A record's header's bytes.
 pub(crate) const HEADER: u64 = 64;
@@ -79,9 +87,9 @@ pub(crate) const MAX_ENTRIES: u64 = 1 << 20;
 pub(crate) const MAX_MANIFEST_PACKS: u64 = 1 << 12;
 pub(crate) const MAX_MANIFEST_ENTRIES: u64 = 1 << 20;
 
-/// The largest pack: its records' end bounds the entries of a table a manifest or an action's
-/// wrapper lists, whose pack's size they don't say.
-pub(crate) const MAX_PACK: u64 = 1 << 30;
+/// The largest pack: room for one [`MAX_BLOB`] standalone record plus its header, table entry,
+/// and trailer (board 15908).
+pub(crate) const MAX_PACK: u64 = MAX_BLOB + HEADER + ENTRY + TRAILER;
 
 /// The longest key a manifest or an action's wrapper names.
 pub(crate) const MAX_KEY: usize = 512;
@@ -196,13 +204,13 @@ pub(crate) struct Stored {
 
 impl Stored {
     /// Whether `len` stored bytes may be of a blob of `raw_len` so encoded, as this module writes:
-    /// raw, alike; compressed, fewer (a blob that doesn't compress is stored raw).
+    /// raw, alike (up to `MAX_BLOB`); compressed, strictly smaller and bounded by `MAX_UNARY_BLOB`
+    /// so `zstd::bulk::decompress` never allocates past 48 MiB (review 861 #5043).
     fn plausible(len: u64, raw_len: u64, encoding: Encoding) -> bool {
-        raw_len <= MAX_BLOB
-            && match encoding {
-                Encoding::Raw => len == raw_len,
-                Encoding::Zstd => len < raw_len,
-            }
+        match encoding {
+            Encoding::Raw => raw_len <= MAX_BLOB && len == raw_len,
+            Encoding::Zstd => raw_len <= MAX_UNARY_BLOB && len < raw_len,
+        }
     }
 
     /// The place a peer says a blob of `raw_len` bytes is stored at, `len` bytes at `offset` of a
@@ -239,6 +247,9 @@ impl Stored {
         let raw = match self.encoding {
             Encoding::Raw => stored.to_vec(),
             Encoding::Zstd => {
+                if self.raw_len > MAX_UNARY_BLOB {
+                    return Err(corrupt("blob", "compressed blob exceeds MAX_UNARY_BLOB"));
+                }
                 let most =
                     usize::try_from(self.raw_len).map_err(|_| corrupt("blob", "too long"))?;
                 zstd::bulk::decompress(stored, most)
@@ -288,18 +299,39 @@ impl Record {
         Self { sha, raw_len: raw.len() as u64, encoding, stored }
     }
 
+    /// Encodes a 64-byte record header for a record whose stored bytes are already known/hashed
+    /// (used both by [`Record::encode`] and streaming standalone packs in [`super::store`]).
+    pub(crate) fn encode_header(
+        sha: Sha,
+        raw_len: u64,
+        stored_len: u64,
+        encoding: Encoding,
+        stored_crc: u32,
+    ) -> [u8; HEADER as usize] {
+        let mut out = Vec::with_capacity(HEADER as usize);
+        out.extend_from_slice(&RECORD_MAGIC);
+        out.push(encoding.code());
+        out.extend_from_slice(&[0; 3]);
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&stored_len.to_le_bytes());
+        out.extend_from_slice(&sha);
+        out.extend_from_slice(&stored_crc.to_le_bytes());
+        let header_crc = crc(&out);
+        out.extend_from_slice(&header_crc.to_le_bytes());
+        out.try_into().expect("header length is exactly HEADER bytes")
+    }
+
     /// Its bytes in a pack: its header, then its stored bytes.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.stored.len().saturating_add(HEADER as usize));
-        out.extend_from_slice(&RECORD_MAGIC);
-        out.push(self.encoding.code());
-        out.extend_from_slice(&[0; 3]);
-        out.extend_from_slice(&self.raw_len.to_le_bytes());
-        out.extend_from_slice(&(self.stored.len() as u64).to_le_bytes());
-        out.extend_from_slice(&self.sha);
-        out.extend_from_slice(&crc(&self.stored).to_le_bytes());
-        let header_crc = crc(&out);
-        out.extend_from_slice(&header_crc.to_le_bytes());
+        let header = Self::encode_header(
+            self.sha,
+            self.raw_len,
+            self.stored.len() as u64,
+            self.encoding,
+            crc(&self.stored),
+        );
+        out.extend_from_slice(&header);
         out.extend_from_slice(&self.stored);
         out
     }
@@ -358,9 +390,35 @@ pub(crate) fn scan_with<E>(
         else {
             break;
         };
-        let Ok(len) = usize::try_from(header.len) else { break };
-        let stored = read(header_end, len)?;
-        if stored.len() != len || crc(&stored) != header.crc {
+        // Stream-verify the record's stored bytes in bounded `STREAM_CHUNK` slices so startup
+        // crash recovery of multi-GiB standalone packs never buffers a full record in memory
+        // (board 15908).
+        let mut crc_hasher = extent_frame::Crc::new();
+        let mut pos = 0u64;
+        let mut complete = true;
+        while pos < header.len {
+            let Some(remaining) = header.len.checked_sub(pos) else {
+                complete = false;
+                break;
+            };
+            let take = usize::try_from(remaining.min(STREAM_CHUNK as u64)).unwrap_or(STREAM_CHUNK);
+            let Some(read_at) = header_end.checked_add(pos) else {
+                complete = false;
+                break;
+            };
+            let chunk = read(read_at, take)?;
+            if chunk.len() != take {
+                complete = false;
+                break;
+            }
+            crc_hasher.update(&chunk);
+            let Some(next) = pos.checked_add(take as u64) else {
+                complete = false;
+                break;
+            };
+            pos = next;
+        }
+        if !complete || crc_hasher.finish() != header.crc {
             break;
         }
         let stored = Stored {

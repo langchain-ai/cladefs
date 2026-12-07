@@ -761,7 +761,7 @@ impl OpenCell {
         let retire_token = token.unwrap_or(opened.token);
         let placed = local_cell::upload::blocking(|| {
             if let Some(token) = token {
-                Self::place_on(host, path, token)?;
+                opened.place(host, token).map_err(Error::new)?;
             }
             if mark_made || !opened.owned_bucket_child {
                 opened.made().map_err(Error::new)?;
@@ -789,6 +789,37 @@ impl OpenCell {
     /// is `token`.
     pub fn place_on(host: &crate::Host, path: impl AsRef<Path>, token: u64) -> Result<(), Error> {
         local_cell::place_host_on(host.local(), path.as_ref(), token, false).map_err(Error::new)
+    }
+
+    /// cladefs: places the cell directory at `path` on `host` at `token` and synchronously ensures
+    /// the bucket head carries at least `token` before returning (doc-33, boards 16432, 16433,
+    /// review 859 findings 5027, 5028).
+    pub async fn place_bucket_on(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        token: u64,
+        bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
+    ) -> Result<(), Error> {
+        let path = path.as_ref();
+        let meta = local_cell::upload::blocking(|| {
+            local_cell::place_host_local_on(host.local(), path, token, false)
+        })
+        .map_err(Error::new)?;
+        if meta.version.is_none() {
+            local_cell::upload::place_cell_on(
+                host.local(),
+                bucket,
+                meta.cell,
+                meta.bucket.as_deref(),
+                token,
+            )
+            .await
+            .map_err(|failure| match crate::bucket::errno(&failure) {
+                Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
+                None => Error::from(failure),
+            })?;
+        }
+        Ok(())
     }
 
     /// cladefs: places the cell directory at `path` at the placement

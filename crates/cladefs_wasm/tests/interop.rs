@@ -1367,3 +1367,183 @@ fn validate_head_transition_protects_owner_deks_and_inherited_deks() {
         "initial head creation skipping DEK generation 1 -> 3 must be refused"
     );
 }
+
+/// Board 16406: latest read-only open (`CladefsCell::open_read_only(..., None, ...)`) of a
+/// layout-39 cell must walk segments acknowledged by GET past the newest epoch state's `end`
+/// instead of returning the stale disk image at `head.end`.
+#[test]
+fn board_16406_read_only_open_walks_layout_39_segments_acknowledged_by_get() {
+    use bucket_cell::batch::{Commit, SegmentBuilder};
+    use storage_device::Device as _;
+
+    // 1. Create a valid `Kind::Disk` cell on layout 38 and write initial data, then upgrade the
+    //    bucket's storage ratchet to layout 39 (`STORAGE_EPOCH_STATES`).
+    let (old, master) = init_bucket();
+    let gw_kms_38 = GatewayBucketKms::new(old.clone(), master);
+    let cell = CellId { tenant: 0, id: (1u64 << 48) | 16406 };
+    let initial = block_on(CladefsCell::create_and_open(
+        old.clone(),
+        &gw_kms_38,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        Kind::Disk,
+        64 * 4096,
+        1,
+        1,
+    ))
+    .unwrap();
+    block_on(async {
+        initial.write(0, &[0x11u8; 4096]).await.unwrap();
+        initial.flush().await.unwrap();
+        initial.close().await.unwrap();
+    });
+
+    let gates = gates::Gates { storage: layout::STORAGE_EPOCH_STATES, ..gates::Gates::current() };
+    block_on(old.put(layout::FORMATS, gates.encode().into(), PutMode::Overwrite)).unwrap();
+    let bucket = Arc::new(Direct(old.0.with_ratchet(ratchet_at(layout::STORAGE_EPOCH_STATES))));
+    let native_master = MasterKeys::parse(MASTER_HEX, "native-16406").unwrap();
+    let native_kms = CachingKms::new(Arc::new(BucketKms::new(bucket.clone(), native_master)));
+    let gw_kms =
+        GatewayBucketKms::new(bucket.clone(), MasterKeys::parse(MASTER_HEX, "gw").unwrap());
+
+    // 2. Native writer opens the cell on layout 39 (writing state 0), then uploads and
+    //    acknowledges a new segment via GET-only (no new state written: `head.end` stays before
+    //    the acknowledged segment!).
+    let writer =
+        block_on(Writer::open_under(bucket.clone(), cell, (700, 10), &native_kms)).unwrap();
+    let head_before = block_on(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
+    let new_ext = ExtentId { cell: cell.id, sequence: 9_999 };
+    let payload = vec![0x42u8; 4096];
+    let seg = writer
+        .add_segment(
+            SegmentBuilder::from(Commit {
+                tag: 1,
+                extents: vec![(new_ext, payload.clone())],
+                ..Default::default()
+            })
+            .close(&mut writer.chain())
+            .frame_as(writer.keys().encrypting(), writer.framing()),
+        )
+        .unwrap();
+    block_on(writer.upload(seg)).unwrap();
+    let acked = block_on(writer.acknowledge()).unwrap();
+    assert_eq!(acked, Some(seg));
+
+    // Confirm the bucket's newest state `end` did NOT advance past `seg` (GET-only ack).
+    let head_after = block_on(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
+    assert_eq!(
+        head_after.end, head_before.end,
+        "layout-39 ordinary commit must acknowledge via GET without writing a new epoch state"
+    );
+    assert!(seg >= head_after.end);
+
+    // 3. Browser latest read-only open must walk past `head.end` and observe `new_ext` + bytes.
+    let ro = block_on(CladefsCell::open_read_only(
+        bucket.clone(),
+        &gw_kms,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        None,
+        None,
+    ))
+    .unwrap();
+    assert!(
+        ro.device().state_snapshot().extents.contains_key(&new_ext),
+        "board 16406: open_read_only must recover extents acknowledged by GET past head.end"
+    );
+    let mut got = block_on(ro.device().allocate_buffer(4096));
+    block_on(ro.device().read(new_ext, 0, got.as_mut())).unwrap();
+    assert_eq!(got.as_slice(), payload.as_slice());
+
+    // 4. Review 859 finding 5030: if a segment disappears mid-recovery and the cell's record
+    //    is removed before `recover_under_from` restarts via `states::view`, `open_read_only`
+    //    must fail with `NoCell` instead of constructing a readable device from `head == None`.
+    struct VanishOnFooterRead {
+        inner: Arc<Direct>,
+        cell: CellId,
+        vanished: std::sync::atomic::AtomicBool,
+    }
+    impl Bucket for VanishOnFooterRead {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<bucket_cell::bucket::Object, bucket_cell::bucket::Error> {
+            self.inner.get(key).await
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            range: bucket_cell::bucket::ByteRange,
+        ) -> Result<Vec<u8>, bucket_cell::bucket::Error> {
+            if key.contains("segments/")
+                && !self.vanished.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.inner.delete(&layout::head(self.cell)).await?;
+                return Err(bucket_cell::bucket::Error::NotFound);
+            }
+            self.inner.get_range(key, range).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<bucket_cell::bucket::Meta, bucket_cell::bucket::Error> {
+            self.inner.head(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            body: bucket_cell::Bytes,
+            mode: PutMode,
+        ) -> Result<bucket_cell::bucket::Version, bucket_cell::bucket::Error> {
+            self.inner.put(key, body, mode).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), bucket_cell::bucket::Error> {
+            self.inner.delete(key).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<bucket_cell::bucket::Meta>, bucket_cell::bucket::Error> {
+            self.inner.list(prefix).await
+        }
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+            page: bucket_cell::bucket::Page<'_>,
+        ) -> Result<bucket_cell::bucket::Listing, bucket_cell::bucket::Error> {
+            self.inner.list_delimited(prefix, page).await
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+    let vanishing = Arc::new(VanishOnFooterRead {
+        inner: bucket.clone(),
+        cell,
+        vanished: std::sync::atomic::AtomicBool::new(false),
+    });
+    let gw_kms_vanishing =
+        GatewayBucketKms::new(vanishing.clone(), MasterKeys::parse(MASTER_HEX, "gw").unwrap());
+    let err = match block_on(CladefsCell::open_read_only(
+        vanishing.clone(),
+        &gw_kms_vanishing,
+        Arc::new(MemoryPartCache::new(16 << 20)),
+        cell,
+        None,
+        None,
+    )) {
+        Ok(_) => panic!("open_read_only must fail when cell record disappears before restart"),
+        Err(err) => err,
+    };
+    assert!(
+        vanishing.vanished.load(std::sync::atomic::Ordering::Acquire),
+        "test must exercise the mid-recovery footer disappearance + restart path"
+    );
+    assert!(
+        err.to_string().contains("no such cell"),
+        "expected NoCell error when record disappears before restart, got: {err:#}"
+    );
+}

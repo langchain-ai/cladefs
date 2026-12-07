@@ -474,7 +474,13 @@ async fn every_call(client: &mut PeerClient<Channel>) -> Vec<(&'static str, Resu
             "MigratePrepare",
             client.migrate_prepare(proto::MigratePrepareRequest::default()).await.map(drop),
         ),
-        ("MigrateFile", client.migrate_file(proto::MigrateFileRequest::default()).await.map(drop)),
+        (
+            "MigrateFile",
+            client
+                .migrate_file(futures::stream::iter([proto::MigrateFileRequest::default()]))
+                .await
+                .map(drop),
+        ),
         (
             "MigrateHandOver",
             client.migrate_hand_over(proto::MigrateHandOverRequest::default()).await.map(drop),
@@ -1652,10 +1658,12 @@ fn cas_channel_one_shot_forbids_silent_reconnect_to_replacement_daemon() {
 
     #[tonic::async_trait]
     impl proto::peer_server::Peer for FakeCasPeer {
+        type CasReadStream = crate::cas::peer::CasReadStream;
+
         async fn cas_read(
             &self,
             _: Request<proto::CasReadRequest>,
-        ) -> Result<Response<proto::CasReadResponse>, Status> {
+        ) -> Result<Response<Self::CasReadStream>, Status> {
             Err(Status::unimplemented("not used"))
         }
 
@@ -1701,7 +1709,7 @@ fn cas_channel_one_shot_forbids_silent_reconnect_to_replacement_daemon() {
 
         async fn migrate_file(
             &self,
-            _: Request<proto::MigrateFileRequest>,
+            _: Request<tonic::Streaming<proto::MigrateFileRequest>>,
         ) -> Result<Response<proto::MigrateFileResponse>, Status> {
             Err(Status::unimplemented("not used"))
         }

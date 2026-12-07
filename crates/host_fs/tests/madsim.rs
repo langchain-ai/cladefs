@@ -276,3 +276,54 @@ fn slow_calls_panic_in_madsim_tasks_without_may_block() {
     }));
     assert!(failed.is_err(), "host_fs::exists in a madsim task without may_block must panic");
 }
+
+/// Board 16703: enabling `set_direct_io(4096)` on a simulated `File` enforces Linux `O_DIRECT`
+/// alignment (offset, length, and buffer pointer) on `read_at` and `write_at`, returning `EINVAL`
+/// on any misaligned call even at or past EOF so simulations catch bugs like `direct::read_fully`.
+#[test]
+fn direct_io_enforces_alignment() {
+    #[repr(C, align(4096))]
+    struct AlignedPage([u8; 4096]);
+
+    let runtime = madsim::runtime::Runtime::new();
+    let node =
+        runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    runtime
+        .block_on(node.spawn(async {
+            host_fs::may_block(|| {
+                let file = host_fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open("/direct")
+                    .unwrap();
+                let mut page = AlignedPage([0x5a; 4096]);
+                file.write_all_at(&page.0, 0).unwrap();
+                file.set_len(3607).unwrap();
+                file.set_direct_io(4096);
+
+                // Aligned read across unaligned EOF returns the short read without error.
+                let mut read_page = AlignedPage([0; 4096]);
+                assert_eq!(file.read_at(&mut read_page.0, 0).unwrap(), 3607);
+                assert_eq!(&read_page.0[..3607], &[0x5a; 3607]);
+
+                // Any misaligned offset, length, or buffer pointer fails with EINVAL on read or write.
+                let err = file.read_at(&mut read_page.0[3607..], 3607).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+                let err = file.read_at(&mut read_page.0[..512], 0).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+                let err = file.read_at(&mut read_page.0, 512).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+                let err = file.write_at(&page.0[..512], 0).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+                let err = file.write_at(&page.0, 512).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+
+                // Aligned write still succeeds.
+                page.0.fill(0xa5);
+                assert_eq!(file.write_at(&page.0, 0).unwrap(), 4096);
+            });
+        }))
+        .unwrap();
+}

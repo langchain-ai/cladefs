@@ -113,13 +113,17 @@ func (x *Digest) GetSize() uint64 {
 	return 0
 }
 
-// A blob to keep.
+// A blob (or streamed chunk of a blob) to keep.
 type PutBlobRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Its name.
+	// Its name: required on the first chunk of a PutBlob stream (omitted or identical on subsequent
+	// chunks) and on every item of BatchPutBlobs.
 	Digest *Digest `protobuf:"bytes,1,opt,name=digest,proto3" json:"digest,omitempty"`
-	// Its bytes.
-	Data          []byte `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	// Its bytes (at most 1 MiB per streamed PutBlob chunk; empty for a 0-byte blob).
+	Data []byte `protobuf:"bytes,2,opt,name=data,proto3" json:"data,omitempty"`
+	// Byte offset of `data` within the blob (must start at 0 and advance contiguously on PutBlob
+	// streams; must be 0 in BatchPutBlobs).
+	Offset        uint64 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -166,6 +170,13 @@ func (x *PutBlobRequest) GetData() []byte {
 		return x.Data
 	}
 	return nil
+}
+
+func (x *PutBlobRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
 }
 
 // A blob kept.
@@ -361,14 +372,18 @@ func (x *BlobStatus) GetMessage() string {
 	return ""
 }
 
-// A blob to read.
+// A blob (or byte range of a blob) to read.
 type GetBlobRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Its name.
 	Digest *Digest `protobuf:"bytes,1,opt,name=digest,proto3" json:"digest,omitempty"`
 	// A peer likely to hold it (`HOST:PORT`, as `[peers]` names it): the host that put it, say. Asked
 	// after this host, before the blob's owner. Empty for none.
-	HintPeer      string `protobuf:"bytes,2,opt,name=hint_peer,json=hintPeer,proto3" json:"hint_peer,omitempty"`
+	HintPeer string `protobuf:"bytes,2,opt,name=hint_peer,json=hintPeer,proto3" json:"hint_peer,omitempty"`
+	// Optional byte offset to start reading from (default 0; must be <= digest.size).
+	Offset uint64 `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	// Optional maximum number of bytes to read (0 = to end of blob).
+	Limit         uint64 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -417,11 +432,27 @@ func (x *GetBlobRequest) GetHintPeer() string {
 	return ""
 }
 
-// A blob's bytes.
+func (x *GetBlobRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *GetBlobRequest) GetLimit() uint64 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+// One streamed chunk of a blob's bytes (at most 1 MiB per message).
 type GetBlobResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Its bytes.
-	Data          []byte `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	// Chunk bytes (empty for a 0-byte blob).
+	Data []byte `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	// Byte offset within the blob where `data` starts.
+	Offset        uint64 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -461,6 +492,13 @@ func (x *GetBlobResponse) GetData() []byte {
 		return x.Data
 	}
 	return nil
+}
+
+func (x *GetBlobResponse) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
 }
 
 // Blobs to read.
@@ -995,10 +1033,11 @@ const file_cladefs_cas_v1_cas_proto_rawDesc = "" +
 	"\x18cladefs/cas/v1/cas.proto\x12\x0ecladefs.cas.v1\"4\n" +
 	"\x06Digest\x12\x16\n" +
 	"\x06sha256\x18\x01 \x01(\fR\x06sha256\x12\x12\n" +
-	"\x04size\x18\x02 \x01(\x04R\x04size\"T\n" +
+	"\x04size\x18\x02 \x01(\x04R\x04size\"l\n" +
 	"\x0ePutBlobRequest\x12.\n" +
 	"\x06digest\x18\x01 \x01(\v2\x16.cladefs.cas.v1.DigestR\x06digest\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\x11\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\x12\x16\n" +
+	"\x06offset\x18\x03 \x01(\x04R\x06offset\"\x11\n" +
 	"\x0fPutBlobResponse\"L\n" +
 	"\x14BatchPutBlobsRequest\x124\n" +
 	"\x05blobs\x18\x01 \x03(\v2\x1e.cladefs.cas.v1.PutBlobRequestR\x05blobs\"O\n" +
@@ -1008,12 +1047,15 @@ const file_cladefs_cas_v1_cas_proto_rawDesc = "" +
 	"BlobStatus\x12.\n" +
 	"\x06digest\x18\x01 \x01(\v2\x16.cladefs.cas.v1.DigestR\x06digest\x12\x12\n" +
 	"\x04code\x18\x02 \x01(\x05R\x04code\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"]\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\x8b\x01\n" +
 	"\x0eGetBlobRequest\x12.\n" +
 	"\x06digest\x18\x01 \x01(\v2\x16.cladefs.cas.v1.DigestR\x06digest\x12\x1b\n" +
-	"\thint_peer\x18\x02 \x01(\tR\bhintPeer\"%\n" +
+	"\thint_peer\x18\x02 \x01(\tR\bhintPeer\x12\x16\n" +
+	"\x06offset\x18\x03 \x01(\x04R\x06offset\x12\x14\n" +
+	"\x05limit\x18\x04 \x01(\x04R\x05limit\"=\n" +
 	"\x0fGetBlobResponse\x12\x12\n" +
-	"\x04data\x18\x01 \x01(\fR\x04data\"e\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\x12\x16\n" +
+	"\x06offset\x18\x02 \x01(\x04R\x06offset\"e\n" +
 	"\x14BatchGetBlobsRequest\x120\n" +
 	"\adigests\x18\x01 \x03(\v2\x16.cladefs.cas.v1.DigestR\adigests\x12\x1b\n" +
 	"\thint_peer\x18\x02 \x01(\tR\bhintPeer\"G\n" +
@@ -1037,11 +1079,11 @@ const file_cladefs_cas_v1_cas_proto_rawDesc = "" +
 	"\aoutputs\x18\x03 \x03(\v2\x16.cladefs.cas.v1.DigestR\aoutputs\"\x19\n" +
 	"\x17PutActionResultResponse\"\x0e\n" +
 	"\fFlushRequest\"\x0f\n" +
-	"\rFlushResponse2\xce\x05\n" +
-	"\x03Cas\x12J\n" +
-	"\aPutBlob\x12\x1e.cladefs.cas.v1.PutBlobRequest\x1a\x1f.cladefs.cas.v1.PutBlobResponse\x12\\\n" +
-	"\rBatchPutBlobs\x12$.cladefs.cas.v1.BatchPutBlobsRequest\x1a%.cladefs.cas.v1.BatchPutBlobsResponse\x12J\n" +
-	"\aGetBlob\x12\x1e.cladefs.cas.v1.GetBlobRequest\x1a\x1f.cladefs.cas.v1.GetBlobResponse\x12\\\n" +
+	"\rFlushResponse2\xd2\x05\n" +
+	"\x03Cas\x12L\n" +
+	"\aPutBlob\x12\x1e.cladefs.cas.v1.PutBlobRequest\x1a\x1f.cladefs.cas.v1.PutBlobResponse(\x01\x12\\\n" +
+	"\rBatchPutBlobs\x12$.cladefs.cas.v1.BatchPutBlobsRequest\x1a%.cladefs.cas.v1.BatchPutBlobsResponse\x12L\n" +
+	"\aGetBlob\x12\x1e.cladefs.cas.v1.GetBlobRequest\x1a\x1f.cladefs.cas.v1.GetBlobResponse0\x01\x12\\\n" +
 	"\rBatchGetBlobs\x12$.cladefs.cas.v1.BatchGetBlobsRequest\x1a%.cladefs.cas.v1.BatchGetBlobsResponse\x12e\n" +
 	"\x10FindMissingBlobs\x12'.cladefs.cas.v1.FindMissingBlobsRequest\x1a(.cladefs.cas.v1.FindMissingBlobsResponse\x12b\n" +
 	"\x0fGetActionResult\x12&.cladefs.cas.v1.GetActionResultRequest\x1a'.cladefs.cas.v1.GetActionResultResponse\x12b\n" +

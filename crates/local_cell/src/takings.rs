@@ -32,6 +32,12 @@ use std::sync::{Arc, Mutex};
 /// A cell's making, shared by whichever opening waits for it: the head it created, made, held.
 pub(crate) type Making = Shared<BoxFuture<'static, Result<head::Held, Failure>>>;
 
+/// Spawns a `MakingCounted`-tracked task raising a settled taking's bucket head to the desired
+/// placement token (`Arc<AtomicU64>`), serializing final handoff back through
+/// [`Takings::finish_raise`] under `self.left` (boards 16432, 16433). The `bool` carries whether
+/// the cell had unuploaded local commits left behind before settlement.
+pub(crate) type Raiser = Arc<dyn Fn(head::Held, Arc<AtomicU64>, bool) + Send + Sync>;
+
 /// A cell made on this host whose head is being made in the background ([`crate::upload::First`]):
 /// what any opening of it here opens on, with no request, and the making its uploading waits for.
 pub(crate) struct Unborn {
@@ -53,7 +59,21 @@ pub(crate) struct Unborn {
     /// The placement token its head carries before anything of it is uploaded: its planned head's,
     /// raised as an opening of a later placement adopts it (PlaceCell since).
     pub(crate) token: Arc<AtomicU64>,
+    /// Initial placement token the making started with; placements at or below this token are
+    /// already guaranteed by the making's first publish without waiting (review 862 finding 5060).
+    pub(crate) initial_token: u64,
+    /// Flipped to `true` (with `SeqCst`, before loading `token`) once the maker enters its final
+    /// live-head publish (review 862 finding 5060). While `false`, no live head exists in the
+    /// bucket and any `PlaceCell` raising `token` is folded into that publish write with 0 waits.
+    pub(crate) published: Arc<AtomicBool>,
+    /// Highest placement token confirmed published on the bucket head (updated only after the
+    /// bucket confirms the write, never by a requested or cancelled `PlaceCell`; review 862
+    /// finding 5059).
+    pub(crate) confirmed_token: Arc<AtomicU64>,
     pub(crate) making: Making,
+    /// Background token raiser used when settlement or a subsequent `PlaceCell` observes a higher
+    /// placement token than `held.head.token` (boards 16432, 16433).
+    pub(crate) raiser: Option<Raiser>,
     /// Whether an opening that closed before its head was made left commits not uploaded.
     unuploaded: AtomicBool,
 }
@@ -67,13 +87,43 @@ pub(crate) struct Plan {
     pub(crate) state: State,
     pub(crate) layer: Option<Arc<State>>,
     pub(crate) token: Arc<AtomicU64>,
+    pub(crate) initial_token: u64,
+    pub(crate) published: Arc<AtomicBool>,
+    pub(crate) confirmed_token: Arc<AtomicU64>,
+    pub(crate) raiser: Option<Raiser>,
 }
 
 impl Unborn {
     pub(crate) fn new(plan: Plan, making: Making) -> Self {
-        let Plan { cell, bucket, head, keys, state, layer, token } = plan;
+        let Plan {
+            cell,
+            bucket,
+            head,
+            keys,
+            state,
+            layer,
+            token,
+            initial_token,
+            published,
+            confirmed_token,
+            raiser,
+        } = plan;
         let unuploaded = AtomicBool::new(false);
-        Self { cell, bucket, head, keys, state, layer, token, making, unuploaded }
+        Self {
+            cell,
+            bucket,
+            head,
+            keys,
+            state,
+            layer,
+            token,
+            initial_token,
+            published,
+            confirmed_token,
+            making,
+            raiser,
+            unuploaded,
+        }
     }
 }
 
@@ -92,10 +142,39 @@ impl Kept {
 
 /// What an opening left of a cell ([`Takings`]).
 enum Left {
-    /// Its taking, with the placement token it was taken with.
-    Taken(u64, Kept),
+    /// Its taking, with the placement token it was taken with and optional background token raiser.
+    Taken { token: u64, kept: Kept, raiser: Option<Raiser> },
+    /// A cell whose bucket head is currently being raised to `desired` after a racing or
+    /// post-settlement `PlaceCell` or closed adopter (boards 16432, 16433, review 859 findings
+    /// 5027, 5028). `bg` is `true` for background settle raises that a synchronous `PlaceCell`
+    /// may supersede immediately without waiting on backoff sleeps.
+    Raising { desired: Arc<AtomicU64>, notify: Arc<event_listener::Event>, bg: bool },
     /// Its cell, unborn.
     Unborn(Arc<Unborn>),
+}
+
+/// Next step returned atomically by [`Takings::place_sync_step`] for synchronous `PlaceCell`
+/// bucket fencing (boards 16432, 16433, review 859 findings 5027, 5028).
+pub(crate) enum PlaceStep {
+    /// Bucket head (or in-flight unborn making) already carries at least the requested token.
+    Done,
+    /// Unborn making is already resolved; settle it and re-check.
+    SettleUnborn(Key),
+    /// Unborn making was started below the requested token; await it and re-check.
+    AwaitMaking { key: Key, making: Making },
+    /// Another synchronous placement is raising the bucket head; wait for notification and re-check.
+    WaitRaising(event_listener::EventListener),
+    /// A background settle raise is running; raise directly on the bucket without cancelling the
+    /// background retry loop (so transient errors never lose background retries).
+    RaiseDirect,
+    /// Caller owns `Left::Raising` and must run `lifecycle::place_token` synchronously.
+    RaiseNow {
+        key: Key,
+        desired: Arc<AtomicU64>,
+        hint: Option<head::Held>,
+        raiser: Option<Raiser>,
+        unuploaded: bool,
+    },
 }
 
 /// What a [`Takings`] keeps what an opening left under: the cell, and the URL of the bucket it is
@@ -139,23 +218,45 @@ impl Takings {
 
     /// Keeps `kept`, the taking of `cell`, of the bucket `bucket` names, as its writer, taken with
     /// `token`, left it.
-    pub(crate) fn keep(&self, (cell, bucket): (CellId, Option<&str>), token: u64, kept: Kept) {
+    pub(crate) fn keep(
+        &self,
+        (cell, bucket): (CellId, Option<&str>),
+        token: u64,
+        kept: Kept,
+        raiser: Option<Raiser>,
+    ) {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(left.get(&key), Some(Left::Unborn(_))) {
-            Self::kept(&mut left, key, token, kept);
+        let replaced_notify = match left.get(&key) {
+            Some(Left::Unborn(_)) => return,
+            Some(Left::Raising { desired, .. }) if desired.load(Ordering::Acquire) > token => {
+                return;
+            }
+            Some(Left::Raising { notify, .. }) => Some(Arc::clone(notify)),
+            _ => None,
+        };
+        Self::kept(&mut left, key, token, kept, raiser);
+        drop(left);
+        if let Some(notify) = replaced_notify {
+            notify.notify(usize::MAX);
         }
     }
 
     /// `left` keeping `kept`, `key`'s cell's taking with `token`, in place of what it kept of it:
     /// another taking let go of to make room, if it keeps [`Takings::MOST`] already, so that the
     /// takings kept stay bounded however many cells this host's openings closed, a settled unborn
-    /// cell's among them (hotbed review 701 #4351). Unborn cells are let go of never.
-    fn kept(left: &mut HashMap<Key, Left>, key: Key, token: u64, kept: Kept) {
-        left.insert(key.clone(), Left::Taken(token, kept));
+    /// cell's among them (hotbed review 701 #4351). Unborn and raising entries are let go of never.
+    fn kept(
+        left: &mut HashMap<Key, Left>,
+        key: Key,
+        token: u64,
+        kept: Kept,
+        raiser: Option<Raiser>,
+    ) {
+        left.insert(key.clone(), Left::Taken { token, kept, raiser });
         while left.len() > Self::MOST {
             let taken = |(other, left): (&Key, &Left)| {
-                (*other != key && matches!(left, Left::Taken(..))).then(|| other.clone())
+                (*other != key && matches!(left, Left::Taken { .. })).then(|| other.clone())
             };
             let Some(evicted) = left.iter().find_map(taken) else { break };
             left.remove(&evicted);
@@ -164,7 +265,9 @@ impl Takings {
 
     /// The taking of `cell`, of the bucket `bucket` names, kept, if one is, taken with `token`, and
     /// `read` found the head as it left it: once, whatever it finds, its next opening's to keep
-    /// again.
+    /// again. If a background raise is in flight for a token at or below `token`, clears the
+    /// raising entry so [`Takings::finish_raise`] does not cache a stale pre-open head behind the
+    /// live writer.
     pub(crate) fn take(
         &self,
         (cell, bucket): (CellId, Option<&str>),
@@ -173,9 +276,26 @@ impl Takings {
     ) -> Option<Kept> {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(Left::Taken(..)) = left.get(&key) else { return None };
-        let Some(Left::Taken(kept_token, kept)) = left.remove(&key) else { return None };
-        (kept_token == token && read.left_by(&kept.held)).then_some(kept)
+        match left.get(&key) {
+            Some(Left::Taken { .. }) => {
+                let Some(Left::Taken { token: kept_token, kept, .. }) = left.remove(&key) else {
+                    return None;
+                };
+                (kept_token == token && read.left_by(&kept.held)).then_some(kept)
+            }
+            Some(Left::Raising { desired, .. }) if token >= desired.load(Ordering::Acquire) => {
+                let notify = match left.remove(&key) {
+                    Some(Left::Raising { notify, .. }) => Some(notify),
+                    _ => None,
+                };
+                drop(left);
+                if let Some(notify) = notify {
+                    notify.notify(usize::MAX);
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     /// `cell`, of the bucket `bucket` names, unborn, as an opening here left it, for the opening
@@ -213,23 +333,140 @@ impl Takings {
         Some(Arc::clone(unborn))
     }
 
-    /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, given up on, as
-    /// its deletion does: adopted by no opening after; its making, which its deleter waits for to
-    /// end what it made, and its placement's token.
-    pub(crate) fn give_up(&self, cell: CellId, bucket: Option<&str>) -> Option<Arc<Unborn>> {
-        self.adopt(cell, bucket)
+    /// Atomically checks whether `(cell, bucket)` has an unborn or raising entry with a placement
+    /// token higher than `token` (returning `Err(())` for `ESTALE`), and if it is `Left::Unborn`
+    /// with `unborn.token <= token`, removes and returns it for deletion (boards 16430, 16431).
+    pub(crate) fn give_up_at_least(
+        &self,
+        cell: CellId,
+        bucket: Option<&str>,
+        token: u64,
+    ) -> Result<Option<Arc<Unborn>>, ()> {
+        let key = key(cell, bucket);
+        let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match left.get(&key) {
+            Some(Left::Unborn(unborn)) => {
+                if token < unborn.token.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                let Some(Left::Unborn(unborn)) = left.remove(&key) else { return Ok(None) };
+                Ok(Some(unborn))
+            }
+            Some(Left::Raising { desired, .. }) => {
+                if token < desired.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                Ok(None)
+            }
+            Some(Left::Taken { .. }) | None => Ok(None),
+        }
     }
 
-    /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, placed at `token`
-    /// (PlaceCell): its head is created carrying it if its making reads it after, or raised to it
-    /// as an opening adopting the cell takes it (doc-33: PlaceCell sets the token the cell's head
-    /// is created or next claimed with; hotbed review 701 #4346). A placement after its making read
-    /// its token reaches the head at its next claim, as any closed cell's does (review 704 #4366).
+    /// `cell`, of the bucket `bucket` names, placed at `token` (`PlaceCell`): serialized under
+    /// `self.left` with [`Takings::settle`] and [`Takings::finish_raise`] so a placement racing
+    /// making settlement or landing on an already-settled taking reconciles the bucket head to
+    /// `token` instead of leaving a stale lower-token head cached (boards 16432, 16433).
     pub(crate) fn place(&self, cell: CellId, bucket: Option<&str>, token: u64) {
-        let left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(Left::Unborn(unborn)) = left.get(&key(cell, bucket)) {
-            unborn.token.fetch_max(token, Ordering::AcqRel);
+        let key = key(cell, bucket);
+        let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match left.get(&key) {
+            Some(Left::Unborn(unborn)) => {
+                unborn.token.fetch_max(token, Ordering::AcqRel);
+            }
+            Some(Left::Raising { desired, .. }) => {
+                desired.fetch_max(token, Ordering::AcqRel);
+            }
+            Some(Left::Taken { token: kept_token, .. }) if token > *kept_token => {
+                let Some(Left::Taken { kept, raiser, .. }) = left.remove(&key) else { return };
+                if let Some(raiser) = raiser {
+                    let desired = Arc::new(AtomicU64::new(token));
+                    let notify = Arc::new(event_listener::Event::new());
+                    left.insert(
+                        key,
+                        Left::Raising { desired: Arc::clone(&desired), notify, bg: true },
+                    );
+                    drop(left);
+                    raiser(kept.held, desired, false);
+                }
+            }
+            Some(Left::Taken { .. }) | None => {}
         }
+    }
+
+    /// Advances synchronous bucket-head fencing for `PlaceCell` on `(cell, bucket)` at `token`
+    /// atomically under `self.left` (boards 16432, 16433, review 859 findings 5027, 5028).
+    pub(crate) fn place_sync_step(
+        &self,
+        cell: CellId,
+        bucket: Option<&str>,
+        token: u64,
+    ) -> PlaceStep {
+        let key = key(cell, bucket);
+        let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match left.get(&key) {
+            Some(Left::Unborn(unborn)) => {
+                // Dekker pair with maker's `published.store(true, SeqCst); token.load(SeqCst)`:
+                // - If `token <= initial_token`, the making never publishes a lower token.
+                // - If `!published`, the maker has not entered live-head publication yet and is
+                //   guaranteed to fold `token` into its publish write (review 862 finding 5060).
+                // - If `confirmed_token >= token`, the bucket head is already confirmed at
+                //   `>= token` (unlike `unborn.token`, never bumped by cancelled callers; review
+                //   862 finding 5059).
+                unborn.token.fetch_max(token, Ordering::SeqCst);
+                if token <= unborn.initial_token
+                    || !unborn.published.load(Ordering::SeqCst)
+                    || unborn.confirmed_token.load(Ordering::Acquire) >= token
+                {
+                    return PlaceStep::Done;
+                }
+                if unborn.making.peek().is_some() {
+                    return PlaceStep::SettleUnborn(key);
+                }
+                PlaceStep::AwaitMaking { key, making: unborn.making.clone() }
+            }
+            Some(Left::Taken { token: kept_token, .. }) if *kept_token >= token => PlaceStep::Done,
+            Some(Left::Taken { .. }) => {
+                let Some(Left::Taken { kept, raiser, .. }) = left.remove(&key) else {
+                    return PlaceStep::Done;
+                };
+                let desired = Arc::new(AtomicU64::new(token));
+                let notify = Arc::new(event_listener::Event::new());
+                left.insert(
+                    key.clone(),
+                    Left::Raising { desired: Arc::clone(&desired), notify, bg: false },
+                );
+                PlaceStep::RaiseNow {
+                    key,
+                    desired,
+                    hint: Some(kept.held),
+                    raiser,
+                    unuploaded: false,
+                }
+            }
+            Some(Left::Raising { desired, notify, bg, .. }) if !bg => {
+                desired.fetch_max(token, Ordering::AcqRel);
+                PlaceStep::WaitRaising(notify.listen())
+            }
+            Some(Left::Raising { desired, .. }) => {
+                desired.fetch_max(token, Ordering::AcqRel);
+                PlaceStep::RaiseDirect
+            }
+            None => {
+                let desired = Arc::new(AtomicU64::new(token));
+                let notify = Arc::new(event_listener::Event::new());
+                left.insert(
+                    key.clone(),
+                    Left::Raising { desired: Arc::clone(&desired), notify, bg: false },
+                );
+                PlaceStep::RaiseNow { key, desired, hint: None, raiser: None, unuploaded: false }
+            }
+        }
+    }
+
+    /// Whether `desired` is still the active `Left::Raising` owner for `key`.
+    pub(crate) fn still_raising(&self, key: &Key, desired: &Arc<AtomicU64>) -> bool {
+        let left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(left.get(key), Some(Left::Raising { desired: cur, .. }) if Arc::ptr_eq(cur, desired))
     }
 
     /// Leaves `unborn` to the next opening here, as an opening closing before its head was made
@@ -246,8 +483,11 @@ impl Takings {
     }
 
     /// `key`'s cell, if left unborn and its making is done: its taking kept, if made, for the next
-    /// opening here, which goes on from it with no take; nothing kept, if its making failed. Its
-    /// commits left not uploaded, the daemon is told to upload them.
+    /// opening here, which goes on from it with no take; if `unborn.token` rose past
+    /// `held.head.token` (via `PlaceCell` or an adopter that closed before making finished),
+    /// transitions atomically under `self.left` into `Left::Raising` to reconcile the bucket head
+    /// instead of discarding the higher token (boards 16432, 16433). Its commits left not
+    /// uploaded, the daemon is told to upload them.
     pub(crate) fn settle(&self, key: Key) {
         let cell = key.0;
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -259,8 +499,26 @@ impl Takings {
         let unuploaded = unborn.unuploaded.load(Ordering::Acquire);
         match made {
             Ok(held) => {
-                let token = held.head.token;
-                Self::kept(&mut left, key, token, Kept::of(held));
+                let desired_val = unborn.token.load(Ordering::Acquire);
+                let raiser = unborn.raiser.clone();
+                if held.head.token < desired_val {
+                    if let Some(raiser) = raiser {
+                        let desired = Arc::clone(&unborn.token);
+                        let notify = Arc::new(event_listener::Event::new());
+                        left.insert(
+                            key,
+                            Left::Raising { desired: Arc::clone(&desired), notify, bg: true },
+                        );
+                        drop(left);
+                        raiser(held, desired, unuploaded);
+                        return;
+                    }
+                    // No raiser available: never cache a stale lower-token taking.
+                    left.remove(&key);
+                } else {
+                    let token = held.head.token;
+                    Self::kept(&mut left, key, token, Kept::of(held), raiser);
+                }
             }
             // Failed: said to its opening, if any (`unborn_failed`), and nothing left to adopt; its
             // plan made again never (board 16429).
@@ -272,6 +530,55 @@ impl Takings {
         if unuploaded {
             self.tell_unuploaded(cell);
         }
+    }
+
+    /// Completes a token raise for `key` under `self.left`. Returns `Some(hint)` if `desired` rose
+    /// again while `lifecycle::place_token` was in flight so the caller raises again before
+    /// finishing (boards 16432, 16433, review 859 findings 5027, 5028).
+    pub(crate) fn finish_raise(
+        &self,
+        key: &Key,
+        desired: &Arc<AtomicU64>,
+        result: Result<(head::Held, bool), ()>,
+        raiser: Option<Raiser>,
+        unuploaded: bool,
+    ) -> Option<Option<head::Held>> {
+        let cell = key.0;
+        let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let notify = match left.get(key) {
+            Some(Left::Raising { desired: cur, notify, .. }) if Arc::ptr_eq(cur, desired) => {
+                Some(Arc::clone(notify))
+            }
+            _ => None,
+        };
+        if let Some(notify) = notify {
+            match result {
+                Ok((held, same_holder)) => {
+                    if held.head.token < desired.load(Ordering::Acquire) {
+                        return Some(same_holder.then_some(held));
+                    }
+                    if same_holder {
+                        let token = held.head.token;
+                        Self::kept(&mut left, key.clone(), token, Kept::of(held), raiser);
+                    } else {
+                        left.remove(key);
+                    }
+                }
+                // Raise stopped (terminal bucket outcome or synchronous error): drop the raising
+                // entry rather than caching a stale lower-token taking; waiters re-check.
+                Err(()) => {
+                    left.remove(key);
+                }
+            }
+            drop(left);
+            notify.notify(usize::MAX);
+            if unuploaded {
+                self.tell_unuploaded(cell);
+            }
+            return None;
+        }
+        drop(left);
+        None
     }
 
     /// Tells the host's daemon `cell` holds commits not uploaded that no opening of it here will

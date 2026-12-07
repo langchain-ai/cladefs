@@ -536,7 +536,7 @@ fn migration_file_rpc_refuses_holes_past_the_file() {
         ClientTlsConfig::new().ca_certificate(ca).identity(identity).domain_name("cladefs-peer");
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let status = runtime.block_on(async {
+    let (status, empty_status, switched_status) = runtime.block_on(async {
         let channel = Endpoint::from_shared(format!("https://{}", forked.target_at()))
             .unwrap()
             .tls_config(tls)
@@ -545,18 +545,47 @@ fn migration_file_rpc_refuses_holes_past_the_file() {
             .await
             .unwrap();
         let mut peer = PeerClient::new(channel);
-        peer.migrate_file(MigrateFileRequest {
-            migration,
-            path: "invalid-hole/file".to_owned(),
-            offset: 0,
-            bytes: vec![5],
-            len: 1,
-            holes: vec![Range { offset: 1, len: 1 }],
-        })
-        .await
-        .unwrap_err()
+        let invalid_hole = peer
+            .migrate_file(futures::stream::iter([MigrateFileRequest {
+                migration,
+                path: "invalid-hole/file".to_owned(),
+                offset: 0,
+                bytes: vec![5],
+                len: 1,
+                holes: vec![Range { offset: 1, len: 1 }],
+            }]))
+            .await
+            .unwrap_err();
+        let empty = peer
+            .migrate_file(futures::stream::iter(std::iter::empty::<MigrateFileRequest>()))
+            .await
+            .unwrap_err();
+        let switched = peer
+            .migrate_file(futures::stream::iter([
+                MigrateFileRequest {
+                    migration,
+                    path: "switched/".to_owned(),
+                    offset: 0,
+                    bytes: Vec::new(),
+                    len: 0,
+                    holes: Vec::new(),
+                },
+                MigrateFileRequest {
+                    migration: migration.wrapping_add(1),
+                    path: "switched/file".to_owned(),
+                    offset: 0,
+                    bytes: vec![1],
+                    len: 1,
+                    holes: Vec::new(),
+                },
+            ]))
+            .await
+            .unwrap_err();
+        (invalid_hole, empty, switched)
     });
     assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert_eq!(empty_status.code(), tonic::Code::InvalidArgument, "{empty_status:?}");
+    assert_eq!(switched_status.code(), tonic::Code::InvalidArgument, "{switched_status:?}");
     let staged = staging(&forked.host(1), forked.child, migration);
     assert!(!staged.join("invalid-hole").exists());
 }

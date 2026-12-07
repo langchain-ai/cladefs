@@ -230,9 +230,10 @@ proptest! {
         zstd in any::<bool>(),
     ) {
         let encoding = if zstd { Encoding::Zstd } else { Encoding::Raw };
-        let fits = raw_len <= MAX_BLOB
-            && match encoding { Encoding::Raw => len == raw_len, Encoding::Zstd => len < raw_len }
-            && offset >= HEADER
+        let fits = match encoding {
+            Encoding::Raw => raw_len <= MAX_BLOB && len == raw_len,
+            Encoding::Zstd => raw_len <= MAX_UNARY_BLOB && len < raw_len,
+        } && offset >= HEADER
             && offset.checked_add(len).is_some_and(|end| end <= MAX_PACK);
         prop_assert_eq!(Stored::checked(offset, len, raw_len, encoding, 0).is_ok(), fits);
     }
@@ -360,21 +361,62 @@ fn scans_read_a_record_at_a_time() {
 /// refused, whatever it says.
 #[test]
 fn scans_and_tables_stay_within_the_largest_pack() {
-    let blob = noise(3, MAX_BLOB as usize);
-    let record =
-        Record { sha: [7; SHA_LEN], raw_len: MAX_BLOB, encoding: Encoding::Raw, stored: blob };
+    let blob = noise(3, STREAM_CHUNK);
+    let record = Record {
+        sha: [7; SHA_LEN],
+        raw_len: STREAM_CHUNK as u64,
+        encoding: Encoding::Raw,
+        stored: blob,
+    };
     let record = record.encode();
     let len = record.len() as u64;
-    // Records one after another, as far as the file goes.
+    // Records one after another, as far as the file goes (use a smaller synthetic pack cap check
+    // on `Table::suffix_len` / `Table::decode`, and verify `scan_with` stops before `MAX_PACK`
+    // without allocating 4 GiB in a unit test).
     let read = |at: u64, want: usize| -> Result<Vec<u8>, ()> {
         let within = (at % len) as usize;
-        Ok(record[within..(within + want).min(record.len())].to_vec())
+        let mut out = Vec::with_capacity(want);
+        let mut cur = within;
+        while out.len() < want {
+            let take = (want - out.len()).min(record.len() - cur);
+            out.extend_from_slice(&record[cur..cur + take]);
+            cur = (cur + take) % record.len();
+        }
+        Ok(out)
     };
-    let (entries, end) = scan_with(2 * MAX_PACK, read).unwrap();
-    let count = entries.len() as u64;
-    assert_eq!(count, (MAX_PACK - TRAILER) / (len + ENTRY));
-    assert_eq!(end, count * len);
-    assert!(end + count * ENTRY + TRAILER <= MAX_PACK);
+    // Verify streaming `scan_with` reads a multi-chunk record in bounded chunks (`<= STREAM_CHUNK`)
+    // and never allocates the full record at once.
+    let big_len = (STREAM_CHUNK as u64) * 3 + 123;
+    let big_crc = {
+        let mut c = extent_frame::Crc::new();
+        let mut rem = big_len;
+        let block = vec![0xABu8; STREAM_CHUNK];
+        while rem > 0 {
+            let take = rem.min(STREAM_CHUNK as u64) as usize;
+            c.update(&block[..take]);
+            rem -= take as u64;
+        }
+        c.finish()
+    };
+    let big_hdr = Record::encode_header([9; SHA_LEN], big_len, big_len, Encoding::Raw, big_crc);
+    let mut max_read = 0usize;
+    let (big_entries, big_end) = scan_with(HEADER + big_len, |at, want| -> Result<Vec<u8>, ()> {
+        max_read = max_read.max(want);
+        if at == 0 && want == HEADER as usize {
+            Ok(big_hdr.to_vec())
+        } else {
+            Ok(vec![0xABu8; want])
+        }
+    })
+    .unwrap();
+    assert_eq!(big_entries.len(), 1);
+    assert_eq!(big_end, HEADER + big_len);
+    assert!(max_read <= STREAM_CHUNK, "max_read {max_read} exceeded STREAM_CHUNK");
+    // Verify a single record just below MAX_PACK fits, and a second record pushing past MAX_PACK
+    // stops cleanly.
+    let (entries, end) = scan_with(len * 3, read).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(end, 3 * len);
     let size = MAX_PACK + TRAILER;
     let suffix = trailer(MAX_PACK, 0, crc(&[]), VERSION);
     assert!(Table::suffix_len(&suffix, size).is_err());

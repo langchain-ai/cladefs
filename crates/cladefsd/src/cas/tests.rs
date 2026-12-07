@@ -524,9 +524,10 @@ impl Mesh for FakeMesh {
         address: &str,
         peer_gen: u64,
         request: peer_proto::CasReadRequest,
-    ) -> Result<peer_proto::CasReadResponse, CallError> {
+    ) -> Result<peer::MeshReadStream, CallError> {
         let cas = self.to_at(address, peer_gen, "read")?;
-        peer::serve_read(&cas, request).await.map_err(said)
+        let stream = peer::serve_read(&cas, request).await.map_err(said)?;
+        Ok(Box::pin(stream.map(|item| item.map_err(said))))
     }
 
     async fn locate(
@@ -1024,7 +1025,11 @@ async fn batch_puts_take_as_many_blobs_as_a_call_names() {
     let node = cluster.node("a", settings(), false);
     let service = Service::new(Arc::clone(&node.cas));
     let batch = |count: usize| {
-        let blob = proto::PutBlobRequest { digest: Some(digest(&[]).proto()), data: Vec::new() };
+        let blob = proto::PutBlobRequest {
+            digest: Some(digest(&[]).proto()),
+            data: Vec::new(),
+            offset: 0,
+        };
         tonic::Request::new(proto::BatchPutBlobsRequest { blobs: vec![blob; count] })
     };
     let refused = service.batch_put_blobs(batch(MOST_DIGESTS + 1)).await.unwrap_err();
@@ -1753,7 +1758,12 @@ async fn removed_peers_are_served_nothing() {
     let refused = [
         peer::serve_read(
             &a.cas,
-            peer_proto::CasReadRequest { asker: asker("b"), digests: vec![sha.clone()] },
+            peer_proto::CasReadRequest {
+                asker: asker("b"),
+                digests: vec![sha.clone()],
+                offset: 0,
+                limit: 0,
+            },
         )
         .await
         .map(drop),
@@ -2532,7 +2542,7 @@ async fn peer_reads_and_locate_serve_evicted_local_only_blobs() {
     // batch!
     holder.put(&[&b2]).await; // Ensure `b2` is the sole entry in `holder`'s 1-entry index.
     assert!(holder.entry(&b2).is_some() && holder.entry(&b1).is_none());
-    let batch_resp = peer::serve_read(
+    let mut batch_stream = peer::serve_read(
         &holder.cas,
         peer_proto::CasReadRequest {
             asker: Some(peer_proto::CasAsker {
@@ -2543,11 +2553,18 @@ async fn peer_reads_and_locate_serve_evicted_local_only_blobs() {
                 site: String::new(),
             }),
             digests: vec![digest(&b1).sha.to_vec(), digest(&b2).sha.to_vec()],
+            offset: 0,
+            limit: 0,
         },
     )
     .await
     .unwrap();
-    let returned: HashSet<Vec<u8>> = batch_resp.blobs.into_iter().map(|b| b.data).collect();
+    let mut assembled: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    while let Some(chunk) = batch_stream.next().await {
+        let chunk = chunk.unwrap();
+        assembled.entry(chunk.digest).or_default().extend_from_slice(&chunk.data);
+    }
+    let returned: HashSet<Vec<u8>> = assembled.into_values().collect();
     assert!(returned.contains(&b1), "batched peer read must include evicted b1");
     assert!(returned.contains(&b2), "batched peer read must not evict and omit indexed b2");
 

@@ -70,17 +70,21 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type CasClient interface {
-	// Keeps a blob: on the host's disk, durably, before it answers, and in the bucket soon after.
-	// INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes'),
-	// OUT_OF_RANGE past the largest blob a call carries (48 MiB), RESOURCE_EXHAUSTED while the host's
-	// disk holds as much as it may of blobs not yet in the bucket (`[cas].disk_bytes`). A blob kept
-	// already is kept again at no cost.
-	PutBlob(ctx context.Context, in *PutBlobRequest, opts ...grpc.CallOption) (*PutBlobResponse, error)
-	// Keeps each blob, as PutBlob does, answering for each: every one kept, or the reason why not.
+	// Streams a blob of any size (up to MAX_BLOB, board 15908, hotbed question 710) in chunks of at
+	// most 1 MiB, writing large blobs directly to a standalone pack on disk while hashing so the
+	// blob is never held whole in memory. Stored durably on disk before answering.
+	// INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes')
+	// or offsets are non-contiguous, OUT_OF_RANGE past MAX_BLOB or past 1 MiB per chunk,
+	// RESOURCE_EXHAUSTED while the host's disk holds as much as it may of blobs not yet in the bucket
+	// (`[cas].disk_bytes`). A blob kept already is kept again at no cost.
+	PutBlob(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[PutBlobRequest, PutBlobResponse], error)
+	// Keeps each small blob in a single unary batch, answering for each: every one kept, or the
+	// reason why not (16384 blobs and 48 MiB total at most).
 	BatchPutBlobs(ctx context.Context, in *BatchPutBlobsRequest, opts ...grpc.CallOption) (*BatchPutBlobsResponse, error)
-	// The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere,
-	// UNAVAILABLE if the bucket may hold it and doesn't answer.
-	GetBlob(ctx context.Context, in *GetBlobRequest, opts ...grpc.CallOption) (*GetBlobResponse, error)
+	// Streams the bytes of a blob of any size in chunks of at most 1 MiB (board 15908, hotbed
+	// question 710), from memory, local disk, peer, or bucket, never holding a large blob whole in
+	// memory: NOT_FOUND if nowhere, UNAVAILABLE if the bucket may hold it and doesn't answer.
+	GetBlob(ctx context.Context, in *GetBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetBlobResponse], error)
 	// The bytes of each blob, as GetBlob finds them, each with its own status: their bytes together
 	// 48 MiB at most (OUT_OF_RANGE past it, asking for none).
 	BatchGetBlobs(ctx context.Context, in *BatchGetBlobsRequest, opts ...grpc.CallOption) (*BatchGetBlobsResponse, error)
@@ -111,15 +115,18 @@ func NewCasClient(cc grpc.ClientConnInterface) CasClient {
 	return &casClient{cc}
 }
 
-func (c *casClient) PutBlob(ctx context.Context, in *PutBlobRequest, opts ...grpc.CallOption) (*PutBlobResponse, error) {
+func (c *casClient) PutBlob(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[PutBlobRequest, PutBlobResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(PutBlobResponse)
-	err := c.cc.Invoke(ctx, Cas_PutBlob_FullMethodName, in, out, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &Cas_ServiceDesc.Streams[0], Cas_PutBlob_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	x := &grpc.GenericClientStream[PutBlobRequest, PutBlobResponse]{ClientStream: stream}
+	return x, nil
 }
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Cas_PutBlobClient = grpc.ClientStreamingClient[PutBlobRequest, PutBlobResponse]
 
 func (c *casClient) BatchPutBlobs(ctx context.Context, in *BatchPutBlobsRequest, opts ...grpc.CallOption) (*BatchPutBlobsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -131,15 +138,24 @@ func (c *casClient) BatchPutBlobs(ctx context.Context, in *BatchPutBlobsRequest,
 	return out, nil
 }
 
-func (c *casClient) GetBlob(ctx context.Context, in *GetBlobRequest, opts ...grpc.CallOption) (*GetBlobResponse, error) {
+func (c *casClient) GetBlob(ctx context.Context, in *GetBlobRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetBlobResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetBlobResponse)
-	err := c.cc.Invoke(ctx, Cas_GetBlob_FullMethodName, in, out, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &Cas_ServiceDesc.Streams[1], Cas_GetBlob_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	x := &grpc.GenericClientStream[GetBlobRequest, GetBlobResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
 }
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Cas_GetBlobClient = grpc.ServerStreamingClient[GetBlobResponse]
 
 func (c *casClient) BatchGetBlobs(ctx context.Context, in *BatchGetBlobsRequest, opts ...grpc.CallOption) (*BatchGetBlobsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -195,17 +211,21 @@ func (c *casClient) Flush(ctx context.Context, in *FlushRequest, opts ...grpc.Ca
 // All implementations must embed UnimplementedCasServer
 // for forward compatibility.
 type CasServer interface {
-	// Keeps a blob: on the host's disk, durably, before it answers, and in the bucket soon after.
-	// INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes'),
-	// OUT_OF_RANGE past the largest blob a call carries (48 MiB), RESOURCE_EXHAUSTED while the host's
-	// disk holds as much as it may of blobs not yet in the bucket (`[cas].disk_bytes`). A blob kept
-	// already is kept again at no cost.
-	PutBlob(context.Context, *PutBlobRequest) (*PutBlobResponse, error)
-	// Keeps each blob, as PutBlob does, answering for each: every one kept, or the reason why not.
+	// Streams a blob of any size (up to MAX_BLOB, board 15908, hotbed question 710) in chunks of at
+	// most 1 MiB, writing large blobs directly to a standalone pack on disk while hashing so the
+	// blob is never held whole in memory. Stored durably on disk before answering.
+	// INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes')
+	// or offsets are non-contiguous, OUT_OF_RANGE past MAX_BLOB or past 1 MiB per chunk,
+	// RESOURCE_EXHAUSTED while the host's disk holds as much as it may of blobs not yet in the bucket
+	// (`[cas].disk_bytes`). A blob kept already is kept again at no cost.
+	PutBlob(grpc.ClientStreamingServer[PutBlobRequest, PutBlobResponse]) error
+	// Keeps each small blob in a single unary batch, answering for each: every one kept, or the
+	// reason why not (16384 blobs and 48 MiB total at most).
 	BatchPutBlobs(context.Context, *BatchPutBlobsRequest) (*BatchPutBlobsResponse, error)
-	// The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere,
-	// UNAVAILABLE if the bucket may hold it and doesn't answer.
-	GetBlob(context.Context, *GetBlobRequest) (*GetBlobResponse, error)
+	// Streams the bytes of a blob of any size in chunks of at most 1 MiB (board 15908, hotbed
+	// question 710), from memory, local disk, peer, or bucket, never holding a large blob whole in
+	// memory: NOT_FOUND if nowhere, UNAVAILABLE if the bucket may hold it and doesn't answer.
+	GetBlob(*GetBlobRequest, grpc.ServerStreamingServer[GetBlobResponse]) error
 	// The bytes of each blob, as GetBlob finds them, each with its own status: their bytes together
 	// 48 MiB at most (OUT_OF_RANGE past it, asking for none).
 	BatchGetBlobs(context.Context, *BatchGetBlobsRequest) (*BatchGetBlobsResponse, error)
@@ -236,14 +256,14 @@ type CasServer interface {
 // pointer dereference when methods are called.
 type UnimplementedCasServer struct{}
 
-func (UnimplementedCasServer) PutBlob(context.Context, *PutBlobRequest) (*PutBlobResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method PutBlob not implemented")
+func (UnimplementedCasServer) PutBlob(grpc.ClientStreamingServer[PutBlobRequest, PutBlobResponse]) error {
+	return status.Error(codes.Unimplemented, "method PutBlob not implemented")
 }
 func (UnimplementedCasServer) BatchPutBlobs(context.Context, *BatchPutBlobsRequest) (*BatchPutBlobsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method BatchPutBlobs not implemented")
 }
-func (UnimplementedCasServer) GetBlob(context.Context, *GetBlobRequest) (*GetBlobResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetBlob not implemented")
+func (UnimplementedCasServer) GetBlob(*GetBlobRequest, grpc.ServerStreamingServer[GetBlobResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetBlob not implemented")
 }
 func (UnimplementedCasServer) BatchGetBlobs(context.Context, *BatchGetBlobsRequest) (*BatchGetBlobsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method BatchGetBlobs not implemented")
@@ -281,23 +301,12 @@ func RegisterCasServer(s grpc.ServiceRegistrar, srv CasServer) {
 	s.RegisterService(&Cas_ServiceDesc, srv)
 }
 
-func _Cas_PutBlob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(PutBlobRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CasServer).PutBlob(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cas_PutBlob_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CasServer).PutBlob(ctx, req.(*PutBlobRequest))
-	}
-	return interceptor(ctx, in, info, handler)
+func _Cas_PutBlob_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(CasServer).PutBlob(&grpc.GenericServerStream[PutBlobRequest, PutBlobResponse]{ServerStream: stream})
 }
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Cas_PutBlobServer = grpc.ClientStreamingServer[PutBlobRequest, PutBlobResponse]
 
 func _Cas_BatchPutBlobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(BatchPutBlobsRequest)
@@ -317,23 +326,16 @@ func _Cas_BatchPutBlobs_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Cas_GetBlob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetBlobRequest)
-	if err := dec(in); err != nil {
-		return nil, err
+func _Cas_GetBlob_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetBlobRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
 	}
-	if interceptor == nil {
-		return srv.(CasServer).GetBlob(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cas_GetBlob_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CasServer).GetBlob(ctx, req.(*GetBlobRequest))
-	}
-	return interceptor(ctx, in, info, handler)
+	return srv.(CasServer).GetBlob(m, &grpc.GenericServerStream[GetBlobRequest, GetBlobResponse]{ServerStream: stream})
 }
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Cas_GetBlobServer = grpc.ServerStreamingServer[GetBlobResponse]
 
 func _Cas_BatchGetBlobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(BatchGetBlobsRequest)
@@ -433,16 +435,8 @@ var Cas_ServiceDesc = grpc.ServiceDesc{
 	HandlerType: (*CasServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
-			MethodName: "PutBlob",
-			Handler:    _Cas_PutBlob_Handler,
-		},
-		{
 			MethodName: "BatchPutBlobs",
 			Handler:    _Cas_BatchPutBlobs_Handler,
-		},
-		{
-			MethodName: "GetBlob",
-			Handler:    _Cas_GetBlob_Handler,
 		},
 		{
 			MethodName: "BatchGetBlobs",
@@ -465,6 +459,17 @@ var Cas_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Cas_Flush_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "PutBlob",
+			Handler:       _Cas_PutBlob_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "GetBlob",
+			Handler:       _Cas_GetBlob_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "cladefs/cas/v1/cas.proto",
 }

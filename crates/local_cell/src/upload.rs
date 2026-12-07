@@ -2872,7 +2872,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             && let Some(held) = writer.held_for_handoff().await
                         {
                             let of = (writer.cell(), self.cell().bucket());
-                            host.takings.keep(of, token, Kept::of(held));
+                            let key = (of.0, of.1.map(str::to_owned));
+                            let raiser = make_raiser(
+                                Some(Arc::clone(host)),
+                                Arc::clone(&bucket),
+                                self.spawn.clone(),
+                                key,
+                            );
+                            host.takings.keep(of, token, Kept::of(held), raiser);
                         }
                         return self.fail(&writer, Failure::msg("the uploader stopped"));
                     }
@@ -3457,8 +3464,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let head = Head { fast_wal: None, ..head };
         let (state, _) = bucket_cell::writer::newborn(cell, head.epoch);
         let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let making = {
-            let (bucket, head, token) = (bucket.clone(), head.clone(), token.clone());
+            let (bucket, head, token, published, confirmed_token) = (
+                bucket.clone(),
+                head.clone(),
+                token.clone(),
+                published.clone(),
+                confirmed_token.clone(),
+            );
             async move {
                 // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as
                 // a slow bucket makes it, so that its commits, its close and the collector's passes
@@ -3466,12 +3481,44 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if bucket_cell::buggify!(0.2) {
                     bucket_cell::buggify::hold(Duration::from_secs(2)).await;
                 }
-                let head = Head { token: token.load(std::sync::atomic::Ordering::Acquire), ..head };
-                Ok(lifecycle::create_taken(&*bucket, cell, head).await?)
+                published.store(true, std::sync::atomic::Ordering::SeqCst);
+                let head = Head { token: token.load(std::sync::atomic::Ordering::SeqCst), ..head };
+                let held = lifecycle::create_taken(&*bucket, cell, head).await?;
+                confirmed_token.fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
+                // Best-effort post-create raise: NEVER fail making after the head landed
+                // (review 862 finding 5061); returning `Ok(held)` lets `Takings::settle` hand the
+                // landed head and desired token to the retrying background raiser.
+                match made_at_token(&bucket, cell, held.clone(), &token).await {
+                    Ok(raised) => {
+                        confirmed_token
+                            .fetch_max(raised.head.token, std::sync::atomic::Ordering::Release);
+                        Ok(raised)
+                    }
+                    // Head already landed; leave token raise to `Takings::settle`'s retrying raiser.
+                    Err(_) => Ok(held),
+                }
             }
         };
         let bucket_url = recovering.bucket().map(str::to_owned);
-        let planned = Plan { cell, bucket: bucket_url, head, keys, state, layer: None, token };
+        let raiser = make_raiser(
+            self.host.clone(),
+            Arc::clone(bucket),
+            self.spawn.clone(),
+            (cell, bucket_url.clone()),
+        );
+        let planned = Plan {
+            cell,
+            bucket: bucket_url,
+            head,
+            keys,
+            state,
+            layer: None,
+            token,
+            initial_token: placement,
+            published,
+            confirmed_token,
+            raiser,
+        };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
         self.open_unborn(recovering, options, storage, &unborn, placement)?;
         begin();
@@ -3527,8 +3574,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
         let base = bucket_cell::recovery::forked(state.clone(), cell);
         let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let making = {
-            let (bucket, head, token) = (bucket.clone(), head.clone(), token.clone());
+            let (bucket, head, token, published, confirmed_token) = (
+                bucket.clone(),
+                head.clone(),
+                token.clone(),
+                published.clone(),
+                confirmed_token.clone(),
+            );
             let (spawn, host) = (self.spawn.clone(), self.host.clone());
             async move {
                 // cladefs: BUGGIFY (board 16305): the fork's protocol long after its child opened,
@@ -3545,11 +3600,35 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     false => lifecycle::CheckpointHint::State(&state),
                 };
                 let forking = (cell, version, origin);
-                let forked = lifecycle::fork_claimed(&*bucket, forking, head, parents, hint).await;
+                let forked = lifecycle::fork_claimed_with_token(
+                    &*bucket,
+                    forking,
+                    head,
+                    parents,
+                    hint,
+                    Some((&published, &token)),
+                )
+                .await;
                 match forked {
                     Ok(held) => {
                         made();
-                        Ok(held)
+                        confirmed_token
+                            .fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
+                        // Best-effort post-create raise: NEVER fail making after the fork head
+                        // landed (review 862 finding 5061); returning `Ok(held)` lets
+                        // `Takings::settle` hand the landed head and desired token to the retrying
+                        // background raiser.
+                        match made_at_token(&bucket, cell, held.clone(), &token).await {
+                            Ok(raised) => {
+                                confirmed_token.fetch_max(
+                                    raised.head.token,
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                Ok(raised)
+                            }
+                            // Head already landed; leave token raise to `Takings::settle`'s retrying raiser.
+                            Err(_) => Ok(held),
+                        }
                     }
                     Err(err) => {
                         log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}");
@@ -3584,6 +3663,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         };
         let bucket_url = recovering.bucket().map(str::to_owned);
+        let raiser = make_raiser(
+            self.host.clone(),
+            Arc::clone(bucket),
+            self.spawn.clone(),
+            (cell, bucket_url.clone()),
+        );
         let planned = Plan {
             cell,
             bucket: bucket_url,
@@ -3592,6 +3677,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             state: base.state,
             layer: base.layer,
             token,
+            initial_token: placement,
+            published,
+            confirmed_token,
+            raiser,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
         self.open_unborn(recovering, options, storage, &unborn, placement)?;
@@ -4261,6 +4350,245 @@ enum AckOutcome {
     RetryLater,
 }
 
+/// Raises a freshly created `held` head until it carries at least the current value of `token`,
+/// retrying if `token` advances while `lifecycle::raise_token` is in flight (boards 16432, 16433).
+async fn made_at_token<B: bucket_cell::Bucket>(
+    bucket: &Arc<B>,
+    cell: CellId,
+    mut held: head::Held,
+    token: &std::sync::atomic::AtomicU64,
+) -> Result<head::Held, Failure> {
+    loop {
+        let desired = token.load(std::sync::atomic::Ordering::Acquire);
+        if held.head.token >= desired {
+            return Ok(held);
+        }
+        held = lifecycle::raise_token(&**bucket, cell, held, desired).await?;
+    }
+}
+
+/// Raises `cell`'s bucket head to at least `desired` using `lifecycle::place_token` (which fences
+/// lower-token holders instead of failing with `Fenced`), looping if `desired` advances while a
+/// CAS is in flight (boards 16432, 16433, review 859 findings 5027, 5028).
+async fn place_to_desired<B: bucket_cell::Bucket>(
+    bucket: &Arc<B>,
+    cell: CellId,
+    mut hint: Option<head::Held>,
+    desired: &std::sync::atomic::AtomicU64,
+) -> Result<(head::Held, bool), bucket_cell::Error> {
+    let mut same_holder = hint.is_some();
+    loop {
+        let target = desired.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(ref held) = hint
+            && held.head.token >= target
+        {
+            return Ok((hint.take().unwrap(), same_holder));
+        }
+        let (held, kept_same) =
+            lifecycle::place_token(&**bucket, cell, hint.take(), target).await?;
+        same_holder = same_holder && kept_same;
+        if held.head.token >= desired.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok((held, same_holder));
+        }
+        hint = same_holder.then_some(held);
+    }
+}
+
+/// Builds a [`crate::takings::Raiser`] that captures a `Weak<crate::Host>` (avoiding any
+/// `Host -> Takings -> Raiser -> Host` reference cycle; review 859 finding 5029) and spawns a
+/// `MakingCounted`-tracked task raising `held` to `desired` via `lifecycle::place_token` with
+/// backoff on transient errors (boards 16432, 16433, review 859 findings 5028, 5029).
+fn make_raiser<B: bucket_cell::Bucket + 'static>(
+    host: Option<Arc<crate::Host>>,
+    bucket: Arc<B>,
+    spawn: Spawn,
+    key: crate::takings::Key,
+) -> Option<crate::takings::Raiser> {
+    let weak_host = Arc::downgrade(&host?);
+    fn build<B: bucket_cell::Bucket + 'static>(
+        weak_host: std::sync::Weak<crate::Host>,
+        bucket: Arc<B>,
+        spawn: Spawn,
+        key: crate::takings::Key,
+    ) -> crate::takings::Raiser {
+        Arc::new(
+            move |held: head::Held,
+                  desired: Arc<std::sync::atomic::AtomicU64>,
+                  unuploaded: bool| {
+                let Some(host) = weak_host.upgrade() else { return };
+                let counted = crate::takings::Takings::making(&host);
+                let spawner = Arc::clone(&spawn);
+                let (weak_host, bucket, spawn, key) =
+                    (weak_host.clone(), Arc::clone(&bucket), Arc::clone(&spawn), key.clone());
+                let task = async move {
+                    let _counted = counted;
+                    let mut hint = Some(held);
+                    let mut failures = 0u32;
+                    loop {
+                        match place_to_desired(&bucket, key.0, hint.take(), &desired).await {
+                            Ok((raised, same_holder)) => {
+                                failures = 0;
+                                let next_raiser = same_holder.then(|| {
+                                    build(
+                                        weak_host.clone(),
+                                        Arc::clone(&bucket),
+                                        Arc::clone(&spawn),
+                                        key.clone(),
+                                    )
+                                });
+                                match host.takings.finish_raise(
+                                    &key,
+                                    &desired,
+                                    Ok((raised, same_holder)),
+                                    next_raiser,
+                                    unuploaded,
+                                ) {
+                                    Some(more) => hint = more,
+                                    None => return,
+                                }
+                            }
+                            Err(bucket_cell::Error::Deleted | bucket_cell::Error::NoCell) => {
+                                // Terminal bucket outcome: clear `Left::Raising` and wake waiters;
+                                // `finish_raise(..., Err(()))` always returns `None`.
+                                let _ = host.takings.finish_raise(
+                                    &key,
+                                    &desired,
+                                    Err(()),
+                                    None,
+                                    unuploaded,
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                if !host.takings.still_raising(&key, &desired) {
+                                    return;
+                                }
+                                failures = failures.saturating_add(1);
+                                log::warn!(
+                                    "cladefs: raising placement token for cell {} failed \
+                                     (attempt {failures}): {err}; retrying",
+                                    key.0
+                                );
+                                bucket.pause(failures).await;
+                            }
+                        }
+                    }
+                };
+                spawner(task.boxed());
+            },
+        )
+    }
+    Some(build(weak_host, bucket, spawn, key))
+}
+
+/// Synchronously ensures `cell`'s bucket head carries at least `token` before `PlaceCell`
+/// acknowledges success (doc-33, boards 16432, 16433, review 859 findings 5027, 5028):
+/// - If unborn at `>= token` or cached taking at `>= token`: returns `Ok(())` with 0 bucket RTTs.
+/// - If unborn below `token`: bumps `unborn.token`, awaits `making`, settles, and raises if needed.
+/// - If cached taking below `token` or absent from `Takings` (after restart/eviction): executes
+///   `lifecycle::place_token` synchronously before returning `Ok(())`, fencing any lower-token
+///   holder and propagating bucket failures rather than acknowledging an ineffective fence.
+pub async fn place_cell_on<B: bucket_cell::Bucket + 'static>(
+    host: &Arc<crate::Host>,
+    bucket: &Arc<B>,
+    cell: CellId,
+    bucket_url: Option<&str>,
+    token: u64,
+) -> Result<(), Failure> {
+    use crate::takings::PlaceStep;
+
+    struct AbortSyncRaise {
+        host: Arc<crate::Host>,
+        key: crate::takings::Key,
+        desired: Arc<std::sync::atomic::AtomicU64>,
+        unuploaded: bool,
+        armed: bool,
+    }
+    impl Drop for AbortSyncRaise {
+        fn drop(&mut self) {
+            if self.armed {
+                // Request cancelled mid-raise: clear `Left::Raising` and wake waiting callers;
+                // `finish_raise(..., Err(()))` always returns `None`.
+                let _ = self.host.takings.finish_raise(
+                    &self.key,
+                    &self.desired,
+                    Err(()),
+                    None,
+                    self.unuploaded,
+                );
+            }
+        }
+    }
+
+    loop {
+        match host.takings.place_sync_step(cell, bucket_url, token) {
+            PlaceStep::Done => return Ok(()),
+            PlaceStep::SettleUnborn(key) => {
+                host.takings.settle(key);
+            }
+            PlaceStep::AwaitMaking { key, making } => {
+                // `settle` and the next loop iteration inspect the bucket outcome directly,
+                // fencing any landed head even if `making` resolved with an error.
+                let _ = making.await;
+                host.takings.settle(key);
+            }
+            PlaceStep::WaitRaising(listener) => {
+                listener.await;
+            }
+            PlaceStep::RaiseDirect => {
+                match lifecycle::place_token(&**bucket, cell, None, token).await {
+                    Ok(_) => return Ok(()),
+                    Err(err) => return Err(Failure::Bucket(err)),
+                }
+            }
+            PlaceStep::RaiseNow { key, desired, mut hint, raiser, unuploaded } => {
+                let mut abort = AbortSyncRaise {
+                    host: Arc::clone(host),
+                    key: key.clone(),
+                    desired: Arc::clone(&desired),
+                    unuploaded,
+                    armed: true,
+                };
+                loop {
+                    match place_to_desired(bucket, cell, hint.take(), &desired).await {
+                        Ok((raised, same_holder)) => {
+                            let next_raiser = same_holder.then(|| raiser.clone()).flatten();
+                            match host.takings.finish_raise(
+                                &key,
+                                &desired,
+                                Ok((raised, same_holder)),
+                                next_raiser,
+                                unuploaded,
+                            ) {
+                                Some(more) => hint = more,
+                                None => {
+                                    abort.armed = false;
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            // Propagate every bucket error — including `NoCell`, because a host
+                            // without an active in-process `Left::Unborn` entry cannot fence an
+                            // outstanding pre-crash head create (review 866 finding 5092). Clear
+                            // `Left::Raising` and wake waiters (`finish_raise(..., Err(()))`
+                            // always returns `None`).
+                            let _ = host.takings.finish_raise(
+                                &key,
+                                &desired,
+                                Err(()),
+                                None,
+                                unuploaded,
+                            );
+                            abort.armed = false;
+                            return Err(Failure::Bucket(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 /// cladefs: whether `cell`'s record, read again by a GET now, is still the object `read` read, no
 /// write of it since: a take, a deletion or a shred (doc-33, Trusting a state).
 async fn unchanged_since<B: bucket_cell::Bucket>(

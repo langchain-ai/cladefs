@@ -2190,6 +2190,12 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.dir.barrier()?)
     }
 
+    /// cladefs: places this already-open cell at `token` through its held directory lock
+    /// (review 869 finding 5100), returning the written [`crate::LiveCellMeta`].
+    pub fn place_token(&self, token: u64, force: bool) -> Result<crate::LiveCellMeta, Error> {
+        crate::host::place_meta(self.dir.as_ref(), token, force)
+    }
+
     /// cladefs: makes a new cell in `dir` as [`LocalCell::make`] does, whole, kept nowhere, and
     /// opens it: one whose cell the bucket holds nothing of ([`Opening::new`]), as the cell's own
     /// tests' are.

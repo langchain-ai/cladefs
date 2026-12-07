@@ -1103,7 +1103,11 @@ mod linux_main {
         let req = BatchPutBlobsRequest {
             blobs: specs
                 .iter()
-                .map(|(_, s)| PutBlobRequest { digest: Some(s.digest()), data: s.materialize() })
+                .map(|(_, s)| PutBlobRequest {
+                    digest: Some(s.digest()),
+                    data: s.materialize(),
+                    offset: 0,
+                })
                 .collect(),
         };
         let inc_before = hosts[host_idx].fetch_incarnation().await;
@@ -1172,6 +1176,29 @@ mod linux_main {
         }
     }
 
+    fn put_blob_chunks(
+        digest: Digest,
+        data: Vec<u8>,
+    ) -> impl futures::Stream<Item = PutBlobRequest> {
+        const CHUNK: usize = 1 << 20;
+        let mut chunks = Vec::new();
+        if data.is_empty() {
+            chunks.push(PutBlobRequest { digest: Some(digest), data, offset: 0 });
+        } else {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let end = (offset + CHUNK).min(data.len());
+                chunks.push(PutBlobRequest {
+                    digest: (offset == 0).then(|| digest.clone()),
+                    data: data[offset..end].to_vec(),
+                    offset: offset as u64,
+                });
+                offset = end;
+            }
+        }
+        futures::stream::iter(chunks)
+    }
+
     async fn op_put_blob(
         hosts: &[HostTarget; 2],
         oracle: &Mutex<OracleState>,
@@ -1191,8 +1218,8 @@ mod linux_main {
             metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let req = PutBlobRequest { digest: Some(spec.digest()), data: spec.materialize() };
-        match tokio::time::timeout(RPC_TIMEOUT, client.put_blob(req)).await {
+        let stream = put_blob_chunks(spec.digest(), spec.materialize());
+        match tokio::time::timeout(RPC_TIMEOUT, client.put_blob(stream)).await {
             Ok(Ok(_)) => {
                 oracle.lock().unwrap().record_put_ok(host_idx, idx, inc_before);
                 metrics.puts_ok.fetch_add(1, Ordering::Relaxed);
@@ -1279,6 +1306,7 @@ mod linux_main {
                 .map(|(_, spec)| PutBlobRequest {
                     digest: Some(spec.digest()),
                     data: spec.materialize(),
+                    offset: 0,
                 })
                 .collect(),
         };
@@ -1363,10 +1391,23 @@ mod linux_main {
             metrics.transient_errs.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let req = GetBlobRequest { digest: Some(spec.digest()), hint_peer: hint_peer.to_owned() };
-        match tokio::time::timeout(RPC_TIMEOUT, client.get_blob(req)).await {
-            Ok(Ok(resp)) => {
-                let data = resp.into_inner().data;
+        let req = GetBlobRequest {
+            digest: Some(spec.digest()),
+            hint_peer: hint_peer.to_owned(),
+            offset: 0,
+            limit: 0,
+        };
+        let get_res = tokio::time::timeout(RPC_TIMEOUT, async {
+            let mut stream = client.get_blob(req).await?.into_inner();
+            let mut data = Vec::new();
+            while let Some(chunk) = stream.message().await? {
+                data.extend_from_slice(&chunk.data);
+            }
+            Ok::<Vec<u8>, tonic::Status>(data)
+        })
+        .await;
+        match get_res {
+            Ok(Ok(data)) => {
                 spec.verify_bytes(
                     &data,
                     &format!("GetBlob host={} hint={hint_peer:?}", hosts[host_idx].name),
@@ -2236,10 +2277,7 @@ mod linux_main {
             if let Ok(mut other_client) = hosts[other].cas_client().await
                 && tokio::time::timeout(
                     Duration::from_millis(800),
-                    other_client.put_blob(PutBlobRequest {
-                        digest: Some(spec.digest()),
-                        data: spec.materialize(),
-                    }),
+                    other_client.put_blob(put_blob_chunks(spec.digest(), spec.materialize())),
                 )
                 .await
                 .is_ok_and(|r| r.is_ok())
@@ -2294,11 +2332,11 @@ mod linux_main {
         let payload = materialize_raw(rng.next_u64(), 128, BlobShape::Incompressible);
         let mut bad_sha = cas::sha256(&payload);
         bad_sha[0] ^= 0x01;
-        let req = PutBlobRequest {
-            digest: Some(Digest { sha256: bad_sha.to_vec(), size: payload.len() as u64 }),
-            data: payload,
-        };
-        match tokio::time::timeout(RPC_TIMEOUT, client.put_blob(req)).await {
+        let stream = put_blob_chunks(
+            Digest { sha256: bad_sha.to_vec(), size: payload.len() as u64 },
+            payload,
+        );
+        match tokio::time::timeout(RPC_TIMEOUT, client.put_blob(stream)).await {
             Ok(Ok(_)) => {
                 fail_hard(
                     "cas_bad_digest_accepted",

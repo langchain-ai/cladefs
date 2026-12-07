@@ -511,10 +511,42 @@ impl<B: Bucket + 'static, C: PartCache + 'static> CladefsCell<B, C> {
                     .await
                     .map_err(|e| anyhow!("{e}"))?;
                 let origin = head_val.origin();
+                // Use `recover_under_from` so layout-39 cells walk segments acknowledged by GET
+                // past the newest epoch state's `end` instead of returning a stale disk image
+                // (board 16406).
                 let recovered =
-                    recovery::recover_from(&*bucket, cell, origin, Some(head_val), &ring)
+                    recovery::recover_under_from(&*bucket, cell, origin, Some(head_val), &ring)
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
+                // Latest read-only open requires a live head: if recovery restarted through
+                // `states::view` after the cell's record disappeared, fail with `NoCell` instead
+                // of opening an empty or stale-origin device (review 859 finding 5030).
+                let Some(ref walked) = recovered.head else {
+                    return Err(anyhow!(Error::NoCell));
+                };
+                if walked.deleted() {
+                    return Err(anyhow!(Error::Deleted));
+                }
+                if walked.shredded {
+                    return Err(anyhow!(keys::shredded(cell)));
+                }
+                if walked.forking().is_some() {
+                    return Err(anyhow!(Error::NoCell));
+                }
+                if walked.promoting.is_some() {
+                    bail!("cell {cell} is mid-promotion and cannot be opened yet");
+                }
+                if let Some(fw) = &walked.fast_wal
+                    && let Some(active_wal) = &fw.active
+                {
+                    bail!(
+                        "cell {cell} has an active Linux fast WAL (epoch {}, bucket {}); \
+                         open a pinned committed version or replay on Linux before reading \
+                         latest",
+                        active_wal.epoch,
+                        active_wal.bucket
+                    );
+                }
                 let ev = origin.map(|o| (o, evidence_tenant.unwrap_or(cell.tenant)));
                 (ring, recovered.state, ev)
             }

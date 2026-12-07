@@ -945,6 +945,489 @@ pub(crate) async fn read_at_gen(
     }
 }
 
+/// Outcome of [`read_stream`]: distinguishes whether any bytes were already forwarded to the
+/// caller's gRPC stream (so a pre-first-byte miss/404 can still fall through to discovery/retry,
+/// while a mid-stream error terminates the stream cleanly).
+#[derive(Debug)]
+pub(crate) enum StreamReadOutcome {
+    /// Bytes (or a terminal mid-stream error) were sent to `tx`.
+    Streamed,
+    /// Coordinate was absent/stale before any byte was sent to `tx`.
+    Missing,
+    /// Negative read's retirement was superseded before any byte was sent to `tx`.
+    Superseded,
+    /// Transient bucket I/O error before any byte was sent to `tx`.
+    Failed(String),
+}
+
+/// Slice size for streaming ranged bucket GETs of large raw CAS blobs (4 MiB).
+const BUCKET_STREAM_SLICE: u64 = 4 << 20;
+
+/// Streams `req_len` bytes starting at `req_offset` of `digest` from `remote` in the bucket into
+/// `tx` in chunks of at most `STREAM_CHUNK` (1 MiB) without holding large raw blobs whole in
+/// memory (board 15908). Always verifies full-blob CRC32C and SHA-256 (even for ranged or
+/// zero-length reads) and holds back the final chunk (or empty chunk) until verification succeeds
+/// so corrupt bytes or deleted packs can never return `Ok` (review 861 #5039/#5040).
+pub(crate) async fn read_stream(
+    cas: &Cas,
+    digest: &Digest,
+    remote: &Remote,
+    seen_gen: u64,
+    req_offset: u64,
+    req_len: u64,
+    tx: &tokio::sync::mpsc::Sender<Result<super::proto::GetBlobResponse, tonic::Status>>,
+) -> StreamReadOutcome {
+    use sha2::Digest as _;
+    let stored = remote.stored;
+    if stored.raw_len != digest.size {
+        return StreamReadOutcome::Missing;
+    }
+    let Some(req_end) = req_offset.checked_add(req_len) else {
+        return StreamReadOutcome::Missing;
+    };
+    if req_end > digest.size {
+        return StreamReadOutcome::Missing;
+    }
+    // Compressed blobs are bounded to `<= MAX_UNARY_BLOB` by `Stored::plausible`; verify via
+    // `read_at_gen` and emit the requested range (or a verified empty chunk if `req_len == 0`).
+    if stored.encoding != format::Encoding::Raw {
+        return match read_at_gen(cas, digest, remote, seen_gen).await {
+            Ok(ReadAtGen::Found(outcome)) => {
+                if req_len == 0 {
+                    let _ = tx
+                        .send(Ok(super::proto::GetBlobResponse {
+                            data: Vec::new(),
+                            offset: req_offset,
+                        }))
+                        .await;
+                    return StreamReadOutcome::Streamed;
+                }
+                let start = req_offset as usize;
+                let end = req_end as usize;
+                let slice = outcome.bytes.get(start..end).unwrap_or_default();
+                let mut pos = 0usize;
+                while pos < slice.len() {
+                    let take = (slice.len() - pos).min(format::STREAM_CHUNK);
+                    if tx
+                        .send(Ok(super::proto::GetBlobResponse {
+                            data: slice[pos..pos + take].to_vec(),
+                            offset: req_offset + pos as u64,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pos += take;
+                }
+                StreamReadOutcome::Streamed
+            }
+            Ok(ReadAtGen::Missing) => StreamReadOutcome::Missing,
+            Ok(ReadAtGen::Superseded) => StreamReadOutcome::Superseded,
+            Err(err) => StreamReadOutcome::Failed(err),
+        };
+    }
+    if stored.len != stored.raw_len {
+        return StreamReadOutcome::Missing;
+    }
+    let Some(range_end) = stored.offset.checked_add(stored.len) else {
+        return StreamReadOutcome::Missing;
+    };
+    if tx.is_closed() {
+        return StreamReadOutcome::Streamed;
+    }
+    // Pin the live object's version/size with an initial `HEAD` and enforce `If-Match` / version
+    // matching on every 4 MiB range GET so concurrent replacement cannot mix two object versions
+    // (review 865 #5078). Abort promptly on receiver cancellation (#5085).
+    let head = tokio::select! {
+        biased;
+        () = tx.closed() => return StreamReadOutcome::Streamed,
+        res = tokio::time::timeout(DEADLINE, cas.bucket.head(&remote.key)) => res,
+    };
+    let pinned = match head {
+        Ok(Ok(meta)) if range_end > meta.size => {
+            let retired = cas.retire_if_current(&digest.sha, remote, seen_gen);
+            return if retired {
+                StreamReadOutcome::Missing
+            } else {
+                StreamReadOutcome::Superseded
+            };
+        }
+        Ok(Ok(meta)) => meta,
+        Ok(Err(Error::NotFound)) => {
+            log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
+            let retired =
+                cas.retire_pack_and_coord_if_current(&remote.key, &digest.sha, remote, seen_gen);
+            return if retired {
+                StreamReadOutcome::Missing
+            } else {
+                StreamReadOutcome::Superseded
+            };
+        }
+        Ok(Err(err)) => {
+            return StreamReadOutcome::Failed(format!(
+                "reading {} of {}: {err}",
+                format::hex(&digest.sha),
+                remote.key
+            ));
+        }
+        Err(_) => {
+            return StreamReadOutcome::Failed(format!(
+                "reading {}: no answer within {DEADLINE:?}",
+                remote.key
+            ));
+        }
+    };
+    let mut crc = extent_frame::Crc::new();
+    let mut sha = sha2::Sha256::new();
+    let mut sent_any = false;
+    let mut pos = 0u64;
+    let mut held_final: Option<(u64, Vec<u8>)> = None;
+    while pos < digest.size {
+        if tx.is_closed() {
+            return StreamReadOutcome::Streamed;
+        }
+        let slice_len = (digest.size - pos).min(BUCKET_STREAM_SLICE);
+        let Some(bucket_start) = stored.offset.checked_add(pos) else {
+            return StreamReadOutcome::Missing;
+        };
+        let Some(bucket_end) = bucket_start.checked_add(slice_len) else {
+            return StreamReadOutcome::Missing;
+        };
+        if bucket_end > range_end {
+            return StreamReadOutcome::Missing;
+        }
+        let range = ByteRange::Bounded(bucket_start..bucket_end);
+        let fetched = tokio::select! {
+            biased;
+            () = tx.closed() => return StreamReadOutcome::Streamed,
+            res = tokio::time::timeout(
+                DEADLINE,
+                cas.bucket.get_range_meta(&remote.key, range, Some(&pinned.version)),
+            ) => res,
+        };
+        let bytes = match fetched {
+            Ok(Ok((bytes, slice_meta)))
+                if bytes.len() as u64 == slice_len && slice_meta.size == pinned.size =>
+            {
+                bytes
+            }
+            Ok(Ok((short, slice_meta))) => {
+                let msg = format!(
+                    "reading {} of {}: unexpected range response (len={} want={slice_len}, size={} want={})",
+                    format::hex(&digest.sha),
+                    remote.key,
+                    short.len(),
+                    slice_meta.size,
+                    pinned.size
+                );
+                if !sent_any {
+                    return StreamReadOutcome::Failed(msg);
+                }
+                let _ = tx.send(Err(tonic::Status::unavailable(msg))).await;
+                return StreamReadOutcome::Streamed;
+            }
+            Ok(Err(Error::Precondition)) => {
+                let msg = format!(
+                    "reading {} of {}: object version changed mid-stream",
+                    format::hex(&digest.sha),
+                    remote.key
+                );
+                if !sent_any {
+                    return StreamReadOutcome::Failed(msg);
+                }
+                let _ = tx.send(Err(tonic::Status::unavailable(msg))).await;
+                return StreamReadOutcome::Streamed;
+            }
+            Ok(Err(Error::NotFound)) => {
+                log::warn!(
+                    "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
+                    remote.key
+                );
+                let retired = cas.retire_pack_and_coord_if_current(
+                    &remote.key,
+                    &digest.sha,
+                    remote,
+                    seen_gen,
+                );
+                if !sent_any {
+                    return if retired {
+                        StreamReadOutcome::Missing
+                    } else {
+                        StreamReadOutcome::Superseded
+                    };
+                }
+                let _ = tx
+                    .send(Err(tonic::Status::unavailable(format!(
+                        "{}: vanished mid-stream from {}",
+                        format::hex(&digest.sha),
+                        remote.key
+                    ))))
+                    .await;
+                return StreamReadOutcome::Streamed;
+            }
+            Ok(Err(err)) => {
+                if !sent_any {
+                    return StreamReadOutcome::Failed(format!(
+                        "reading {} of {}: {err}",
+                        format::hex(&digest.sha),
+                        remote.key
+                    ));
+                }
+                let _ = tx
+                    .send(Err(tonic::Status::unavailable(format!(
+                        "reading {} of {}: {err}",
+                        format::hex(&digest.sha),
+                        remote.key
+                    ))))
+                    .await;
+                return StreamReadOutcome::Streamed;
+            }
+            Err(_) => {
+                let msg = format!("reading {}: no answer within {DEADLINE:?}", remote.key);
+                if !sent_any {
+                    return StreamReadOutcome::Failed(msg);
+                }
+                let _ = tx.send(Err(tonic::Status::unavailable(msg))).await;
+                return StreamReadOutcome::Streamed;
+            }
+        };
+        crc.update(&bytes);
+        sha.update(&bytes);
+        // Emit only the intersection of `[pos .. pos + slice_len]` with `[req_offset .. req_end]`,
+        // holding back the final requested chunk until full-blob CRC32C + SHA-256 succeed.
+        let slice_end = pos + slice_len;
+        let emit_start = pos.max(req_offset);
+        let emit_end = slice_end.min(req_end);
+        if emit_start < emit_end {
+            let mut sub = (emit_start - pos) as usize;
+            let sub_end = (emit_end - pos) as usize;
+            while sub < sub_end {
+                let take = (sub_end - sub).min(format::STREAM_CHUNK);
+                let chunk_off = pos + sub as u64;
+                let is_very_last = chunk_off + take as u64 == req_end;
+                let data = bytes[sub..sub + take].to_vec();
+                if is_very_last {
+                    held_final = Some((chunk_off, data));
+                } else {
+                    sent_any = true;
+                    if tx
+                        .send(Ok(super::proto::GetBlobResponse { data, offset: chunk_off }))
+                        .await
+                        .is_err()
+                    {
+                        return StreamReadOutcome::Streamed;
+                    }
+                }
+                sub += take;
+            }
+        }
+        pos += slice_len;
+    }
+    let actual_crc = crc.finish();
+    let actual_sha: Sha = sha.finalize().into();
+    if actual_crc != stored.crc || actual_sha != digest.sha {
+        bucket_cell::buggify::probe("cas_corrupt_detected");
+        cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+        log::error!(
+            "cladefsd: CAS: {} at {}: corrupt during streaming bucket read: forgotten",
+            format::hex(&digest.sha),
+            remote.key
+        );
+        let retired = cas.retire_if_current(&digest.sha, remote, seen_gen);
+        if !sent_any {
+            return if retired {
+                StreamReadOutcome::Missing
+            } else {
+                StreamReadOutcome::Superseded
+            };
+        }
+        let _ = tx
+            .send(Err(tonic::Status::data_loss(format!(
+                "{}: corrupt bytes in {}",
+                format::hex(&digest.sha),
+                remote.key
+            ))))
+            .await;
+        return StreamReadOutcome::Streamed;
+    }
+    if req_len == 0 {
+        let _ = tx
+            .send(Ok(super::proto::GetBlobResponse { data: Vec::new(), offset: req_offset }))
+            .await;
+    } else if let Some((offset, data)) = held_final {
+        let _ = tx.send(Ok(super::proto::GetBlobResponse { data, offset })).await;
+    }
+    bucket_cell::buggify::probe("cas_hit_bucket");
+    cas.counts.from_bucket.fetch_add(1, Ordering::Relaxed);
+    let _ = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
+    StreamReadOutcome::Streamed
+}
+
+/// Outcome of [`verify_at_gen`]: mirrors [`ReadAtGen`] without retaining large raw blob bytes in
+/// memory (review 865 #5077/#5078).
+pub(crate) enum VerifyAtGen {
+    Found { confirmed: bool, verified_direct: bool },
+    Missing,
+    Superseded,
+}
+
+/// Verifies that `digest` is intact at `remote` in the bucket under `seen_gen` without
+/// materializing large raw blobs whole in memory, pinning every 4 MiB range GET to the initial
+/// `HEAD` object version so concurrent replacement cannot mix two versions (review 861 #5042,
+/// review 865 #5077/#5078).
+pub(crate) async fn verify_at_gen(
+    cas: &Cas,
+    digest: &Digest,
+    remote: &Remote,
+    seen_gen: u64,
+) -> Result<VerifyAtGen, String> {
+    use sha2::Digest as _;
+    let stored = remote.stored;
+    if stored.raw_len != digest.size {
+        return Ok(VerifyAtGen::Missing);
+    }
+    if stored.encoding != format::Encoding::Raw || stored.len <= format::MAX_UNARY_BLOB {
+        return match read_at_gen(cas, digest, remote, seen_gen).await? {
+            ReadAtGen::Found(outcome) => Ok(VerifyAtGen::Found {
+                confirmed: outcome.confirmed,
+                verified_direct: outcome.verified_direct,
+            }),
+            ReadAtGen::Missing => Ok(VerifyAtGen::Missing),
+            ReadAtGen::Superseded => Ok(VerifyAtGen::Superseded),
+        };
+    }
+    if stored.len != stored.raw_len {
+        return Ok(VerifyAtGen::Missing);
+    }
+    let Some(range_end) = stored.offset.checked_add(stored.len) else {
+        return Ok(VerifyAtGen::Missing);
+    };
+    let pinned = match tokio::time::timeout(DEADLINE, cas.bucket.head(&remote.key)).await {
+        Ok(Ok(meta)) if range_end > meta.size => {
+            let retired = cas.retire_if_current(&digest.sha, remote, seen_gen);
+            return Ok(if retired { VerifyAtGen::Missing } else { VerifyAtGen::Superseded });
+        }
+        Ok(Ok(meta)) => meta,
+        Ok(Err(Error::NotFound)) => {
+            log::warn!("cladefsd: CAS: {} not in the bucket, as was said: forgotten", remote.key);
+            let retired =
+                cas.retire_pack_and_coord_if_current(&remote.key, &digest.sha, remote, seen_gen);
+            return Ok(if retired { VerifyAtGen::Missing } else { VerifyAtGen::Superseded });
+        }
+        Ok(Err(err)) => {
+            return Err(format!("verifying {} of {}: {err}", format::hex(&digest.sha), remote.key));
+        }
+        Err(_) => {
+            return Err(format!("verifying {}: no answer within {DEADLINE:?}", remote.key));
+        }
+    };
+    let mut crc = extent_frame::Crc::new();
+    let mut sha = sha2::Sha256::new();
+    let mut pos = 0u64;
+    while pos < digest.size {
+        let slice_len = (digest.size - pos).min(BUCKET_STREAM_SLICE);
+        let Some(bucket_start) = stored.offset.checked_add(pos) else {
+            return Ok(VerifyAtGen::Missing);
+        };
+        let Some(bucket_end) = bucket_start.checked_add(slice_len) else {
+            return Ok(VerifyAtGen::Missing);
+        };
+        if bucket_end > range_end {
+            return Ok(VerifyAtGen::Missing);
+        }
+        let range = ByteRange::Bounded(bucket_start..bucket_end);
+        let bytes = match tokio::time::timeout(
+            DEADLINE,
+            cas.bucket.get_range_meta(&remote.key, range, Some(&pinned.version)),
+        )
+        .await
+        {
+            Ok(Ok((bytes, slice_meta)))
+                if bytes.len() as u64 == slice_len && slice_meta.size == pinned.size =>
+            {
+                bytes
+            }
+            Ok(Ok((short, slice_meta))) => {
+                return Err(format!(
+                    "verifying {} of {}: unexpected range response (len={} want={slice_len}, size={} want={})",
+                    format::hex(&digest.sha),
+                    remote.key,
+                    short.len(),
+                    slice_meta.size,
+                    pinned.size
+                ));
+            }
+            Ok(Err(Error::Precondition)) => {
+                return Err(format!(
+                    "verifying {} of {}: object version changed during verification",
+                    format::hex(&digest.sha),
+                    remote.key
+                ));
+            }
+            Ok(Err(Error::NotFound)) => {
+                log::warn!(
+                    "cladefsd: CAS: {} not in the bucket, as was said: forgotten",
+                    remote.key
+                );
+                let retired = cas.retire_pack_and_coord_if_current(
+                    &remote.key,
+                    &digest.sha,
+                    remote,
+                    seen_gen,
+                );
+                return Ok(if retired { VerifyAtGen::Missing } else { VerifyAtGen::Superseded });
+            }
+            Ok(Err(err)) => {
+                return Err(format!(
+                    "verifying {} of {}: {err}",
+                    format::hex(&digest.sha),
+                    remote.key
+                ));
+            }
+            Err(_) => {
+                return Err(format!("verifying {}: no answer within {DEADLINE:?}", remote.key));
+            }
+        };
+        crc.update(&bytes);
+        sha.update(&bytes);
+        pos += slice_len;
+    }
+    let actual_crc = crc.finish();
+    let actual_sha: Sha = sha.finalize().into();
+    if actual_crc != stored.crc || actual_sha != digest.sha {
+        bucket_cell::buggify::probe("cas_corrupt_detected");
+        cas.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+        log::error!(
+            "cladefsd: CAS: {} at {}: corrupt during streaming verification: forgotten",
+            format::hex(&digest.sha),
+            remote.key
+        );
+        let retired = cas.retire_if_current(&digest.sha, remote, seen_gen);
+        return Ok(if retired { VerifyAtGen::Missing } else { VerifyAtGen::Superseded });
+    }
+    let outcome = cas.confirm_remote_if_current(digest.sha, remote.clone(), seen_gen);
+    Ok(VerifyAtGen::Found {
+        confirmed: outcome.confirmed,
+        verified_direct: outcome.verified_direct,
+    })
+}
+
+/// Verifies that `digest` is intact at `remote` in the bucket without materializing large raw
+/// blobs whole in memory (review 861 #5042, review 865 #5077/#5078). Returns `Ok(Some(confirmed))`
+/// when intact, `Ok(None)` when missing/corrupt/superseded, and `Err` on transient bucket outages.
+pub(crate) async fn verify(
+    cas: &Cas,
+    digest: &Digest,
+    remote: &Remote,
+) -> Result<Option<bool>, String> {
+    let seen_gen = cas.quarantine_gen();
+    match verify_at_gen(cas, digest, remote, seen_gen).await? {
+        VerifyAtGen::Found { confirmed, .. } => Ok(Some(confirmed)),
+        VerifyAtGen::Missing | VerifyAtGen::Superseded => Ok(None),
+    }
+}
+
 /// Why a pack's table, or a manifest, was not read.
 enum Unread {
     /// What the bucket holds is not one: passed over.

@@ -68,18 +68,18 @@ jobs:
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
       - name: Build
-        run: cargo nextest run -p cladefs --lib --no-run
+        run: cargo nextest run -p cladefsd --lib --no-run
       - name: The compromised VM process, at 160 times its cases
         env:
           SHARD: ${{ matrix.shard }}
         run: |
           export PROPTEST_RNG_SEED=$(( (GITHUB_RUN_NUMBER - 1) * 4 + SHARD + 1 ))
-          test='cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it'
+          test='tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it'
           again="PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES"
           mkdir -p hunt
-          echo "# At $GITHUB_SHA: $again cargo nextest run -p cladefs --lib -E 'test(=$test)'" > hunt/replay
+          echo "# At $GITHUB_SHA: $again cargo nextest run -p cladefsd --lib -E 'test(=$test)'" > hunt/replay
           status=0
-          cargo nextest run -p cladefs --lib -E "test(=$test)" > hunt/nextest.log 2>&1 || status=$?
+          cargo nextest run -p cladefsd --lib -E "test(=$test)" > hunt/nextest.log 2>&1 || status=$?
           # What failed alone: a failing case's output is its every connection's log.
           grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |Fail\(Reason|bytes held, of at most|Summary' \
             hunt/nextest.log | cut -c1-2000 || true

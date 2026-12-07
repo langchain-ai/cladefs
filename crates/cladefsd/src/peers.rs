@@ -1625,10 +1625,12 @@ impl Server {
 
 #[tonic::async_trait]
 impl proto::peer_server::Peer for Server {
+    type CasReadStream = crate::cas::peer::CasReadStream;
+
     async fn cas_read(
         &self,
         request: Request<proto::CasReadRequest>,
-    ) -> Result<Response<proto::CasReadResponse>, Status> {
+    ) -> Result<Response<Self::CasReadStream>, Status> {
         let request = request.into_inner();
         let cas = self.cas(request.asker.as_ref())?;
         Ok(Response::new(crate::cas::peer::serve_read(&cas, request).await?))
@@ -1680,14 +1682,15 @@ impl proto::peer_server::Peer for Server {
             incarnation,
             token,
             site: self.site.clone(),
+            streaming_migrate_file: true,
         }))
     }
 
     async fn migrate_file(
         &self,
-        request: Request<proto::MigrateFileRequest>,
+        request: Request<tonic::Streaming<proto::MigrateFileRequest>>,
     ) -> Result<Response<proto::MigrateFileResponse>, Status> {
-        crate::migration::target::file(&self.daemon, request.into_inner()).await?;
+        crate::migration::target::file_stream(&self.daemon, request.into_inner()).await?;
         Ok(Response::new(proto::MigrateFileResponse {}))
     }
 

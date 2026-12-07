@@ -4059,3 +4059,367 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
     store.fail_state_put.store(false, Ordering::Release);
     Arc::try_unwrap(fail_parent).ok().expect("test holds sole Arc<OpenCell>").close().await;
 }
+
+/// Boards 16432 & 16433:
+/// 1. When `PlaceCell` (or an adopting opening that closes before making finishes) raises an
+///    unborn cell's placement token past the maker's initial token with no pending WAL, settlement
+///    reconciles the bucket head to the higher token instead of caching a stale taking (#16432).
+/// 2. When `PlaceCell` arrives after settlement already cached `Left::Taken`, or chains again
+///    while a background raise is in flight, `Takings::place` + `finish_raise` reconcile the
+///    bucket head to the highest accepted token so no lower-token host can take the cell (#16433).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unborn_settlement_and_post_settle_place_reconcile_higher_placement_token() {
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    #[derive(Debug)]
+    struct GateHeadPutStore {
+        inner: object_store::memory::InMemory,
+        put_gate: std::sync::Mutex<
+            Option<(String, Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>,
+        >,
+    }
+    impl std::fmt::Display for GateHeadPutStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GateHeadPutStore")
+        }
+    }
+    impl object_store::ObjectStore for GateHeadPutStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let key = location.to_string();
+            let gate = {
+                let mut g = self.put_gate.lock().unwrap();
+                if g.as_ref().is_some_and(|(suffix, ..)| key.ends_with(suffix)) {
+                    g.take()
+                } else {
+                    None
+                }
+            };
+            let loc = location.clone();
+            Box::pin(async move {
+                if let Some((_, sem, notify)) = gate {
+                    notify.notify_one();
+                    sem.acquire().await.unwrap().forget();
+                }
+                self.inner.put_opts(&loc, payload, opts).await
+            })
+        }
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let host = crate::Host::new();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(GateHeadPutStore {
+        inner: object_store::memory::InMemory::new(),
+        put_gate: std::sync::Mutex::new(None),
+    });
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "board-16432").unrouted());
+    let bucket_url = format!("memory:///board-16432-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+
+    let keeping_at =
+        |token: u64| local_cell::upload::Options { token, ..host_cell::keeping_on(&host).unwrap() };
+
+    // 1. Board 16432: maker captures token 9, PlaceCell records 10, an opening adopts at 10 and
+    //    closes with no pending WAL before making finishes -> settlement must raise head to 10.
+    let sem1 = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered1 = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some(("/head".to_owned(), Arc::clone(&sem1), Arc::clone(&entered1)));
+    let p1 = dir.path().join("cell-16432");
+    let c1 = Opening::keeping_on(Arc::clone(&host), keeping_at(9))
+        .create_kept(&p1, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    let id1 = c1.cell();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered1.notified()).await.unwrap();
+    c1.close().await;
+    let p1_place = p1.clone();
+    let host_place = Arc::clone(&host);
+    local_cell::upload::blocking(move || OpenCell::place_on(&host_place, &p1_place, 10)).unwrap();
+    let adopted = Opening::keeping_on(Arc::clone(&host), keeping_at(10)).open(&p1).await.unwrap();
+    adopted.close().await;
+    sem1.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
+        .await
+        .unwrap();
+    let h1 = bucket_cell::head::live(&*bucket, id1).await.unwrap().unwrap();
+    assert_eq!(h1.token, 10, "board 16432: settlement must reconcile head token to 10");
+    assert!(
+        matches!(
+            bucket_cell::Writer::open(bucket.clone(), id1, 99, 9).await,
+            Err(bucket_cell::Error::Stale)
+        ),
+        "board 16432: another host must not take cell at stale token 9 after placement 10"
+    );
+
+    // 2. Board 16433: PlaceCell arrives AFTER settlement already cached `Left::Taken(9)`, AND a
+    //    second PlaceCell (11) chains while the raise 9 -> 10 PUT is in flight -> head reaches 11.
+    let p2 = dir.path().join("cell-16433");
+    let c2 = Opening::keeping_on(Arc::clone(&host), keeping_at(9))
+        .create_kept(&p2, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    let id2 = c2.cell();
+    c2.close().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
+        .await
+        .unwrap();
+    assert_eq!(bucket_cell::head::live(&*bucket, id2).await.unwrap().unwrap().token, 9);
+
+    let sem2 = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some(("/head".to_owned(), Arc::clone(&sem2), Arc::clone(&entered2)));
+    let p2_a = p2.clone();
+    let host_a = Arc::clone(&host);
+    local_cell::upload::blocking(move || OpenCell::place_on(&host_a, &p2_a, 10)).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered2.notified()).await.unwrap();
+    let p2_b = p2.clone();
+    let host_b = Arc::clone(&host);
+    local_cell::upload::blocking(move || OpenCell::place_on(&host_b, &p2_b, 11)).unwrap();
+    sem2.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
+        .await
+        .unwrap();
+    let h2 = bucket_cell::head::live(&*bucket, id2).await.unwrap().unwrap();
+    assert_eq!(
+        h2.token, 11,
+        "board 16433: post-settlement and chained PlaceCell must raise bucket head to 11"
+    );
+    assert!(
+        matches!(
+            bucket_cell::Writer::open(bucket.clone(), id2, 100, 10).await,
+            Err(bucket_cell::Error::Stale)
+        ),
+        "board 16433: stale token 10 must be refused after placement 11"
+    );
+
+    // 3. Review 859 finding 5028 & review 862 finding 5062: synchronous `OpenCell::place_bucket_on`
+    //    fences even when a second host raced and took the cell at token 11 (changing holder/epoch),
+    //    the fence holds IMMEDIATELY on return without waiting for `makings_settled()`, AND the
+    //    active lower-token writer's layout-39 GET-only `acknowledge()` is fenced (`Error::Fenced`).
+    let racer = bucket_cell::Writer::open(bucket.clone(), id2, 777, 11).await.unwrap();
+    OpenCell::place_bucket_on(&host, &p2, 12, &bucket).await.unwrap();
+    assert_eq!(
+        bucket_cell::head::live(&*bucket, id2).await.unwrap().unwrap().token,
+        12,
+        "finding 5028: place_bucket_on must synchronously fence lower-token holder to 12"
+    );
+    assert!(
+        matches!(
+            bucket_cell::Writer::open(bucket.clone(), id2, 778, 11).await,
+            Err(bucket_cell::Error::Stale)
+        ),
+        "finding 5028: token 11 must be refused immediately after place_bucket_on(12) returns"
+    );
+    let racer_seg = racer
+        .add_segment(
+            bucket_cell::SegmentBuilder::from(bucket_cell::Commit {
+                tag: 1,
+                ..bucket_cell::Commit::default()
+            })
+            .close(&mut racer.chain())
+            .frame_as(racer.keys().encrypting(), racer.framing()),
+        )
+        .unwrap();
+    racer.upload(racer_seg).await.unwrap();
+    assert_eq!(
+        racer.acknowledge().await,
+        Err(bucket_cell::Error::Fenced),
+        "finding 5062: place_bucket_on must rotate holder so an active lower-token writer's \
+         GET-only acknowledge fails with Fenced"
+    );
+    // Review 866 finding 5090: on layout 39, fencing a foreign holder must also advance epoch
+    // without opening it (`mid_take() == true`, `trusted() == false`) so late states written by
+    // the fenced writer are never trusted by readers.
+    let after_fence = bucket_cell::states::trusted(&*bucket, id2).await.unwrap().unwrap();
+    if after_fence.of_states() {
+        assert!(
+            !after_fence.trusted(),
+            "finding 5090: fencing a foreign holder via place_bucket_on must leave record \
+             mid-take (untrusted) until the next claim opens its epoch"
+        );
+    }
+
+    // 4. Review 859 finding 5027: on a fresh Host with an empty `Takings` cache (simulating
+    //    restart or cache eviction), `place_bucket_on` must still raise the bucket head to 13
+    //    synchronously before returning.
+    let fresh_host = crate::Host::new();
+    host_cell::use_bucket_on(&fresh_host, &bucket_url, Arc::clone(&bucket));
+    OpenCell::place_bucket_on(&fresh_host, &p2, 13, &bucket).await.unwrap();
+    assert_eq!(
+        bucket_cell::head::live(&*bucket, id2).await.unwrap().unwrap().token,
+        13,
+        "finding 5027: place_bucket_on on a fresh Host must raise bucket head to 13"
+    );
+    assert!(
+        matches!(
+            bucket_cell::Writer::open(bucket.clone(), id2, 779, 12).await,
+            Err(bucket_cell::Error::Stale)
+        ),
+        "finding 5027: token 12 must be refused immediately after fresh-host placement 13"
+    );
+
+    // 4a. Review 866 finding 5092: on a fresh Host with an empty `Takings` cache, `place_bucket_on`
+    //     MUST NOT acknowledge `Ok(())` when the bucket head is missing (`NoCell`), because an
+    //     earlier crashed host may still have an in-flight create at a lower token.
+    let sem_no_head = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered_no_head = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some(("/head".to_owned(), Arc::clone(&sem_no_head), Arc::clone(&entered_no_head)));
+    let p_no_head = dir.path().join("cell-5092-no-head");
+    let c_no_head = Opening::keeping_on(Arc::clone(&host), keeping_at(9))
+        .create_kept(&p_no_head, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_no_head.notified())
+        .await
+        .unwrap();
+    c_no_head.close().await;
+    assert!(
+        OpenCell::place_bucket_on(&fresh_host, &p_no_head, 10, &bucket).await.is_err(),
+        "finding 5092: fresh host place_bucket_on must refuse NoCell instead of acknowledging"
+    );
+    sem_no_head.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
+        .await
+        .unwrap();
+
+    // 4b. Review 862 finding 5059: a cancelled `PlaceCell(10)` retry while an unborn cell's
+    //     bucket head PUT is still in flight at token 9 MUST NOT falsely return `Done` before the
+    //     bucket head is actually confirmed at token 10.
+    let sem3 = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered3 = Arc::new(tokio::sync::Notify::new());
+    *store.put_gate.lock().unwrap() =
+        Some(("/head".to_owned(), Arc::clone(&sem3), Arc::clone(&entered3)));
+    let p3 = dir.path().join("cell-5059");
+    let c3 = Opening::keeping_on(Arc::clone(&host), keeping_at(9))
+        .create_kept(&p3, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    let id3 = c3.cell();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered3.notified()).await.unwrap();
+    c3.close().await;
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            OpenCell::place_bucket_on(&host, &p3, 10, &bucket),
+        )
+        .await
+        .is_err(),
+        "finding 5059: first PlaceCell(10) must block while in-flight head PUT is at token 9"
+    );
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            OpenCell::place_bucket_on(&host, &p3, 10, &bucket),
+        )
+        .await
+        .is_err(),
+        "finding 5059: retried PlaceCell(10) after cancellation must STILL block until bucket \
+         head reaches 10"
+    );
+    sem3.add_permits(1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        OpenCell::place_bucket_on(&host, &p3, 10, &bucket),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bucket_cell::head::live(&*bucket, id3).await.unwrap().unwrap().token,
+        10,
+        "finding 5059: bucket head must carry token 10 once retried PlaceCell(10) returns Ok"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
+        .await
+        .unwrap();
+
+    // 5. Review 859 finding 5029: settled `Left::Taken` entries carrying a `Raiser` must NOT keep
+    //    their owning `local_cell::Host` alive through a reference cycle.
+    let weak_local = Arc::downgrade(host.local());
+    drop(host);
+    assert!(
+        weak_local.upgrade().is_none(),
+        "finding 5029: dropping Host with settled cached takings must release local_cell::Host"
+    );
+}
