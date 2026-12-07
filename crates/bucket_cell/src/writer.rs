@@ -117,6 +117,15 @@ struct UncountedPub {
     removed_named: BTreeSet<u64>,
 }
 
+/// RAII guard tracking an active layout-39 state publication under `Writer::held` (board 16672).
+struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
+
+impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
+    fn drop(&mut self) {
+        self.0.inner().in_flight_state = false;
+    }
+}
+
 /// The bytes of an object a writer uploads, read only as its upload goes, within the writer's
 /// budget, and held only while it does.
 #[derive(Clone)]
@@ -321,6 +330,11 @@ struct Inner {
     /// #4978), preventing a cancelled `acknowledge` or `write_state` from rolling back published
     /// bucket state.
     uncounted_pub: Option<UncountedPub>,
+    /// Whether a layout-39 state publication (`write_state` or fused `acknowledge_by_get`) is
+    /// currently executing under `self.held`, so concurrent non-version-cutting `acknowledge_by_get`
+    /// calls do not mistake its in-flight `uncounted_pub` for a cancelled publication and stall on
+    /// `self.held` (board 16672).
+    in_flight_state: bool,
     /// cladefs: bounded, structurally shared snapshots captured when each version's cutting
     /// segment is acknowledged and pruned on explicit drops, rolling `keep_last` retention, and
     /// FIFO cap so live forks (`Uploader::fork_version`) pass `CheckpointHint::State` without
@@ -510,6 +524,7 @@ impl<B: Bucket> Writer<B> {
                 since_state: 0,
                 cut_at: BTreeMap::new(),
                 uncounted_pub: None,
+                in_flight_state: false,
                 version_states: BTreeMap::new(),
                 version_state_order: std::collections::VecDeque::new(),
                 cached_spent: None,
@@ -1123,8 +1138,10 @@ impl<B: Bucket> Writer<B> {
     /// (rule `prefix_before_get`), then one GET of the record, which must find it this writer's
     /// taking still ([`states::count`]), with no lock nor spacing: a GET may be in flight while
     /// segments upload, and one covers every segment that returned before it was sent. A state
-    /// follows if what it acknowledged cuts a version, crosses the fast WAL switch, or a
-    /// checkpoint landed, or every [`STATE_EVERY`] segments.
+    /// follows inline only if what it acknowledged cuts a version (or an abandoned uncounted
+    /// publication must be counted); the periodic [`STATE_EVERY`] state runs off the
+    /// acknowledgement reply path via [`Writer::periodic_state_due`] and
+    /// [`Writer::write_periodic_state`] (board 16672).
     ///
     /// Board 16543: when `prefix_before_get` holds, no lazy-open first state is uncounted
     /// (`~s.lazy`), and a state write is already due for `(through, cuts)` (such as a live fork's
@@ -1138,13 +1155,17 @@ impl<B: Bucket> Writer<B> {
     async fn acknowledge_by_get(&self) -> Result<Option<u64>, Error> {
         let Some(Naming { through, cuts, .. }) = self.naming()? else {
             // Nothing new: what it recovered is acknowledged only once its lazy open's first
-            // state counts (review 739), and any previously initiated uncounted state publication
-            // must be counted before returning (review 850 #4978).
+            // state counts (review 739), and any retired version cuts or previously abandoned
+            // uncounted state publication must be counted before returning (review 850 #4978,
+            // review 914 #5339). Capture `acked` under the SAME `inner` lock as the barrier check
+            // so returning cannot race ahead to a newer segment whose version cut is still
+            // unpublished (review 918 #5367).
             self.settle().await?;
-            if self.inner().uncounted_pub.is_some() {
+            let (acked, due) = self.inline_barrier_snapshot();
+            if due {
                 self.write_state(false, |head| head).await?;
             }
-            return Ok(self.inner().state.through);
+            return Ok(acked);
         };
         failpoint!("writer::acknowledge");
         // A lazy open's first state returned first, so that this GET counts it with the prefix
@@ -1155,6 +1176,7 @@ impl<B: Bucket> Writer<B> {
             // (`specs/bucket`'s `WriteState`, `~s.lazy`).
             self.settle().await?;
             let mut held = self.held.lock().await;
+            let _in_flight = self.enter_in_flight_state();
             let prepared = self.prepare_state_with(&held, Some((through, &cuts)), |head| head)?;
             let needs_write = prepared.next != held.head || self.inner().uncounted_pub.is_some();
             if needs_write {
@@ -1180,19 +1202,26 @@ impl<B: Bucket> Writer<B> {
                         return Err(error.clone());
                     }
                     self.landed_state_locked(&mut inner, &mut held, prepared, n)?;
-                    inner.state.through
+                    Self::published_through_locked(&inner, &held)
                 };
+                drop(_in_flight);
                 drop(held);
                 failpoint!("writer::acknowledged");
                 return Ok(acked);
             }
-            if let Some(done) = self.inner().state.through
+            let done = {
+                let inner = self.inner();
+                Self::published_through_locked(&inner, &held)
+            };
+            if let Some(done) = done
                 && done >= through
             {
+                drop(_in_flight);
                 drop(held);
                 failpoint!("writer::acknowledged");
                 return Ok(Some(done));
             }
+            drop(_in_flight);
             drop(held);
         }
         if let Some(first) = first
@@ -1217,25 +1246,76 @@ impl<B: Bucket> Writer<B> {
                 _ => (through, cuts),
             },
         };
-        let due = {
+        let (acked, due) = {
             // Retire segments and publish their cuts under the same `inner` lock so a concurrent
             // `landed_state` cannot observe the snapshot before its cut is in `inner.cuts`
-            // (review 834 #4916).
+            // (review 834 #4916), and capture `acked` under that same lock so returning cannot
+            // race ahead to a newer segment whose version cut is still unpublished (review 918
+            // #5367).
             let mut inner = self.inner();
             let before = inner.state.through;
             self.retire_locked(&mut inner, through)?;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
             let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
             inner.cuts.extend(fresh);
-            !inner.cuts.is_empty()
-                || inner.since_state >= STATE_EVERY
-                || inner.uncounted_pub.is_some()
+            // Periodic `STATE_EVERY` state writes run asynchronously off the acknowledgement
+            // reply path (`Writer::periodic_state_due` / `Writer::write_periodic_state`, board
+            // 16672); only version cuts and abandoned uncounted publications stay inline.
+            let due =
+                !inner.cuts.is_empty() || (!inner.in_flight_state && inner.uncounted_pub.is_some());
+            (inner.state.through, due)
         };
         if due {
             self.write_state(false, |head| head).await?;
         }
         failpoint!("writer::acknowledged");
-        Ok(self.inner().state.through)
+        Ok(acked)
+    }
+
+    /// Snapshots `inner.state.through` together with whether an inline state barrier is required
+    /// before returning (either a retired version cut is still awaiting publication in
+    /// `inner.cuts`, or a previous state write was cancelled after `states::create` and before
+    /// `states::count`; review 850 #4978, review 914 #5339, review 918 #5367).
+    fn inline_barrier_snapshot(&self) -> (Option<u64>, bool) {
+        let inner = self.inner();
+        let due =
+            !inner.cuts.is_empty() || (!inner.in_flight_state && inner.uncounted_pub.is_some());
+        (inner.state.through, due)
+    }
+
+    /// Returns the highest segment through which every version cut is published in `held.head`
+    /// (falling back to `inner.state.through` when no unpublished cuts are pending in
+    /// `inner.cuts`; review 918 #5367).
+    fn published_through_locked(inner: &Inner, held: &Held) -> Option<u64> {
+        inner.state.through.map(|through| {
+            if inner.cuts.is_empty() {
+                through
+            } else {
+                through.min(held.head.end.saturating_sub(1))
+            }
+        })
+    }
+
+    /// Whether an inline state barrier is currently pending (used by tests to drive overlapping
+    /// acknowledgements deterministically).
+    #[cfg(test)]
+    fn has_inline_state_work(&self) -> bool {
+        self.inline_barrier_snapshot().1
+    }
+
+    /// Whether a previous state write was cancelled after initiating `states::create` and before
+    /// `states::count` completed (as opposed to a state write currently in flight under
+    /// `self.held`; review 850 #4978, board 16672).
+    #[cfg(test)]
+    fn has_abandoned_uncounted_pub(&self) -> bool {
+        let inner = self.inner();
+        !inner.in_flight_state && inner.uncounted_pub.is_some()
+    }
+
+    /// Marks a layout-39 state write in flight under `self.held` and clears the flag on drop.
+    fn enter_in_flight_state(&self) -> InFlightStateGuard<'_, B> {
+        self.inner().in_flight_state = true;
+        InFlightStateGuard(self)
     }
 
     /// Records `prepared` as the monotonic uncounted publication floor before `states::create`
@@ -1250,9 +1330,11 @@ impl<B: Bucket> Writer<B> {
         });
     }
 
-    /// Whether acknowledging segments through `through` (with version cuts `cuts`) already requires
-    /// writing an epoch state, so [`Writer::acknowledge_by_get`] can fuse `PUT state` + `GET head`
-    /// (board 16543).
+    /// Whether acknowledging segments through `through` (with version cuts `cuts`) requires an
+    /// inline epoch state write (version cut or abandoned uncounted publication), so
+    /// [`Writer::acknowledge_by_get`] can fuse `PUT state` + `GET head` (board 16543, board
+    /// 16672). Periodic `STATE_EVERY` states are written off the reply path via
+    /// [`Writer::write_periodic_state`].
     fn state_due_for(
         &self,
         through: u64,
@@ -1265,11 +1347,28 @@ impl<B: Bucket> Writer<B> {
         let before = inner.state.through;
         let fresh_cuts =
             cuts.iter().any(|(at, _)| *at <= through && before.is_none_or(|done| *at > done));
-        let retiring = u64::try_from(inner.pending.range(..=through).count()).unwrap_or(u64::MAX);
         Ok(!inner.cuts.is_empty()
             || fresh_cuts
-            || inner.since_state.saturating_add(retiring) >= STATE_EVERY
-            || inner.uncounted_pub.is_some())
+            || (!inner.in_flight_state && inner.uncounted_pub.is_some()))
+    }
+
+    /// Whether at least [`STATE_EVERY`] layout-39 segments have been acknowledged by GET since
+    /// the last counted state (board 16672), so the caller can publish a periodic state off the
+    /// commit acknowledgement reply path via [`Writer::write_periodic_state`].
+    pub fn periodic_state_due(&self) -> bool {
+        self.states && self.inner().since_state >= STATE_EVERY
+    }
+
+    /// Writes a periodic layout-39 state naming all segments acknowledged so far (board 16672),
+    /// serialized one at a time under `self.held` just like any other [`Writer::write_state`]
+    /// call. Rechecks `since_state >= STATE_EVERY` under `self.held` so a concurrent checkpoint or
+    /// version state that already reset `since_state` skips a redundant PUT + GET (review 918
+    /// #5368). No-op outside layout 39 or when nothing new needs naming.
+    pub async fn write_periodic_state(&self) -> Result<(), Error> {
+        if !self.states {
+            return Ok(());
+        }
+        self.write_state_if(false, true, |head| head).await
     }
 
     /// cladefs: writes the writer's next state (layout 39, doc-33): what `change` makes of its
@@ -1285,10 +1384,24 @@ impl<B: Bucket> Writer<B> {
         force: bool,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<(), Error> {
+        self.write_state_if(force, false, change).await
+    }
+
+    async fn write_state_if(
+        &self,
+        force: bool,
+        only_if_periodic_due: bool,
+        change: impl FnOnce(layout::Head) -> layout::Head,
+    ) -> Result<(), Error> {
         self.settle().await?;
         let mut held = self.held.lock().await;
+        if only_if_periodic_due && self.inner().since_state < STATE_EVERY {
+            return Ok(());
+        }
+        let _in_flight = self.enter_in_flight_state();
         let prepared = self.prepare_state(&held, change)?;
-        if !force && prepared.next == held.head && self.inner().uncounted_pub.is_none() {
+        let has_uncounted = self.inner().uncounted_pub.is_some();
+        if !force && prepared.next == held.head && !has_uncounted {
             return Ok(());
         }
         let n = self.numbered();
@@ -1463,7 +1576,8 @@ impl<B: Bucket> Writer<B> {
         next.state = Some((self.epoch, n));
         held.head = next;
         inner.cuts.retain(|(_, cut)| !named.contains(&cut.id));
-        inner.since_state = 0;
+        inner.since_state =
+            inner.state.through.map_or(0, |through| through.saturating_add(1).saturating_sub(end));
         let covered: Vec<u64> =
             (inner.cut_at.iter()).filter(|&(_, &at)| at < end).map(|(&id, _)| id).collect();
         for id in covered {
@@ -1975,7 +2089,7 @@ mod tests {
     }
 
     /// Adds a segment of `commit` alone to `writer`, closed on its chain: returns its number.
-    fn add(writer: &Writer<ObjectBucket>, commit: Commit) -> Result<u64, Error> {
+    fn add<B: Bucket>(writer: &Writer<B>, commit: Commit) -> Result<u64, Error> {
         writer.add_segment(
             SegmentBuilder::from(commit)
                 .close(&mut writer.chain())
@@ -4354,6 +4468,243 @@ mod tests {
                     after.dropped
                 );
             });
+        }
+
+        /// Board 16672: cancelling `write_periodic_state` after `PUT state` lands and before
+        /// `states::count` completes leaves `uncounted_pub` set with `in_flight_state == false`,
+        /// so the next `acknowledge()` counts the abandoned state and never rolls back `end`.
+        #[test]
+        fn cancelled_periodic_state_write_is_counted_by_next_acknowledge() {
+            use crate::testing::{Fault, SimBucket};
+            use std::task::Context;
+
+            let storage = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = SimBucket::new().with_ratchet(storage);
+            let (writer, _) = bucket.served(async {
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap()
+            });
+
+            for i in 1..=STATE_EVERY {
+                let seg = add(&writer, Commit { tag: i, ..Commit::default() }).unwrap();
+                bucket.served(writer.upload(seg)).0.unwrap();
+                bucket.served(writer.acknowledge()).0.unwrap();
+            }
+            assert!(
+                writer.periodic_state_due(),
+                "periodic_state_due must be true after STATE_EVERY acknowledged segments"
+            );
+
+            // Start `write_periodic_state`, let `PUT state` land, and drop the future before the
+            // counting `GET head` completes.
+            let states_before = bucket.journal().iter().filter(|k| k.contains("/state/")).count();
+            {
+                let mut writing = std::pin::pin!(writer.write_periodic_state());
+                let mut context = Context::from_waker(futures::task::noop_waker_ref());
+                while bucket.journal().iter().filter(|k| k.contains("/state/")).count()
+                    == states_before
+                {
+                    assert!(writing.as_mut().poll(&mut context).is_pending());
+                    bucket.complete(0, Fault::None);
+                }
+            }
+            assert!(
+                writer.has_abandoned_uncounted_pub(),
+                "dropping write_periodic_state mid-flight must leave abandoned uncounted_pub"
+            );
+            assert!(bucket.served(writer.held_for_handoff()).0.is_none());
+
+            // Next `acknowledge()` (even with no new segments) counts the abandoned state and
+            // clears `uncounted_pub`.
+            bucket.served(writer.acknowledge()).0.unwrap();
+            assert!(!writer.has_abandoned_uncounted_pub());
+            assert!(!writer.periodic_state_due());
+            let head = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_eq!(head.end, STATE_EVERY);
+        }
+
+        /// Review 914 #5338: two overlapping `acknowledge()` calls selecting the same version cut
+        /// must both complete cleanly without deadlocking on `self.inner()` when the second drops
+        /// `InFlightStateGuard`.
+        #[test]
+        fn overlapping_version_acknowledgements_do_not_deadlock() {
+            use crate::testing::{Fault, SimBucket};
+            use std::task::{Context, Poll};
+
+            let storage = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = SimBucket::new().with_ratchet(storage);
+            let (writer, _) = bucket.served(async {
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap()
+            });
+            let a = cut(&writer, 1, version(0xa, None)).unwrap();
+            bucket.served(writer.upload(a)).0.unwrap();
+
+            let mut ack1 = std::pin::pin!(writer.acknowledge());
+            let mut ack2 = std::pin::pin!(writer.acknowledge());
+            let mut context = Context::from_waker(futures::task::noop_waker_ref());
+            let (mut done1, mut done2) = (None, None);
+            // Poll both once so both enter the fused path on `a` (`ack1` holds `held`, `ack2`
+            // waits for `held`).
+            assert!(ack1.as_mut().poll(&mut context).is_pending());
+            assert!(ack2.as_mut().poll(&mut context).is_pending());
+            while done1.is_none() || done2.is_none() {
+                if bucket.waiting() > 0 {
+                    bucket.complete(0, Fault::None);
+                }
+                if done1.is_none()
+                    && let Poll::Ready(res) = ack1.as_mut().poll(&mut context)
+                {
+                    done1 = Some(res);
+                }
+                if done2.is_none()
+                    && let Poll::Ready(res) = ack2.as_mut().poll(&mut context)
+                {
+                    done2 = Some(res);
+                }
+            }
+            assert_eq!(done1.unwrap(), Ok(Some(a)));
+            assert_eq!(done2.unwrap(), Ok(Some(a)));
+            let head = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_eq!(ids(&head), vec![0xa]);
+        }
+
+        /// Review 914 #5339: when a lazy-take acknowledgement retires a version cut and enters its
+        /// cut-state `PUT state`, an overlapping empty-prefix `acknowledge()` must stay pending
+        /// until the cut state lands and counts rather than reporting the cut uploaded early.
+        #[test]
+        fn empty_prefix_acknowledge_waits_for_in_flight_version_cut() {
+            use crate::testing::{Fault, SimBucket};
+            use std::task::{Context, Poll};
+
+            let storage = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = SimBucket::new().with_ratchet(storage);
+            let (lazy, _) = bucket.served(async {
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let first = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                let s = add(&first, Commit { tag: 1, ..Commit::default() }).unwrap();
+                first.upload(s).await.unwrap();
+                first.acknowledge().await.unwrap();
+                drop(first);
+                Writer::open_lazily(bucket.clone(), CELL, 11, 0).await.unwrap()
+            });
+            let v = cut(&lazy, 2, version(0xa, None)).unwrap();
+            bucket.served(lazy.upload(v)).0.unwrap();
+
+            let mut ack1 = std::pin::pin!(lazy.acknowledge());
+            let mut context = Context::from_waker(futures::task::noop_waker_ref());
+            // Drive `ack1` until it has retired `v` into `inner.cuts` and entered its cut-state
+            // `write_state`, with the cut-state PUT still pending in `bucket`.
+            while !lazy.has_inline_state_work() {
+                assert!(ack1.as_mut().poll(&mut context).is_pending());
+                bucket.complete(0, Fault::None);
+            }
+            assert!(
+                ack1.as_mut().poll(&mut context).is_pending(),
+                "ack1 must still be awaiting its cut-state publication"
+            );
+
+            // An overlapping empty-prefix `acknowledge()` must wait for the cut state too.
+            let mut ack2 = std::pin::pin!(lazy.acknowledge());
+            assert!(
+                ack2.as_mut().poll(&mut context).is_pending(),
+                "review 914 #5339: empty-prefix acknowledge must not return while a retired \
+                 version cut is still awaiting state publication"
+            );
+
+            let (mut done1, mut done2) = (None, None);
+            while done1.is_none() || done2.is_none() {
+                if bucket.waiting() > 0 {
+                    bucket.complete(0, Fault::None);
+                }
+                if done1.is_none()
+                    && let Poll::Ready(res) = ack1.as_mut().poll(&mut context)
+                {
+                    done1 = Some(res);
+                }
+                if done2.is_none()
+                    && let Poll::Ready(res) = ack2.as_mut().poll(&mut context)
+                {
+                    done2 = Some(res);
+                }
+            }
+            assert_eq!(done1.unwrap(), Ok(Some(v)));
+            assert_eq!(done2.unwrap(), Ok(Some(v)));
+            let head = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_eq!(ids(&head), vec![0xa]);
+        }
+
+        /// Review 918 #5367 & #5368:
+        /// 1. An empty-prefix `acknowledge()` started before a lazy-take version cut uploads never
+        ///    returns that newer cut segment before the cut state counts.
+        /// 2. A queued `write_periodic_state()` rechecks `since_state >= STATE_EVERY` under
+        ///    `self.held` so a concurrent state write that already reset `since_state` avoids a
+        ///    redundant PUT + GET.
+        #[test]
+        fn periodic_state_skips_redundant_write_after_concurrent_state_resets_since_state() {
+            use crate::testing::{Fault, SimBucket};
+            use std::task::{Context, Poll};
+
+            let storage = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+            let bucket = SimBucket::new().with_ratchet(storage);
+            let (writer, _) = bucket.served(async {
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap()
+            });
+
+            // Acknowledge STATE_EVERY segments so `periodic_state_due()` is true.
+            for i in 1..=STATE_EVERY {
+                let seg = add(&writer, Commit { tag: i, ..Commit::default() }).unwrap();
+                bucket.served(writer.upload(seg)).0.unwrap();
+                bucket.served(writer.acknowledge()).0.unwrap();
+            }
+            assert!(writer.periodic_state_due());
+
+            // Upload 1 more segment (unacknowledged for now), then start a checkpoint and drive it
+            // until it acquires `self.held` (its checkpoint object PUT has finished and its
+            // `/state/` PUT is pending in `bucket`), then queue `write_periodic_state()` behind
+            // `self.held`.
+            let extra = add(&writer, Commit { tag: STATE_EVERY + 1, ..Commit::default() }).unwrap();
+            bucket.served(writer.upload(extra)).0.unwrap();
+
+            let mut checkpointing = std::pin::pin!(writer.checkpoint());
+            let mut periodic = std::pin::pin!(writer.write_periodic_state());
+            let mut context = Context::from_waker(futures::task::noop_waker_ref());
+            let states_before = bucket.journal().iter().filter(|k| k.contains("/state/")).count();
+            // Advance `checkpointing` past its checkpoint PUT until its `/state/` PUT is waiting
+            // in `bucket`, guaranteeing `checkpointing` holds `self.held`.
+            assert!(checkpointing.as_mut().poll(&mut context).is_pending());
+            while bucket.waiting() > 0 && !bucket.describe(0).contains("/state/") {
+                bucket.complete(0, Fault::None);
+                assert!(checkpointing.as_mut().poll(&mut context).is_pending());
+            }
+            assert!(
+                bucket.waiting() > 0 && bucket.describe(0).contains("/state/"),
+                "checkpoint must have reached its /state/ PUT under self.held"
+            );
+            // Queue `periodic` on `self.held` while `checkpointing` is mid-`write_state`.
+            assert!(periodic.as_mut().poll(&mut context).is_pending());
+
+            // Drive `checkpointing` to completion, then acknowledge `extra` so `since_state == 1`
+            // (`prepared.next != held.head` even though `since_state < STATE_EVERY`).
+            while checkpointing.as_mut().poll(&mut context).is_pending() {
+                if bucket.waiting() > 0 {
+                    bucket.complete(0, Fault::None);
+                }
+            }
+            bucket.served(writer.acknowledge()).0.unwrap();
+            let states_after_cp = bucket.journal().iter().filter(|k| k.contains("/state/")).count();
+            assert_eq!(states_after_cp, states_before + 1);
+
+            assert_eq!(
+                periodic.as_mut().poll(&mut context),
+                Poll::Ready(Ok(())),
+                "review 918 #5368: queued write_periodic_state must return immediately without \
+                 issuing a redundant PUT when since_state < STATE_EVERY"
+            );
+            let states_after_periodic =
+                bucket.journal().iter().filter(|k| k.contains("/state/")).count();
+            assert_eq!(states_after_periodic, states_after_cp);
         }
     }
 }

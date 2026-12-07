@@ -5027,3 +5027,203 @@ async fn live_fork_local_pins_scratch_during_upload_and_checks_format_gate() {
     );
     gated_parent.close().await;
 }
+
+/// Board 16672: the periodic layout-39 `STATE_EVERY` (256th segment) state write runs
+/// asynchronously off the commit acknowledgement reply path, so neither the 256th nor 257th
+/// durable sync waits on a `/state/` PUT while the background state write still lands and settles
+/// cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_state_write_at_256th_segment_runs_off_sync_reply_path() {
+    use bucket_cell::object_bucket::ObjectBucket;
+    use object_store::ObjectStore;
+
+    #[derive(Debug)]
+    struct GateStatePutStore {
+        inner: object_store::memory::InMemory,
+        gate: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>>,
+    }
+
+    impl std::fmt::Display for GateStatePutStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "GateStatePutStore")
+        }
+    }
+
+    impl ObjectStore for GateStatePutStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let gate = if location.as_ref().contains("/state/") {
+                self.gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            Box::pin(async move {
+                if let Some((sem, entered)) = gate {
+                    entered.notify_one();
+                    let _permit = sem.acquire().await.unwrap();
+                }
+                self.inner.put_opts(location, payload, opts).await
+            })
+        }
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let host = crate::Host::new();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(GateStatePutStore {
+        inner: object_store::memory::InMemory::new(),
+        gate: std::sync::Mutex::new(None),
+    });
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "board-16672").unrouted());
+    let bucket_url = format!("memory:///board-16672-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+
+    // Set `checkpoint_every` above 256 so only the periodic `STATE_EVERY = 256` state fires here.
+    let mut keeping = Opening::here_on(Arc::clone(&host)).unwrap().keeping;
+    keeping.checkpoint_every = 10_000;
+    let open = Opening::keeping_on(Arc::clone(&host), keeping)
+        .create_kept(
+            dir.path().join("cell"),
+            64 << 20,
+            CellOf::New(host_cell::DEFAULT_TENANT),
+            &bucket_url,
+        )
+        .await
+        .unwrap();
+    let cell_id = open.cell();
+
+    // Commit 255 individual durable segments so the 256th crosses `STATE_EVERY = 256`.
+    for i in 1..=255u32 {
+        let root = format!("seg-{i}");
+        open.commit(Some(root.as_bytes())).await.unwrap();
+    }
+
+    // Arm the `/state/` PUT gate before the 256th segment: if `STATE_EVERY` still ran inline on
+    // `Writer::acknowledge`, commit 256 (or 257) would deadlock on this semaphore. Release the
+    // gate via an RAII guard declared AFTER `open` so a timeout panic releases any blocked PUT
+    // before `OpenCell::drop` drains the uploader (review 914 #5342).
+    struct ReleaseGate(Arc<tokio::sync::Semaphore>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) {
+            self.0.add_permits(16);
+        }
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(0));
+    let _release_gate = ReleaseGate(Arc::clone(&sem));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    *store.gate.lock().unwrap() = Some((Arc::clone(&sem), Arc::clone(&entered)));
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), open.commit(Some(b"seg-256")))
+        .await
+        .expect("board 16672: 256th segment commit must not block on periodic /state/ PUT")
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("board 16672: background periodic /state/ PUT must be triggered at 256th segment");
+
+    // A 257th sync commit while the periodic `/state/` PUT is still blocked must also complete
+    // immediately without stalling on `Writer::held` or the in-flight `uncounted_pub`.
+    tokio::time::timeout(std::time::Duration::from_secs(10), open.commit(Some(b"seg-257")))
+        .await
+        .expect("board 16672: 257th commit must not block on in-flight periodic /state/ PUT")
+        .unwrap();
+
+    // Release the periodic state PUT and close cleanly: clean shutdown drains `state_work`.
+    sem.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(10), open.close())
+        .await
+        .expect("open.close timed out");
+
+    let states: Vec<_> = bucket_cell::bucket::list(&*bucket, &cell_id.prefix())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|meta| {
+            matches!(bucket_cell::layout::kind(&meta.key), bucket_cell::layout::Kind::State { .. })
+        })
+        .collect();
+    assert!(
+        states.len() >= 2,
+        "expected initial state plus periodic state in bucket, found {}",
+        states.len()
+    );
+    let recovered = bucket_cell::recover(&*bucket, cell_id, None).await.unwrap();
+    assert_eq!(recovered.state.root.as_deref(), Some(&b"seg-257"[..]));
+}

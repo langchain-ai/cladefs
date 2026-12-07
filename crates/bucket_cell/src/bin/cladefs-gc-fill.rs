@@ -424,6 +424,9 @@ async fn write(
             .map_err(failed)?;
         writer.upload(segment).await.map_err(failed)?;
         writer.acknowledge().await.map_err(failed)?;
+        if writer.periodic_state_due() {
+            writer.write_periodic_state().await.map_err(failed)?;
+        }
         if let Some(version) = version {
             versioned = Some((version, Origin { parent: id, at: segment, epoch: writer.epoch() }));
         }

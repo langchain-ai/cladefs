@@ -3854,11 +3854,26 @@ fn metrics_count_requests_as_they_are_served() {
     assert_eq!(metric(&metrics, "cladefsd_request_errors_total{kind=\"write\"}"), 0);
     assert_eq!(metric(&metrics, "cladefsd_connections"), 1);
     assert_eq!(metric(&metrics, "cladefsd_stores_open"), 1);
-    // TASK-91.3: its uploader's lag, nothing once a durable commit is uploaded.
+    // TASK-91.3, board 16616, board 16774: once a durable commit is acknowledged by the bucket,
+    // `oldest_pending_seconds` is already 0, and `pending_bytes` drains to 0 once local WAL
+    // recording completes right behind it.
     client.commit(None).unwrap();
-    let metrics = get("/metrics");
     let upload = |name: &str| {
         format!("cladefsd_upload_{name}{{cell=\"{}\"}}", cell_at(&dir.path().join("store")))
+    };
+    let immediate = get("/metrics");
+    assert_eq!(metric(&immediate, &upload("oldest_pending_seconds")), 0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let metrics = loop {
+        let metrics = get("/metrics");
+        if metric(&metrics, &upload("pending_bytes")) == 0 {
+            break metrics;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for local WAL pending_bytes to drain: {metrics}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     assert_eq!(
         [
@@ -14069,4 +14084,68 @@ fn board_16430_16431_unborn_delete_checks_dir_token_and_persists_tombstone() {
         );
         restarted.pending_unborn_deletes.lock().unwrap().remove(&replace_key);
     });
+}
+
+/// Board 16775: `resume_tombstoned_deletions` skips a crash-zeroed live `store` file lacking both
+/// `delete.bucket` and `store.deleted` without aborting daemon boot, while still cleaning an empty
+/// canonical cell directory and a stray `delete.bucket` sitting beside a valid live `store`.
+#[test]
+fn boot_tombstone_scan_skips_crash_zeroed_live_store() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let daemon = crate::Daemon::new();
+    let bucket = Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "board-16775",
+        )
+        .unrouted(),
+    );
+    let url = format!("memory:///board-16775-{:p}", Arc::as_ptr(&bucket));
+    cladefs_core::host_cell::use_bucket_on(&daemon.host, &url, Arc::clone(&bucket));
+    crate::storage::install_daemon_bucket_on(&daemon, Arc::clone(&bucket));
+    daemon.configure_disks(std::slice::from_ref(&disk_root)).unwrap();
+
+    let tenant_dir = disk_root.join("cells").join(base32_id::Padded(1).to_string());
+    // 1. Crash-zeroed live `store` (no `delete.bucket`, no `store.deleted`).
+    let zeroed_dir = tenant_dir.join(base32_id::Padded(10).to_string());
+    std::fs::create_dir_all(&zeroed_dir).unwrap();
+    std::fs::write(zeroed_dir.join(local_cell::DESCRIPTION), vec![0u8; 128]).unwrap();
+    // 2. Empty canonical cell directory (post-intent-unlink crash, review 862 #5058).
+    let empty_dir = tenant_dir.join(base32_id::Padded(11).to_string());
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    // 3. Valid live `store` with a stray `delete.bucket` (review 862 #5052).
+    let stray_cell = cladefs_core::CellId { tenant: 1, id: 12 };
+    let stray_dir = tenant_dir.join(base32_id::Padded(12).to_string());
+    std::fs::create_dir_all(&stray_dir).unwrap();
+    let desc = local_cell::Description {
+        block_size: cladefs_core::OpenCell::BLOCK_SIZE,
+        capacity: 1 << 20,
+        cell: stray_cell,
+    };
+    local_cell::create_host_on(daemon.host.local(), &stray_dir, desc, &url, local_cell::Kind::Disk)
+        .unwrap();
+    std::fs::write(stray_dir.join(local_cell::DELETE_BUCKET_INTENT), b"cell=1:12\ntoken=0\n")
+        .unwrap();
+
+    daemon.block_on(async {
+        crate::cells::resume_tombstoned_deletions(&daemon)
+            .await
+            .expect("boot tombstone scan must not fail on crash-zeroed live store");
+    });
+    assert!(
+        zeroed_dir.join(local_cell::DESCRIPTION).exists(),
+        "crash-zeroed live store without markers must be left untouched by tombstone scan"
+    );
+    assert!(
+        !empty_dir.exists(),
+        "empty canonical cell directory must still be cleaned on boot (review 862 #5058)"
+    );
+    assert!(
+        stray_dir.join(local_cell::DESCRIPTION).exists()
+            && !stray_dir.join(local_cell::DELETE_BUCKET_INTENT).exists(),
+        "stray delete.bucket beside valid live store must still be removed on boot"
+    );
 }

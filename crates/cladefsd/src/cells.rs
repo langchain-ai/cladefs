@@ -4410,9 +4410,32 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                             return Err(Errno::EIO);
                         }
                     }
-                    // Case 1: live `store` exists -> durably clean any stray `delete.bucket` left
-                    // by an uncommitted pre-rename crash so a later `DropCell` crash can never
-                    // activate it (review 862 finding 5052).
+                    // Skip healthy live cell directories (and any crash-zeroed newly created
+                    // `store` lacking both markers) before locking `LockedLiveDir` so a host crash
+                    // mid-creation cannot abort daemon boot with `EIO` (board 16775).
+                    let has_entry = |name: &str| -> Result<bool, Errno> {
+                        let entry_path = path.join(name);
+                        match host_fs::symlink_metadata(&entry_path) {
+                            Ok(_) => Ok(true),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                            Err(err) => {
+                                log::error!(
+                                    "cladefsd: boot scan stating {}: {err}",
+                                    entry_path.display()
+                                );
+                                Err(Errno::EIO)
+                            }
+                        }
+                    };
+                    let has_store = has_entry("store")?;
+                    let has_delete_intent = has_entry(local_cell::DELETE_BUCKET_INTENT)?;
+                    let has_deleted_desc = has_entry("store.deleted")?;
+                    if has_store && !has_delete_intent && !has_deleted_desc {
+                        continue;
+                    }
+                    // Case 1: live `store` exists alongside a stray `delete.bucket` -> durably
+                    // clean `delete.bucket` left by an uncommitted pre-rename crash so a later
+                    // `DropCell` crash can never activate it (review 862 finding 5052).
                     match local_cell::LockedLiveDir::lock_on(host_scan.local(), &path) {
                         Ok(Some(live)) => {
                             live.remove_stray_delete_bucket_intent().map_err(|err| {

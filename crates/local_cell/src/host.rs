@@ -3306,6 +3306,19 @@ fn remove_dir_entries_at(
     Ok(())
 }
 
+/// Whether a directory entry exists at `path`, without following symlinks (`lstat`).
+///
+/// Using `symlink_metadata` rather than `exists` ensures a dangling `delete.bucket` symlink is
+/// still unlinked instead of being skipped and stranding `remove_dir` with `ENOTEMPTY` (review 914
+/// #5340).
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match host_fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
@@ -3314,8 +3327,12 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
         // If a live `store` exists alongside a stray `delete.bucket` (left by an uncommitted
         // pre-rename `DeleteCell` crash), durably remove `delete.bucket` BEFORE renaming
         // `store -> store.deleted` so a local-only `DropCell` crash can never activate that
-        // abandoned bucket-delete intent on boot (review 862 finding 5052).
-        if host_fs::exists(&cell_dir.join(DESCRIPTION))? {
+        // abandoned bucket-delete intent on boot (review 862 finding 5052). Only issue the unlink
+        // when `delete.bucket` actually exists so normal deletions still rename `store` first
+        // (board 16773).
+        if entry_exists(&cell_dir.join(DESCRIPTION))?
+            && entry_exists(&cell_dir.join(DELETE_BUCKET_INTENT))?
+        {
             match removals::remove_file(&cell_dir.join(DELETE_BUCKET_INTENT)) {
                 Ok(()) => removals::sync_dir(cell_dir)?,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -3344,7 +3361,7 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
         }
         remove(removals::remove_file(&deleted))?;
         let intent = cell_dir.join(DELETE_BUCKET_INTENT);
-        if host_fs::exists(&intent)? {
+        if entry_exists(&intent)? {
             removals::sync_dir(cell_dir)?;
             remove(removals::remove_file(&intent))?;
         }
@@ -3886,6 +3903,28 @@ mod tests {
         );
         let (segments, description) = (path.join("segments"), path.join("store.deleted"));
         assert!(removed(segments).unwrap() < removed(description).unwrap());
+    }
+
+    /// Review 914 #5340: a dangling `delete.bucket` symlink beside a valid `store` must be
+    /// unlinked before `store -> store.deleted` and never strand `remove_dir` with `ENOTEMPTY`.
+    #[cfg(all(unix, not(madsim)))]
+    #[tokio::test]
+    async fn remove_cell_cleans_dangling_delete_bucket_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell");
+        let cell = bucket_cell::layout::test_cell(42);
+        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell };
+        host_fs::may_block(|| {
+            create_cell_dir(&path).unwrap();
+            create_host(&path, description, BUCKET, Kind::Disk).unwrap();
+            std::os::unix::fs::symlink(
+                "/nonexistent/dangling-target",
+                path.join(DELETE_BUCKET_INTENT),
+            )
+            .unwrap();
+        });
+        delete_host(&path, async |_| Ok(())).await.unwrap();
+        assert!(!path.exists(), "cell directory with dangling delete.bucket symlink must be gone");
     }
 
     /// Hotbed review 406 #2487: `TombstonedDir::lock_on` opens the pathname once with

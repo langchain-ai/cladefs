@@ -2945,6 +2945,20 @@ mod tests {
         open_cell.commit(Some(b"one")).await.unwrap();
         write(&open_cell, 3, &pattern(3, 2 * BLOCK)).await;
         open_cell.commit(Some(b"two")).await.unwrap();
+        // Board 16616 / board 16774: `commit` returns at bucket acknowledgement before the
+        // uploader records the acknowledgement on local disk and removes the closed segment and
+        // extent files from the cell directory into the cache; wait for local recording before
+        // asserting the cell's local directories are empty.
+        let last = open_cell.local().last_commit().unwrap();
+        let uploader = open_cell.uploader().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while uploader.last_uploaded() < last {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for local WAL acknowledgement recording"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
 
         // The open cell's files of `kind`, by their contents.
         let files = |kind: &str| -> Vec<Vec<u8>> {
@@ -3079,7 +3093,9 @@ mod tests {
         let (first_path, second_path) = (dir.path().join("first"), dir.path().join("second"));
         let first = kept_in(&first_path, (1 << 30, None), &bucket.clone(), idle()).await.unwrap();
         let cell = first.cell();
+        drop(first);
         host_fs::may_block(|| OpenCell::place(&first_path, 1).unwrap());
+        let first = reopened(&first_path, idle()).await.unwrap();
         write(&first, 1, &pattern(1, BLOCK)).await;
         first.commit(Some(b"first")).await.unwrap();
 
@@ -3143,7 +3159,9 @@ mod tests {
         let path = dir.path().join("first");
         let open_cell = kept_in(&path, (1 << 30, None), &bucket.clone(), idle()).await.unwrap();
         let cell = open_cell.cell();
+        drop(open_cell);
         host_fs::may_block(|| OpenCell::place(&path, 1).unwrap());
+        let open_cell = reopened(&path, idle()).await.unwrap();
         let kept = write(&open_cell, 1, &pattern(1, BLOCK)).await;
         open_cell.commit(None).await.unwrap();
         lose(&bucket, dir.path(), cell).await;
@@ -3219,7 +3237,9 @@ mod tests {
         let (first_path, second_path) = (dir.path().join("first"), dir.path().join("second"));
         let first = kept_in(&first_path, (1 << 30, None), &bucket.clone(), idle()).await.unwrap();
         let cell = first.cell();
+        drop(first);
         host_fs::may_block(|| OpenCell::place(&first_path, 1).unwrap());
+        let first = reopened(&first_path, idle()).await.unwrap();
         write(&first, 1, &pattern(1, BLOCK)).await;
         first.commit(Some(b"first")).await.unwrap();
         drop(first);

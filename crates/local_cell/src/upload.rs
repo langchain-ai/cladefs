@@ -1638,10 +1638,11 @@ enum Waiting {
 #[derive(Default)]
 struct Progress {
     /// The last epoch whose acknowledgement the cell recorded on its disk, its write-ahead log let
-    /// go of up to it: what the oldest commit waiting goes by, and the lag's bytes.
+    /// go of up to it: what local WAL release and the lag's bytes (`pending_bytes`) go by.
     recorded: u64,
     /// The last epoch the bucket acknowledged (`>= recorded`, board 15110): what a commit's
-    /// upload waits for ([`Awaited::Uploaded`], board 16616), and the lag's commits.
+    /// upload waits for ([`Awaited::Uploaded`], board 16616), `UploadStatus::uploaded`, and
+    /// `oldest_pending` (board 16774) go by.
     head_acknowledged: u64,
     /// Why uploading stopped, if it did.
     failed: Option<Failure>,
@@ -1689,10 +1690,10 @@ pub struct Taking {
 pub struct UploadStatus {
     /// Its writer's taking of its cell's head, once taken.
     pub taking: Option<Taking>,
-    /// The epoch of the cell's latest commit uploaded, its acknowledgement recorded on the cell's
-    /// disk.
+    /// The epoch of the cell's latest commit acknowledged in the bucket (`head_acknowledged`,
+    /// board 16616, board 16774).
     pub uploaded: u64,
-    /// The bytes of its write-ahead log not yet acknowledged.
+    /// The bytes of its write-ahead log not yet recorded as acknowledged on the cell's local disk.
     pub pending_bytes: u64,
     /// When the uploader first saw the oldest commit not yet uploaded, if one is not: within its
     /// interval of when the commit was made.
@@ -1702,18 +1703,20 @@ pub struct UploadStatus {
 }
 
 impl Progress {
-    /// Notes the cell's commits through `epoch` acknowledged in the bucket head.
+    /// Notes the cell's commits through `epoch` acknowledged in the bucket head, clearing their
+    /// unuploaded age entries so `upload_oldest_pending_seconds` reflects only commits not yet
+    /// acknowledged in the bucket (board 16616, board 16774).
     fn head_acknowledged_through(&mut self, epoch: u64) {
         self.head_acknowledged = self.head_acknowledged.max(epoch);
+        while self.seen.front().is_some_and(|(seen, _)| *seen <= self.head_acknowledged) {
+            self.seen.pop_front();
+        }
     }
 
     /// Notes the cell's commits through `epoch` acknowledged, and the acknowledgement recorded.
     fn recorded_through(&mut self, epoch: u64) {
         self.head_acknowledged_through(epoch);
         self.recorded = self.recorded.max(epoch);
-        while self.seen.front().is_some_and(|(seen, _)| *seen <= self.recorded) {
-            self.seen.pop_front();
-        }
     }
 }
 
@@ -1799,7 +1802,7 @@ impl<D: Dir> Uploader<D> {
         let progress = shared.progress();
         Ok(UploadStatus {
             taking: progress.taking,
-            uploaded: progress.recorded,
+            uploaded: progress.head_acknowledged,
             pending_bytes,
             oldest_pending: progress.seen.front().map(|(_, seen)| *seen),
             stalls: progress.stalls,
@@ -2746,12 +2749,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.cell.get().expect("the uploader opened its cell")
     }
 
-    /// Notes the cell's latest commit, if it isn't uploaded, as seen now.
+    /// Notes the cell's latest commit, if it isn't uploaded, as seen now (board 16616, board
+    /// 16774: compares against `head_acknowledged`, matching `head_acknowledged_through`).
     fn observe(&self) -> Result<(), Failure> {
         let epoch = self.cell().last_commit()?;
         let mut progress = self.progress();
         let newer = progress.seen.back().is_none_or(|(seen, _)| *seen < epoch);
-        if epoch > progress.recorded && newer {
+        if epoch > progress.head_acknowledged && newer {
             progress.seen.push_back((epoch, SystemTime::now()));
         }
         Ok(())
@@ -3070,6 +3074,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut ack_work: Option<BoxFuture<'static, Result<Option<u64>, bucket_cell::Error>>> =
             None;
         let mut checkpoint_work: Option<BoxFuture<'static, ()>> = None;
+        let mut state_work: Option<BoxFuture<'static, Result<(), bucket_cell::Error>>> = None;
         let mut drop_work: Option<BoxFuture<'static, Result<(), Failure>>> = None;
         let mut ack_wanted = false;
         let mut ack_wait: Option<BoxFuture<'static, ()>> = None;
@@ -3227,6 +3232,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         && (in_flight.acknowledging.is_empty() || ack_retry_wait.is_some())
                         && ack_work.is_none()
                         && checkpoint_work.is_none()
+                        && state_work.is_none()
+                        && !writer.periodic_state_due()
                         && drop_work.is_none()
                         && !ack_wanted
                         && relocating.is_none()
@@ -3301,6 +3308,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 let writer = writer.clone();
                 ack_work = Some(async move { writer.acknowledge().await }.boxed());
+            }
+            // Write periodic layout-39 states (every `STATE_EVERY` segments) asynchronously off
+            // the commit acknowledgement reply path, serialized one at a time under `writer.held`
+            // (board 16672). Runs on clean stop too (`stop && cut` already exited above) so a
+            // closing cell with >= `STATE_EVERY` unstated segments still publishes its state.
+            if state_work.is_none() && writer.periodic_state_due() {
+                let writer = writer.clone();
+                state_work = Some(async move { writer.write_periodic_state().await }.boxed());
             }
             if drop_work.is_none() {
                 let ids = {
@@ -3379,6 +3394,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     && let Poll::Ready(()) = work.poll_unpin(cx)
                 {
                     return Poll::Ready(Happened::Checkpointed);
+                }
+                if let Some(work) = state_work.as_mut()
+                    && let Poll::Ready(done) = work.poll_unpin(cx)
+                {
+                    return Poll::Ready(Happened::StateWritten(done));
                 }
                 if let Some(work) = drop_work.as_mut()
                     && let Poll::Ready(done) = work.poll_unpin(cx)
@@ -3523,6 +3543,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // top of the loop once any earlier round has ended, doc-27, board 10918).
                     relocate_wanted = true;
                     Ok(())
+                }
+                Happened::StateWritten(done) => {
+                    state_work = None;
+                    done.map_err(Failure::from)
                 }
                 Happened::Dropped(done) => {
                     drop_work = None;
@@ -5131,6 +5155,8 @@ enum Happened {
     Acknowledged(Result<Option<u64>, bucket_cell::Error>),
     /// The background checkpoint upload finished.
     Checkpointed,
+    /// A background periodic layout-39 state write finished (board 16672).
+    StateWritten(Result<(), bucket_cell::Error>),
     /// A batch of background scratch-version drops finished (board 16542).
     Dropped(Result<(), Failure>),
     /// The head-swap coalescing window elapsed (hotbed question 535).
