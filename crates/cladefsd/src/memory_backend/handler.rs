@@ -2015,9 +2015,15 @@ struct VqDiskFastPath {
     /// persist).
     paused: bool,
     /// Sorted, disjoint byte ranges currently frozen by an active background reclaim verification
-    /// on this disk (board 16673). Fast-path `F_COMMIT_VQ` commits whose dirty runs do not overlap
-    /// `reclaim_protected` continue immediately without waiting for verification.
+    /// (or parked range-scoped window commits) on this disk (board 16673, review 864 #5069).
+    /// Fast-path `F_COMMIT_VQ` commits whose dirty runs do not overlap `reclaim_protected` (and
+    /// when `!barrier_parked`) continue immediately without waiting for verification.
     reclaim_protected: Vec<Range<u64>>,
+    /// True while a device-wide window barrier (`DetachDisk`, `Discard`, `ResizeDisk`, `Disk`,
+    /// full snapshot `Commit`, or `sync: true` `Commit`) is parked in `Vm::deferred_reclaim_ops`
+    /// for this region, forcing `CommitVqWorker` onto `Plan::Slow` so fast-path commits cannot
+    /// overtake an already-admitted device barrier (review 864 #5069).
+    barrier_parked: bool,
     /// True once `DetachDisk` detached this queue's disk: permanently invalidates the queue until
     /// a fresh `AttachCommitQueue`.
     revoked: bool,
@@ -4808,10 +4814,77 @@ impl Vm {
         }
     }
 
-    /// Parks a conflicting request in `self.deferred_reclaim_ops` and notifies test hooks
-    /// deterministically (review 857 #5008, review 858 #5017).
+    /// True when `change` is a device-wide window barrier that must block same-disk `Plan::Fast`
+    /// VQ commits while parked in `self.deferred_reclaim_ops` (review 864 #5069).
+    #[cfg(target_os = "linux")]
+    fn window_is_device_barrier(change: &window::Change) -> bool {
+        !matches!(change, window::Change::Commit { runs: Some(_), sync: false })
+    }
+
+    /// Recomputes `fp.barrier_parked` (and clears `fp.reclaim_protected` once no reclaim or parked
+    /// range-scoped window commit remains for a queue) after replaying or discarding entries from
+    /// `self.deferred_reclaim_ops` (review 864 #5069).
+    #[cfg(target_os = "linux")]
+    fn refresh_vq_parked_barriers(&self) {
+        let active_index = self.active_reclaim.as_ref().map(|a| a.index);
+        for q in &self.commit_queues {
+            let has_barrier = self.deferred_reclaim_ops.iter().any(|op| {
+                matches!(
+                    op,
+                    DeferredReclaimOp::Window(req)
+                        if self.window_of(&req.device) == Some(q.region_index)
+                            && Self::window_is_device_barrier(&req.change)
+                )
+            });
+            let clear_ranges = active_index != Some(q.region_index)
+                && !self.deferred_reclaim_ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        DeferredReclaimOp::Window(req)
+                            if self.window_of(&req.device) == Some(q.region_index)
+                                && matches!(
+                                    req.change,
+                                    window::Change::Commit { runs: Some(_), sync: false }
+                                )
+                    )
+                });
+            let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut changed = false;
+            if fp.barrier_parked != has_barrier {
+                fp.barrier_parked = has_barrier;
+                changed = true;
+            }
+            if clear_ranges && !fp.reclaim_protected.is_empty() {
+                fp.reclaim_protected.clear();
+                changed = true;
+            }
+            if changed {
+                fp.epoch = fp.epoch.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Parks a conflicting request in `self.deferred_reclaim_ops`, publishes any parked device
+    /// barrier (or range-scoped commit spans) to the region's VQ fast path so later `Plan::Fast`
+    /// commits cannot overtake it (review 864 #5069), and notifies test hooks deterministically
+    /// (review 857 #5008, review 858 #5017).
     #[cfg(target_os = "linux")]
     fn park_deferred_reclaim_op(&mut self, op: DeferredReclaimOp) {
+        if let DeferredReclaimOp::Window(ref req) = op
+            && let Some(region_index) = self.window_of(&req.device)
+            && let Some(q) = self.commit_queues.iter().find(|q| q.region_index == region_index)
+        {
+            let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+            if Self::window_is_device_barrier(&req.change) {
+                fp.barrier_parked = true;
+                fp.epoch = fp.epoch.wrapping_add(1);
+            } else if let window::Change::Commit { runs: Some(runs), sync: false } = &req.change {
+                if !runs.is_empty() {
+                    union_ranges_bulk(&mut fp.reclaim_protected, runs);
+                    fp.epoch = fp.epoch.wrapping_add(1);
+                }
+            }
+        }
         #[cfg(test)]
         let notify_base = self.active_reclaim.as_ref().map(|a| a.base);
         self.deferred_reclaim_ops.push_back(op);
@@ -4854,15 +4927,21 @@ impl Vm {
                 DeferredReclaimOp::VqSlow(slow) => self.serve_vq_slow_commit(slow)?,
                 DeferredReclaimOp::Window(req) => self.serve_window(req)?,
             }
+            self.refresh_vq_parked_barriers();
         }
         Ok(())
     }
 
     /// Drops an active async reclaim job on a confirmed dead peer (without issuing UFFD/map RPCs)
-    /// and waits for the verification worker thread to drop its `CellBlocks`/`Peer` handles before
-    /// `detach_disk` tears down `Disk` (board 15524, board 16661).
+    /// and closes `userfaultfd` BEFORE waiting for the verification worker thread to exit and drop
+    /// its `CellBlocks`/`Peer` handles so a worker blocked inside `process_vm_readv` ->
+    /// `handle_userfault` on the dead peer's `mm` unblocks immediately instead of deadlocking
+    /// `detach_disk` (board 15524, board 16661, review 864 #5068).
     #[cfg(target_os = "linux")]
     fn discard_active_reclaim_on_dead_peer(&mut self) {
+        self.gone.store(true, Ordering::Release);
+        let _ = std::mem::replace(&mut self.filling, Filling::Eager);
+        self.pending_faults.clear();
         let active_index = self.active_reclaim.take().map(|a| a.index);
         if let Some(index) = active_index {
             self.clear_vq_reclaim_protected_and_add_lazy(index, &[]);
@@ -4886,6 +4965,7 @@ impl Vm {
         for req in parked_windows.into_iter().rev() {
             self.pending_windows.push_front(req);
         }
+        self.refresh_vq_parked_barriers();
     }
 
     /// Non-blocking poll for a completed top-level asynchronous [`ActiveReclaimVerify`] job on
@@ -4924,6 +5004,9 @@ impl Vm {
                     Ok(res) => return Ok(Some(res)),
                     Err(TryRecvError::Disconnected) => return Ok(None),
                     Err(TryRecvError::Empty) => {}
+                }
+                if self.peer.has_exited() {
+                    return Err("peer exited while settling active reclaim".into());
                 }
                 match self.uffd().next(100, Some(bell.fd())) {
                     Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
@@ -5925,12 +6008,15 @@ impl Vm {
         let mut active_after_fence = false;
         #[cfg(target_os = "linux")]
         let mut peer_exited = {
+            let mut discarded_dead_peer = false;
             if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
                 if self.peer.has_exited() {
                     self.discard_active_reclaim_on_dead_peer();
+                    discarded_dead_peer = true;
                 } else if let Err(err) = self.settle_active_reclaim() {
                     if self.peer.has_exited() {
                         self.discard_active_reclaim_on_dead_peer();
+                        discarded_dead_peer = true;
                     } else {
                         return Err(err);
                     }
@@ -5945,7 +6031,7 @@ impl Vm {
                     if self.vq_broken.load(Ordering::Acquire) {
                         return Err("commit queue revocation failed".into());
                     }
-                    self.peer.has_exited()
+                    discarded_dead_peer || self.peer.has_exited()
                 }
             };
             if peer_exited {
@@ -6299,6 +6385,18 @@ impl Vm {
         added_lazy: &[Range<u64>],
     ) {
         if let Some(q) = self.commit_queues.iter().find(|q| q.region_index == region_index) {
+            // Preserve protection over any range-scoped window commits still queued in
+            // `deferred_reclaim_ops` for this region (leaving `fp.barrier_parked` intact until
+            // those parked barriers actually execute; review 864 #5069).
+            let mut remaining_parked_ranges: Vec<Range<u64>> = Vec::new();
+            for op in &self.deferred_reclaim_ops {
+                if let DeferredReclaimOp::Window(req) = op
+                    && self.window_of(&req.device) == Some(region_index)
+                    && let window::Change::Commit { runs: Some(runs), sync: false } = &req.change
+                {
+                    union_ranges_bulk(&mut remaining_parked_ranges, runs);
+                }
+            }
             let mut fp = q.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
             if !added_lazy.is_empty()
                 && let Some(s) = fp.active.as_mut()
@@ -6307,7 +6405,7 @@ impl Vm {
                     add_range(&mut s.lazy_ranges, r.clone());
                 }
             }
-            fp.reclaim_protected.clear();
+            fp.reclaim_protected = remaining_parked_ranges;
             fp.epoch = fp.epoch.wrapping_add(1);
         }
     }
@@ -6947,10 +7045,30 @@ impl Vm {
             Arc::new(Bell::new().map_err(|err| format!("VQ slow reply bell: {err}"))?);
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let bound_disk_id = initial_state.as_ref().map(|s| s.disk_id);
+        let mut initial_reclaim_protected = self
+            .reclaim_wp
+            .as_ref()
+            .filter(|_| self.active_reclaim.as_ref().is_some_and(|a| a.index == region_index))
+            .map(|wp| wp.protect_ranges.clone())
+            .unwrap_or_default();
+        let mut initial_barrier_parked = false;
+        for op in &self.deferred_reclaim_ops {
+            if let DeferredReclaimOp::Window(req) = op
+                && self.window_of(&req.device) == Some(region_index)
+            {
+                if Self::window_is_device_barrier(&req.change) {
+                    initial_barrier_parked = true;
+                } else if let window::Change::Commit { runs: Some(runs), sync: false } = &req.change
+                {
+                    union_ranges_bulk(&mut initial_reclaim_protected, runs);
+                }
+            }
+        }
         let fast_path = Arc::new(Mutex::new(VqDiskFastPath {
             epoch: 0,
             paused: false,
-            reclaim_protected: Vec::new(),
+            reclaim_protected: initial_reclaim_protected,
+            barrier_parked: initial_barrier_parked,
             revoked: false,
             bound_disk_id,
             active: initial_state,
@@ -7039,6 +7157,7 @@ impl Vm {
                     DeferredReclaimOp::VqSlow(slow) => self.serve_vq_slow_commit(slow)?,
                     DeferredReclaimOp::Window(req) => self.serve_window(req)?,
                 }
+                self.refresh_vq_parked_barriers();
                 continue;
             }
             #[cfg(target_os = "linux")]
@@ -14225,11 +14344,21 @@ where
                     s.in_flight_bytes = 0;
                     let completed_ranges = std::mem::take(&mut s.in_flight_ranges);
                     let completed_discard_ops = std::mem::take(&mut s.in_flight_discard_ops);
+                    // Only retain one `B` handle when this non-flushing batch may insert a new
+                    // `unflushed_group` entry, and drop any unused handle BEFORE `notify_all()` /
+                    // `drop(s)` / `ring_all()` so `drain_disk` / `detach_disk` can never observe a
+                    // completed drain while `FlushDriver` still holds an `Arc<OpenCell>`
+                    // (review 864 #5070).
+                    let need_staged_blocks = !batch_aborts
+                        && !batch_flushes
+                        && res.is_ok()
+                        && !s.failed_disks.contains(&disk_id)
+                        && !s.unflushed_group.contains_key(&disk_id);
                     let mut staged_blocks: Option<B> = None;
                     let mut pool_cap = s.buf_pool_cap;
                     for item in batch.drain(..) {
                         recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
-                        if staged_blocks.is_none() {
+                        if need_staged_blocks && staged_blocks.is_none() {
                             staged_blocks = Some(item.blocks);
                         }
                     }
@@ -14333,6 +14462,7 @@ where
                             s.queue = kept;
                         }
                     }
+                    drop(staged_blocks);
                     self.shared.condvar.notify_all();
                     drop(s);
                     self.shared.ring_all();
@@ -14351,11 +14481,15 @@ where
                     s.in_flight_discard_ops.clear();
                     s.unflushed_group.clear();
                     s.cached_pending_discards.clear();
+                    s.queue.clear();
+                    s.queued_bytes = 0;
+                    s.urgent_queued = 0;
                     s.worker_active = false;
                     #[cfg(test)]
                     {
                         s.waiting_linger = false;
                     }
+                    batch.clear();
                     self.shared.condvar.notify_all();
                     drop(s);
                     self.shared.ring_all();
@@ -16189,7 +16323,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         ) {
                                             return VqStep::Immediate(Err(errno));
                                         }
-                                        if fp.paused || !fast_allowed {
+                                        if fp.paused || fp.barrier_parked || !fast_allowed {
                                             Plan::Slow { expected_disk_id: Some(disk_id) }
                                         } else {
                                             norm_runs.clear();
@@ -16235,7 +16369,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 Plan::Slow { expected_disk_id: Some(disk_id) }
                                             }
                                         }
-                                    } else if fp.paused {
+                                    } else if fp.paused || fp.barrier_parked {
                                         raw_runs.clear();
                                         if let Err(errno) = parse_vq_commit_req(
                                             &req_buf,
@@ -16332,6 +16466,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             }
                                             fp.epoch == epoch
                                                 && !fp.paused
+                                                && !fp.barrier_parked
                                                 && fp.active.as_ref().is_some_and(|s| {
                                                     s.disk_id == disk_id && s.fast_allowed
                                                 })
@@ -17678,6 +17813,7 @@ impl TestVm {
             epoch: 0,
             paused: false,
             reclaim_protected: Vec::new(),
+            barrier_parked: false,
             revoked: true,
             bound_disk_id: None,
             active: None,
@@ -19765,5 +19901,130 @@ mod commit_worker_tests {
         assert_eq!(&out[..ps_usize], vec![0u8; ps_usize].as_slice());
         assert_eq!(&out[ps_usize..2 * ps_usize], vec![0xBB; ps_usize].as_slice());
         assert_eq!(&out[2 * ps_usize..3 * ps_usize], vec![0xCC; ps_usize].as_slice());
+    }
+
+    /// Review 864 #5070: `FlushDriverImpl::drive` must drop every batch's `B` (`CellBlocks` /
+    /// `Arc<OpenCell>`) handle BEFORE signalling `condvar.notify_all()` and releasing `state`,
+    /// across normal flushes, `abort_staged`, flush errors, and flush panics, so `drain_disk` /
+    /// `detach_disk` can never observe a completed drain while `FlushDriver` still holds a cell.
+    #[test]
+    fn commit_worker_drops_batch_blocks_before_waking_drain() {
+        let ps = page_size() as usize;
+        // (1) Normal `flush: true`, `abort_staged`, and `Err` outcomes drop `blocks` before wakeup.
+        let worker = CommitWorker::<(), (), Arc<()>>::spawn_with_handlers_window(
+            |_, ()| ((), Vec::new()),
+            |_, batch| {
+                if batch[0].disk_id == 3 {
+                    return Err("injected flush error".into());
+                }
+                Ok(DiskStats::default())
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let tok_flush = Arc::new(());
+        assert!(
+            worker
+                .enqueue(QueuedCommit {
+                    disk_id: 1,
+                    blocks: tok_flush.clone(),
+                    discards: Vec::new(),
+                    slices: vec![(0, ps)],
+                    bytes: vec![0x11; ps],
+                    flush: true,
+                    abort_staged: false,
+                })
+                .unwrap()
+        );
+        worker.drain_blocking();
+        assert_eq!(
+            Arc::strong_count(&tok_flush),
+            1,
+            "FlushDriver still held blocks after waking drain on flush: true (#5070)"
+        );
+
+        let tok_abort = Arc::new(());
+        assert!(
+            worker
+                .enqueue(QueuedCommit {
+                    disk_id: 2,
+                    blocks: tok_abort.clone(),
+                    discards: Vec::new(),
+                    slices: vec![(0, ps)],
+                    bytes: vec![0x22; ps],
+                    flush: false,
+                    abort_staged: false,
+                })
+                .unwrap()
+        );
+        let shared = worker.flush_shared();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let s = shared.state.lock().unwrap();
+            if s.in_flight.is_none() && s.unflushed_group.contains_key(&2) {
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        worker.abort_partial_commit(2, tok_abort.clone(), "abort test".into());
+        worker.drain_blocking();
+        assert_eq!(
+            Arc::strong_count(&tok_abort),
+            1,
+            "FlushDriver still held blocks after waking drain on abort_staged (#5070)"
+        );
+
+        let tok_err = Arc::new(());
+        assert!(
+            worker
+                .enqueue(QueuedCommit {
+                    disk_id: 3,
+                    blocks: tok_err.clone(),
+                    discards: Vec::new(),
+                    slices: vec![(0, ps)],
+                    bytes: vec![0x33; ps],
+                    flush: true,
+                    abort_staged: false,
+                })
+                .unwrap()
+        );
+        worker.drain_blocking();
+        assert_eq!(
+            Arc::strong_count(&tok_err),
+            1,
+            "FlushDriver still held blocks after waking drain on flush Err (#5070)"
+        );
+        drop(worker);
+
+        // (2) Flush worker panic clears both `batch` and queued `blocks` before waking waiters.
+        let panic_worker = CommitWorker::<(), (), Arc<()>>::spawn_with_handlers_window(
+            |_, ()| ((), Vec::new()),
+            |_, _batch| panic!("injected flush panic for #5070"),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        let tok_panic = Arc::new(());
+        assert!(
+            panic_worker
+                .enqueue(QueuedCommit {
+                    disk_id: 4,
+                    blocks: tok_panic.clone(),
+                    discards: Vec::new(),
+                    slices: vec![(0, ps)],
+                    bytes: vec![0x44; ps],
+                    flush: true,
+                    abort_staged: false,
+                })
+                .unwrap()
+        );
+        panic_worker.drain_blocking();
+        assert_eq!(
+            Arc::strong_count(&tok_panic),
+            1,
+            "FlushDriver still held blocks after waking drain on flush panic (#5070)"
+        );
+        drop(panic_worker);
     }
 }

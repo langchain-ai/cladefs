@@ -8847,3 +8847,402 @@ fn reclaim_deferred_window_commit_does_not_coalesce_across_parked_detach() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
 }
+
+/// Review 864 #5069: when a device-wide window barrier (`Discard` or `DetachDisk`) is parked in
+/// `deferred_reclaim_ops` behind an active reclaim verification on that disk, `VqDiskFastPath`'s
+/// `barrier_parked` flag must force subsequent same-disk VQ commits—even on completely unprotected
+/// byte ranges—onto `Plan::Slow` so they cannot overtake the parked barrier via `Plan::Fast`.
+#[test]
+fn reclaim_parked_device_barrier_blocks_fast_vq_bypass() {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+
+    let ps = page_size();
+    let ram_size = 16 * ps;
+    let ram_image = pattern(0x47, ram_size as usize);
+    let versions = Versions::of(&ram_image, 0..0);
+    let probe_path = versions.dir.path().join("reclaim-barrier-probe");
+    let nb =
+        seed_disk_cell(&probe_path, 1024 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let pages_per_node = nb / ps;
+    let disk_size = 6 * nb;
+    let disk_a_path = versions.dir.path().join("reclaim-barrier-disk-a");
+    let disk_b_path = versions.dir.path().join("reclaim-barrier-disk-b");
+    seed_disk_cell(&disk_a_path, disk_size, |_blocks| {});
+    seed_disk_cell(&disk_b_path, disk_size, |_blocks| {});
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, false);
+
+    let runtime = daemon.runtime().handle().clone();
+    let disk_a_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_a_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_b_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_b_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_a_cell = disk_a_embedded.open_cell().clone();
+    let disk_b_cell = disk_b_embedded.open_cell().clone();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 2 * pages_per_node * ps,
+        disk_private_reclaim_on_pressure: true,
+        reclaim_batch_nodes: Some(2),
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "reclaim-barrier-vm", limits, ram_size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        ram_size,
+        &[("disk_a", disk_size), ("disk_b", disk_size)],
+    ));
+    let (cq_tx, cq_rx) = std::sync::mpsc::channel();
+    {
+        let vmm_reader = std::sync::Arc::clone(&vmm);
+        std::thread::spawn(move || {
+            while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+                match message {
+                    ToVmm::Map { id, region, entries } => {
+                        vmm_reader.apply(id, region, &entries, &fds);
+                    }
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {
+                        let _ = cq_tx.send(message);
+                    }
+                    ToVmm::Persisted { .. } | ToVmm::Ready => {}
+                }
+            }
+        });
+    }
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk_a", disk_a_cell.clone())), Ok(disk_size));
+    assert_eq!(runtime.block_on(window.disk("disk_b", disk_b_cell.clone())), Ok(disk_size));
+    let _ = vmm.read(0, 12 * ps);
+
+    struct VqClient {
+        ram: *mut u8,
+        kick_fd: std::os::fd::OwnedFd,
+        call_fd: std::os::fd::OwnedFd,
+        base_gpa: u64,
+        ps: u64,
+        qsize: u16,
+        avail_idx: u16,
+    }
+    impl VqClient {
+        fn attach(
+            vmm: &FakeVmm,
+            cq_rx: &std::sync::mpsc::Receiver<ToVmm>,
+            id: u64,
+            device: &str,
+            base_gpa: u64,
+            ps: u64,
+            qsize: u16,
+        ) -> Self {
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let kick_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+            let call_fd = unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(libc::eventfd(
+                    0,
+                    libc::EFD_NONBLOCK | libc::EFD_CLOEXEC,
+                ))
+            };
+            protocol::send(
+                &vmm.stream,
+                &FromVmm::AttachCommitQueue {
+                    id,
+                    device: device.into(),
+                    size: qsize,
+                    desc_table: base_gpa,
+                    avail_ring: base_gpa + ps,
+                    used_ring: base_gpa + 2 * ps,
+                    next_avail: 0,
+                    next_used: 0,
+                },
+                &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+            )
+            .unwrap();
+            assert_eq!(
+                cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                ToVmm::CommitQueueAttached { id }
+            );
+            Self { ram: vmm.base.as_ptr(), kick_fd, call_fd, base_gpa, ps, qsize, avail_idx: 0 }
+        }
+
+        fn kick(&mut self, runs: &[(u64, u64)]) {
+            let desc_gpa = self.base_gpa;
+            let avail_gpa = self.base_gpa + self.ps;
+            let req_gpa = self.base_gpa + 3 * self.ps;
+            let runs_gpa = self.base_gpa + 4 * self.ps;
+            let resp_gpa = self.base_gpa + 5 * self.ps;
+            let write_ram = |gpa: u64, bytes: &[u8]| {
+                // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        self.ram.add(gpa as usize),
+                        bytes.len(),
+                    );
+                }
+            };
+            let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&addr.to_le_bytes());
+                b[8..12].copy_from_slice(&len.to_le_bytes());
+                b[12..14].copy_from_slice(&flags.to_le_bytes());
+                b[14..16].copy_from_slice(&next.to_le_bytes());
+                write_ram(desc_gpa + u64::from(idx) * 16, &b);
+            };
+            let mut hdr = [0u8; 8];
+            hdr[0..4].copy_from_slice(
+                &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+            );
+            hdr[4..8].copy_from_slice(&(runs.len() as u32).to_le_bytes());
+            write_ram(req_gpa, &hdr);
+            let mut runs_raw = Vec::with_capacity(runs.len() * 16);
+            for &(at, len) in runs {
+                runs_raw.extend_from_slice(&at.to_le_bytes());
+                runs_raw.extend_from_slice(&len.to_le_bytes());
+            }
+            write_ram(runs_gpa, &runs_raw);
+            write_ram(resp_gpa, &0xFFFF_FFFFu32.to_le_bytes());
+            put_desc(0, req_gpa, 8, 1, 1);
+            put_desc(1, runs_gpa, runs_raw.len() as u32, 1, 2);
+            put_desc(2, resp_gpa, 4, 2, 0);
+            let slot = u64::from(self.avail_idx % self.qsize);
+            write_ram(avail_gpa + 4 + slot * 2, &0u16.to_le_bytes());
+            self.avail_idx = self.avail_idx.wrapping_add(1);
+            write_ram(avail_gpa + 2, &self.avail_idx.to_le_bytes());
+            let one = 1u64;
+            // SAFETY: Writes 8-byte increment to owned `kick_fd`.
+            let wrote =
+                unsafe { libc::write(self.kick_fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
+            assert_eq!(wrote, 8);
+        }
+
+        fn is_ready(&self) -> bool {
+            let mut pfd =
+                libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned `call_fd` with zero timeout.
+            unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
+        }
+
+        fn wait_status(&self, timeout_ms: i32) -> u32 {
+            let resp_gpa = self.base_gpa + 5 * self.ps;
+            let mut pfd =
+                libc::pollfd { fd: self.call_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: Polls owned `call_fd`.
+            let polled = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            assert!(polled > 0, "timed out after {timeout_ms}ms waiting for VQ irq");
+            let mut count = 0u64;
+            // SAFETY: Reads 8-byte counter from owned `call_fd`.
+            let read =
+                unsafe { libc::read(self.call_fd.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
+            assert_eq!(read, 8);
+            let mut resp = [0u8; 4];
+            // SAFETY: `FakeVmm` owns guest RAM mapping `[0, ram_size)`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.ram.add(resp_gpa as usize),
+                    resp.as_mut_ptr(),
+                    4,
+                );
+            }
+            u32::from_le_bytes(resp)
+        }
+    }
+
+    let mut vq_a = VqClient::attach(&vmm, &cq_rx, 1, "disk_a", 0, ps, 8);
+    let mut vq_b = VqClient::attach(&vmm, &cq_rx, 2, "disk_b", 6 * ps, ps, 8);
+
+    // Case 1 (`disk_a`): parked `Discard` blocks a same-disk VQ commit on unprotected node 5 from
+    // overtaking via `Plan::Fast`; after release, `Discard` runs first (leaving node 5 zeroed) and
+    // `fp.barrier_parked` clears so subsequent fast VQ commits persist normally.
+    for node in 0..4u64 {
+        let data = pattern((node as u8).wrapping_add(0x21), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(0, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    runtime
+        .block_on(window.commit_dirty_sync("disk_a", disk_a_cell.clone(), vec![0..4 * nb]))
+        .unwrap();
+
+    let base_a = vmm.window_addr(0, 0) as u64;
+    let (entered_a, release_a, _gate_a) =
+        super::handler::test_hooks::on_reclaim_verify_entered(base_a);
+    let (parked_a, _parked_guard_a) = super::handler::test_hooks::on_reclaim_op_parked(base_a);
+    crate::governor::set_pressured_for_test(daemon, true);
+    entered_a
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_a did not enter verify_reclaim_candidates");
+
+    // Materialize unprotected node 5 with uncommitted data BEFORE parking `Discard`.
+    let node5_stale = pattern(0x5D, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            node5_stale.as_ptr(),
+            vmm.window_addr(0, 5 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+
+    let (discard_tx, discard_rx) = std::sync::mpsc::channel();
+    {
+        let rt = runtime.clone();
+        let win = window.clone();
+        let cell = disk_a_cell.clone();
+        std::thread::spawn(move || {
+            let _ = discard_tx.send(rt.block_on(win.discard("disk_a", cell, 5 * nb, ps)));
+        });
+    }
+    parked_a
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("Discard on disk_a was not parked in deferred_reclaim_ops");
+
+    // Kick VQ commit on unprotected node 5: must route to `Plan::Slow` and park behind `Discard`!
+    vq_a.kick(&[(5 * nb, ps)]);
+    parked_a
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("VQ commit on unprotected node 5 bypassed parked Discard via Plan::Fast (#5069)");
+    assert!(
+        !vq_a.is_ready(),
+        "VQ commit completed while parked Discard and reclaim verification were still gated"
+    );
+
+    crate::governor::set_pressured_for_test(daemon, false);
+    let _ = release_a.send(());
+    assert_eq!(discard_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(vq_a.wait_status(5000), 0);
+
+    // Confirm `fp.barrier_parked` cleared after `Discard` ran by committing node 4 via VQ.
+    let node4_after = pattern(0x6E, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            node4_after.as_ptr(),
+            vmm.window_addr(0, 4 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+    vq_a.kick(&[(4 * nb, ps)]);
+    assert_eq!(vq_a.wait_status(5000), 0);
+    runtime.block_on(window.detach_disk("disk_a", disk_a_cell.clone())).unwrap();
+    drop(_parked_guard_a);
+    drop(_gate_a);
+
+    // Case 2 (`disk_b`): parked `DetachDisk` blocks a same-disk VQ commit on unprotected node 5
+    // from overtaking via `Plan::Fast`; once released, `DetachDisk` runs first and the parked VQ
+    // commit fails with `EINVAL` without writing to `disk_b`.
+    for node in 0..4u64 {
+        let data = pattern((node as u8).wrapping_add(0x41), nb as usize);
+        // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                vmm.window_addr(1, node * nb) as *mut u8,
+                nb as usize,
+            );
+        }
+    }
+    runtime
+        .block_on(window.commit_dirty_sync("disk_b", disk_b_cell.clone(), vec![0..4 * nb]))
+        .unwrap();
+
+    let base_b = vmm.window_addr(1, 0) as u64;
+    let (entered_b, release_b, _gate_b) =
+        super::handler::test_hooks::on_reclaim_verify_entered(base_b);
+    let (parked_b, _parked_guard_b) = super::handler::test_hooks::on_reclaim_op_parked(base_b);
+    crate::governor::set_pressured_for_test(daemon, true);
+    entered_b
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("disk_b did not enter verify_reclaim_candidates");
+
+    let node5_b_stale = pattern(0x77, ps as usize);
+    // SAFETY: `FakeVmm` owns the `disk_size` window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            node5_b_stale.as_ptr(),
+            vmm.window_addr(1, 5 * nb) as *mut u8,
+            ps as usize,
+        );
+    }
+
+    let (detach_tx, detach_rx) = std::sync::mpsc::channel();
+    {
+        let rt = runtime.clone();
+        let win = window.clone();
+        let cell = disk_b_cell.clone();
+        std::thread::spawn(move || {
+            let _ = detach_tx.send(rt.block_on(win.detach_disk("disk_b", cell)));
+        });
+    }
+    parked_b
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("DetachDisk on disk_b was not parked in deferred_reclaim_ops");
+
+    vq_b.kick(&[(5 * nb, ps)]);
+    parked_b.recv_timeout(std::time::Duration::from_secs(5)).expect(
+        "VQ commit on unprotected node 5 bypassed parked DetachDisk via Plan::Fast (#5069)",
+    );
+    assert!(
+        !vq_b.is_ready(),
+        "VQ commit completed while parked DetachDisk and reclaim verification were still gated"
+    );
+
+    crate::governor::set_pressured_for_test(daemon, false);
+    let _ = release_b.send(());
+    assert_eq!(detach_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+    assert_eq!(
+        vq_b.wait_status(5000),
+        cladefs_core::Errno::EINVAL.raw().cast_unsigned(),
+        "VQ commit parked behind DetachDisk must fail with EINVAL after detach (#5069)"
+    );
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(10)).unwrap();
+
+    // Verify durable contents on both disks:
+    // - `disk_a` node 5 is zeroes (`Discard` ran before VQ commit) and node 4 has `0x6E`.
+    // - `disk_b` node 5 is zeroes (`DetachDisk` ran before VQ commit; `0x77` was never persisted).
+    let reopened_a = super::handler::open_blocks(&disk_a_embedded).unwrap();
+    let mut out = vec![0xFFu8; ps as usize];
+    reopened_a.read(5 * nb, &mut out).unwrap();
+    assert_eq!(
+        out,
+        vec![0u8; ps as usize],
+        "disk_a node 5 persisted stale bytes past parked Discard (#5069)"
+    );
+    reopened_a.read(4 * nb, &mut out).unwrap();
+    assert_eq!(out, node4_after, "disk_a node 4 did not persist after Discard barrier cleared");
+
+    let reopened_b = super::handler::open_blocks(&disk_b_embedded).unwrap();
+    reopened_b.read(5 * nb, &mut out).unwrap();
+    assert_eq!(
+        out,
+        vec![0u8; ps as usize],
+        "disk_b node 5 persisted bytes past parked DetachDisk (#5069)"
+    );
+}
