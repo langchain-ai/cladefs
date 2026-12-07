@@ -104,8 +104,11 @@ if part clippy; then
     # The madsim build's (doc-24): the simulated crates and their tests under madsim, built as the
     # madsim part builds them, whose code no other build compiles either: its warnings, 13 on
     # Linux, went unseen there behind a `cargo check` (board 5652).
+    # Of the cargo profile madsim, as the madsim part builds (board 16640): its dependencies' artifacts
+    # theirs, not built again for the dev profile.
     env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim" \
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p node_local -p host_fs \
+        cargo clippy --locked --manifest-path "$root/Cargo.toml" --profile madsim \
+        --no-deps -p node_local -p host_fs \
         -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"
 fi
 # The simulation of bucket_cell's protocol over local_cell's extent stores (TASK-88): its profiles'
@@ -143,8 +146,10 @@ fi
 # part.
 if part madsim; then
     madsim=(env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim")
-    "${madsim[@]}" cargo check --locked --manifest-path "$root/Cargo.toml" -p node_local \
-        -p host_fs -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs
+    # Of the cargo profile madsim (Cargo.toml, board 16640), as scripts/madsim-seeds.py builds.
+    "${madsim[@]}" cargo check --locked --manifest-path "$root/Cargo.toml" --profile madsim \
+        -p node_local -p host_fs -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs \
+        -p cladefs_wire -p cladefsd -p cladefs
     # Each test over CLADEFS_MADSIM_SEEDS seeds, 20 unless said, from MADSIM_TEST_SEED's, 1 unless
     # said, after the regression seeds, those that once failed (crates/cladefs/tests/madsim-seeds,
     # TASK-685.8): each seed a process of its own, as what a simulation's hosts held in memory,

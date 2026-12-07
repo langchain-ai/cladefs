@@ -19,7 +19,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 export RUSTFLAGS="--cfg madsim${CLADEFS_MADSIM_LLD:+ -Clink-arg=-fuse-ld=lld}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim"
 cd "$root"
-binary=$(cargo test --locked -p cladefs --test madsim --no-run --message-format=json 2> /dev/null |
+binary=$(cargo test --locked --profile madsim -p cladefs --test madsim --no-run \
+    --message-format=json 2> /dev/null |
     python3 -c 'import json, sys
 for line in sys.stdin:
     message = json.loads(line)

@@ -175,3 +175,13 @@ overflow-checks = true
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# cladefs: the madsim world's (scripts/test.sh's madsim part, board 16640): the dev profile, its
+# checks and our crates' quick incremental builds, but every dependency optimized, built once and
+# kept: unoptimized, their byte-at-a-time code (AES-XTS, CRCs, zeroize, HTTP parsing) was a
+# quarter and more of a seed's time.
+[profile.madsim]
+inherits = "dev"
+
+[profile.madsim.package."*"]
+opt-level = 2

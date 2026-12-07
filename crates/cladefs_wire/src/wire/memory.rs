@@ -25,13 +25,37 @@ struct Pipe {
 
 #[derive(Default)]
 struct Piped {
-    bytes: VecDeque<u8>,
+    /// What was sent, the first `head` bytes of it read: whole slices in, whole slices out, as
+    /// memcpy's (board 16640: byte by byte through a `VecDeque`, they were a fifth of a madsim
+    /// seed's time, unoptimized).
+    bytes: Vec<u8>,
+    head: usize,
     /// How many bytes were read of it, all along.
     read: u64,
     /// The descriptors sent, each with where its bytes began, as counted by `read`.
     fds: VecDeque<(u64, Vec<OwnedFd>)>,
     /// Whether it takes no more: an end shut it down, or went.
     closed: bool,
+}
+
+impl Piped {
+    /// What was sent and not read yet.
+    fn unread(&self) -> &[u8] {
+        &self.bytes[self.head..]
+    }
+
+    /// The first `count` bytes of what is unread, read: let go once all is, or once they are most
+    /// of what it holds.
+    fn consume(&mut self, count: usize) {
+        self.head += count;
+        if self.head == self.bytes.len() {
+            self.bytes.clear();
+            self.head = 0;
+        } else if self.head >= self.bytes.len() / 2 {
+            self.bytes.drain(..self.head);
+            self.head = 0;
+        }
+    }
 }
 
 impl Pipe {
@@ -109,13 +133,13 @@ impl Stream {
         if piped.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let at = piped.read + piped.bytes.len() as u64;
+        let at = piped.read + piped.unread().len() as u64;
         if !fds.is_empty() {
             piped.fds.push_back((at, fds));
         }
         let mut sent = 0;
         for part in parts {
-            piped.bytes.extend(part.iter());
+            piped.bytes.extend_from_slice(part);
             sent += part.len();
         }
         drop(piped);
@@ -135,15 +159,14 @@ impl Stream {
             let more = self.receiving.more.listen();
             {
                 let mut piped = self.receiving.state.lock().unwrap();
-                if !piped.bytes.is_empty() {
+                if !piped.unread().is_empty() {
                     // The bytes up to the next descriptors', which begin a read of their own, as
                     // a socket's message with descriptors does.
                     let next = piped.fds.iter().map(|(at, _)| *at).find(|at| *at > piped.read);
                     let most = next.map_or(usize::MAX, |next| (next - piped.read) as usize);
-                    let read = bytes.len().min(piped.bytes.len()).min(most);
-                    for (into, byte) in bytes.iter_mut().zip(piped.bytes.drain(..read)) {
-                        *into = byte;
-                    }
+                    let read = bytes.len().min(piped.unread().len()).min(most);
+                    bytes[..read].copy_from_slice(&piped.unread()[..read]);
+                    piped.consume(read);
                     let (from, to) = (piped.read, piped.read + read as u64);
                     piped.read = to;
                     let mut fds = Vec::new();
