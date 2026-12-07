@@ -1321,6 +1321,54 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
     let extents_per_seg = 4u64;
     let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
 
+    // Derive each host's exact rendezvous-owned share of the 32 exercised `(segment, part)` pairs
+    // across all 4 configured peers before enabling WAN latency or snapshotting metrics (board
+    // 16727, review 877 #5111). Each 8-part segment holds 4 × 2 MiB extents at parts 0..2, 2..4,
+    // 4..6, 6..8; reading offset 0 of non-adjacent extents `[first, first + 2]` demands parts 0
+    // and 4 and triggers `window = 1` read-ahead on parts 1 and 5.
+    let parent_id = CellId { tenant: 0, id: base.parent };
+    let mut seg_keys: Vec<String> = Vec::new();
+    for meta in bucket_cell::bucket::list(&*bucket, &parent_id.prefix()).await.unwrap() {
+        if matches!(bucket_cell::layout::kind(&meta.key), bucket_cell::layout::Kind::Segment { .. })
+            && meta.size > PART
+        {
+            let tail = bucket_cell::object::tail(&*bucket, &meta.key)
+                .await
+                .unwrap()
+                .expect("data segment has a readable tail");
+            assert_eq!(
+                tail.parts.frame.parts(),
+                extents_per_seg * 2,
+                "expected data segment {} to span {} parts",
+                meta.key,
+                extents_per_seg * 2
+            );
+            seg_keys.push(meta.key);
+        }
+    }
+    seg_keys.sort();
+    assert_eq!(
+        seg_keys.len(),
+        segments as usize,
+        "expected {segments} data segment objects for parent {parent_id}"
+    );
+    let peer_addrs: [String; 4] = std::array::from_fn(|i| crate::peer((i + 1) as u8).to_string());
+    let mut expected_owner_parts = [0u64; 4];
+    for seg_key in &seg_keys {
+        for part in [0u64, 1, 4, 5] {
+            let owner = cladefs::bucket::peers::owner_of(
+                peer_addrs.iter().map(String::as_str),
+                seg_key,
+                part,
+            )
+            .expect("4-peer ring is non-empty");
+            let idx = peer_addrs.iter().position(|addr| addr == owner).unwrap();
+            expected_owner_parts[idx] += 1;
+        }
+    }
+    let expected_exercised: u64 = expected_owner_parts.iter().sum();
+    assert_eq!(expected_exercised, segments * 4);
+
     wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
     wan.reset_metrics();
     let before: Vec<_> = nodes.iter().map(snapshot_node).collect();
@@ -1390,46 +1438,72 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
         deltas[2].bucket_parts,
         deltas[3].bucket_parts,
     );
-    // 1) host1 serves its rendezvous-owned parts purely from its adopted PartCache (0 R2 GETs).
-    assert!(
-        deltas[0].part_cache_parts > 0 && deltas[0].bucket_parts == 0,
-        "expected host1 to serve its ring share from PartCache without hitting R2 \
+    // 1) host1 serves its exact rendezvous-owned share purely from its adopted PartCache (0 R2
+    //    GETs; note `deltas[0].part_cache_parts` can exceed distinct host1 parts when both peers
+    //    issue `ahead: true` RPCs with `keep_in_memory = false`).
+    assert_eq!(
+        deltas[0].bucket_parts, 0,
+        "expected host1 to serve its ring share ({}) from PartCache without hitting R2 \
          (cache={}, bucket={})",
-        deltas[0].part_cache_parts,
-        deltas[0].bucket_parts
+        expected_owner_parts[0], deltas[0].part_cache_parts, deltas[0].bucket_parts
     );
+    if expected_owner_parts[0] > 0 {
+        assert!(
+            deltas[0].part_cache_parts >= expected_owner_parts[0],
+            "expected host1 to serve at least its {} rendezvous-owned parts from PartCache \
+             (got cache={})",
+            expected_owner_parts[0],
+            deltas[0].part_cache_parts
+        );
+    } else {
+        assert_eq!(
+            deltas[0].part_cache_parts, 0,
+            "expected host1 to serve 0 PartCache parts when its rendezvous share is 0 \
+             (got cache={})",
+            deltas[0].part_cache_parts
+        );
+    }
     // 2) Third-party rendezvous owner host4 coalesces concurrent GetPart RPCs from host2 and host3
-    //    (both hit `stored_part` with `need_stored = true`), fetching its ~1/4 share once.
-    assert!(
-        deltas[3].bucket_parts > 0 && deltas[3].bucket_parts <= total_parts / 2,
-        "expected third-party rendezvous owner host4 to coalesce concurrent peer RPCs \
-         (got {} bucket parts out of {total_parts})",
-        deltas[3].bucket_parts
+    //    (both hit `stored_part` with `need_stored = true`), fetching its exact ring share once
+    //    from R2 (board 16727, review 877 #5111).
+    assert_eq!(
+        deltas[3].bucket_parts, expected_owner_parts[3],
+        "expected third-party rendezvous owner host4 to fetch exactly its {} ring-owned parts \
+         from R2 (got {})",
+        expected_owner_parts[3], deltas[3].bucket_parts
     );
-    // 3) Both concurrent forks actively obtain the majority of parts via peers over 1 ms LAN
-    //    (board 15703 removed unconditional `PARTS_AHEAD` on first-touch offset-0 reads, halving
-    //    demanded parts from 2 per extent to 1, so check strict peer majority on both forks).
+    // 3) Both concurrent forks satisfy 100% of peer-owned parts over 1 ms LAN with zero peer
+    //    misses/fallbacks and match their exact rendezvous-owned bucket vs peer shares (board
+    //    16727, review 877 #5111).
     assert!(
-        deltas[1].peer_parts > deltas[1].bucket_parts
-            && deltas[2].peer_parts > deltas[2].bucket_parts
-            && deltas[1].peer_parts + deltas[2].peer_parts >= 24,
-        "expected concurrent forks on host2 (peer={}, bucket={}) and host3 (peer={}, bucket={}) \
-         to obtain the majority of parts via peers",
-        deltas[1].peer_parts,
-        deltas[1].bucket_parts,
-        deltas[2].peer_parts,
-        deltas[2].bucket_parts
+        deltas[1].peers_given == deltas[1].peers_asked
+            && deltas[2].peers_given == deltas[2].peers_asked,
+        "expected zero peer fallbacks on host2 (asked={}, given={}) and host3 (asked={}, given={})",
+        deltas[1].peers_asked,
+        deltas[1].peers_given,
+        deltas[2].peers_asked,
+        deltas[2].peers_given
+    );
+    assert_eq!(
+        (deltas[1].bucket_parts, deltas[1].peer_parts),
+        (expected_owner_parts[1], expected_exercised - expected_owner_parts[1]),
+        "expected host2 bucket/peer split to match its rendezvous assignment {expected_owner_parts:?}"
+    );
+    assert_eq!(
+        (deltas[2].bucket_parts, deltas[2].peer_parts),
+        (expected_owner_parts[2], expected_exercised - expected_owner_parts[2]),
+        "expected host3 bucket/peer split to match its rendezvous assignment {expected_owner_parts:?}"
     );
     // 4) Board 15572 + review 372 #2235: local demand reads (`need_stored = false`) and concurrent
     //    peer `GetPart` RPCs (`need_stored = true`) on the rendezvous owner coalesce into a single
-    //    bucket GET, so no individual cold part range is ever fetched more than once cluster-wide
-    //    and cluster-wide bucket parts stay strictly below total_parts (host1 serves its ring
-    //    share from PartCache; note `deltas[0].part_cache_parts` can exceed distinct host1 parts
-    //    when multiple peers issue `ahead: true` RPCs with `keep_in_memory = false`).
-    assert!(
-        total_bucket_parts < total_parts,
-        "expected cluster-wide bucket parts ({total_bucket_parts}) < total_parts ({total_parts}) \
-         with board 15572 owner flight coalescing and host1 PartCache hits"
+    //    bucket GET, so cluster-wide bucket parts equal the exact non-host1 rendezvous share and
+    //    no individual cold part range is ever fetched more than once cluster-wide.
+    let expected_cluster_bucket_parts =
+        expected_owner_parts[1] + expected_owner_parts[2] + expected_owner_parts[3];
+    assert_eq!(
+        total_bucket_parts, expected_cluster_bucket_parts,
+        "expected cluster-wide bucket parts ({total_bucket_parts}) to equal the exact cold \
+         rendezvous share ({expected_cluster_bucket_parts}, owners={expected_owner_parts:?})"
     );
     assert!(
         max_part_gets <= 1,
