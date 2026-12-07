@@ -434,13 +434,13 @@ pub(crate) struct Refresher {
     /// lock.
     retired_probe_errors: Mutex<super::Bounded<Arc<str>, (String, bool)>>,
     /// Monotonic counter incremented on every `reconcile_not_found_retired_packs` pass, paired
-    /// with `retired_probe_absent_gen` (sized to `RETIRED_LIMIT` for direct historical `HEAD`
-    /// probes) and `clean_listed_prefix_gen` (O(1) proof for every retired pack under a cleanly
-    /// listed day prefix) so callers require a conclusive post-request absence proof without
-    /// healthy listings ever evicting their own proof (review 790 #4713, review 840 #4934).
+    /// with `retired_probe_absent_gen` (sized to `RETIRED_LIMIT` and pruned to the live eligible
+    /// `not_found_retired_pack_keys()` set before inserting) so callers require a conclusive
+    /// post-request absence proof without healthy listings ever evicting their own proof
+    /// (review 790 #4713, review 840 #4934) and without certifying skipped pending-reconcile or
+    /// newly-retired packs as absent (board 16643, review 841 #4935).
     retired_probe_pass: AtomicU64,
     retired_probe_absent_gen: Mutex<super::Bounded<Arc<str>, u64>>,
-    clean_listed_prefix_gen: Mutex<super::Bounded<Arc<str>, u64>>,
     #[cfg(test)]
     known_manifests_len: AtomicU64,
     #[cfg(test)]
@@ -465,7 +465,6 @@ impl Refresher {
             retired_probe_errors: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             retired_probe_pass: AtomicU64::new(0),
             retired_probe_absent_gen: Mutex::new(super::Bounded::new(super::RETIRED_LIMIT, |_| 1)),
-            clean_listed_prefix_gen: Mutex::new(super::Bounded::new(64, |_| 1)),
             #[cfg(test)]
             known_manifests_len: AtomicU64::new(0),
             #[cfg(test)]
@@ -562,6 +561,17 @@ impl Refresher {
         self.retired_probe_absent_gen.lock().unwrap().insert(Arc::clone(key), pass);
     }
 
+    fn record_retired_probes_absent<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a Arc<str>>,
+        pass: u64,
+    ) {
+        let mut absent = self.retired_probe_absent_gen.lock().unwrap();
+        for key in keys {
+            absent.insert(Arc::clone(key), pass);
+        }
+    }
+
     fn retain_retired_probe_absent(&self, active: &HashSet<&str>) {
         self.retired_probe_absent_gen
             .lock()
@@ -569,27 +579,12 @@ impl Refresher {
             .retain_keys(|key| active.contains(key.as_ref()));
     }
 
-    fn record_clean_listed_prefix(&self, prefix: &str, pass: u64) {
-        self.clean_listed_prefix_gen.lock().unwrap().insert(Arc::from(prefix), pass);
-    }
-
     pub(crate) fn was_retired_pack_proved_absent_since(&self, key: &str, since_pass: u64) -> bool {
-        if self
-            .retired_probe_absent_gen
+        self.retired_probe_absent_gen
             .lock()
             .unwrap()
             .peek(&Arc::<str>::from(key))
             .is_some_and(|&pass| pass > since_pass)
-        {
-            return true;
-        }
-        pack_day_prefix(key).is_some_and(|prefix| {
-            self.clean_listed_prefix_gen
-                .lock()
-                .unwrap()
-                .peek(&Arc::<str>::from(prefix))
-                .is_some_and(|&pass| pass > since_pass)
-        })
     }
 
     /// Whether `digest` still has unfinished resumable `lookup_evicted` progress so a subsequent
@@ -1962,7 +1957,15 @@ async fn reconcile_conflict_quarantined(cas: &Cas, known: &mut Known) -> (usize,
 /// tables and full-directory listings are never accumulated in memory (review 517 finding 3311,
 /// board 15953). When `known.packs` has evicted older entries, verifies the day's streaming
 /// [`DayDigest`] first so an unchanged high-volume day performs 0 suffix reads (review 595 #3769).
-async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Result<usize, String> {
+/// Returns `(learned, clean_retire_gen)` where `clean_retire_gen` is `Some(retire_gen)` iff the
+/// day prefix was verified completely with zero skipped pending-reconcile/ambiguous packs and an
+/// unchanged `not_found_retire_gen`, proving that every pack already `404`-retired under `prefix`
+/// before this scan was absent from the listing (board 16643, review 841 #4935).
+async fn read_unlisted_packs(
+    cas: &Cas,
+    prefix: &str,
+    known: &mut Known,
+) -> Result<(usize, Option<u64>), String> {
     let packs_root = cas.settings.packs();
     let retire_gen = cas.not_found_retire_gen();
     if retire_gen != known.seen_not_found_retire_gen {
@@ -1978,7 +1981,8 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             fingerprint_prefix(cas, prefix, |key| format::is_pack_key(key, &packs_root)).await?
         && current == prev
     {
-        return Ok(0);
+        let clean = (cas.not_found_retire_gen() == retire_gen).then_some(retire_gen);
+        return Ok((0, clean));
     }
     // Invalidate any prior day digest BEFORE mutating discoveries so a partial scan (skipped
     // pending pack, concurrent replacement, or transient error) never leaves an older digest
@@ -2300,7 +2304,9 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
     if let Some(err) = first_err {
         return Err(err);
     }
-    if !skipped_pending && cas.not_found_retire_gen() == retire_gen {
+    let clean =
+        (!skipped_pending && cas.not_found_retire_gen() == retire_gen).then_some(retire_gen);
+    if clean.is_some() {
         match digest.finish() {
             Some(day_digest) => {
                 known.pack_day_digests.insert(prefix.to_owned(), day_digest);
@@ -2310,7 +2316,7 @@ async fn read_unlisted_packs(cas: &Cas, prefix: &str, known: &mut Known) -> Resu
             }
         }
     }
-    Ok(learned)
+    Ok((learned, clean))
 }
 
 /// Reconciles any recovered legacy `.up` packs that were NOT listed in any durable bucket
@@ -2470,7 +2476,8 @@ async fn bootstrap(cas: &Cas, known: &mut Known) -> Result<(), String> {
         }
         if pack_days.contains(&day) {
             let prefix = format!("{packs_root}{day}/");
-            packs_read = packs_read.saturating_add(read_unlisted_packs(cas, &prefix, known).await?);
+            packs_read =
+                packs_read.saturating_add(read_unlisted_packs(cas, &prefix, known).await?.0);
         }
         if day.len() == 8
             && day.bytes().all(|b| b.is_ascii_digit())
@@ -2633,7 +2640,7 @@ const RECONCILE_RETIRED_DEADLINE: Duration = Duration::from_secs(3);
 /// `lookup_evicted` callers (board 16551, review 781 #4657, review 787 #4685–#4688).
 async fn reconcile_not_found_retired_packs(
     cas: &Cas,
-    skip_prefixes: &[String],
+    clean_prefixes: &[(String, u64)],
     known: &mut Known,
 ) -> (usize, Option<String>) {
     struct ProbeItem {
@@ -2650,31 +2657,39 @@ async fn reconcile_not_found_retired_packs(
     }
 
     let pass_gen = cas.refresher.next_retired_probe_pass();
-    for prefix in skip_prefixes {
-        // `read_unlisted_packs` just listed this day prefix cleanly: record the prefix itself in
-        // O(1) so even >32,768 retired packs under one day never evict their own absence proof
-        // (review 840 #4934).
-        cas.refresher.record_clean_listed_prefix(prefix, pass_gen);
-    }
+    let eligible = cas.not_found_retired_pack_keys();
+    let retire_gen_now = cas.not_found_retire_gen();
+    // Prune `retired_probe_absent_gen` to the live `eligible` set (`<= RETIRED_LIMIT`) BEFORE
+    // inserting cleanly-listed absences so even a full day of retired packs never evicts its own
+    // proof (review 840 #4934), while only certifying keys that were already eligible during an
+    // unskipped day listing whose `not_found_retire_gen` did not advance (board 16643, review 841
+    // #4935).
+    let eligible_set: HashSet<&str> = eligible.iter().map(|k| k.as_ref()).collect();
+    cas.refresher.retain_retired_probe_absent(&eligible_set);
+    let mut cleanly_absent: Vec<Arc<str>> = Vec::new();
     let mut all_keys: Vec<Arc<str>> = Vec::new();
-    for key in cas.not_found_retired_pack_keys() {
-        if pack_day_prefix(&key)
-            .is_some_and(|prefix| skip_prefixes.iter().any(|polled| polled == prefix))
-        {
+    for key in eligible {
+        if pack_day_prefix(&key).is_some_and(|prefix| {
+            clean_prefixes
+                .iter()
+                .any(|(polled, retire_gen)| polled == prefix && *retire_gen == retire_gen_now)
+        }) {
             cas.refresher.clear_retired_probe_error(&key);
+            cleanly_absent.push(key);
         } else {
             all_keys.push(key);
         }
     }
+    if !cleanly_absent.is_empty() {
+        cas.refresher.record_retired_probes_absent(cleanly_absent.iter(), pass_gen);
+    }
     if all_keys.is_empty() {
-        cas.refresher.retain_retired_probe_absent(&HashSet::new());
         known.retired_probe_after = None;
         known.retired_rr_first = false;
         return (0, None);
     }
     all_keys.sort_unstable();
     let active_set: HashSet<&str> = all_keys.iter().map(|k| k.as_ref()).collect();
-    cas.refresher.retain_retired_probe_absent(&active_set);
     let mut chosen: HashSet<Arc<str>> = HashSet::new();
     let mut prio_items: Vec<ProbeItem> = Vec::new();
     for key in cas.refresher.take_prioritized_retired_probes(RETIRED_PRIORITY_BUDGET, &active_set) {
@@ -2957,12 +2972,14 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
             return (learned, first_err.or(Some(err)));
         }
     };
-    let mut polled_prefixes = Vec::with_capacity(prefixes.len());
+    let mut clean_prefixes: Vec<(String, u64)> = Vec::with_capacity(prefixes.len());
     for prefix in prefixes {
         match read_unlisted_packs(cas, &prefix, known).await {
-            Ok(n) => {
+            Ok((n, clean_retire_gen)) => {
                 learned = learned.saturating_add(n);
-                polled_prefixes.push(prefix);
+                if let Some(retire_gen) = clean_retire_gen {
+                    clean_prefixes.push((prefix, retire_gen));
+                }
             }
             Err(err) => {
                 log::warn!("cladefsd: CAS: scanning unlisted packs: {err}");
@@ -2971,7 +2988,7 @@ async fn poll_recent_packs(cas: &Cas, known: &mut Known) -> (usize, Option<Strin
         }
     }
     let (restored_n, restored_err) =
-        reconcile_not_found_retired_packs(cas, &polled_prefixes, known).await;
+        reconcile_not_found_retired_packs(cas, &clean_prefixes, known).await;
     learned = learned.saturating_add(restored_n);
     if let Some(err) = restored_err {
         first_err.get_or_insert(err);

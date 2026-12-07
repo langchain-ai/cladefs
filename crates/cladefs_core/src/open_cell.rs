@@ -2421,7 +2421,15 @@ impl OpenCell {
         if keep_last.is_some_and(|keep| (keep as usize) <= most) {
             return Ok(());
         }
-        let versions = self.versions().await.len();
+        let mut versions = self.versions().await.len();
+        if versions >= most
+            && let Some(uploader) = self.uploader.as_ref()
+        {
+            // Drain any asynchronous scratch-version drops from completed live forks before
+            // refusing a new version or fork with `EMLINK` (board 16542).
+            uploader.flush_pending_drops().await;
+            versions = self.versions().await.len();
+        }
         if versions >= most {
             let why = format!("the cell has {versions} versions, the most it may: drop some");
             return Err(Error::new(anyhow::Error::new(Errno::EMLINK).context(why)));

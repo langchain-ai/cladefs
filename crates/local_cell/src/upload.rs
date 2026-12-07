@@ -827,6 +827,21 @@ pub async fn open_first_cancellable<D: Dir>(
     // control RPC opening the cell, while that is in flight, as its take and the head writes it
     // asks for are the RPC's (board 16307).
     let task = bucket_cell::waits::Charge::current().around(task);
+    // Board 16434: guard `shared` from before spawning the uploader task until `Uploader` takes
+    // ownership so cancelling `open_cancellable` after `started.send(Ok(...))` succeeds (or an
+    // early error from `opened.hold_dir()`) stops the spawned task instead of stranding it and
+    // leaking the cell directory claim.
+    struct StopOnDrop<D: Dir> {
+        shared: Option<Arc<Shared<D, RoutedBucket>>>,
+    }
+    impl<D: Dir> Drop for StopOnDrop<D> {
+        fn drop(&mut self) {
+            if let Some(shared) = self.shared.take() {
+                shared.stop();
+            }
+        }
+    }
+    let mut stop_guard = StopOnDrop { shared: Some(shared.clone()) };
     runtime.handle.spawn(Guarded {
         future: Some(task.boxed()),
         shared: Arc::downgrade(&shared),
@@ -836,19 +851,32 @@ pub async fn open_first_cancellable<D: Dir>(
     let opened = match start.await {
         Ok(Ok(open_cell)) => open_cell,
         Ok(Err(err)) => {
+            stop_guard.shared.take();
             stopped.stopped().await;
             return Err(err);
         }
         // Its sender dropped without sending (uploader task panicked or aborted): await full
         // teardown so the directory claim and uploader count are released before returning.
         Err(_) => {
+            stop_guard.shared.take();
             stopped.stopped().await;
             return Err(Failure::msg("the uploader stopped"));
         }
     };
-    let dir = opened.hold_dir()?;
+    let dir = match opened.hold_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            if let Some(shared) = stop_guard.shared.take() {
+                shared.stop();
+            }
+            drop(opened);
+            stopped.stopped().await;
+            return Err(err.into());
+        }
+    };
     mirror_for(&bucket, cell, &runtime.handle);
     let incarnation = node_local::Incarnation::now();
+    let shared = stop_guard.shared.take().expect("stop_guard still holds shared");
     let uploader = Uploader { shared, bucket, stopped: Some(stopped), incarnation, _dir: dir };
     Ok((opened, uploader))
 }
@@ -964,6 +992,36 @@ pub struct InspectedDurability {
 /// taking the bucket head, or fencing an active Fast WAL (board 16190, review 719 #4428–#4431).
 /// Returns the opened [`LocalCell`], its [`RingHold`], and cold/Fast-WAL durability metadata
 /// (none for a kept version copy).
+/// Inspects an unborn cell strictly read-only while `claimed` holds the read-only directory claim,
+/// leaving the unborn entry in `host.takings` for a later writer opening to adopt and performing
+/// zero bucket writes or writer takeovers (board 16475). Returns `Ok(None)` if the cell is not
+/// unborn on `host` (or if its background making already settled), so the caller can continue into
+/// [`inspect_cancellable`] under the same read-only claim.
+pub fn inspect_unborn<D: Dir>(
+    claimed: &crate::ClaimedReadOnly<D>,
+    host: &crate::Host,
+    options: &Options,
+) -> Result<Option<crate::InspectedMetadata>, Failure> {
+    if claimed.version().is_some() {
+        return Ok(None);
+    }
+    let cell = claimed.cell();
+    let Some(unborn) = host.takings.peek_unborn(cell, claimed.bucket()) else {
+        return Ok(None);
+    };
+    let placement = claimed.token().unwrap_or(options.token);
+    let mut head = unborn.head.clone();
+    head.token = head.token.max(unborn.token.load(std::sync::atomic::Ordering::Acquire));
+    head::check_takeable(cell, &head, placement, claimed.kind(), false)?;
+    let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
+    let cold_uploaded = unborn.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
+    let fast_wal = head.fast_wal.clone();
+    let taken_cell = TakenCell::of(head, &unborn.state, chain);
+    claimed
+        .inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, fast_wal)
+        .map(Some)
+}
+
 /// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
 /// head, mutating local disk, or fencing an active writer/Fast WAL (board 16190, review 719
 /// #4428–#4431, review 724 #4453–#4460).
@@ -1353,6 +1411,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// and what says it went, the cell it held with it, which [`Shared::run`] waits for.
     relocation:
         Mutex<Option<(futures::future::AbortHandle, futures::channel::oneshot::Receiver<()>)>>,
+    /// Scratch version IDs queued by completed live forks for asynchronous removal by the uploader
+    /// loop so `ForkCell` does not block on the bucket drop state write (board 16542).
+    pending_drops: Mutex<PendingDrops>,
     /// cladefs: what aborts the task counting a lazy open's first state, as the uploader winds up:
     /// nothing of a writer cut short asks the bucket after its close returned (review 741).
     settling: Mutex<Option<futures::future::AbortHandle>>,
@@ -2139,6 +2200,37 @@ impl<D: Dir> Uploader<D> {
         Ok(())
     }
 
+    /// Queues already-uploaded version IDs (such as a completed live fork's scratch version) for
+    /// asynchronous removal by the uploader loop so the caller does not wait on the bucket drop
+    /// state write and confirmation GET (board 16542). Clean shutdown drains any queued drops
+    /// before closing the writer.
+    pub fn drop_versions_background(&self, ids: BTreeSet<u64>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.shared
+            .pending_drops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queued
+            .extend(ids);
+        self.shared.wake.notify_one();
+    }
+
+    /// Waits for any queued or in-flight background version drops ([`Self::drop_versions_background`])
+    /// to finish (or for the uploader to fail/stop), so `within_versions` does not return `EMLINK`
+    /// while scratch versions from recent live forks are still draining (board 16542).
+    pub async fn flush_pending_drops(&self) {
+        loop {
+            let listener = self.shared.changed.listen();
+            if !self.shared.has_pending_drops() || self.shared.progress().failed.is_some() {
+                return;
+            }
+            self.shared.wake.notify_one();
+            listener.await;
+        }
+    }
+
     /// cladefs: shares the uploaded version `id`, if `shared`, or no longer: other tenants' cells
     /// may restore it while it is (`Writer::share_version`, TASK-476).
     pub async fn share_version(&self, id: u64, shared: bool) -> Result<(), Failure> {
@@ -2315,6 +2407,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys,
             held: Mutex::default(),
             relocation: Mutex::default(),
+            pending_drops: Mutex::default(),
             settling: Mutex::default(),
             fast_wal_sink: std::sync::OnceLock::new(),
             fast_wal_done: Mutex::default(),
@@ -2577,6 +2670,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // Sent or dropped as the round's task ends: either is what is waited for.
             let _ = gone.await;
         }
+        self.clear_pending_drops();
+    }
+
+    fn has_pending_drops(&self) -> bool {
+        let drops = self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !drops.queued.is_empty() || !drops.in_flight.is_empty()
+    }
+
+    fn clear_pending_drops(&self) {
+        let mut drops =
+            self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drops.queued.clear();
+        drops.in_flight.clear();
+        drop(drops);
+        self.changed.notify(usize::MAX);
     }
 
     /// cladefs: stops uploading, `what` having panicked, its task or its keeper's, with `panic`
@@ -2600,6 +2708,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         drop(progress);
         self.changed.notify(usize::MAX);
         self.wake.notify_one();
+        self.clear_pending_drops();
     }
 
     /// Publishes a terminal failure to progress waiters and aborts any child tasks if the uploader
@@ -2620,6 +2729,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         drop(progress);
         self.changed.notify(usize::MAX);
         self.wake.notify_one();
+        self.clear_pending_drops();
     }
 
     /// Runs the uploader, as [`Shared::run`] does, but for waiting for its keeper.
@@ -2712,6 +2822,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut ack_work: Option<BoxFuture<'static, Result<Option<u64>, bucket_cell::Error>>> =
             None;
         let mut checkpoint_work: Option<BoxFuture<'static, ()>> = None;
+        let mut drop_work: Option<BoxFuture<'static, Result<(), Failure>>> = None;
         let mut ack_wanted = false;
         let mut ack_wait: Option<BoxFuture<'static, ()>> = None;
         let mut ack_urgent = false;
@@ -2849,6 +2960,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         && (in_flight.acknowledging.is_empty() || ack_retry_wait.is_some())
                         && ack_work.is_none()
                         && checkpoint_work.is_none()
+                        && drop_work.is_none()
+                        && !self.has_pending_drops()
                         && !ack_wanted
                         && relocating.is_none()
                     {
@@ -2919,6 +3032,34 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let writer = writer.clone();
                 ack_work = Some(async move { writer.acknowledge().await }.boxed());
             }
+            if drop_work.is_none() {
+                let ids = {
+                    let mut drops = self
+                        .pending_drops
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if drops.queued.is_empty() {
+                        BTreeSet::new()
+                    } else {
+                        let ids = std::mem::take(&mut drops.queued);
+                        drops.in_flight.extend(ids.iter().copied());
+                        ids
+                    }
+                };
+                if !ids.is_empty() {
+                    let cell = self.cell().clone();
+                    let writer = writer.clone();
+                    drop_work = Some(
+                        async move {
+                            failing!("upload::drop_versions");
+                            writer.drop_versions(&ids).await?;
+                            cell.forget_versions(&ids);
+                            Ok(())
+                        }
+                        .boxed(),
+                    );
+                }
+            }
             // cladefs: a relocation round after a checkpoint, once any earlier round is done, the
             // uploader isn't stopping and the cell's disk has room (doc-27, board 10918).
             if relocate_wanted && self.options.relocate && relocating.is_none() && !stop {
@@ -2950,6 +3091,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     && let Poll::Ready(()) = work.poll_unpin(cx)
                 {
                     return Poll::Ready(Happened::Checkpointed);
+                }
+                if let Some(work) = drop_work.as_mut()
+                    && let Poll::Ready(done) = work.poll_unpin(cx)
+                {
+                    return Poll::Ready(Happened::Dropped(done));
                 }
                 if let Poll::Ready(Some(uploaded)) = in_flight.poll_next(cx) {
                     return Poll::Ready(Happened::Uploaded(uploaded));
@@ -3090,6 +3236,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     relocate_wanted = true;
                     Ok(())
                 }
+                Happened::Dropped(done) => {
+                    drop_work = None;
+                    {
+                        let mut drops = self
+                            .pending_drops
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drops.in_flight.clear();
+                    }
+                    self.changed.notify(usize::MAX);
+                    match done {
+                        Ok(()) => Ok(()),
+                        Err(err @ Failure::Bucket(bucket_cell::Error::Fenced)) => Err(err),
+                        Err(err) => {
+                            log::error!(
+                                "cladefs: dropping background versions for cell {}: {err}",
+                                writer.cell()
+                            );
+                            Ok(())
+                        }
+                    }
+                }
                 Happened::Relocated(allowance, ended) => {
                     relocating = None;
                     self.relocation.lock().unwrap().take();
@@ -3189,7 +3357,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             bucket_cell::buggify::probe("upload_fail_other");
         }
         progress.failed = Some(err);
-        self.changed.notify(usize::MAX);
+        drop(progress);
+        self.clear_pending_drops();
     }
 
     /// Opens the cell `recovering` recovered, as the bucket holds its cell (see the module's
@@ -4936,6 +5105,14 @@ impl Uploading {
 type Round = futures::channel::oneshot::Receiver<anyhow::Result<crate::Relocated>>;
 
 /// cladefs: what the uploader's run waits on that happened first.
+/// Queued and in-flight background version drops ([`Uploader::drop_versions_background`],
+/// board 16542).
+#[derive(Default)]
+struct PendingDrops {
+    queued: BTreeSet<u64>,
+    in_flight: BTreeSet<u64>,
+}
+
 enum Happened {
     /// An in-flight upload finished (in any order, avoiding head-of-line blocking).
     Uploaded(Result<(), bucket_cell::Error>),
@@ -4945,6 +5122,8 @@ enum Happened {
     Acknowledged(Result<Option<u64>, bucket_cell::Error>),
     /// The background checkpoint upload finished.
     Checkpointed,
+    /// A batch of background scratch-version drops finished (board 16542).
+    Dropped(Result<(), Failure>),
     /// The head-swap coalescing window elapsed (hotbed question 535).
     AckDue,
     /// Backoff after a transient local error recording acknowledgements elapsed (board 15015,

@@ -10591,6 +10591,90 @@ async fn deleted_then_recreated_pack_becomes_readable_on_next_poll() {
     );
 }
 
+/// Board 16643 (review 841 #4935): a day listing that skips a `pending_reconcile` pack must NOT
+/// certify that pack as absent, so once `pending_reconcile` clears, `GetBlob` reconciles and reads
+/// the intact pack instead of returning false `NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn day_listing_skipping_pending_reconcile_pack_never_certifies_it_absent() {
+    let cluster = Cluster::new();
+    let blob = noise(1664301, 2048);
+    let rec = format::Record::of(format::sha256(&blob), &blob, 0);
+    let mut pack = rec.encode();
+    let table = Table { entries: vec![(rec.sha, rec.stored_at(0))] };
+    pack.extend_from_slice(&table.encode(pack.len() as u64));
+
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let key: Arc<str> =
+        Arc::from(format!("_cas/packs/{today}/00000000000000000000000000016643.pack"));
+    cluster.raw.put(&key, pack.into(), PutMode::Create).await.unwrap();
+
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reader.cas.indexed().await;
+    assert_eq!(reader.get(&blob).await.as_deref(), Ok(&blob[..]));
+
+    // Simulate a `404 NotFound` retirement while `key` is also marked `pending_reconcile` (e.g.
+    // recovered `.up` or concurrent reconciliation).
+    let q_gen = reader.cas.quarantine_pack(&key);
+    assert!(reader.cas.retire_pack_if_current(&key, q_gen));
+    reader.cas.pending_reconcile_packs.lock().unwrap().insert(Arc::clone(&key));
+
+    let retired_baseline = reader.cas.refresher.retired_probe_pass();
+    reader.cas.refresher.refresh_packs().await.unwrap();
+
+    // Clear `pending_reconcile`: the prior day listing skipped `key` and must NOT have certified
+    // it absent.
+    reader.cas.clear_pending_reconcile(&key);
+    assert!(
+        !reader.cas.refresher.was_retired_pack_proved_absent_since(&key, retired_baseline),
+        "board 16643: skipped pending-reconcile pack must never be certified absent"
+    );
+    assert_eq!(
+        reader.get(&blob).await.as_deref(),
+        Ok(&blob[..]),
+        "board 16643: GetBlob must recover intact pack once pending_reconcile clears"
+    );
+}
+
+/// Review 840 #4934 + board 16643: >32,768 `404`-retired packs under one cleanly listed day prefix
+/// must all receive absence proofs without evicting each other from `retired_probe_absent_gen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn day_listing_proves_over_32k_retired_packs_absent_without_eviction() {
+    let cluster = Cluster::new();
+    let reader = cluster.node("reader", Settings { memory_bytes: 0, ..settings() }, false);
+    reader.cas.indexed().await;
+
+    let today = format::date(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+            as u64,
+    );
+    let count: usize = 32_769;
+    let first_key: Arc<str> = Arc::from(format!("_cas/packs/{today}/{:032x}.pack", 0usize));
+    let last_key: Arc<str> = Arc::from(format!("_cas/packs/{today}/{:032x}.pack", count - 1));
+    {
+        let mut retired = reader.cas.retired_packs.lock().unwrap();
+        for i in 0..count {
+            let k: Arc<str> = Arc::from(format!("_cas/packs/{today}/{i:032x}.pack"));
+            retired.insert(k, RetiredPack::NOT_FOUND);
+        }
+    }
+    reader.cas.not_found_retire_gen.fetch_add(1, Ordering::Release);
+
+    let baseline = reader.cas.refresher.retired_probe_pass();
+    reader.cas.refresher.refresh_packs().await.unwrap();
+
+    assert!(
+        reader.cas.refresher.was_retired_pack_proved_absent_since(&first_key, baseline),
+        "board 16643 / #4934: first of 32,769 retired packs must retain absence proof"
+    );
+    assert!(
+        reader.cas.refresher.was_retired_pack_proved_absent_since(&last_key, baseline),
+        "board 16643 / #4934: last of 32,769 retired packs must retain absence proof"
+    );
+}
+
 /// The disk failing as `fault_injection` says, for the CAS's runtime alone: built after the
 /// injector, so that its threads are filtered; the test's own thread exempt.
 #[cfg(target_os = "linux")]

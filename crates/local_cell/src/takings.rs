@@ -228,6 +228,24 @@ impl Takings {
         matches!(left.get(&key(cell, bucket)), Some(Left::Unborn(_)))
     }
 
+    /// Returns a handle to `cell` if it is currently unborn on this host and its background making
+    /// has not yet resolved, leaving it in `left` for a later opening to adopt (board 16475). If
+    /// the making has already finished, settles it and returns `None` so read-only inspection
+    /// queries the bucket directly.
+    pub(crate) fn peek_unborn(&self, cell: CellId, bucket: Option<&str>) -> Option<Arc<Unborn>> {
+        let key = key(cell, bucket);
+        let left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(Left::Unborn(unborn)) = left.get(&key) else {
+            return None;
+        };
+        if unborn.making.peek().is_some() {
+            drop(left);
+            self.settle(key);
+            return None;
+        }
+        Some(Arc::clone(unborn))
+    }
+
     /// `cell`, of the bucket `bucket` names, unborn as an opening here left it, given up on, as
     /// its deletion does: adopted by no opening after; its making, which its deleter waits for to
     /// end what it made, and its placement's token.

@@ -3339,3 +3339,424 @@ async fn map_many_keeping_private_failure_does_not_install_partial_zeros() {
     drop(window);
     open_cell.close().await;
 }
+
+/// Board 16475: closed `OpenCell::inspect` on an unborn cell must inspect strictly read-only
+/// under its read-only claim without writing to the bucket or removing `Unborn`; and once the
+/// background head making settles (or another writer takes the cell), `inspect` must never drop
+/// its read-only claim to open the cell as a writer or fence the live writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer() {
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    #[derive(Debug)]
+    struct GatedStore {
+        inner: object_store::memory::InMemory,
+        hold_first_head_put: Arc<tokio::sync::Semaphore>,
+        head_put_entered: Arc<tokio::sync::Notify>,
+        held_once: std::sync::atomic::AtomicBool,
+        puts: std::sync::Mutex<Vec<String>>,
+    }
+    impl std::fmt::Display for GatedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GatedStore")
+        }
+    }
+    impl object_store::ObjectStore for GatedStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let key = location.to_string();
+            let hold = key.ends_with("/head") && !self.held_once.swap(true, Ordering::AcqRel);
+            let sem = Arc::clone(&self.hold_first_head_put);
+            let notify = Arc::clone(&self.head_put_entered);
+            let loc = location.clone();
+            Box::pin(async move {
+                if hold {
+                    notify.notify_one();
+                    let _permit = sem.acquire().await.unwrap();
+                }
+                self.puts.lock().unwrap().push(key);
+                self.inner.put_opts(&loc, payload, opts).await
+            })
+        }
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let host = crate::Host::new();
+    let dir = tempfile::tempdir().unwrap();
+    let hold_sem = Arc::new(tokio::sync::Semaphore::new(0));
+    let head_entered = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(GatedStore {
+        inner: object_store::memory::InMemory::new(),
+        hold_first_head_put: Arc::clone(&hold_sem),
+        head_put_entered: Arc::clone(&head_entered),
+        held_once: std::sync::atomic::AtomicBool::new(false),
+        puts: std::sync::Mutex::new(Vec::new()),
+    });
+    let bucket = Arc::new(ObjectBucket::new(store.clone(), "board-16475").unrouted());
+    let bucket_url = format!("memory:///board-16475-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+
+    // 1. Create a cell whose background head making is paused at `head` PUT, write a block, and
+    //    close it while still unborn (`Left::Unborn` in `host.local()`).
+    let cell_path = dir.path().join("cell");
+    let cell = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Opening::here_on(Arc::clone(&host)).unwrap().create_kept(
+            &cell_path,
+            64 << 20,
+            CellOf::New(host_cell::DEFAULT_TENANT),
+            &bucket_url,
+        ),
+    )
+    .await
+    .expect("create_kept timed out")
+    .unwrap();
+    let cell_id = cell.cell();
+    tokio::time::timeout(std::time::Duration::from_secs(5), head_entered.notified())
+        .await
+        .unwrap_or_else(|_| {
+            panic!("head_entered timed out; puts={:?}", *store.puts.lock().unwrap())
+        });
+    write(&cell, id(&cell, 1), 0, &pattern(0x33, BLOCK)).await.unwrap();
+    cell.commit_ordered(None).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), cell.close())
+        .await
+        .expect("cell.close() timed out");
+    assert!(
+        host.local().holds_unborn(cell_id, Some(&bucket_url)),
+        "closed cell with paused head making must remain unborn"
+    );
+
+    // 2. Inspect while unborn: must succeed strictly read-only with 0 bucket PUTs and leave
+    //    `Unborn` intact for a future opening to adopt.
+    store.puts.lock().unwrap().clear();
+    let inspected = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Opening::here_on(Arc::clone(&host)).unwrap().inspect(&cell_path),
+    )
+    .await
+    .expect("unborn inspect timed out")
+    .unwrap();
+    assert_eq!(inspected.cell, cell_id);
+    assert_eq!(inspected.info.used, BLOCK as u64);
+    assert!(
+        store.puts.lock().unwrap().is_empty(),
+        "board 16475: inspecting unborn cell must issue 0 bucket writes"
+    );
+    assert!(
+        host.local().holds_unborn(cell_id, Some(&bucket_url)),
+        "board 16475: inspecting unborn cell must leave Unborn entry intact"
+    );
+
+    // 3. Release background head making so `settle` completes, then let another host's writer take
+    //    the cell at a higher epoch (same placement token). Inspecting the local closed directory
+    //    must perform 0 bucket writes and must NEVER fence the live writer.
+    hold_sem.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), host.local().makings_settled())
+        .await
+        .expect("makings_settled timed out");
+    let live_writer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bucket_cell::Writer::open(bucket.clone(), cell_id, 1, 99),
+    )
+    .await
+    .expect("Writer::open timed out")
+    .unwrap();
+    store.puts.lock().unwrap().clear();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Opening::here_on(Arc::clone(&host)).unwrap().inspect(&cell_path),
+    )
+    .await
+    .expect("post-settle inspect timed out");
+    assert!(
+        store.puts.lock().unwrap().is_empty(),
+        "board 16475: closed inspect after settle must issue 0 bucket writes: {:?}",
+        *store.puts.lock().unwrap()
+    );
+    // Live writer must still hold the cell unfenced.
+    let seg = live_writer
+        .add_segment(
+            bucket_cell::batch::SegmentBuilder::from(bucket_cell::batch::Commit {
+                tag: 1,
+                ..Default::default()
+            })
+            .close(&mut live_writer.chain())
+            .frame_as(live_writer.keys().encrypting(), live_writer.framing()),
+        )
+        .unwrap();
+    live_writer.upload(seg).await.unwrap();
+    assert!(
+        live_writer.acknowledge().await.is_ok(),
+        "board 16475: closed inspect must never fence a live writer"
+    );
+}
+
+/// Board 16542: live `fork_to` drops its scratch version asynchronously on the uploader loop so
+/// `ForkCell` does not wait for the drop's bucket state write, and `within_versions` flushes
+/// pending background drops before returning `EMLINK` at `MAX_VERSIONS - 1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versions() {
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    #[derive(Debug)]
+    struct PauseDropStateStore {
+        inner: object_store::memory::InMemory,
+        pause_drop_state: std::sync::atomic::AtomicBool,
+        drop_sem: Arc<tokio::sync::Semaphore>,
+        drop_entered: Arc<tokio::sync::Notify>,
+    }
+    impl std::fmt::Display for PauseDropStateStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("PauseDropStateStore")
+        }
+    }
+    impl object_store::ObjectStore for PauseDropStateStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let key = location.to_string();
+            let hold =
+                key.contains("/state/") && self.pause_drop_state.swap(false, Ordering::AcqRel);
+            let sem = Arc::clone(&self.drop_sem);
+            let notify = Arc::clone(&self.drop_entered);
+            let loc = location.clone();
+            Box::pin(async move {
+                if hold {
+                    notify.notify_one();
+                    let _permit = sem.acquire().await.unwrap();
+                }
+                self.inner.put_opts(&loc, payload, opts).await
+            })
+        }
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let host = crate::Host::new();
+    let dir = tempfile::tempdir().unwrap();
+    let drop_sem = Arc::new(tokio::sync::Semaphore::new(0));
+    let drop_entered = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(PauseDropStateStore {
+        inner: object_store::memory::InMemory::new(),
+        pause_drop_state: std::sync::atomic::AtomicBool::new(false),
+        drop_sem: Arc::clone(&drop_sem),
+        drop_entered: Arc::clone(&drop_entered),
+    });
+    let ratchet = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_EPOCH_STATES);
+    let bucket =
+        Arc::new(ObjectBucket::new(store.clone(), "board-16542").with_ratchet(ratchet).unrouted());
+    let bucket_url = format!("memory:///board-16542-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket_on(&host, &bucket_url, Arc::clone(&bucket));
+
+    let parent_path = dir.path().join("parent");
+    let parent = Opening::here_on(Arc::clone(&host))
+        .unwrap()
+        .create_kept(&parent_path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), &bucket_url)
+        .await
+        .unwrap();
+    write(&parent, id(&parent, 1), 0, &pattern(0x55, BLOCK)).await.unwrap();
+    parent.commit(None).await.unwrap();
+    parent.wait_uploaded().await.unwrap();
+
+    // Arm the pause right after the fork's `fork::made` failpoint so ONLY the scratch version's
+    // drop state write is paused, NOT the fork's own version-cutting state write.
+    let store_for_cb = Arc::clone(&store);
+    let _guard = fail::FailGuard::with_callback("fork::made", move || {
+        store_for_cb.pause_drop_state.store(true, Ordering::Release);
+    })
+    .unwrap();
+
+    // 1. Live `fork_to` must return immediately while the scratch version drop PUT is paused!
+    let child1 =
+        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 1 };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        parent.fork_to(dir.path().join("child1"), child1),
+    )
+    .await
+    .expect("board 16542: live fork_to must not block on scratch version drop PUT")
+    .unwrap();
+    drop(_guard);
+
+    // Wait for the background drop task to hit the paused state PUT, then release it and verify
+    // the scratch version disappears.
+    tokio::time::timeout(std::time::Duration::from_secs(5), drop_entered.notified())
+        .await
+        .expect("background scratch version drop must start on uploader loop");
+    drop_sem.add_permits(1);
+    parent.uploader().unwrap().flush_pending_drops().await;
+    assert!(
+        parent.versions().await.is_empty(),
+        "board 16542: scratch version must be removed once background drop completes"
+    );
+
+    // 2. Fill parent to `MAX_VERSIONS - 1` versions and run two back-to-back live forks:
+    //    `within_versions` must flush the first fork's pending background drop instead of failing
+    //    the second fork with `EMLINK`.
+    for _ in 0..(bucket_cell::layout::MAX_VERSIONS - 1) {
+        parent.make_version(None).await.unwrap();
+    }
+    let child2 =
+        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 2 };
+    let child3 =
+        bucket_cell::layout::CellId { tenant: parent.cell().tenant, id: parent.cell().id + 3 };
+    parent.fork_to(dir.path().join("child2"), child2).await.unwrap();
+    parent.fork_to(dir.path().join("child3"), child3).await.unwrap();
+    parent.uploader().unwrap().flush_pending_drops().await;
+    assert_eq!(parent.versions().await.len(), bucket_cell::layout::MAX_VERSIONS - 1);
+
+    parent.close().await;
+}

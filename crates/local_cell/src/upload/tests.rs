@@ -3031,3 +3031,99 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
     uploader.close().await;
     cell.close().await.unwrap();
 }
+
+/// Board 16434: cancelling `open_first_cancellable` after the spawned uploader task has already
+/// sent `Ok(open_cell)` through `started` and before `Uploader` is constructed must stop the
+/// spawned uploader task instead of stranding it and leaking the cell directory claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_open_cancellable_after_started_send_stops_uploader_and_releases_claim() {
+    use bucket_cell::lifecycle;
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let dir = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///board-16434"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let options = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        relocate: false,
+        ..Options::default()
+    };
+
+    {
+        let mut fut = Box::pin(open_first_cancellable(
+            recovering,
+            crate::Options::default(),
+            bucket.clone(),
+            (1, options.clone()),
+            &runtime,
+            First::Read(None),
+            None,
+        ));
+        // Poll once so the uploader task is spawned and `open_first_cancellable` parks on
+        // `start.await`.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "initial poll must park on start.await"
+        );
+        // Wait for the spawned uploader task to take the head and send `Ok(open_cell)` on
+        // `started` WITHOUT polling `fut` a second time.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if bucket_cell::head::get(&*bucket, CELL)
+                .await
+                .unwrap()
+                .is_some_and(|head| head.epoch >= 1)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "spawned uploader task did not take head in time"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Give the spawned task time to finish `open` and `started.send(Ok(...))` while `fut` is
+        // still unpolled.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Drop `fut` without polling again: `StopOnDrop` must signal `shared.stop()`.
+    }
+
+    // Reopening the exact same directory must succeed promptly (claim released, task exited).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let recovering = loop {
+        match LocalCell::recover_unmade(dir.clone()) {
+            Ok(rec) => break rec,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(err) => {
+                panic!("board 16434: directory claim leaked after cancelling opener: {err:#}");
+            }
+        }
+    };
+    let (cell, uploader) = open_first_cancellable(
+        recovering,
+        crate::Options::default(),
+        bucket.clone(),
+        (2, options),
+        &runtime,
+        First::Read(None),
+        None,
+    )
+    .await
+    .unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+}
