@@ -525,6 +525,15 @@ impl Refresher {
         queue.iter().cloned().collect()
     }
 
+    fn snapshot_prioritized_retired_probes(&self) -> HashSet<Arc<str>> {
+        self.prioritized_retired_probes.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn drain_prioritized_retired(&self, mut should_remove: impl FnMut(&Arc<str>) -> bool) {
+        let mut queue = self.prioritized_retired_probes.lock().unwrap();
+        queue.retain(|key| !should_remove(key));
+    }
+
     #[cfg(test)]
     pub(crate) fn has_prioritized_retired_probes(&self) -> bool {
         !self.prioritized_retired_probes.lock().unwrap().is_empty()
@@ -2662,6 +2671,7 @@ async fn reconcile_not_found_retired_packs(
     }
 
     let pass_gen = cas.refresher.next_retired_probe_pass();
+    let prioritized_before = cas.refresher.snapshot_prioritized_retired_probes();
     let eligible = cas.not_found_retired_pack_keys();
     let retire_gen_now = cas.not_found_retire_gen();
     // Prune `retired_probe_absent_gen` to the live `eligible` set (`<= RETIRED_LIMIT`) BEFORE
@@ -2689,9 +2699,14 @@ async fn reconcile_not_found_retired_packs(
         cas.refresher.record_retired_probes_absent(cleanly_absent.iter(), pass_gen);
     }
     if all_keys.is_empty() {
-        // Drain satisfied day-listed priorities so `finish_packs` does not bypass its empty-scan
-        // cooldown on subsequent ordinary misses (review 850 #4987).
-        let _ = cas.refresher.remaining_prioritized_active(&HashSet::new());
+        // Drain only priorities already snapshotted before `eligible` or covered by this pass's
+        // clean day listing, preserving any newer historical priority enqueued concurrently so
+        // `finish_packs` cooldown still applies without discarding fresh foreground probes
+        // (review 850 #4987, review 853 #4999).
+        let covered: HashSet<&str> = cleanly_absent.iter().map(|k| k.as_ref()).collect();
+        cas.refresher.drain_prioritized_retired(|key| {
+            prioritized_before.contains(key) || covered.contains(key.as_ref())
+        });
         known.retired_probe_after = None;
         known.retired_rr_first = false;
         return (0, None);

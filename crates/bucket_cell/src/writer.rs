@@ -303,6 +303,9 @@ struct Inner {
     /// cladefs: the versions dropped, which no acknowledgement names, local ones among them, cut
     /// by segments not yet acknowledged (TASK-476).
     dropped: BTreeSet<u64>,
+    /// cladefs (layout 39): dropped IDs inherited from `held.head.dropped` when continuing on the
+    /// same epoch (if any), kept distinct from retried drops of already-gone IDs (review 853 #5000).
+    inherited_dropped: BTreeSet<u64>,
     /// cladefs: a fast WAL head update (`head.fast_wal`) applied atomically in the same head swap
     /// that acknowledges `through >= through_segment` ([`Writer::activate_fast_wal_past`], doc-29).
     fast_wal_switch: Option<(u64, Option<layout::FastWal>)>,
@@ -490,7 +493,13 @@ impl<B: Bucket> Writer<B> {
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let (states, holder, paths) = (held.head.of_states(), held.head.holder, held.head.paths);
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
-        let dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
+        let inherited_dropped: BTreeSet<u64> = if held.head.state.is_some_and(|(of, _)| of == epoch)
+        {
+            held.head.dropped.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let dropped = inherited_dropped.clone();
         // A cell with an active fast WAL opens eagerly (doc-33, Take: its takeover's replay is
         // not modelled against the lazy open).
         let fast_wal =
@@ -510,6 +519,7 @@ impl<B: Bucket> Writer<B> {
                 checkpoint,
                 stopped: None,
                 dropped,
+                inherited_dropped,
                 fast_wal_switch: None,
                 preuploaded_own: BTreeSet::new(),
                 preuploading_own: BTreeMap::new(),
@@ -1117,6 +1127,22 @@ impl<B: Bucket> Writer<B> {
         self.held.lock().await.clone()
     }
 
+    /// Returns `held` for a same-epoch clean-close handoff on this host (`board 16305`) only when
+    /// no epoch state has been minted or published past `held.head.state` (review 853 #4994).
+    pub async fn held_for_handoff(&self) -> Option<Held> {
+        let held = self.held.lock().await;
+        let inner = self.inner();
+        if inner.stopped.is_some() || inner.uncounted_pub.is_some() {
+            return None;
+        }
+        let expected_next =
+            held.head.state.filter(|&(of, _)| of == self.epoch).map_or(0, |(_, n)| n + 1);
+        if inner.next_state != expected_next {
+            return None;
+        }
+        Some(held.clone())
+    }
+
     /// Acknowledges the segments uploaded with every one before them, by swapping the cell's head
     /// to name them, with the condition that it is the one this writer last wrote ([`head`], doc-7,
     /// The head; TASK-407): a writer taken over, or a deleted cell's, fails, and stops. Returns the
@@ -1468,6 +1494,8 @@ impl<B: Bucket> Writer<B> {
             let base_head = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
             let mut next = base_head.clone();
             let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
+            let prior_named: BTreeSet<u64> =
+                inner.uncounted_pub.as_ref().map(|p| p.named.clone()).unwrap_or_default();
             let before = inner.state.through;
             let mut retire_through = inner.uncounted_pub.as_ref().and_then(|p| p.through);
             if let Some((through, _)) = acknowledging {
@@ -1478,23 +1506,27 @@ impl<B: Bucket> Writer<B> {
                 next = next.holding(self.epoch, through.saturating_add(1));
             }
             let end = next.end;
-            let mut ready: Vec<(u64, layout::NewVersion)> =
-                (inner.cuts.iter()).filter(|(at, _)| *at < end).cloned().collect();
+            // Exclude cuts already applied to `uncounted_pub.head` so a retry after a cancelled
+            // batched acknowledgement never re-applies (and resurrects) a version that was pruned
+            // by a later `keep_last` cut in the same batch (review 853 #4993).
+            let mut ready: Vec<(u64, layout::NewVersion)> = (inner.cuts.iter())
+                .filter(|(at, cut)| *at < end && !prior_named.contains(&cut.id))
+                .cloned()
+                .collect();
             if let Some((through, cuts)) = acknowledging {
                 for (at, cut) in cuts {
                     if *at <= through
                         && *at < end
                         && before.is_none_or(|done| *at > done)
+                        && !prior_named.contains(&cut.id)
                         && !ready.iter().any(|(_, existing)| existing.id == cut.id)
                     {
                         ready.push((*at, *cut));
                     }
                 }
             }
-            let mut named: BTreeSet<u64> = ready.iter().map(|(_, cut)| cut.id).collect();
-            if let Some(prior) = &inner.uncounted_pub {
-                named.extend(prior.named.iter().copied());
-            }
+            let mut named: BTreeSet<u64> = prior_named;
+            named.extend(ready.iter().map(|(_, cut)| cut.id));
             let kept = ready.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
             next = next.naming(kept.map(|(at, cut)| (*at, cut)));
             if let Some(landed) =
@@ -1527,11 +1559,22 @@ impl<B: Bucket> Writer<B> {
         }
         next.dropped = match rules().dropped_named {
             true => {
+                // Only emit `EpochState::dropped` tombstones for versions that may actually appear
+                // in an un-acknowledged segment at or past `end` (or were inherited on a same-epoch
+                // continuation): retried drops of already-gone versions and drops of already-named
+                // versions (`at < end`) need no persistent tombstone (review 850 #4988, review 853
+                // #5000).
                 let inner = self.inner();
-                let covered = |id: &u64| {
-                    removed_named.contains(id) || inner.cut_at.get(id).is_some_and(|&at| at < end)
-                };
-                inner.dropped.iter().copied().filter(|id| !covered(id)).collect()
+                inner
+                    .dropped
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        !removed_named.contains(id)
+                            && (inner.cut_at.get(id).is_some_and(|&at| at >= end)
+                                || inner.inherited_dropped.contains(id))
+                    })
+                    .collect()
             }
             // Without the rule, as specs/bucket's NoDroppedNamed shows it needed: none.
             false => Vec::new(),
@@ -1596,6 +1639,7 @@ impl<B: Bucket> Writer<B> {
         }
         for id in removed_named {
             inner.dropped.remove(&id);
+            inner.inherited_dropped.remove(&id);
         }
         prune_version_states(inner, &held.head);
         Ok(())
@@ -4236,18 +4280,24 @@ mod tests {
                 assert_eq!(head.end, seg + 1);
                 assert!(head.version(0xa).is_some(), "version 0xa must be named in head");
 
-                // 2. Review 850 #4988: dropping already-named scratch versions across repeated
-                //    live forks must not accumulate obsolete IDs in `head.dropped`.
+                // 2. Review 850 #4988 & review 853 #5000: dropping already-named scratch versions
+                //    (including retrying a drop that already completed) must not accumulate
+                //    obsolete IDs in `head.dropped`.
                 writer.drop_versions(&BTreeSet::from([0xa])).await.unwrap();
                 for i in 1u64..=6 {
                     cutting(&writer, 10 + i, 0x100 + i).await;
                     writer.acknowledge().await.unwrap();
                     writer.drop_versions(&BTreeSet::from([0x100 + i])).await.unwrap();
                 }
+                // Retry an already-completed drop, then write a fresh state via another cut+ack.
+                writer.drop_versions(&BTreeSet::from([0x106])).await.unwrap();
+                cutting(&writer, 18, 0x107).await;
+                writer.acknowledge().await.unwrap();
+                writer.drop_versions(&BTreeSet::from([0x107])).await.unwrap();
                 assert!(
                     writer.head().await.dropped.is_empty(),
-                    "review 850 #4988: already-named dropped versions must not accumulate in \
-                     head.dropped: {:?}",
+                    "review 850 #4988 / review 853 #5000: already-named or retried dropped \
+                     versions must not accumulate in head.dropped: {:?}",
                     writer.head().await.dropped
                 );
 
@@ -4324,6 +4374,13 @@ mod tests {
                     bucket.complete(0, Fault::None);
                 }
             }
+            // Review 853 #4994: while a state publication is uncounted, `held_for_handoff()`
+            // must refuse same-epoch reuse so a clean reopen cannot collide on `next_state`.
+            assert!(
+                bucket.served(writer.held_for_handoff()).0.is_none(),
+                "review 853 #4994: held_for_handoff must return None while a publication is \
+                 uncounted"
+            );
             // Before any retry of `acknowledge`, `share_version(0xa, true)` must see that 0xa was
             // already pruned by the published state and return `Error::NoCell` instead of
             // republishing `[0xa, 0xb]` at a higher state number.
@@ -4335,12 +4392,46 @@ mod tests {
                  with NoCell"
             );
             // Sharing `0xc` must succeed without resurrecting 0xa/0xb or rolling back `end`, and
-            // must also retire `c` cleanly.
+            // must also retire `c` cleanly and re-enable clean handoff.
             bucket.served(writer.share_version(0xc, true)).0.unwrap();
+            assert!(
+                bucket.served(writer.held_for_handoff()).0.is_some(),
+                "review 853 #4994: held_for_handoff must succeed once publication settles"
+            );
             let head = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
             assert_eq!(ids(&head), vec![0xc]);
             assert_eq!(head.end, c + 1);
             assert!(head.version(0xc).unwrap().shared);
+
+            // Review 853 #4993: upload a two-cut batch (`0xd` then `0xe` with `keep_last = 1`,
+            // pruning `0xc` and `0xd`) BEFORE acknowledging either, cancel fused `acknowledge`
+            // after `PUT state` publishes `[0xe]`, and verify retrying `acknowledge` publishes
+            // `[0xe]` without resurrecting `0xd` as `[0xe, 0xd]`.
+            let d = cut(&writer, 4, version(0xd, None)).unwrap();
+            bucket.served(writer.upload(d)).0.unwrap();
+            let e = cut(&writer, 5, version(0xe, Some(1))).unwrap();
+            bucket.served(writer.upload(e)).0.unwrap();
+            let states_before2 = bucket.journal().iter().filter(|k| k.contains("/state/")).count();
+            {
+                let mut acknowledging = std::pin::pin!(writer.acknowledge());
+                let mut context = Context::from_waker(futures::task::noop_waker_ref());
+                while bucket.journal().iter().filter(|k| k.contains("/state/")).count()
+                    == states_before2
+                {
+                    assert!(acknowledging.as_mut().poll(&mut context).is_pending());
+                    bucket.complete(0, Fault::None);
+                }
+            }
+            assert!(bucket.served(writer.held_for_handoff()).0.is_none());
+            bucket.served(writer.acknowledge()).0.unwrap();
+            let head2 = bucket.served(head::get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_eq!(
+                ids(&head2),
+                vec![0xe],
+                "review 853 #4993: retrying a cancelled batched acknowledge must not resurrect \
+                 pruned version 0xd"
+            );
+            assert_eq!(head2.end, e + 1);
         }
     }
 }

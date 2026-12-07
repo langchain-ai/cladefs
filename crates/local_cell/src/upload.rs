@@ -1081,8 +1081,14 @@ pub async fn inspect_cancellable_on<D: Dir>(
         return Ok(blocking(|| claimed.inspect_remote(state, None))?);
     }
 
-    for _attempt in 0..MAX_INSPECT_RETRIES {
-        let read = cancel.run(first_read(&*bucket, cell, None)).await?;
+    for attempt in 0..MAX_INSPECT_RETRIES {
+        // Snapshot whether this host currently holds a local unborn plan BEFORE reading the
+        // bucket head so a delayed 404 racing with background making settlement triggers a retry
+        // instead of falsely returning `NoCell` (review 853 #4996).
+        let before_unborn = host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()));
+        // Read the raw bucket head rather than `first_read` so a locally-owned `Made::Forking`
+        // head is visible here instead of being masked as `NoCell` (review 853 #4995).
+        let read = cancel.run(head::read(&*bucket, cell)).await?;
         let head_version = read.version().cloned();
         let Some(found) = read.head()? else {
             if let Some(unborn) =
@@ -1091,19 +1097,35 @@ pub async fn inspect_cancellable_on<D: Dir>(
                 cancel.check()?;
                 return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
             }
+            if before_unborn.is_some() && attempt + 1 < MAX_INSPECT_RETRIES {
+                continue;
+            }
             return Err(bucket_cell::Error::NoCell.into());
         };
-        // If this host's own background local-fork creation already published its pending
-        // `Made::Forking` head and no other writer has taken it over, inspect the local unborn
-        // fork plan read-only (review 850 #4979/#4980).
-        if found.forking().is_some()
-            && let Some(unborn) =
+        if !found.deleted() && found.forking().is_some() {
+            // If this host's own background local-fork creation already published its pending
+            // `Made::Forking` head, validate placement/claimability against the OBSERVED head (so
+            // a higher remote placement token still yields `ESTALE`) and verify the observed fork
+            // owner, epoch, holder, origin, and version match our local unborn plan before
+            // inspecting locally (review 850 #4979/#4980, review 853 #4995).
+            if let Some(unborn) =
                 host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()))
-            && unborn.head.epoch == found.epoch
-            && unborn.head.holder == found.holder
-        {
-            cancel.check()?;
-            return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
+                && unborn.head.epoch == found.epoch
+                && unborn.head.holder == found.holder
+                && unborn.head.owner == found.owner
+                && unborn.head.origin() == found.origin()
+                && unborn.head.forking() == found.forking()
+            {
+                let mut observed = found.clone();
+                observed.made = bucket_cell::record::Made::Root;
+                head::check_takeable(cell, &observed, placement, claimed.kind(), false)?;
+                cancel.check()?;
+                return blocking(|| inspect_unborn_plan(&claimed, &unborn, &options));
+            }
+            if before_unborn.is_some() && attempt + 1 < MAX_INSPECT_RETRIES {
+                continue;
+            }
+            return Err(bucket_cell::Error::NoCell.into());
         }
         head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
         let has_deks = !found.deks.is_empty();
@@ -3059,9 +3081,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             && let Some(host) = &self.host
                             && let Some(&token) = self.token.get()
                             && let Some(wal) = self.wal_left(&writer).await
+                            && let Some(held) = writer.held_for_handoff().await
                         {
                             let of = (writer.cell(), self.cell().bucket());
-                            let held = writer.held().await;
                             host.takings.keep(of, token, Kept { held, wal });
                         }
                         return self.fail(&writer, Failure::msg("the uploader stopped"));
@@ -3288,23 +3310,23 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 Happened::Dropped(done) => {
                     drop_work = None;
-                    {
-                        let mut drops = self
-                            .pending_drops
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        drops.in_flight.clear();
-                    }
-                    self.changed.notify(usize::MAX);
                     match done {
-                        Ok(()) => Ok(()),
+                        Ok(()) => {
+                            self.pending_drops
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .in_flight
+                                .clear();
+                            self.changed.notify(usize::MAX);
+                            Ok(())
+                        }
                         Err(err) => {
                             // If `writer.drop_versions` encountered any bucket error that
-                            // permanently stopped `writer`, publish that terminal error to the
-                            // uploader immediately so callers do not observe a stale healthy
-                            // uploader backed by a dead writer (review 850 #4982). Pre-writer
-                            // failures (such as the `upload::drop_versions` failpoint) remain
-                            // logged and recoverable.
+                            // permanently stopped `writer`, return `Err` BEFORE clearing
+                            // `in_flight` or notifying `changed` so `self.fail` publishes
+                            // `failed = Some(...)` before waking `flush_pending_drops()` (review
+                            // 850 #4982, review 853 #4997). Pre-writer failures (such as the
+                            // `upload::drop_versions` failpoint) remain logged and recoverable.
                             if let Some(terminal) = writer.stopped() {
                                 Err(terminal.into())
                             } else {
@@ -3312,6 +3334,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     "cladefs: dropping background versions for cell {}: {err}",
                                     writer.cell()
                                 );
+                                self.pending_drops
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .in_flight
+                                    .clear();
+                                self.changed.notify(usize::MAX);
                                 Ok(())
                             }
                         }

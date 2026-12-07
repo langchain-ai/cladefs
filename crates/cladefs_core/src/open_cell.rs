@@ -2421,9 +2421,11 @@ impl OpenCell {
         if keep_last.is_some_and(|keep| (keep as usize) <= most) {
             // Drain any asynchronous scratch-version drops from completed live forks BEFORE a
             // windowed `make_version(Some(k))` cuts so a live host never trims an older user
-            // version behind a pending scratch version (review 850 #4981).
+            // version behind a pending scratch version, and propagate any terminal failure that
+            // stopped the writer during the flush (review 850 #4981, review 853 #4997).
             if let Some(uploader) = self.uploader.as_ref() {
                 uploader.flush_pending_drops().await;
+                self.uploading()?;
             }
             return Ok(());
         }
@@ -2432,8 +2434,9 @@ impl OpenCell {
             && let Some(uploader) = self.uploader.as_ref()
         {
             // Drain any asynchronous scratch-version drops from completed live forks before
-            // refusing a new version or fork with `EMLINK` (board 16542).
+            // refusing a new version or fork with `EMLINK` (board 16542, review 853 #4997).
             uploader.flush_pending_drops().await;
+            self.uploading()?;
             versions = self.versions().await.len();
         }
         if versions >= most {
