@@ -3432,13 +3432,11 @@ pub(super) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Er
 
 /// Like [`delete`], returning [`DeleteResult`] so callers can clear managed disk-pool indices
 /// whenever the local directory was actually removed, including when a trailing parent sync
-/// failed after `rmdir` (hotbed review 405 #2474, review 406 #2483).
+/// failed after `rmdir` (hotbed review 405 #2474, review 406 #2483). Bucket resolution runs AFTER
+/// `hold_alone` / locking the cell directory so concurrent path replacement cannot target the
+/// wrong bucket (review 862 finding 5056).
 pub(super) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> DeleteResult {
-    let bucket = match bucket_of(daemon, &path).await {
-        Ok(bucket) => bucket,
-        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
-    };
-    delete_alone(daemon, path, Some(bucket)).await
+    delete_alone(daemon, path, true).await
 }
 
 /// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in (loading
@@ -3468,7 +3466,7 @@ pub(super) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(),
 /// whenever the local directory was actually removed, including when a trailing parent sync
 /// failed after `rmdir` (hotbed review 406 #2483).
 pub(super) async fn drop_here_result(daemon: &Arc<Daemon>, path: PathBuf) -> DeleteResult {
-    delete_alone(daemon, path, None).await
+    delete_alone(daemon, path, false).await
 }
 
 /// Peeks the ephemeral `CellId` of `path` (from `store`, or from `store.deleted` when resuming an
@@ -3521,54 +3519,1004 @@ pub(super) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, 
     .await
 }
 
-/// cladefs: of the cell at `path` on `daemon`, deleted in `bucket`, if given and the cell is one made
-/// here whose head's making was not done as its last opening here closed (board 16305, doc-33:
-/// DeleteCell of a cell with no head yet is local): given up on, no opening adopting it after, and
-/// its head, once its making is done, ended in the background, the drain waiting for it, so that
-/// the deletion waits for no bucket write. Ended whatever its making did: one that failed may have
-/// left a zonal made record a taker would make the cell again by (board 16492), or a create that
-/// landed unanswered (board 16429); its record as planned, deleted where none is, ends either,
-/// naming the level it was made at, which keeps it while its zonal made record may be there.
-/// Returns whether it was one, its directory then the caller's to delete here alone.
-async fn unborn_ended_behind(
-    daemon: &Arc<Daemon>,
-    path: &Path,
-    bucket: Option<&Arc<bucket_cell::object_bucket::RoutedBucket>>,
-) -> Option<()> {
-    let bucket = Arc::clone(bucket?);
-    let described = path.to_owned();
-    // Not described (a deletion resumed, a cell never made): not one.
-    let described = blocking(move || {
-        let cell = local_cell::host_cell(&described).map_err(|_| Errno::ENOENT)?;
-        let of = local_cell::host_bucket(&described).map_err(|_| Errno::ENOENT)?;
-        Ok::<_, Errno>((cell, of))
-    });
-    let (cell, of) = described.await.ok()?;
-    let making = daemon.host.local().give_up_unborn(cell, of.as_deref())?;
-    let cleanup = daemon.cleanup_work.track();
-    drop(daemon.spawn(async move {
-        let _cleanup = cleanup;
-        let (token, _planned) = making.await;
-        let holder = bucket.random_u64();
-        let deleted = bucket_cell::lifecycle::delete(&*bucket, cell, holder, token);
-        if let Err(err) = deleted.await {
-            log::warn!("cladefsd: ending the head of cell {cell}, deleted as it was made: {err}");
-        }
-    }));
-    Some(())
+/// Durability state of an in-flight background unborn deletion tracked in
+/// `Daemon::pending_unborn_deletes` (review 862 finding 5053).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingDeleteDurability {
+    /// `store -> store.deleted` may have succeeded, but the post-rename directory sync has not yet
+    /// succeeded; a repeated `DeleteCell` must NOT return `Ok(Deleted)` yet.
+    Syncing,
+    /// `delete.bucket` and `store -> store.deleted` are durably synced on disk; a repeated
+    /// `DeleteCell` may safely return `Ok(Deleted)`.
+    Durable,
 }
 
-/// Deletes the cell at `path` on `daemon`, and its branch in `bucket`, if given.
-async fn delete_alone(
+/// Entry tracked in `Daemon::pending_unborn_deletes`, bound to the original directory's
+/// `(dev, ino)` so a delayed cleanup worker can never fast-acknowledge or clobber a replacement
+/// directory created at the same canonical path (review 866 finding 5095).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingUnbornDelete {
+    pub(super) orig_inode: (u64, u64),
+    pub(super) durability: PendingDeleteDurability,
+}
+
+struct PendingDeleteGuard {
+    daemon: Arc<Daemon>,
+    key: PathBuf,
+    orig_inode: (u64, u64),
+    /// Keeps the original tombstoned directory's `(dev, ino)` pinned in the kernel against OS
+    /// inode reuse for the entire lifetime of this map entry (review 869 finding 5101).
+    _pinned: Option<local_cell::PinnedDir>,
+}
+
+impl PendingDeleteGuard {
+    fn register_syncing(
+        daemon: &Arc<Daemon>,
+        key: &Path,
+        orig_inode: (u64, u64),
+        pinned: Option<local_cell::PinnedDir>,
+    ) -> Self {
+        daemon
+            .pending_unborn_deletes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key.to_owned(),
+                PendingUnbornDelete { orig_inode, durability: PendingDeleteDurability::Syncing },
+            );
+        Self { daemon: Arc::clone(daemon), key: key.to_owned(), orig_inode, _pinned: pinned }
+    }
+
+    fn register_durable(
+        daemon: &Arc<Daemon>,
+        key: &Path,
+        orig_inode: (u64, u64),
+        pinned: local_cell::PinnedDir,
+    ) -> Self {
+        daemon
+            .pending_unborn_deletes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                key.to_owned(),
+                PendingUnbornDelete { orig_inode, durability: PendingDeleteDurability::Durable },
+            );
+        Self { daemon: Arc::clone(daemon), key: key.to_owned(), orig_inode, _pinned: Some(pinned) }
+    }
+
+    fn attach_pinned(&mut self, pinned: local_cell::PinnedDir) {
+        self._pinned = Some(pinned);
+    }
+
+    fn mark_durable(&self) {
+        let mut pending = self
+            .daemon
+            .pending_unborn_deletes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = pending.get_mut(&self.key)
+            && entry.orig_inode == self.orig_inode
+        {
+            entry.durability = PendingDeleteDurability::Durable;
+        }
+    }
+}
+
+impl Drop for PendingDeleteGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .daemon
+            .pending_unborn_deletes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.get(&self.key).is_some_and(|entry| entry.orig_inode == self.orig_inode) {
+            pending.remove(&self.key);
+        }
+    }
+}
+
+enum UnbornDelete<G> {
+    Handled,
+    NotUnborn(G),
+}
+
+enum CleanupStep {
+    Removed,
+    GoneOrReplaced,
+    Retry,
+}
+
+fn finish_removed_cell_bookkeeping(daemon: &Daemon, path: &Path, cell: CellId) {
+    if let Some(pool) = daemon.disk_pool() {
+        pool.forget_cell(cell);
+    }
+    daemon
+        .upload_intervals
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&cell_dir_key(path));
+}
+
+/// Removes an already-locked `TombstonedDir` and, if that first attempt encounters a retryable
+/// local error, retries via [`remove_tombstoned_dir_with_retry`]. Clears pool and upload-interval
+/// bookkeeping ONLY when our original `(orig_inode)` directory was actually removed, NEVER on
+/// inode mismatch (review 862 finding 5064).
+async fn remove_locked_or_retry(
     daemon: &Arc<Daemon>,
-    path: PathBuf,
-    bucket: Option<Arc<bucket_cell::object_bucket::RoutedBucket>>,
-) -> DeleteResult {
+    tombstoned: local_cell::TombstonedDir,
+    path: &Path,
+    orig_inode: (u64, u64),
+    cell: CellId,
+) {
+    let host = daemon.host.clone();
+    let p = path.to_owned();
+    let first = blocking(move || {
+        if tombstoned.dir_id() != orig_inode {
+            return Ok(CleanupStep::GoneOrReplaced);
+        }
+        let removed =
+            tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
+        let local_removed =
+            removed.is_ok() || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
+        if local_removed {
+            cladefs_core::host_cell::forget_removed_cell_on(&host, &p, cell);
+            return Ok(CleanupStep::Removed);
+        }
+        if let Err(err) = removed {
+            log::warn!(
+                "cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}",
+                p.display()
+            );
+        }
+        Ok(CleanupStep::Retry)
+    })
+    .await;
+    match first {
+        Ok(CleanupStep::Removed) => finish_removed_cell_bookkeeping(daemon, path, cell),
+        Ok(CleanupStep::GoneOrReplaced) => {}
+        Ok(CleanupStep::Retry) | Err(_) => {
+            remove_tombstoned_dir_with_retry(daemon, path, orig_inode, cell).await;
+        }
+    }
+}
+
+/// Retries inode-verified local removal of a tombstoned directory carrying
+/// `ExpectedTombstone::BucketCell(cell)` until removal succeeds or the original `(orig_inode)`
+/// directory is confirmed gone/replaced (review 859 findings 5025, 5031, review 862 finding 5064).
+/// Clears `pool` and `upload_intervals` ONLY when our directory was actually removed, never when
+/// an inode mismatch shows a replacement cell already occupies `path`.
+async fn remove_tombstoned_dir_with_retry(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    orig_inode: (u64, u64),
+    cell: CellId,
+) {
+    let mut pause = UNUPLOADED_RETRY_FIRST;
+    loop {
+        let host = daemon.host.clone();
+        let p = path.to_owned();
+        let step = blocking(move || {
+            let tombstoned = match local_cell::TombstonedDir::lock_on(host.local(), &p) {
+                Ok(Some(t)) => t,
+                Ok(None) => return Ok(CleanupStep::GoneOrReplaced),
+                Err(err) => {
+                    // Stop cleanly if the original directory was already removed or replaced by a
+                    // fresh directory with a different inode (review 859 finding 5025).
+                    match local_cell::host_dir_inode(&p) {
+                        Ok(None) => return Ok(CleanupStep::GoneOrReplaced),
+                        Ok(Some(cur)) if cur != orig_inode => {
+                            return Ok(CleanupStep::GoneOrReplaced);
+                        }
+                        _ => {}
+                    }
+                    log::warn!(
+                        "cladefsd: locking tombstoned dir {} for cell {cell}: {err:#}",
+                        p.display()
+                    );
+                    return Ok(CleanupStep::Retry);
+                }
+            };
+            if tombstoned.dir_id() != orig_inode {
+                return Ok(CleanupStep::GoneOrReplaced);
+            }
+            let removed =
+                tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
+            let local_removed = removed.is_ok()
+                || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
+            if local_removed {
+                cladefs_core::host_cell::forget_removed_cell_on(&host, &p, cell);
+                return Ok(CleanupStep::Removed);
+            }
+            if let Err(err) = removed {
+                log::warn!(
+                    "cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}",
+                    p.display()
+                );
+            }
+            Ok(CleanupStep::Retry)
+        })
+        .await;
+        match step {
+            Ok(CleanupStep::Removed) => {
+                finish_removed_cell_bookkeeping(daemon, path, cell);
+                return;
+            }
+            Ok(CleanupStep::GoneOrReplaced) => return,
+            Ok(CleanupStep::Retry) | Err(_) => {}
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+    }
+}
+
+/// Validates that `intent` matches a bucket-backed `store.deleted` description's
+/// `(cell, token, bucket)` (review 862 finding 5054, review 866 finding 5093). When
+/// `store.deleted` has no explicit token or bucket (`None`), `intent` preserves the effective
+/// host token and default bucket URL captured at `DeleteCell` time (findings 5021, 5056).
+fn intent_matches_deleted(
+    intent: &local_cell::DeleteBucketIntent,
+    cell: CellId,
+    deleted_token: Option<u64>,
+    deleted_bucket: Option<&str>,
+) -> bool {
+    intent.cell == cell
+        && deleted_token.is_none_or(|t| intent.token == t)
+        && deleted_bucket.is_none_or(|b| intent.bucket.as_deref() == Some(b))
+}
+
+enum LockedTombstoneCheck {
+    /// Directory matches `orig_inode`, holds matching `store.deleted` + `delete.bucket`, and is
+    /// exclusively locked for syncing or remote bucket deletion.
+    LiveTombstone(local_cell::TombstonedDir),
+    /// Directory matches `orig_inode` and holds matching `delete.bucket` after `store.deleted` was
+    /// already unlinked (post-`FINAL` cleanup state; review 862 finding 5058).
+    PostFinalCleanup(local_cell::TombstonedDir),
+    /// Directory is gone or replaced by a different inode.
+    GoneOrReplaced,
+    /// Directory exists on `orig_inode` but `store.deleted` / `delete.bucket` disagree.
+    Mismatched,
+    /// Transient lock contention or local I/O error; caller must sleep and retry without mutating
+    /// remote bucket state.
+    RetryableError,
+}
+
+/// Exclusively locks `path` as a [`local_cell::TombstonedDir`] and validates `(orig_inode,
+/// deleted_kind, delete.bucket)` coherently before syncing or issuing any remote bucket deletion
+/// (review 862 findings 5054, 5066).
+async fn lock_and_verify_tombstoned_intent(
+    host: &Arc<cladefs_core::Host>,
+    path: &Path,
+    orig_inode: (u64, u64),
+    intent: &local_cell::DeleteBucketIntent,
+) -> LockedTombstoneCheck {
+    let host = Arc::clone(host);
+    let p = path.to_owned();
+    let expected = intent.clone();
+    blocking(move || {
+        let tomb = match local_cell::TombstonedDir::lock_on(host.local(), &p) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(LockedTombstoneCheck::GoneOrReplaced),
+            Err(err) => {
+                match local_cell::host_dir_inode(&p) {
+                    Ok(None) => return Ok(LockedTombstoneCheck::GoneOrReplaced),
+                    Ok(Some(cur)) if cur != orig_inode => {
+                        return Ok(LockedTombstoneCheck::GoneOrReplaced);
+                    }
+                    _ => {}
+                }
+                log::warn!(
+                    "cladefsd: locking tombstoned dir {} for cell {}: {err:#}",
+                    p.display(),
+                    expected.cell
+                );
+                return Ok(LockedTombstoneCheck::RetryableError);
+            }
+        };
+        if tomb.dir_id() != orig_inode {
+            return Ok(LockedTombstoneCheck::GoneOrReplaced);
+        }
+        let kind = match tomb.deleted_kind() {
+            Ok(kind) => kind,
+            Err(err) => {
+                log::warn!(
+                    "cladefsd: reading store.deleted in {} for cell {}: {err:#}",
+                    p.display(),
+                    expected.cell
+                );
+                return Ok(LockedTombstoneCheck::RetryableError);
+            }
+        };
+        let on_disk_intent = match tomb.delete_bucket_intent() {
+            Ok(intent) => intent,
+            Err(err) => {
+                log::warn!(
+                    "cladefsd: reading delete.bucket in {} for cell {}: {err:#}",
+                    p.display(),
+                    expected.cell
+                );
+                return Ok(LockedTombstoneCheck::RetryableError);
+            }
+        };
+        match (kind, on_disk_intent) {
+            (
+                local_cell::DeletedKind::Bucket { cell, token, version: None, bucket },
+                Some(found),
+            ) if found == expected
+                && intent_matches_deleted(&found, cell, token, bucket.as_deref()) =>
+            {
+                Ok(LockedTombstoneCheck::LiveTombstone(tomb))
+            }
+            (local_cell::DeletedKind::None, Some(found)) if found == expected => {
+                Ok(LockedTombstoneCheck::PostFinalCleanup(tomb))
+            }
+            (kind, found) => {
+                log::error!(
+                    "cladefsd: refusing bucket deletion for {} (expected intent {expected:?}, \
+                     found deleted_kind={kind:?}, delete.bucket={found:?})",
+                    p.display()
+                );
+                Ok(LockedTombstoneCheck::Mismatched)
+            }
+        }
+    })
+    .await
+    // Blocking pool failure treated as retryable so no remote bucket mutation proceeds.
+    .unwrap_or(LockedTombstoneCheck::RetryableError)
+}
+
+/// cladefs: of the cell at `path` on `daemon`, deleted in its bucket if `delete_bucket` and the
+/// cell is one made here whose head's making was not done as its last opening here closed (board
+/// 16305, doc-33: DeleteCell of a cell with no head yet is local):
+/// 1. Transfers `guards` (`Hold`, migration/promotion guards) into a `cleanup_work`-tracked
+///    non-cancellable task BEFORE any cancellable await so dropping the RPC future cannot strand
+///    `GivenUpUnborn`, `PendingDeleteGuard`, or an in-flight rename (review 859 finding 5023).
+/// 2. Acquires an exclusive descriptor-bound [`local_cell::LockedLiveDir`] lock (`flock` +
+///    `Host::dirs` + descriptor `store` read; review 862 finding 5055), propagating non-`NotFound`
+///    errors rather than falling through to ordinary deletion (review 859 finding 5022).
+/// 3. Atomically validates `delete_token` against unborn/raising tokens (`ESTALE` before mutating
+///    disk; board 16431), resolves the effective target bucket + URL under the lock (review 862
+///    finding 5056), registers `PendingDeleteGuard` in `Syncing` state (finding 5053), and commits
+///    `delete.bucket` + `store -> store.deleted` + `fsync` on the locked descriptor (findings
+///    5052, 5055, 5067).
+/// 4. On `FailedBeforeRename`: restores `GivenUpUnborn` and returns `EIO`. On
+///    `SyncFailedAfterRename`: keeps `PendingDeleteGuard` in `Syncing` (so repeated `DeleteCell`
+///    gets `EIO`, never premature `Ok`; finding 5053), retries `TombstonedDir::sync_dir` + bucket
+///    delete + cleanup in the background, and aborts immediately if the original inode disappears
+///    (finding 5066). On `Committed`: marks `PendingDeleteGuard` `Durable`, returns `Handled`, and
+///    finishes validated locked `delete_as_made` + local cleanup with retries (findings 5054,
+///    5058, 5064, 5066).
+async fn unborn_ended_behind<G: Send + 'static>(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    key: &Path,
+    delete_bucket: bool,
+    guards: G,
+) -> Result<UnbornDelete<G>, CellError> {
+    if !delete_bucket {
+        return Ok(UnbornDelete::NotUnborn(guards));
+    }
+    let daemon_bg = Arc::clone(daemon);
+    let path_bg = path.to_owned();
+    let key_bg = key.to_owned();
+    let cleanup = daemon.cleanup_work.track();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<UnbornDelete<G>, CellError>>();
+    drop(daemon.spawn(async move {
+        let _cleanup = cleanup;
+        let host_lock = daemon_bg.host.clone();
+        let path_lock = path_bg.clone();
+        let locked_res = blocking(move || {
+            local_cell::LockedLiveDir::lock_on(host_lock.local(), &path_lock).map_err(|err| {
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+                }) {
+                    Errno::EBUSY
+                } else {
+                    log::warn!(
+                        "cladefsd: locking live metadata of {}: {err:#}",
+                        path_lock.display()
+                    );
+                    Errno::EIO
+                }
+            })
+        })
+        .await;
+        let locked = match locked_res {
+            Ok(Some(locked)) => locked,
+            Ok(None) => {
+                let _ = tx.send(Ok(UnbornDelete::NotUnborn(guards)));
+                return;
+            }
+            Err(errno) => {
+                let _ = tx.send(Err(CellError::from(errno)));
+                return;
+            }
+        };
+        let meta = locked.meta().clone();
+        let orig_inode = locked.dir_id();
+        if meta.version.is_some() {
+            drop(locked);
+            let _ = tx.send(Ok(UnbornDelete::NotUnborn(guards)));
+            return;
+        }
+        let delete_token = match meta.token {
+            Some(token) => token,
+            None => match cladefs_core::host_cell::keeping_on(&daemon_bg.host) {
+                Ok(keeping) => keeping.token,
+                Err(err) => {
+                    drop(locked);
+                    let _ = tx.send(Err(error_of(
+                        format_args!("deleting {}", path_bg.display()),
+                        err.into(),
+                    )));
+                    return;
+                }
+            },
+        };
+        let cell = meta.cell;
+        // Board 16431: atomically check `delete_token` against any unborn or raising token and
+        // claim the unborn entry BEFORE writing `delete.bucket` or `store.deleted`.
+        let given_up = match daemon_bg.host.local().take_unborn_for_delete(
+            cell,
+            meta.bucket.as_deref(),
+            delete_token,
+        ) {
+            Ok(Some(given_up)) => given_up,
+            Ok(None) => {
+                drop(locked);
+                let _ = tx.send(Ok(UnbornDelete::NotUnborn(guards)));
+                return;
+            }
+            Err(()) => {
+                drop(locked);
+                let _ = tx.send(Err(Errno::ESTALE.into()));
+                return;
+            }
+        };
+
+        // Resolve the effective bucket and its URL AFTER acquiring the exclusive directory lock so
+        // concurrent path replacement or default-bucket reconfiguration on restart can never aim
+        // deletion at the wrong bucket (review 862 finding 5056).
+        let resolved_bucket: Result<
+            (Arc<bucket_cell::object_bucket::RoutedBucket>, Option<String>),
+            CellError,
+        > = match meta.bucket.as_deref() {
+            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon_bg.host, url)
+                .await
+                .map(|b| (b, Some(url.to_owned())))
+                .map_err(|err| {
+                    log::warn!("cladefsd: the bucket of {}: {err:#}", path_bg.display());
+                    CellError::from(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO))
+                }),
+            None => daemon_bucket_on(&daemon_bg)
+                .map(|b| (b, cladefs_core::host_cell::host_bucket_url_on(&daemon_bg.host)))
+                .map_err(CellError::from),
+        };
+        let (bucket, effective_bucket_url) = match resolved_bucket {
+            Ok(pair) => pair,
+            Err(err) => {
+                given_up.restore(daemon_bg.host.local());
+                drop(locked);
+                drop(guards);
+                let _ = tx.send(Err(err));
+                return;
+            }
+        };
+
+        let mut pending_guard =
+            PendingDeleteGuard::register_syncing(&daemon_bg, &key_bg, orig_inode, None);
+        let intent = local_cell::DeleteBucketIntent {
+            cell,
+            token: delete_token,
+            bucket: effective_bucket_url,
+        };
+        let intent_commit = intent.clone();
+        let commit_outcome =
+            blocking(move || Ok(locked.commit_delete_bucket_intent(&intent_commit))).await;
+        let need_sync_retry = match commit_outcome {
+            Ok(local_cell::CommitDeleteOutcome::Committed(pinned)) => {
+                pending_guard.attach_pinned(pinned);
+                pending_guard.mark_durable();
+                daemon_bg
+                    .upload_intervals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key_bg);
+                drop(guards);
+                let _ = tx.send(Ok(UnbornDelete::Handled));
+                false
+            }
+            Ok(local_cell::CommitDeleteOutcome::FailedBeforeRename(err)) => {
+                given_up.restore(daemon_bg.host.local());
+                log::warn!("cladefsd: committing tombstone for unborn cell {cell}: {err}");
+                let errno = if err.kind() == std::io::ErrorKind::WouldBlock {
+                    Errno::EBUSY
+                } else {
+                    Errno::EIO
+                };
+                drop(pending_guard);
+                drop(guards);
+                let _ = tx.send(Err(CellError::from(errno)));
+                return;
+            }
+            Ok(local_cell::CommitDeleteOutcome::SyncFailedAfterRename(err, pinned)) => {
+                // `store -> store.deleted` already happened on disk: NEVER restore `given_up`
+                // (which would split disk tombstone vs live taking; review 859 finding 5024).
+                // Keep `pending_guard` pinned in `Syncing` so repeated `DeleteCell` gets `EIO`
+                // until `sync_dir` actually succeeds (review 862 finding 5053, review 869
+                // finding 5101).
+                pending_guard.attach_pinned(pinned);
+                log::warn!(
+                    "cladefsd: sync_dir failed after tombstoning unborn cell {cell}: {err}; \
+                     continuing background deletion"
+                );
+                daemon_bg
+                    .upload_intervals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key_bg);
+                drop(guards);
+                let _ = tx.send(Err(CellError::from(Errno::EIO)));
+                true
+            }
+            Err(errno) => {
+                given_up.restore(daemon_bg.host.local());
+                drop(pending_guard);
+                drop(guards);
+                let _ = tx.send(Err(CellError::from(errno)));
+                return;
+            }
+        };
+
+        let _pending_guard = pending_guard;
+        if need_sync_retry {
+            let mut sync_pause = UNUPLOADED_RETRY_FIRST;
+            loop {
+                match lock_and_verify_tombstoned_intent(
+                    &daemon_bg.host,
+                    &path_bg,
+                    orig_inode,
+                    &intent,
+                )
+                .await
+                {
+                    LockedTombstoneCheck::LiveTombstone(tomb) => {
+                        let synced = blocking(move || Ok(tomb.sync_dir().is_ok())).await;
+                        if matches!(synced, Ok(true)) {
+                            _pending_guard.mark_durable();
+                            break;
+                        }
+                    }
+                    LockedTombstoneCheck::PostFinalCleanup(tomb) => {
+                        _pending_guard.mark_durable();
+                        remove_locked_or_retry(&daemon_bg, tomb, &path_bg, orig_inode, cell).await;
+                        return;
+                    }
+                    // Original directory vanished, was replaced, or disagreed with our intent:
+                    // abort immediately without issuing remote deletion (review 862 finding 5066).
+                    LockedTombstoneCheck::GoneOrReplaced | LockedTombstoneCheck::Mismatched => {
+                        return;
+                    }
+                    LockedTombstoneCheck::RetryableError => {}
+                }
+                tokio::time::sleep(sync_pause).await;
+                sync_pause = (sync_pause * 2).min(UNUPLOADED_RETRY_MOST);
+            }
+        }
+
+        let making = given_up.into_making();
+        let (_maker_token, _planned) = making.await;
+        let mut pause = UNUPLOADED_RETRY_FIRST;
+        loop {
+            let tomb = match lock_and_verify_tombstoned_intent(
+                &daemon_bg.host,
+                &path_bg,
+                orig_inode,
+                &intent,
+            )
+            .await
+            {
+                LockedTombstoneCheck::LiveTombstone(tomb) => tomb,
+                LockedTombstoneCheck::PostFinalCleanup(tomb) => {
+                    remove_locked_or_retry(&daemon_bg, tomb, &path_bg, orig_inode, cell).await;
+                    return;
+                }
+                LockedTombstoneCheck::GoneOrReplaced | LockedTombstoneCheck::Mismatched => return,
+                LockedTombstoneCheck::RetryableError => {
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                    continue;
+                }
+            };
+            let holder = bucket.random_u64();
+            let deleted = bucket_cell::lifecycle::delete(&*bucket, cell, holder, delete_token);
+            match deleted.await {
+                Ok(()) | Err(bucket_cell::Error::Deleted | bucket_cell::Error::NoCell) => {
+                    remove_locked_or_retry(&daemon_bg, tomb, &path_bg, orig_inode, cell).await;
+                    return;
+                }
+                Err(bucket_cell::Error::Stale) => {
+                    log::warn!(
+                        "cladefsd: ending the head of unborn cell {cell} refused as stale at \
+                         token {delete_token}"
+                    );
+                    remove_locked_or_retry(&daemon_bg, tomb, &path_bg, orig_inode, cell).await;
+                    return;
+                }
+                Err(err) => {
+                    drop(tomb);
+                    log::warn!(
+                        "cladefsd: ending the head of cell {cell}, deleted as it was made: {err}; \
+                         retrying in {pause:?}"
+                    );
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                }
+            }
+        }
+    }));
+
+    match rx.await {
+        Ok(res) => res,
+        Err(_) => Err(CellError::from(Errno::EIO)),
+    }
+}
+
+enum BootTombstoneAction {
+    ResumeBucketDelete {
+        path: PathBuf,
+        orig_inode: (u64, u64),
+        intent: local_cell::DeleteBucketIntent,
+        pinned: local_cell::PinnedDir,
+    },
+    CleanPostFinal {
+        path: PathBuf,
+        orig_inode: (u64, u64),
+        cell: CellId,
+        pinned: local_cell::PinnedDir,
+    },
+}
+
+/// Scans managed disks on daemon boot for tombstoned bucket-backed cell deletions and leftover
+/// crash states (board 16430, review 859 findings 5020–5031, review 862 findings 5052, 5054, 5058):
+/// - Live `store` + stray `delete.bucket` (pre-rename crash): durably unlinks `delete.bucket` so a
+///   subsequent `DropCell` crash can never activate it (`#5052`).
+/// - `store.deleted` WITHOUT `delete.bucket` (interrupted `DropCell`): left untouched (`#5020`).
+/// - `store.deleted` + `delete.bucket`: validated under [`local_cell::TombstonedDir`] lock
+///   (`DeletedKind::Bucket { version: None }` matching `intent`'s cell and bucket) before resuming
+///   remote deletion (`#5054`).
+/// - `delete.bucket` WITHOUT `store` or `store.deleted` (post-`FINAL` cleanup crash) or empty
+///   canonical cell directories (post-intent-unlink cleanup crash): removed locally without
+///   touching the bucket so recreation never hits `EEXIST` (`#5058`).
+/// Propagates non-`NotFound` scan or metadata read errors so boot never silently abandons intent.
+pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
+    let Some(pool) = daemon.disk_pool().cloned() else {
+        return Ok(());
+    };
+    let pool_scan = Arc::clone(&pool);
+    let host_scan = daemon.host.clone();
+    let actions: Vec<BootTombstoneAction> = blocking(move || {
+        let mut found = Vec::new();
+        for disk in pool_scan.disks() {
+            let tenants = match host_fs::read_dir(&disk.cells_dir) {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    log::error!("cladefsd: boot scan reading {}: {err}", disk.cells_dir.display());
+                    return Err(Errno::EIO);
+                }
+            };
+            for tenant_entry in tenants {
+                let tenant_entry = tenant_entry.map_err(|err| {
+                    log::error!(
+                        "cladefsd: boot scan iterating {}: {err}",
+                        disk.cells_dir.display()
+                    );
+                    Errno::EIO
+                })?;
+                let tenant_name = tenant_entry.file_name();
+                if tenant_name == "cladefs-versions" {
+                    continue;
+                }
+                let parsed_tenant = tenant_name.to_str().and_then(base32_id::parse_padded);
+                let tenant_dir = tenant_entry.path();
+                match host_fs::symlink_metadata(&tenant_dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        log::error!("cladefsd: boot scan stating {}: {err}", tenant_dir.display());
+                        return Err(Errno::EIO);
+                    }
+                }
+                let cells = match host_fs::read_dir(&tenant_dir) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        log::error!("cladefsd: boot scan reading {}: {err}", tenant_dir.display());
+                        return Err(Errno::EIO);
+                    }
+                };
+                for cell_entry in cells {
+                    let cell_entry = cell_entry.map_err(|err| {
+                        log::error!(
+                            "cladefsd: boot scan iterating {}: {err}",
+                            tenant_dir.display()
+                        );
+                        Errno::EIO
+                    })?;
+                    let cell_name = cell_entry.file_name();
+                    if cell_name.to_str().is_some_and(|n| n.starts_with(".staging-")) {
+                        continue;
+                    }
+                    let parsed_cell = cell_name.to_str().and_then(base32_id::parse_padded);
+                    let path = cell_entry.path();
+                    match host_fs::symlink_metadata(&path) {
+                        Ok(meta) if meta.is_dir() => {}
+                        Ok(_) => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            log::error!("cladefsd: boot scan stating {}: {err}", path.display());
+                            return Err(Errno::EIO);
+                        }
+                    }
+                    // Case 1: live `store` exists -> durably clean any stray `delete.bucket` left
+                    // by an uncommitted pre-rename crash so a later `DropCell` crash can never
+                    // activate it (review 862 finding 5052).
+                    match local_cell::LockedLiveDir::lock_on(host_scan.local(), &path) {
+                        Ok(Some(live)) => {
+                            live.remove_stray_delete_bucket_intent().map_err(|err| {
+                                log::error!(
+                                    "cladefsd: boot scan cleaning stray delete.bucket in {}: \
+                                     {err}",
+                                    path.display()
+                                );
+                                Errno::EIO
+                            })?;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            log::error!(
+                                "cladefsd: boot scan locking live dir {}: {err:#}",
+                                path.display()
+                            );
+                            return Err(Errno::EIO);
+                        }
+                    }
+                    // Case 2: no live `store` -> lock `TombstonedDir` and inspect coherently
+                    // under the descriptor lock (review 862 findings 5054, 5058).
+                    let tomb = match local_cell::TombstonedDir::lock_on(host_scan.local(), &path) {
+                        Ok(Some(tomb)) => tomb,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            log::error!(
+                                "cladefsd: boot scan locking tombstoned dir {}: {err:#}",
+                                path.display()
+                            );
+                            return Err(Errno::EIO);
+                        }
+                    };
+                    let orig_inode = tomb.dir_id();
+                    let kind = tomb.deleted_kind().map_err(|err| {
+                        log::error!(
+                            "cladefsd: boot scan reading store.deleted in {}: {err:#}",
+                            path.display()
+                        );
+                        Errno::EIO
+                    })?;
+                    let intent = tomb.delete_bucket_intent().map_err(|err| {
+                        log::error!(
+                            "cladefsd: boot scan reading delete.bucket in {}: {err:#}",
+                            path.display()
+                        );
+                        Errno::EIO
+                    })?;
+                    match (kind, intent) {
+                        (
+                            local_cell::DeletedKind::Bucket { cell, token, version: None, bucket },
+                            Some(intent),
+                        ) => {
+                            if intent_matches_deleted(&intent, cell, token, bucket.as_deref()) {
+                                // Durably fsync the locked directory before marking the recovered
+                                // tombstone durable or issuing remote deletion so a process restart
+                                // cannot acknowledge an unflushed rename (review 866 finding 5091).
+                                tomb.sync_dir().map_err(|err| {
+                                    log::error!(
+                                        "cladefsd: boot scan syncing tombstoned dir {}: {err}",
+                                        path.display()
+                                    );
+                                    Errno::EIO
+                                })?;
+                                let pinned = tomb.into_pinned();
+                                found.push(BootTombstoneAction::ResumeBucketDelete {
+                                    path,
+                                    orig_inode,
+                                    intent,
+                                    pinned,
+                                });
+                            } else {
+                                log::error!(
+                                    "cladefsd: boot scan ignoring mismatched tombstone in {} \
+                                     (store.deleted cell={cell} token={token:?} \
+                                     bucket={bucket:?}, delete.bucket={intent:?})",
+                                    path.display()
+                                );
+                            }
+                        }
+                        (local_cell::DeletedKind::None, Some(intent)) => {
+                            tomb.sync_dir().map_err(|err| {
+                                log::error!(
+                                    "cladefsd: boot scan syncing post-final dir {}: {err}",
+                                    path.display()
+                                );
+                                Errno::EIO
+                            })?;
+                            let pinned = tomb.into_pinned();
+                            found.push(BootTombstoneAction::CleanPostFinal {
+                                path,
+                                orig_inode,
+                                cell: intent.cell,
+                                pinned,
+                            });
+                        }
+                        (local_cell::DeletedKind::None, None) => {
+                            drop(tomb);
+                            if let (Some(tenant), Some(id)) = (parsed_tenant, parsed_cell) {
+                                match local_cell::remove_empty_cell_dir_on(host_scan.local(), &path)
+                                {
+                                    Ok(local_cell::EmptyDirRemoval::Removed) => {
+                                        pool_scan.forget_cell(CellId { tenant, id });
+                                    }
+                                    Ok(
+                                        local_cell::EmptyDirRemoval::Gone
+                                        | local_cell::EmptyDirRemoval::NotEmpty,
+                                    ) => {}
+                                    Err(err) => {
+                                        log::warn!(
+                                            "cladefsd: boot scan cleaning empty dir {}: {err:#}",
+                                            path.display()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        (_, None) => {
+                            // Crashed local-only `DropCell` (`store.deleted` without
+                            // `delete.bucket`): leave bucket head untouched (finding 5020).
+                        }
+                        (other, Some(intent)) => {
+                            log::error!(
+                                "cladefsd: boot scan ignoring mismatched delete.bucket in {} \
+                                 (store.deleted={other:?}, delete.bucket={intent:?})",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|errno| anyhow::anyhow!("scanning disks for tombstoned deletions failed: {errno}"))?;
+
+    for action in actions {
+        match action {
+            BootTombstoneAction::ResumeBucketDelete { path, orig_inode, intent, pinned } => {
+                let key = cell_dir_key(&path);
+                let guard = PendingDeleteGuard::register_durable(daemon, &key, orig_inode, pinned);
+                let daemon_bg = Arc::clone(daemon);
+                let cleanup = daemon.cleanup_work.track();
+                drop(daemon.spawn(async move {
+                    let _cleanup = cleanup;
+                    let _guard = guard;
+                    let cell = intent.cell;
+                    let mut pause = UNUPLOADED_RETRY_FIRST;
+                    loop {
+                        let tomb = match lock_and_verify_tombstoned_intent(
+                            &daemon_bg.host,
+                            &path,
+                            orig_inode,
+                            &intent,
+                        )
+                        .await
+                        {
+                            LockedTombstoneCheck::LiveTombstone(tomb) => tomb,
+                            LockedTombstoneCheck::PostFinalCleanup(tomb) => {
+                                remove_locked_or_retry(&daemon_bg, tomb, &path, orig_inode, cell)
+                                    .await;
+                                return;
+                            }
+                            LockedTombstoneCheck::GoneOrReplaced
+                            | LockedTombstoneCheck::Mismatched => return,
+                            LockedTombstoneCheck::RetryableError => {
+                                tokio::time::sleep(pause).await;
+                                pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                                continue;
+                            }
+                        };
+                        let target_bucket = match intent.bucket.as_deref() {
+                            Some(url) => {
+                                cladefs_core::host_cell::bucket_loaded_on(&daemon_bg.host, url)
+                                    .await
+                            }
+                            None => daemon_bucket_on(&daemon_bg)
+                                .map_err(|errno| anyhow::anyhow!("daemon default bucket: {errno}")),
+                        };
+                        let bucket = match target_bucket {
+                            Ok(bucket) => bucket,
+                            Err(err) => {
+                                drop(tomb);
+                                log::warn!(
+                                    "cladefsd: resolving bucket to resume tombstoned deletion of \
+                                     cell {cell} at {}: {err:#}; retrying in {pause:?}",
+                                    path.display()
+                                );
+                                tokio::time::sleep(pause).await;
+                                pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                                continue;
+                            }
+                        };
+                        match local_cell::upload::delete_cell(&*bucket, cell, intent.token).await {
+                            Ok(())
+                            | Err(local_cell::upload::Failure::Bucket(
+                                bucket_cell::Error::Deleted | bucket_cell::Error::NoCell,
+                            )) => {
+                                remove_locked_or_retry(&daemon_bg, tomb, &path, orig_inode, cell)
+                                    .await;
+                                return;
+                            }
+                            Err(local_cell::upload::Failure::Bucket(bucket_cell::Error::Stale)) => {
+                                log::warn!(
+                                    "cladefsd: resuming tombstoned deletion of cell {cell} \
+                                     refused as stale at persisted token {}; leaving live head \
+                                     intact",
+                                    intent.token
+                                );
+                                remove_locked_or_retry(&daemon_bg, tomb, &path, orig_inode, cell)
+                                    .await;
+                                return;
+                            }
+                            Err(err) => {
+                                drop(tomb);
+                                log::warn!(
+                                    "cladefsd: resuming tombstoned deletion of cell {cell} at {}: \
+                                     {err}; retrying in {pause:?}",
+                                    path.display()
+                                );
+                                tokio::time::sleep(pause).await;
+                                pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                            }
+                        }
+                    }
+                }));
+            }
+            BootTombstoneAction::CleanPostFinal { path, orig_inode, cell, pinned } => {
+                let key = cell_dir_key(&path);
+                let guard = PendingDeleteGuard::register_durable(daemon, &key, orig_inode, pinned);
+                let daemon_bg = Arc::clone(daemon);
+                let cleanup = daemon.cleanup_work.track();
+                drop(daemon.spawn(async move {
+                    let _cleanup = cleanup;
+                    let _guard = guard;
+                    remove_tombstoned_dir_with_retry(&daemon_bg, &path, orig_inode, cell).await;
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the cell at `path` on `daemon`, and its branch in its bucket when `delete_bucket` is
+/// `true`.
+async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) -> DeleteResult {
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
     // #1953/#1957).
-    let (_taking, _held) = loop {
+    let (taking, held) = loop {
         let child = match peek_ephemeral_child(&path).await {
             Ok(child) => child,
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
@@ -3596,11 +4544,11 @@ async fn delete_alone(
     // Refuse deleting a cell with an active outgoing migration (preparing, moving, or handing
     // over) or active promotion and prevent any new migration/promotion until removal completes
     // (board 5376, board 14975).
-    let _deleting = match crate::migration::guard_delete(daemon, &key) {
+    let deleting = match crate::migration::guard_delete(daemon, &key) {
         Ok(guard) => guard,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
-    let _deleting_promote = match crate::promote::guard_delete(daemon, &key) {
+    let deleting_promote = match crate::promote::guard_delete(daemon, &key) {
         Ok(guard) => guard,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
@@ -3643,10 +4591,77 @@ async fn delete_alone(
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
-    let deleted = match unborn_ended_behind(daemon, &path, bucket.as_ref()).await {
-        Some(()) => OpenCell::delete_on_outcome(&daemon.host, &path, None).await,
-        None => OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await,
+    let pending = daemon
+        .pending_unborn_deletes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied();
+    if let Some(pending) = pending {
+        // Scope fast-acknowledgement / `EBUSY` strictly to the original tombstoned directory's
+        // kernel-pinned `(dev, ino)` (never a live replacement directory carrying `store`; review
+        // 866 finding 5095, review 869 finding 5101).
+        let check_path = path.clone();
+        let still_original_tombstone = match blocking(move || {
+            let inode = local_cell::host_dir_inode(&check_path)
+                .map_err(|err| stat_failed(&check_path, err))?;
+            if inode != Some(pending.orig_inode) {
+                return Ok(false);
+            }
+            let has_live_store = exists(&check_path.join(local_cell::DESCRIPTION))?;
+            Ok(!has_live_store)
+        })
+        .await
+        {
+            Ok(same) => same,
+            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+        };
+        if still_original_tombstone {
+            return if delete_bucket {
+                match pending.durability {
+                    // Only acknowledge repeated `DeleteCell` once the tombstone is durably synced
+                    // on disk; while post-rename `sync_dir` is still retrying, return `EIO`
+                    // (review 862 finding 5053).
+                    PendingDeleteDurability::Durable => DeleteResult {
+                        outcome: Ok(cladefs_core::host_cell::DeleteOutcome::Deleted),
+                        local_removed: false,
+                    },
+                    PendingDeleteDurability::Syncing => {
+                        DeleteResult { outcome: Err(Errno::EIO.into()), local_removed: false }
+                    }
+                }
+            } else {
+                DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false }
+            };
+        }
+    }
+    let _guards = match unborn_ended_behind(
+        daemon,
+        &path,
+        &key,
+        delete_bucket,
+        (taking, held, deleting, deleting_promote),
+    )
+    .await
+    {
+        Ok(UnbornDelete::Handled) => {
+            return DeleteResult {
+                outcome: Ok(cladefs_core::host_cell::DeleteOutcome::Deleted),
+                local_removed: false,
+            };
+        }
+        Ok(UnbornDelete::NotUnborn(guards)) => guards,
+        Err(err) => return DeleteResult { outcome: Err(err), local_removed: false },
     };
+    let bucket = if delete_bucket {
+        match bucket_of(daemon, &path).await {
+            Ok(bucket) => Some(bucket),
+            Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+        }
+    } else {
+        None
+    };
+    let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
     // Clear path-local upload interval ONLY when local directory removal succeeded (including
     // `LocalRemovedMissingMetadata` or when parent-directory sync failed after `rmdir`), NEVER
     // when a bucket-side error (such as `NoBucket` -> `ENOENT`) failed before removing the local
@@ -3869,7 +4884,10 @@ fn check_ephemeral_owned(
     }
 }
 
-/// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`.
+/// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`,
+/// synchronously fencing the bucket head before returning `Ok(())` when the cell is a closed
+/// live bucket-backed cell whose record carries a lower token (doc-33, boards 16432, 16433,
+/// review 859 findings 5027, 5028).
 pub(super) async fn place(
     daemon: &Arc<Daemon>,
     path: PathBuf,
@@ -3883,28 +4901,68 @@ pub(super) async fn place(
     let migration_guard = crate::migration::guard_delete(daemon, &key)?;
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let host = daemon.host.clone();
-    blocking(move || {
-        let _held = held;
-        let _migration_guard = migration_guard;
-        let _promote_guard = promote_guard;
-        if exists(&path.join(crate::migration::MARKER))?
-            || exists(&path.join(local_cell::PROMOTING_MARKER))?
+    let place_path = path.clone();
+    let (held, migration_guard, promote_guard, meta) = blocking(move || {
+        if exists(&place_path.join(crate::migration::MARKER))?
+            || exists(&place_path.join(local_cell::PROMOTING_MARKER))?
         {
             return Err(Errno::EBUSY);
         }
-        if !exists(&path)? || unmade_on(&host, &path)? {
+        if !exists(&place_path)?
+            || unmade_on(&host, &place_path)?
+            || local_cell::deleting_host(&place_path)
+                .map_err(|err| stat_failed(&place_path, err))?
+        {
             return Err(Errno::ENOENT);
         }
-        if check_ephemeral_owned(&host, &path, true)? {
+        if check_ephemeral_owned(&host, &place_path, true)? {
             return Err(Errno::ENOTSUP);
         }
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
         }
-        Ok(OpenCell::place_on(&host, &path, token)
-            .map_err(|err| error_of(format_args!("placing {}", path.display()), err)))
+        let meta = local_cell::place_host_local_on(host.local(), &place_path, token, false)
+            .map_err(cladefs_core::Error::new)
+            .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err));
+        Ok((held, migration_guard, promote_guard, meta))
     })
-    .await?
+    .await?;
+    let _guards = (held, migration_guard, promote_guard);
+    let meta = meta?;
+    if meta.version.is_none() {
+        let bucket = match meta.bucket.as_deref() {
+            Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)
+                .await
+                .map_err(|err| {
+                    error_of(
+                        format_args!("placing {}", path.display()),
+                        cladefs_core::Error::new(err),
+                    )
+                })?,
+            // Always resolve the daemon's default bucket for implicit-bucket cells (propagating
+            // misconfiguration errors rather than silently skipping bucket fencing; review 862
+            // finding 5063).
+            None => daemon_bucket_on(daemon).map_err(CellError::from)?,
+        };
+        local_cell::upload::place_cell_on(
+            daemon.host.local(),
+            &bucket,
+            meta.cell,
+            meta.bucket.as_deref(),
+            token,
+        )
+        .await
+        .map_err(|failure| {
+            let err = match cladefs_core::bucket::errno(&failure) {
+                Some(errno) => {
+                    cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
+                }
+                None => cladefs_core::Error::from(failure),
+            };
+            error_of(format_args!("placing {}", path.display()), err)
+        })?;
+    }
+    Ok(())
 }
 
 /// Makes the cell at `path` on `daemon` a public base.
@@ -4127,7 +5185,14 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
         return finish_here(here, cap).await;
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
-    if !local_cell::upload::blocking(|| exists(&path))? {
+    let stat_path = path.clone();
+    if local_cell::upload::blocking(move || {
+        Ok::<bool, Errno>(
+            !exists(&stat_path)?
+                || local_cell::deleting_host(&stat_path)
+                    .map_err(|err| stat_failed(&stat_path, err))?,
+        )
+    })? {
         return Err(Errno::ENOENT);
     }
     let inspected = inspect_closed(daemon, &path, held).await?;
@@ -4166,7 +5231,14 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
         return finish_here(here, state).await;
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
-    if !local_cell::upload::blocking(|| exists(&path))? {
+    let stat_path = path.clone();
+    if local_cell::upload::blocking(move || {
+        Ok::<bool, Errno>(
+            !exists(&stat_path)?
+                || local_cell::deleting_host(&stat_path)
+                    .map_err(|err| stat_failed(&stat_path, err))?,
+        )
+    })? {
         return Err(Errno::ENOENT);
     }
     let inspected = inspect_closed(daemon, &path, held).await?;

@@ -1163,7 +1163,7 @@ mod full_ops {
         };
         let head = Head::of(made, owner);
         let forking = (child, version, origin, head);
-        fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create)
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create, None)
             .await
             .map(drop)
     }
@@ -1188,6 +1188,23 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
     ) -> Result<head::Held, Error> {
+        fork_claimed_with_token(bucket, (child, version, origin), head, keys, checkpoint, None)
+            .await
+    }
+
+    /// Like [`fork_claimed`], but right before publishing the live `Made::Clone` head (after any
+    /// per-key rewrite spacing completes via [`Bucket::rewritable`]), marks `published = true` and
+    /// reads the latest requested placement token with `SeqCst` ordering so a `PlaceCell` arriving
+    /// while the fork is still unpublished returns immediately without waiting out per-key
+    /// spacing and is folded into the single publish write (review 862 finding 5060).
+    pub async fn fork_claimed_with_token(
+        bucket: &impl Bucket,
+        (child, version, origin): (CellId, u64, Origin),
+        head: Head,
+        keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
+        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
+    ) -> Result<head::Held, Error> {
         // Being made, unless the rule `forks_pending` is off, as [`fork_version_keyed_with`] has it.
         let made_as_asked = !rules().forks_pending || head.forking() == Some(version);
         if !made_as_asked || head.epoch == 0 {
@@ -1198,7 +1215,8 @@ mod full_ops {
         let claim = (head.epoch, head.holder);
         let forking = (child, version, origin, head);
         let left =
-            fork_version_from(bucket, forking, None, keys, checkpoint, Start::Create).await?;
+            fork_version_from(bucket, forking, None, keys, checkpoint, Start::Create, live_token)
+                .await?;
         let held = left.into_held()?.ok_or(Error::NoCell)?;
         match (held.head.epoch, held.head.holder) == claim {
             true => Ok(held),
@@ -1233,10 +1251,98 @@ mod full_ops {
         left.into_held()?.ok_or(Error::NoCell)
     }
 
+    /// cladefs: raises `cell`'s bucket head placement token to at least `token` (doc-33, boards
+    /// 16432, 16433, review 859 findings 5027, 5028): one conditional CAS if the record exists
+    /// with a lower token (fencing any lower-token holder rather than returning [`Error::Fenced`]
+    /// when another writer changed `(epoch, holder)`), zero writes if it already carries
+    /// `>= token`, [`Error::Deleted`] if deleted, [`Error::NoCell`] if absent. When `hint` is
+    /// provided, starts from its read (avoiding an extra GET on a warm taking) and retries on ETag
+    /// mismatch; returns `(held, same_holder)` where `same_holder` is `true` only when `hint` was
+    /// provided and the resulting head still carries `hint`'s `(epoch, holder)`.
+    pub async fn place_token(
+        bucket: &impl Bucket,
+        cell: CellId,
+        hint: Option<head::Held>,
+        token: u64,
+    ) -> Result<(head::Held, bool), Error> {
+        let expected = hint.as_ref().map(|h| (h.head.epoch, h.head.holder));
+        let mut start = match hint {
+            Some(held) => Start::Found(held.read()),
+            None => Start::ReadRecord,
+        };
+        let mut record_only = matches!(start, Start::ReadRecord);
+        let left = loop {
+            enum Outcome {
+                Done,
+                NeedStateRead,
+            }
+            let (outcome, left) = change_leaving(bucket, cell, start, |found| match found {
+                None => Err(Error::NoCell),
+                Some(found) if found.deleted() => Err(Error::Deleted),
+                Some(found) if found.token >= token => Ok(Step::Stop(Outcome::Done)),
+                Some(found) => {
+                    // Keep `(epoch, holder)` only when raising our own cached taking (`hint`) or
+                    // an unclaimed head (`epoch == 0`). For a foreign holder (`epoch > 0 &&
+                    // !same`), use takeover semantics: advance `epoch` by 1 and rotate `holder`
+                    // while leaving `opened` unchanged so both the fenced writer's GET-only
+                    // `acknowledge()` fails with `Fenced` (review 862 finding 5062) AND layout-39
+                    // readers see `mid_take() == true` (`trusted() == false`), never acting on
+                    // any late state written by the fenced writer until the next claim opens its
+                    // epoch (review 866 finding 5090).
+                    let same = expected == Some((found.epoch, found.holder));
+                    let (epoch, holder) = if same || found.epoch == 0 {
+                        (found.epoch, found.holder)
+                    } else {
+                        if found.of_states() && found.opened_epoch().is_none() {
+                            if record_only {
+                                // A layout-38 cell upgraded to layout 39 may have `opened == None`
+                                // and `legacy == None` after an external epoch state landed and a
+                                // subsequent claim cleared `legacy`; retry with a state-aware
+                                // `Start::Read` before declaring the record corrupt (review 869
+                                // finding 5099).
+                                return Ok(Step::Stop(Outcome::NeedStateRead));
+                            }
+                            return Err(Error::Corrupt(format!(
+                                "{cell}: a record of epoch {} naming no epoch opened, nor any \
+                                 state",
+                                found.epoch
+                            )));
+                        }
+                        let next_epoch =
+                            found.epoch.checked_add(1).filter(|&e| e < Head::FINAL).ok_or_else(
+                                || Error::Corrupt(format!("{cell}: head epoch exhausted")),
+                            )?;
+                        let next_holder = bucket.random_u64();
+                        let next_holder = if next_holder == found.holder {
+                            found.holder.wrapping_add(1)
+                        } else {
+                            next_holder
+                        };
+                        (next_epoch, next_holder)
+                    };
+                    Ok(Step::Write(Head { epoch, token, holder, ..found }, Outcome::Done))
+                }
+            })
+            .await?;
+            match outcome {
+                Outcome::Done => break left,
+                Outcome::NeedStateRead => {
+                    start = Start::Read;
+                    record_only = false;
+                }
+            }
+        };
+        let held = left.into_held()?.ok_or(Error::NoCell)?;
+        let same_holder =
+            expected.is_some_and(|(e, h)| held.head.epoch == e && held.head.holder == h);
+        Ok((held, same_holder))
+    }
+
     /// [`fork_version_keyed_with`] of `head`, the child's head as created, given its keys by
     /// `inheriting` if any: returns the child's head as the fork left it. The child's head created
     /// from `start` ([`Start::Create`]), or gone on from as a read of it found it
     /// ([`resume_fork`]).
+    #[allow(clippy::too_many_arguments)]
     async fn fork_version_from(
         bucket: &impl Bucket,
         (child, version, origin, mut head): (CellId, u64, Origin, Head),
@@ -1244,6 +1350,7 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
         start: Start<Read>,
+        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
         failpoint!("version::record");
@@ -1336,8 +1443,10 @@ mod full_ops {
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
-            left = finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint)
-                .await?;
+            left = finish_fork(
+                bucket, child, version, origin, keys, start, referred, checkpoint, live_token,
+            )
+            .await?;
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
@@ -1425,6 +1534,7 @@ mod full_ops {
         start: Start<Read>,
         referred: Option<Referred>,
         checkpoint: CheckpointHint<'_>,
+        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
@@ -1492,13 +1602,26 @@ mod full_ops {
         // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
         // recovery tries either layout's key.
         let origin_paths = parent_head.as_ref().map(|head| head.paths);
+        // Wait out per-key rewrite spacing BEFORE flipping `published = true` so a `PlaceCell`
+        // arriving during spacing returns immediately and its token is folded into the single live
+        // `Made::Clone` write (review 862 finding 5060).
+        if live_token.is_some() {
+            bucket.rewritable(&layout::head(child)).await;
+        }
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
         let (made, left) = change_leaving(bucket, child, start, |found| match found {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
-                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                let token = match live_token {
+                    Some((published, tok)) => {
+                        published.store(true, std::sync::atomic::Ordering::SeqCst);
+                        found.token.max(tok.load(std::sync::atomic::Ordering::SeqCst))
+                    }
+                    None => found.token,
+                };
+                let clone = Head { made: Made::Clone(origin), origin_paths, token, ..found };
                 Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),
@@ -1538,9 +1661,10 @@ mod full_ops {
 pub use full_ops::{
     CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
     delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
-    has_ephemeral_reference, promote_ephemeral, raise_token, refer_ephemeral, referenced_at,
-    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked,
+    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
+    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
+    refer_ephemeral, referenced_at, transfer_promotion, unrefer_ephemeral,
+    unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -3873,6 +3997,94 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(recovered_child.state.root.as_deref(), Some(make_root(3).as_slice()));
+        });
+    }
+
+    /// Review 869 finding 5099: a layout-38 cell upgraded to layout 39 writes an external epoch
+    /// state and a subsequent claim clears `legacy` while leaving `opened == None`. A cold fresh
+    /// host calling `place_token(..., hint: None, higher_token)` must fall back from record-only
+    /// read to a state-aware read instead of rejecting the valid record as `Corrupt`, fencing the
+    /// active lower-token writer and leaving `mid_take() == true` (`trusted() == false`).
+    #[test]
+    fn cold_place_token_fences_upgraded_layout_38_to_39_cell() {
+        block_on(async {
+            let store = Arc::new(object_store::memory::InMemory::new());
+            let cell = test_cell(0x5099);
+
+            // 1. Create and commit under layout 38 (storage < STORAGE_EPOCH_STATES).
+            let b38 = Arc::new(
+                crate::object_bucket::ObjectBucket::new(store.clone(), "upgrade-5099")
+                    .with_ratchet(crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES - 1)),
+            );
+            create(&*b38, cell, 0).await.unwrap();
+            let w1 = crate::Writer::open(b38.clone(), cell, 10, 10).await.unwrap();
+            let s1 = w1
+                .add_segment(
+                    crate::SegmentBuilder::from(crate::Commit {
+                        tag: 1,
+                        ..crate::Commit::default()
+                    })
+                    .close(&mut w1.chain())
+                    .frame_as(w1.keys().encrypting(), w1.framing()),
+                )
+                .unwrap();
+            w1.upload(s1).await.unwrap();
+            w1.acknowledge().await.unwrap();
+            assert!(!w1.head().await.of_states());
+
+            // 2. Ratchet to layout 39: first claim upgrades with `legacy`, writes an external
+            //    epoch state; second claim clears `legacy` while leaving `opened == None`.
+            let b39 = Arc::new(
+                crate::object_bucket::ObjectBucket::new(store, "upgrade-5099")
+                    .with_ratchet(crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES)),
+            );
+            let w2 = crate::Writer::open(b39.clone(), cell, 20, 11).await.unwrap();
+            let s2 = w2
+                .add_segment(
+                    crate::SegmentBuilder::from(crate::Commit {
+                        tag: 2,
+                        ..crate::Commit::default()
+                    })
+                    .close(&mut w2.chain())
+                    .frame_as(w2.keys().encrypting(), w2.framing()),
+                )
+                .unwrap();
+            w2.upload(s2).await.unwrap();
+            w2.acknowledge().await.unwrap();
+
+            let w3 = crate::Writer::open(b39.clone(), cell, 30, 12).await.unwrap();
+            let rec = head::live_record(&*b39, cell).await.unwrap().unwrap();
+            assert!(rec.of_states());
+            assert_eq!(rec.opened, None, "upgraded record leaves opened unset");
+            assert!(rec.legacy.is_none(), "post-state claim clears legacy");
+
+            // 3. Cold fresh-host placement (hint: None) at token 13 must succeed (not Corrupt),
+            //    advance epoch so `trusted() == false`, and fence `w3`.
+            let (held, same_holder) = place_token(&*b39, cell, None, 13).await.unwrap();
+            assert!(!same_holder);
+            assert_eq!(held.head.token, 13);
+            assert!(held.head.epoch > rec.epoch);
+            let trusted = crate::states::trusted(&*b39, cell).await.unwrap().unwrap();
+            assert!(
+                !trusted.trusted(),
+                "finding 5090/5099: fenced upgraded head must remain untrusted mid-take"
+            );
+            let s3 = w3
+                .add_segment(
+                    crate::SegmentBuilder::from(crate::Commit {
+                        tag: 3,
+                        ..crate::Commit::default()
+                    })
+                    .close(&mut w3.chain())
+                    .frame_as(w3.keys().encrypting(), w3.framing()),
+                )
+                .unwrap();
+            w3.upload(s3).await.unwrap();
+            assert_eq!(
+                w3.acknowledge().await,
+                Err(Error::Fenced),
+                "finding 5099: cold place_token must fence active writer on upgraded cell"
+            );
         });
     }
 }

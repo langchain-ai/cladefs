@@ -220,6 +220,13 @@ pub struct Daemon {
     /// must be retried by the disk governor and never reused without re-checking the bucket head
     /// (board 15050).
     pub(super) pending_version_discards: Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// Canonical cell directory paths whose unborn `DeleteCell` has taken ownership of the
+    /// tombstone and is finishing `sync_dir`, `lifecycle::delete_as_made`, and local directory
+    /// removal in the background, scoped to the original directory `(dev, ino)` and tracking
+    /// whether the tombstone is already durably synced on disk (`Syncing` vs `Durable`; board
+    /// 16430, review 862 finding 5053, review 866 finding 5095).
+    pub(super) pending_unborn_deletes:
+        Mutex<std::collections::HashMap<PathBuf, cells::PendingUnbornDelete>>,
     /// Number of times `kept_or_open` opened a version/kept cell store (TASK-549, board 2494).
     #[cfg(test)]
     pub(super) kept_opens: AtomicU64,
@@ -299,6 +306,7 @@ impl Daemon {
             transfer_refusals: AtomicU64::new(0),
             malformed_messages: AtomicU64::new(0),
             pending_version_discards: Mutex::new(std::collections::BTreeSet::new()),
+            pending_unborn_deletes: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             kept_opens: AtomicU64::new(0),
         });

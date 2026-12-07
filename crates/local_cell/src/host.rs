@@ -94,30 +94,18 @@ impl Host {
         self.takings.unborn(cell, bucket)
     }
 
-    /// cladefs: `cell`, of the bucket `bucket` names, made here, its head's making not done as its
-    /// last opening here closed, given up on, as its deletion does (board 16305): no opening adopts
-    /// it after. Returns, once its making is done, the token of its placement, the one its head
-    /// carries if its making made it, else its own, as planned or raised since; and its head as
-    /// planned. None at all if no opening left it so.
-    pub fn give_up_unborn(
+    /// Atomically validates `delete_token` against any unborn or raising entry for `(cell, bucket)`
+    /// (returning `Err(())` for `ESTALE` if a higher token is pending), and if `cell` is unborn
+    /// with a token at or below `delete_token`, removes and returns a [`GivenUpUnborn`] handle for
+    /// the deleter (boards 16430, 16431). Call [`GivenUpUnborn::restore`] if committing the local
+    /// tombstone fails, or [`GivenUpUnborn::into_making`] once `store.deleted` is durable on disk.
+    pub fn take_unborn_for_delete(
         &self,
         cell: bucket_cell::layout::CellId,
         bucket: Option<&str>,
-    ) -> Option<futures::future::BoxFuture<'static, (u64, bucket_cell::layout::Head)>> {
-        use futures::FutureExt as _;
-        let unborn = self.takings.give_up(cell, bucket)?;
-        // A making that failed may yet have left a create that landed unanswered (board 16429).
-        // Its deletion ends it in the bucket whatever its making did.
-        let making = unborn.making.clone();
-        let ended = move |made: Result<bucket_cell::head::Held, crate::upload::Failure>| {
-            let token = match made {
-                Ok(held) => held.head.token,
-                // Failed, its head ended as planned all the same: no answer taken from the error.
-                Err(_) => unborn.token.load(std::sync::atomic::Ordering::Acquire),
-            };
-            (token, unborn.head.clone())
-        };
-        Some(making.map(ended).boxed())
+        delete_token: u64,
+    ) -> Result<Option<GivenUpUnborn>, ()> {
+        self.takings.give_up_at_least(cell, bucket, delete_token).map(|opt| opt.map(GivenUpUnborn))
     }
 
     /// cladefs: returns once no cell made here has its head's making under way, as a daemon
@@ -179,6 +167,37 @@ impl Host {
     /// Runs `future` on this host's bucket runtime, panicking if the runtime cannot be made.
     pub fn wait_on<F: std::future::Future>(&self, future: F) -> F::Output {
         crate::upload::wait_on_host(self, future)
+    }
+}
+
+/// Handle to an unborn cell atomically removed from [`Host`] by [`Host::take_unborn_for_delete`]
+/// so the deleter can durably commit `store -> store.deleted` before awaiting its making, or
+/// restore it cleanly if committing the tombstone fails (boards 16430, 16431).
+pub struct GivenUpUnborn(Arc<crate::takings::Unborn>);
+
+impl GivenUpUnborn {
+    /// Restores the unborn entry to `host` when tombstoning fails before deletion commits.
+    pub fn restore(self, host: &Host) {
+        host.takings.leave(self.0, false);
+    }
+
+    /// Consumes the handle and returns a future resolving once the background making finishes to
+    /// `(maker_token, planned_head)` for [`bucket_cell::lifecycle::delete_as_made`].
+    pub fn into_making(
+        self,
+    ) -> futures::future::BoxFuture<'static, (u64, bucket_cell::layout::Head)> {
+        use futures::FutureExt as _;
+        let unborn = self.0;
+        let making = unborn.making.clone();
+        let ended = move |made: Result<bucket_cell::head::Held, crate::upload::Failure>| {
+            let token = match made {
+                Ok(held) => held.head.token,
+                // Failed, its head ended as planned all the same: no answer taken from the error.
+                Err(_) => unborn.token.load(std::sync::atomic::Ordering::Acquire),
+            };
+            (token, unborn.head.clone())
+        };
+        making.map(ended).boxed()
     }
 }
 
@@ -465,9 +484,9 @@ pub fn unmade_ownership_host(path: &Path) -> std::io::Result<UnmadeOwnership> {
 }
 
 /// Returns `Ok(Some((dev, ino)))` if `path` is a directory (without following symlinks), or
-/// `Ok(None)` if absent or not a directory (review 446 #2818/#2819).
+/// `Ok(None)` if absent or not a directory (review 446 #2818/#2819, review 862 finding 5057).
 pub fn host_dir_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
-    #[cfg(all(unix, not(madsim)))]
+    #[cfg(unix)]
     {
         use host_fs::MetadataExt as _;
         match host_fs::symlink_metadata(path) {
@@ -477,7 +496,7 @@ pub fn host_dir_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
             Err(err) => Err(err),
         }
     }
-    #[cfg(not(all(unix, not(madsim))))]
+    #[cfg(not(unix))]
     {
         let _ = path;
         Ok(None)
@@ -627,12 +646,393 @@ pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
 /// head's making is not done, as its last opening here left it, takes `token` for its head
 /// (board 16305, `Takings::place`; hotbed review 701 #4346).
 pub fn place_host_on(host: &Arc<Host>, path: &Path, token: u64, force: bool) -> Result<(), Error> {
-    let placed =
-        HostDir::new_on(host, path).map_err(Error::new).and_then(|dir| place(&dir, token, force));
-    placed.with_context(|| format!("placing {}", path.display()))?;
-    let file = cell_file(path)?;
-    host.takings.place(file.cell, file.bucket.as_deref(), token);
+    let meta = place_host_local_on(host, path, token, force)?;
+    host.takings.place(meta.cell, meta.bucket.as_deref(), token);
     Ok(())
+}
+
+/// Like [`place_host_on`], writing `token` to `path`'s local `store` description and returning the
+/// coherent [`LiveCellMeta`] that was actually written without spawning a background raiser; async
+/// `PlaceCell` callers pair this with [`crate::upload::place_cell_on`] so the bucket fence holds
+/// before returning (boards 16432, 16433, review 859 findings 5027, 5028). Uses the same exclusive
+/// descriptor-bound [`LockedLiveDir`] lock (`flock` + `Host::dirs`) as deletion so concurrent
+/// placement can never recreate `store` in a tombstoned directory or return metadata from a
+/// replacement directory (review 869 finding 5100).
+pub fn place_host_local_on(
+    host: &Arc<Host>,
+    path: &Path,
+    token: u64,
+    force: bool,
+) -> Result<LiveCellMeta, Error> {
+    let locked = LockedLiveDir::lock_on(host, path)
+        .with_context(|| format!("placing {}", path.display()))?
+        .ok_or_else(|| {
+            Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cell description missing at {}", path.display()),
+            ))
+        })?;
+    locked.place(token, force).with_context(|| format!("placing {}", path.display()))
+}
+
+/// Unlocked open directory descriptor keeping a tombstoned directory's `(st_dev, st_ino)` pinned
+/// in the kernel against OS inode reuse for the lifetime of an in-flight background deletion
+/// (review 869 finding 5101). Holding an `O_RDONLY | O_DIRECTORY` descriptor without `flock` does
+/// not block `TombstonedDir::lock_on` or `rmdir`, while preventing any newly created replacement
+/// directory from receiving the same `(st_dev, st_ino)` until this handle drops.
+pub struct PinnedDir {
+    #[cfg(all(unix, not(madsim)))]
+    _fd: Option<std::os::fd::OwnedFd>,
+}
+
+/// Exclusively locked live cell directory (`flock(LOCK_EX | LOCK_NB)` + in-process `Host::dirs`
+/// claim + descriptor-bound `store` read) so unborn `DeleteCell` and `PlaceCell` validate metadata,
+/// update/rename `store`, and sync relative to the single locked directory descriptor without
+/// pathname TOCTOU or cross-process races (review 862 findings 5052, 5055, 5067, review 869
+/// finding 5100).
+pub struct LockedLiveDir {
+    host: Arc<Host>,
+    path: PathBuf,
+    id: (u64, u64),
+    file: CellFile,
+    meta: LiveCellMeta,
+    #[cfg(all(unix, not(madsim)))]
+    fd: Option<std::os::fd::OwnedFd>,
+    claimed: bool,
+}
+
+impl Drop for LockedLiveDir {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.host.dirs.unclaim_id(self.id);
+            self.host.dirs.let_go_id(self.id);
+            self.claimed = false;
+        }
+    }
+}
+
+impl LockedLiveDir {
+    /// Opens, exclusively locks (`flock` + `Host::dirs`), verifies `(dev, ino)` matches `path`,
+    /// and reads `store` coherently from the locked directory. Returns `Ok(None)` ONLY when `path`
+    /// or `store` is genuinely absent (`NotFound`); propagates all I/O, contention (`WouldBlock`),
+    /// and parse errors (review 859 finding 5022, review 862 finding 5055).
+    pub fn lock_on(host: &Arc<Host>, path: &Path) -> Result<Option<Self>, Error> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use host_fs::MetadataExt as _;
+            use std::os::fd::AsRawFd as _;
+
+            let Some(fd) = open_dir_fd(path)? else {
+                return Ok(None);
+            };
+            flock_exclusive_nb(fd.as_raw_fd())?;
+            let (dev, ino, _) = fstat_dev_ino_nlink(fd.as_raw_fd())?;
+            let id = (dev, ino);
+            match host_fs::symlink_metadata(path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == id => {}
+                Ok(_) => return Err(io_ebusy("directory was replaced before locking").into()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+            host.dirs.take_id(id);
+            if let Err(err) = host.dirs.claim_id(id) {
+                host.dirs.let_go_id(id);
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(io_ebusy("cell directory is claimed in this process").into());
+                }
+                return Err(Error::from(err).context("claiming live cell directory"));
+            }
+            let text = match read_bounded_description_at(fd.as_raw_fd(), c"store", path) {
+                Ok(Some(text)) => text,
+                Ok(None) => {
+                    host.dirs.unclaim_id(id);
+                    host.dirs.let_go_id(id);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    host.dirs.unclaim_id(id);
+                    host.dirs.let_go_id(id);
+                    return Err(err);
+                }
+            };
+            let parsed = match CellFile::parse(&text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    host.dirs.unclaim_id(id);
+                    host.dirs.let_go_id(id);
+                    return Err(err);
+                }
+            };
+            let meta = LiveCellMeta {
+                cell: parsed.cell,
+                version: parsed.version,
+                bucket: parsed.bucket.clone(),
+                token: parsed.token,
+            };
+            Ok(Some(Self {
+                host: Arc::clone(host),
+                path: path.to_owned(),
+                id,
+                file: parsed,
+                meta,
+                fd: Some(fd),
+                claimed: true,
+            }))
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            use host_fs::MetadataExt as _;
+
+            let id = match host_fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => (meta.dev(), meta.ino()),
+                Ok(_) => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).into()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            host.dirs.take_id(id);
+            if let Err(err) = host.dirs.claim_id(id) {
+                host.dirs.let_go_id(id);
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(io_ebusy("cell directory is claimed in this process").into());
+                }
+                return Err(Error::from(err).context("claiming live cell directory"));
+            }
+            let file = match cell_file(path) {
+                Ok(file) => file,
+                Err(err)
+                    if err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                    }) =>
+                {
+                    host.dirs.unclaim_id(id);
+                    host.dirs.let_go_id(id);
+                    return Ok(None);
+                }
+                Err(err) => {
+                    host.dirs.unclaim_id(id);
+                    host.dirs.let_go_id(id);
+                    return Err(err);
+                }
+            };
+            let meta = LiveCellMeta {
+                cell: file.cell,
+                version: file.version,
+                bucket: file.bucket.clone(),
+                token: file.token,
+            };
+            Ok(Some(Self {
+                host: Arc::clone(host),
+                path: path.to_owned(),
+                id,
+                file,
+                meta,
+                claimed: true,
+            }))
+        }
+    }
+
+    /// Returns the locked directory's `(dev, ino)` identity.
+    pub fn dir_id(&self) -> (u64, u64) {
+        self.id
+    }
+
+    /// Returns the coherent live metadata read under the exclusive lock.
+    pub fn meta(&self) -> &LiveCellMeta {
+        &self.meta
+    }
+
+    /// Releases the exclusive `flock` (and in-process `Host::dirs` claim on drop) while retaining
+    /// an unlocked directory descriptor pinning `(st_dev, st_ino)` against OS inode reuse (review
+    /// 869 finding 5101).
+    fn into_pinned(self) -> PinnedDir {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use std::os::fd::AsRawFd as _;
+            let mut this = self;
+            let fd = this.fd.take();
+            if let Some(ref f) = fd {
+                // SAFETY: `f` is a valid open directory descriptor held exclusively by `this`.
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) } < 0 {
+                    log::warn!(
+                        "cladefs: unlocking pinned dir {}: {}",
+                        this.path.display(),
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            PinnedDir { _fd: fd }
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            drop(self);
+            PinnedDir {}
+        }
+    }
+
+    /// Updates `store` with `token` (and `force`) atomically through this locked directory
+    /// descriptor and returns the exact [`LiveCellMeta`] written (review 869 finding 5100).
+    pub fn place(mut self, token: u64, force: bool) -> Result<LiveCellMeta, Error> {
+        let mut described = self.file.clone();
+        if described.token != Some(token) {
+            described.forced_after = None;
+        }
+        described.token = Some(token);
+        described.forced = force.then_some(token);
+        let storage = self.host.bucket().ratchet().storage();
+        let text = described.text_for_storage(storage)?;
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use host_fs::MetadataExt as _;
+            use std::os::fd::AsRawFd as _;
+
+            match host_fs::symlink_metadata(&self.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.id => {}
+                Ok(_) => return Err(io_ebusy("cell directory was replaced before placing").into()),
+                Err(err) => return Err(err.into()),
+            }
+            let dir_fd = self.fd.as_ref().expect("locked live dir holds fd").as_raw_fd();
+            write_file_atomically_at(dir_fd, c"store", ".store.tmp", text.as_bytes())?;
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            let dir = HostDir::new_on(&self.host, &self.path).map_err(Error::new)?;
+            dir.replace(DESCRIPTION, text.as_bytes())?;
+            dir.sync_dir("")?;
+        }
+        self.meta.token = described.token;
+        Ok(self.meta.clone())
+    }
+
+    /// Durably removes any stray `delete.bucket` marker sitting beside live `store` inside this
+    /// locked directory (left by a crash before `store -> store.deleted` committed; review 862
+    /// finding 5052).
+    pub fn remove_stray_delete_bucket_intent(&self) -> std::io::Result<()> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use std::os::fd::AsRawFd as _;
+            let fd = self.fd.as_ref().expect("locked live dir holds fd").as_raw_fd();
+            if fstatat_exists(fd, c"delete.bucket")? {
+                unlinkat_ignore_enoent(fd, c"delete.bucket", 0)?;
+                fsync_fd(fd)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            match host_fs::remove_file(self.path.join(DELETE_BUCKET_INTENT)) {
+                Ok(()) => host_fs::sync_dir(&self.path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    /// Durably writes `delete.bucket` (via exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` temp file),
+    /// renames `store -> store.deleted`, and syncs the locked directory descriptor, validating
+    /// accepted metadata, durably rolling back `delete.bucket` on pre-rename failure, and
+    /// returning a [`PinnedDir`] keeping `(dev, ino)` pinned against OS inode reuse once the
+    /// rename lands (board 16430, review 862 findings 5052, 5055, 5067, review 869 finding 5101).
+    pub fn commit_delete_bucket_intent(self, intent: &DeleteBucketIntent) -> CommitDeleteOutcome {
+        if self.meta.cell != intent.cell || self.meta.version.is_some() {
+            return CommitDeleteOutcome::FailedBeforeRename(io_ebusy(
+                "cell metadata changed before committing delete intent",
+            ));
+        }
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use host_fs::MetadataExt as _;
+            use std::os::fd::AsRawFd as _;
+
+            match host_fs::symlink_metadata(&self.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.id => {}
+                Ok(_) => {
+                    return CommitDeleteOutcome::FailedBeforeRename(io_ebusy(
+                        "cell directory was replaced before committing delete intent",
+                    ));
+                }
+                Err(err) => return CommitDeleteOutcome::FailedBeforeRename(err),
+            }
+            let dir_fd = self.fd.as_ref().expect("locked live dir holds fd").as_raw_fd();
+            if let Err(err) = write_delete_bucket_intent_at(dir_fd, intent) {
+                // Best-effort durable rollback of any partial intent while propagating `err`.
+                let _ = unlinkat_ignore_enoent(dir_fd, c"delete.bucket", 0);
+                // Best-effort directory sync after rollback while propagating `err`.
+                let _ = fsync_fd(dir_fd);
+                return CommitDeleteOutcome::FailedBeforeRename(err);
+            }
+            fail::fail_point!("local_cell::rename_before_commit_delete", |_| {
+                // Best-effort durable rollback of intent marker on simulated pre-rename failure.
+                let _ = unlinkat_ignore_enoent(dir_fd, c"delete.bucket", 0);
+                // Best-effort directory sync after rollback on simulated pre-rename failure.
+                let _ = fsync_fd(dir_fd);
+                CommitDeleteOutcome::FailedBeforeRename(std::io::Error::other(
+                    "failpoint local_cell::rename_before_commit_delete",
+                ))
+            });
+            // SAFETY: `dir_fd` is valid and both names are NUL-terminated C strings.
+            if unsafe {
+                libc::renameat(dir_fd, c"store".as_ptr(), dir_fd, c"store.deleted".as_ptr())
+            } < 0
+            {
+                let err = std::io::Error::last_os_error();
+                // Best-effort durable rollback of intent marker while propagating pre-rename error.
+                let _ = unlinkat_ignore_enoent(dir_fd, c"delete.bucket", 0);
+                // Best-effort directory sync after rollback while propagating pre-rename error.
+                let _ = fsync_fd(dir_fd);
+                return CommitDeleteOutcome::FailedBeforeRename(err);
+            }
+            let sync_res: std::io::Result<()> = (|| {
+                fail::fail_point!("local_cell::sync_dir_after_commit_delete", |_| Err(
+                    std::io::Error::other("failpoint local_cell::sync_dir_after_commit_delete")
+                ));
+                fsync_fd(dir_fd)
+            })();
+            match sync_res {
+                Ok(()) => CommitDeleteOutcome::Committed(self.into_pinned()),
+                Err(err) => CommitDeleteOutcome::SyncFailedAfterRename(err, self.into_pinned()),
+            }
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            if let Err(err) = write_delete_bucket_intent(&self.path, intent) {
+                // Best-effort durable rollback of any partial intent while propagating `err`.
+                let _ = host_fs::remove_file(self.path.join(DELETE_BUCKET_INTENT));
+                // Best-effort directory sync after rollback while propagating `err`.
+                let _ = host_fs::sync_dir(&self.path);
+                return CommitDeleteOutcome::FailedBeforeRename(err);
+            }
+            fail::fail_point!("local_cell::rename_before_commit_delete", |_| {
+                // Best-effort durable rollback of intent marker on simulated pre-rename failure.
+                let _ = host_fs::remove_file(self.path.join(DELETE_BUCKET_INTENT));
+                // Best-effort directory sync after rollback on simulated pre-rename failure.
+                let _ = host_fs::sync_dir(&self.path);
+                CommitDeleteOutcome::FailedBeforeRename(std::io::Error::other(
+                    "failpoint local_cell::rename_before_commit_delete",
+                ))
+            });
+            let from = self.path.join(DESCRIPTION);
+            let to = self.path.join(DELETED);
+            if let Err(err) = host_fs::rename(&from, &to) {
+                // Best-effort durable rollback of intent marker while propagating pre-rename error.
+                let _ = host_fs::remove_file(self.path.join(DELETE_BUCKET_INTENT));
+                // Best-effort directory sync after rollback while propagating pre-rename error.
+                let _ = host_fs::sync_dir(&self.path);
+                return CommitDeleteOutcome::FailedBeforeRename(err);
+            }
+            let sync_res: std::io::Result<()> = (|| {
+                fail::fail_point!("local_cell::sync_dir_after_commit_delete", |_| Err(
+                    std::io::Error::other("failpoint local_cell::sync_dir_after_commit_delete")
+                ));
+                host_fs::sync_dir(&self.path)
+            })();
+            match sync_res {
+                Ok(()) => CommitDeleteOutcome::Committed(self.into_pinned()),
+                Err(err) => CommitDeleteOutcome::SyncFailedAfterRename(err, self.into_pinned()),
+            }
+        }
+    }
 }
 
 /// cladefs: writes the `PROMOTE_PREPARED_MARKER` durably in `path` on `host` so deleting an
@@ -738,6 +1138,10 @@ pub fn place_host(path: &Path, token: u64, force: bool) -> Result<(), Error> {
 /// cladefs: places the cell in `dir` at the placement whose fencing token is `token`, its takings
 /// forced if `force`, as [`place_host`] places a host's cell: its description rewritten, durably.
 pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
+    place_meta(dir, token, force).map(|_| ())
+}
+
+pub(crate) fn place_meta<D: Dir>(dir: &D, token: u64, force: bool) -> Result<LiveCellMeta, Error> {
     let file = dir.open(DESCRIPTION, false).context("opening the description")?;
     let mut text = vec![0; file.size()? as usize];
     file.read_at(&mut text, 0).context("reading the description")?;
@@ -751,7 +1155,26 @@ pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
     dir.replace(DESCRIPTION, text.as_bytes())?;
     dir.sync_dir("")?;
-    Ok(())
+    Ok(LiveCellMeta {
+        cell: described.cell,
+        version: described.version,
+        bucket: described.bucket,
+        token: described.token,
+    })
+}
+
+/// cladefs: places an already-open [`LocalCell<HostDir>`] on `host` at `token` through its
+/// already-claimed directory lock (avoiding a self-blocking `LockedLiveDir` re-claim during
+/// creation) and updates `host.takings` identically to [`place_host_on`] (review 869 finding 5100).
+pub fn place_open_cell(
+    host: &Arc<Host>,
+    cell: &LocalCell<HostDir>,
+    token: u64,
+    force: bool,
+) -> Result<LiveCellMeta, Error> {
+    let meta = cell.place_token(token, force)?;
+    host.takings.place(meta.cell, meta.bucket.as_deref(), token);
+    Ok(meta)
 }
 
 /// cladefs: the fencing token of the placement of the cell at `path`, if it was placed
@@ -823,6 +1246,13 @@ async fn delete_host_inner(
             let Some(tombstoned) = TombstonedDir::lock_on(host, path)? else {
                 return Ok(());
             };
+            // Preserve a tombstoned bucket cell carrying a pending `delete.bucket` intent from
+            // local-only removal until remote deletion completes (review 866 finding 5094).
+            if matches!(tombstoned.deleted_kind()?, DeletedKind::Bucket { .. })
+                && tombstoned.delete_bucket_intent()?.is_some()
+            {
+                return Err(io_ebusy("pending bucket deletion intent exists").into());
+            }
             tombstoned.remove(host, ExpectedTombstone::Any)
         })?;
         return Ok(false);
@@ -956,6 +1386,13 @@ async fn delete_host_inner(
             let Some(tombstoned) = TombstonedDir::lock_on(host, path)? else {
                 return Ok(());
             };
+            // Preserve a tombstoned bucket cell carrying a pending `delete.bucket` intent from
+            // local-only removal until remote deletion completes (review 866 finding 5094).
+            if matches!(tombstoned.deleted_kind()?, DeletedKind::Bucket { .. })
+                && tombstoned.delete_bucket_intent()?.is_some()
+            {
+                return Err(io_ebusy("pending bucket deletion intent exists").into());
+            }
             tombstoned.remove(host, ExpectedTombstone::Any)
         })?;
         return Ok(false);
@@ -1126,7 +1563,7 @@ fn remove_verified_unmade_dir_unix(
         if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
+        remove_dir_entries_at(dir_fd.as_raw_fd(), &[c"unmade"], &|| Ok(()))?;
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
             if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
@@ -1287,7 +1724,7 @@ fn discard_created_unmade_dir_unix(
         if unsafe { libc::fsync(dir_fd.as_raw_fd()) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        remove_dir_entries_at(dir_fd.as_raw_fd(), Some(c"unmade"), &|| Ok(()))?;
+        remove_dir_entries_at(dir_fd.as_raw_fd(), &[c"unmade"], &|| Ok(()))?;
         unlinkat_ignore_enoent(dir_fd.as_raw_fd(), c"unmade", 0)?;
         let unlinked = with_parent_dir_lock(cell_dir, |parent_fd, name| {
             if fstatat_dev_ino(parent_fd, name)? != Some(expected_inode) {
@@ -1505,6 +1942,262 @@ pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
     host_fs::exists(path.join(DELETED))
 }
 
+/// Marker file durably written inside a cell directory ONLY by bucket-deleting `DeleteCell`
+/// (never by local-only `DropCell`) so boot recovery can distinguish committed bucket deletions
+/// from interrupted `DropCell`s and replay using the exact originally accepted fencing token
+/// (board 16430, review 859 findings 5020, 5021).
+pub const DELETE_BUCKET_INTENT: &str = "delete.bucket";
+
+/// Durable bucket-deletion intent recorded in [`DELETE_BUCKET_INTENT`] before renaming
+/// `store -> store.deleted` (board 16430, review 859 findings 5020, 5021).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteBucketIntent {
+    pub cell: CellId,
+    pub token: u64,
+    pub bucket: Option<String>,
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn parse_delete_bucket_intent(text: &str) -> Result<DeleteBucketIntent, Error> {
+    let mut cell: Option<CellId> = None;
+    let mut token: Option<u64> = None;
+    let mut bucket: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            anyhow::bail!("malformed delete.bucket line");
+        };
+        match k {
+            "cell" => {
+                let Some((t_str, id_str)) = v.split_once(':') else {
+                    anyhow::bail!("malformed delete.bucket cell field");
+                };
+                let tenant = t_str.parse::<u64>().context("invalid delete.bucket tenant")?;
+                let id = id_str.parse::<u64>().context("invalid delete.bucket cell id")?;
+                cell = Some(CellId { tenant, id });
+            }
+            "token" => {
+                token = Some(v.parse::<u64>().context("invalid delete.bucket token")?);
+            }
+            "bucket" => {
+                if !v.is_empty() {
+                    bucket = Some(v.to_owned());
+                }
+            }
+            _ => anyhow::bail!("unknown delete.bucket key {k:?}"),
+        }
+    }
+    let cell = cell.ok_or_else(|| anyhow::anyhow!("delete.bucket missing cell"))?;
+    let token = token.ok_or_else(|| anyhow::anyhow!("delete.bucket missing token"))?;
+    Ok(DeleteBucketIntent { cell, token, bucket })
+}
+
+fn format_delete_bucket_intent(intent: &DeleteBucketIntent) -> String {
+    let mut body =
+        format!("cell={}:{}\ntoken={}\n", intent.cell.tenant, intent.cell.id, intent.token);
+    if let Some(ref url) = intent.bucket {
+        body.push_str("bucket=");
+        body.push_str(url);
+        body.push('\n');
+    }
+    body
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn fsync_fd(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid open file or directory descriptor.
+    if unsafe { libc::fsync(fd) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically writes and syncs `dst` inside locked directory descriptor `dir_fd` using an
+/// exclusive (`O_CREAT | O_EXCL | O_NOFOLLOW`) unique temporary file so no pre-existing file or
+/// symlink can be truncated or followed (review 862 findings 5055, 5067, review 869 finding 5100).
+#[cfg(all(unix, not(madsim)))]
+fn write_file_atomically_at(
+    dir_fd: std::os::fd::RawFd,
+    dst: &std::ffi::CStr,
+    tmp_prefix: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Process-wide monotonic suffix solely for collision-free temporary filenames inside this
+    // process (no per-host protocol state).
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut tmp_name = None;
+    let mut raw = -1;
+    for _ in 0..16 {
+        let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = CString::new(format!("{tmp_prefix}.{pid}.{seq}"))
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        // SAFETY: `dir_fd` is a valid open directory fd and `candidate` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                candidate.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd >= 0 {
+            raw = fd;
+            tmp_name = Some(candidate);
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let Some(tmp_name) = tmp_name else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file",
+        ));
+    };
+    // cladefs: outside the simulation: not built under madsim, whose host_fs handles writes itself.
+    // SAFETY: `raw` is a freshly opened valid file descriptor.
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+    if let Err(err) = file.write_all(body).and_then(|()| file.sync_all()) {
+        drop(file);
+        // Best-effort cleanup of temp file while propagating the original write/sync error.
+        let _ = unlinkat_ignore_enoent(dir_fd, &tmp_name, 0);
+        return Err(err);
+    }
+    drop(file);
+    // SAFETY: `dir_fd` is valid and both names are NUL-terminated C strings.
+    if unsafe { libc::renameat(dir_fd, tmp_name.as_ptr(), dir_fd, dst.as_ptr()) } < 0 {
+        let err = std::io::Error::last_os_error();
+        // Best-effort cleanup of temp file while propagating the original rename error.
+        let _ = unlinkat_ignore_enoent(dir_fd, &tmp_name, 0);
+        return Err(err);
+    }
+    fsync_fd(dir_fd)
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn write_delete_bucket_intent_at(
+    dir_fd: std::os::fd::RawFd,
+    intent: &DeleteBucketIntent,
+) -> std::io::Result<()> {
+    let body = format_delete_bucket_intent(intent);
+    write_file_atomically_at(dir_fd, c"delete.bucket", ".delete.bucket.tmp", body.as_bytes())
+}
+
+/// Atomically writes and syncs [`DELETE_BUCKET_INTENT`] inside `cell_dir` using an exclusive
+/// unique temporary file (`create_new(true)`) so no pre-existing file or symlink is truncated
+/// (board 16430, review 859 findings 5020, 5021, review 862 finding 5067).
+pub fn write_delete_bucket_intent(
+    cell_dir: &Path,
+    intent: &DeleteBucketIntent,
+) -> std::io::Result<()> {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        use std::os::fd::AsRawFd as _;
+        let Some(dir_fd) = open_dir_fd(cell_dir)? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cell directory {} not found", cell_dir.display()),
+            ));
+        };
+        write_delete_bucket_intent_at(dir_fd.as_raw_fd(), intent)
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Process-wide monotonic suffix solely for collision-free temporary filenames inside this
+        // process (no per-host protocol state).
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let body = format_delete_bucket_intent(intent);
+        let dst = cell_dir.join(DELETE_BUCKET_INTENT);
+        let pid = std::process::id();
+        let mut opened = None;
+        for _ in 0..16 {
+            let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+            let tmp = cell_dir.join(format!(".delete.bucket.tmp.{pid}.{seq}"));
+            match host_fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    opened = Some((tmp, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let Some((tmp, mut file)) = opened else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique temp file for delete.bucket",
+            ));
+        };
+        if let Err(err) = file.write_all(body.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            // Best-effort cleanup of temp file while propagating the original write/sync error.
+            let _ = host_fs::remove_file(&tmp);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = host_fs::rename(&tmp, &dst) {
+            // Best-effort cleanup of temp file while propagating the original rename error.
+            let _ = host_fs::remove_file(&tmp);
+            return Err(err);
+        }
+        host_fs::sync_dir(cell_dir)
+    }
+}
+
+/// Reads and validates [`DELETE_BUCKET_INTENT`] inside `cell_dir` (rejecting symlinks,
+/// non-regular files, oversized files, and malformed contents). Returns `Ok(None)` ONLY when the
+/// marker file is absent (`NotFound`).
+pub fn read_delete_bucket_intent(cell_dir: &Path) -> Result<Option<DeleteBucketIntent>, Error> {
+    let path = cell_dir.join(DELETE_BUCKET_INTENT);
+    let text = match read_bounded_description(&path) {
+        Ok(text) => text,
+        Err(err)
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(err.context(format!("reading {}", path.display())));
+        }
+    };
+    parse_delete_bucket_intent(&text).map(Some)
+}
+
+/// Outcome of committing a bucket-deletion tombstone (`delete.bucket` + `store -> store.deleted`
+/// + `sync_dir`), distinguishing pre-rename failures (where `store` is still intact and in-memory
+/// state can be rolled back) from post-rename directory sync failures (where `store.deleted` is
+/// already visible on disk and ownership must stay with the deleter; review 859 finding 5024).
+pub enum CommitDeleteOutcome {
+    /// Both `delete.bucket` and `store -> store.deleted` are renamed and synced on disk; returns
+    /// a [`PinnedDir`] keeping `(dev, ino)` pinned against OS inode reuse (review 869 finding
+    /// 5101).
+    Committed(PinnedDir),
+    /// Failed before `store` was renamed; `store` remains untouched and any temporary intent was
+    /// durably cleaned up.
+    FailedBeforeRename(std::io::Error),
+    /// `store -> store.deleted` succeeded on disk, but the subsequent `sync_dir` failed; returns
+    /// a [`PinnedDir`] keeping `(dev, ino)` pinned while background sync recovery runs.
+    SyncFailedAfterRename(std::io::Error, PinnedDir),
+}
+
 /// cladefs: durably commits `cell_dir` to deletion by renaming `store` to `store.deleted` and
 /// syncing `cell_dir` before any external reference (e.g. an ephemeral cell's parent GC reference)
 /// is retired, so a crash or failure mid-retirement never leaves the cell openable (review 337
@@ -1683,7 +2376,7 @@ pub struct TombstonedDir {
     path: PathBuf,
     id: (u64, u64),
     #[cfg(all(unix, not(madsim)))]
-    fd: std::os::fd::OwnedFd,
+    fd: Option<std::os::fd::OwnedFd>,
     claimed: bool,
 }
 
@@ -1729,9 +2422,14 @@ impl TombstonedDir {
                 }
                 return Err(Error::from(err).context("claiming tombstoned cell directory"));
             }
-            let handle =
-                Self { host: Arc::clone(host), path: path.to_owned(), id, fd, claimed: true };
-            if fstatat_exists(handle.fd.as_raw_fd(), c"store")? {
+            let handle = Self {
+                host: Arc::clone(host),
+                path: path.to_owned(),
+                id,
+                fd: Some(fd),
+                claimed: true,
+            };
+            if fstatat_exists(handle.raw_fd(), c"store")? {
                 return Err(io_ebusy("live store exists in directory").into());
             }
             Ok(Some(handle))
@@ -1766,13 +2464,84 @@ impl TombstonedDir {
         }
     }
 
+    #[cfg(all(unix, not(madsim)))]
+    fn raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd as _;
+        self.fd.as_ref().expect("tombstoned dir holds fd").as_raw_fd()
+    }
+
+    /// Returns the locked directory's `(dev, ino)` identity so delayed deletion workers can
+    /// verify the directory was not replaced before removing it (review 859 finding 5025).
+    pub fn dir_id(&self) -> (u64, u64) {
+        self.id
+    }
+
+    /// Releases the exclusive `flock` (and in-process `Host::dirs` claim on drop) while returning
+    /// a [`PinnedDir`] keeping `(st_dev, st_ino)` pinned against OS inode reuse (review 869
+    /// finding 5101).
+    pub fn into_pinned(self) -> PinnedDir {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use std::os::fd::AsRawFd as _;
+            let mut this = self;
+            let fd = this.fd.take();
+            if let Some(ref f) = fd {
+                // SAFETY: `f` is a valid open directory descriptor held exclusively by `this`.
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) } < 0 {
+                    log::warn!(
+                        "cladefs: unlocking pinned dir {}: {}",
+                        this.path.display(),
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            PinnedDir { _fd: fd }
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            drop(self);
+            PinnedDir {}
+        }
+    }
+
+    /// Reads and validates [`DELETE_BUCKET_INTENT`] directly from this locked directory handle
+    /// (review 862 finding 5054).
+    pub fn delete_bucket_intent(&self) -> Result<Option<DeleteBucketIntent>, Error> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            let Some(text) =
+                read_bounded_description_at(self.raw_fd(), c"delete.bucket", &self.path)?
+            else {
+                return Ok(None);
+            };
+            parse_delete_bucket_intent(&text).map(Some)
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            read_delete_bucket_intent(&self.path)
+        }
+    }
+
+    /// Syncs this locked directory descriptor (used to finish a post-rename `sync_dir` retry
+    /// under the directory lock; review 862 finding 5053, review 866 finding 5091).
+    pub fn sync_dir(&self) -> std::io::Result<()> {
+        fail::fail_point!("local_cell::tombstoned_sync_dir", |_| Err(std::io::Error::other(
+            "failpoint local_cell::tombstoned_sync_dir"
+        )));
+        #[cfg(all(unix, not(madsim)))]
+        {
+            fsync_fd(self.raw_fd())
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            host_fs::sync_dir(&self.path)
+        }
+    }
+
     /// Reads and parses `store.deleted` directly from this locked directory handle.
     pub fn deleted_kind(&self) -> Result<DeletedKind, Error> {
         #[cfg(all(unix, not(madsim)))]
-        let text = {
-            use std::os::fd::AsRawFd as _;
-            read_bounded_description_at(self.fd.as_raw_fd(), c"store.deleted", &self.path)?
-        };
+        let text = read_bounded_description_at(self.raw_fd(), c"store.deleted", &self.path)?;
         #[cfg(not(all(unix, not(madsim))))]
         let text = match read_bounded_description(&self.path.join(DELETED)) {
             Ok(text) => Some(text),
@@ -1813,8 +2582,7 @@ impl TombstonedDir {
     pub fn unmade_marked(&self, host: &Host) -> std::io::Result<bool> {
         #[cfg(all(unix, not(madsim)))]
         {
-            use std::os::fd::AsRawFd as _;
-            if fstatat_exists(self.fd.as_raw_fd(), c"store.deleted")? {
+            if fstatat_exists(self.raw_fd(), c"store.deleted")? {
                 return Ok(false);
             }
             if host
@@ -1830,7 +2598,7 @@ impl TombstonedDir {
             if crate::deferral::made_here_on(host, &self.path) {
                 return Ok(false);
             }
-            fstatat_exists(self.fd.as_raw_fd(), c"unmade")
+            fstatat_exists(self.raw_fd(), c"unmade")
         }
         #[cfg(not(all(unix, not(madsim))))]
         {
@@ -1847,9 +2615,8 @@ impl TombstonedDir {
         #[cfg(all(unix, not(madsim)))]
         {
             use host_fs::MetadataExt as _;
-            use std::os::fd::AsRawFd as _;
 
-            let fd = self.fd.as_raw_fd();
+            let fd = self.raw_fd();
             if fstatat_exists(fd, c"store")? {
                 return Err(io_ebusy("live store appeared in locked directory").into());
             }
@@ -1899,12 +2666,23 @@ impl TombstonedDir {
             crate::deferral::forget_on(host, &self.path);
             let mut local_removed = false;
             let removed = crate::footprint::removing_on(host, &self.path, || {
-                // Re-verify path identity before every batch and before unlinking `store.deleted`
-                // so a concurrent rename away from `self.path` cannot strip the moved directory's
-                // remaining entries or retry marker (hotbed review 407 #2490).
-                remove_dir_entries_at(fd, Some(c"store.deleted"), &ensure_still_at_path)?;
+                // Re-verify path identity before every batch and preserve BOTH `store.deleted` and
+                // `delete.bucket` while wiping sibling entries, unlinking `store.deleted` +
+                // syncing BEFORE unlinking `delete.bucket` right before `rmdir` so a crash before
+                // `rmdir` leaves `delete.bucket` recoverable on boot without stranding `EEXIST`
+                // (hotbed review 407 #2490, review 862 finding 5058).
+                remove_dir_entries_at(
+                    fd,
+                    &[c"store.deleted", c"delete.bucket"],
+                    &ensure_still_at_path,
+                )?;
                 ensure_still_at_path()?;
                 unlinkat_ignore_enoent(fd, c"store.deleted", 0)?;
+                if fstatat_exists(fd, c"delete.bucket")? {
+                    fsync_fd(fd)?;
+                    ensure_still_at_path()?;
+                    unlinkat_ignore_enoent(fd, c"delete.bucket", 0)?;
+                }
                 // Hold the parent directory's exclusive `flock` across `fstatat` +
                 // `unlinkat(AT_REMOVEDIR)` so `create_cell_dir` can never race an empty
                 // replacement directory into `self.path` between the identity check and `rmdir`
@@ -1985,10 +2763,8 @@ impl TombstonedDir {
     fn remove_if_empty(self, host: &Host) -> Result<EmptyDirRemoval, Error> {
         #[cfg(all(unix, not(madsim)))]
         {
-            use std::os::fd::AsRawFd as _;
-
-            let fd = self.fd.as_raw_fd();
-            if !read_dir_batch(fd, None)?.is_empty() {
+            let fd = self.raw_fd();
+            if !read_dir_batch(fd, &[])?.is_empty() {
                 return Ok(EmptyDirRemoval::NotEmpty);
             }
             let mut local_removed = false;
@@ -2377,7 +3153,7 @@ const CLEANUP_ENTRY_BATCH: usize = 64;
 #[cfg(all(unix, not(madsim)))]
 fn read_dir_batch(
     dir_fd: std::os::fd::RawFd,
-    skip: Option<&std::ffi::CStr>,
+    skip: &[&std::ffi::CStr],
 ) -> std::io::Result<Vec<std::ffi::CString>> {
     use std::ffi::CStr;
 
@@ -2427,7 +3203,7 @@ fn read_dir_batch(
         }
         // SAFETY: `d_name` is a NUL-terminated entry name inside `entry`.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name == c"." || name == c".." || skip == Some(name) {
+        if name == c"." || name == c".." || skip.contains(&name) {
             continue;
         }
         names.push(name.to_owned());
@@ -2438,7 +3214,7 @@ fn read_dir_batch(
 #[cfg(all(unix, not(madsim)))]
 fn remove_dir_entries_at(
     root_fd: std::os::fd::RawFd,
-    root_skip: Option<&std::ffi::CStr>,
+    root_skip: &[&std::ffi::CStr],
     ensure_still_at_path: &impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -2464,7 +3240,7 @@ fn remove_dir_entries_at(
     'outer: while let Some(top) = stack.last() {
         ensure_still_at_path()?;
         let dir_fd = top.fd.as_raw_fd();
-        let skip = if stack.len() == 1 { root_skip } else { None };
+        let skip = if stack.len() == 1 { root_skip } else { &[] };
         let batch = read_dir_batch(dir_fd, skip)?;
         if batch.is_empty() {
             let done = stack.pop().unwrap();
@@ -2535,6 +3311,17 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
     let deleted = cell_dir.join(name);
     let removing = || -> Result<(), Error> {
+        // If a live `store` exists alongside a stray `delete.bucket` (left by an uncommitted
+        // pre-rename `DeleteCell` crash), durably remove `delete.bucket` BEFORE renaming
+        // `store -> store.deleted` so a local-only `DropCell` crash can never activate that
+        // abandoned bucket-delete intent on boot (review 862 finding 5052).
+        if host_fs::exists(&cell_dir.join(DESCRIPTION))? {
+            match removals::remove_file(&cell_dir.join(DELETE_BUCKET_INTENT)) {
+                Ok(()) => removals::sync_dir(cell_dir)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
         match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
             Ok(()) => removals::sync_dir(cell_dir)?,
             // Going already, or no cell: a deletion that stopped, or a making that did.
@@ -2547,7 +3334,7 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
         };
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
-            if entry.file_name() == *name {
+            if entry.file_name() == *name || entry.file_name() == *DELETE_BUCKET_INTENT {
                 continue;
             }
             remove(match entry.file_type()?.is_dir() {
@@ -2556,6 +3343,11 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
             })?;
         }
         remove(removals::remove_file(&deleted))?;
+        let intent = cell_dir.join(DELETE_BUCKET_INTENT);
+        if host_fs::exists(&intent)? {
+            removals::sync_dir(cell_dir)?;
+            remove(removals::remove_file(&intent))?;
+        }
         remove(removals::remove_dir(cell_dir))?;
         // Gone durably, the directory it was in synced. If syncing the parent fails after the
         // directory itself was already removed, mark it with `RemovedAfterSyncError` so callers
