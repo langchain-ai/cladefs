@@ -125,20 +125,23 @@ fn fresh() -> Range<u64> {
     base..base + count
 }
 
-/// Runs `seeds` with `rules`, expecting one of them to find a violation other than garbage left:
-/// the rules keep cells whole; leaving garbage is a lesser failure. It stops at the first, so
-/// a wide range costs time only when no seed finds one. Changing the simulation moves the seeds
-/// that do; a test that stops finding one needs a profile likelier to make its case.
-fn needed(rules: Rules, profile: Profile, seeds: Range<u64>) {
+/// Runs `found` and then `seeds` with `rules`, expecting one of them to find a violation other
+/// than garbage left: the rules keep cells whole; leaving garbage is a lesser failure. It stops at
+/// the first, so a wide range costs time only when no seed finds one. Changing the simulation
+/// moves the seeds that do; a test that stops finding one needs a profile likelier to make its
+/// case, or, when its case is as likely as before and only the seeds moved past its range, the
+/// seed past them that finds it now in `found`, as [`test_holds`] keeps the seeds that found a bug.
+fn needed(rules: Rules, profile: Profile, seeds: Range<u64>, found: &[u64]) {
     set_rules(rules);
-    let found = seeds.clone().find_map(|seed| {
+    let first = found.iter().copied().chain(seeds.clone()).find_map(|seed| {
         let (found, _) = violations(seed, profile);
         let unsafe_ = found.iter().any(|violation| !violation.starts_with("garbage left"));
         unsafe_.then_some((seed, found))
     });
     set_rules(Rules::ALL);
-    let (seed, found) = found.unwrap_or_else(|| panic!("no seed of {seeds:?} needed the rule"));
-    println!("seed {seed}: {found:#?}");
+    let (seed, violations) =
+        first.unwrap_or_else(|| panic!("no seed of {found:?} or {seeds:?} needed the rule"));
+    println!("seed {seed}: {violations:#?}");
 }
 
 /// A test that 200 seeds of the profile `$profile` makes find no violation, and the seeds past
@@ -156,16 +159,20 @@ macro_rules! test_holds {
     };
 }
 
-/// A test that `$rule` is needed: that one of 20,000 seeds of `$profile` without it finds a
-/// violation.
+/// A test that `$rule` is needed: that one of the seeds `$seeds` (20,000 of them by default) of
+/// `$profile`, without it, finds a violation, the seeds `$found` past them tried first, each of
+/// which found one once.
 macro_rules! test_needs {
     ($name:ident, $rule:ident, $profile:expr) => {
         test_needs!($name, $rule, $profile, 0..20_000);
     };
     ($name:ident, $rule:ident, $profile:expr, $seeds:expr) => {
+        test_needs!($name, $rule, $profile, $seeds, []);
+    };
+    ($name:ident, $rule:ident, $profile:expr, $seeds:expr, [$($found:expr),*]) => {
         #[test]
         fn $name() {
-            needed(Rules { $rule: false, ..Rules::ALL }, $profile, $seeds);
+            needed(Rules { $rule: false, ..Rules::ALL }, $profile, $seeds, &[$($found),*]);
         }
     };
 }
@@ -757,11 +764,16 @@ test_needs!(
     fast_wal_takeovers(),
     0..2_000
 );
+// 4141: a take stopping at its old writer's rolled segment, the commits told durable on the next
+// lost. About one seed in 1,200 of 0..20,000 makes this case, before and after 56315c2fe9; its
+// requests of the bucket, reordered, moved 1598, the one seed of 0..2,000 that did, to a run that
+// doesn't, and 4141 made it on both sides (board 16663).
 test_needs!(
     fast_wal_takes_need_to_follow_rolls,
     wal_fence_follows_roll,
     fast_wal_takeovers(),
-    0..2_000
+    0..2_000,
+    [4141]
 );
 test_needs!(fast_wal_segments_need_room_for_fences, wal_rolls_before_limit, fast_wals(), 0..2_000);
 test_needs!(
