@@ -40,7 +40,7 @@ const PAGE: u64 = 4096;
 pub(crate) const CLADEFS_STREAM_PORT_BASE: u32 = 0x4658_0000;
 /// Firecracker's maximum KVM vCPU count (`MAX_SUPPORTED_KVM_VCPUS`).
 #[cfg(target_os = "linux")]
-const MAX_FIRECRACKER_VCPUS: u32 = 32;
+const MAX_FIRECRACKER_VCPUS: u32 = 64;
 
 /// The extent store device's tag a machine's root is mounted from (`root=`).
 pub(crate) const ROOT_TAG: &str = "root";
@@ -1150,6 +1150,32 @@ mod tests {
                 ..Default::default()
             };
             plan(&images, &spec).unwrap_or_else(|e| panic!("size={size:#x}: {e}"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plan_validates_firecracker_vcpu_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("vmlinux"), b"k").unwrap();
+
+        let make_spec = |vcpus| proto::MachineSpec {
+            vcpus,
+            boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            ..Default::default()
+        };
+
+        for ok in [0, 1, 32, 48, 64] {
+            let planned =
+                plan(&images, &make_spec(ok)).unwrap_or_else(|e| panic!("vcpus={ok}: {e}"));
+            assert_eq!(planned.vcpus, if ok == 0 { 1 } else { ok });
+        }
+        for bad in [65, 128, u32::MAX] {
+            let err = plan(&images, &make_spec(bad)).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "vcpus={bad}");
         }
     }
 
