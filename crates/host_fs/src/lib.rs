@@ -27,7 +27,7 @@ pub mod crash;
 pub mod mem;
 
 use blocking::assert_may_block;
-pub use blocking::may_block;
+pub use blocking::{blocking, blocking_async, may_block, without_block_in_place};
 
 #[cfg(not(madsim))]
 mod real;

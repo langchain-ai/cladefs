@@ -12,13 +12,15 @@
 
 use crate::blocking::assert_may_block;
 use crate::mem::{self, components, errno};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+use tokio::sync::watch;
 
 /// The device every simulated disk is, as `stat` says.
 const DEVICE: u64 = 0x5155;
@@ -186,7 +188,8 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
     }
 }
 
-/// Releases all simulated disks, dead-disk mounts, and fault odds owned by the current OS thread.
+/// Releases all simulated disks, dead/slow/stalled mounts, latency profiles, and fault odds owned
+/// by the current OS thread.
 ///
 /// Call after a [`madsim::runtime::Runtime`] running on this thread has been dropped so repeated
 /// simulations on fresh threads do not retain prior disks in process-wide tables.
@@ -195,6 +198,28 @@ pub fn clear_thread_state() {
     DISKS.lock().unwrap().retain(|((tid, _), _, _)| *tid != thread);
     DEAD.lock().unwrap().retain(|((tid, _), _)| *tid != thread);
     ODDS.lock().unwrap().retain(|(tid, _)| *tid != thread);
+    {
+        let mut lat = LATENCY.lock().unwrap();
+        lat.retain(|(tid, _)| *tid != thread);
+        LATENCY_COUNT.store(lat.len(), Ordering::Release);
+    }
+    {
+        let mut slow = SLOW.lock().unwrap();
+        slow.retain(|((tid, _), _, _)| *tid != thread);
+        SLOW_COUNT.store(slow.len(), Ordering::Release);
+    }
+    {
+        let mut stalled = STALLED.lock().unwrap();
+        stalled.retain(|((tid, _), _, _, tx)| {
+            if *tid == thread {
+                let _ = tx.send(false);
+                false
+            } else {
+                true
+            }
+        });
+        STALLED_COUNT.store(stalled.len(), Ordering::Release);
+    }
 }
 
 /// The generation a disk [`copy_disk`] gave a node is at until its first call: none a node is ever at,
@@ -260,6 +285,409 @@ pub mod faults {
             all.push((simulation, odds));
         }
     }
+
+    /// Simulated per-operation disk latency bounds (in microseconds) for async disk scopes
+    /// ([`crate::blocking_async`]).
+    ///
+    /// Each `(min_us, max_us)` pair draws uniformly from `min_us..=max_us` on `madsim::rand`
+    /// when `max_us > 0` (exact `min_us` when `min_us == max_us`). With [`Latency::NONE`],
+    /// `blocking_async` performs no sleeps or yields and draws nothing from `madsim::rand`,
+    /// preserving exact seed replay for existing simulations.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Latency {
+        /// Queueing delay before running a disk scope (`min..=max` µs).
+        pub pre_us: (u64, u64),
+        /// Yield once before running a disk scope even when `pre_us == (0, 0)`.
+        pub pre_yield: bool,
+        /// Latency per simulated read primitive (`min..=max` µs).
+        pub read_us: (u64, u64),
+        /// Latency per simulated write / punch primitive (`min..=max` µs).
+        pub write_us: (u64, u64),
+        /// Latency per simulated `sync_all` / `sync_data` primitive (`min..=max` µs).
+        pub sync_us: (u64, u64),
+        /// Latency per simulated metadata primitive (`min..=max` µs).
+        pub meta_us: (u64, u64),
+    }
+
+    impl Latency {
+        /// Zero simulated disk latency and zero extra yields (default).
+        pub const NONE: Self = Self {
+            pre_us: (0, 0),
+            pre_yield: false,
+            read_us: (0, 0),
+            write_us: (0, 0),
+            sync_us: (0, 0),
+            meta_us: (0, 0),
+        };
+
+        /// Realistic local NVMe latency profile with pre-op yield so concurrent tasks interleave
+        /// across disk I/O and slow fsyncs advance virtual time.
+        pub const NVME: Self = Self {
+            pre_us: (5, 25),
+            pre_yield: true,
+            read_us: (20, 80),
+            write_us: (30, 120),
+            sync_us: (150, 600),
+            meta_us: (10, 40),
+        };
+    }
+
+    /// Sets the simulation-wide baseline disk [`Latency`] for async disk scopes on this thread.
+    /// Pass [`Latency::NONE`] to disable simulated latency.
+    pub fn set_latency(latency: Latency) {
+        for (name, (min, max)) in [
+            ("pre_us", latency.pre_us),
+            ("read_us", latency.read_us),
+            ("write_us", latency.write_us),
+            ("sync_us", latency.sync_us),
+            ("meta_us", latency.meta_us),
+        ] {
+            assert!(min <= max, "host_fs::faults::Latency.{name} invalid range {min}..={max}");
+        }
+        let simulation = std::thread::current().id();
+        let mut all = super::LATENCY.lock().unwrap();
+        all.retain(|(of, _)| *of != simulation);
+        if latency != Latency::NONE {
+            all.push((simulation, latency));
+        }
+        super::LATENCY_COUNT.store(all.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Injects `extra` virtual latency per simulated disk operation touching paths under `dir` on
+    /// simulated node `node` (e.g. a degraded JBOD shard), until [`heal_slow_disk`].
+    pub fn slow_disk(
+        node: madsim::task::NodeId,
+        dir: &std::path::Path,
+        extra: std::time::Duration,
+    ) {
+        let host = (std::thread::current().id(), Some(node));
+        let dir = super::components(dir);
+        let mut slow = super::SLOW.lock().unwrap();
+        slow.retain(|(of, at, _)| !(*of == host && *at == dir));
+        if !extra.is_zero() {
+            slow.push((host, dir, extra));
+        }
+        super::SLOW_COUNT.store(slow.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Removes any [`slow_disk`] delay previously injected for `dir` on `node`.
+    pub fn heal_slow_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        let host = (std::thread::current().id(), Some(node));
+        let dir = super::components(dir);
+        let mut slow = super::SLOW.lock().unwrap();
+        slow.retain(|(of, at, _)| !(*of == host && *at == dir));
+        super::SLOW_COUNT.store(slow.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Stalls every async disk scope touching paths under `dir` on simulated node `node` (as a
+    /// hung drive or frozen JBOD shard does) until [`unstall_disk`] is called or the task is
+    /// cancelled/killed. Healthy mounts on the same host continue serving without stalling.
+    pub fn stall_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        let host = (std::thread::current().id(), Some(node));
+        let dir = super::components(dir);
+        let mut stalled = super::STALLED.lock().unwrap();
+        if !stalled.iter().any(|(of, at, _, _)| *of == host && *at == dir) {
+            let id = super::NEXT_STALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (tx, _rx) = tokio::sync::watch::channel(true);
+            stalled.push((host, dir, id, tx));
+            super::STALLED_COUNT.store(stalled.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Releases a disk stalled with [`stall_disk`], waking all tasks waiting on `dir` on `node`.
+    pub fn unstall_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        let host = (std::thread::current().id(), Some(node));
+        let dir = super::components(dir);
+        let mut stalled = super::STALLED.lock().unwrap();
+        stalled.retain(|(of, at, _, tx)| {
+            if *of == host && *at == dir {
+                let _ = tx.send(false);
+                false
+            } else {
+                true
+            }
+        });
+        super::STALLED_COUNT.store(stalled.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+// Per-simulation baseline disk latency profiles keyed by simulation ThreadId.
+static LATENCY: Mutex<Vec<(std::thread::ThreadId, faults::Latency)>> = Mutex::new(Vec::new());
+// Fast-path count of active latency profiles (0 avoids locking LATENCY on every async disk scope).
+static LATENCY_COUNT: AtomicUsize = AtomicUsize::new(0);
+// Per-mount slow-disk injections keyed by (Host, mount path components).
+static SLOW: Mutex<Vec<(Host, Vec<OsString>, Duration)>> = Mutex::new(Vec::new());
+// Fast-path count of active slow-disk mounts.
+static SLOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+// Per-mount stalled-disk injections keyed by (Host, mount path components, unique stall id);
+// watch value `true` means stalled, `false` releases all waiting async disk scopes.
+static STALLED: Mutex<Vec<(Host, Vec<OsString>, u64, watch::Sender<bool>)>> =
+    Mutex::new(Vec::new());
+// Fast-path count of active stalled-disk mounts.
+static STALLED_COUNT: AtomicUsize = AtomicUsize::new(0);
+// Monotonic identifier for stalled-disk entries so scopes deduplicate receivers per mount.
+static NEXT_STALL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+enum OpKind {
+    Read,
+    Write,
+    Sync,
+    Meta,
+}
+
+#[derive(Default)]
+struct ScopeActivity {
+    reads: u64,
+    writes: u64,
+    syncs: u64,
+    meta: u64,
+    extra_delay: Duration,
+    stalled: Vec<(u64, watch::Receiver<bool>)>,
+}
+
+impl ScopeActivity {
+    fn merge(&mut self, other: Self) {
+        self.reads += other.reads;
+        self.writes += other.writes;
+        self.syncs += other.syncs;
+        self.meta += other.meta;
+        self.extra_delay = self.extra_delay.saturating_add(other.extra_delay);
+        for (id, rx) in other.stalled {
+            if !self.stalled.iter().any(|(existing, _)| *existing == id) {
+                self.stalled.push((id, rx));
+            }
+        }
+    }
+}
+
+thread_local! {
+    // Per simulation thread: tracks operations performed inside the currently executing synchronous
+    // `may_block` phase of `run_blocking_async` (never held across `.await`).
+    static ACTIVE_SCOPE: RefCell<Option<ScopeActivity>> = const { RefCell::new(None) };
+}
+
+struct ScopeGuard {
+    previous: Option<ScopeActivity>,
+    finished: bool,
+}
+
+impl ScopeGuard {
+    fn enter() -> Self {
+        let previous =
+            ACTIVE_SCOPE.with(|slot| slot.borrow_mut().replace(ScopeActivity::default()));
+        Self { previous, finished: false }
+    }
+
+    fn finish(mut self) -> ScopeActivity {
+        self.finished = true;
+        let current = ACTIVE_SCOPE
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.previous.take()));
+        current.unwrap_or_default()
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let current = ACTIVE_SCOPE
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.previous.take()));
+        if let Some(child) = current {
+            ACTIVE_SCOPE.with(|slot| {
+                if let Some(parent) = slot.borrow_mut().as_mut() {
+                    parent.merge(child);
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+fn sim_timing_active() -> bool {
+    LATENCY_COUNT.load(Ordering::Acquire) != 0
+        || SLOW_COUNT.load(Ordering::Acquire) != 0
+        || STALLED_COUNT.load(Ordering::Acquire) != 0
+}
+
+fn check_mount_faults(scope: &mut ScopeActivity, at: &[OsString]) {
+    if SLOW_COUNT.load(Ordering::Acquire) == 0 && STALLED_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if madsim::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let host = (std::thread::current().id(), Some(madsim::plugin::node()));
+    if SLOW_COUNT.load(Ordering::Acquire) != 0 {
+        let slow = SLOW.lock().unwrap();
+        for (of, dir, extra) in slow.iter() {
+            if *of == host && at.starts_with(dir) {
+                scope.extra_delay = scope.extra_delay.saturating_add(*extra);
+            }
+        }
+    }
+    if STALLED_COUNT.load(Ordering::Acquire) != 0 {
+        let stalled = STALLED.lock().unwrap();
+        for (of, dir, id, tx) in stalled.iter() {
+            if *of == host
+                && at.starts_with(dir)
+                && !scope.stalled.iter().any(|(existing, _)| *existing == *id)
+            {
+                scope.stalled.push((*id, tx.subscribe()));
+            }
+        }
+    }
+}
+
+#[inline]
+fn bump_global_op(kind: OpKind) {
+    match kind {
+        OpKind::Read => OP_READS.fetch_add(1, Ordering::Relaxed),
+        OpKind::Write => OP_WRITES.fetch_add(1, Ordering::Relaxed),
+        OpKind::Sync => OP_SYNCS.fetch_add(1, Ordering::Relaxed),
+        OpKind::Meta => OP_META.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
+#[inline]
+fn bump_scope_op(scope: &mut ScopeActivity, kind: OpKind) {
+    match kind {
+        OpKind::Read => scope.reads += 1,
+        OpKind::Write => scope.writes += 1,
+        OpKind::Sync => scope.syncs += 1,
+        OpKind::Meta => scope.meta += 1,
+    }
+}
+
+fn record_op_at(kind: OpKind, at: &[OsString]) {
+    bump_global_op(kind);
+    if !sim_timing_active() {
+        return;
+    }
+    ACTIVE_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow_mut().as_mut() {
+            bump_scope_op(scope, kind);
+            check_mount_faults(scope, at);
+        }
+    });
+}
+
+fn record_op_path(kind: OpKind, path: &Path) {
+    bump_global_op(kind);
+    if !sim_timing_active() {
+        return;
+    }
+    ACTIVE_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow_mut().as_mut() {
+            bump_scope_op(scope, kind);
+            if SLOW_COUNT.load(Ordering::Acquire) != 0 || STALLED_COUNT.load(Ordering::Acquire) != 0
+            {
+                let at = components(path);
+                check_mount_faults(scope, &at);
+            }
+        }
+    });
+}
+
+fn record_op_paths(kind: OpKind, from: &Path, to: &Path) {
+    bump_global_op(kind);
+    if !sim_timing_active() {
+        return;
+    }
+    ACTIVE_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow_mut().as_mut() {
+            bump_scope_op(scope, kind);
+            if SLOW_COUNT.load(Ordering::Acquire) != 0 || STALLED_COUNT.load(Ordering::Acquire) != 0
+            {
+                let a = components(from);
+                check_mount_faults(scope, &a);
+                let b = components(to);
+                check_mount_faults(scope, &b);
+            }
+        }
+    });
+}
+
+fn current_latency() -> faults::Latency {
+    if LATENCY_COUNT.load(Ordering::Acquire) == 0 {
+        return faults::Latency::NONE;
+    }
+    let simulation = std::thread::current().id();
+    LATENCY
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(of, _)| *of == simulation)
+        .map_or(faults::Latency::NONE, |(_, lat)| *lat)
+}
+
+fn draw_us(range: (u64, u64)) -> u64 {
+    use madsim::rand::Rng as _;
+    let (min, max) = range;
+    if max == 0 {
+        return 0;
+    }
+    if min == max {
+        return min;
+    }
+    madsim::rand::thread_rng().gen_range(min..=max)
+}
+
+fn compute_op_delay_us(count: u64, range: (u64, u64)) -> u64 {
+    if count == 0 || range.1 == 0 {
+        return 0;
+    }
+    if range.0 == range.1 {
+        return count.saturating_mul(range.0);
+    }
+    let mut total = 0u64;
+    for _ in 0..count {
+        total = total.saturating_add(draw_us(range));
+    }
+    total
+}
+
+/// Runs `work` under [`crate::may_block`], simulating pre-op queueing yield/delay, per-op disk
+/// latency, and per-mount slow/stalled disk behavior when configured in [`faults`].
+pub(crate) async fn run_blocking_async<T>(work: impl FnOnce() -> T) -> T {
+    if !sim_timing_active() || madsim::runtime::Handle::try_current().is_err() {
+        return crate::may_block(work);
+    }
+    let latency = current_latency();
+    if latency.pre_us.1 > 0 {
+        let pre = draw_us(latency.pre_us);
+        if pre > 0 {
+            madsim::time::sleep(Duration::from_micros(pre)).await;
+        }
+    } else if latency.pre_yield {
+        tokio::task::yield_now().await;
+    }
+
+    let (out, activity) = {
+        let guard = ScopeGuard::enter();
+        let out = crate::may_block(work);
+        let activity = guard.finish();
+        (out, activity)
+    };
+
+    for (_, mut rx) in activity.stalled {
+        while *rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    let post_us = compute_op_delay_us(activity.reads, latency.read_us)
+        .saturating_add(compute_op_delay_us(activity.writes, latency.write_us))
+        .saturating_add(compute_op_delay_us(activity.syncs, latency.sync_us))
+        .saturating_add(compute_op_delay_us(activity.meta, latency.meta_us));
+    let total_delay = Duration::from_micros(post_us).saturating_add(activity.extra_delay);
+    if !total_delay.is_zero() {
+        madsim::time::sleep(total_delay).await;
+    }
+    out
 }
 
 /// cladefs: the disks dead ([`faults::kill_disk`]): by the host whose they are, at the components
@@ -482,8 +910,8 @@ impl OpenOptions {
     #[track_caller]
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         assert_may_block("OpenOptions::open");
-        OP_META.fetch_add(1, Ordering::Relaxed);
         let path = path.as_ref();
+        record_op_path(OpKind::Meta, path);
         dead_at(path)?;
         let disk = disk();
         let mut fs = disk.fs.lock().unwrap();
@@ -578,7 +1006,7 @@ impl File {
     #[track_caller]
     pub fn set_len(&self, len: u64) -> io::Result<()> {
         assert_may_block("File::set_len");
-        OP_META.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Meta, &self.at);
         self.with(|fs| {
             let adds = len > fs.data(self.inode)?.len() as u64;
             faulted(format_args!("setting inode {}'s length to {len}", self.inode), adds)?;
@@ -590,7 +1018,7 @@ impl File {
     #[track_caller]
     pub fn sync_all(&self) -> io::Result<()> {
         assert_may_block("File::sync_all");
-        OP_SYNCS.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Sync, &self.at);
         self.with(|fs| {
             faulted(format_args!("syncing inode {}", self.inode), false)?;
             fs.sync(self.inode)
@@ -606,12 +1034,12 @@ impl File {
     #[track_caller]
     pub fn metadata(&self) -> io::Result<Metadata> {
         assert_may_block("File::metadata");
-        OP_META.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Meta, &self.at);
         self.with(|fs| Ok(Metadata::of(fs.stat(self.inode)?)))
     }
 
     pub fn try_clone(&self) -> io::Result<File> {
-        OP_META.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Meta, &self.at);
         Ok(File {
             disk: self.disk.clone(),
             inode: self.inode,
@@ -651,7 +1079,7 @@ impl File {
 
     /// Gives the `len` bytes at `offset` back to its disk, keeping its size: zeros after.
     pub(crate) fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
-        OP_WRITES.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Write, &self.at);
         self.with(|fs| {
             // Nothing to give back past its end: no call to fail.
             if offset >= fs.data(self.inode)?.len() as u64 {
@@ -664,14 +1092,14 @@ impl File {
 
     /// The ranges below `size` that hold data: but for its holes, all of it.
     pub(crate) fn data_ranges(&self, size: u64) -> io::Result<Vec<std::ops::Range<u64>>> {
-        OP_META.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Meta, &self.at);
         self.with(|fs| fs.data_ranges(self.inode, size))
     }
 
     /// Locks it for its opening, its clones', as `flock` does: `WouldBlock` if another opening
     /// holds it.
     pub(crate) fn lock_exclusive(&self) -> io::Result<()> {
-        OP_META.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Meta, &self.at);
         let mut locks = self.disk.locks.lock().unwrap();
         match locks.held.get(&self.inode) {
             Some(holder) if *holder != self.opening => Err(errno(libc::EWOULDBLOCK)),
@@ -683,7 +1111,7 @@ impl File {
     }
 
     pub(crate) fn unlock(&self) {
-        OP_META.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Meta, &self.at);
         let mut locks = self.disk.locks.lock().unwrap();
         if locks.held.get(&self.inode) == Some(&self.opening) {
             locks.held.remove(&self.inode);
@@ -755,8 +1183,8 @@ impl Seek for File {
 #[track_caller]
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     assert_may_block("metadata");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     read_faulted(format_args!("a stat of {}", path.display()))?;
     with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?)))
@@ -772,8 +1200,8 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
 #[track_caller]
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("making the directory {}", path.display()), true)?;
@@ -784,11 +1212,12 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir_all");
-    OP_META.fetch_add(1, Ordering::Relaxed);
-    dead_at(path.as_ref())?;
+    let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
+    dead_at(path)?;
     with(|fs| {
         let mut at = PathBuf::from("/");
-        for name in components(path.as_ref()) {
+        for name in components(path) {
             at.push(name);
             match fs.lookup(&at) {
                 Ok(inode) if fs.stat(inode)?.dir => {}
@@ -806,8 +1235,8 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_file");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing {}", path.display()), false)?;
@@ -818,8 +1247,8 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing the directory {}", path.display()), false)?;
@@ -830,8 +1259,8 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir_all");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing {} and all in it", path.display()), false)?;
@@ -842,8 +1271,8 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("rename");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let (from, to) = (from.as_ref(), to.as_ref());
+    record_op_paths(OpKind::Meta, from, to);
     dead_at(from)?;
     dead_at(to)?;
     with(|fs| {
@@ -855,26 +1284,25 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("hard_link");
-    OP_META.fetch_add(1, Ordering::Relaxed);
-    dead_at(from.as_ref())?;
-    dead_at(to.as_ref())?;
+    let (from, to) = (from.as_ref(), to.as_ref());
+    record_op_paths(OpKind::Meta, from, to);
+    dead_at(from)?;
+    dead_at(to)?;
     with(|fs| {
-        faulted(
-            format_args!("linking {} at {}", from.as_ref().display(), to.as_ref().display()),
-            true,
-        )?;
-        fs.link(from.as_ref(), to.as_ref())
+        faulted(format_args!("linking {} at {}", from.display(), to.display()), true)?;
+        fs.link(from, to)
     })
 }
 
 #[track_caller]
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     assert_may_block("read");
-    OP_READS.fetch_add(1, Ordering::Relaxed);
-    dead_at(path.as_ref())?;
+    let path = path.as_ref();
+    record_op_path(OpKind::Read, path);
+    dead_at(path)?;
     with(|fs| {
-        read_faulted(format_args!("reading {}", path.as_ref().display()))?;
-        Ok(fs.data(fs.lookup(path.as_ref())?)?.to_vec())
+        read_faulted(format_args!("reading {}", path.display()))?;
+        Ok(fs.data(fs.lookup(path)?)?.to_vec())
     })
 }
 
@@ -904,8 +1332,8 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 #[track_caller]
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     assert_may_block("read_dir");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     with(|fs| {
         let read = (fs.list(path)?.into_iter())
@@ -923,8 +1351,8 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
 #[track_caller]
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     assert_may_block("canonicalize");
-    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
+    record_op_path(OpKind::Meta, path);
     dead_at(path)?;
     with(|fs| fs.lookup(path).map(drop))?;
     Ok(std::iter::once(OsStr::new("/").to_owned()).chain(components(path)).collect())
@@ -942,7 +1370,7 @@ impl FileExt for File {
     #[track_caller]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         assert_may_block("FileExt::read_at");
-        OP_READS.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Read, &self.at);
         self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();
@@ -967,7 +1395,7 @@ impl FileExt for File {
     #[track_caller]
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         assert_may_block("FileExt::write_at");
-        OP_WRITES.fetch_add(1, Ordering::Relaxed);
+        record_op_at(OpKind::Write, &self.at);
         self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();

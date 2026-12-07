@@ -20,6 +20,68 @@ thread_local! {
     static MAY_BLOCK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(not(madsim))]
+thread_local! {
+    // Per thread, outside the simulation: `cladefs::filesystem::EnterFuture` enters a multi-thread
+    // runtime handle on non-multi-thread caller threads (`current_thread` or
+    // `futures::executor::block_on`) so Fxfs background tasks spawn on a live runtime, where
+    // `tokio::task::block_in_place` would panic (board 11691).
+    static WITHOUT_BLOCK_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `work` with `tokio::task::block_in_place` disabled in [`blocking`] and [`blocking_async`]
+/// on the current OS thread (used when entering a multi-thread `Handle` from a non-multi-thread
+/// thread, board 11691).
+pub fn without_block_in_place<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(madsim)]
+    return work();
+    #[cfg(not(madsim))]
+    {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WITHOUT_BLOCK_IN_PLACE.with(|depth| depth.set(depth.get() - 1));
+            }
+        }
+        WITHOUT_BLOCK_IN_PLACE.with(|depth| depth.set(depth.get() + 1));
+        let _reset = Reset;
+        work()
+    }
+}
+
+/// Runs `work`, which blocks on the host's disk, synchronously: in `tokio::task::block_in_place`
+/// on a multi-threaded Tokio worker (unless inside [`without_block_in_place`]), or directly via
+/// [`may_block`] on a current-thread runtime, plain OS thread, or under MadSim.
+#[allow(clippy::disallowed_methods, reason = "the work waits on the disk alone")]
+pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(madsim)]
+    return may_block(work);
+    #[cfg(not(madsim))]
+    if WITHOUT_BLOCK_IN_PLACE.with(|depth| depth.get() == 0)
+        && matches!(
+            tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()),
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+        )
+    {
+        tokio::task::block_in_place(|| may_block(work))
+    } else {
+        may_block(work)
+    }
+}
+
+/// Runs `work`, which blocks on the host's disk, behind an async boundary:
+/// - Under `not(madsim)`: executes zero-copy inline via [`blocking`] (`block_in_place` on
+///   multi-thread Tokio, avoiding `spawn_blocking` wakeup and owned-buffer copy overhead).
+/// - Under `cfg(madsim)`: simulates pre-op and post-op virtual disk latency as well as per-mount
+///   slow/stalled disks configured via `host_fs::faults`. When no latency or slow/stalled disk is
+///   active, runs without yielding or drawing from `madsim::rand`.
+pub async fn blocking_async<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(not(madsim))]
+    return blocking(work);
+    #[cfg(madsim)]
+    crate::sim::run_blocking_async(work).await
+}
+
 /// Runs `work` with the current thread marked allowed to block on the host's disk: what the
 /// sanctioned ways off an async runtime's workers (`cladefsd::run::off_the_runtime`,
 /// `local_cell::upload::blocking`, `bucket_cell::fetch::blocking`) wrap their synchronous disk

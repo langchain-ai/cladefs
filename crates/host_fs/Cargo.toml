@@ -9,12 +9,11 @@ publish = false
 
 [dependencies]
 libc.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 
-[target.'cfg(not(madsim))'.dependencies]
-tokio.workspace = true
 [target.'cfg(madsim)'.dependencies]
 log.workspace = true
 madsim = "=0.2.34"

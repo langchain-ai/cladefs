@@ -10,6 +10,7 @@
 
 use host_fs::FileExt as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -379,4 +380,190 @@ fn op_counts_and_clear_thread_state() {
         .unwrap();
     drop(runtime2);
     host_fs::clear_thread_state();
+}
+
+/// Stage 1: `host_fs::blocking_async` simulates configured per-op latency and per-mount
+/// `slow_disk` delays on the MadSim virtual clock, while `Latency::NONE` adds zero delay and
+/// draws nothing from `madsim::rand`.
+#[test]
+fn blocking_async_simulates_latency_and_slow_disk() {
+    use host_fs::faults::Latency;
+    use std::time::Duration;
+
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(42, Default::default());
+    let node =
+        runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let node_id = node.id();
+
+    runtime
+        .block_on(node.spawn(async move {
+            // Latency::NONE advances virtual time by zero.
+            let t0 = madsim::time::Instant::now();
+            host_fs::blocking_async(|| {
+                host_fs::create_dir("/fast").unwrap();
+                host_fs::create_dir("/slow").unwrap();
+            })
+            .await;
+            assert_eq!(t0.elapsed(), Duration::ZERO);
+
+            // Fixed latency profile advances virtual clock by exact sum of op categories.
+            host_fs::faults::set_latency(Latency {
+                pre_us: (100, 100),
+                pre_yield: false,
+                read_us: (500, 500),
+                write_us: (1000, 1000),
+                sync_us: (2000, 2000),
+                meta_us: (50, 50),
+            });
+            let t1 = madsim::time::Instant::now();
+            host_fs::blocking_async(|| {
+                let f = host_fs::File::create("/fast/a").unwrap(); // 1 meta (50 us)
+                f.write_all_at(b"hello", 0).unwrap(); // 1 write (1000 us)
+                f.sync_all().unwrap(); // 1 sync (2000 us)
+            })
+            .await;
+            let create_elapsed = t1.elapsed();
+            // MadSim's timer wheel can add up to ~1 ms of scheduling granularity per sleep.
+            let expected_min = Duration::from_micros(100 + 50 + 1000 + 2000);
+            assert!(
+                create_elapsed >= expected_min
+                    && create_elapsed < expected_min + Duration::from_millis(3),
+                "expected ~{expected_min:?}, got {create_elapsed:?}"
+            );
+
+            // Slow-disk injection adds extra latency only to scopes touching `/slow`.
+            host_fs::faults::slow_disk(node_id, Path::new("/slow"), Duration::from_millis(50));
+
+            let t_fast = madsim::time::Instant::now();
+            host_fs::blocking_async(|| host_fs::read("/fast/a").unwrap()).await;
+            let fast_elapsed = t_fast.elapsed();
+            assert!(
+                fast_elapsed >= Duration::from_micros(100 + 500)
+                    && fast_elapsed < Duration::from_millis(5),
+                "fast disk read should stay near baseline latency, got {fast_elapsed:?}"
+            );
+
+            let t_slow = madsim::time::Instant::now();
+            host_fs::blocking_async(|| host_fs::File::create("/slow/b").unwrap()).await;
+            let slow_elapsed = t_slow.elapsed();
+            let slow_min = Duration::from_micros(100 + 50) + Duration::from_millis(50);
+            assert!(
+                slow_elapsed >= slow_min && slow_elapsed < slow_min + Duration::from_millis(5),
+                "slow disk create should include 50ms extra latency, got {slow_elapsed:?}"
+            );
+
+            // Healing restores `/slow` to baseline latency.
+            host_fs::faults::heal_slow_disk(node_id, Path::new("/slow"));
+            let t_healed = madsim::time::Instant::now();
+            host_fs::blocking_async(|| host_fs::exists("/slow/b").unwrap()).await;
+            let healed_elapsed = t_healed.elapsed();
+            assert!(
+                healed_elapsed >= Duration::from_micros(100 + 50)
+                    && healed_elapsed < Duration::from_millis(5),
+                "healed disk stat should return to baseline latency, got {healed_elapsed:?}"
+            );
+        }))
+        .unwrap();
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+}
+
+/// Stage 1: `faults::stall_disk` hangs async disk scopes touching the stalled mount while healthy
+/// mounts on the same host continue serving; `unstall_disk` wakes every stalled scope cleanly.
+#[test]
+fn stall_disk_blocks_only_stalled_mount_until_unstalled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(7, Default::default());
+    let node =
+        runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let node_id = node.id();
+
+    runtime
+        .block_on(node.spawn(async move {
+            host_fs::blocking_async(|| {
+                host_fs::create_dir("/shard0").unwrap();
+                host_fs::create_dir("/shard1").unwrap();
+            })
+            .await;
+
+            host_fs::faults::stall_disk(node_id, Path::new("/shard1"));
+
+            let shard1_done = Arc::new(AtomicBool::new(false));
+            let shard1_done_bg = Arc::clone(&shard1_done);
+            let stalled_task = madsim::task::spawn(async move {
+                host_fs::blocking_async(|| host_fs::write("/shard1/part", b"stalled").unwrap())
+                    .await;
+                shard1_done_bg.store(true, Ordering::SeqCst);
+            });
+
+            // Healthy mount `/shard0` completes immediately despite `/shard1` being stalled.
+            let t0 = madsim::time::Instant::now();
+            host_fs::blocking_async(|| host_fs::write("/shard0/part", b"healthy").unwrap()).await;
+            assert_eq!(t0.elapsed(), Duration::ZERO);
+
+            // Even after 500 ms of virtual time, `/shard1` remains stalled.
+            madsim::time::sleep(Duration::from_millis(500)).await;
+            assert!(!shard1_done.load(Ordering::SeqCst), "stalled shard finished prematurely");
+
+            // Unstalling wakes the task immediately.
+            host_fs::faults::unstall_disk(node_id, Path::new("/shard1"));
+            stalled_task.await.unwrap();
+            assert!(shard1_done.load(Ordering::SeqCst));
+        }))
+        .unwrap();
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+}
+
+/// Stage 1: concurrent `blocking_async` tasks under `Latency::NVME` replay bit-for-bit identically
+/// across repeated runs of the same MadSim seed (same virtual timestamps and final disk bytes).
+#[test]
+fn blocking_async_nvme_latency_is_deterministic() {
+    fn run_once(seed: u64) -> (Vec<Duration>, Vec<u8>) {
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
+        let node =
+            runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+        let out = runtime
+            .block_on(node.spawn(async move {
+                host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+                host_fs::blocking_async(|| host_fs::create_dir("/work").unwrap()).await;
+                let start = madsim::time::Instant::now();
+                let mut handles = Vec::new();
+                for i in 0u8..4 {
+                    handles.push(madsim::task::spawn(async move {
+                        let path = format!("/work/f{i}");
+                        host_fs::blocking_async(|| {
+                            let f = host_fs::File::create(&path).unwrap();
+                            f.write_all_at(&[i; 64], 0).unwrap();
+                            f.sync_all().unwrap();
+                        })
+                        .await;
+                        let bytes = host_fs::blocking_async(|| host_fs::read(&path).unwrap()).await;
+                        (start.elapsed(), bytes)
+                    }));
+                }
+                let mut times = Vec::new();
+                let mut all_bytes = Vec::new();
+                for h in handles {
+                    let (t, b) = h.await.unwrap();
+                    times.push(t);
+                    all_bytes.extend_from_slice(&b);
+                }
+                (times, all_bytes)
+            }))
+            .unwrap();
+        drop(runtime);
+        host_fs::clear_thread_state();
+        out
+    }
+
+    let first = run_once(77);
+    let second = run_once(77);
+    assert_eq!(first, second, "same seed under NVMe latency must replay identically");
+    assert!(first.0.iter().all(|t| *t > Duration::ZERO));
 }
