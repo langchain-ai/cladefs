@@ -77,6 +77,9 @@ pub struct Vm {
     /// Boot directly from `/dev/vext0` (`F_DISK` XFS with `-o dax=always`) with zero virtio-blk
     /// drives.
     xfs_dax_root: bool,
+    /// Optional cgroup v2 `memory.max` cap (bytes, with swap disabled) for the Firecracker process
+    /// on Linux.
+    cgroup_memory_max: Option<u64>,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -148,6 +151,7 @@ impl Vm {
             memory_backend: None,
             initrd_root: false,
             xfs_dax_root: false,
+            cgroup_memory_max: None,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_backend(Path::new(&cladefsd));
@@ -166,6 +170,12 @@ impl Vm {
     /// `cladefsd`, served as Firecracker's `Mappings` memory backend (board 14631).
     pub fn memory_backend_ephemeral(&mut self, cladefsd: &Path) {
         self.memory_backend = Some((cladefsd.to_owned(), true));
+    }
+
+    /// Caps this VM's Firecracker cgroup to `bytes` of RAM (with swap disabled) on Linux.
+    pub fn cgroup_memory_max(&mut self, bytes: u64) -> &mut Self {
+        self.cgroup_memory_max = Some(bytes);
+        self
     }
 
     /// cladefs: its memory cell made and served, as VM `name`'s memory backend, if its memory is
@@ -499,6 +509,7 @@ impl Vm {
     pub fn enter(mut self, root: &Path, test_case: &str) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
+        let memory_max = self.cgroup_memory_max;
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
@@ -509,7 +520,8 @@ impl Vm {
         let mut args = vec!["--no-api".into(), "--config-file".into(), config_path.into()];
         args.extend(log_args(&dir.join("firecracker.log")));
         let console_path = dir.join("console.txt");
-        let (mut child, jail_devices) = spawn(&args, &console_path, &cpus, &written_by(&config))?;
+        let (mut child, jail_devices) =
+            spawn(&args, &console_path, &cpus, &written_by(&config), memory_max)?;
         let code = match kill_on {
             Some(line) => {
                 kill_on_line(&mut child, &console_path, &line, kill_instead)?.map_or(0, exit_code)
@@ -557,12 +569,20 @@ impl Vm {
     ) -> anyhow::Result<Firecracker> {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
+        let memory_max = self.cgroup_memory_max;
         let loops = std::mem::take(&mut self.loops);
         let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
         let config_path = dir.join(format!("{name}.json"));
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
-        let mut firecracker = Firecracker::spawn(&dir, name, api, Some(&config_path), &cpus)?;
+        let mut firecracker = Firecracker::spawn_with_memory_max(
+            &dir,
+            name,
+            api,
+            Some(&config_path),
+            &cpus,
+            memory_max,
+        )?;
         firecracker.loops = loops;
         firecracker.memory = memory;
         Ok(firecracker)
@@ -889,6 +909,19 @@ impl Firecracker {
         config: Option<&Path>,
         cpus: &[usize],
     ) -> anyhow::Result<Self> {
+        Self::spawn_with_memory_max(dir, name, api, config, cpus, None)
+    }
+
+    /// Like [`Firecracker::spawn`], optionally capping the Firecracker cgroup to `memory_max`
+    /// bytes of RAM (with swap disabled) on Linux.
+    pub fn spawn_with_memory_max(
+        dir: &Path,
+        name: &str,
+        api: &Path,
+        config: Option<&Path>,
+        cpus: &[usize],
+        memory_max: Option<u64>,
+    ) -> anyhow::Result<Self> {
         let api_guard = ApiSocketGuard::acquire(api)?;
         clean_stale_api_socket(api)?;
         let mut args: Vec<std::ffi::OsString> = vec!["--api-sock".into(), api.into()];
@@ -901,7 +934,7 @@ impl Firecracker {
         }
         args.extend(log_args(&dir.join(format!("{name}.log"))));
         let console = Self::console_path(dir, name);
-        let (child, jail_devices) = spawn(&args, &console, cpus, &written)?;
+        let (child, jail_devices) = spawn(&args, &console, cpus, &written, memory_max)?;
         let mut this = Self {
             child,
             api: api.to_owned(),
@@ -1349,6 +1382,7 @@ fn spawn(
     console: &Path,
     cpus: &[usize],
     written: &[PathBuf],
+    memory_max: Option<u64>,
 ) -> anyhow::Result<(std::process::Child, JailDevices)> {
     let firecracker =
         std::env::var_os("CLADEFS_FIRECRACKER").context("CLADEFS_FIRECRACKER not set")?;
@@ -1377,7 +1411,15 @@ fn spawn(
     // cladefs: in a cgroup of its own, as a production host runs each VM process, whose memory the
     // extent daemon's governor reclaims; never the daemon's (board 14529, board 14533).
     #[cfg(target_os = "linux")]
-    crate::cgroups::Cgroup::new("vm", None)?.enter_on_exec(&mut command);
+    {
+        let cg = crate::cgroups::Cgroup::new("vm", memory_max)?;
+        if memory_max.is_some() {
+            cg.disable_swap()?;
+        }
+        cg.enter_on_exec(&mut command);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = memory_max;
     let child = command
         .spawn()
         .with_context(|| format!("executing {}", PathBuf::from(&firecracker).display()))?;

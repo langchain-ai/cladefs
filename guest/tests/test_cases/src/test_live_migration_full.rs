@@ -27,7 +27,9 @@
 //!
 //! 2. **`live-migration-oversized-ram`**:
 //!    - Cold-boots a VM with `initrd_path`, ephemeral `ServeMemory` (`Mappings`), `T2A` on x86_64,
-//!      and virtual `mem_size_mib` exceeding the host's physical RAM (e.g. >27 GiB on `ubu1`),
+//!      and virtual `mem_size_mib` (`12..=32 GiB`) strictly exceeding both the host's physical RAM
+//!      on `<=28 GiB` hosts (`ubu2`, GitHub runners, `ubu1`) and the combined per-side cgroup RAM
+//!      cap (`4 GiB` VMM with swap disabled + `3 GiB` daemon = `7 GiB`) on larger hosts,
 //!      live-promotes memory, migrates via `PUT /snapshot/create(Full, for_migration: true)` ->
 //!      `ForkCell(v, ephemeral=true)` -> `ServeMemory` -> `PUT /snapshot/load`, and verifies all
 //!      resident guest memory survives intact.
@@ -352,22 +354,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             && std::fs::read_to_string("/proc/cpuinfo")
                 .map(|s| s.contains("AuthenticAMD"))
                 .unwrap_or(false)
-    }
-
-    fn host_ram_mib() -> anyhow::Result<u64> {
-        let meminfo = std::fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                let kb: u64 = rest
-                    .split_whitespace()
-                    .next()
-                    .context("missing MemTotal value")?
-                    .parse()
-                    .context("parsing MemTotal")?;
-                return Ok(kb / 1024);
-            }
-        }
-        anyhow::bail!("MemTotal not found in /proc/meminfo")
     }
 
     impl TestLiveMigrationEphemeralMultiHop {
@@ -783,16 +769,26 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
     }
 
-    /// Maximum virtual guest RAM chosen by `live-migration-oversized-ram` (32 GiB): strictly
-    /// exceeds physical host RAM on 8–27 GiB hosts/runners (`ubu2`, GitHub `ubuntu-24.04`, `ubu1`)
-    /// and exceeds the 3 GiB simulated host daemon cgroup by >10x on 256 GiB hosts
-    /// (`vultr-ams-b0c0`), without faulting >4 GiB of Linux `vmemmap` (`struct page` array) into
-    /// the 3 GiB daemon cgroup and exceeding the 120 s persist deadline (board 16725).
+    /// Simulated host RAM limit for each `cladefsd` daemon in `live-migration-oversized-ram`.
+    const OVERSIZED_DAEMON_HOST_MEMORY: u64 = 3 << 30;
+    /// Cgroup RAM cap (with swap disabled) for each Firecracker VMM process in
+    /// `live-migration-oversized-ram`, so even on hosts with >=32 GiB physical RAM the combined
+    /// destination VMM (`4 GiB`) + daemon (`3 GiB`) budget (`7 GiB`) is strictly smaller than the
+    /// `12..=32 GiB` guest virtual RAM (review 880 #5127).
+    const OVERSIZED_VMM_CGROUP_MAX: u64 = 4 << 30;
+    /// Minimum virtual guest RAM (`12 GiB`), strictly exceeding `OVERSIZED_DAEMON_HOST_MEMORY +
+    /// OVERSIZED_VMM_CGROUP_MAX` (`7 GiB`) even on tiny hosts.
+    const MIN_OVERSIZED_MIB: u64 = 12 * 1024;
+    /// Maximum virtual guest RAM (`32 GiB`): strictly exceeds physical host RAM on 8–28 GiB
+    /// hosts/runners (`ubu2`, GitHub `ubuntu-24.04`, `ubu1`) while avoiding >4 GiB of Linux
+    /// `vmemmap` (`struct page` array) faulting into the 3 GiB daemon cgroup on 256 GiB hosts
+    /// (`vultr-ams-b0c0`) and exceeding the 120 s persist deadline (board 16725).
     const MAX_OVERSIZED_MIB: u64 = 32 * 1024;
 
     fn oversized_ram_mib(physical_mib: u64) -> anyhow::Result<u32> {
         let rounded = ((physical_mib + 4096).div_ceil(1024)) * 1024;
-        u32::try_from(rounded.min(MAX_OVERSIZED_MIB)).context("oversized_mib overflow")
+        u32::try_from(rounded.clamp(MIN_OVERSIZED_MIB, MAX_OVERSIZED_MIB))
+            .context("oversized_mib overflow")
     }
 
     impl TestLiveMigrationOversizedRam {
@@ -800,10 +796,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;
 
-            let physical_mib = host_ram_mib()?;
+            let physical_mib = crate::common::host_memory()? / MIB;
             let oversized_mib = oversized_ram_mib(physical_mib)?;
             eprintln!(
-                "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB"
+                "live-migration-oversized-ram: host physical={physical_mib} MiB, guest virtual={oversized_mib} MiB, vmm_cgroup={} MiB, daemon_host={} MiB",
+                OVERSIZED_VMM_CGROUP_MAX / MIB,
+                OVERSIZED_DAEMON_HOST_MEMORY / MIB,
             );
 
             let bucket_dir = dir.join("shared-bucket");
@@ -831,7 +829,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         ("CLADEFSD_ROOTS", cells_root.as_os_str()),
                         ("CLADEFSD_EPHEMERAL", eph_dir.as_os_str()),
                     ],
-                    3 << 30,
+                    OVERSIZED_DAEMON_HOST_MEMORY,
                 )?;
                 let ctrl = control(&sock)?;
                 daemons.push(daemon);
@@ -844,6 +842,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let listen_src = listen(&uds_src, OVERSIZED_PORT)?;
             let mut vm_src = Vm::new(2, oversized_mib)?;
             vm_src.memory_backend_ephemeral(&socks[0]);
+            vm_src.cgroup_memory_max(OVERSIZED_VMM_CGROUP_MAX);
             vm_src.guest_kernel()?;
             vm_src.initrd_root();
             if host_is_amd() {
@@ -881,8 +880,14 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let listen_dst = listen(&uds_dst, OVERSIZED_PORT)?;
             let mem_sock_dst = memory_socket("lmovr-dst");
             let mem_dst = serve_ephemeral_forked_memory(&socks[1], v1, &mem_sock_dst)?;
-            let mut fc_dst =
-                Firecracker::spawn(dir, "dst", &Vm::api_socket("lmovr-dst"), None, &[])?;
+            let mut fc_dst = Firecracker::spawn_with_memory_max(
+                dir,
+                "dst",
+                &Vm::api_socket("lmovr-dst"),
+                None,
+                &[],
+                Some(OVERSIZED_VMM_CGROUP_MAX),
+            )?;
             fc_dst.memory = Some(mem_dst);
             fc_dst.request(
                 "PUT",
@@ -949,6 +954,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
         #[test]
         fn oversized_ram_mib_exceeds_small_hosts_and_caps_huge_hosts() {
+            let combined_cgroup_mib =
+                (OVERSIZED_DAEMON_HOST_MEMORY + OVERSIZED_VMM_CGROUP_MAX) / MIB;
+            // Tiny host -> floored at 12 GiB (still strictly above combined 7 GiB cgroup cap).
+            assert_eq!(oversized_ram_mib(4 * 1024).unwrap(), 12 * 1024);
             // 8 GiB host (e.g. ubu2) -> 12 GiB.
             assert_eq!(oversized_ram_mib(8 * 1024).unwrap(), 12 * 1024);
             // 16 GiB runner -> 20 GiB.
@@ -956,8 +965,10 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             // 27 GiB host -> 31 GiB; 28 GiB host -> 32 GiB.
             assert_eq!(oversized_ram_mib(27 * 1024).unwrap(), 31 * 1024);
             assert_eq!(oversized_ram_mib(28 * 1024).unwrap(), 32 * 1024);
-            // 253 GiB host (e.g. vultr-ams-b0c0) -> capped at 32 GiB.
-            assert_eq!(oversized_ram_mib(253_224).unwrap(), 32 * 1024);
+            // 253 GiB host (e.g. vultr-ams-b0c0) -> capped at 32 GiB (> 7 GiB combined cgroup).
+            let huge = u64::from(oversized_ram_mib(253_224).unwrap());
+            assert_eq!(huge, 32 * 1024);
+            assert!(huge > combined_cgroup_mib);
         }
     }
 }

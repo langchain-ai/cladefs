@@ -227,37 +227,78 @@ pub(super) async fn boot_embedded(
     #[cfg(madsim)]
     anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
 
+    // Prepare the control tenants directory before publishing the VM socket so directory errors
+    // fail before any listener is exposed (review 880 #5126).
+    let control_spec = match &config.daemon.control_socket {
+        Some(control) => {
+            let tenants = match &config.daemon.tenants_dir {
+                Some(dir) => dir.clone(),
+                None => control.with_file_name("tenants"),
+            };
+            local_cell::upload::blocking(|| host_fs::create_dir_all_durably(&tenants))
+                .with_context(|| format!("making {}", tenants.display()))?;
+            Some((control.clone(), tenants))
+        }
+        None => None,
+    };
+
     // Publish the VM socket BEFORE binding the control socket so any caller polling the control
     // socket for daemon readiness (or chowning the VM socket for a jail) is guaranteed the VM
     // socket is already bound and listening (board 16725).
     // cladefs: under madsim, which has no Unix sockets, its guests connect in memory.
     #[cfg(madsim)]
     let socket: Option<std::path::PathBuf> = socket.and(None);
-    match socket {
-        #[cfg(not(madsim))]
-        Some(socket) => daemon.serve_vm_socket(&socket)?,
-        _ => {
-            daemon.serving.send_replace(true);
+    #[cfg(not(madsim))]
+    let published_vm_socket = match &socket {
+        Some(socket) => {
+            daemon.serve_vm_socket(socket)?;
+            Some(socket.clone())
         }
+        None => None,
+    };
+
+    // Finish control, peer, and event startup. On any error after the VM socket (or control
+    // socket) is published, drain the daemon, clear `serving`, and unlink any newly published
+    // sockets so a failed embedded boot never leaves a live listener behind (review 880 #5126).
+    let mut published_control_socket: Option<std::path::PathBuf> = None;
+    let publish_rest = (|| -> anyhow::Result<()> {
+        if let Some((control, tenants)) = control_spec {
+            serve_control(daemon, control.as_os_str(), tenants)?;
+            published_control_socket = Some(control);
+        }
+
+        // Start accepting peer RPCs and polling cluster events only after VM, control, and HTTP
+        // listeners are ready.
+        if let Some(peers) = prepared_peers {
+            peers.serve().map_err(anyhow::Error::msg)?;
+        }
+
+        crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
+        Ok(())
+    })();
+
+    if let Err(err) = publish_rest {
+        let _ = daemon.drain(Duration::from_secs(5)).await;
+        daemon.serving.send_replace(false);
+        #[cfg(not(madsim))]
+        {
+            if let Some(vm_socket) = published_vm_socket {
+                let _ = std::fs::remove_file(&vm_socket);
+            }
+            if let Some(control_socket) = published_control_socket {
+                let _ = std::fs::remove_file(&control_socket);
+            }
+        }
+        #[cfg(madsim)]
+        let _ = published_control_socket;
+        return Err(err);
     }
 
-    if let Some(control) = &config.daemon.control_socket {
-        let tenants = match &config.daemon.tenants_dir {
-            Some(dir) => dir.clone(),
-            None => control.with_file_name("tenants"),
-        };
-        local_cell::upload::blocking(|| host_fs::create_dir_all_durably(&tenants))
-            .with_context(|| format!("making {}", tenants.display()))?;
-        serve_control(daemon, control.as_os_str(), tenants)?;
+    // For socketless / madsim daemons, mark `serving` only after all fallible startup steps
+    // succeed (review 880 #5126).
+    if socket.is_none() {
+        daemon.serving.send_replace(true);
     }
-
-    // Start accepting peer RPCs and polling cluster events only after VM, control, and HTTP
-    // listeners are ready.
-    if let Some(peers) = prepared_peers {
-        peers.serve().map_err(anyhow::Error::msg)?;
-    }
-
-    crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
     Ok(())
 }
 
@@ -1630,5 +1671,58 @@ mod tests {
             "control socket must exist as a Unix socket once boot_embedded returns"
         );
         ok.block_on(ok.drain(Duration::from_secs(5))).unwrap();
+        drop(ok);
+
+        // 3. Review 880 #5126: if control socket bind fails AFTER publishing the VM socket,
+        // boot_embedded must drain/stop the VM listener, clear `serving()`, and unlink the VM
+        // socket so no failed embedded daemon keeps accepting VM connections.
+        let blocked_control = dir.path().join("blocked.control");
+        std::fs::write(&blocked_control, b"not a socket").unwrap();
+        let rolled_back_vm = dir.path().join("rolled-back.sock");
+        let disk_dir_ctrl_fail = dir.path().join("disk-ctrl-fail");
+        std::fs::create_dir_all(&disk_dir_ctrl_fail).unwrap();
+        let mut cfg_ctrl_fail = make_config(rolled_back_vm.clone(), disk_dir_ctrl_fail);
+        cfg_ctrl_fail.daemon.control_socket = Some(blocked_control.clone());
+        let ctrl_failing = Daemon::new();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&ctrl_failing.host, url, bucket);
+        ctrl_failing
+            .block_on(boot_embedded(&ctrl_failing, cfg_ctrl_fail))
+            .expect_err("occupied control socket path must fail boot");
+        assert!(
+            !ctrl_failing.serving(),
+            "daemon.serving() must be false after control bind rollback"
+        );
+        assert!(
+            !rolled_back_vm.exists(),
+            "published VM socket must be unlinked after control bind rollback"
+        );
+        assert!(
+            std::os::unix::net::UnixStream::connect(&rolled_back_vm).is_err(),
+            "VM socket must refuse connections after control bind rollback"
+        );
+        drop(ctrl_failing);
+
+        // 4. Review 880 #5126: socketless boot with occupied control path must also leave
+        // `serving()` false.
+        let disk_dir_socketless_fail = dir.path().join("disk-socketless-fail");
+        std::fs::create_dir_all(&disk_dir_socketless_fail).unwrap();
+        let mut cfg_socketless = make_config(rolled_back_vm, disk_dir_socketless_fail);
+        cfg_socketless.daemon.vm_socket = None;
+        cfg_socketless.daemon.control_socket = Some(blocked_control);
+        let socketless = Daemon::new();
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted(),
+        );
+        cladefs_core::host_cell::use_bucket_on(&socketless.host, url, bucket);
+        socketless
+            .block_on(boot_embedded(&socketless, cfg_socketless))
+            .expect_err("socketless boot with occupied control socket must fail");
+        assert!(
+            !socketless.serving(),
+            "socketless daemon.serving() must stay false when control bind fails"
+        );
     }
 }

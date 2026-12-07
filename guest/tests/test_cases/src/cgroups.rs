@@ -59,6 +59,17 @@ impl Cgroup {
         &self.path
     }
 
+    /// Prevents processes in this cgroup from spilling past `memory.max` into swap by setting
+    /// `memory.swap.max` to `0` when the cgroup v2 swap controller is enabled.
+    pub fn disable_swap(&self) -> anyhow::Result<()> {
+        let swap_max = self.path.join("memory.swap.max");
+        match std::fs::write(&swap_max, "0") {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("writing {}", swap_max.display())),
+        }
+    }
+
     /// Has the process `command` starts go into it before it execs, so that all it is, and all it
     /// starts, are counted in it from the first.
     pub fn enter_on_exec(&self, command: &mut std::process::Command) {

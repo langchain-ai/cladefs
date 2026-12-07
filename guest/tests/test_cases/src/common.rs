@@ -710,7 +710,14 @@ fn spawn(
         // Wait for BOTH the VM socket and control socket before handing the VM socket to the
         // jail user (board 16725): even against older prebuilt daemons that bind the control
         // socket before the VM socket, polling control alone races ENOENT on `chown(socket)`.
-        match (is_unix_socket(socket), control(socket)) {
+        let vm_ready = match vm_socket_ready(socket) {
+            Ok(ready) => ready,
+            Err(err) => {
+                stop_on_err(&mut daemon);
+                return Err(anyhow::anyhow!("the daemon {name}: {err:#}"));
+            }
+        };
+        match (vm_ready, control(socket)) {
             (true, Ok(_)) => {
                 if let Err(err) = give_to_the_jail(socket) {
                     stop_on_err(&mut daemon);
@@ -736,9 +743,15 @@ fn spawn(
 }
 
 /// Whether `path` currently exists as a Unix domain socket (without following symlinks).
-fn is_unix_socket(path: &Path) -> bool {
+/// Returns `Ok(false)` while `path` is missing or not a socket; propagates other filesystem
+/// inspection errors (such as `EACCES`, `ENOTDIR`, or `EIO`) immediately (review 880 #5128).
+fn vm_socket_ready(path: &Path) -> anyhow::Result<bool> {
     use std::os::unix::fs::FileTypeExt as _;
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.file_type().is_socket()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("inspecting VM socket {}", path.display())),
+    }
 }
 
 /// cladefs: the part cache a test's daemon `name` is given, in `dir`, the test's directory, as
@@ -1214,18 +1227,22 @@ mod tests {
     }
 
     #[test]
-    fn is_unix_socket_distinguishes_sockets_files_and_missing_paths() {
+    fn vm_socket_ready_distinguishes_sockets_files_missing_and_errors() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.sock");
-        assert!(!is_unix_socket(&missing));
+        assert!(!vm_socket_ready(&missing).unwrap());
 
         let regular = dir.path().join("regular.sock");
         fs::write(&regular, b"not a socket").unwrap();
-        assert!(!is_unix_socket(&regular));
+        assert!(!vm_socket_ready(&regular).unwrap());
+
+        let not_a_dir = regular.join("child.sock");
+        let err = vm_socket_ready(&not_a_dir).expect_err("ENOTDIR must propagate");
+        assert!(format!("{err:#}").contains("inspecting VM socket"), "unexpected error: {err:#}");
 
         let sock = dir.path().join("live.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert!(is_unix_socket(&sock));
+        assert!(vm_socket_ready(&sock).unwrap());
     }
 }
 
