@@ -276,6 +276,14 @@ const MAX_RECLAIM_SPAN_BYTES_PER_BATCH: u64 = 16 << 20;
 #[cfg(target_os = "linux")]
 const MAX_RECLAIM_SCAN_BYTES_PER_TURN: u64 = 64 << 20;
 
+/// Maximum grace window to defer a `ReclaimState::Draining` batch while a single `Ordered` flush
+/// on the same disk is actively holding `BlockDevice`'s lock (`s.in_flight == Some(disk_id)`).
+/// Avoids pausing guest `fsync()` behind a transient slow flush while guaranteeing continuous
+/// `Ordered` writeback can never starve clean-page reclaim under memory pressure (review 849
+/// #4970, review 851 #4990).
+#[cfg(target_os = "linux")]
+const MAX_RECLAIM_FLUSH_DEFER: Duration = Duration::from_millis(250);
+
 /// Maximum coldest candidate nodes retained in memory per incremental `ReclaimScan` pass: covers
 /// >5.5 GiB of real 680 KiB `BlockDevice` nodes (exceeding `MAX_RECLAIM_BATCHES_PER_PASS *
 /// MAX_RECLAIM_SPAN_BYTES_PER_BATCH = 4 GiB`) while keeping final candidate sorting O(1)-bounded
@@ -1119,6 +1127,10 @@ struct ReclaimPass {
     remaining: u64,
     target: u64,
     truncated: bool,
+    /// When this draining pass first deferred waiting for an active in-flight flush on the same
+    /// disk (`s.in_flight == Some(disk_id)`), bounded by [`MAX_RECLAIM_FLUSH_DEFER`] so continuous
+    /// writeback can never starve reclaim (review 851 #4990).
+    flush_defer_since: Option<Instant>,
     batches_done: usize,
     reclaimed_nodes: u64,
     reclaimed_pages: u64,
@@ -1129,6 +1141,10 @@ struct ReclaimPass {
 
 #[cfg(target_os = "linux")]
 impl ReclaimPass {
+    fn flush_defer_expired(&self) -> bool {
+        self.flush_defer_since.is_some_and(|t| t.elapsed() >= MAX_RECLAIM_FLUSH_DEFER)
+    }
+
     /// Removes unvisited candidates overlapping `node_range` (on `discard_disk`) without resetting
     /// `cursor` (review 849 #4975).
     fn prune_nodes(&mut self, node_range: Range<u64>) {
@@ -3889,6 +3905,33 @@ impl Vm {
         worker.has_pending(disk_id)
     }
 
+    /// Returns true if disk region `index` currently has an active in-flight async flush running
+    /// on `DiskFlushPool` (`s.in_flight == Some(disk_id)`).
+    #[cfg(target_os = "linux")]
+    fn has_inflight_disk_flush(&self, index: usize) -> bool {
+        let Some(worker) = self.committer.as_ref() else {
+            return false;
+        };
+        let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
+            return false;
+        };
+        worker.has_in_flight(disk_id)
+    }
+
+    /// Returns sorted, disjoint byte ranges covered by any in-flight or queued async commits for
+    /// disk region `index` so reclaim can skip only conflicting ranges without blocking on
+    /// continuous writeback elsewhere on the disk (review 851 #4990).
+    #[cfg(target_os = "linux")]
+    fn pending_disk_commit_ranges(&self, index: usize) -> Vec<Range<u64>> {
+        let Some(worker) = self.committer.as_ref() else {
+            return Vec::new();
+        };
+        let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
+            return Vec::new();
+        };
+        worker.pending_ranges(disk_id)
+    }
+
     /// Drains all queued and in-flight async commits for disk region `index` (while serving
     /// `userfaultfd` faults) and harvests their stats and error state.
     #[cfg(target_os = "linux")]
@@ -4027,25 +4070,32 @@ impl Vm {
         pressured
     }
 
-    /// Waits for a capacity-bounded [`DiskReclaimPermit`] (used only by synchronous eager
-    /// `private_budget_pages == 0` reclaim) while continuing to serve UFFD faults so eager jobs
-    /// never oversubscribe [`DiskReclaimPool`] or steal workers reserved by background passes
-    /// (review 849 #4976).
+    /// Waits fairly for a capacity-bounded [`DiskReclaimPermit`] (used only by synchronous eager
+    /// `private_budget_pages == 0` reclaim) via a cancellable FIFO waiter woken through `Bell`
+    /// alongside UFFD faults, so neither background VMs nor fault stalls can starve an eager
+    /// `fsync()` or leak a permit on error (review 849 #4976, review 851 #4991).
     #[cfg(target_os = "linux")]
     fn wait_for_reclaim_permit(
         &mut self,
         pool: &Arc<DiskReclaimPool>,
     ) -> Result<DiskReclaimPermit, String> {
+        let bell = self.reclaim_worker.ensure_bell()?;
+        bell.answer();
+        let mut waiter = match pool.acquire_or_register_waiter(bell.clone()) {
+            Ok(permit) => return Ok(permit),
+            Err(waiter) => waiter,
+        };
         loop {
-            if let Some(permit) = pool.try_acquire_permit() {
+            if let Some(permit) = waiter.try_take() {
                 return Ok(permit);
             }
             while let Some(fault) = self.pending_faults.pop_front() {
                 self.fault_sync(fault)?;
             }
-            match self.uffd().next(10, None) {
+            match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
-                Ok(Next::Also | Next::Nothing) => {}
+                Ok(Next::Also) => bell.answer(),
+                Ok(Next::Nothing) => {}
                 Err(err) => return Err(format!("its faults: {err}")),
             }
         }
@@ -4346,8 +4396,11 @@ impl Vm {
             {
                 let ready = match &d.reclaim_state {
                     Some(ReclaimState::Scanning(_)) => true,
-                    Some(ReclaimState::Draining(_)) => {
-                        !has_cold_faults && !self.has_pending_disk_commits(idx)
+                    Some(ReclaimState::Draining(pass)) => {
+                        !has_cold_faults
+                            && (!self.has_inflight_disk_flush(idx)
+                                || pass.flush_defer_since.is_none()
+                                || pass.flush_defer_expired())
                     }
                     None => false,
                 };
@@ -4525,6 +4578,7 @@ impl Vm {
                     remaining: scan.total_private_pages,
                     target,
                     truncated: scan.truncated,
+                    flush_defer_since: None,
                     batches_done: 0,
                     reclaimed_nodes: 0,
                     reclaimed_pages: 0,
@@ -4534,15 +4588,26 @@ impl Vm {
             return Ok(true);
         }
 
-        // Defer draining while cold UFFD faults (anywhere on the VM) or queued/in-flight
-        // `Ordered` commits on disk `index` are outstanding so we never hold a `DiskReclaimPool`
-        // permit or pause disk `index`'s commit queue waiting behind unrelated I/O (review 849
-        // #4970).
-        if !self.inflight_faults.is_empty()
-            || !self.deferred_cold_faults.is_empty()
-            || self.has_pending_disk_commits(index)
-        {
+        // Defer draining while cold UFFD faults (anywhere on the VM) are outstanding so we never
+        // hold a `DiskReclaimPool` permit or pause disk `index`'s commit queue waiting on an
+        // unrelated disk's storage read (review 849 #4970).
+        if !self.inflight_faults.is_empty() || !self.deferred_cold_faults.is_empty() {
             return Ok(false);
+        }
+
+        // Briefly defer while an active flush on disk `index` holds `BlockDevice`'s lock (up to
+        // `MAX_RECLAIM_FLUSH_DEFER`), avoiding stalls behind a transient slow flush without letting
+        // continuous writeback starve clean-page reclaim (review 849 #4970, review 851 #4990).
+        if self.has_inflight_disk_flush(index) {
+            if let Some(disk) = self.regions[index].disk_mut()
+                && let Some(ReclaimState::Draining(pass)) = disk.reclaim_state.as_mut()
+                && !pass.flush_defer_expired()
+            {
+                if pass.flush_defer_since.is_none() {
+                    pass.flush_defer_since = Some(Instant::now());
+                }
+                return Ok(false);
+            }
         }
 
         // Acquire a `DiskReclaimPool` worker permit BEFORE pausing disk `index`'s commit queue or
@@ -4562,17 +4627,17 @@ impl Vm {
         // concurrently (board 15781, review 842 #4936).
         self.pause_commit_queue(index)?;
         let batch_outcome: Result<bool, String> = (|| {
-            // Re-check after the pause barrier before arming UFFD-WP: if a cold fault or new
-            // async commit raced in while `pause_commit_queue` fenced, release the queue and
-            // permit immediately instead of blocking on unbounded I/O (review 849 #4970).
-            if !self.inflight_faults.is_empty()
-                || !self.deferred_cold_faults.is_empty()
-                || self.has_pending_disk_commits(index)
-            {
+            // Re-check cold faults after the pause barrier before arming UFFD-WP (review 849
+            // #4970).
+            if !self.inflight_faults.is_empty() || !self.deferred_cold_faults.is_empty() {
                 return Ok(false);
             }
             bucket_cell::buggify::maybe_yield_sync("mem::reclaim_disk_private");
             self.harvest_disk_outcomes(index)?;
+            // Snapshot exact byte ranges of any in-flight or queued commits for disk `index` AFTER
+            // pausing its commit queue (so no new commit can enter while paused), and skip only
+            // overlapping candidates instead of draining the whole flush queue (review 851 #4990).
+            let pending_ranges = self.pending_disk_commit_ranges(index);
             let Some(mut pass) =
                 self.regions[index].disk_mut().and_then(|d| match d.reclaim_state.take() {
                     Some(ReclaimState::Draining(pass)) => Some(pass),
@@ -4584,6 +4649,7 @@ impl Vm {
             else {
                 return Ok(false);
             };
+            pass.flush_defer_since = None;
             let t_batch = Instant::now();
             #[cfg(test)]
             let max_nodes = self.reclaim_batch_nodes.unwrap_or(MAX_RECLAIM_NODES_PER_BATCH).max(1);
@@ -4595,6 +4661,8 @@ impl Vm {
             #[cfg(not(test))]
             let max_batches = MAX_RECLAIM_BATCHES_PER_PASS;
             let max_pages = (MAX_RECLAIM_BYTES_PER_BATCH / ps).max(1);
+            let saved_cursor = pass.cursor;
+            let mut skipped_pending_flush = 0usize;
             let mut chosen: Vec<(u64, u64, u64, u64)> = Vec::new();
             let mut disk_ok = false;
             if let Some(disk) = self.regions[index].disk()
@@ -4612,11 +4680,32 @@ impl Vm {
                     max_pages,
                     MAX_RECLAIM_SPAN_BYTES_PER_BATCH,
                     |node, start, end| {
-                        !disk.is_lazy(start)
-                            && disk.dirty.range(start..end).next().is_none()
-                            && disk.node_last_gen.get(&node).copied().unwrap_or(0) <= scan_lru_gen
+                        if disk.is_lazy(start)
+                            || disk.dirty.range(start..end).next().is_some()
+                            || disk.node_last_gen.get(&node).copied().unwrap_or(0) > scan_lru_gen
+                        {
+                            return false;
+                        }
+                        if ranges_overlap(&pending_ranges, start..end) {
+                            skipped_pending_flush += 1;
+                            return false;
+                        }
+                        true
                     },
                 );
+            }
+            if disk_ok && chosen.is_empty() && skipped_pending_flush > 0 {
+                // Every remaining eligible candidate is currently queued/in-flight in `FlushWorker`
+                // (e.g. during its 5 ms coalesce linger window): preserve `pass.cursor` and retry
+                // shortly rather than ending the pass into a 1 s cooldown.
+                pass.cursor = saved_cursor;
+                if self.has_inflight_disk_flush(index) {
+                    pass.flush_defer_since = Some(Instant::now());
+                }
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.reclaim_state = Some(ReclaimState::Draining(pass));
+                }
+                return Ok(false);
             }
             if !disk_ok || chosen.is_empty() {
                 if let Some(disk) = self.regions[index].disk_mut() {
@@ -11585,6 +11674,10 @@ struct FlushState<B = CellBlocks> {
     waiting_linger: bool,
     in_flight: Option<u64>,
     in_flight_bytes: usize,
+    /// Byte ranges written by the currently in-flight `FlushDriver` batch for `in_flight` disk,
+    /// allowing range-scoped reclaim conflict checks without draining the entire flush queue
+    /// (review 851 #4990).
+    in_flight_ranges: Vec<Range<u64>>,
     outcomes: HashMap<u64, DiskOutcome>,
     failed_disks: BTreeSet<u64>,
     buf_pool: Vec<Vec<u8>>,
@@ -11613,6 +11706,7 @@ impl<B> Default for FlushState<B> {
             waiting_linger: false,
             in_flight: None,
             in_flight_bytes: 0,
+            in_flight_ranges: Vec::new(),
             outcomes: HashMap::new(),
             failed_disks: BTreeSet::new(),
             buf_pool: Vec::new(),
@@ -12028,11 +12122,35 @@ fn disk_reclaim_pool_threads() -> usize {
 type ReclaimWorkItem = Box<dyn FnOnce(&mut Vec<u8>, &mut Vec<u8>) + Send>;
 
 #[cfg(target_os = "linux")]
+struct PermitWaiter {
+    id: u64,
+    granted: bool,
+    bell: Arc<Bell>,
+}
+
+#[cfg(target_os = "linux")]
 struct ReclaimPoolState {
     queue: std::collections::VecDeque<ReclaimWorkItem>,
     active_permits: usize,
     capacity: usize,
+    next_waiter_id: u64,
+    /// FIFO waiters for synchronous eager reclaim (`private_budget_pages == 0`); freed permits
+    /// hand off directly to the oldest ungranted waiter and ring its `Bell` before any background
+    /// caller can take capacity (review 851 #4991).
+    waiters: std::collections::VecDeque<PermitWaiter>,
     closed: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn release_permit_locked(s: &mut ReclaimPoolState) -> Option<Arc<Bell>> {
+    for w in &mut s.waiters {
+        if !w.granted {
+            w.granted = true;
+            return Some(Arc::clone(&w.bell));
+        }
+    }
+    s.active_permits = s.active_permits.saturating_sub(1);
+    None
 }
 
 /// Reservation of one worker slot on [`DiskReclaimPool`], acquired before
@@ -12046,10 +12164,71 @@ struct DiskReclaimPermit {
 #[cfg(target_os = "linux")]
 impl Drop for DiskReclaimPermit {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.state;
+        let bell_to_ring = {
+            let (lock, cv) = &*self.state;
+            let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let bell = release_permit_locked(&mut s);
+            cv.notify_all();
+            bell
+        };
+        if let Some(bell) = bell_to_ring {
+            bell.ring();
+        }
+    }
+}
+
+/// Cancellable FIFO waiter registration on [`DiskReclaimPool`] for synchronous eager reclaim; if
+/// dropped before [`PermitWaitGuard::try_take`] claims a granted permit (e.g. UFFD error or
+/// unwind), automatically hands off or releases the permit so capacity can never leak (review 851
+/// #4991).
+#[cfg(target_os = "linux")]
+struct PermitWaitGuard {
+    state: Arc<(Mutex<ReclaimPoolState>, Condvar)>,
+    id: u64,
+    taken: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PermitWaitGuard {
+    fn try_take(&mut self) -> Option<DiskReclaimPermit> {
+        let (lock, _) = &*self.state;
         let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        s.active_permits = s.active_permits.saturating_sub(1);
-        cv.notify_all();
+        let pos = s.waiters.iter().position(|w| w.id == self.id)?;
+        if !s.waiters[pos].granted {
+            return None;
+        }
+        let _ = s.waiters.remove(pos);
+        self.taken = true;
+        Some(DiskReclaimPermit { state: Arc::clone(&self.state) })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PermitWaitGuard {
+    fn drop(&mut self) {
+        if self.taken {
+            return;
+        }
+        let bell_to_ring = {
+            let (lock, cv) = &*self.state;
+            let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let was_granted = s
+                .waiters
+                .iter()
+                .position(|w| w.id == self.id)
+                .and_then(|pos| s.waiters.remove(pos))
+                .is_some_and(|w| w.granted);
+            if was_granted {
+                let bell = release_permit_locked(&mut s);
+                cv.notify_all();
+                bell
+            } else {
+                None
+            }
+        };
+        if let Some(bell) = bell_to_ring {
+            bell.ring();
+        }
     }
 }
 
@@ -12076,6 +12255,8 @@ impl DiskReclaimPool {
                 queue: std::collections::VecDeque::new(),
                 active_permits: 0,
                 capacity: count,
+                next_waiter_id: 1,
+                waiters: std::collections::VecDeque::new(),
                 closed: false,
             }),
             Condvar::new(),
@@ -12152,11 +12333,30 @@ impl DiskReclaimPool {
     fn try_acquire_permit(&self) -> Option<DiskReclaimPermit> {
         let (lock, _) = &*self.state;
         let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if s.active_permits >= s.capacity {
+        if s.active_permits >= s.capacity || s.waiters.iter().any(|w| !w.granted) {
             return None;
         }
         s.active_permits += 1;
         Some(DiskReclaimPermit { state: Arc::clone(&self.state) })
+    }
+
+    /// Acquires a permit immediately when capacity is free and no earlier waiter is queued, or
+    /// registers a cancellable FIFO waiter woken through `bell` on direct permit handoff (review
+    /// 851 #4991).
+    fn acquire_or_register_waiter(
+        &self,
+        bell: Arc<Bell>,
+    ) -> Result<DiskReclaimPermit, PermitWaitGuard> {
+        let (lock, _) = &*self.state;
+        let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.active_permits < s.capacity && !s.waiters.iter().any(|w| !w.granted) {
+            s.active_permits += 1;
+            return Ok(DiskReclaimPermit { state: Arc::clone(&self.state) });
+        }
+        let id = s.next_waiter_id;
+        s.next_waiter_id = s.next_waiter_id.wrapping_add(1).max(1);
+        s.waiters.push_back(PermitWaiter { id, granted: false, bell });
+        Err(PermitWaitGuard { state: Arc::clone(&self.state), id, taken: false })
     }
 
     fn enqueue(&self, job: ReclaimWorkItem) {
@@ -12182,6 +12382,17 @@ impl ReclaimWorker {
         Self { bell: None, in_flight: Arc::new((Mutex::new(0), Condvar::new())) }
     }
 
+    fn ensure_bell(&mut self) -> Result<Arc<Bell>, String> {
+        match &self.bell {
+            Some(bell) => Ok(bell.clone()),
+            None => {
+                let created = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+                self.bell = Some(created.clone());
+                Ok(created)
+            }
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "passes already-validated pool, permit, peer, blocks, base, candidates, and discards"
@@ -12196,14 +12407,7 @@ impl ReclaimWorker {
         chosen: Vec<(u64, u64, u64, u64)>,
         pending_discards: Vec<Range<u64>>,
     ) -> Result<(Arc<Bell>, Receiver<Result<ReclaimVerified, String>>), String> {
-        let bell = match &self.bell {
-            Some(bell) => bell.clone(),
-            None => {
-                let created = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
-                self.bell = Some(created.clone());
-                created
-            }
-        };
+        let bell = self.ensure_bell()?;
         bell.answer();
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
@@ -12261,6 +12465,16 @@ impl Drop for ReclaimWorker {
             count = self.in_flight.1.wait(count).unwrap_or_else(PoisonError::into_inner);
         }
     }
+}
+
+/// Returns `true` iff `needle` overlaps any range in sorted, disjoint `sorted_disjoint`.
+#[cfg(target_os = "linux")]
+fn ranges_overlap(sorted_disjoint: &[Range<u64>], needle: Range<u64>) -> bool {
+    if sorted_disjoint.is_empty() || needle.is_empty() {
+        return false;
+    }
+    let idx = sorted_disjoint.partition_point(|r| r.end <= needle.start);
+    sorted_disjoint.get(idx).is_some_and(|r| r.start < needle.end)
 }
 
 /// Selects the next bounded batch of victim nodes from `pass`, enforcing per-batch node count
@@ -12616,6 +12830,14 @@ where
                 }
                 s.in_flight = Some(target);
                 s.in_flight_bytes = batch_bytes;
+                s.in_flight_ranges.clear();
+                for item in &batch {
+                    for &(at, len) in &item.slices {
+                        if len > 0 {
+                            s.in_flight_ranges.push(at..at.saturating_add(len as u64));
+                        }
+                    }
+                }
                 (target, max_seq, had_urgent)
             };
             let batch_len = batch.len();
@@ -12630,6 +12852,7 @@ where
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.in_flight = None;
                     s.in_flight_bytes = 0;
+                    s.in_flight_ranges.clear();
                     let mut pool_cap = s.buf_pool_cap;
                     for item in batch.drain(..) {
                         recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
@@ -12686,6 +12909,7 @@ where
                     s.panicked = true;
                     s.in_flight = None;
                     s.in_flight_bytes = 0;
+                    s.in_flight_ranges.clear();
                     s.worker_active = false;
                     #[cfg(test)]
                     {
@@ -12968,6 +13192,40 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
     fn has_pending(&self, disk_id: u64) -> bool {
         let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.in_flight == Some(disk_id) || s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
+    }
+
+    fn has_in_flight(&self, disk_id: u64) -> bool {
+        let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.in_flight == Some(disk_id)
+    }
+
+    fn pending_ranges(&self, disk_id: u64) -> Vec<Range<u64>> {
+        let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        if s.in_flight == Some(disk_id) {
+            ranges.extend(s.in_flight_ranges.iter().cloned());
+        }
+        for (c, _, _, _) in &s.queue {
+            if c.disk_id == disk_id {
+                for &(at, len) in &c.slices {
+                    if len > 0 {
+                        ranges.push(at..at.saturating_add(len as u64));
+                    }
+                }
+            }
+        }
+        if ranges.len() <= 1 {
+            return ranges;
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        merged
     }
 
     fn drain_blocking(&self) {
@@ -16435,6 +16693,7 @@ mod commit_worker_tests {
             remaining: total_nodes,
             target: 0,
             truncated: false,
+            flush_defer_since: None,
             batches_done: 0,
             reclaimed_nodes: 0,
             reclaimed_pages: 0,
@@ -16510,6 +16769,7 @@ mod commit_worker_tests {
             remaining: 12,
             target: 0,
             truncated: false,
+            flush_defer_since: None,
             batches_done: 1,
             reclaimed_nodes: 1,
             reclaimed_pages: 8,
@@ -16519,6 +16779,99 @@ mod commit_worker_tests {
         assert_eq!(pass.cursor, 1);
         assert_eq!(pass.remaining, 6);
         assert_eq!(&pass.candidates[pass.cursor..], &[(2, 9, 6)]);
+    }
+
+    /// Review 851 #4990: range-scoped pending commit filtering skips only conflicting nodes while
+    /// reclaiming disjoint cold nodes even while continuous writeback keeps commits queued.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_commit_ranges_excludes_only_conflicting_nodes() {
+        let nb: u64 = 170 * 4096;
+        let pending = vec![10 * nb + 4096..11 * nb + 8192];
+        assert!(!ranges_overlap(&pending, 0..nb));
+        assert!(!ranges_overlap(&pending, 9 * nb..10 * nb));
+        assert!(ranges_overlap(&pending, 10 * nb..11 * nb));
+        assert!(ranges_overlap(&pending, 11 * nb..12 * nb));
+        assert!(!ranges_overlap(&pending, 12 * nb..13 * nb));
+
+        let mut pass = ReclaimPass {
+            scan_lru_gen: 0,
+            candidates: vec![(0, 0, 1), (0, 10, 1), (0, 11, 1), (0, 12, 1)],
+            cursor: 0,
+            remaining: 4,
+            target: 0,
+            truncated: false,
+            flush_defer_since: None,
+            batches_done: 0,
+            reclaimed_nodes: 0,
+            reclaimed_pages: 0,
+            work_ns: 0,
+        };
+        let chosen = select_reclaim_batch(
+            &mut pass,
+            nb,
+            20 * nb,
+            MAX_RECLAIM_NODES_PER_BATCH,
+            MAX_RECLAIM_BYTES_PER_BATCH / 4096,
+            MAX_RECLAIM_SPAN_BYTES_PER_BATCH,
+            |_node, start, end| !ranges_overlap(&pending, start..end),
+        );
+        let nodes: Vec<u64> = chosen.into_iter().map(|(n, _, _, _)| n).collect();
+        assert_eq!(nodes, vec![0, 12]);
+    }
+
+    /// Review 851 #4991: eager permit waiters receive fair FIFO handoff + immediate `Bell` wakeup
+    /// before background `try_acquire_permit` callers can steal freed capacity, and dropping a
+    /// granted waiter without claiming it releases/hands off the slot without leaking capacity.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reclaim_pool_waiter_fair_handoff_bell_wakeup_and_cancel_drop() {
+        let pool = DiskReclaimPool::spawn_with(1, |i, body| {
+            std::thread::Builder::new().name(format!("reclaim-waiter-test-{i}")).spawn(body)
+        })
+        .unwrap();
+        let p1 = pool.try_acquire_permit().expect("slot 0 free");
+        let bell1 = Arc::new(Bell::new().unwrap());
+        let mut w1 = match pool.acquire_or_register_waiter(bell1.clone()) {
+            Ok(_) => panic!("pool at capacity must register waiter"),
+            Err(w) => w,
+        };
+        assert!(pool.try_acquire_permit().is_none());
+
+        // Release `p1`: `w1` must be granted directly and `bell1` rung immediately while background
+        // `try_acquire_permit()` stays blocked from stealing the slot.
+        drop(p1);
+        let mut pfd = libc::pollfd { fd: bell1.read.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: Polls owned `bell1.read` fd.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        assert!(ready > 0, "permit handoff must ring waiter bell immediately");
+        bell1.answer();
+        assert!(
+            pool.try_acquire_permit().is_none(),
+            "background caller must not steal a slot handed off to an eager waiter"
+        );
+        let p2 = w1.try_take().expect("waiter must claim granted permit");
+
+        // Register a second waiter, grant it by dropping `p2`, then cancel (drop) the waiter
+        // without claiming: capacity must return cleanly to the pool.
+        let bell2 = Arc::new(Bell::new().unwrap());
+        let w2 = match pool.acquire_or_register_waiter(bell2) {
+            Ok(_) => panic!("pool at capacity must register second waiter"),
+            Err(w) => w,
+        };
+        drop(p2);
+        drop(w2);
+        assert!(
+            pool.try_acquire_permit().is_some(),
+            "dropping a granted PermitWaitGuard must release its permit back to the pool"
+        );
+
+        // Shut down the private test pool worker thread cleanly.
+        {
+            let (lock, cv) = &*pool.state;
+            lock.lock().unwrap().closed = true;
+            cv.notify_all();
+        }
     }
 
     /// Board 16619: [`verify_reclaim_candidates`] coalesces reads across contiguous nodes up to
