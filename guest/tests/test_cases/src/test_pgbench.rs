@@ -214,85 +214,16 @@ mod host {
         std::env::var_os("CLADEFS_PGBENCH_COLD").is_some_and(|cold| !cold.is_empty())
     }
 
-    /// cladefs: if set (milliseconds, e.g. `0`, `2`, `3`, `5`), run disk-cell pgbench in Fast WAL
-    /// mode (`FsyncLevel::FastWal`, doc-29) with `CLADEFSD_FAST_WAL_BUCKET=s3://cladefs/wal/`
-    /// backed by an in-process HTTP/1.1 S3 server (S3 Express `x-amz-write-offset-bytes` appends
-    /// with simulated RTT = `CLADEFS_PGBENCH_FAST_WAL_MS` ms) and a local file cold bucket so
-    /// post-test encryption verification inspects the persisted cold bucket after shutdown.
-    fn fast_wal_ms() -> anyhow::Result<Option<u64>> {
-        optional_setting("CLADEFS_PGBENCH_FAST_WAL_MS")
-    }
-
-    /// Optional upload bandwidth cap in MB/s (`1_000_000` bytes/s) on the Fast WAL `wal/` prefix
-    /// (e.g. `100` for S3 Express One Zone single-stream throughput). Unset = unlimited.
-    fn fast_wal_mbps() -> anyhow::Result<Option<u64>> {
-        optional_setting("CLADEFS_PGBENCH_FAST_WAL_MBPS")
-    }
-
-    /// Optional bucket `storage` ratchet version to pre-seed into the Fast WAL cold bucket's
-    /// `formats` object (e.g. `3` for BlockDevice v2 vs `4` for v3 delta journal A/B runs).
-    fn fast_wal_storage_version() -> anyhow::Result<Option<u32>> {
-        optional_setting("CLADEFS_PGBENCH_STORAGE_VERSION")?
-            .map(|v| u32::try_from(v).context("CLADEFS_PGBENCH_STORAGE_VERSION fits in u32"))
-            .transpose()
-    }
-
-    /// In-process HTTP/1.1 S3 server hosting the `wal/` prefix for `CLADEFS_PGBENCH_FAST_WAL_MS`
-    /// runs, kept alive until the daemon exits.
-    struct FastWalServer {
-        server: bucket_cell::s3_server::S3Server,
-        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl FastWalServer {
-        fn start(wal_ms: u64, wal_mbps: Option<u64>) -> anyhow::Result<Self> {
-            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-            let bps = wal_mbps.filter(|&m| m > 0).map(|m| m.saturating_mul(1_000_000));
-            let thread = std::thread::Builder::new()
-                .name("pgbench-fast-wal-s3".into())
-                .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("pgbench fast-wal tokio runtime");
-                    rt.block_on(async move {
-                        let server = bucket_cell::s3_server::S3Server::start(None);
-                        server.set_prefix_network("wal/", Duration::from_millis(wal_ms), bps);
-                        let _ = ready_tx.send(server);
-                        let _ = stop_rx.await;
-                    });
-                })
-                .context("spawning pgbench fast-wal S3 server thread")?;
-            let server = ready_rx.recv().context("pgbench fast-wal S3 server failed to start")?;
-            Ok(Self { server, shutdown: Some(stop_tx), thread: Some(thread) })
-        }
-    }
-
-    impl Drop for FastWalServer {
-        fn drop(&mut self) {
-            if let Some(tx) = self.shutdown.take() {
-                let _ = tx.send(());
-            }
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    /// Stops and reaps a spawned daemon before an in-process [`FastWalServer`] shuts down (even on
-    /// early `?` error returns) and unregisters its PID from runner cleanup so PID reuse cannot
-    /// signal an unrelated process.
+    /// Stops and reaps a spawned daemon and unregisters its PID from runner cleanup so PID reuse
+    /// cannot signal an unrelated process.
     struct ManagedDaemon<'a> {
         test_setup: &'a TestSetup,
         child: Option<std::process::Child>,
-        drain_on_drop: bool,
     }
 
     impl<'a> ManagedDaemon<'a> {
-        fn new(test_setup: &'a TestSetup, child: std::process::Child, drain_on_drop: bool) -> Self {
-            Self { test_setup, child: Some(child), drain_on_drop }
+        fn new(test_setup: &'a TestSetup, child: std::process::Child) -> Self {
+            Self { test_setup, child: Some(child) }
         }
 
         fn id(&self) -> u32 {
@@ -308,48 +239,6 @@ mod host {
             self.test_setup.unregister_cleanup_pid(pid)?;
             anyhow::ensure!(status.success(), "{context}: {status}");
             Ok(())
-        }
-    }
-
-    impl Drop for ManagedDaemon<'_> {
-        fn drop(&mut self) {
-            if self.drain_on_drop {
-                let _ = self.stop_and_wait("fast-wal daemon drop");
-            }
-        }
-    }
-
-    /// Waits for `cell` on `socket` to finish closing and verifies Fast WAL stayed active and
-    /// undegraded (`fsync == FastWal`, `fast_wal == true`, `!fast_wal_degraded`).
-    fn check_fast_wal_closed(
-        socket: &Path,
-        cell: cladefs::CellId,
-        phase: &str,
-    ) -> anyhow::Result<()> {
-        let control = crate::common::control(socket)?;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let stat = control.call(async |client| {
-                client.stat_cell(StatCellRequest { tenant: cell.tenant, cell: cell.id }).await
-            })?;
-            if !stat.open {
-                anyhow::ensure!(
-                    stat.fast_wal,
-                    "{phase}: expected fast_wal=true on {cell}, got false"
-                );
-                anyhow::ensure!(
-                    stat.fsync() == FsyncLevel::FastWal,
-                    "{phase}: expected fsync=FastWal on {cell}, got {:?}",
-                    stat.fsync()
-                );
-                anyhow::ensure!(
-                    !stat.fast_wal_degraded,
-                    "{phase}: fast_wal_degraded=true on {cell}"
-                );
-                return Ok(());
-            }
-            anyhow::ensure!(Instant::now() < deadline, "{phase}: {cell} stayed open past 60 s");
-            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -490,7 +379,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         samples: PathBuf,
         vmm: u32,
         stop: Arc<AtomicBool>,
-        expect_fast_wal: bool,
     ) -> std::thread::JoinHandle<anyhow::Result<()>> {
         std::thread::spawn(move || {
             use std::io::Write;
@@ -502,21 +390,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 let stat = control.call(async |client| {
                     client.stat_cell(StatCellRequest { tenant: cell.tenant, cell: cell.id }).await
                 })?;
-                if expect_fast_wal && stat.open {
-                    anyhow::ensure!(
-                        stat.fast_wal,
-                        "live sample: expected fast_wal=true on {cell}, got false"
-                    );
-                    anyhow::ensure!(
-                        stat.fsync() == FsyncLevel::FastWal,
-                        "live sample: expected fsync=FastWal on {cell}, got {:?}",
-                        stat.fsync()
-                    );
-                    anyhow::ensure!(
-                        !stat.fast_wal_degraded,
-                        "live sample: fast_wal_degraded=true while {cell} was open"
-                    );
-                }
                 writeln!(
                     out,
                     "t={} pending_upload_bytes={} oldest_pending_ms={}",
@@ -696,9 +569,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         base: cladefs::CellId,
         /// The DAX window of the VMs on forks of the base, if not 0.
         window: u64,
-        /// When true (Fast WAL single-VM run), boot the load VM directly on `base` instead of
-        /// forking, because `ForkCell` does not inherit `fast_wal`.
-        reuse_base: bool,
     }
 
     /// A VM running on a fork of the base, and what samples it.
@@ -724,12 +594,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
 
     impl TestPgbench {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
-            if fast_wal_ms()?.is_some() {
-                anyhow::ensure!(
-                    matches!(self.storage, Storage::Ext4DaxDisk | Storage::XfsDaxDisk),
-                    "CLADEFS_PGBENCH_FAST_WAL_MS is only supported on Ext4DaxDisk/XfsDaxDisk cases"
-                );
-            }
             let root = setup_rootfs(test_setup)?;
             match self.storage {
                 Storage::Ext4DaxDisk | Storage::XfsDaxDisk => self.run_cells(test_setup, &root),
@@ -787,56 +651,11 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             // cladefs: its metrics, which say what its memory holds (`crate::measure`).
             let metrics = crate::measure::metrics_address()?;
             let metrics_at = metrics.to_string();
-            let fast_wal_wal_ms = fast_wal_ms()?;
-            let fast_wal_wal_mbps = fast_wal_mbps()?;
-            let fast_wal_storage = fast_wal_storage_version()?;
-            let fast_wal_server = if let Some(wal_ms) = fast_wal_wal_ms {
-                anyhow::ensure!(
-                    matches!(self.storage, Storage::Ext4DaxDisk | Storage::XfsDaxDisk)
-                        && self.database == Database::Made
-                        && vms() == 1
-                        && !cold(),
-                    "CLADEFS_PGBENCH_FAST_WAL_MS only supports single-VM non-cold Database::Made \
-                     Ext4DaxDisk/XfsDaxDisk cases"
-                );
-                if let Some(storage) = fast_wal_storage {
-                    let cold_dir = dir.join("cladefsd.bucket");
-                    std::fs::create_dir_all(&cold_dir)?;
-                    std::fs::write(
-                        cold_dir.join("formats"),
-                        format!("cladefs format 1\nstorage {storage}\nfxfs 66\n"),
-                    )?;
-                }
-                Some(FastWalServer::start(wal_ms, fast_wal_wal_mbps)?)
-            } else {
-                None
-            };
-            let fast_wal_endpoint =
-                fast_wal_server.as_ref().map(|s| format!("http://{}", s.server.address()));
-            let fast_wal_cold_bucket = fast_wal_server
-                .as_ref()
-                .map(|_| format!("file://{}/", dir.join("cladefsd.bucket").display()));
-            let mut env: Vec<(&str, &OsStr)> = vec![
+            let env: Vec<(&str, &OsStr)> = vec![
                 ("CLADEFSD_STATS", stats.as_os_str()),
                 ("CLADEFSD_METRICS", OsStr::new(&metrics_at)),
+                ("CLADEFS_BUCKET_LATENCY_MS", latency),
             ];
-            if let (Some(endpoint), Some(cold_bucket)) =
-                (fast_wal_endpoint.as_deref(), fast_wal_cold_bucket.as_deref())
-            {
-                env.extend([
-                    ("CLADEFSD_BUCKET", OsStr::new(cold_bucket)),
-                    ("CLADEFSD_FAST_WAL_BUCKET", OsStr::new("s3://cladefs/wal/")),
-                    ("AWS_ENDPOINT", OsStr::new(endpoint)),
-                    ("AWS_ALLOW_HTTP", OsStr::new("true")),
-                    ("AWS_SKIP_SIGNATURE", OsStr::new("true")),
-                    ("AWS_REGION", OsStr::new("us-east-1")),
-                    // Latency is applied inside FastWalServer on `wal/` so `Faulty` does not
-                    // double-delay Fast WAL appends.
-                    ("CLADEFS_BUCKET_LATENCY_MS", OsStr::new("0")),
-                ]);
-            } else {
-                env.push(("CLADEFS_BUCKET_LATENCY_MS", latency));
-            }
             // Its memory a page cache of the host's free memory, as production's (TASK-358): with a
             // fixed 1 GiB, the guest's working set, a 2 GiB window's, didn't fit, and faults paged
             // in and unpacked again what was evicted, slower as the database grew. Fixed at
@@ -846,7 +665,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let mut daemon = ManagedDaemon::new(
                 test_setup,
                 crate::common::spawn_daemon(test_setup, &socket, "cladefsd", &env, daemon_memory)?,
-                fast_wal_server.is_some(),
             );
             let disk_window = match self.storage {
                 Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
@@ -863,26 +681,11 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 }
                 _ => 0,
             };
-            let base = if fast_wal_server.is_some() {
-                let response = crate::common::control(&socket)?.call(async |client| {
-                    client
-                        .create_cell(CreateCellRequest {
-                            capacity: disk_window,
-                            kind: CellKind::Disk.into(),
-                            fast_wal: Some(true),
-                            fsync: FsyncLevel::FastWal.into(),
-                            ..Default::default()
-                        })
-                        .await
-                })?;
-                cladefs::CellId { tenant: response.tenant, id: response.cell }
-            } else {
-                match self.storage {
-                    Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
-                        crate::common::create_disk_cell(&socket, disk_window)?
-                    }
-                    _ => crate::common::create_cell(&socket, CAPACITY)?,
+            let base = match self.storage {
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
+                    crate::common::create_disk_cell(&socket, disk_window)?
                 }
+                _ => crate::common::create_cell(&socket, CAPACITY)?,
             };
             let forked = self.database != Database::Made;
             // cladefs: the base's VM, making the database, as much memory as a VM loading it needs.
@@ -907,22 +710,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 machine.env(c"CLADEFS_PGBENCH_BASE_DATABASE=1");
             }
             wait(boot(test_setup, root, "base", machine)?)?;
-            let appends_after_base = if let Some(ref s) = fast_wal_server {
-                check_fast_wal_closed(&socket, base, "after base")?;
-                let reqs = s.server.requests();
-                let bytes = s.server.request_bytes();
-                let appends = reqs.get("append").copied().unwrap_or(0);
-                eprintln!(
-                    "fast-wal server after base: wal_ms={} wal_mbps={:?} storage={:?} connections={} requests={reqs:?} bytes={bytes:?}",
-                    fast_wal_wal_ms.unwrap_or(0),
-                    fast_wal_wal_mbps,
-                    fast_wal_storage,
-                    s.server.connections(),
-                );
-                appends
-            } else {
-                0
-            };
             if cold() {
                 // cladefs: a host that holds none of the base's data, as one forking another host's
                 // base: the base's daemon drains, its uploads done, and stops (SIGTERM, doc-11);
@@ -956,7 +743,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                         &env,
                         daemon_memory,
                     )?,
-                    false,
                 );
             }
             let served = Served {
@@ -966,7 +752,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 stats,
                 base,
                 window: disk_window,
-                reuse_base: fast_wal_server.is_some(),
             };
             if self.database == Database::Density {
                 let host = crate::measure::HostMemory::new(daemon.id(), metrics);
@@ -976,28 +761,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             for vm in 0..vms() {
                 let running = self.start(&served, role, vm, load_memory()?, None)?;
                 running.finish().with_context(|| format!("VM {} of {}", vm + 1, vms()))?;
-            }
-            if let Some(ref s) = fast_wal_server {
-                check_fast_wal_closed(&served.socket, base, "after load")?;
-                // Drain and stop `cladefsd` cleanly before dropping the in-process S3 server so
-                // final uploads and stats flush while the server is still listening.
-                daemon.stop_and_wait("fast-wal daemon drained")?;
-                let reqs = s.server.requests();
-                let bytes = s.server.request_bytes();
-                let final_appends = reqs.get("append").copied().unwrap_or(0);
-                let append_bytes = bytes.get("append").copied().unwrap_or(0);
-                let avg_append_bytes = append_bytes.checked_div(final_appends).unwrap_or(0);
-                eprintln!(
-                    "fast-wal server final: wal_ms={} wal_mbps={:?} storage={:?} connections={} requests={reqs:?} bytes={bytes:?} avg_append_bytes={avg_append_bytes}",
-                    fast_wal_wal_ms.unwrap_or(0),
-                    fast_wal_wal_mbps,
-                    fast_wal_storage,
-                    s.server.connections(),
-                );
-                anyhow::ensure!(
-                    final_appends > appends_after_base,
-                    "expected Fast WAL appends during load workload (after_base={appends_after_base}, final={final_appends})"
-                );
             }
             crate::common::say_daemon_stats(test_setup, "cladefsd");
             crate::common::check_durable_median(test_setup, "cladefsd")
@@ -1041,24 +804,20 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             requests: Option<&crate::measure::Requests>,
         ) -> anyhow::Result<Running> {
             let dir = &served.test_setup.tmp_dir;
-            let fork = if served.reuse_base {
-                served.base
-            } else {
-                crate::common::control(&served.socket)?
-                    .call(async |client| {
-                        client
-                            .fork_cell(ForkCellRequest {
-                                tenant: served.base.tenant,
-                                cell: served.base.id,
-                                ..Default::default()
-                            })
-                            .await
-                    })
-                    .map(|response| cladefs::CellId {
-                        tenant: response.tenant,
-                        id: response.cell,
-                    })?
-            };
+            let fork = crate::common::control(&served.socket)?
+                .call(async |client| {
+                    client
+                        .fork_cell(ForkCellRequest {
+                            tenant: served.base.tenant,
+                            cell: served.base.id,
+                            ..Default::default()
+                        })
+                        .await
+                })
+                .map(|response| cladefs::CellId {
+                    tenant: response.tenant,
+                    id: response.cell,
+                })?;
             let device = match self.storage {
                 Storage::Ext4DaxDisk => Device::DiskCell {
                     cell: fork,
@@ -1088,7 +847,6 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 dir.join(format!("{}.txt", nth("samples", vm))),
                 firecracker.pid(),
                 stop.clone(),
-                served.reuse_base,
             );
             let profiler = profile_guest(dir.join(format!("{}.txt", nth("perf-kvm", vm))));
             Ok(Running { firecracker, stop, sampler, profiler })

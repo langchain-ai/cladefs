@@ -45,7 +45,6 @@ trait Erased: Send + Sync + 'static {
         bytes: Bytes,
         mode: PutMode,
     ) -> BoxFuture<'_, Result<Version, Error>>;
-    fn append(&self, key: String, offset: u64, bytes: Bytes) -> BoxFuture<'_, Result<u64, Error>>;
     fn delete(&self, key: String) -> BoxFuture<'_, Result<(), Error>>;
     fn delete_batch(&self, keys: Vec<String>) -> BoxFuture<'_, Result<(), Error>>;
     fn rewritable(&self, key: String) -> BoxFuture<'_, ()>;
@@ -112,10 +111,6 @@ impl<B: Bucket> Erased for B {
         mode: PutMode,
     ) -> BoxFuture<'_, Result<Version, Error>> {
         Box::pin(async move { Bucket::put(self, &key, bytes, mode).await })
-    }
-
-    fn append(&self, key: String, offset: u64, bytes: Bytes) -> BoxFuture<'_, Result<u64, Error>> {
-        Box::pin(async move { Bucket::append(self, &key, offset, bytes).await })
     }
 
     fn delete(&self, key: String) -> BoxFuture<'_, Result<(), Error>> {
@@ -229,15 +224,6 @@ impl Bucket for AnyBucket {
         mode: PutMode,
     ) -> impl Future<Output = Result<Version, Error>> + Send {
         self.0.put(key.to_owned(), bytes, mode)
-    }
-
-    fn append(
-        &self,
-        key: &str,
-        offset: u64,
-        bytes: Bytes,
-    ) -> impl Future<Output = Result<u64, Error>> + Send {
-        self.0.append(key.to_owned(), offset, bytes)
     }
 
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), Error>> + Send {

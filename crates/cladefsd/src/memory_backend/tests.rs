@@ -5216,7 +5216,7 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
             disk_seed_path.clone(),
             disk_capacity,
             bucket_cell::layout::CellId { tenant: cladefs_core::host_cell::DEFAULT_TENANT, id: 0 },
-            (None, bucket_cell::cell::Kind::Disk, None, None, false),
+            (None, bucket_cell::cell::Kind::Disk, None, false),
         ))
         .unwrap();
     let list_seg_keys = || -> std::collections::BTreeSet<String> {

@@ -130,8 +130,6 @@ struct Inner {
     stall: Duration,
     clock: Arc<Served>,
     endpoint: String,
-    /// The generations of the appendable objects it last appended to ([`write::append`]).
-    generations: std::sync::Mutex<std::collections::HashMap<Path, i64>>,
 }
 
 impl std::fmt::Debug for Gcs {
@@ -220,7 +218,6 @@ impl Gcs {
             stall: client.stall,
             clock,
             endpoint,
-            generations: Default::default(),
         };
         Ok(Self { inner: Arc::new(inner) })
     }
@@ -363,7 +360,6 @@ impl Gcs {
         };
         let request = self.request(request, false).await?;
         let answer = self.moving(self.client().delete_object(request)).await?;
-        self.inner.forget(&path);
         let answer = answer.map_err(|status| failed(status, &path))?;
         self.hear(answer.metadata());
         Ok(path)
@@ -420,19 +416,6 @@ impl Gcs {
             }
         })
         .boxed()
-    }
-
-    /// cladefs: appends `bytes` to the object at `path` at `offset` (doc-29): creates it, at offset
-    /// 0, or appends to it where it ends, if it ends at `offset`; else refuses, as a failed
-    /// precondition, as S3 Express refuses an append at another offset. What it answers is the
-    /// object's length after.
-    pub(crate) async fn append(
-        &self,
-        path: &Path,
-        offset: u64,
-        bytes: bytes::Bytes,
-    ) -> object_store::Result<u64> {
-        write::append(self, path, offset, bytes).await
     }
 }
 

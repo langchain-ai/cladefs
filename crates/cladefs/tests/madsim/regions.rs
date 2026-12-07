@@ -416,7 +416,7 @@ impl Regions {
                     |b| b.name(format!("host{host}")).ip(control(host).ip()),
                     move || {
                         let (root, home) = (root.clone(), home.clone());
-                        async move { boot(host, &root, home, Kept::NONE, None).await }
+                        async move { boot(host, &root, home, Kept::NONE).await }
                     },
                 )
             })

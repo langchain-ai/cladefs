@@ -1196,7 +1196,7 @@ fn dax_disk_initial_capacity_validates_persisted_and_uninitialized_cells() {
             uninit.clone(),
             8 << 20,
             cladefs_core::CellId { tenant: 0, id: 0 },
-            (None, Kind::Disk, None, None, true),
+            (None, Kind::Disk, None, true),
         )
         .await
         .unwrap();
@@ -1225,7 +1225,7 @@ fn dax_disk_initial_capacity_validates_persisted_and_uninitialized_cells() {
             init.clone(),
             padded_cap,
             cladefs_core::CellId { tenant: 0, id: 0 },
-            (None, Kind::Disk, None, None, true),
+            (None, Kind::Disk, None, true),
         )
         .await
         .unwrap();

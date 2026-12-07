@@ -251,9 +251,7 @@ async def run_explore(args: argparse.Namespace) -> int:
 
     tls_files = peer_tls_files()
     ca_pem = tls_files["/tmp/peer-tls/ca.crt"]
-    bucket_script = (
-        guest_script("fastwal_bucket.sh") if args.fast_wal else guest_script("bucket.sh")
-    )
+    bucket_script = guest_script("bucket.sh")
     host_script = guest_script("host_explore.sh")
     driver_script = guest_script("driver_explore.sh")
 
@@ -368,9 +366,6 @@ async def run_explore(args: argparse.Namespace) -> int:
             }
             if args.nofile:
                 env_map["CLADEFSD_NOFILE"] = str(args.nofile)
-            if args.fast_wal:
-                env_map["CLADEFSD_FAST_WAL_BUCKET"] = "s3://cladefs/fastwal"
-                env_map["CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES"] = "16384"
             if args.live_gc or args.pressure or args.suite == "pressure_reclaim_gc":
                 env_map["CLADEFS_LIVE_GC"] = "1"
             if args.toml_jbod or args.pressure or args.suite == "pressure_reclaim_gc":
@@ -576,7 +571,6 @@ def parse_args() -> argparse.Namespace:
             "fdisk_race",
             "tamper_fuzz",
             "two_bucket_outage",
-            "fast_wal",
             "toml_jbod",
             "warm_hydrator",
             "kms_rotate",
@@ -658,7 +652,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--nofile", type=int, default=0)
     p.add_argument("--bucket-agent", action="store_true")
     p.add_argument("--two-bucket-nodes", action="store_true")
-    p.add_argument("--fast-wal", action="store_true")
     p.add_argument(
         "--live-gc",
         action="store_true",

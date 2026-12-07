@@ -635,23 +635,6 @@ fn spawn(
     if let Some(tls) = lookup_nonempty("CLADEFSD_PEER_TLS") {
         cfg.peers.tls_dir = Some(PathBuf::from(tls));
     }
-    if let Some(fw) = lookup_str("CLADEFSD_FAST_WAL_BUCKET") {
-        cfg.fast_wal.bucket = Some(fw);
-    }
-    if let Some(fw_allowed) = lookup_str("CLADEFSD_FAST_WAL_ALLOWED_BUCKETS") {
-        cfg.fast_wal.allowed_buckets = fw_allowed
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-    }
-    if let Some(fw_large) = lookup_str("CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES") {
-        cfg.fast_wal.large_extent_bytes = Some(
-            cladefs::config::ByteSize::parse(&fw_large)
-                .map_err(|e| anyhow::anyhow!("CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES: {e}"))?,
-        );
-    }
     if let Some(zstd) = lookup_str("CLADEFS_ZSTD_LEVEL") {
         cfg.bucket.zstd_level = Some(zstd.parse()?);
     }

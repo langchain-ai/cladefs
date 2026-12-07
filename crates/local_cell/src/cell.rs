@@ -280,13 +280,6 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: its keys, which its segments and extents stored on their own are encrypted and
     /// read under (TASK-411.3).
     keys: Arc<Ring>,
-    /// cladefs: of a fast WAL cell's writer, what stages each flush's commits for appendable zonal
-    /// object storage with zero local disk fsyncs (doc-29).
-    fast_wal: std::sync::Mutex<Option<Arc<crate::fast_wal::FastWalSink>>>,
-    /// cladefs: true when local disk files are cache-only (fast WAL mode, doc-29): its flushes
-    /// sync nothing locally, and `segments::make_durable`, on the framings' thread, orders its
-    /// framed files without its raw files' and logs' entries (board 16487).
-    cache_only: Arc<std::sync::atomic::AtomicBool>,
     /// Set when the cell is closing or its uploader is stopping so background framing retries
     /// terminate instead of holding up shutdown (board 15015, review 245).
     stop_retries: Arc<std::sync::atomic::AtomicBool>,
@@ -425,8 +418,6 @@ impl<D: Dir> Drop for CapacityGrowth<D> {
 
 /// What a commit ordered but not yet durable leaves for the flush that makes it durable.
 struct Pending<F> {
-    /// Commit epoch of this pending commit.
-    epoch: u64,
     /// The files whose data it refers to, and the directories whose entries changed, to sync.
     syncs: Syncs<F>,
     /// cladefs: its contents, the local segment whose log its record is to be appended to, and
@@ -789,7 +780,6 @@ struct Framer<D: Dir> {
     idle: Arc<Event>,
     segment_written: Arc<std::sync::OnceLock<Arc<tokio::sync::Notify>>>,
     held: Arc<HeldParts>,
-    cache_only: Arc<std::sync::atomic::AtomicBool>,
     stop_retries: Arc<std::sync::atomic::AtomicBool>,
     bucket_storage: Option<u32>,
 }
@@ -804,7 +794,6 @@ impl<D: Dir> Clone for Framer<D> {
             idle,
             segment_written: self.segment_written.clone(),
             held: self.held.clone(),
-            cache_only: self.cache_only.clone(),
             stop_retries: self.stop_retries.clone(),
             bucket_storage: self.bucket_storage,
         }
@@ -1197,13 +1186,12 @@ impl<D: Dir> Framer<D> {
         since: Instant,
     ) -> Result<(), Error> {
         let entries = !entries.is_empty();
-        let cache_only = self.cache_only.load(std::sync::atomic::Ordering::Acquire);
         // cladefs: in a span of its own, as the uploader's acknowledgement of these segments waits
         // for it: a disk that stalls a sync shows as what an upload's wait waited for (board 16616).
         let span = trace::Span::start("segment.durable");
         span.run(|| {
             let written = (written, entries, logged);
-            segments::make_durable(&*self.dir, self.cell, written, since, cache_only)
+            segments::make_durable(&*self.dir, self.cell, written, since)
         })
     }
 
@@ -1726,7 +1714,6 @@ impl<D: Dir> ClaimedReadOnly<D> {
         taken: &bucket_cell::TakenCell,
         keys: &Arc<Ring>,
         cold_uploaded: u64,
-        fast_wal: Option<bucket_cell::layout::FastWal>,
     ) -> Result<InspectedMetadata, crate::upload::Failure> {
         if state.cell != self.file.cell {
             return Err(crate::upload::Failure::msg(format!(
@@ -1774,7 +1761,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
         let (disk_bytes, disk_charged) =
             self.dir.footprint().map_or((0, 0), |fp| (fp.bytes(), fp.charged()));
         let durability =
-            crate::upload::InspectedDurability { uploaded: cold_uploaded, pending_bytes, fast_wal };
+            crate::upload::InspectedDurability { uploaded: cold_uploaded, pending_bytes };
         Ok(InspectedMetadata {
             cell: self.file.cell,
             kind: self.file.kind,
@@ -1963,8 +1950,6 @@ impl<D: Dir> LocalCell<D> {
             idle: Arc::new(Event::new()),
             segment_written: Arc::new(std::sync::OnceLock::new()),
             keys,
-            fast_wal: std::sync::Mutex::new(None),
-            cache_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop_retries: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ephemeral: ephemeral.map(std::sync::Mutex::new),
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
@@ -2278,26 +2263,6 @@ impl<D: Dir> LocalCell<D> {
             "ephemeral cells are opened via open_ephemeral, not read-only inspect"
         );
         Ok(ClaimedReadOnly { dir, _taken: taken, _claim: claim, file })
-    }
-
-    /// Takes and claims `dir`, reads its description, and drops all local WAL files without
-    /// parsing them (doc-29, Hotbed review 118): used only after verifying the cold bucket head
-    /// has an active Fast WAL so a damaged local cache never blocks remote recovery.
-    pub fn recover_dropping_wal(dir: D) -> Result<Recovering<D>, Error> {
-        dir.take().context("taking the cell directory")?;
-        let dir = Arc::new(dir);
-        let taken = Arc::new(TakenDir(dir.clone()));
-        dir.claim().context("taking the cell directory")?;
-        let claim = Claim(dir.clone());
-        let file = {
-            let file = dir.open(DESCRIPTION, false).context("opening the cell's description")?;
-            let text = String::from_utf8(read_file(&file, crate::MAX_DESCRIPTION_BYTES)?)
-                .context("reading the description")?;
-            CellFile::parse(&text)?
-        };
-        ensure!(!file.ephemeral, "ephemeral cells do not use fast WAL remote recovery");
-        let wal = crate::wal::drop_all(&*dir, file.cell)?;
-        Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
     }
 
     /// opening.
@@ -3063,7 +3028,6 @@ impl<D: Dir> LocalCell<D> {
             idle,
             segment_written: self.segment_written.clone(),
             held: self.held.clone(),
-            cache_only: self.cache_only.clone(),
             stop_retries: self.stop_retries.clone(),
             bucket_storage: self.bucket_storage,
         }
@@ -4069,7 +4033,7 @@ impl<D: Dir> LocalCell<D> {
         }
         self.update_ephemeral_checkpoint_reserve(state);
         // Queued while the state is locked, so that commits queue in their order.
-        let pending = Pending { epoch, syncs, records, doomed, leaving, entries };
+        let pending = Pending { syncs, records, doomed, leaving, entries };
         self.durability.with(Mutex::lock).push(epoch, pending);
     }
 
@@ -5413,15 +5377,9 @@ impl<D: Dir> LocalCell<D> {
             };
             // cladefs: failing, it leaves the record before it whole, which the cell goes on with:
             // the uploader tries again (TASK-539.12). Before, a full disk failed the cell here.
-            // Fast WAL cells treat local disk as cache-only (doc-29, Hotbed review 118): skip
-            // writing and syncing the local WAL start file altogether.
-            if self.fast_wal().is_none() {
-                // cladefs: in a span of its own, as a commit's upload waits for it (board 16616).
-                let span = trace::Span::start("wal.start");
-                span.run(|| {
-                    start.write(&*self.dir, after).context("recording an acknowledgement")
-                })?;
-            }
+            // cladefs: in a span of its own, as a commit's upload waits for it (board 16616).
+            let span = trace::Span::start("wal.start");
+            span.run(|| start.write(&*self.dir, after).context("recording an acknowledgement"))?;
             let (leaving, raw) = {
                 let mut state = self.state()?;
                 let state = &mut *state;
@@ -5530,50 +5488,6 @@ impl<D: Dir> LocalCell<D> {
             // Retry any framing or durable-sync work deferred on the caller-thread path.
             let _ = self.kick_framing(&mut state);
         }
-        // cladefs: fast WAL cells treat local disk as cache-only (doc-29): skip all local disk
-        // fsyncs/barriers and stage commits straight to the fast WAL sink in commit order.
-        if let Some(sink) = self.fast_wal() {
-            let batch = self.durability.with(Mutex::lock).take();
-            let durable = match batch {
-                None => self.durability.with(Mutex::lock).local(),
-                Some(Due { last, commits }) => {
-                    let flushing = Flushing::of(self.dir.footprint(), &commits);
-                    timed.commits = commits.len();
-                    let staged = match self.stage_fast_wal(&commits) {
-                        Ok(staged) => staged,
-                        Err(error) => {
-                            let error = error.context("staging commits for fast WAL");
-                            if is_transient_io(&error) {
-                                flushing.keep();
-                                self.durability.with(Mutex::lock).put_back(commits);
-                            } else {
-                                self.lock().fail(&error);
-                            }
-                            return Err(error);
-                        }
-                    };
-                    sink.push(staged, last);
-                    self.durability
-                        .with(Mutex::lock)
-                        .finish(last, self.dir.host().map(Arc::as_ref));
-                    drop(flushing);
-                    let entries =
-                        commits.iter().flat_map(|pending| &pending.entries).copied().collect();
-                    self.lock().segments.entries_synced(&entries);
-                    let mut leaving = Vec::new();
-                    for pending in commits {
-                        self.remove(pending.doomed);
-                        leaving.extend(pending.leaving);
-                    }
-                    leave(&*self.dir, self.cache.as_deref(), leaving);
-                    last
-                }
-            };
-            let raw = self.state()?.segments.raw(durable);
-            self.remove_raw(raw);
-            self.let_logs_go(logs);
-            return Ok(());
-        }
         // cladefs: its durability deferred, all of it made durable first, before anything of the
         // flush: no commit is durable before its cell is (board 7420). Transient OS errors stay
         // retryable without poisoning the cell (board 15015) and mark `durability` requeued so
@@ -5640,148 +5554,6 @@ impl<D: Dir> LocalCell<D> {
         self.let_logs_go(logs);
         timed.phases.took(flush::RAW, started);
         Ok(())
-    }
-
-    /// cladefs: attaches `sink` so commits are staged for the fast WAL with zero local disk
-    /// fsyncs (doc-29).
-    pub fn fast_wal_to(&self, sink: Arc<crate::fast_wal::FastWalSink>) {
-        self.cache_only.store(true, std::sync::atomic::Ordering::Release);
-        *self.fast_wal.lock().unwrap() = Some(sink);
-    }
-
-    /// cladefs: its fast WAL sink, if the cell uses fast WAL commit mode (doc-29).
-    pub fn fast_wal(&self) -> Option<Arc<crate::fast_wal::FastWalSink>> {
-        self.fast_wal.lock().unwrap().clone()
-    }
-
-    /// cladefs: reads plaintext bytes of a sealed run at `(offset, len)` in `segment` (whether
-    /// still open/raw or already closed/framed) for staging into the fast WAL (doc-29).
-    fn read_run_plaintext(
-        &self,
-        segment: SegmentId,
-        offset: u64,
-        len: u64,
-    ) -> Result<Vec<u8>, Error> {
-        let source = self.lock().segments.source(&*self.dir, segment)?;
-        match source {
-            Source::Raw(raw) => {
-                let mut buf = vec![0u8; len as usize];
-                raw.read_at(&mut buf, offset)?;
-                Ok(buf)
-            }
-            Source::Framed(framed) => {
-                let mut io_err: Option<io::Error> = None;
-                let bytes = framed
-                    .parts
-                    .read(offset..offset + len, |range| {
-                        crate::framed::read_aligned(
-                            &*framed.file,
-                            range.start,
-                            (range.end - range.start) as usize,
-                        )
-                        .map(|aligned| aligned.as_slice().to_vec())
-                        .map_err(|err| {
-                            let msg = err.to_string();
-                            io_err = Some(err);
-                            extent_frame::Error::Corrupt(extent_frame::Corrupt(msg))
-                        })
-                    })
-                    .map_err(|err| match io_err {
-                        // Preserve the underlying io::Error errno so transient-fault classifiers
-                        // in fast WAL staging do not misclassify it as corruption (review 245).
-                        Some(io_err) => Error::new(io_err),
-                        None => Error::new(err),
-                    })?;
-                Ok(bytes)
-            }
-        }
-    }
-
-    /// cladefs: extracts plaintext inline extents and pre-framed large own-extents for a batch of
-    /// pending commits to hand to [`crate::fast_wal::FastWalSink`] (doc-29).
-    fn stage_fast_wal(
-        &self,
-        commits: &[Pending<D::File>],
-    ) -> Result<Vec<crate::fast_wal::StagedCommit>, Error> {
-        let mut staged = Vec::with_capacity(commits.len());
-        for pending in commits {
-            let mut inline_extents = Vec::new();
-            let mut large_extents = Vec::new();
-            let mut frees = Vec::new();
-            let mut root = None;
-            let mut capacity = None;
-            let mut next_sequence = 0u64;
-            let mut versions = Vec::new();
-            let mut tag = None;
-
-            for (segment, bucket_segment, contents) in &pending.records {
-                if let Some(&commit_tag) = contents.commits.last() {
-                    tag = Some(commit_tag);
-                }
-                for &(extent, offset, len) in contents.runs() {
-                    let bytes = self.read_run_plaintext(*segment, offset, len)?;
-                    inline_extents.push((extent, bytes));
-                }
-                for &(sequence, logical_len) in &contents.own {
-                    let extent = ExtentId { cell: self.cell.id, sequence };
-                    let path = extent_path(extent);
-                    // Defer reading the framed large own-extent until `FastWalWriter::flush_batch`
-                    // uploads it under `Writer::budget` so `flush_locked` does not hold the flush
-                    // lock across reading whole large extents and `FastWalSink` does not hold
-                    // unbounded large-extent heap bytes (board 14444). Frame structure and part
-                    // CRCs are still validated inside `read_object` and `Writer::create_own_once`
-                    // before WAL acknowledgement (board 12295).
-                    let framed_len = match self.state()?.own_files.size(extent) {
-                        Some(size) => size,
-                        None => self
-                            .dir
-                            .open(&path, true)
-                            .with_context(|| format!("opening {path}"))?
-                            .size()
-                            .with_context(|| format!("stat {path}"))?,
-                    };
-                    let dir = self.dir.clone();
-                    let body = bucket_cell::writer::Body::new(framed_len, move || {
-                        crate::upload::blocking(|| {
-                            let file = dir.open(&path, true)?;
-                            crate::framed::read_object_exact(&file, framed_len)
-                        })
-                    });
-                    large_extents.push(crate::fast_wal::StagedLargeExtent {
-                        sequence,
-                        logical_len,
-                        bucket_segment: *bucket_segment,
-                        data: crate::fast_wal::StagedLargeData::Deferred(body),
-                    });
-                }
-                frees.extend_from_slice(&contents.frees);
-                if contents.root.is_some() {
-                    root = contents.root.clone();
-                }
-                if contents.capacity.is_some() {
-                    capacity = contents.capacity;
-                }
-                next_sequence = next_sequence.max(contents.next_sequence);
-                versions.extend_from_slice(&contents.versions);
-            }
-
-            // Every commit's records end with one naming it (`Segments::record`).
-            let Some(tag) = tag else {
-                bail!("commit {} has no record naming it", pending.epoch);
-            };
-            staged.push(crate::fast_wal::StagedCommit {
-                epoch: pending.epoch,
-                tag,
-                inline_extents,
-                large_extents,
-                frees,
-                root,
-                capacity,
-                next_sequence,
-                versions,
-            });
-        }
-        Ok(staged)
     }
 
     /// cladefs: removes the raw files and logs of `raw`, segments framed, whose framed files, and

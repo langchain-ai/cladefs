@@ -3,20 +3,8 @@
 // found in the LICENSE file.
 
 //! cladefs: writes of a `gs://` bucket's objects (doc-34), all through `BidiWriteObject`: an
-//! object written whole ([`put`]), appendable in a zonal bucket, whose objects all are; and an
-//! append at an offset to an appendable object, Fast WAL's (doc-29, [`append`]).
-//!
-//! An append is a stream of its own: opened on the object's generation (`AppendObjectSpec`)
-//! with no write handle, its first message at the offset the caller expects the object to end
-//! at, flushed, then closed. Cloud Storage takes an append without a handle only at the object's
-//! exact length, so an append at another offset is refused, as S3 Express's
-//! `x-amz-write-offset-bytes` refuses it: what fences a writer that a taker's `Fence` has passed
-//! (doc-29, `offsetChecked`). A handle would have it skip what the object already holds instead,
-//! taking a zombie's late append for a retry of its own: never sent. Opening a stream on an
-//! object takes it over from any stream open on it, whose writer's next message fails; no
-//! stream is held between appends, so a writer has none for a taker to take but the one it
-//! appends on. An append of more than one message (2 MiB) may land in part, as Cloud Storage
-//! persists a stream's messages as they come: Fast WAL bounds what it appends (board 16546).
+//! object written whole ([`put`]), staged and moved atomically in a zonal bucket whose objects
+//! are appendable.
 //!
 //! A write a frontend redirects (`ABORTED`, with a `BidiWriteObjectRedirectedError`) is made
 //! again with the routing token it names, a few times at most.
@@ -32,9 +20,6 @@ use std::time::Duration;
 
 /// How many times a write a frontend redirects is made again.
 const REDIRECTS: usize = 3;
-
-/// How many objects' generations [`append`] remembers, of the objects it last appended to.
-const REMEMBERED: usize = 4096;
 
 /// A write's precondition, as Cloud Storage takes it: on the object's generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +173,7 @@ fn redirected(status: &tonic::Status) -> Option<v2::BidiWriteObjectRedirectedErr
 /// or the length persisted, at least `persisted`; or its failure.
 enum Written {
     Object(v2::Object),
-    Persisted(i64),
+    Persisted,
 }
 
 /// Opens a `BidiWriteObject` of `messages`, routed by `routing_token` if a redirect named one,
@@ -224,8 +209,8 @@ async fn stream(
                         gcs.hear_written(&object);
                         Written::Object(object)
                     }
-                    Some(v2::bidi_write_object_response::WriteStatus::PersistedSize(size)) => {
-                        Written::Persisted(size)
+                    Some(v2::bidi_write_object_response::WriteStatus::PersistedSize(_)) => {
+                        Written::Persisted
                     }
                     None => continue,
                 };
@@ -363,7 +348,6 @@ async fn moved(
     gcs.hear(answer.metadata());
     let object = answer.into_inner();
     gcs.hear_written(&object);
-    gcs.inner.forget(path);
     Ok(object)
 }
 
@@ -415,11 +399,8 @@ async fn written(
         .collect();
     let done = |written: &Written| matches!(written, Written::Object(object) if object.finalize_time.is_some() || !appendable);
     match stream(gcs, messages, appendable, routing_token, done).await {
-        Ok(Written::Object(object)) => {
-            gcs.inner.forget(path);
-            Ok(object)
-        }
-        Ok(Written::Persisted(_)) => Err(Attempt::Failed(object_store::Error::Generic {
+        Ok(Written::Object(object)) => Ok(object),
+        Ok(Written::Persisted) => Err(Attempt::Failed(object_store::Error::Generic {
             store: STORE,
             source: format!("{path}: a write finished unanswered by its object").into(),
         })),
@@ -430,180 +411,5 @@ async fn written(
             }
         }
         Err(Failure::Store(error)) => Err(Attempt::Failed(error)),
-    }
-}
-
-/// An append that failed as one at another offset than the object's length does: a failed
-/// precondition, which fences its writer (doc-29).
-fn refused(path: &Path, why: impl std::fmt::Display) -> object_store::Error {
-    object_store::Error::Precondition {
-        path: path.to_string(),
-        source: format!("an append refused: {why}").into(),
-    }
-}
-
-/// cladefs: appends `bytes` to the appendable object at `path` at `offset` ([`super::Gcs::append`]).
-pub(super) async fn append(
-    gcs: &Gcs,
-    path: &Path,
-    offset: u64,
-    bytes: Bytes,
-) -> object_store::Result<u64> {
-    if gcs.layout().await? != Layout::Zonal {
-        return Err(object_store::Error::NotSupported {
-            source: format!(
-                "gs://{}: offset-checked appends are a zonal bucket's (Rapid Storage); this bucket is \
-                 not one",
-                gcs.inner.name
-            )
-            .into(),
-        });
-    }
-    let len = bytes.len() as u64;
-    let end = offset.checked_add(len).and_then(|end| i64::try_from(end).ok()).ok_or_else(|| {
-        object_store::Error::Generic {
-            store: STORE,
-            source: format!("{path}: an append past 2^63 bytes").into(),
-        }
-    })?;
-    let offset_i64 = end - len as i64;
-    let parts = [bytes];
-    let mut routing_token = None::<String>;
-    for _ in 0..=REDIRECTS {
-        let first = match offset {
-            // A create: of no object there, appendable.
-            0 => {
-                v2::bidi_write_object_request::FirstMessage::WriteObjectSpec(v2::WriteObjectSpec {
-                    resource: Some(v2::Object {
-                        name: path.as_ref().to_owned(),
-                        bucket: gcs.inner.bucket.clone(),
-                        ..Default::default()
-                    }),
-                    if_generation_match: Some(0),
-                    appendable: Some(true),
-                    ..Default::default()
-                })
-            }
-            _ => {
-                let generation = match gcs.inner.generation(path) {
-                    Some(generation) => generation,
-                    None => match super::read::bidi_head(
-                        gcs,
-                        path,
-                        &object_store::GetOptions::default(),
-                    )
-                    .await
-                    {
-                        Ok(object) => object.generation,
-                        Err(object_store::Error::NotFound { .. }) => {
-                            return Err(refused(
-                                path,
-                                format!("no object to append to at {offset}"),
-                            ));
-                        }
-                        Err(error) => return Err(error),
-                    },
-                };
-                v2::bidi_write_object_request::FirstMessage::AppendObjectSpec(
-                    v2::AppendObjectSpec {
-                        bucket: gcs.inner.bucket.clone(),
-                        object: path.as_ref().to_owned(),
-                        generation,
-                        routing_token: routing_token.clone(),
-                        // Never a write handle ([`self`]).
-                        write_handle: None,
-                        ..Default::default()
-                    },
-                )
-            }
-        };
-        let chunks = chunks(offset_i64, &parts);
-        let last = chunks.len() - 1;
-        let messages = chunks
-            .into_iter()
-            .enumerate()
-            .map(|(at, (at_offset, data))| v2::BidiWriteObjectRequest {
-                first_message: (at == 0).then(|| first.clone()),
-                write_offset: at_offset,
-                data: Some(v2::bidi_write_object_request::Data::ChecksummedData(data)),
-                flush: at == last,
-                state_lookup: at == last,
-                ..Default::default()
-            })
-            .collect();
-        let done = |written: &Written| match written {
-            Written::Persisted(size) => *size >= end,
-            Written::Object(object) => object.finalize_time.is_some() || object.size >= end,
-        };
-        match stream(gcs, messages, true, routing_token.as_deref(), done).await {
-            Ok(Written::Object(object)) if object.finalize_time.is_some() => {
-                gcs.inner.forget(path);
-                return Err(refused(path, "the object is finalized"));
-            }
-            Ok(Written::Object(object)) if object.size == end => {
-                gcs.inner.remember(path, object.generation);
-                return Ok(end as u64);
-            }
-            Ok(Written::Persisted(size)) if size == end => return Ok(end as u64),
-            Ok(Written::Object(v2::Object { size, .. }) | Written::Persisted(size)) => {
-                // Persisted past or short of where this append ends: not this append's length.
-                gcs.inner.forget(path);
-                return Err(object_store::Error::Generic {
-                    store: STORE,
-                    source: format!("{path}: an append to {end} answered with a length of {size}")
-                        .into(),
-                });
-            }
-            Err(Failure::Status(status)) => {
-                if let Some(redirect) = redirected(&status) {
-                    if redirect.routing_token.is_some() {
-                        routing_token = redirect.routing_token;
-                        continue;
-                    }
-                }
-                gcs.inner.forget(path);
-                use tonic::Code;
-                return Err(match status.code() {
-                    // At another offset; to a generation overwritten or gone; of an object there,
-                    // refusing a create; finalized; taken over by another stream as it was made.
-                    Code::OutOfRange
-                    | Code::FailedPrecondition
-                    | Code::NotFound
-                    | Code::AlreadyExists
-                    | Code::Aborted => refused(path, status),
-                    _ => failed(status, path),
-                });
-            }
-            Err(Failure::Store(error)) => {
-                gcs.inner.forget(path);
-                return Err(error);
-            }
-        }
-    }
-    Err(object_store::Error::Generic {
-        store: STORE,
-        source: format!("{path}: redirected {REDIRECTS} times").into(),
-    })
-}
-
-impl super::Inner {
-    /// The generation of the appendable object at `path`, as an append to it last said.
-    fn generation(&self, path: &Path) -> Option<i64> {
-        self.generations.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(path).copied()
-    }
-
-    fn remember(&self, path: &Path, generation: i64) {
-        let mut generations =
-            self.generations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if generations.len() >= REMEMBERED {
-            // Each forgotten costs its next append a head: no order kept to forget the oldest by.
-            generations.clear();
-        }
-        generations.insert(path.clone(), generation);
-    }
-
-    /// Forgets the generation of the object at `path`: written anew, or not as remembered.
-    pub(super) fn forget(&self, path: &Path) {
-        self.generations.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(path);
     }
 }

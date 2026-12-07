@@ -5,7 +5,7 @@
 //! Project-wide TOML configuration for `cladefsd`, `cladefsctl`, `cladefs-gc`, and `libcladefs`.
 //!
 //! A single `cladefs.toml` (or per-service TOML file) configures the daemon, its managed JBOD
-//! `[[disks]]` with per-disk caps and governance, bucket/Fast WAL/KMS settings, peers, telemetry,
+//! `[[disks]]` with per-disk caps and governance, bucket/KMS settings, peers, telemetry,
 //! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
 //! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
 //!
@@ -117,9 +117,6 @@ pub struct Config {
     /// Optional per-bucket overrides keyed by bucket number (`[buckets.2]`, etc.).
     #[serde(default)]
     pub buckets: BTreeMap<u16, BucketOverrideConfig>,
-    /// Optional appendable zonal Fast WAL object store settings (doc-29).
-    #[serde(default)]
-    pub fast_wal: FastWalSectionConfig,
     /// Key management configuration (external KMS URL, key-file paths, and registry trust
     /// allowlists).
     #[serde(default)]
@@ -277,21 +274,6 @@ pub struct BucketOverrideConfig {
     /// Key-value overrides applied for bucket `N`.
     #[serde(default, flatten)]
     pub env: BTreeMap<String, String>,
-}
-
-/// `[fast_wal]` section: appendable zonal object storage for host-loss-proof commits (doc-29).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FastWalSectionConfig {
-    /// This host's zonal appendable bucket URL (`s3://...`).
-    #[serde(default)]
-    pub bucket: Option<String>,
-    /// Additional trusted zonal fast-WAL bucket URLs allowed during cross-AZ takeover.
-    #[serde(default)]
-    pub allowed_buckets: Vec<String>,
-    /// Threshold above which large writes stream directly to the cold bucket (default 256 KiB).
-    #[serde(default)]
-    pub large_extent_bytes: Option<ByteSize>,
 }
 
 /// `[kms]` section: encryption key management and trust allowlists for bucket-recorded KMS URLs.
@@ -1121,24 +1103,6 @@ impl Config {
         if let Some(0) = self.bucket.threads {
             return Err("bucket.threads must be positive".to_owned());
         }
-        let has_fast_wal = self.fast_wal.bucket.as_deref().is_some_and(|s| !s.is_empty());
-        if !has_fast_wal {
-            if !self.fast_wal.allowed_buckets.is_empty() {
-                return Err(
-                    "fast_wal.allowed_buckets is set, but fast_wal.bucket is unset".to_owned()
-                );
-            }
-            if self.fast_wal.large_extent_bytes.is_some() {
-                return Err(
-                    "fast_wal.large_extent_bytes is set, but fast_wal.bucket is unset".to_owned()
-                );
-            }
-        }
-        if let Some(bytes) = self.fast_wal.large_extent_bytes
-            && bytes.bytes() == 0
-        {
-            return Err("fast_wal.large_extent_bytes must be positive".to_owned());
-        }
         if let Some(cap) = self.disk.cap
             && cap.bytes() == 0
         {
@@ -1340,7 +1304,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_full_toml_with_per_disk_caps_fast_wal_and_kms_allowlists() {
+    fn parses_full_toml_with_per_disk_caps_and_kms_allowlists() {
         let raw = r#"
 [daemon]
 vm_socket = "/run/cladefsd/vm.sock"
@@ -1358,11 +1322,6 @@ threads = 8
 
 [buckets.2]
 aws_region = "eu-west-1"
-
-[fast_wal]
-bucket = "s3://prod-fast-az1--use1-az1--x-s3/wal"
-allowed_buckets = ["s3://prod-fast-az2--use1-az2--x-s3/wal"]
-large_extent_bytes = "512KiB"
 
 [kms]
 url = "aws-kms://us-east-1"
@@ -1431,9 +1390,6 @@ flush_ms = 2000
         assert_eq!(cfg.daemon.pager_threads, Some(4));
         assert_eq!(cfg.bucket.threads, Some(8));
         assert_eq!(cfg.bucket.upload_memory, Some(ByteSize(512 << 20)));
-        assert_eq!(cfg.fast_wal.bucket.as_deref(), Some("s3://prod-fast-az1--use1-az1--x-s3/wal"));
-        assert_eq!(cfg.fast_wal.allowed_buckets, vec!["s3://prod-fast-az2--use1-az2--x-s3/wal"]);
-        assert_eq!(cfg.fast_wal.large_extent_bytes, Some(ByteSize(512 << 10)));
         assert_eq!(cfg.kms.allowed_gcp_projects, vec!["my-gcp-project"]);
         assert_eq!(cfg.kms.allowed_aws_accounts, vec!["123456789012"]);
         assert_eq!(
@@ -1463,12 +1419,6 @@ flush_ms = 2000
         assert!(Config::from_toml_str("bogus_key = 1\n").is_err());
         assert!(Config::from_toml_str("[kms]\nmaster_key = \"aa\"\n").is_err());
         assert!(Config::from_toml_str("[daemon]\ntoken = 0\n").is_err());
-        assert!(Config::from_toml_str("[fast_wal]\nallowed_buckets = [\"s3://b\"]\n").is_err());
-        assert!(Config::from_toml_str("[fast_wal]\nlarge_extent_bytes = \"64KiB\"\n").is_err());
-        assert!(
-            Config::from_toml_str("[fast_wal]\nbucket = \"s3://b\"\nlarge_extent_bytes = 0\n")
-                .is_err()
-        );
         assert!(
             Config::from_toml_str(
                 "[[disks]]\nid = \"a\"\npath = \"/d1\"\n[[disks]]\nid = \"a\"\npath = \"/d2\"\n"

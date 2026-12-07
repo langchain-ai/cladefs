@@ -152,7 +152,6 @@ pub(super) async fn boot_embedded(
         })
         .map_err(anyhow::Error::msg)?;
     }
-    crate::storage::open_fast_wal(daemon, &config.fast_wal).await.map_err(anyhow::Error::msg)?;
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
         .map_err(anyhow::Error::msg)?;

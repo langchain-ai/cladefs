@@ -602,50 +602,18 @@ pub(crate) fn saying(errno: Errno, message: String) -> Status {
     status
 }
 
-/// cladefs: the Fast WAL mode CreateCell's `fast_wal` and `fsync` ask for (doc-29): refused
-/// (`EINVAL`) if `fsync` names a level its mode cannot satisfy, or if `fsync` is set without
-/// `fast_wal`.
-fn durability_mode(
-    fast_wal: Option<bool>,
-    fsync: i32,
-) -> Result<Option<Option<bucket_cell::layout::Fsync>>, Status> {
-    use bucket_cell::layout::Fsync;
+/// cladefs: checks the requested `fsync` level (doc-12).
+fn check_fsync_level(fsync: i32) -> Result<(), Status> {
     #[allow(deprecated)]
-    let (fsync, local) = match FsyncLevel::try_from(fsync) {
-        Ok(FsyncLevel::Ordered) => (Fsync::Ordered, false),
-        Ok(FsyncLevel::Local) => (Fsync::Ordered, true),
-        Ok(FsyncLevel::FastWal) => (Fsync::FastWal, false),
-        Err(_) => return Err(status(Errno::EINVAL)),
-    };
-    if fast_wal == Some(true) {
-        if local {
-            return Err(status(Errno::EINVAL));
+    match FsyncLevel::try_from(fsync) {
+        Ok(FsyncLevel::Ordered) => Ok(()),
+        Ok(FsyncLevel::Local) => {
+            log::warn!(
+                "cladefsd: FSYNC_LEVEL_LOCAL is deprecated and removed; using FSYNC_LEVEL_ORDERED"
+            );
+            Ok(())
         }
-        return Ok(Some(Some(fsync)));
-    }
-    if fsync == Fsync::FastWal {
-        return Err(status(Errno::EINVAL));
-    }
-    if local {
-        log::warn!(
-            "cladefsd: FSYNC_LEVEL_LOCAL is deprecated and removed; using FSYNC_LEVEL_ORDERED"
-        );
-    }
-    let fast_wal = match fast_wal {
-        Some(false) => Some(None),
-        None => None,
-        Some(true) => unreachable!(),
-    };
-    Ok(fast_wal)
-}
-
-/// What StatCell's FsyncLevel is of `fsync`.
-fn fsync_level(fsync: bucket_cell::layout::Fsync) -> FsyncLevel {
-    match fsync {
-        bucket_cell::layout::Fsync::Ordered | bucket_cell::layout::Fsync::Replicated => {
-            FsyncLevel::Ordered
-        }
-        bucket_cell::layout::Fsync::FastWal => FsyncLevel::FastWal,
+        Err(_) => Err(status(Errno::EINVAL)),
     }
 }
 
@@ -666,58 +634,18 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         uploaded,
         pending_upload_bytes,
         oldest_pending_ms,
-        fsync,
-        fast_wal_active,
-        fast_wal_bucket,
-        fast_wal_degraded,
     ) = match state.upload {
-        Some(upload) => {
-            let fast_wal_fsync = upload.taking.and_then(|taking| taking.fast_wal);
-            let fsync = fast_wal_fsync.map_or(FsyncLevel::Ordered, fsync_level);
-            let fast_wal_active = fast_wal_fsync.is_some() || upload.fast_wal.is_some();
-            let (fast_wal_bucket, fast_wal_degraded) = match upload.fast_wal {
-                Some(fw) => (fw.bucket, fw.degraded),
-                None => (String::new(), false),
-            };
-            (
-                upload.taking.map_or(0, |taking| taking.token),
-                upload.taking.map_or(0, |taking| taking.epoch),
-                upload.taking.map_or(0, |taking| millis(taking.taken)),
-                upload.uploaded,
-                upload.pending_bytes,
-                upload.oldest_pending.map_or(0, waited),
-                fsync,
-                fast_wal_active,
-                fast_wal_bucket,
-                fast_wal_degraded,
-            )
-        }
+        Some(upload) => (
+            upload.taking.map_or(0, |taking| taking.token),
+            upload.taking.map_or(0, |taking| taking.epoch),
+            upload.taking.map_or(0, |taking| millis(taking.taken)),
+            upload.uploaded,
+            upload.pending_bytes,
+            upload.oldest_pending.map_or(0, waited),
+        ),
         None => match state.durable {
-            Some(durable) => {
-                let fsync = durable
-                    .fast_wal
-                    .as_ref()
-                    .map_or(FsyncLevel::Ordered, |fw| fsync_level(fw.fsync));
-                let fast_wal_active = durable.fast_wal.is_some();
-                let fast_wal_bucket = durable
-                    .fast_wal
-                    .as_ref()
-                    .and_then(|fw| fw.active.as_ref())
-                    .map_or_else(String::new, |active| active.bucket.clone());
-                (
-                    0,
-                    0,
-                    0,
-                    durable.uploaded,
-                    durable.pending_bytes,
-                    0,
-                    fsync,
-                    fast_wal_active,
-                    fast_wal_bucket,
-                    false,
-                )
-            }
-            None => (0, 0, 0, 0, 0, 0, FsyncLevel::Ordered, false, String::new(), false),
+            Some(durable) => (0, 0, 0, durable.uploaded, durable.pending_bytes, 0),
+            None => (0, 0, 0, 0, 0, 0),
         },
     };
     StatCellResponse {
@@ -740,10 +668,7 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         uploaded,
         pending_upload_bytes,
         oldest_pending_ms,
-        fsync: fsync as i32,
-        fast_wal: fast_wal_active,
-        fast_wal_bucket,
-        fast_wal_degraded,
+        fsync: FsyncLevel::Ordered as i32,
         ephemeral: state.ephemeral,
         placement_token: state.placement.unwrap_or(0),
         disk_bytes: state.disk.bytes,
@@ -1255,7 +1180,7 @@ impl Daemon {
                 staging.clone(),
                 capacity,
                 cladefs_core::CellId { tenant, id: 0 },
-                (None, Kind::Memory, None, None, true),
+                (None, Kind::Memory, None, true),
             )
             .await
             {
@@ -1344,13 +1269,11 @@ impl Cladefsd for Control {
             kind,
             fsync,
             upload_interval_ms,
-            fast_wal,
             ephemeral,
         } = request.into_inner();
         if ephemeral
             && (cell != 0
                 || token.is_some()
-                || fast_wal.is_some()
                 || fsync != FsyncLevel::Ordered as i32
                 || upload_interval_ms.is_some())
         {
@@ -1359,20 +1282,7 @@ impl Cladefsd for Control {
         let upload_interval =
             cells::parse_upload_interval_ms(upload_interval_ms).map_err(status)?;
         room_for_a_cell(&self.daemon)?;
-        let fast_wal = durability_mode(fast_wal, fsync)?;
-        // cladefs: a fast WAL cell needs a configured appendable zonal bucket (doc-29):
-        // refused before anything is made.
-        if fast_wal.is_some_and(|fw| fw.is_some()) {
-            let configured = storage::fast_wal_config(&self.daemon).map_err(status)?;
-            if configured.is_none() {
-                return Err(saying(
-                    Errno::ENOTSUP,
-                    "a fast WAL cell needs the daemon's appendable zonal bucket \
-                     ([fast_wal].bucket)"
-                        .to_owned(),
-                ));
-            }
-        }
+        check_fsync_level(fsync)?;
         #[allow(deprecated)]
         let kind = match CellKind::try_from(kind) {
             Ok(CellKind::Fxfs) if cell == 0 => {
@@ -1437,7 +1347,7 @@ impl Cladefsd for Control {
                 staging.clone(),
                 capacity,
                 target_id,
-                (token, kind, fast_wal, upload_interval, false),
+                (token, kind, upload_interval, false),
             )
             .await
             {
@@ -1457,7 +1367,7 @@ impl Cladefsd for Control {
             let disk = pool.pick_disk().map_err(status)?;
             let (path, minted) =
                 cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
-            let asked = (token, kind, fast_wal, upload_interval);
+            let asked = (token, kind, upload_interval);
             let made =
                 cells::create_minted(&self.daemon, path.clone(), capacity, minted, asked).await;
             let made = made.map_err(cell_status)?;
@@ -1470,7 +1380,7 @@ impl Cladefsd for Control {
             staging.clone(),
             capacity,
             cladefs_core::CellId { tenant, id: 0 },
-            (token, kind, fast_wal, upload_interval, ephemeral),
+            (token, kind, upload_interval, ephemeral),
         )
         .await
         {
@@ -1576,11 +1486,10 @@ impl Cladefsd for Control {
             warm,
             token,
             capacity,
-            fast_wal,
             fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
-        let fast_wal = durability_mode(fast_wal, fsync)?;
+        check_fsync_level(fsync)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
         if ephemeral && persistent == Some(true) {
             return Err(status(Errno::EINVAL));
@@ -1606,13 +1515,6 @@ impl Cladefsd for Control {
             return Err(saying(
                 Errno::EINVAL,
                 "a capacity is given a persistent fork of a version alone".to_owned(),
-            ));
-        }
-        // cladefs: at a level of its own: a persistent fork of a version's alone (board 16393).
-        if fast_wal.is_some() && (is_ephemeral || version == 0) {
-            return Err(saying(
-                Errno::EINVAL,
-                "a level is given a persistent fork of a version alone".to_owned(),
             ));
         }
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
@@ -1652,7 +1554,7 @@ impl Cladefsd for Control {
             let disk = pool.pick_disk().map_err(status)?;
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
-            let asked = (token, capacity, fast_wal);
+            let asked = (token, capacity);
             let forking = cells::fork_local(&self.daemon, of_version, into, asked);
             // Boxed (board 16216): it holds a cell's opening.
             let forked = Box::pin(forking).await;
@@ -2912,7 +2814,6 @@ mod tests {
                 kind: CellKind::Disk as i32,
                 fsync: FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
-                fast_wal: None,
                 ephemeral: false,
             }),
         )
@@ -2988,7 +2889,6 @@ mod tests {
                 kind: CellKind::Disk as i32,
                 fsync: FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
-                fast_wal: None,
                 ephemeral: false,
             }),
         )
@@ -3056,7 +2956,6 @@ mod tests {
             warm: None,
             token: None,
             capacity: None,
-            fast_wal: None,
             fsync: 0,
         };
         let forked = tokio::time::timeout(

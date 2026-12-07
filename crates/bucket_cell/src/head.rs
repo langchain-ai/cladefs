@@ -49,95 +49,13 @@ use bytes::Bytes;
 pub struct Held {
     pub head: Head,
     version: Version,
-    /// cladefs: of a claim of a record of 39 whose writer is yet to open it (doc-33, Take): what
-    /// the opening needs of the taking. None once open, for a head of 38, a first claim (which
-    /// opens at once), and a promotion's claim (whose first state is its cutover's). The writer's
-    /// alone ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
+    /// cladefs: whether this claim of a record of 39 has yet to be opened by its writer
+    /// (doc-33, Take): false once open, for a head of 38, a first claim (which opens at once),
+    /// and a promotion's claim (whose first state is its cutover's). The writer's alone
+    /// ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
     /// (board 16378).
     #[cfg(feature = "full")]
-    pub(crate) opening: Option<Opening>,
-}
-
-/// cladefs: what a claim's writer opens its taking with (doc-33, Take steps 2-5): the fast WAL its
-/// taking asks for, and the check of a WAL's bucket, applied once it froze what it goes on from.
-#[cfg(feature = "full")]
-#[derive(Clone)]
-pub(crate) struct Opening {
-    pub(crate) fast_wal: Option<Option<layout::Fsync>>,
-    pub(crate) fast_wal_allowed: Option<WalAllowed>,
-    /// cladefs: the WAL of the epoch the cell's zonal made record names ([`layout::made`], doc-33),
-    /// if its taker found one: the epoch opened's WAL while that epoch has no state.
-    pub(crate) made_wal: Option<layout::ActiveWal>,
-}
-
-/// cladefs: the check a taking applies to the bucket of a fast WAL it finds ([`Taking`]).
-pub type WalAllowed = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-
-#[cfg(feature = "full")]
-impl std::fmt::Debug for Opening {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Opening").field("fast_wal", &self.fast_wal).finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "full")]
-impl Opening {
-    /// `head`, frozen, with what the taking asks of its fast WAL; refused if the WAL it names is in
-    /// a bucket the taking doesn't allow, or if it was made at a fast WAL level and its epoch
-    /// opened, with no state yet, has a WAL the taking found not.
-    pub(crate) fn apply(&self, cell: CellId, mut head: Head) -> Result<Head, Error> {
-        // cladefs: a cell made at the Fast WAL level, its maker's epoch with no state yet: its WAL
-        // is the one its zonal made record names (doc-33, specs/fast-wal's `zonalMade`), at the
-        // level it was made at (board 16425).
-        if let Some(made) = &self.made_wal
-            && head.state.is_none()
-            && head.legacy.is_none()
-            && head.opened == Some(made.epoch)
-            && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
-        {
-            let active = Some(made.clone());
-            head.fast_wal = Some(layout::FastWal { fsync: head.made_level(), active });
-        }
-        // cladefs: its record says it was made at a fast WAL level, and no state names its WAL: one
-        // its zonal made record alone names, which this taking found not (specs/fast-wal's
-        // `levelInRecord`, board 16425). Opened without it, at the Ordered level, a commit told
-        // durable may be lost; a taker that can't serve the level refuses before its claim
-        // (`local_cell`'s opening), so that none gets here.
-        if let Some(level) = head.unstated_level()
-            && head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_none()
-        {
-            return Err(Error::Corrupt(format!(
-                "{cell}: made at the {level:?} level, its epoch opened has no state, and its \
-                 taking found no zonal made record naming its WAL"
-            )));
-        }
-        if let Some(fast_wal) = self.fast_wal {
-            head.fast_wal = taken_fast_wal(head.fast_wal.take(), fast_wal);
-        }
-        if let Some(check) = &self.fast_wal_allowed
-            && let Some(active) = head.fast_wal.as_ref().and_then(|fw| fw.active.as_ref())
-        {
-            check(&active.bucket).map_err(|msg| Error::Corrupt(format!("{cell}: {msg}")))?;
-        }
-        Ok(head)
-    }
-}
-
-/// cladefs: what a taking leaves of the fast WAL `had`, asking for `wanted` (doc-29,
-/// [`Taking::fast_wal`]): its active WAL kept until the taker's activation replaces it (rule
-/// `wal_kept_on_take`).
-fn taken_fast_wal(
-    had: Option<layout::FastWal>,
-    wanted: Option<layout::Fsync>,
-) -> Option<layout::FastWal> {
-    let active = had.and_then(|had| had.active);
-    let active = active.filter(|_| rules().wal_kept_on_take);
-    match wanted {
-        Some(fsync) => Some(layout::FastWal { fsync, active }),
-        // Preserve any active fast WAL until recovery flushes it and clears fast_wal.
-        None => active
-            .map(|active| layout::FastWal { fsync: layout::Fsync::Ordered, active: Some(active) }),
-    }
+    pub(crate) opens_later: bool,
 }
 
 /// cladefs: the keys of `cell`'s epochs, as its head object says (doc-33, Keys): format 38's flat
@@ -154,25 +72,6 @@ pub async fn paths(bucket: &impl Bucket, cell: CellId) -> Result<layout::Paths, 
 }
 
 impl Held {
-    /// cladefs: of a claim whose writer is yet to open it, the WAL the cell's zonal made record
-    /// names ([`layout::made`], doc-33): the WAL of the epoch it opens from, if that epoch has no
-    /// state yet ([`Opening::apply`]).
-    #[cfg(feature = "full")]
-    pub fn made_at(mut self, wal: layout::ActiveWal) -> Self {
-        if let Some(opening) = &mut self.opening {
-            opening.made_wal = Some(wal);
-        }
-        self
-    }
-
-    /// cladefs: held, its writer opening it as `opening` says: a claim's going by a zonal made
-    /// record, made by a fork's protocol ([`crate::lifecycle::claim_made`]).
-    #[cfg(feature = "full")]
-    pub(crate) fn opening(mut self, opening: Opening) -> Self {
-        self.opening = Some(opening);
-        self
-    }
-
     /// The head as its write left it: what a later change of it starts from
     /// ([`crate::lifecycle::Start::Found`]), a read less.
     pub fn read(&self) -> Read {
@@ -244,7 +143,7 @@ impl Read {
                 head,
                 version,
                 #[cfg(feature = "full")]
-                opening: None,
+                opens_later: false,
             }),
             _ => None,
         })
@@ -422,16 +321,6 @@ pub struct Taking {
     /// cladefs: the keys given a head with none, as found when they were made
     /// ([`crate::keys::taking`]).
     pub keys: Option<Given>,
-    /// cladefs: what the cell's fast WAL commit mode is to be (doc-29): `None` keeps what the head
-    /// says, `Some(Some(fsync))` enables fast WAL with `fsync` (`Ordered` or `FastWal`) while
-    /// preserving any `active` WAL epoch/bucket so the taker fences and flushes it first
-    /// (`keepOldWalInHead`), and `Some(None)` disables fast WAL (preserving `active` if set until
-    /// recovery flushes and clears it).
-    pub fast_wal: Option<Option<layout::Fsync>>,
-    /// cladefs: allowlist check applied to any persisted `head.fast_wal.active.bucket` URL on
-    /// every CAS attempt (including `Unwritten::Changed` retries) before writing the taken head
-    /// (doc-29, Hotbed review 118).
-    pub fast_wal_allowed: Option<WalAllowed>,
     /// cladefs: true only when taking an unpromoted ephemeral-promotion head (`head.end == 0`,
     /// `head.token == u64::MAX`, board 14975 / review 231 finding 1171). Normal placements leave
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
@@ -450,8 +339,6 @@ impl std::fmt::Debug for Taking {
             .field("token", &self.token)
             .field("kind", &self.kind)
             .field("keys", &self.keys)
-            .field("fast_wal", &self.fast_wal)
-            .field("fast_wal_allowed", &self.fast_wal_allowed.is_some())
             .field("for_promotion", &self.for_promotion)
             .field("without_states", &self.without_states)
             .finish()
@@ -488,19 +375,6 @@ pub fn check_takeable(
     for_promotion: bool,
 ) -> Result<Option<Kind>, Error> {
     head.writable()?;
-    check_claimable(cell, head, token, kind, for_promotion)
-}
-
-/// [`check_takeable`] but for its refusal of a fork's child being made ([`Head::writable`]): a
-/// claim going by a zonal made record makes the fork itself before its writer opens
-/// ([`crate::lifecycle::claim_made`]).
-fn check_claimable(
-    cell: CellId,
-    head: &Head,
-    token: u64,
-    kind: Option<Kind>,
-    for_promotion: bool,
-) -> Result<Option<Kind>, Error> {
     if head.deleted() {
         return Err(Error::Deleted);
     }
@@ -524,6 +398,13 @@ fn check_claimable(
             "{cell}: cell head names peer replication (doc-21), which has been removed; \
              refusing to open as a Standard cell because acknowledged commits may sit on \
              peers alone"
+        )));
+    }
+    if head.fast_wal.is_some() || head.level == Some(layout::Fsync::FastWal) {
+        return Err(Error::Corrupt(format!(
+            "{cell}: cell head names Fast WAL (doc-29, hotbed question 711), which has been \
+             removed; refusing to open as a Standard cell because acknowledged commits may sit \
+             in a fast WAL bucket alone"
         )));
     }
     match (head.kind, kind) {
@@ -565,7 +446,8 @@ pub async fn take(
         if claim && taking.without_states {
             return Err(Error::Format { cell, format: layout::FORMAT.current });
         }
-        // Whether its writer opens the taking after the claim ([`Opening`]).
+        // Whether its writer opens the taking lazily after the claim.
+        #[cfg(feature = "full")]
         let mut opens_later = false;
         if claim {
             next.format = layout::FORMAT.current;
@@ -592,31 +474,16 @@ pub async fn take(
                 // A cell never opened, nothing to carry: its first claim opens it at once.
                 next.opened = Some(epoch);
             } else {
-                opens_later = !taking.for_promotion;
+                #[cfg(feature = "full")]
+                {
+                    opens_later = !taking.for_promotion;
+                }
             }
         }
-        #[cfg(feature = "full")]
-        let opening = opens_later.then(|| Opening {
-            fast_wal: taking.fast_wal,
-            fast_wal_allowed: taking.fast_wal_allowed.clone(),
-            made_wal: None,
-        });
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,
         // TASK-476); without the rule, as a test shows it needed, none.
         if !rules().versions_carried {
             next.versions.clear();
-        }
-        if let Some(fast_wal) = taking.fast_wal
-            && !opens_later
-        {
-            // cladefs: kept until the taker's activation replaces it (`wal_kept_on_take`).
-            next.fast_wal = taken_fast_wal(next.fast_wal.take(), fast_wal);
-        }
-        if next.fast_wal.is_some()
-            && let Some(check) = &taking.fast_wal_allowed
-            && let Some(active) = next.fast_wal.as_ref().and_then(|fw| fw.active.as_ref())
-        {
-            check(&active.bucket).map_err(|msg| Error::Corrupt(format!("{cell}: {msg}")))?;
         }
         if let Some(given) = &taking.keys {
             if !given.fits(&next) {
@@ -630,7 +497,7 @@ pub async fn take(
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
                 #[cfg(feature = "full")]
-                let held = Held { opening, ..held };
+                let held = Held { opens_later, ..held };
                 return Ok(held);
             }
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
@@ -638,75 +505,6 @@ pub async fn take(
             Err(Unwritten::FormatGated(err)) => return Err(err),
         }
     }
-}
-
-/// cladefs: claims `cell`, which has no cold record, as its zonal made record `made` says it was
-/// made (doc-33, "Cells made off the bucket path"; specs/fast-wal's `zonalMade`): its cold record
-/// created by this taker at the epoch after its maker's, create-if-absent, holding all `made` holds
-/// but the taking; its writer then opens it from the maker's epoch, whose WAL is `wal`, fencing the
-/// maker and replaying that WAL as any take ([`crate::Writer::holding`]). None if a record is
-/// there, the maker's or another taker's, which a [`take`] then claims as any. The maker's own
-/// create, after, finds the key taken, and its writer is fenced. Refused for a fork's child being
-/// made, whose claim makes the fork too ([`crate::lifecycle::claim_made`]).
-#[cfg(feature = "full")]
-pub async fn claim_made(
-    bucket: &impl Bucket,
-    cell: CellId,
-    made: Head,
-    taking: &Taking,
-    wal: layout::ActiveWal,
-) -> Result<Option<Held>, Error> {
-    made.writable()?;
-    let (next, opening) = made_claim(bucket, cell, made, taking, wal).await?;
-    match bucket::create(bucket, &layout::head(cell), Record::of(&next).encode()).await? {
-        Created::Created(version) => Ok(Some(Held { head: next, version, opening: Some(opening) })),
-        Created::Exists(_) => Ok(None),
-    }
-}
-
-/// cladefs: the record a claim going by `cell`'s zonal made record `made` creates ([`claim_made`]),
-/// and what its writer opens with: at the epoch after its maker's, holding all `made` holds but the
-/// taking's holder, token and kind, its fork still being made if `made` is a fork's child's.
-/// Refused below layout 39, for a record or WAL its maker never writes, and as [`check_takeable`]
-/// refuses but for a fork being made.
-#[cfg(feature = "full")]
-pub(crate) async fn made_claim(
-    bucket: &impl Bucket,
-    cell: CellId,
-    made: Head,
-    taking: &Taking,
-    wal: layout::ActiveWal,
-) -> Result<(Head, Opening), Error> {
-    let storage = bucket.storage_for(cell).await?;
-    if storage < layout::STORAGE_EPOCH_STATES {
-        return Err(Error::FormatGated {
-            family: "storage",
-            needed: layout::STORAGE_EPOCH_STATES,
-            gated: storage,
-        });
-    }
-    let opened = made.opened.filter(|&opened| opened == made.epoch && opened == wal.epoch);
-    if opened.is_none() || made.deleted() || wal.shared.is_some() {
-        return Err(Error::Corrupt(format!(
-            "{cell}'s zonal made record: opened {:?} at epoch {}, its WAL {wal:?}",
-            made.opened, made.epoch
-        )));
-    }
-    let kind = check_claimable(cell, &made, taking.token, taking.kind, taking.for_promotion)?;
-    let epoch = made
-        .epoch
-        .checked_add(1)
-        .filter(|&next_epoch| next_epoch < Head::FINAL)
-        .ok_or_else(|| Error::Corrupt(format!("{cell}: head epoch exhausted")))?;
-    let (holder, token) = (taking.holder, taking.token);
-    let format = layout::FORMAT.current;
-    let next = Head { format, epoch, holder, token, kind, swaps: 0, ..made };
-    let opening = Opening {
-        fast_wal: taking.fast_wal,
-        fast_wal_allowed: taking.fast_wal_allowed.clone(),
-        made_wal: Some(wal),
-    };
-    Ok((next, opening))
 }
 
 /// Swaps `cell`'s head from `held`, as its holder last wrote it, to `next`: with the condition
@@ -815,7 +613,7 @@ async fn write(
         head: next,
         version,
         #[cfg(feature = "full")]
-        opening: None,
+        opens_later: false,
     })
 }
 
@@ -869,7 +667,7 @@ pub(crate) async fn birth(
             head,
             version,
             #[cfg(feature = "full")]
-            opening: None,
+            opens_later: false,
         }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
@@ -1101,6 +899,19 @@ mod tests {
             check_takeable(CELL, &forking, 10, Some(Kind::RemovedFxfs), false),
             Err(Error::NoCell)
         );
+        let fast_wal_head = Head {
+            fast_wal: Some(layout::FastWal { fsync: layout::Fsync::FastWal, active: None }),
+            ..head.clone()
+        };
+        assert!(matches!(
+            check_takeable(CELL, &fast_wal_head, 10, Some(Kind::RemovedFxfs), false),
+            Err(Error::Corrupt(_))
+        ));
+        let fast_wal_level = Head { level: Some(layout::Fsync::FastWal), ..head.clone() };
+        assert!(matches!(
+            check_takeable(CELL, &fast_wal_level, 10, Some(Kind::RemovedFxfs), false),
+            Err(Error::Corrupt(_))
+        ));
     }
 
     /// Reproducer: `<C>head` is unauthenticated bincode decoded by `Head::decode` without bounding

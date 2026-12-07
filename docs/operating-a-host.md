@@ -238,31 +238,10 @@ cell, whether a VM process has it open or not (board 13879): the token
 host's copy is the cell's latest placement while no other host holds one of a
 greater token. `taken_token` says the same, but only while the cell uploads.
 
-### Fast WAL cells (appendable zonal object storage)
-
-When compute hosts have access to an appendable zonal object store (Amazon S3
-Express One Zone today; a zonal bucket of GCS Rapid Storage appends over gRPC,
-doc-34, but the daemon refuses it as a fast WAL bucket until board 16546, as a GCS
-append may land in part), configure `[fast_wal].bucket` to its URL (`s3://...`,
-doc-29) in `cladefs.toml`. The daemon probes offset-checked append
-semantics at boot and refuses to start if the bucket does not honor them.
-Optional `[fast_wal].large_extent_bytes` overrides the 256 KiB large-write
-direct-to-cold-bucket threshold. For cross-AZ takeover recovery, set
-`[fast_wal].allowed_buckets` to a list of trusted fast WAL bucket URLs; takeover
-refuses any bucket URL in a cell head outside `[fast_wal].bucket` and that
-allowlist. Fast WAL cells
-(`CreateCellRequest.fast_wal = true`, `FsyncLevel.FSYNC_LEVEL_FAST_WAL`) perform
-zero local disk `fsync`s on the commit path and keep compute nodes 100% stateless
-cache-only; losing any node at any time loses zero acknowledged commits, and
-takeover from another host fences and recovers the active WAL automatically.
-The cell directory, a cache, has each framed segment synced, and its entry,
-in the background as the segment's framing ends, off every commit, so that a
-crash leaves a directory that opens again (board 16487).
-
 ### GCS buckets (gRPC)
 
-A `gs://` bucket is reached over Cloud Storage's gRPC API (doc-34), for every request: cold
-buckets regional or zonal, and zonal (Rapid Storage) fast WAL buckets. Credentials are
+A `gs://` bucket is reached over Cloud Storage's gRPC API (doc-34), for every request: regional or
+zonal cold buckets. Credentials are
 `object_store`'s for GCS (`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`, the
 metadata server; scope `devstorage.read_write`). The daemon asks Cloud Storage once whether a bucket
 is zonal (`storage.buckets.get`); a credential of objects alone says it instead with

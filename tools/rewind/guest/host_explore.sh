@@ -78,7 +78,7 @@ if [ "${CLADEFSD_CAS_ENABLED:-0}" = "1" ] && [ -x /bin/cladefs-cas-driver ]; the
     CAS_PROXY_PID=$!
 fi
 
-# Optional concurrent live GC sweeps racing against writers, forks, crashes, and Fast WAL.
+# Optional concurrent live GC sweeps racing against writers, forks, and crashes.
 if [ "${CLADEFS_LIVE_GC:-0}" = "1" ] && [ -x /bin/cladefs-gc ]; then
     (
         sleep 0.6
@@ -120,14 +120,6 @@ token = ${CLADEFSD_TOKEN}
 [bucket]
 url = "${CLADEFSD_BUCKET}"
 TOML
-    if [ -n "${CLADEFSD_FAST_WAL_BUCKET:-}" ]; then
-        cat >> /tmp/cladefsd.toml <<TOML
-
-[fast_wal]
-bucket = "${CLADEFSD_FAST_WAL_BUCKET}"
-large_extent_bytes = "${CLADEFSD_FAST_WAL_LARGE_EXTENT_BYTES:-16384}"
-TOML
-    fi
     if [ -n "${CLADEFS_MASTER_KEY_FILE:-}" ]; then
         cat >> /tmp/cladefsd.toml <<TOML
 

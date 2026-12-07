@@ -2781,8 +2781,6 @@ fn restores_are_of_the_capacity_they_ask_for() {
                 token: bumped,
                 kind: None,
                 keys: None,
-                fast_wal: None,
-                fast_wal_allowed: None,
                 for_promotion: false,
                 without_states: false,
             },
@@ -3373,7 +3371,7 @@ async fn control_takes_cells_at_the_placements_given() {
         path("first"),
         1 << 24,
         new,
-        (Some(5), Kind::Disk, None, None, false),
+        (Some(5), Kind::Disk, None, false),
     );
     let cell = control(made).unwrap();
     let extent = ExtentId { cell: cell.id, sequence: 1 };
@@ -3397,7 +3395,7 @@ async fn control_takes_cells_at_the_placements_given() {
         path("third"),
         1 << 24,
         cell,
-        (Some(7), Kind::Disk, None, None, false),
+        (Some(7), Kind::Disk, None, false),
     );
     assert_eq!(control(taken), Ok(cell));
     let third = CellClient::connect(&socket, path("third"), 1 << 24).unwrap();
@@ -5427,7 +5425,7 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         daemon,
         (their_cell, version.version, Some(2)),
         (&disk, 2),
-        (None, 0, None),
+        (None, 0),
     ));
     assert_eq!(forked.map(drop).map_err(|err| err.errno), Err(Errno::EACCES));
     drop(theirs);
@@ -6129,7 +6127,7 @@ fn local_forks_failing_as_their_children_open_leave_none() {
             daemon,
             (cell, version.version, None),
             (&disk, version.tenant),
-            (None, 0, None),
+            (None, 0),
         );
         control(forking).map(drop).map_err(|err| err.errno)
     };
@@ -6194,7 +6192,7 @@ fn shredded_default_tenant_versions_fork_into_no_other_tenant() {
             daemon,
             (cell, version.version, Some(2)),
             (&disk, 2),
-            (None, 0, None),
+            (None, 0),
         );
         control(forking).map(drop).map_err(|err| err.errno)
     };

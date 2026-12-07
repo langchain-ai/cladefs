@@ -65,18 +65,16 @@ impl World {
     }
 }
 
-/// The level a cell's guest's fsync waits for (doc-12, doc-29).
+/// The level a cell's guest's fsync waits for (doc-12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Ordered,
-    FastWal,
 }
 
 impl Level {
     fn name(self) -> &'static str {
         match self {
             Level::Ordered => "ordered",
-            Level::FastWal => "fast-wal",
         }
     }
 }
@@ -94,21 +92,19 @@ fn known() -> Vec<Known> {
     let lines = KNOWN.lines().enumerate().map(|(at, line)| (at + 1, line.trim()));
     (lines.filter(|(_, line)| !line.is_empty() && !line.starts_with('#')))
         .map(|(number, line)| match line.split_whitespace().collect::<Vec<_>>()[..] {
-            [
-                "board",
-                task,
-                world @ ("daemon" | "madsim"),
-                level @ ("ordered" | "fast-wal"),
-                rpc,
-            ] if task.parse::<u64>().is_ok() && RPCS.contains(&rpc) => Known {
-                task: format!("board {task}"),
-                world: world.to_owned(),
-                level: level.to_owned(),
-                rpc: rpc.to_owned(),
-            },
+            ["board", task, world @ ("daemon" | "madsim"), level @ "ordered", rpc]
+                if task.parse::<u64>().is_ok() && RPCS.contains(&rpc) =>
+            {
+                Known {
+                    task: format!("board {task}"),
+                    world: world.to_owned(),
+                    level: level.to_owned(),
+                    rpc: rpc.to_owned(),
+                }
+            }
             _ => panic!(
                 "budget-known:{number}: not `board N WORLD LEVEL RPC`, WORLD daemon or madsim, \
-                 LEVEL ordered or fast-wal, RPC a budgeted one: {line:?}"
+                 LEVEL ordered, RPC a budgeted one: {line:?}"
             ),
         })
         .collect()

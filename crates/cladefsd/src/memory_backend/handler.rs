@@ -382,14 +382,13 @@ const DISK_FLUSH_COALESCE_BYTES: usize = 2 << 20;
 #[cfg(target_os = "linux")]
 const DISK_FLUSH_COALESCE_COMMITS: usize = 64;
 
-/// Minimum adaptive group-commit linger window for concurrent `Fsync::FastWal` disk commits
-/// (mirrors `local_cell::fast_wal::MIN_LINGER`, doc-29).
+/// Minimum adaptive group-commit linger window for concurrent urgent disk commits.
 #[cfg(target_os = "linux")]
-const FAST_WAL_ADAPTIVE_MIN_LINGER: Duration = Duration::from_micros(250);
+const URGENT_ADAPTIVE_MIN_LINGER: Duration = Duration::from_micros(250);
 
-/// Maximum adaptive group-commit linger window for concurrent `Fsync::FastWal` disk commits.
+/// Maximum adaptive group-commit linger window for concurrent urgent disk commits.
 #[cfg(target_os = "linux")]
-const FAST_WAL_ADAPTIVE_MAX_LINGER: Duration = Duration::from_millis(1);
+const URGENT_ADAPTIVE_MAX_LINGER: Duration = Duration::from_millis(1);
 
 /// Maximum capacity of a single pooled async-commit snapshot buffer kept for reuse.
 #[cfg(target_os = "linux")]
@@ -3610,7 +3609,7 @@ impl Vm {
             dirty,
             mut pending_discards,
             budget,
-            waits_for_fast_wal,
+            waits_for_durable,
         ) = {
             let Some(disk) = self.regions[index].disk_mut() else {
                 return Ok(Err(Errno::EINVAL));
@@ -3628,7 +3627,7 @@ impl Vm {
                 std::mem::take(&mut disk.dirty),
                 disk.pending_discards.clone(),
                 disk.private_budget_pages,
-                disk.blocks.cell().waits_for_fast_wal(),
+                false,
             )
         };
         let described = self.regions[index].described.clone();
@@ -3701,7 +3700,7 @@ impl Vm {
             }
         };
         let total_bytes: u64 = runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
-        let can_async = disk_commit_can_async(is_guest_runs, sync, waits_for_fast_wal, budget);
+        let can_async = disk_commit_can_async(is_guest_runs, sync, waits_for_durable, budget);
         if can_async {
             if runs.is_empty() && pending_discards.is_empty() {
                 self.commit_runs_buf = runs;
@@ -12836,7 +12835,7 @@ struct DiskOutcome {
     error: Option<String>,
 }
 
-/// Per-disk adaptive group-commit linger tracker for `Fsync::FastWal` (`urgent`) commits:
+/// Per-disk adaptive group-commit linger tracker for urgent commits:
 /// - 0 ms linger when serial/idle (`!recent_concurrency`).
 /// - Short EWMA-RTT linger (`(ewma_flush_us / 8).clamp(250 µs, 1 ms)`) when concurrent commits
 ///   have recently overlapped on this disk, coalescing trailing commits inside
@@ -12844,27 +12843,27 @@ struct DiskOutcome {
 ///   returning to 0 ms as soon as concurrency subsides.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
-struct FastWalDiskBatcher {
+struct UrgentDiskBatcher {
     ewma_flush_us: u64,
     recent_concurrency: bool,
 }
 
 #[cfg(target_os = "linux")]
-impl Default for FastWalDiskBatcher {
+impl Default for UrgentDiskBatcher {
     fn default() -> Self {
         Self { ewma_flush_us: 2_000, recent_concurrency: false }
     }
 }
 
 #[cfg(target_os = "linux")]
-impl FastWalDiskBatcher {
+impl UrgentDiskBatcher {
     fn linger(&self, cap: Duration) -> Option<Duration> {
         if !self.recent_concurrency {
             return None;
         }
         let target_us = (self.ewma_flush_us / 8).clamp(
-            FAST_WAL_ADAPTIVE_MIN_LINGER.as_micros() as u64,
-            FAST_WAL_ADAPTIVE_MAX_LINGER.as_micros() as u64,
+            URGENT_ADAPTIVE_MIN_LINGER.as_micros() as u64,
+            URGENT_ADAPTIVE_MAX_LINGER.as_micros() as u64,
         );
         let dur = Duration::from_micros(target_us).min(cap);
         if dur.is_zero() { None } else { Some(dur) }
@@ -12889,7 +12888,7 @@ struct FlushState<B = CellBlocks> {
     queued_bytes: usize,
     urgent_flush: usize,
     urgent_queued: usize,
-    fast_wal_batchers: HashMap<u64, FastWalDiskBatcher>,
+    urgent_batchers: HashMap<u64, UrgentDiskBatcher>,
     next_seq: u64,
     enqueued_seq: HashMap<u64, u64>,
     flushed_seq: HashMap<u64, u64>,
@@ -12942,7 +12941,7 @@ impl<B> Default for FlushState<B> {
             queued_bytes: 0,
             urgent_flush: 0,
             urgent_queued: 0,
-            fast_wal_batchers: HashMap::new(),
+            urgent_batchers: HashMap::new(),
             next_seq: 1,
             enqueued_seq: HashMap::new(),
             flushed_seq: HashMap::new(),
@@ -13108,9 +13107,9 @@ impl<B> FlushShared<B> {
     /// within backpressure limits, returns `QueueFull(commit)` if the caller should fall back to
     /// `Vm` backpressure waiting, or `DiskFailed` if `commit.disk_id` already failed.
     ///
-    /// When `urgent` is true (`Fsync::FastWal`), marks the queued entry urgent so `flush_thread`
-    /// bypasses `DISK_FLUSH_COALESCE_WINDOW` immediately while still coalescing any commits that
-    /// arrive while a flush is already in flight.
+    /// When `urgent` is true, marks the queued entry urgent so `flush_thread` bypasses
+    /// `DISK_FLUSH_COALESCE_WINDOW` immediately while still coalescing any commits that arrive
+    /// while a flush is already in flight.
     fn try_enqueue_bounded(
         &self,
         commit: QueuedCommit<B>,
@@ -13147,7 +13146,7 @@ impl<B> FlushShared<B> {
             if s.in_flight == Some(commit.disk_id)
                 || s.queue.iter().any(|(c, _, _, _)| c.disk_id == commit.disk_id)
             {
-                s.fast_wal_batchers.entry(commit.disk_id).or_default().note_concurrent();
+                s.urgent_batchers.entry(commit.disk_id).or_default().note_concurrent();
             }
             s.urgent_queued += 1;
         }
@@ -13220,10 +13219,10 @@ impl<B> FlushState<B> {
         }
         let window = if self.urgent_queued > 0 {
             if !*front_urgent {
-                // Never delay an urgent Fast WAL commit behind a non-urgent disk's coalesce window.
+                // Never delay an urgent commit behind a non-urgent disk's coalesce window.
                 return None;
             }
-            self.fast_wal_batchers.get(&front.disk_id).and_then(|b| b.linger(coalesce_window))?
+            self.urgent_batchers.get(&front.disk_id).and_then(|b| b.linger(coalesce_window))?
         } else {
             coalesce_window
         };
@@ -14388,7 +14387,7 @@ where
                                 if had_urgent {
                                     let has_more =
                                         s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
-                                    s.fast_wal_batchers.entry(disk_id).or_default().observe(
+                                    s.urgent_batchers.entry(disk_id).or_default().observe(
                                         batch_len,
                                         has_more,
                                         flush_elapsed,
@@ -14848,7 +14847,7 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
         s.outcomes.remove(&disk_id);
         s.enqueued_seq.remove(&disk_id);
         s.flushed_seq.remove(&disk_id);
-        s.fast_wal_batchers.remove(&disk_id);
+        s.urgent_batchers.remove(&disk_id);
     }
 
     fn has_pending(&self, disk_id: u64) -> bool {
@@ -15761,17 +15760,17 @@ struct CommitVqWorkerConfig {
 /// via [`CommitWorker`] before `FlushWorker` runs `blocks.flush()` (including commits carrying
 /// `pending_discards` or larger than `MAX_ASYNC_DISK_COMMIT_BYTES`, which stream in bounded 4 MiB
 /// chunks with atomic single-flush grouping; board 16673). Must be `false` whenever
-/// `waits_for_fast_wal` is true (`Fsync::FastWal`, doc-29) so the guest never receives an ack
-/// before Fast WAL durability, and `false` for `sync` (`COMMIT_UPLOADED`), quiesce/snapshot
-/// (`!is_guest_runs`), or eager reclaim (`budget == 0`).
+/// `waits_for_durable` is true so the guest never receives an ack before durability, and `false`
+/// for `sync` (`COMMIT_UPLOADED`), quiesce/snapshot (`!is_guest_runs`), or eager reclaim
+/// (`budget == 0`).
 #[cfg(target_os = "linux")]
 fn disk_commit_can_async(
     is_guest_runs: bool,
     sync: bool,
-    waits_for_fast_wal: bool,
+    waits_for_durable: bool,
     budget: u64,
 ) -> bool {
-    is_guest_runs && !sync && !waits_for_fast_wal && budget > 0
+    is_guest_runs && !sync && !waits_for_durable && budget > 0
 }
 
 /// Evaluates whether a deferred `CommitVqWorker` completion for `(disk_id, target_seq)` is ready
@@ -16300,7 +16299,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                     if let Some(s) = fp.active.as_ref() {
                                         let disk_id = s.disk_id;
                                         let halted = s.blocks.cell().halted();
-                                        let sync_flush = s.blocks.cell().waits_for_fast_wal();
+                                        let sync_flush = false;
                                         let disk_size = s.disk_size;
                                         let fast_allowed = s.fast_allowed;
                                         vq_fast_commit_gen_counter =
@@ -18767,14 +18766,13 @@ mod commit_worker_tests {
         assert_eq!(parse_vq_commit_req(&bad_wrap, disk_size, ps, &mut runs), Err(Errno::EINVAL));
     }
 
-    /// Doc-29 Fast WAL on `F_DISK`: urgent commits bypass the 5 ms `DISK_FLUSH_COALESCE_WINDOW`,
-    /// hold durability (`flushed_seq` < `target_seq`) until the gated flush finishes, wake
-    /// subscribed private `vq_bell` pipes (verified via `POLLIN`, not timeout) even if
-    /// `shared.bell` was consumed by another waiter, and propagate flush errors as `Ok(Err(()))`
-    /// (mapped to `EIO`).
+    /// Urgent disk commits on `F_DISK`: bypass the 5 ms `DISK_FLUSH_COALESCE_WINDOW`, hold
+    /// durability (`flushed_seq` < `target_seq`) until the gated flush finishes, wake subscribed
+    /// private `vq_bell` pipes (verified via `POLLIN`, not timeout) even if `shared.bell` was
+    /// consumed by another waiter, and propagate flush errors as `Ok(Err(()))` (mapped to `EIO`).
     #[cfg(target_os = "linux")]
     #[test]
-    fn urgent_fast_wal_flush_bypasses_coalesce_window_and_tracks_flushed_seq() {
+    fn urgent_disk_flush_bypasses_coalesce_window_and_tracks_flushed_seq() {
         struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
         impl Drop for ReleaseOnDrop {
             fn drop(&mut self) {
@@ -18807,7 +18805,7 @@ mod commit_worker_tests {
             move |_, batch| {
                 let disk_id = batch[0].disk_id;
                 if disk_id == 8 {
-                    return Err("injected fast-wal append failure".into());
+                    return Err("injected urgent flush failure".into());
                 }
                 {
                     let (mu, cv) = &*entered_cb;
@@ -18863,7 +18861,7 @@ mod commit_worker_tests {
             let (g2, _) = cv.wait_timeout_while(g, Duration::from_secs(5), |&mut e| !e).unwrap();
             assert!(*g2, "urgent flush lingered behind coalesce window");
         }
-        // Vsock commit path must never ack asynchronously when `waits_for_fast_wal` is true, or
+        // Vsock commit path must never ack asynchronously when `waits_for_durable` is true, or
         // for quiesce/sync/eager-budget commits (board 16673).
         assert!(disk_commit_can_async(true, false, false, 64));
         assert!(!disk_commit_can_async(true, false, true, 64));
@@ -18921,7 +18919,7 @@ mod commit_worker_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn urgent_fast_wal_adaptive_linger_coalesces_concurrent_commits_and_resets_when_serial() {
+    fn urgent_disk_adaptive_linger_coalesces_concurrent_commits_and_resets_when_serial() {
         let mut state: FlushState<()> = FlushState::default();
         let t0 = Instant::now();
         let cap = Duration::from_secs(1);
@@ -18946,7 +18944,7 @@ mod commit_worker_tests {
         assert_eq!(state.linger_remaining(t0, cap), None);
 
         // Concurrent overlap arms adaptive linger based on EWMA flush RTT (clamped to 250us..1ms).
-        let batcher = state.fast_wal_batchers.entry(7).or_default();
+        let batcher = state.urgent_batchers.entry(7).or_default();
         batcher.observe(2, false, Duration::from_millis(8));
         // EWMA = (2000*3 + 8000)/4 = 3500 us -> 3500/8 = 437 us.
         assert_eq!(state.linger_remaining(t0, cap), Some(Duration::from_micros(437)));
@@ -18980,7 +18978,7 @@ mod commit_worker_tests {
 
         // When concurrency subsides (single-commit batch with no more queued for this disk),
         // recent_concurrency resets to false and linger drops immediately back to 0 ms.
-        state.fast_wal_batchers.get_mut(&7).unwrap().observe(1, false, Duration::from_millis(8));
+        state.urgent_batchers.get_mut(&7).unwrap().observe(1, false, Duration::from_millis(8));
         assert_eq!(state.linger_remaining(t0, cap), None);
     }
 

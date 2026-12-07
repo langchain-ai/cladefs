@@ -123,7 +123,7 @@ async fn reopened_daemons_compute_what_live_ones_hold() {
 #[madsim::test]
 async fn hosts_whose_cache_disk_died_boot_again() {
     let (bucket, _) = crate::world();
-    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT, None);
+    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT);
     let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
     let host = nodes[0].id();
     served(host, crate::STARTED_WITHIN).await.unwrap();
@@ -315,7 +315,7 @@ fn kind(finding: &str) -> String {
 /// The run (the module's docs): what its checks found, if anything.
 pub(crate) async fn reopening() -> Result<(), String> {
     let (bucket, faults, objects) = crate::world_of_objects();
-    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT, None);
+    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT);
     let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
     let world = Arc::new(World { host: nodes[0].id(), root: roots[0].clone(), objects, faults });
     // The workload drives the host from the VM manager's node, which outlives the host's crashes.
@@ -1006,7 +1006,7 @@ async fn shadowed(
         |b| b.name(format!("shadow {number}")).ip(ip),
         move || {
             let (seat, root, home) = (seat.clone(), root.clone(), Home::Shared(bucket.clone()));
-            async move { crate::boot_at(seat, &root, home, KEPT, None).await }
+            async move { crate::boot_at(seat, &root, home, KEPT).await }
         },
     );
     host_fs::copy_disk(world.host, shadow.id());

@@ -78,84 +78,24 @@ impl Clock {
     }
 }
 
-/// Default S3 Express One Zone append-part limit per object (doc-29).
-pub const MAX_PARTS: u32 = 10_000;
-
-#[derive(Clone)]
-enum StoredBytes {
-    Frozen(Bytes),
-    Appended(Vec<u8>),
-}
-
-impl StoredBytes {
-    fn len(&self) -> usize {
-        match self {
-            Self::Frozen(b) => b.len(),
-            Self::Appended(v) => v.len(),
-        }
-    }
-
-    fn to_bytes(&self) -> Bytes {
-        match self {
-            Self::Frozen(b) => b.clone(),
-            Self::Appended(v) => Bytes::from(v.to_vec()), // Appended to after: a copy.
-        }
-    }
-
-    fn slice(&self, range: std::ops::Range<usize>) -> Bytes {
-        match self {
-            Self::Frozen(b) => b.slice(range),
-            Self::Appended(v) => Bytes::from(v[range].to_vec()), // Appended to after: a copy.
-        }
-    }
-
-    fn extend(&mut self, tail: &[u8]) {
-        match self {
-            Self::Frozen(b) => {
-                let mut v = Vec::with_capacity((b.len() + tail.len()).next_power_of_two());
-                v.extend_from_slice(b);
-                v.extend_from_slice(tail);
-                *self = Self::Appended(v);
-            }
-            Self::Appended(v) => v.extend_from_slice(tail),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct Stored {
-    bytes: StoredBytes,
+    bytes: Bytes,
     e_tag: String,
     modified: SystemTime,
-    /// Number of appends/writes that produced this object (for S3 Express `MaxParts`, doc-29).
-    appends: u32,
 }
 
+#[derive(Default)]
 struct Objects {
     objects: BTreeMap<String, Stored>,
     /// The number of the last version stored, whose ETag it is.
     versions: u64,
     /// The requests served, by kind.
     requests: BTreeMap<&'static str, u64>,
-    /// Total request body bytes served, by kind (`put`, `append`).
+    /// Total request body bytes served, by kind (`put`).
     bytes: BTreeMap<&'static str, u64>,
     /// What it answers every request, if it is told to answer them all so (board 5861).
     answer: Option<StatusCode>,
-    /// Maximum appends per object before rejecting with 412 (`MaxParts`, doc-29).
-    max_appends: u32,
-}
-
-impl Default for Objects {
-    fn default() -> Self {
-        Self {
-            objects: BTreeMap::new(),
-            versions: 0,
-            requests: BTreeMap::new(),
-            bytes: BTreeMap::new(),
-            answer: None,
-            max_appends: MAX_PARTS,
-        }
-    }
 }
 
 impl Objects {
@@ -286,7 +226,7 @@ impl S3Server {
         objects.lock().unwrap().requests.clone()
     }
 
-    /// Total request body bytes served so far, by kind (`put`, `append`).
+    /// Total request body bytes served so far, by kind (`put`).
     pub fn request_bytes(&self) -> BTreeMap<&'static str, u64> {
         let objects = self.objects.as_ref().expect("a server of its own");
         objects.lock().unwrap().bytes.clone()
@@ -300,12 +240,6 @@ impl S3Server {
         objects.lock().unwrap().answer = answer;
     }
 
-    /// cladefs: sets the maximum number of appends per object before returning 412 (`MaxParts`,
-    /// doc-29).
-    pub fn set_max_appends(&self, max_appends: u32) {
-        let objects = self.objects.as_ref().expect("a server of its own");
-        objects.lock().unwrap().max_appends = max_appends;
-    }
     /// Its bucket's objects, through cladefs's client, as a host reaches S3: for other crates'
     /// tests (TASK-449).
     pub fn objects(&self) -> Arc<dyn object_store::ObjectStore> {
@@ -315,7 +249,7 @@ impl S3Server {
     }
 
     /// Opens an [`crate::object_bucket::ObjectBucket`] pointed at `s3://cladefs/{prefix}` on this
-    /// in-memory S3 server, with full `AppendObject` (`x-amz-write-offset-bytes`) support.
+    /// in-memory S3 server.
     pub fn bucket(&self, prefix: &str) -> Arc<crate::object_bucket::ObjectBucket> {
         let url = format!("s3://{BUCKET}/{prefix}");
         let client = &crate::client::Client::DEFAULT;
@@ -655,55 +589,6 @@ async fn serve(
             Response::new(Full::new(Bytes::from(xml)))
         }
         (&Method::PUT, key) => {
-            let offset_header = match header("x-amz-write-offset-bytes") {
-                Ok(v) => v,
-                Err(code) => return status(code),
-            };
-            if let Some(offset_header) = offset_header {
-                objects.count("append");
-                objects.count_bytes("append", body.len());
-                let Ok(offset) = offset_header.parse::<u64>() else {
-                    return status(StatusCode::BAD_REQUEST);
-                };
-                let (e_tag, size) = if offset == 0 {
-                    if objects.objects.contains_key(key) {
-                        return status(StatusCode::PRECONDITION_FAILED);
-                    }
-                    objects.versions += 1;
-                    let e_tag = format!("\"{}\"", objects.versions);
-                    let size = body.len();
-                    let stored = Stored {
-                        bytes: StoredBytes::Frozen(body),
-                        e_tag: e_tag.clone(),
-                        modified: clock.now(),
-                        appends: 1,
-                    };
-                    objects.objects.insert(key.to_owned(), stored);
-                    (e_tag, size)
-                } else {
-                    let max_appends = objects.max_appends;
-                    let next_version = objects.versions + 1;
-                    let Some(there) = objects.objects.get_mut(key) else {
-                        return status(StatusCode::PRECONDITION_FAILED);
-                    };
-                    if there.bytes.len() as u64 != offset || there.appends >= max_appends {
-                        return status(StatusCode::PRECONDITION_FAILED);
-                    }
-                    there.bytes.extend(&body);
-                    there.appends += 1;
-                    there.modified = clock.now();
-                    let e_tag = format!("\"{next_version}\"");
-                    there.e_tag = e_tag.clone();
-                    let size = there.bytes.len();
-                    objects.versions = next_version;
-                    (e_tag, size)
-                };
-                return Response::builder()
-                    .header("etag", e_tag)
-                    .header("x-amz-object-size", size)
-                    .body(Full::default())
-                    .unwrap();
-            }
             objects.count("put");
             objects.count_bytes("put", body.len());
             let there = objects.objects.get(key);
@@ -728,12 +613,7 @@ async fn serve(
             }
             objects.versions += 1;
             let e_tag = format!("\"{}\"", objects.versions);
-            let stored = Stored {
-                bytes: StoredBytes::Frozen(body),
-                e_tag: e_tag.clone(),
-                modified: clock.now(),
-                appends: 1,
-            };
+            let stored = Stored { bytes: body, e_tag: e_tag.clone(), modified: clock.now() };
             objects.objects.insert(key.to_owned(), stored);
             Response::builder().header("etag", e_tag).body(Full::default()).unwrap()
         }
@@ -783,7 +663,7 @@ async fn serve(
                 None => (
                     answer.status(StatusCode::OK),
                     size,
-                    if is_head { Bytes::new() } else { stored.bytes.to_bytes() },
+                    if is_head { Bytes::new() } else { stored.bytes.clone() },
                 ),
                 Some(range) if range.start >= size || range.start >= range.end => {
                     let answer = answer.status(StatusCode::RANGE_NOT_SATISFIABLE);
@@ -831,79 +711,54 @@ mod tests {
     use crate::bucket::Bucket as _;
 
     #[tokio::test]
-    async fn s3_server_appends_and_prefix_latencies() {
+    async fn s3_server_prefix_latencies_and_bandwidth() {
         let server = S3Server::start(None);
-        server.set_prefix_latency("wal/", Duration::from_millis(15));
-        server.set_prefix_latency("cold/", Duration::from_millis(0));
+        server.set_prefix_latency("slow/", Duration::from_millis(15));
+        server.set_prefix_latency("fast/", Duration::from_millis(0));
 
-        let wal = crate::object_bucket::tests::s3(&server, "wal", &crate::client::Client::DEFAULT);
-        let cold =
-            crate::object_bucket::tests::s3(&server, "cold", &crate::client::Client::DEFAULT);
+        let slow =
+            crate::object_bucket::tests::s3(&server, "slow", &crate::client::Client::DEFAULT);
+        let fast =
+            crate::object_bucket::tests::s3(&server, "fast", &crate::client::Client::DEFAULT);
 
         let t0 = std::time::Instant::now();
-        assert_eq!(wal.append("seg", 0, Bytes::from_static(b"hello ")).await.unwrap(), 6);
-        assert_eq!(wal.append("seg", 6, Bytes::from_static(b"fast ")).await.unwrap(), 11);
-        assert_eq!(wal.append("seg", 11, Bytes::from_static(b"wal!")).await.unwrap(), 15);
-        assert!(
-            t0.elapsed() >= Duration::from_millis(40),
-            "expected >= 3 * 15ms prefix latency on wal/, got {:?}",
-            t0.elapsed()
-        );
-        assert_eq!(wal.get("seg").await.unwrap().bytes, b"hello fast wal!");
-        assert_eq!(
-            wal.get_range("seg", crate::bucket::ByteRange::Bounded(6..11)).await.unwrap(),
-            b"fast "
-        );
-
-        cold.put("obj", Bytes::from_static(b"cold-bytes"), crate::bucket::PutMode::Overwrite)
+        for i in 0..3 {
+            slow.put(
+                &format!("seg-{i}"),
+                Bytes::from_static(b"hello"),
+                crate::bucket::PutMode::Overwrite,
+            )
             .await
             .unwrap();
-        assert_eq!(cold.get("obj").await.unwrap().bytes, b"cold-bytes");
+        }
+        assert!(
+            t0.elapsed() >= Duration::from_millis(40),
+            "expected >= 3 * 15ms prefix latency on slow/, got {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(slow.get("seg-0").await.unwrap().bytes, b"hello");
+
+        fast.put("obj", Bytes::from_static(b"cold-bytes"), crate::bucket::PutMode::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(fast.get("obj").await.unwrap().bytes, b"cold-bytes");
         let reqs = server.requests();
-        assert_eq!(reqs.get("append").copied(), Some(2));
-        assert_eq!(reqs.get("put").copied(), Some(2));
-
-        // Verify `precise_sleep` does not suffer Tokio's +1.15 ms 1 ms-wheel overshoot on Linux,
-        // and measure 0 ms vs 2 ms loopback append timing.
-        let fast = S3Server::start(None);
-        fast.set_prefix_latency("wal0/", Duration::ZERO);
-        fast.set_prefix_latency("wal2/", Duration::from_millis(2));
-        let b0 = crate::object_bucket::tests::s3(&fast, "wal0", &crate::client::Client::DEFAULT);
-        let b2 = crate::object_bucket::tests::s3(&fast, "wal2", &crate::client::Client::DEFAULT);
-        let chunk = Bytes::from(vec![0x5Au8; 16 << 10]);
-        b0.append("s", 0, chunk.clone()).await.unwrap();
-        let t0 = std::time::Instant::now();
-        let mut off = chunk.len() as u64;
-        for _ in 0..100 {
-            off = b0.append("s", off, chunk.clone()).await.unwrap();
-        }
-        let avg0_us = t0.elapsed().as_micros() / 100;
-
-        b2.append("s", 0, chunk.clone()).await.unwrap();
-        let t2 = std::time::Instant::now();
-        let mut off2 = chunk.len() as u64;
-        for _ in 0..20 {
-            off2 = b2.append("s", off2, chunk.clone()).await.unwrap();
-        }
-        let avg2_us = t2.elapsed().as_micros() / 20;
-        eprintln!("s3_server 16KiB append avg: 0ms={avg0_us}us  2ms={avg2_us}us");
-        assert!(avg2_us >= 1900, "2ms append faster than 1.9ms: {avg2_us}us");
+        assert_eq!(reqs.get("put").copied(), Some(4));
 
         // Verify per-prefix bandwidth modeling (`set_prefix_network`) and `request_bytes()`.
         let bw = S3Server::start(None);
-        bw.set_prefix_network("wal/", Duration::from_millis(2), Some(10_000_000));
-        let bbw = crate::object_bucket::tests::s3(&bw, "wal", &crate::client::Client::DEFAULT);
+        bw.set_prefix_network("bw/", Duration::from_millis(2), Some(10_000_000));
+        let bbw = crate::object_bucket::tests::s3(&bw, "bw", &crate::client::Client::DEFAULT);
         let big = Bytes::from(vec![0x77u8; 100_000]);
         let t_bw = std::time::Instant::now();
-        bbw.append("s", 0, big.clone()).await.unwrap();
-        bbw.append("s", big.len() as u64, big.clone()).await.unwrap();
+        bbw.put("s0", big.clone(), crate::bucket::PutMode::Overwrite).await.unwrap();
+        bbw.put("s1", big.clone(), crate::bucket::PutMode::Overwrite).await.unwrap();
         assert!(
             t_bw.elapsed() >= Duration::from_millis(22),
             "expected >= 2 * (2ms + 10ms) for 100KB at 10MB/s, got {:?}",
             t_bw.elapsed()
         );
         let bytes = bw.request_bytes();
-        assert_eq!(bytes.get("put").copied(), Some(100_000));
-        assert_eq!(bytes.get("append").copied(), Some(100_000));
+        assert_eq!(bytes.get("put").copied(), Some(200_000));
     }
 }

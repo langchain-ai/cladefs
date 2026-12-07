@@ -15,7 +15,7 @@ BUCKET_PID=$!
 
 _tries=0
 while [ "$_tries" -lt 200 ]; do
-    if grep -qE "BUCKET_READY|FASTWAL_BUCKET_READY" /tmp/bucket.log 2>/dev/null; then
+    if grep -q "BUCKET_READY" /tmp/bucket.log 2>/dev/null; then
         break
     fi
     if ! kill -0 "$BUCKET_PID" 2>/dev/null; then
@@ -27,7 +27,7 @@ while [ "$_tries" -lt 200 ]; do
     sleep 0.05
 done
 
-if ! grep -qE "BUCKET_READY|FASTWAL_BUCKET_READY" /tmp/bucket.log 2>/dev/null; then
+if ! grep -q "BUCKET_READY" /tmp/bucket.log 2>/dev/null; then
     echo "COLOCATED_BUCKET_READY_TIMEOUT" >&2
     cat /tmp/bucket.log >&2 || true
     exit 1

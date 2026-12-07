@@ -818,41 +818,33 @@ message CreateCellRequest {
   CellKind kind = 7;
   // Once a version to copy: versions fork straight, ForkCell's `version`.
   // 9 (`replicas`) and 11 (`force`): retired with peer-replicated commits (doc-21, hotbed question 592).
-  reserved 8, 9, 11;
-  reserved "replicas", "force";
-  // What its guest's fsync waits for (doc-12, doc-29): FSYNC_LEVEL_FAST_WAL needs `fast_wal = true`.
+  // 13 (`fast_wal`): retired with Fast WAL (hotbed question 711).
+  reserved 8, 9, 11, 13;
+  reserved "replicas", "force", "fast_wal";
+  // What its guest's fsync waits for (doc-12).
   FsyncLevel fsync = 10;
   // Optional per-cell uploader interval in milliseconds (hotbed question 534). Unset keeps the
   // daemon default; 0 or values past 24 hours are refused (INVALID_ARGUMENT).
   optional uint64 upload_interval_ms = 12;
-  // Whether the cell uses Fast WAL commits backed by appendable zonal object storage (doc-29):
-  // compute nodes stay stateless cache-only with zero local disk fsyncs. Unset keeps what the
-  // cell's head says (and makes a new cell without Fast WAL); true enables Fast WAL (refused with
-  // ENOTSUP if CLADEFSD_FAST_WAL_BUCKET is unset); false disables Fast WAL, flushing any active
-  // WAL on take.
-  optional bool fast_wal = 13;
   // Whether to create a standalone (parentless) host-local ephemeral cell (doc-25): kept on host
   // SSD alone, encrypted under the tenant's KMS key, never uploaded to the bucket, with no
-  // versions and no bucket reference. Must be a new cell (`cell == 0`) with `token`,
-  // `upload_interval_ms`, and `fast_wal` unset and `fsync == FSYNC_LEVEL_ORDERED`
+  // versions and no bucket reference. Must be a new cell (`cell == 0`) with `token` and
+  // `upload_interval_ms` unset and `fsync == FSYNC_LEVEL_ORDERED`
   // (INVALID_ARGUMENT otherwise).
   bool ephemeral = 14;
 }
 
-// What a guest's fsync, fdatasync, msync and O_SYNC wait for in a cell (doc-12, doc-29).
-// Its sync, syncfs and unmount wait for its commits durable in the fast WAL in a fast-WAL cell,
-// and uploaded in any other.
+// What a guest's fsync, fdatasync, msync and O_SYNC wait for in a cell (doc-12).
+// Its sync, syncfs and unmount wait for its commits uploaded.
 enum FsyncLevel {
   // In the daemon's memory, in order: survives what leaves the daemon alive.
   FSYNC_LEVEL_ORDERED = 0;
   // Deprecated: mapped to FSYNC_LEVEL_ORDERED with a warning.
   FSYNC_LEVEL_LOCAL = 1 [deprecated = true];
-  // Retired with peer-replicated commits (doc-21, hotbed question 592).
-  reserved 2;
-  reserved "FSYNC_LEVEL_REPLICATED";
-  // Appended to the cell's fast WAL in appendable zonal object storage, or uploaded to the cold
-  // regional bucket: survives losing the writer's host with zero local disk state (doc-29).
-  FSYNC_LEVEL_FAST_WAL = 3;
+  // 2 (`FSYNC_LEVEL_REPLICATED`): retired with peer-replicated commits (doc-21, hotbed question 592).
+  // 3 (`FSYNC_LEVEL_FAST_WAL`): retired with Fast WAL (hotbed question 711).
+  reserved 2, 3;
+  reserved "FSYNC_LEVEL_REPLICATED", "FSYNC_LEVEL_FAST_WAL";
 }
 
 // What a cell holds, which says what opens it (the type's name is renamed with the rest,
@@ -989,13 +981,10 @@ message ForkCellRequest {
   // keeps the version's; smaller than the version's, or misaligned to grow a disk cell,
   // INVALID_ARGUMENT. A persistent cell's of a version alone (INVALID_ARGUMENT otherwise).
   optional uint64 capacity = 14;
-  // Optional level of the new cell (board 16393, hotbed question 696), as CreateCell's `fast_wal` and `fsync`: unset
-  // makes it at the Ordered level, as before; true makes it at the Fast WAL level, its zonal made
-  // record created before the call returns and its fork's protocol in the background (doc-33),
-  // ENOTSUP if CLADEFSD_FAST_WAL_BUCKET is unset. A persistent cell's of a version alone
-  // (INVALID_ARGUMENT otherwise).
-  optional bool fast_wal = 15;
-  // What its guest's fsync waits for: FSYNC_LEVEL_FAST_WAL needs `fast_wal = true`.
+  // 15 (`fast_wal`): retired with Fast WAL (hotbed question 711).
+  reserved 15;
+  reserved "fast_wal";
+  // What its guest's fsync waits for.
   FsyncLevel fsync = 16;
 }
 
@@ -1267,18 +1256,11 @@ message StatCellResponse {
   uint64 inherited_extents = 20;
   // Once the version of its cell a copy was of: versions are forked straight.
   // 22, 24..=28: retired with peer-replicated commits (doc-21, hotbed question 592).
-  reserved 21, 22, 24, 25, 26, 27, 28;
-  reserved "replicas", "configuration", "degraded", "members_up", "active_replicas", "forced_after";
+  // 29..=31: retired with Fast WAL (hotbed question 711).
+  reserved 21, 22, 24, 25, 26, 27, 28, 29, 30, 31;
+  reserved "replicas", "configuration", "degraded", "members_up", "active_replicas", "forced_after", "fast_wal", "fast_wal_bucket", "fast_wal_degraded";
   // What its guest's fsync waits for, as its writer's taking found it.
   FsyncLevel fsync = 23;
-  // Whether the cell uses Fast WAL commits backed by appendable zonal object storage (doc-29).
-  bool fast_wal = 29;
-  // URL of the appendable zonal bucket holding the cell's active fast WAL, empty if not using
-  // Fast WAL.
-  string fast_wal_bucket = 30;
-  // Whether the cell's fast WAL bucket is degraded and commits are falling back to cold regional
-  // bucket uploads.
-  bool fast_wal_degraded = 31;
   // Whether this cell is a host-local ephemeral cell (doc-25): kept on host SSD alone, never
   // uploaded to the bucket.
   bool ephemeral = 32;

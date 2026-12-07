@@ -246,7 +246,7 @@ Omitting `--mode` defaults to `always` when `--body` is empty and `on_demand` wh
 
 The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every persistent on-disk and
 bucket format family (bucket layout, bucket events, format gates, cell directories, cell records,
-replica directories, ephemeral hosts, extent frames, fast WAL, block devices, Fxfs, all KMS
+replica directories, ephemeral hosts, extent frames, block devices, Fxfs, all KMS
 backends, and Firecracker snapshot extent state) is pinned by its golden corpus under
 `formats/<family>/`, while upgrade gating is collapsed to **two linear monotonic ratchet numbers**
 stored in each bucket's `formats` object (`storage` for the host binary release train, and `fxfs`
@@ -332,8 +332,8 @@ The user's rule (2026-11-15, TASK-433): cladefs holds what it caches in memory o
 The user's rule (2026-12-06, after board 16619): `fsync` (`VIRTIO_EXTENT_COMMIT_DIRTY` on `F_DISK`,
 and the FUSE/9P/NFS/Fxfs sync paths) does the minimum work needed to satisfy its ordering or
 durability guarantee—nothing else. Keep the commit reply path limited to capturing dirty data and
-enforcing the requested barrier (`Ordered` copies and enqueues; `FastWal` waits for WAL
-durability); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
+enforcing the requested barrier (`Ordered` copies and enqueues; stronger durability levels wait for
+their barrier); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
 flushing, large-commit writeback, compaction, verification) onto background threads or tasks so it
 never stalls guest `fsync` replies.
 

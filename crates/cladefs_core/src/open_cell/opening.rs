@@ -179,12 +179,11 @@ impl Opening {
                 public: open_cell.is_public(),
                 committed: open_cell.committed()?,
                 // An unborn cell's commits in its log, uploaded once its head is made: what its
-                // uploader has left (review 737 #4486). No Fast WAL cell is left unborn.
+                // uploader has left (review 737 #4486).
                 durable: open_cell.upload_status()?.map(|upload| {
                     local_cell::upload::InspectedDurability {
                         uploaded: upload.uploaded,
                         pending_bytes: upload.pending_bytes,
-                        fast_wal: None,
                     }
                 }),
                 ephemeral: open_cell.is_ephemeral(),

@@ -12,9 +12,7 @@
 //! ([`serve`]) before its hosts boot, as a cloud serves a bucket before its hosts do: every
 //! opening of that URL in the simulation then reaches that one store, through every layer a
 //! bucket's requests go through otherwise. What a simulation serves is its to degrade
-//! ([`crate::faults::Seeded`]), a cloud region's link each. Its appends, which a bucket of a
-//! process's memory takes one at a time, are one at a time across its openings too, as a cloud's
-//! are across its hosts.
+//! ([`crate::faults::Seeded`]), a cloud region's link each.
 //!
 //! A URL no simulation serves names a new store, as outside madsim.
 
@@ -24,10 +22,8 @@ use std::sync::{Arc, Mutex};
 /// What each simulation serves, by its URL: the simulation's, by its thread, as madsim runs each
 /// on one, so that simulations sharing a process share none; never a simulated node's, as a
 /// cloud is no host's.
-static SERVED: Mutex<Vec<(std::thread::ThreadId, String, Cloud)>> = Mutex::new(Vec::new());
-
-/// A store served, and what its appends take turns by.
-pub(crate) type Cloud = (Arc<dyn ObjectStore>, Arc<tokio::sync::Mutex<()>>);
+static SERVED: Mutex<Vec<(std::thread::ThreadId, String, Arc<dyn ObjectStore>)>> =
+    Mutex::new(Vec::new());
 
 /// `url`, as [`url::Url`] spells it: what [`serve`] and [`at`] know it by.
 fn spelled(url: &str) -> String {
@@ -40,13 +36,13 @@ pub fn serve(url: &str, objects: Arc<dyn ObjectStore>) {
     let (simulation, url) = (std::thread::current().id(), spelled(url));
     let mut served = SERVED.lock().unwrap();
     served.retain(|(of, at, _)| (*of, at) != (simulation, &url));
-    served.push((simulation, url, (objects, Arc::default())));
+    served.push((simulation, url, objects));
 }
 
 /// What this simulation serves at `url`, if anything.
-pub(crate) fn at(url: &url::Url) -> Option<Cloud> {
+pub(crate) fn at(url: &url::Url) -> Option<Arc<dyn ObjectStore>> {
     let simulation = std::thread::current().id();
     let served = SERVED.lock().unwrap();
     let found = served.iter().find(|(of, at, _)| *of == simulation && at == url.as_str());
-    found.map(|(_, _, cloud)| cloud.clone())
+    found.map(|(_, _, objects)| objects.clone())
 }

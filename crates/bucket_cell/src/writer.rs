@@ -75,7 +75,7 @@ const STATE_EVERY: u64 = 256;
 pub enum Open {
     /// Its first state written, then the record read, before it serves: what a host whose WAL
     /// holds some of the cell needs, as its open acknowledges and trims that WAL's prefix the cell
-    /// holds (rule `wal_acks_after_state`), and a cell with an active fast WAL (FastWal.tla's
+    /// holds (rule `wal_acks_after_state`), opens eagerly.
     /// `stateFirst`), whose takeover the lazy open is not modelled against.
     Eager,
     /// Open once recovered, its first state's PUT in the background, counted by its first
@@ -96,14 +96,13 @@ struct First {
     named: Vec<layout::Version>,
 }
 
-/// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names, the
-/// versions it names that its writer cut, and whether it crosses the fast WAL switch; numbered
-/// once it is to be written ([`Writer::numbered`]).
+/// cladefs: a state of a writer's, as [`Writer::write_state`] builds it: the head it names and
+/// the versions it names that its writer cut; numbered once it is to be written
+/// ([`Writer::numbered`]).
 struct Prepared {
     next: layout::Head,
     named: BTreeSet<u64>,
     removed_named: BTreeSet<u64>,
-    switched: bool,
     retire_through: Option<u64>,
 }
 
@@ -116,7 +115,6 @@ struct UncountedPub {
     through: Option<u64>,
     named: BTreeSet<u64>,
     removed_named: BTreeSet<u64>,
-    switched: bool,
 }
 
 /// The bytes of an object a writer uploads, read only as its upload goes, within the writer's
@@ -308,17 +306,6 @@ struct Inner {
     /// WAL replays on a new epoch, while fresh retries of already-gone IDs are omitted (review 853
     /// #5000, review 855 #5003).
     inherited_dropped: BTreeSet<u64>,
-    /// cladefs: a fast WAL head update (`head.fast_wal`) applied atomically in the same head swap
-    /// that acknowledges `through >= through_segment` ([`Writer::activate_fast_wal_past`], doc-29).
-    fast_wal_switch: Option<(u64, Option<layout::FastWal>)>,
-    /// cladefs: own-extent keys already uploaded directly to the cold bucket by the fast WAL
-    /// large-write optimization (doc-29); skipped by [`Writer::upload_segment`] for zero double
-    /// upload.
-    preuploaded_own: BTreeSet<String>,
-    /// cladefs: own-extent keys currently being pre-uploaded by [`Writer::put_large_extent`]
-    /// (doc-29); [`Writer::upload_segment`] awaits any matching entry so the fast WAL writer and
-    /// cold uploader never race to PUT the same large extent concurrently.
-    preuploading_own: BTreeMap<String, Arc<tokio::sync::Notify>>,
     /// cladefs (layout 39): what its next state is numbered: past every number it handed out
     /// ([`Writer::numbered`]), whether or not that state landed or counted.
     next_state: u64,
@@ -346,13 +333,11 @@ struct Inner {
     cached_root: Option<Option<Arc<[u8]>>>,
 }
 
-/// What an acknowledgement names ([`Writer::naming`]): the last segment, the versions cut at the
-/// ends of those it names, each with its segment, and the fast-WAL switch if this acknowledgement
-/// crosses its target.
+/// What an acknowledgement names ([`Writer::naming`]): the last segment and the versions cut at
+/// the ends of those it names, each with its segment.
 struct Naming {
     through: u64,
     cuts: Vec<(u64, layout::NewVersion)>,
-    fast_wal_switch: Option<Option<layout::FastWal>>,
 }
 
 struct Pending {
@@ -452,7 +437,7 @@ impl<B: Bucket> Writer<B> {
         // holds a walk or a recovery of the cell's objects, which inline would make this future,
         // and every future up an opening's chain holding it, as large, each copied two or three
         // times into its poll's frame in a debug build: past a madsim test thread's stack.
-        let opening = held.opening.take();
+        let opens_later = std::mem::take(&mut held.opens_later);
         // The versions its claim's read found named, acknowledged if no take was mid-way then: the
         // newest state its predecessor's, the epoch before its own, or the 38 head this claim
         // converted. Else a newer predecessor's state may land yet, naming versions another
@@ -464,9 +449,16 @@ impl<B: Bucket> Writer<B> {
         let claimed_versions = if trusted { held.head.versions.clone() } else { Vec::new() };
         // The footers its freeze's walk read, which its recovery reads no more.
         let mut walked = recovery::Footers::new();
-        if let Some(opening) = &opening {
-            let (frozen, footers) = Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
-            let mut frozen = opening.apply(cell, frozen)?;
+        if opens_later {
+            let (mut frozen, footers) =
+                Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
+            if frozen.fast_wal.is_some() || frozen.level == Some(layout::Fsync::FastWal) {
+                return Err(Error::Corrupt(format!(
+                    "{cell}: cell state names Fast WAL (doc-29, hotbed question 711), which has \
+                     been removed; refusing to open as a Standard cell because acknowledged \
+                     commits may sit in a fast WAL bucket alone"
+                )));
+            }
             // cladefs: naming what it named, its versions among them (rule `versions_carried`).
             if !rules().versions_carried {
                 frozen.versions.clear();
@@ -497,11 +489,7 @@ impl<B: Bucket> Writer<B> {
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
-        // A cell with an active fast WAL opens eagerly (doc-33, Take: its takeover's replay is
-        // not modelled against the lazy open).
-        let fast_wal =
-            held.head.fast_wal.as_ref().is_some_and(|fast_wal| fast_wal.active.is_some());
-        let lazy = open == Open::Lazy && !fast_wal;
+        let lazy = open == Open::Lazy;
         let mut writer = Self {
             bucket,
             cell,
@@ -517,9 +505,6 @@ impl<B: Bucket> Writer<B> {
                 stopped: None,
                 dropped,
                 inherited_dropped,
-                fast_wal_switch: None,
-                preuploaded_own: BTreeSet::new(),
-                preuploading_own: BTreeMap::new(),
                 next_state,
                 cuts: Vec::new(),
                 since_state: 0,
@@ -539,7 +524,7 @@ impl<B: Bucket> Writer<B> {
             paths,
             first: None,
         };
-        match (opening.is_some(), lazy) {
+        match (opens_later, lazy) {
             (false, _) => {}
             // Its first state's PUT begun, counted before anything is acknowledged.
             (true, true) => writer.first = Some(writer.first_state(claimed_versions).await?),
@@ -850,13 +835,19 @@ impl<B: Bucket> Writer<B> {
             };
             (footer, framed, own)
         };
-        // Upload own-extents via `create_own_once`, which coordinates with concurrent Fast WAL
-        // pre-uploads in either order (fast-WAL-first or cold-first) so each key is created once.
+        // Upload own-extents, validating each framed own-extent's part CRCs and structure before
+        // publishing (board 12295).
         span.set_count(trace::EXTENTS, own.len() as u64);
         let bytes = framed.len + own.iter().map(|(_, body)| body.len).sum::<u64>();
         span.set_count(trace::BYTES, bytes);
         let creates = futures::stream::iter(own).map(|(key, body)| async move {
-            self.create_own_once(&key, Some(segment), body).await
+            let check = |bytes: &[u8]| {
+                extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))
+            };
+            match self.create(&key, &body, check).await? {
+                Created::Created(_) => Ok(()),
+                Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another extent"))),
+            }
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
         let at_once = if crate::buggify!(0.5) { 1 } else { OWN_AT_ONCE };
@@ -881,9 +872,6 @@ impl<B: Bucket> Writer<B> {
             Err(error) => Err(self.stop(error)),
             Ok(Created::Created(_)) => {
                 failpoint!("writer::uploaded");
-                // Its objects, uploaded, go. `preuploaded_own` entries stay until `acknowledge`
-                // retires the segment so a late Fast WAL pre-upload for the same segment never
-                // repeats a completed PUT.
                 let mut inner = self.inner();
                 if let Some(pending) = inner.pending.get_mut(&segment) {
                     pending.objects = None;
@@ -895,135 +883,6 @@ impl<B: Bucket> Writer<B> {
                 Err(self.stop(Error::Corrupt(format!("{key} holds another segment"))))
             }
         }
-    }
-
-    /// Creates own-extent `key` at most once across concurrent cold segment uploads and Fast WAL
-    /// large-extent pre-uploads (doc-29): reserves `key` in `preuploading_own` with a drop guard so
-    /// neither cold-first nor fast-WAL-first uploads can race on the same key. When `bucket_segment`
-    /// is provided and already acknowledged in the cold head (`inner.state.through`), skips reading
-    /// `body` so a lazy Fast WAL upload racing with local segment acknowledgement never fails with
-    /// `ENOENT` or poisons the writer (board 14444).
-    async fn create_own_once(
-        &self,
-        key: &str,
-        bucket_segment: Option<u64>,
-        body: Body,
-    ) -> Result<(), Error> {
-        struct InFlightGuard<'a, B: Bucket> {
-            writer: &'a Writer<B>,
-            key: String,
-            notify: Arc<tokio::sync::Notify>,
-        }
-        impl<B: Bucket> Drop for InFlightGuard<'_, B> {
-            fn drop(&mut self) {
-                self.writer.inner().preuploading_own.remove(&self.key);
-                self.notify.notify_waiters();
-            }
-        }
-        let notify = loop {
-            let wait = {
-                let mut inner = self.inner();
-                if let Some(error) = &inner.stopped {
-                    return Err(error.clone());
-                }
-                if bucket_segment
-                    .is_some_and(|seg| inner.state.through.is_some_and(|through| seg <= through))
-                {
-                    return Ok(());
-                }
-                if inner.preuploaded_own.contains(key) {
-                    return Ok(());
-                }
-                if let Some(notify) = inner.preuploading_own.get(key) {
-                    Some(notify.clone())
-                } else {
-                    let notify = Arc::new(tokio::sync::Notify::new());
-                    inner.preuploading_own.insert(key.to_owned(), notify.clone());
-                    break notify;
-                }
-            };
-            if let Some(notify) = wait {
-                let notified = notify.notified();
-                if self.inner().preuploading_own.contains_key(key) {
-                    notified.await;
-                }
-            }
-        };
-        let _guard = InFlightGuard { writer: self, key: key.to_owned(), notify };
-        // Always validate the framed own-extent's part CRCs and structure before uploading so
-        // neither cold upload nor Fast WAL pre-upload can ever publish damaged data (board 12295).
-        let check = |bytes: &[u8]| {
-            extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))
-        };
-        match self.create(key, &body, check).await? {
-            Created::Created(_) => {
-                self.inner().preuploaded_own.insert(key.to_owned());
-                Ok(())
-            }
-            Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another extent"))),
-        }
-    }
-
-    /// cladefs: uploads a large own-extent directly to the cold bucket before referencing it
-    /// metadata-only in the fast WAL (doc-29, `largeBeforeWal`), and records `key` so the later
-    /// cold segment upload skips re-uploading it (zero double upload).
-    pub async fn put_large_extent(&self, key: &str, bytes: Vec<u8>) -> Result<(), Error> {
-        self.create_own_once(key, None, Body::from(bytes)).await.map_err(|err| self.stop(err))
-    }
-
-    /// cladefs: uploads a lazily-read large own-extent belonging to `bucket_segment` under this
-    /// writer's upload [`Budget`], skipping the read if `bucket_segment` was already acknowledged
-    /// in the cold head (board 14444).
-    pub async fn put_large_extent_for_segment(
-        &self,
-        key: &str,
-        bucket_segment: u64,
-        body: Body,
-    ) -> Result<(), Error> {
-        self.create_own_once(key, Some(bucket_segment), body).await.map_err(|err| self.stop(err))
-    }
-
-    /// cladefs: swaps `head.fast_wal` immediately to `fast_wal` (doc-29), used when a writer
-    /// activates its fast WAL without needing to flush recovered segments first.
-    pub async fn activate_fast_wal(&self, fast_wal: Option<layout::FastWal>) -> Result<(), Error> {
-        if let Some(error) = &self.inner().stopped {
-            return Err(error.clone());
-        }
-        if self.states {
-            // cladefs: a state, counted by its GET, before the first append to the new WAL.
-            return self
-                .write_state(false, |head| layout::Head { fast_wal: fast_wal.clone(), ..head })
-                .await;
-        }
-        let mut held = self.held.lock().await;
-        if held.head.fast_wal == fast_wal {
-            return Ok(());
-        }
-        let mut next = held.head.clone();
-        next.fast_wal = fast_wal;
-        match head::swap(&*self.bucket, self.cell, &held, next).await {
-            Ok(swapped) => {
-                *held = swapped;
-                Ok(())
-            }
-            Err(error) => Err(self.stop(error)),
-        }
-    }
-
-    /// cladefs: writes its first state, naming what its head holds, counted by a GET of the record
-    /// (doc-33): of a writer whose head was made holding its progress, a cell made here at the
-    /// Fast WAL level, whose WAL its making named. Fails, fenced, if a take claimed the record since.
-    pub async fn write_first_state(&self) -> Result<(), Error> {
-        if !self.states {
-            return Ok(());
-        }
-        self.write_state(true, |head| head).await
-    }
-
-    /// cladefs: schedules `head.fast_wal = fast_wal` to land atomically in the same head CAS that
-    /// acknowledges `through >= through_segment` (doc-29, `activateAfterFlush`).
-    pub fn activate_fast_wal_past(&self, through_segment: u64, fast_wal: Option<layout::FastWal>) {
-        self.inner().fast_wal_switch = Some((through_segment, fast_wal));
     }
 
     /// Maximum consecutive local `EIO` retries when reading an admitted upload [`Body`]
@@ -1166,7 +1025,7 @@ impl<B: Bucket> Writer<B> {
         self.bucket.rewritable(&layout::head(self.cell)).await;
         let (through, pruned_ids) = {
             let mut held = self.held.lock().await;
-            let Some(Naming { through, cuts, fast_wal_switch }) = self.naming()? else {
+            let Some(Naming { through, cuts }) = self.naming()? else {
                 return Ok(self.inner().state.through);
             };
             if held.head.end <= through {
@@ -1187,15 +1046,9 @@ impl<B: Bucket> Writer<B> {
                 if let Some(landed) = self.landed(&held.head) {
                     next.checkpoint = Some((landed, self.epoch));
                 }
-                if let Some(fast_wal) = &fast_wal_switch {
-                    next.fast_wal = fast_wal.clone();
-                }
                 match head::swap(&*self.bucket, self.cell, &held, next).await {
                     Ok(swapped) => *held = swapped,
                     Err(error) => return Err(self.stop(error)),
-                }
-                if fast_wal_switch.is_some() {
-                    self.inner().fast_wal_switch = None;
                 }
             }
             // Only check snapshot survival when this acknowledgment actually cut versions (and
@@ -1244,9 +1097,6 @@ impl<B: Bucket> Writer<B> {
                 break;
             }
             let Pending { footer, data_len, .. } = entry.remove();
-            for (_, location) in footer.own(self.paths) {
-                inner.preuploaded_own.remove(&*location.key);
-            }
             if footer.contents.frees.iter().any(|extent| extent.cell == self.cell.id) {
                 inner.cached_spent = None;
             }
@@ -1377,9 +1227,7 @@ impl<B: Bucket> Writer<B> {
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
             let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
             inner.cuts.extend(fresh);
-            let switch = (inner.fast_wal_switch.as_ref()).is_some_and(|(at, _)| through >= *at);
             !inner.cuts.is_empty()
-                || switch
                 || inner.since_state >= STATE_EVERY
                 || inner.uncounted_pub.is_some()
         };
@@ -1399,7 +1247,6 @@ impl<B: Bucket> Writer<B> {
             through: prepared.retire_through,
             named: prepared.named.clone(),
             removed_named: prepared.removed_named.clone(),
-            switched: prepared.switched,
         });
     }
 
@@ -1419,10 +1266,8 @@ impl<B: Bucket> Writer<B> {
         let fresh_cuts =
             cuts.iter().any(|(at, _)| *at <= through && before.is_none_or(|done| *at > done));
         let retiring = u64::try_from(inner.pending.range(..=through).count()).unwrap_or(u64::MAX);
-        let switch = (inner.fast_wal_switch.as_ref()).is_some_and(|(at, _)| through >= *at);
         Ok(!inner.cuts.is_empty()
             || fresh_cuts
-            || switch
             || inner.since_state.saturating_add(retiring) >= STATE_EVERY
             || inner.uncounted_pub.is_some())
     }
@@ -1483,7 +1328,7 @@ impl<B: Bucket> Writer<B> {
         acknowledging: Option<(u64, &[(u64, layout::NewVersion)])>,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<Prepared, Error> {
-        let (mut next, prev_named, named, prior_removed, switched, retire_through) = {
+        let (mut next, prev_named, named, prior_removed, retire_through) = {
             let inner = self.inner();
             if let Some(error) = &inner.stopped {
                 return Err(error.clone());
@@ -1531,17 +1376,9 @@ impl<B: Bucket> Writer<B> {
             {
                 next.checkpoint = Some((landed, self.epoch));
             }
-            let switched_now = (inner.fast_wal_switch.as_ref())
-                .filter(|(at, _)| effective_through.is_some_and(|through| through >= *at))
-                .map(|(_, fast_wal)| fast_wal.clone());
-            if let Some(fast_wal) = &switched_now {
-                next.fast_wal = fast_wal.clone();
-            }
-            let switched =
-                switched_now.is_some() || inner.uncounted_pub.as_ref().is_some_and(|p| p.switched);
             let prior_removed =
                 inner.uncounted_pub.as_ref().map(|p| p.removed_named.clone()).unwrap_or_default();
-            (next, prev_named, named, prior_removed, switched, retire_through)
+            (next, prev_named, named, prior_removed, retire_through)
         };
         next = change(next);
         let end = next.end;
@@ -1579,7 +1416,7 @@ impl<B: Bucket> Writer<B> {
             false => Vec::new(),
         };
         next.state = held.head.state;
-        Ok(Prepared { next, named, removed_named, switched, retire_through })
+        Ok(Prepared { next, named, removed_named, retire_through })
     }
 
     /// cladefs: the number of the state about to be written, `next_state`'s, never handed out
@@ -1617,7 +1454,7 @@ impl<B: Bucket> Writer<B> {
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
         }
-        let Prepared { mut next, named, removed_named, switched, retire_through } = prepared;
+        let Prepared { mut next, named, removed_named, retire_through } = prepared;
         if let Some(through) = retire_through {
             self.retire_locked(inner, through)?;
         }
@@ -1627,9 +1464,6 @@ impl<B: Bucket> Writer<B> {
         held.head = next;
         inner.cuts.retain(|(_, cut)| !named.contains(&cut.id));
         inner.since_state = 0;
-        if switched {
-            inner.fast_wal_switch = None;
-        }
         let covered: Vec<u64> =
             (inner.cut_at.iter()).filter(|&(_, &at)| at < end).map(|(&id, _)| id).collect();
         for id in covered {
@@ -1732,8 +1566,7 @@ impl<B: Bucket> Writer<B> {
         self.bucket.rewritable(&layout::head(self.cell)).await;
         {
             let mut held = self.held.lock().await;
-            let Some(Naming { through: now_through, cuts, fast_wal_switch }) = self.naming()?
-            else {
+            let Some(Naming { through: now_through, cuts }) = self.naming()? else {
                 if held.head.token == final_token && held.head.promoting.is_none() {
                     return Ok(self.inner().state.through);
                 }
@@ -1764,15 +1597,9 @@ impl<B: Bucket> Writer<B> {
                 next.checkpoint = Some((through, self.epoch));
                 next.token = final_token;
                 next.promoting = None;
-                if let Some(fast_wal) = &fast_wal_switch {
-                    next.fast_wal = fast_wal.clone();
-                }
                 match head::swap(&*self.bucket, self.cell, &held, next).await {
                     Ok(swapped) => *held = swapped,
                     Err(error) => return Err(self.stop(error)),
-                }
-                if fast_wal_switch.is_some() {
-                    self.inner().fast_wal_switch = None;
                 }
             } else if held.head.token != final_token || held.head.promoting.is_some() {
                 return Err(self.stop(Error::Corrupt(format!(
@@ -1789,10 +1616,7 @@ impl<B: Bucket> Writer<B> {
                 if *entry.key() > through {
                     break;
                 }
-                let Pending { footer, .. } = entry.remove();
-                for (_, location) in footer.own(self.paths) {
-                    inner.preuploaded_own.remove(&*location.key);
-                }
+                entry.remove();
             }
             inner.state = state;
             inner.cached_spent = None;
@@ -1825,10 +1649,7 @@ impl<B: Bucket> Writer<B> {
                 if *entry.key() > through {
                     break;
                 }
-                let Pending { footer, .. } = entry.remove();
-                for (_, location) in footer.own(self.paths) {
-                    inner.preuploaded_own.remove(&*location.key);
-                }
+                entry.remove();
             }
             inner.state = state;
             inner.cached_spent = None;
@@ -1872,10 +1693,7 @@ impl<B: Bucket> Writer<B> {
             true => inner.pending.range(..=through).flat_map(cut).collect(),
             false => inner.pending.iter().flat_map(cut).collect(),
         };
-        let fast_wal_switch = (inner.fast_wal_switch.as_ref())
-            .filter(|(target_seg, _)| through >= *target_seg)
-            .map(|(_, fast_wal)| fast_wal.clone());
-        Ok(Some(Naming { through, cuts, fast_wal_switch }))
+        Ok(Some(Naming { through, cuts }))
     }
 
     /// cladefs: the checkpoint this writer landed that `head` names not, its newest, if any: one

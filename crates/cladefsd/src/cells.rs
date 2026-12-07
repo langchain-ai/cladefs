@@ -1542,10 +1542,6 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
     let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
-    let (fast_wal_config, fast_wal_large_extent) = match crate::storage::fast_wal_config(daemon)? {
-        Some((config, large_extent)) => (Some(config), large_extent),
-        None => (None, local_cell::fast_wal::DEFAULT_LARGE_EXTENT),
-    };
     Ok(local_cell::upload::Options {
         cache,
         held,
@@ -1553,8 +1549,6 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
         token,
         interval,
         upload_closed: upload_closed(),
-        fast_wal_config,
-        fast_wal_large_extent,
         ..Default::default()
     })
 }
@@ -1648,15 +1642,9 @@ pub(super) fn create(
     Box::pin(made_cell(daemon, path, capacity, cell, making))
 }
 
-/// How [`create`] makes a cell: placed at a token, of a kind, with its fast WAL mode and uploader
-/// interval, ephemeral or not.
-type Making = (
-    Option<u64>,
-    Kind,
-    Option<Option<bucket_cell::layout::Fsync>>,
-    Option<std::time::Duration>,
-    bool,
-);
+/// How [`create`] makes a cell: placed at a token, of a kind, with its uploader interval,
+/// ephemeral or not.
+type Making = (Option<u64>, Kind, Option<std::time::Duration>, bool);
 
 /// [`create`]'s making, unboxed.
 async fn made_cell(
@@ -1664,7 +1652,7 @@ async fn made_cell(
     path: PathBuf,
     capacity: u64,
     cell: CellId,
-    (token, kind, fast_wal, upload_interval, ephemeral): Making,
+    (token, kind, upload_interval, ephemeral): Making,
 ) -> Result<CellId, CellError> {
     // Let go of once the work is done.
     let _held = hold(daemon, &path).await?;
@@ -1733,7 +1721,7 @@ async fn made_cell(
     })
     .await?;
     if ephemeral {
-        if cell.id != 0 || token.is_some() || fast_wal.is_some() || upload_interval.is_some() {
+        if cell.id != 0 || token.is_some() || upload_interval.is_some() {
             return Err(Errno::EINVAL.into());
         }
         return attached_detailed(daemon, &path, async |keeping| {
@@ -1756,15 +1744,14 @@ async fn made_cell(
         (_, 0) | (0, _) => return Err(Errno::EINVAL.into()),
         (_, _) => CellOf::Taken(cell),
     };
-    // cladefs: the Fast WAL mode its call asked for, which its taking gives the cell's head
-    // (doc-29); and any per-cell uploader interval override (hotbed question 534). For a newly
+    // cladefs: apply any per-cell uploader interval override (hotbed question 534). For a newly
     // minted cell created in a `.staging-*` directory, keep `UNMADE` (`owned-holder:<hex>`) on
     // disk until `commit_staged` publishes the canonical directory (review 446 #2820).
     let staged_new = cell.id == 0
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-"));
     let made = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { fast_wal, interval, ..keeping };
+        let keeping = local_cell::upload::Options { interval, ..keeping };
         if staged_new {
             OpenCell::create_placed_staged_on(
                 &daemon.host,
@@ -1792,29 +1779,24 @@ async fn made_cell(
 
 /// cladefs: makes `minted`, a new cell whose ID its bucket's allocator just gave
 /// ([`new_managed_cell`]), in its canonical directory `path` on `daemon`, which must not exist
-/// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, in the Fast WAL mode and
-/// with the upload interval asked for (board 16305, doc-33 "Cells made off the bucket path"): made
-/// on the host, its head created by its opening, in the background at the Ordered level, and
-/// closed behind, the daemon's drain waiting for it, so that making it waits for no bucket. Its
-/// next opening here waits for that close, and goes on from its taking with no take.
+/// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, with the upload
+/// interval asked for (board 16305, doc-33 "Cells made off the bucket path"): made on the host,
+/// its head created by its opening, in the background at the Ordered level, and closed behind, the
+/// daemon's drain waiting for it, so that making it waits for no bucket. Its next opening here
+/// waits for that close, and goes on from its taking with no take.
 pub(super) async fn create_minted(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
     minted: CellId,
-    (token, kind, fast_wal, upload_interval): (
-        Option<u64>,
-        Kind,
-        Option<Option<bucket_cell::layout::Fsync>>,
-        Option<std::time::Duration>,
-    ),
+    (token, kind, upload_interval): (Option<u64>, Kind, Option<std::time::Duration>),
 ) -> Result<CellId, CellError> {
     let _held = hold(daemon, &path).await?;
     let checked = path.clone();
     blocking(move || if exists(&checked)? { Err(Errno::EEXIST) } else { Ok(()) }).await?;
     let (made, closing) = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { fast_wal, interval, ..keeping };
+        let keeping = local_cell::upload::Options { interval, ..keeping };
         let of = CellOf::Minted(minted);
         OpenCell::create_placed_closing_on(
             &daemon.host,
@@ -2479,10 +2461,8 @@ pub(super) async fn fork_of_version(
 
 /// cladefs: forks the version `version` of `cell` on `daemon` to a new cell of `child_tenant`'s,
 /// its ID its bucket's allocator's ([`new_managed_cell`]), in its canonical directory on `disk`,
-/// placed at `token` if given, of `capacity` bytes if not 0, at the level `fast_wal` asks if given
-/// (board 16393: at the Fast WAL level, its zonal made record created before it returns), as
-/// `tenant`, if given, asks of a version of another tenant's (board 16305, doc-33 "Cells made off
-/// the bucket path"): made on the
+/// placed at `token` if given, of `capacity` bytes if not 0, as `tenant`, if given, asks of a
+/// version of another tenant's (board 16305, doc-33 "Cells made off the bucket path"): made on the
 /// host, opened at once on the version's state as the host holds it ([`OpenCell::fork_local`]), its
 /// capacity set there, a local commit, and closed. Its fork's protocol runs in the background, and
 /// its next opening here adopts it with no wait: the call writes nothing to any bucket, nor waits
@@ -2493,7 +2473,7 @@ pub(super) async fn fork_local(
     daemon: &Arc<Daemon>,
     (cell, version, tenant): (CellId, u64, Option<u64>),
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
-    (token, capacity, fast_wal): (Option<u64>, u64, Option<Option<bucket_cell::layout::Fsync>>),
+    (token, capacity): (Option<u64>, u64),
 ) -> Result<(CellId, PathBuf), CellError> {
     // The version first: refused, nothing is minted (a version of a bucket no root records,
     // `NotFound`, board 15163).
@@ -2549,7 +2529,6 @@ pub(super) async fn fork_local(
         // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options { fast_wal, ..keeping };
             let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
             kept.open_cell.fork_local(&path, (child, token), opening).await
         })
@@ -3569,10 +3548,9 @@ async fn unborn_ended_behind(
     let cleanup = daemon.cleanup_work.track();
     drop(daemon.spawn(async move {
         let _cleanup = cleanup;
-        let (token, planned) = making.await;
+        let (token, _planned) = making.await;
         let holder = bucket.random_u64();
-        let deleted =
-            bucket_cell::lifecycle::delete_as_made(&*bucket, cell, (holder, token), &planned);
+        let deleted = bucket_cell::lifecycle::delete(&*bucket, cell, holder, token);
         if let Err(err) = deleted.await {
             log::warn!("cladefsd: ending the head of cell {cell}, deleted as it was made: {err}");
         }

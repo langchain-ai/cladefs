@@ -15,20 +15,16 @@ filegroup(
 _DEEP_CFGS = [
     "bucket/BucketRelocationsForks.cfg",
     "ephemeral/EphemeralDeep.cfg",
-    "fast-wal/FastWalDeep.cfg",
     "part-slabs/PartSlabsWide.cfg",
-    "shared-fast-wal/SharedFastWalReopenDeep.cfg",
 ]
 
 _SPECS = [
     "bucket",
     "buckets",
     "ephemeral",
-    "fast-wal",
     "part-slabs",
     "placed-parts",
     "promote",
-    "shared-fast-wal",
 ]
 
 [

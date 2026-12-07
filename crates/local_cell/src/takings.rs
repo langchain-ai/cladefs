@@ -10,9 +10,7 @@
 //! next opening here writes nothing:
 //!
 //! - **Its taking** ([`Takings::keep`]): the head as its writer last wrote it, which the next
-//!   opening goes on from with no take, if the head is still that object ([`head::Read::left_by`]);
-//!   of a cell at the Fast WAL level, with where its writer left its epoch's WAL, which the next
-//!   opening's goes on with at the same epoch, fencing nothing (board 16392, [`Kept`]).
+//!   opening goes on from with no take, if the head is still that object ([`head::Read::left_by`]).
 //! - **Its unborn cell** ([`Unborn`]): a cell made here, a root or a local fork, whose head its
 //!   making creates in the background, closed before the making was done. Its close waits for
 //!   nothing: what the next opening here opens on (its state, keys and planned head) and the making
@@ -21,12 +19,11 @@
 //!   taking; its commits left behind, the host's daemon is told to upload them
 //!   ([`Takings::on_unuploaded`]).
 
-use crate::fast_wal::WalLeft;
 use crate::upload::Failure;
 use bucket_cell::State;
 use bucket_cell::head;
 use bucket_cell::keys::Ring;
-use bucket_cell::layout::{self, CellId, Head};
+use bucket_cell::layout::{CellId, Head};
 use futures::future::{BoxFuture, Shared};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -85,41 +82,11 @@ impl Unborn {
 pub(crate) struct Kept {
     /// The head as the writer last wrote it, held.
     pub(crate) held: head::Held,
-    /// Where it left the fast WAL its head names active at its own epoch, which it ended cleanly,
-    /// every commit it held acknowledged cold (specs/fast-wal's `Close`): none for a head naming
-    /// none.
-    pub(crate) wal: Option<WalLeft>,
 }
 
 impl Kept {
-    /// What a writer left with no fast WAL, its head naming none, or a cell made here whose
-    /// making is done ([`Takings::settle`]): a fast WAL its head names is taken again, as no
-    /// writer of it said where it left it.
     pub(crate) fn of(held: head::Held) -> Self {
-        Self { held, wal: None }
-    }
-
-    /// Whether an opening wanting a fast WAL if `want_fast_wal` goes on from it, the cell's head,
-    /// of epoch `epoch`, naming `active` the WAL active (board 16392): with no fast WAL, as its
-    /// writer left none; or with the WAL of the head's own epoch, as its writer left it, of the
-    /// kind it left. Never with a WAL of an epoch before, which a take fences.
-    pub(crate) fn continues(
-        &self,
-        epoch: u64,
-        active: Option<&layout::ActiveWal>,
-        want_fast_wal: bool,
-    ) -> bool {
-        match (active, &self.wal) {
-            (None, None) => !want_fast_wal,
-            (Some(active), Some(wal)) => {
-                let kind = matches!(
-                    (wal, &active.shared),
-                    (WalLeft::Cell { .. }, None) | (WalLeft::Stream, Some(_))
-                );
-                want_fast_wal && active.epoch == epoch && kind
-            }
-            (None, Some(_)) | (Some(_), None) => false,
-        }
+        Self { held }
     }
 }
 

@@ -7,6 +7,8 @@ updated_date: '2026-11-25 00:00'
 ---
 # Fast WAL commits: appendable object storage without load-bearing local state
 
+> **Removed (2026-12-06, board 16674, hotbed question 711):** Appendable object-storage Fast WAL (`[fast_wal]`, `FsyncLevel::FastWal`, per-cell and host-shared v2/v3 WAL objects, zonal `<C>made` records, `specs/fast-wal`, `specs/shared-fast-wal`, and `formats/fast-wal`) was removed to be replaced by a POSIX WAL (`Fsync::Wal`) that runs on local NVMe or attached zonal block storage (EBS / Hyperdisk / CSI PVC) across any cloud or self-hosted deployment. Frozen `bucket-layout` v31..=39 decoders stay intact and refuse stored heads/states naming Fast WAL on `take`; native GCS gRPC and S3 Express One Zone support for cold buckets remain intact. See [dead-ends/fast-wal-appendable-object-storage.md](../../dead-ends/fast-wal-appendable-object-storage.md). This document is kept as a historical record of the removed design.
+
 Design, 2026-11-25. Peer-replicated commits (doc-21) remain supported for environments without an
 appendable fast object store (bare metal, R2, local files).
 

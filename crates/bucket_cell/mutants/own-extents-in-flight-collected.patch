@@ -5,12 +5,12 @@
 # Killer: sim::everything
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -1666,7 +1666,7 @@ impl<'a> Pass<'a> {
-                     goes(!named && !self.touched.contains(key) && !self.ahead(kind))
+@@ -2158,7 +2158,7 @@ impl<'a> Pass<'a> {
+                 // not the one whose extents the live taker replays.
+                 Kind::Extent { .. } => {
+                     let trusted = !self.mid_take || !rules().trusted_cleanup;
+-                    goes(trusted && !named && !self.ahead(kind))
++                    goes(trusted && !named)
                  }
-                 // Once no segment will name it.
--                Kind::Extent { .. } => goes(!named && !self.ahead(kind)),
-+                Kind::Extent { .. } => goes(!named),
-                 // cladefs: the head slots of formats before 29, which nothing of this one reads.
-                 Kind::Former { cell, format } => return Err(Error::Format { cell, format }),
-                 // A head stays, a deleted cell's too, final, fencing its writers, which no swap of
+                 // cladefs: a writer's per-epoch state (doc-33), as [`Pass::state_goes`] says.
+                 Kind::State { epoch, n, .. } => goes(self.state_goes(epoch, n)),

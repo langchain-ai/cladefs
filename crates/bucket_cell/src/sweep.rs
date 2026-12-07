@@ -99,16 +99,6 @@ pub struct Limits {
     pub shredded: Option<Arc<BTreeSet<u64>>>,
     /// Optional streaming GC metrics observer notified once per completed cell pass.
     pub observer: Option<Arc<dyn Observer>>,
-    /// Trusted fast WAL buckets `(url, bucket)` whose dead-cell `<cell>wal/` objects are reclaimed
-    /// during cell passes and swept after full-bucket sweeps (board 14460, review 483 #3041).
-    pub fast_buckets: Vec<(String, Arc<crate::any_bucket::AnyBucket>)>,
-    /// Optional opener for fast WAL bucket URLs named by dead heads that are not already in
-    /// `fast_buckets` (board 14460).
-    pub fast_wal_opener: Option<crate::collector::FastWalOpener>,
-    /// Whether `fast_buckets` belong exclusively to this cold bucket so dead-cell `<cell>wal/`
-    /// reclamation and orphan fast-bucket sweeps may delete WAL objects (review 484 #3052,
-    /// review 486 #3067).
-    pub exclusive_fast_buckets: bool,
 }
 
 impl std::fmt::Debug for Limits {
@@ -121,9 +111,6 @@ impl std::fmt::Debug for Limits {
             .field("stop", &self.stop)
             .field("shredded", &self.shredded)
             .field("observer", &self.observer.as_ref().map(|_| ".."))
-            .field("fast_buckets", &self.fast_buckets.len())
-            .field("fast_wal_opener", &self.fast_wal_opener.as_ref().map(|_| ".."))
-            .field("exclusive_fast_buckets", &self.exclusive_fast_buckets)
             .finish()
     }
 }
@@ -434,85 +421,12 @@ impl Sweep {
         };
         if let Some(cell) = named {
             let cells = futures::stream::iter([Ok(cell)]);
-            return self.over(bucket, copies, shredded, cells, &bounds, observe).await.0;
+            return self.over(bucket, copies, shredded, cells, &bounds, observe).await;
         }
-        let scoped_to_own = own.is_some();
-        let own_number = copies.as_ref().map(|(_, number)| *number);
         let listing = Counted::new(bucket.clone(), bounds.pacer.clone());
         let cells = crate::cell::listed(&listing);
-        let (mut swept, mut refused_in_a_row) =
-            self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+        let mut swept = self.over(bucket, copies, shredded, cells, &bounds, observe).await;
         swept.requests += listing.requests();
-        if swept.stopped.is_none()
-            && limits.exclusive_fast_buckets
-            && !limits.fast_buckets.is_empty()
-        {
-            let fast_started = Instant::now();
-            let collector = Collector::new()
-                .budget(bounds.budget.clone())
-                .exclusive_fast_buckets(limits.exclusive_fast_buckets);
-            let mut halted: Option<Stopped> = None;
-            for (url, fast) in &limits.fast_buckets {
-                if let Some(halt) = bounds.halted(refused_in_a_row) {
-                    halted.get_or_insert(halt);
-                    break;
-                }
-                let cold_counted = Counted::new(bucket.clone(), bounds.pacer.clone());
-                let fast_counted = Counted::new(fast.clone(), bounds.pacer.clone());
-                let check_halt = |refused| {
-                    if let Some(stop) = bounds.halted(refused) {
-                        halted.get_or_insert(stop);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                match collector
-                    .sweep_fast_bucket_controlled(
-                        &cold_counted,
-                        scoped_to_own,
-                        own_number,
-                        (url, &fast_counted),
-                        refused_in_a_row,
-                        check_halt,
-                    )
-                    .await
-                {
-                    Ok(out) => {
-                        swept.report += out.report;
-                        refused_in_a_row = out.refused_in_a_row;
-                        swept.failed += out.failed_count;
-                        if let Some(err) = out.failed {
-                            log::error!("cladefs-gc: sweeping fast WAL bucket {url}: {err}");
-                        }
-                        if let Some(refused) = out.unlisted {
-                            log::error!(
-                                "cladefs-gc: listing fast WAL bucket {url}: the bucket refuses \
-                                 {refused}"
-                            );
-                            halted.get_or_insert(Stopped::Unlisted(refused));
-                        }
-                    }
-                    Err(err) => {
-                        log::error!("cladefs-gc: sweeping fast WAL bucket {url}: {err}");
-                        swept.failed += 1;
-                    }
-                }
-                swept.requests += cold_counted.requests();
-                swept.requests += fast_counted.requests();
-                swept.capped = bounds.capped();
-                if swept.capped > 0 {
-                    halted.get_or_insert(Stopped::Capped);
-                }
-                if halted.is_some() {
-                    break;
-                }
-            }
-            if halted.is_some() {
-                swept.stopped = halted;
-            }
-            swept.took += fast_started.elapsed();
-        }
         swept
     }
 
@@ -550,7 +464,7 @@ impl Sweep {
         cells: impl futures::Stream<Item = Result<CellId, Refused>>,
         bounds: &Bounds<'_>,
         mut observe: impl FnMut(&Ran),
-    ) -> (Swept, usize) {
+    ) -> Swept {
         assert!(self.at_once >= 1, "a sweep of no passes at once");
         let started = Instant::now();
         // What another pass did after this, it leaves be: by the backend's clock, as every pass
@@ -588,23 +502,10 @@ impl Sweep {
             let copies = copies.clone();
             let shredded = shredded.clone();
             let observer = bounds.limits.observer.clone();
-            let fast_buckets = bounds.limits.fast_buckets.clone();
-            let fast_wal_opener = bounds.limits.fast_wal_opener.clone();
-            let exclusive_fast_buckets = bounds.limits.exclusive_fast_buckets;
             let (budget, pacer) = (bounds.budget.clone(), bounds.pacer.clone());
             let pass = async move {
                 let bounded = (budget, pacer, observer);
-                sweep
-                    .pass(
-                        &bucket,
-                        copies,
-                        shredded,
-                        cell,
-                        since,
-                        bounded,
-                        (fast_buckets, fast_wal_opener, exclusive_fast_buckets),
-                    )
-                    .await
+                sweep.pass(&bucket, copies, shredded, cell, since, bounded).await
             };
             match self.spawned {
                 false => pass.boxed(),
@@ -645,7 +546,7 @@ impl Sweep {
         let halted = halted.lock().unwrap().take();
         swept.stopped = halted.or(refused.map(Stopped::Unlisted)).or(capped);
         swept.took = started.elapsed();
-        (swept, refused_in_a_row.load(Ordering::Relaxed))
+        swept
     }
 
     /// A pass over `cell`, of a sweep that began at `since`, as a holder of its own, deleting no
@@ -662,11 +563,6 @@ impl Sweep {
             Option<Arc<Budget>>,
             Option<Arc<Pacer>>,
             Option<Arc<dyn Observer>>,
-        ),
-        (fast_buckets, fast_wal_opener, exclusive_fast_buckets): (
-            Vec<(String, Arc<crate::any_bucket::AnyBucket>)>,
-            Option<crate::collector::FastWalOpener>,
-            bool,
         ),
     ) -> Ran {
         let counted = Counted::new(bucket.clone(), pacer.clone());
@@ -688,49 +584,9 @@ impl Sweep {
             requests += own.requests();
             return Ran { cell, outcome, requests, took: started.elapsed() };
         }
-        // Wrap all per-cell fast WAL buckets and any dynamically opened fast bucket in `Counted`
-        // so their lists, retries, and deletes obey the sweep's pacer and are counted in
-        // `Ran::requests` (review 484 #3057).
-        let mut fast_counted_handles: Vec<Arc<Counted<crate::any_bucket::AnyBucket>>> =
-            Vec::with_capacity(fast_buckets.len());
-        let paced_fast_buckets: Vec<(String, Arc<crate::any_bucket::AnyBucket>)> = fast_buckets
-            .into_iter()
-            .map(|(url, fast)| {
-                let c = Arc::new(Counted::new(fast, pacer.clone()));
-                fast_counted_handles.push(c.clone());
-                (url, Arc::new(crate::any_bucket::AnyBucket::new(c)))
-            })
-            .collect();
-        let opened_counted: Arc<std::sync::Mutex<Vec<Arc<Counted<crate::any_bucket::AnyBucket>>>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let paced_opener: Option<crate::collector::FastWalOpener> = fast_wal_opener.map(|opener| {
-            let pacer = pacer.clone();
-            let opened_counted = opened_counted.clone();
-            Arc::new(move |url: &str| {
-                let fut = opener(url);
-                let pacer = pacer.clone();
-                let opened_counted = opened_counted.clone();
-                Box::pin(async move {
-                    let raw = fut.await?;
-                    let c = Arc::new(Counted::new(raw, pacer));
-                    opened_counted.lock().unwrap().push(c.clone());
-                    Ok(Arc::new(crate::any_bucket::AnyBucket::new(c)))
-                })
-                    as futures::future::BoxFuture<
-                        'static,
-                        Result<Arc<crate::any_bucket::AnyBucket>, String>,
-                    >
-            }) as crate::collector::FastWalOpener
-        });
         let holding = Holding { lease: self.lease, since: Some(since) };
-        let collector = Collector::new()
-            .holding(holding)
-            .budget(budget)
-            .shredded(shredded)
-            .observer(observer)
-            .fast_buckets(paced_fast_buckets)
-            .fast_wal_opener_opt(paced_opener)
-            .exclusive_fast_buckets(exclusive_fast_buckets);
+        let collector =
+            Collector::new().holding(holding).budget(budget).shredded(shredded).observer(observer);
         let holder = bucket.random_u64();
         let started = Instant::now();
         let outcome = match self.mode {
@@ -739,14 +595,7 @@ impl Sweep {
                 Err(error) => Outcome::failed(error),
             },
         };
-        let mut requests = counted.requests();
-        for c in &fast_counted_handles {
-            requests += c.requests();
-        }
-        for c in opened_counted.lock().unwrap().iter() {
-            requests += c.requests();
-        }
-        Ran { cell, outcome, requests, took: started.elapsed() }
+        Ran { cell, outcome, requests: counted.requests(), took: started.elapsed() }
     }
 }
 
@@ -861,19 +710,6 @@ impl<B: Bucket> Bucket for Counted<B> {
         async move {
             self.turn().await;
             self.bucket.put(key, bytes, mode).await
-        }
-    }
-
-    fn append(
-        &self,
-        key: &str,
-        offset: u64,
-        bytes: bytes::Bytes,
-    ) -> impl Future<Output = Result<u64, BucketError>> + Send {
-        self.count(Request::Append);
-        async move {
-            self.turn().await;
-            self.bucket.append(key, offset, bytes).await
         }
     }
 
@@ -1739,211 +1575,5 @@ mod tests {
         let expected: Vec<Duration> =
             (0..made.len() as u32).map(|turn| Duration::from_millis(50) * turn).collect();
         assert_eq!(turns, expected);
-    }
-
-    /// Review 484 #3057 & #3058:
-    /// - Per-cell fast WAL requests (list + delete) are paced by the sweep's `Pacer` and counted
-    ///   in `Ran::requests` / `Swept::requests`.
-    /// - `Stop::ask()` halts inside a fast-bucket orphan scan between cells and returns
-    ///   `Stopped::Asked` without draining the rest of the fast bucket.
-    #[test]
-    fn fast_wal_passes_pace_and_count_requests_and_stop_between_orphans() {
-        use crate::any_bucket::AnyBucket;
-        use crate::bucket::{self, PutMode};
-        use object_store::memory::InMemory;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        let cold = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-        let fast_inner = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-        let dead = CellId { tenant: 1, id: 500 };
-        let wal_key = crate::testing::paths().wal(dead, 1, 0);
-
-        runtime.block_on(async {
-            crate::lifecycle::create(&*cold, dead, 1).await.unwrap();
-            crate::lifecycle::delete(&*cold, dead, 2, 1).await.unwrap();
-            fast_inner.put(&wal_key, vec![0xAA; 64].into(), PutMode::Create).await.unwrap();
-        });
-
-        let made: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>> = Arc::default();
-        let cold_noted = Arc::new(Noting {
-            bucket: cold.clone(),
-            note: {
-                let made = made.clone();
-                move |_: &str| made.lock().unwrap().push(tokio::time::Instant::now())
-            },
-        });
-        let fast_noted = Arc::new(AnyBucket::new(Arc::new(Noting {
-            bucket: fast_inner.clone(),
-            note: {
-                let made = made.clone();
-                move |_: &str| made.lock().unwrap().push(tokio::time::Instant::now())
-            },
-        })));
-
-        let limits = Limits {
-            requests_per_second: Some(20.0),
-            fast_buckets: vec![("fast://z0".to_owned(), fast_noted)],
-            exclusive_fast_buckets: true,
-            ..Limits::default()
-        };
-        let mut ran_requests = Requests::default();
-        let (began, swept) = runtime.block_on(async {
-            let began = tokio::time::Instant::now();
-            let own = None::<&Arc<Direct>>;
-            let swept = sweep(1)
-                .run_limited(&cold_noted, own, Some(dead), &limits, |ran| {
-                    ran_requests = ran.requests;
-                })
-                .await;
-            (began, swept)
-        });
-        assert!(swept.complete(), "named fast WAL pass failed: {swept:?}");
-        assert!(runtime.block_on(bucket::head(&*fast_inner, &wal_key)).unwrap().is_none());
-        let made = made.lock().unwrap().clone();
-        assert_eq!(made.len() as u64, ran_requests.total());
-        assert_eq!(made.len() as u64, swept.requests.total());
-        let turns: Vec<Duration> = made.iter().map(|at| *at - began).collect();
-        let expected: Vec<Duration> =
-            (0..made.len() as u32).map(|turn| Duration::from_millis(50) * turn).collect();
-        assert_eq!(turns, expected, "per-cell fast WAL requests must obey the sweep pacer");
-
-        // #3058: Stop::ask() triggered on the first orphan cell's cold head read stops the fast
-        // bucket scan before visiting subsequent orphan cells.
-        let orphan1 = CellId { tenant: 1, id: 601 };
-        let orphan2 = CellId { tenant: 1, id: 602 };
-        let wal1 = crate::testing::paths().wal(orphan1, 1, 0);
-        let wal2 = crate::testing::paths().wal(orphan2, 1, 0);
-        let cold2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-        let fast2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-        runtime.block_on(async {
-            fast2.put(&wal1, vec![0xBB; 32].into(), PutMode::Create).await.unwrap();
-            fast2.put(&wal2, vec![0xCC; 32].into(), PutMode::Create).await.unwrap();
-        });
-        let stop = Arc::new(Stop::default());
-        let cold2_stopping = Arc::new(Noting {
-            bucket: cold2,
-            note: {
-                let stop = stop.clone();
-                move |key: &str| {
-                    if key.ends_with("/head") {
-                        stop.ask();
-                    }
-                }
-            },
-        });
-        let limits_stop = Limits {
-            stop: Some(stop),
-            fast_buckets: vec![("fast://z0".to_owned(), Arc::new(AnyBucket::new(fast2.clone())))],
-            exclusive_fast_buckets: true,
-            ..Limits::default()
-        };
-        let stopped_swept = runtime.block_on(sweep(1).run_limited(
-            &cold2_stopping,
-            None::<&Arc<Direct>>,
-            None,
-            &limits_stop,
-            |_| {},
-        ));
-        assert_eq!(stopped_swept.stopped, Some(Stopped::Asked));
-        assert!(runtime.block_on(bucket::head(&*fast2, &wal1)).unwrap().is_none());
-        assert!(
-            runtime.block_on(bucket::head(&*fast2, &wal2)).unwrap().is_some(),
-            "second orphan cell must not be deleted after Stop::ask() mid-fast-sweep"
-        );
-
-        // #3065: Repeated fast-bucket delete refusals must accumulate `refused_in_a_row` even
-        // when cold `head::get` succeeds on every cell, stopping at `--max-refused-passes 2`.
-        struct RefusingFastDeletes {
-            inner: Arc<ObjectBucket>,
-            deletes: AtomicUsize,
-        }
-        impl Bucket for RefusingFastDeletes {
-            fn get(&self, key: &str) -> impl Future<Output = Result<Object, BucketError>> + Send {
-                self.inner.get(key)
-            }
-            fn get_range(
-                &self,
-                key: &str,
-                range: ByteRange,
-            ) -> impl Future<Output = Result<Vec<u8>, BucketError>> + Send {
-                self.inner.get_range(key, range)
-            }
-            fn head(&self, key: &str) -> impl Future<Output = Result<Meta, BucketError>> + Send {
-                self.inner.head(key)
-            }
-            fn list(
-                &self,
-                prefix: &str,
-            ) -> impl Future<Output = Result<Vec<Meta>, BucketError>> + Send {
-                self.inner.list(prefix)
-            }
-            fn list_delimited(
-                &self,
-                prefix: &str,
-                page: Page<'_>,
-            ) -> impl Future<Output = Result<Listing, BucketError>> + Send {
-                let prefix = prefix.to_owned();
-                let after = page.after.map(str::to_owned);
-                let max = page.max;
-                let inner = self.inner.clone();
-                async move { inner.list_delimited(&prefix, Page { after: after.as_deref(), max }).await }
-            }
-            fn put(
-                &self,
-                key: &str,
-                bytes: crate::Bytes,
-                mode: PutMode,
-            ) -> impl Future<Output = Result<Version, BucketError>> + Send {
-                self.inner.put(key, bytes, mode)
-            }
-            fn delete(&self, _key: &str) -> impl Future<Output = Result<(), BucketError>> + Send {
-                self.deletes.fetch_add(1, Ordering::Relaxed);
-                async { Err(BucketError::Refused(crate::bucket::Refusal::Denied)) }
-            }
-            fn now(&self) -> u64 {
-                self.inner.now()
-            }
-            fn ratchet(&self) -> &formats::Ratchet {
-                self.inner.ratchet()
-            }
-        }
-
-        let cold3 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-        let fast3_inner = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
-        runtime.block_on(async {
-            for id in 701..=704u64 {
-                let key = crate::testing::paths().wal(CellId { tenant: 1, id }, 1, 0);
-                fast3_inner.put(&key, vec![0xEE; 32].into(), PutMode::Create).await.unwrap();
-            }
-        });
-        let refusing_fast =
-            Arc::new(RefusingFastDeletes { inner: fast3_inner, deletes: AtomicUsize::new(0) });
-        let limits_refuse = Limits {
-            refused_in_a_row: Some(2),
-            fast_buckets: vec![(
-                "fast://refusing".to_owned(),
-                Arc::new(AnyBucket::new(refusing_fast.clone())),
-            )],
-            exclusive_fast_buckets: true,
-            ..Limits::default()
-        };
-        let refused_swept = runtime.block_on(sweep(1).run_limited(
-            &cold3,
-            None::<&Arc<Direct>>,
-            None,
-            &limits_refuse,
-            |_| {},
-        ));
-        assert_eq!(refused_swept.stopped, Some(Stopped::Refusing(2)));
-        assert_eq!(refused_swept.failed, 2);
-        assert_eq!(
-            refusing_fast.deletes.load(Ordering::Relaxed),
-            2,
-            "sweep must stop after 2 consecutive fast WAL delete refusals"
-        );
     }
 }

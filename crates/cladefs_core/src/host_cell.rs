@@ -1293,41 +1293,7 @@ pub async fn open_with_head_on(
             let first = upload::First::Read(initial_head);
             opened_with_head_and_holder_on(host, recovering, keeping, first, intended_holder).await
         }
-        Err(recover_err) => {
-            // cladefs: for an active Fast WAL cell, local disk is cache-only (doc-29, Hotbed
-            // review 118): if local WAL recovery fails (e.g. damaged cache files), peek the cell's
-            // description and check the cold bucket head. Only if the head confirms an active Fast
-            // WAL do we drop the damaged local WAL and recover from the remote buckets; non-Fast-WAL
-            // cells still fail hard with the original local error.
-            let peeked = upload::blocking(|| {
-                let dir = host_dir_on(host, path)?;
-                Ok::<_, Failure>(LocalCell::peek_bucket(&dir)?)
-            });
-            if let Ok((cell, Some(url))) = peeked
-                && let Ok(bucket) = bucket_loaded_on(host, &url).await
-            {
-                let read = crate::caller::until_gone(bucket_cell::head::read(&*bucket, cell))
-                    .await
-                    .ok_or(Failure::Cancelled)?;
-                if let Ok(read) = read
-                    && matches!(
-                        read.head(),
-                        Ok(Some(h)) if h.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_some()
-                    )
-                {
-                    log::warn!(
-                        "cladefs: local cache WAL of active fast-WAL cell {cell} at {} is damaged \
-                         ({recover_err}); dropping local cache and recovering from remote buckets",
-                        path.display()
-                    );
-                    let recovering = upload::blocking(|| -> Result<_, Failure> {
-                        Ok(LocalCell::recover_dropping_wal(host_dir_on(host, path)?)?)
-                    })?;
-                    return opened_with_head_on(host, recovering, keeping, Some(read)).await;
-                }
-            }
-            Err(recover_err)
-        }
+        Err(recover_err) => Err(recover_err),
     }
 }
 
@@ -1404,18 +1370,7 @@ async fn opened_on(
     opened_with_head_and_holder_on(host, recovering, keeping, upload::First::Read(None), None).await
 }
 
-/// Like [`opened_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader.
-async fn opened_with_head_on(
-    host: &crate::Host,
-    recovering: Recovering<HostDir>,
-    keeping: upload::Options,
-    initial_head: Option<bucket_cell::head::Read>,
-) -> Result<Opened, Failure> {
-    let first = upload::First::Read(initial_head);
-    opened_with_head_and_holder_on(host, recovering, keeping, first, None).await
-}
-
-/// Like [`opened_with_head_on`], its head found as `first` says (board 16305), using a
+/// Like [`opened_on`], its head found as `first` says (board 16305), using a
 /// caller-supplied non-zero `holder` when given (so newly created roots and forks persist their
 /// intended taking holder in `UNMADE` before `head::take`; review 444 #2812/#2813).
 async fn opened_with_head_and_holder_on(
