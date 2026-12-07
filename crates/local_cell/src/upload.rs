@@ -2387,6 +2387,7 @@ impl<D: Dir> Uploader<D> {
         if let Some(guard) = guard {
             match &result {
                 Ok(()) => guard.finish(),
+                // `result` is returned below; settle `guard` based on whether the writer stopped.
                 Err(_) => {
                     if let Some(writer) = self.shared.writer()
                         && let Some(terminal) = writer.stopped()
