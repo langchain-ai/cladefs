@@ -3191,34 +3191,63 @@ fn xml_local_name(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// Advances past an XML tag's attributes (respecting quoted values) up to `>` or `/>`.
+fn is_xml_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b':'
+}
+
+fn is_xml_name_char(b: u8) -> bool {
+    is_xml_name_start(b) || b.is_ascii_digit() || b == b'-' || b == b'.'
+}
+
+/// Strictly parses an XML tag's attribute list `(S Name Eq AttValue)* S? ('>' | '/>')`, rejecting
+/// `<` anywhere inside an attribute list or value, stray `/` before `>`, or unquoted values so a
+/// comment terminator `-->` can never substitute for a missing start-tag `>` (review 871 #5103).
 /// Returns `(rest_after_gt, self_closing)`.
-fn xml_skip_attrs(s: &str) -> Result<(&str, bool), &'static str> {
-    let mut quote: Option<u8> = None;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
+fn xml_skip_attrs(mut s: &str) -> Result<(&str, bool), &'static str> {
+    loop {
+        let before_ws = s;
+        s = s.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if let Some(rest) = s.strip_prefix('>') {
+            return Ok((rest, false));
+        }
+        if let Some(rest) = s.strip_prefix("/>") {
+            return Ok((rest, true));
+        }
+        if s.len() == before_ws.len() {
+            return Err("missing whitespace before XML attribute");
+        }
+        let bytes = s.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return Err("unterminated XML tag");
+        };
+        if !is_xml_name_start(first) {
+            return Err("invalid XML attribute name");
+        }
+        let mut i = 1usize;
+        while i < bytes.len() && is_xml_name_char(bytes[i]) {
             i += 1;
-            continue;
         }
-        match b {
-            b'"' | b'\'' => {
-                quote = Some(b);
-                i += 1;
+        s = s[i..].trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        s = s.strip_prefix('=').ok_or("missing '=' in XML attribute")?;
+        s = s.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let quote = match s.as_bytes().first() {
+            Some(&q @ (b'"' | b'\'')) => q,
+            _ => return Err("missing quoted XML attribute value"),
+        };
+        s = &s[1..];
+        let val_bytes = s.as_bytes();
+        let mut j = 0usize;
+        while j < val_bytes.len() && val_bytes[j] != quote {
+            if val_bytes[j] == b'<' {
+                return Err("'<' not allowed inside XML attribute value");
             }
-            b'>' => {
-                let self_closing = i > 0 && bytes[i - 1] == b'/';
-                return Ok((&s[i + 1..], self_closing));
-            }
-            _ => i += 1,
+            j += 1;
         }
+        if j >= val_bytes.len() {
+            return Err("unterminated XML attribute value");
+        }
+        s = &s[j + 1..];
     }
-    Err("unterminated XML tag")
 }
 
 /// Strictly parses an S3 XML document, validating the root element tag, balanced nesting,
@@ -8097,5 +8126,20 @@ pub(crate) mod tests {
         // Truncated document (no closing root tag) must fail to parse.
         let truncated = "<CompleteMultipartUploadResult><ETag>\"abc\"</ETag>";
         assert!(parse_s3_xml_doc(truncated).is_err());
+
+        // Review 871 #5103: malformed start tag missing `>` before a comment must fail rather than
+        // consuming `-->` as the start tag terminator.
+        let unclosed_with_comment = concat!(
+            "<CompleteMultipartUploadResult <!-- comment -->",
+            "<ETag>\"fake\"</ETag>",
+            "</CompleteMultipartUploadResult>"
+        );
+        assert!(parse_s3_xml_doc(unclosed_with_comment).is_err());
+
+        // `<` inside attribute value or unquoted attribute must fail.
+        let lt_in_attr = "<CompleteMultipartUploadResult a=\"<\"><ETag>\"fake\"</ETag></CompleteMultipartUploadResult>";
+        assert!(parse_s3_xml_doc(lt_in_attr).is_err());
+        let unquoted_attr = "<CompleteMultipartUploadResult a=b><ETag>\"fake\"</ETag></CompleteMultipartUploadResult>";
+        assert!(parse_s3_xml_doc(unquoted_attr).is_err());
     }
 }
