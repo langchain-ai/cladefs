@@ -771,7 +771,9 @@ pub struct Rules {
     pub states_trusted: bool,
     /// cladefs: a trusted read reads the record again after the states, and starts again if it
     /// changed ([`states::trusted`], doc-33): without it, a take landing between the record and the
-    /// states, then a late state of the epoch taken over, is read as the cell's.
+    /// states, then a late state of the epoch taken over, is read as the cell's. A pass that read
+    /// a cell's head of 38 gives up on it if the head it recovers from, read again, is a record of
+    /// 39 (`recovery::recover_keys`, review 909 #5328): the conversion is such a take.
     /// TLA+: `specs/bucket/mutations/NoCollectorReread.cfg`.
     pub collector_reread: bool,
     /// cladefs: a trusted read's second read of the record is sent once the listing that placed

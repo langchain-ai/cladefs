@@ -1305,6 +1305,7 @@ impl Remembered {
                 return Ok(());
             }
         }
+        failpoint!("collector::recovering_live");
         let origins =
             recover_live(bucket, checkpoints, cell, record.as_ref(), live, writes).await?;
         let view = record.as_ref().filter(|record| record.of_states());
@@ -5756,6 +5757,52 @@ mod tests {
         #[test]
         fn passes_read_the_record_again_after_the_states() {
             let reads = |rules| under(rules, || block_on(read_past_a_take_as_a_pass_reads()));
+            assert_eq!(reads(Rules::ALL), Ok(b"held".to_vec()));
+            let read = reads(Rules { collector_reread: false, ..Rules::ALL });
+            assert!(matches!(read, Err(Error::Lost(_))), "{read:?}");
+        }
+
+        /// What version 0xa of a cell of 38 reads, a pass having read its head of 38, then a
+        /// take converting it to 39 landing before the pass recovers it, the converted cell
+        /// claimed again, and a late drop of the version by its converting writer, taken over.
+        async fn read_past_a_conversion_as_a_pass_recovers() -> Result<Vec<u8>, Error> {
+            let objects = Arc::new(InMemory::new());
+            let ratchet = crate::testing::ratchet_at(layout::STORAGE_SHARED_FAST_WAL);
+            let before = Arc::new(ObjectBucket::new(objects.clone(), "").with_ratchet(ratchet));
+            let (old, at, extent) = versioned(&before).await;
+            drop(old);
+            let (after, once) = (ratcheted(objects.clone()), AtomicBool::new(false));
+            fail::cfg_callback("collector::recovering_live", move || {
+                if once.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let after = after.clone();
+                std::thread::spawn(move || {
+                    block_on(async {
+                        let converting = Writer::open(after.clone(), CELL, 12, 0).await.unwrap();
+                        claim(&after, 13).await;
+                        let dropped = converting.drop_versions(&BTreeSet::from([0xa])).await;
+                        assert_eq!(dropped, Err(Error::Fenced));
+                    })
+                })
+                .join()
+                .unwrap();
+            })
+            .unwrap();
+            let read = read_at(objects, at, extent).await;
+            fail::remove("collector::recovering_live");
+            read
+        }
+
+        /// Rule `collector_reread`, of a cell of 38: a pass that read its head of 38 gives up on
+        /// the cell if the head it recovers from, read again, is a record of 39. Without it, a
+        /// take converting the cell between, the record joined with a late state of the writer
+        /// taken over since, dropping a version: the pass deletes what the version its taker
+        /// carries reads (review 909 #5328).
+        #[test]
+        fn passes_give_up_on_cells_converted_as_they_recover() {
+            let reads =
+                |rules| under(rules, || block_on(read_past_a_conversion_as_a_pass_recovers()));
             assert_eq!(reads(Rules::ALL), Ok(b"held".to_vec()));
             let read = reads(Rules { collector_reread: false, ..Rules::ALL });
             assert!(matches!(read, Err(Error::Lost(_))), "{read:?}");

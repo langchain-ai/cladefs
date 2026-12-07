@@ -2459,6 +2459,12 @@ async fn checkpoint_live_keys(
 /// spec's `CollectView`): to its newest state's end, as the pass decided to act on it. Something
 /// it names gone, and the cell's head changed since, the pass gives up on the cell
 /// ([`crate::Left::Reread`]) rather than read it anew, untrusted.
+///
+/// cladefs: of a record of 38 or older, read anew from its head, as before; but a head read anew
+/// that is a record of 39 now, the cell converted by a take since the pass read it, the pass gives
+/// up on the cell too ([`crate::Left::Reread`]): read so, untrusted, it is the record joined with
+/// whatever state is newest, a take's late fenced state as well, whose versions a pass must not
+/// go by (the mid-take check ran on the record of 38; rule `collector_reread`, review 909 #5328).
 pub(crate) async fn recover_keys<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
     cell: CellId,
@@ -2474,6 +2480,9 @@ pub(crate) async fn recover_keys<B: Bucket>(
     }
     for _ in 0..RESTARTS {
         let head = head::get(checkpoints.bucket, cell).await?;
+        if crate::rules().collector_reread && head.as_ref().is_some_and(Head::of_states) {
+            return Err(Error::Left(crate::Left::Reread));
+        }
         match attempt_keys(checkpoints, cell, origin, head).await {
             Ok(recovered) => return Ok(recovered),
             Err(Attempt::Restart) => {}
