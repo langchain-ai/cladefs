@@ -29,6 +29,7 @@ _EXAMPLE_DEPS = [
     "//crates/cladefs:cladefs_testing",
     "//crates/extent_frame:extent_frame_testing",
     "//crates/extent_keys:extent_keys_testing",
+    "//crates/host_fs",
     "//crates/local_cell:local_cell_unkept",
     "//crates/storage_device",
 ] + all_crate_deps(normal = True, normal_dev = True)
@@ -47,6 +48,19 @@ _PORTABLE_EXAMPLES = [
     "span-bench",
     "versions-pass-bench",
 ]
+
+# Native OS filesystem benchmark (measures real `host_fs`, `O_DIRECT`, and native `cladefsd` CAS).
+cladefs_rust_binary(
+    name = "fs-bench",
+    srcs = ["examples/fs-bench.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    proc_macro_deps = _EXAMPLE_PROC_MACRO_DEPS,
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = _EXAMPLE_DEPS,
+)
 
 [
     cladefs_rust_binary(

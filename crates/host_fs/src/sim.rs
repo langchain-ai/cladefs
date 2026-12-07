@@ -23,6 +23,65 @@ use std::time::SystemTime;
 /// The device every simulated disk is, as `stat` says.
 const DEVICE: u64 = 0x5155;
 
+/// Process-wide counts of simulated filesystem primitive calls performed by [`host_fs`](crate).
+///
+/// Each field counts simulated kernel-boundary primitives against `sim::Disk`:
+/// - `reads`: `FileExt::read_at` (including `read_exact_at` / `Read::read`) and `read` (including
+///   `read_to_string` and `copy`'s source read).
+/// - `writes`: `FileExt::write_at` (including `write_all_at` / `Write::write`, `write`, and
+///   `copy`'s destination write) and `punch_hole`.
+/// - `syncs`: `File::sync_all` and `File::sync_data` (including the sync inside `sync_dir`).
+/// - `meta`: `OpenOptions::open` (`File::open`/`create`/`create_new`, including the directory open
+///   in `sync_dir` and file creation in `write`), `File::try_clone`, `File::set_len`,
+///   `File::metadata` (including `allocated`, append-mode `Write`, and `Seek`), `data_ranges`,
+///   `Flock::try_lock` / `Drop` (`flock`), `metadata` / `symlink_metadata` / `exists` / `is_dir` /
+///   `is_file`, `create_dir` / `create_dir_all`, `remove_file` / `remove_dir` / `remove_dir_all`,
+///   `rename`, `hard_link`, `read_dir` (which eagerly snapshots entries; subsequent `ReadDir::next`
+///   and `DirEntry::{metadata,file_type}` reads are purely in-memory), and `canonicalize`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpCounts {
+    pub reads: u64,
+    pub writes: u64,
+    pub syncs: u64,
+    pub meta: u64,
+}
+
+impl OpCounts {
+    /// Total simulated filesystem operations across all categories.
+    pub fn total(self) -> u64 {
+        self.reads + self.writes + self.syncs + self.meta
+    }
+
+    /// Operations performed since `before`.
+    pub fn since(self, before: Self) -> Self {
+        Self {
+            reads: self.reads.saturating_sub(before.reads),
+            writes: self.writes.saturating_sub(before.writes),
+            syncs: self.syncs.saturating_sub(before.syncs),
+            meta: self.meta.saturating_sub(before.meta),
+        }
+    }
+}
+
+// Process-wide telemetry counters of simulated disk operations (read by benchmarks only).
+static OP_READS: AtomicU64 = AtomicU64::new(0);
+// Process-wide telemetry counter.
+static OP_WRITES: AtomicU64 = AtomicU64::new(0);
+// Process-wide telemetry counter.
+static OP_SYNCS: AtomicU64 = AtomicU64::new(0);
+// Process-wide telemetry counter.
+static OP_META: AtomicU64 = AtomicU64::new(0);
+
+/// Returns cumulative process-wide counts of simulated filesystem operations.
+pub fn op_counts() -> OpCounts {
+    OpCounts {
+        reads: OP_READS.load(Ordering::Relaxed),
+        writes: OP_WRITES.load(Ordering::Relaxed),
+        syncs: OP_SYNCS.load(Ordering::Relaxed),
+        meta: OP_META.load(Ordering::Relaxed),
+    }
+}
+
 /// A simulated host's disk (see the module's docs): its file system, and its locks of files.
 struct Disk {
     fs: Mutex<mem::Fs>,
@@ -125,6 +184,17 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
         Some((_, _, disk)) => disk.fs.lock().unwrap().walk().into_iter().collect(),
         None => BTreeMap::new(),
     }
+}
+
+/// Releases all simulated disks, dead-disk mounts, and fault odds owned by the current OS thread.
+///
+/// Call after a [`madsim::runtime::Runtime`] running on this thread has been dropped so repeated
+/// simulations on fresh threads do not retain prior disks in process-wide tables.
+pub fn clear_thread_state() {
+    let thread = std::thread::current().id();
+    DISKS.lock().unwrap().retain(|((tid, _), _, _)| *tid != thread);
+    DEAD.lock().unwrap().retain(|((tid, _), _)| *tid != thread);
+    ODDS.lock().unwrap().retain(|(tid, _)| *tid != thread);
 }
 
 /// The generation a disk [`copy_disk`] gave a node is at until its first call: none a node is ever at,
@@ -412,6 +482,7 @@ impl OpenOptions {
     #[track_caller]
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         assert_may_block("OpenOptions::open");
+        OP_META.fetch_add(1, Ordering::Relaxed);
         let path = path.as_ref();
         dead_at(path)?;
         let disk = disk();
@@ -507,6 +578,7 @@ impl File {
     #[track_caller]
     pub fn set_len(&self, len: u64) -> io::Result<()> {
         assert_may_block("File::set_len");
+        OP_META.fetch_add(1, Ordering::Relaxed);
         self.with(|fs| {
             let adds = len > fs.data(self.inode)?.len() as u64;
             faulted(format_args!("setting inode {}'s length to {len}", self.inode), adds)?;
@@ -518,6 +590,7 @@ impl File {
     #[track_caller]
     pub fn sync_all(&self) -> io::Result<()> {
         assert_may_block("File::sync_all");
+        OP_SYNCS.fetch_add(1, Ordering::Relaxed);
         self.with(|fs| {
             faulted(format_args!("syncing inode {}", self.inode), false)?;
             fs.sync(self.inode)
@@ -533,10 +606,12 @@ impl File {
     #[track_caller]
     pub fn metadata(&self) -> io::Result<Metadata> {
         assert_may_block("File::metadata");
+        OP_META.fetch_add(1, Ordering::Relaxed);
         self.with(|fs| Ok(Metadata::of(fs.stat(self.inode)?)))
     }
 
     pub fn try_clone(&self) -> io::Result<File> {
+        OP_META.fetch_add(1, Ordering::Relaxed);
         Ok(File {
             disk: self.disk.clone(),
             inode: self.inode,
@@ -576,6 +651,7 @@ impl File {
 
     /// Gives the `len` bytes at `offset` back to its disk, keeping its size: zeros after.
     pub(crate) fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+        OP_WRITES.fetch_add(1, Ordering::Relaxed);
         self.with(|fs| {
             // Nothing to give back past its end: no call to fail.
             if offset >= fs.data(self.inode)?.len() as u64 {
@@ -588,12 +664,14 @@ impl File {
 
     /// The ranges below `size` that hold data: but for its holes, all of it.
     pub(crate) fn data_ranges(&self, size: u64) -> io::Result<Vec<std::ops::Range<u64>>> {
+        OP_META.fetch_add(1, Ordering::Relaxed);
         self.with(|fs| fs.data_ranges(self.inode, size))
     }
 
     /// Locks it for its opening, its clones', as `flock` does: `WouldBlock` if another opening
     /// holds it.
     pub(crate) fn lock_exclusive(&self) -> io::Result<()> {
+        OP_META.fetch_add(1, Ordering::Relaxed);
         let mut locks = self.disk.locks.lock().unwrap();
         match locks.held.get(&self.inode) {
             Some(holder) if *holder != self.opening => Err(errno(libc::EWOULDBLOCK)),
@@ -605,6 +683,7 @@ impl File {
     }
 
     pub(crate) fn unlock(&self) {
+        OP_META.fetch_add(1, Ordering::Relaxed);
         let mut locks = self.disk.locks.lock().unwrap();
         if locks.held.get(&self.inode) == Some(&self.opening) {
             locks.held.remove(&self.inode);
@@ -676,6 +755,7 @@ impl Seek for File {
 #[track_caller]
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     assert_may_block("metadata");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     read_faulted(format_args!("a stat of {}", path.display()))?;
@@ -692,6 +772,7 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
 #[track_caller]
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     with(|fs| {
@@ -703,6 +784,7 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir_all");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     dead_at(path.as_ref())?;
     with(|fs| {
         let mut at = PathBuf::from("/");
@@ -724,6 +806,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_file");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     with(|fs| {
@@ -735,6 +818,7 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     with(|fs| {
@@ -746,6 +830,7 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir_all");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     with(|fs| {
@@ -757,6 +842,7 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("rename");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let (from, to) = (from.as_ref(), to.as_ref());
     dead_at(from)?;
     dead_at(to)?;
@@ -769,6 +855,7 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("hard_link");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     dead_at(from.as_ref())?;
     dead_at(to.as_ref())?;
     with(|fs| {
@@ -783,6 +870,7 @@ pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()>
 #[track_caller]
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     assert_may_block("read");
+    OP_READS.fetch_add(1, Ordering::Relaxed);
     dead_at(path.as_ref())?;
     with(|fs| {
         read_faulted(format_args!("reading {}", path.as_ref().display()))?;
@@ -816,6 +904,7 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 #[track_caller]
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     assert_may_block("read_dir");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     with(|fs| {
@@ -834,6 +923,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
 #[track_caller]
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     assert_may_block("canonicalize");
+    OP_META.fetch_add(1, Ordering::Relaxed);
     let path = path.as_ref();
     dead_at(path)?;
     with(|fs| fs.lookup(path).map(drop))?;
@@ -852,6 +942,7 @@ impl FileExt for File {
     #[track_caller]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         assert_may_block("FileExt::read_at");
+        OP_READS.fetch_add(1, Ordering::Relaxed);
         self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();
@@ -876,6 +967,7 @@ impl FileExt for File {
     #[track_caller]
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         assert_may_block("FileExt::write_at");
+        OP_WRITES.fetch_add(1, Ordering::Relaxed);
         self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();

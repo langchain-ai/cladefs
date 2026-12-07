@@ -128,13 +128,22 @@ cladefs_rust_test(
     deps = _TEST_DEPS,
 )
 
+_EXAMPLE_DEPS = [
+    ":sqlite_cladefs",
+    "//crates/block_device",
+    "//crates/bucket_cell",
+    "//crates/cladefs",
+    "//crates/local_cell",
+    "//crates/storage_device",
+] + all_crate_deps(normal = True, normal_dev = True)
+
 [
     cladefs_rust_binary(
         name = ex,
         srcs = ["examples/" + ex + ".rs"],
         aliases = MADSIM_TOKIO_ALIAS,
         proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
-        deps = _TEST_DEPS,
+        deps = _EXAMPLE_DEPS,
     )
     for ex in [
         "sqlite-bench",

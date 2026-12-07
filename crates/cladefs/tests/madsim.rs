@@ -15,6 +15,11 @@
 
 #![cfg(madsim)]
 
+#[global_allocator]
+static ALLOCATOR: cladefs_core::heap::Bounded = cladefs_core::heap::Bounded;
+
+#[path = "madsim/bench.rs"]
+mod bench;
 #[path = "common/budgets.rs"]
 mod budgets;
 #[path = "madsim/cold_base.rs"]

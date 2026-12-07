@@ -327,3 +327,56 @@ fn direct_io_enforces_alignment() {
         }))
         .unwrap();
 }
+
+/// `op_counts()` counts every simulated primitive including `try_clone`, `data_ranges`, and
+/// `Flock`, and `clear_thread_state()` drops the current thread's simulated disks so a later
+/// runtime on the same thread starts with an empty filesystem.
+#[test]
+fn op_counts_and_clear_thread_state() {
+    let runtime = madsim::runtime::Runtime::new();
+    let node =
+        runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let before = host_fs::op_counts();
+    runtime
+        .block_on(node.spawn(async {
+            host_fs::may_block(|| {
+                let file = host_fs::File::create("/counted").unwrap();
+                file.write_all_at(&[1u8; 4096], 0).unwrap();
+                let cloned = file.try_clone().unwrap();
+                let mut buf = [0u8; 4096];
+                cloned.read_exact_at(&mut buf, 0).unwrap();
+                assert_eq!(host_fs::data_ranges(&cloned, 4096).unwrap(), vec![0..4096]);
+                let lock = host_fs::Flock::try_lock(cloned).unwrap();
+                drop(lock);
+                host_fs::punch_hole(&file, 0, 4096).unwrap();
+                file.sync_all().unwrap();
+            });
+        }))
+        .unwrap();
+    let delta = host_fs::op_counts().since(before);
+    // reads: 1 (read_exact_at)
+    // writes: 2 (write_all_at + punch_hole)
+    // syncs: 1 (sync_all)
+    // meta: 5 (create + try_clone + data_ranges + flock lock + flock unlock)
+    assert!(delta.reads >= 1, "expected >=1 read: {delta:?}");
+    assert!(delta.writes >= 2, "expected >=2 writes: {delta:?}");
+    assert!(delta.syncs >= 1, "expected >=1 sync: {delta:?}");
+    assert!(delta.meta >= 5, "expected >=5 meta ops: {delta:?}");
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+
+    // A second runtime on the same thread starts with a fresh empty disk.
+    let runtime2 = madsim::runtime::Runtime::new();
+    let node2 =
+        runtime2.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    runtime2
+        .block_on(node2.spawn(async {
+            host_fs::may_block(|| {
+                assert!(!host_fs::exists("/counted").unwrap());
+            });
+        }))
+        .unwrap();
+    drop(runtime2);
+    host_fs::clear_thread_state();
+}

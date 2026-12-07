@@ -1049,6 +1049,7 @@ dependencies = [
  "extent_frame",
  "extent_keys",
  "futures",
+ "host_fs",
  "libc",
  "local_cell",
  "madsim-tokio",

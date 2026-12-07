@@ -29,6 +29,7 @@ pub use cladefsd;
 /// Test utilities shared across cladefs and sqlite_cladefs tests.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
+    pub use cladefs_core::heap;
     pub use cladefs_core::testing::*;
     #[cfg(not(madsim))]
     pub use cladefsd::testing_control::{Cas, Control, control_path};

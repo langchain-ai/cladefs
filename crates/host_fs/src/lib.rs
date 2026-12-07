@@ -47,7 +47,10 @@ pub use sim::{
     remove_dir_all, remove_file, rename, symlink_metadata, write,
 };
 #[cfg(madsim)]
-pub use sim::{FileExt, MetadataExt, OpenOptionsExt, copy_disk, faults, lose, walk_disk};
+pub use sim::{
+    FileExt, MetadataExt, OpCounts, OpenOptionsExt, clear_thread_state, copy_disk, faults, lose,
+    op_counts, walk_disk,
+};
 
 mod flock;
 pub use flock::Flock;

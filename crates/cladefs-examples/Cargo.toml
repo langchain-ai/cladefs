@@ -18,6 +18,7 @@ extent_frame.workspace = true
 extent_keys.workspace = true
 # cell-bench's cells opened as a host with a KMS opens them (TASK-411.5).
 bucket_cell.workspace = true
+host_fs.workspace = true
 # cell-bench's cells kept in no bucket, encrypted under the tests' DEK (TASK-411.28).
 local_cell = { workspace = true, features = ["unkept"] }
 futures.workspace = true
