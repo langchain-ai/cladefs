@@ -736,14 +736,42 @@ async fn named(seen: &[Arc<ObjectBucket>], parent: u64, version: u64) -> Result<
     Ok(head.is_some_and(|head| !head.deleted() && head.version(version).is_some()))
 }
 
+/// Deletes `cell` on host `host`, as the VM manager does, retrying transient `ENOTCONN`, `EIO`,
+/// and `EBUSY` (e.g. right after a fire-and-forget `Guest::close` before the daemon's connection
+/// loop polls EOF and marks the writer going, board 16728).
+async fn delete_on_result(host: u8, cell: u64) -> Option<Result<(), cladefs::Errno>> {
+    for _ in 0..60 {
+        let deleted = async move {
+            reach(host).await?.delete_cell(DeleteCellRequest { tenant: 0, cell }).await
+        }
+        .await;
+        match deleted {
+            Ok(_) => {
+                log::info!("host {host}: deleting {cell}: Some(true)");
+                return Some(Ok(()));
+            }
+            Err(status) => match cladefs::cladefsd::control::errno(&status) {
+                Some(errno)
+                    if !matches!(
+                        errno,
+                        cladefs::Errno::ENOTCONN | cladefs::Errno::EIO | cladefs::Errno::EBUSY
+                    ) =>
+                {
+                    log::info!("host {host}: deleting {cell}: Some(Err({errno:?}))");
+                    return Some(Err(errno));
+                }
+                errno => log::info!("host {host}: deleting {cell}: {errno:?} {}", status.message()),
+            },
+        }
+        madsim::time::sleep(Duration::from_millis(500)).await;
+    }
+    log::info!("host {host}: deleting {cell}: None");
+    None
+}
+
 /// Deletes `cell` on host `host`, as the VM manager does: whether it was told deleted.
 async fn delete_on(host: u8, cell: u64) -> bool {
-    let deleting = || async move {
-        reach(host).await?.delete_cell(DeleteCellRequest { tenant: 0, cell }).await
-    };
-    let deleted = asked(host, 60, deleting).await;
-    log::info!("host {host}: deleting {cell}: {:?}", deleted.as_ref().map(|told| told.is_ok()));
-    matches!(deleted, Some(Ok(_)))
+    matches!(delete_on_result(host, cell).await, Some(Ok(())))
 }
 
 /// Drops `version` of `cell` on host `host`, and has the cell's head say so: whether both were
@@ -1189,8 +1217,9 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     };
     let mut parents: Vec<Parent> = Vec::new();
     let mut children: Vec<Child> = Vec::new();
-    // The children told deleted.
+    // The children told deleted, and parents targeted for deletion during rounds.
     let mut gone: BTreeSet<u64> = BTreeSet::new();
+    let mut deleted_parents: BTreeSet<u64> = BTreeSet::new();
     // The tasks that mend the regions cut, which the heal aborts.
     let mut mending: Vec<madsim::task::JoinHandle<()>> = Vec::new();
     for round in 0..ROUNDS {
@@ -1274,6 +1303,9 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
             _ => Fate::Kept,
         };
         if fate != Fate::Kept {
+            if matches!(fate, Fate::Deleted | Fate::DeletedWithChildren) {
+                deleted_parents.insert(cell);
+            }
             madsim::time::sleep(within(2000)).await;
             let ending = manager.spawn(async move {
                 match fate {
@@ -1548,16 +1580,36 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     }
     journalled(&world, &unnamed, &mut reached);
 
-    // Torn down: every cell deleted, by the host that holds it.
-    let mut told = Vec::new();
+    // Torn down: every cell deleted, by the host that holds it. Also include children acknowledged
+    // as deleted during earlier rounds (`gone`) so a false-positive `DeleteCell` cannot slip past
+    // into the operator cleanup loop below (review 877 #5113).
+    let mut told: Vec<_> =
+        children.iter().filter(|child| gone.contains(&child.cell)).map(Child::id).collect();
     for at in living(&children, &gone) {
         let (host, cell) = (children[at].host, children[at].cell);
-        manager.spawn(delete_on(host, cell)).await.unwrap();
+        let res = manager.spawn(delete_on_result(host, cell)).await.unwrap();
+        if res != Some(Ok(())) {
+            return Err(format!(
+                "{}: teardown delete on host {host} failed: {res:?}",
+                children[at].id()
+            ));
+        }
         told.push(children[at].id());
     }
     for parent in &parents {
         let (host, cell) = (parent.host, parent.cell);
-        manager.spawn(delete_on(host, cell)).await.unwrap();
+        let res = manager.spawn(delete_on_result(host, cell)).await.unwrap();
+        // Only parents targeted for deletion during earlier rounds may already be absent on their
+        // host (`ENOENT`); parents with `Fate::Kept` or `Fate::Dropped` (version-only) must still
+        // exist and delete cleanly (review 877 #5112).
+        let ok = if deleted_parents.contains(&cell) {
+            matches!(res, Some(Ok(()) | Err(cladefs::Errno::ENOENT)))
+        } else {
+            res == Some(Ok(()))
+        };
+        if !ok {
+            return Err(format!("{}: teardown delete on host {host} failed: {res:?}", parent.id()));
+        }
         told.push(parent.id());
     }
     for cell in told {
