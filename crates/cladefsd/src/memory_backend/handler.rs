@@ -4948,7 +4948,10 @@ impl Vm {
         }
         self.reclaim_wp = None;
         self.reclaim_worker.wait_idle();
-        let mut parked_windows = Vec::new();
+        // `self.gone` is now true so `Vm::run` will exit immediately after this dead-peer detach
+        // replies; fail parked and buffered window requests and release their `Arc<OpenCell>`
+        // handles BEFORE replying to `detach_disk` instead of holding them until `Vm::drop`
+        // (review 867 #5096).
         while let Some(op) = self.deferred_reclaim_ops.pop_front() {
             match op {
                 DeferredReclaimOp::VqSlow(slow) => {
@@ -4959,11 +4962,15 @@ impl Vm {
                     };
                     slow.reply(Err(err));
                 }
-                DeferredReclaimOp::Window(req) => parked_windows.push(req),
+                DeferredReclaimOp::Window(req) => {
+                    release_cell_async(&self.runtime, req.cell);
+                    let _ = req.answer.send(Err(Errno::EIO));
+                }
             }
         }
-        for req in parked_windows.into_iter().rev() {
-            self.pending_windows.push_front(req);
+        while let Some(req) = self.pending_windows.pop_front() {
+            release_cell_async(&self.runtime, req.cell);
+            let _ = req.answer.send(Err(Errno::EIO));
         }
         self.refresh_vq_parked_barriers();
     }
