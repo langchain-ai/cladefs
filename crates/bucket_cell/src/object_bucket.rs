@@ -2444,6 +2444,86 @@ impl ObjectBucket {
         self.object_put_on(backend, key, bytes, mode).await
     }
 
+    /// Streams `size` bytes from `file` (bypassing the host OS page cache via `direct::read_at`)
+    /// into `key` via multipart upload in 8 MiB parts so multi-hundred-MiB / GiB CAS packs are
+    /// never buffered whole in memory (board 15908). Aborts the multipart upload on any read or
+    /// upload failure.
+    pub async fn put_multipart_file(
+        &self,
+        key: &str,
+        file: Arc<host_fs::File>,
+        size: u64,
+    ) -> Result<Version, Error> {
+        const PART_BYTES: usize = 8 << 20;
+        let path = self.path(key);
+        let upload_kind = Upload::of(key);
+        self.rewrites.wait(&path).await;
+        let _turn = self.counts.turns[Request::Create as usize].turn().await;
+        let timed = self.counts.request(Request::Create, Some(&path));
+        let mut mp = match self
+            .backend
+            .put_multipart_opts(&path, object_store::PutMultipartOptions::default())
+            .await
+        {
+            Ok(mp) => mp,
+            Err(err) => return timed.answered(Err(err), |_| 0),
+        };
+        let mut offset = 0u64;
+        while offset < size {
+            let take = (size - offset).min(PART_BYTES as u64) as usize;
+            let file_ref = Arc::clone(&file);
+            #[cfg(madsim)]
+            let read_res: Result<std::io::Result<Vec<u8>>, std::io::Error> =
+                Ok(host_fs::may_block(|| {
+                    let mut buf = vec![0u8; take];
+                    crate::direct::read_at(&file_ref, &mut buf, offset)?;
+                    Ok(buf)
+                }));
+            #[cfg(not(madsim))]
+            let read_res = tokio::task::spawn_blocking(move || {
+                host_fs::may_block(|| {
+                    let mut buf = vec![0u8; take];
+                    crate::direct::read_at(&file_ref, &mut buf, offset)?;
+                    Ok::<_, std::io::Error>(buf)
+                })
+            })
+            .await;
+            let buf = match read_res {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(err)) => {
+                    let _ = mp.abort().await;
+                    return timed.answered(
+                        Err(object_store::Error::Generic {
+                            store: "ObjectBucket",
+                            source: Box::new(err),
+                        }),
+                        |_| 0,
+                    );
+                }
+                Err(err) => {
+                    let _ = mp.abort().await;
+                    return timed.answered(
+                        Err(object_store::Error::Generic {
+                            store: "ObjectBucket",
+                            source: Box::new(err),
+                        }),
+                        |_| 0,
+                    );
+                }
+            };
+            if let Err(err) = mp.put_part(PutPayload::from(bytes::Bytes::from(buf))).await {
+                let _ = mp.abort().await;
+                return timed.answered(Err(err), |_| 0);
+            }
+            offset += take as u64;
+        }
+        let result = mp.complete().await;
+        self.rewrites.wrote(&path);
+        let result = timed.answered(result, |_| size as usize)?;
+        self.counts.uploaded[upload_kind as usize].fetch_add(size, Ordering::Relaxed);
+        Ok(Version { e_tag: result.e_tag, version: result.version })
+    }
+
     fn object_put(
         &self,
         key: &str,

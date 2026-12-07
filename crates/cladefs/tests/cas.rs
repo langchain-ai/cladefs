@@ -175,7 +175,11 @@ fn put(cas: &Cas, blobs: &[Vec<u8>]) {
     let request = BatchPutBlobsRequest {
         blobs: blobs
             .iter()
-            .map(|blob| PutBlobRequest { digest: Some(digest(blob)), data: blob.clone() })
+            .map(|blob| PutBlobRequest {
+                digest: Some(digest(blob)),
+                data: blob.clone(),
+                offset: 0,
+            })
             .collect(),
     };
     let answer = cas.call(async |cas| cas.batch_put_blobs(request).await).unwrap();
@@ -184,8 +188,21 @@ fn put(cas: &Cas, blobs: &[Vec<u8>]) {
 }
 
 fn get(cas: &Cas, blob: &[u8], hint: &str) -> Result<Vec<u8>, Code> {
-    let request = GetBlobRequest { digest: Some(digest(blob)), hint_peer: hint.to_owned() };
-    cas.call(async |cas| cas.get_blob(request).await).map(|got| got.data).map_err(|s| s.code())
+    let request = GetBlobRequest {
+        digest: Some(digest(blob)),
+        hint_peer: hint.to_owned(),
+        offset: 0,
+        limit: 0,
+    };
+    cas.run(async |cas| {
+        let mut stream = cas.get_blob(request).await.map_err(|s| s.code())?.into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.message().await.map_err(|s| s.code())? {
+            assert_eq!(chunk.offset, out.len() as u64);
+            out.extend_from_slice(&chunk.data);
+        }
+        Ok(out)
+    })
 }
 
 fn flush(cas: &Cas) {
@@ -379,7 +396,9 @@ fn what_is_not_what_it_says_is_refused() {
     let cas = writer.cas();
     let blob = noise(6, 5000);
     let refused = |request: PutBlobRequest| {
-        cas.call(async |cas| cas.put_blob(request).await).map(drop).map_err(|status| status.code())
+        cas.call(async |cas| cas.put_blob(futures::stream::iter([request])).await)
+            .map(drop)
+            .map_err(|status| status.code())
     };
     let named = |sha256: Vec<u8>, size: u64| Some(Digest { sha256, size });
     let other = sha2::Sha256::digest(b"other").to_vec();
@@ -389,11 +408,11 @@ fn what_is_not_what_it_says_is_refused() {
         (named(sha[..31].to_vec(), 5000), Code::InvalidArgument),
         (named([sha.clone(), vec![0]].concat(), 5000), Code::InvalidArgument),
         (named(sha.clone(), 4999), Code::InvalidArgument),
-        (named(sha.clone(), (48 << 20) + 1), Code::OutOfRange),
+        (named(sha.clone(), (4 << 30) + 1), Code::OutOfRange),
         (named(sha.clone(), u64::MAX), Code::OutOfRange),
         (None, Code::InvalidArgument),
     ] {
-        assert_eq!(refused(PutBlobRequest { digest, data: blob.clone() }), Err(code));
+        assert_eq!(refused(PutBlobRequest { digest, data: blob.clone(), offset: 0 }), Err(code));
     }
     put(&cas, std::slice::from_ref(&blob));
     flush(&cas);
@@ -707,4 +726,118 @@ fn unreachable_same_dc_peer_fast_fails_via_circuit_breaker() {
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = acceptor.join();
+}
+
+/// Board 15908 / hotbed question 710: a blob larger than the old 48 MiB unary cap (56 MiB) is
+/// streamed chunk-by-chunk through `PutBlob`, read peer-first via streaming `Peer.CasRead` ->
+/// `GetBlob` before reaching the bucket, flushed via multipart upload, and then read by a clean
+/// host from the bucket via ranged GETs (both full and ranged `GetBlob`), never held whole in a
+/// single gRPC message.
+#[test]
+fn large_blob_past_48mib_streams_peer_first_and_from_bucket() {
+    const CHUNK: usize = 1 << 20;
+    const TOTAL_CHUNKS: usize = 56; // 56 MiB > 48 MiB old unary cap
+    const TOTAL_BYTES: u64 = (CHUNK * TOTAL_CHUNKS) as u64;
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("bucket");
+    let peers = addresses(2);
+    let writer = Daemon::start(&dir.path().join("writer"), &bucket, Some((&peers, 0)), NEVER);
+    let peer = Daemon::start(&dir.path().join("peer"), &bucket, Some((&peers, 1)), NEVER);
+
+    // Deterministic chunk generator so neither test nor daemon needs to hold all 56 MiB in one buffer.
+    let make_chunk = |idx: usize| -> Vec<u8> {
+        let mut block = vec![0u8; CHUNK];
+        let pat = ((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55aa_1234_5678_9abc)
+            .to_le_bytes();
+        for (i, slot) in block.chunks_exact_mut(8).enumerate() {
+            let v = u64::from_le_bytes(pat).wrapping_add(i as u64);
+            slot.copy_from_slice(&v.to_le_bytes());
+        }
+        block
+    };
+    let mut full_hasher = sha2::Sha256::new();
+    for idx in 0..TOTAL_CHUNKS {
+        full_hasher.update(&make_chunk(idx));
+    }
+    let expected_sha = full_hasher.finalize().to_vec();
+    let d = Digest { sha256: expected_sha.clone(), size: TOTAL_BYTES };
+
+    // 1. Stream-put 56 MiB in 1 MiB chunks on `writer`.
+    let d_put = d.clone();
+    writer.cas().run(async |cas| {
+        let (tx, rx) = tokio::sync::mpsc::channel::<PutBlobRequest>(4);
+        let prod = tokio::spawn(async move {
+            for idx in 0..TOTAL_CHUNKS {
+                let req = PutBlobRequest {
+                    digest: (idx == 0).then(|| d_put.clone()),
+                    data: make_chunk(idx),
+                    offset: (idx * CHUNK) as u64,
+                };
+                tx.send(req).await.unwrap();
+            }
+        });
+        cas.put_blob(tokio_stream::wrappers::ReceiverStream::new(rx)).await.unwrap();
+        prod.await.unwrap();
+    });
+
+    // 2. Stream-read peer-first on `peer` BEFORE flushing to the bucket.
+    assert!(packs(&bucket).is_empty(), "nothing in bucket yet");
+    let verify_stream = |cas: &Cas, hint: &str| {
+        let req = GetBlobRequest {
+            digest: Some(d.clone()),
+            hint_peer: hint.to_owned(),
+            offset: 0,
+            limit: 0,
+        };
+        cas.run(async |client| {
+            let mut stream = client.get_blob(req).await.unwrap().into_inner();
+            let mut hasher = sha2::Sha256::new();
+            let mut got = 0u64;
+            let mut chunks = 0usize;
+            while let Some(chunk) = stream.message().await.unwrap() {
+                assert!(chunk.data.len() <= CHUNK);
+                assert_eq!(chunk.offset, got);
+                hasher.update(&chunk.data);
+                got += chunk.data.len() as u64;
+                chunks += 1;
+            }
+            assert_eq!(got, TOTAL_BYTES);
+            assert!(chunks >= TOTAL_CHUNKS);
+            assert_eq!(hasher.finalize().to_vec(), expected_sha);
+        });
+    };
+    verify_stream(&peer.cas(), &peers[0]);
+    verify_stream(&peer.cas(), "");
+
+    // 3. Flush to bucket (multipart upload) and stream-read from a clean peerless host.
+    flush(&writer.cas());
+    assert!(!packs(&bucket).is_empty());
+    let clean = Daemon::start(&dir.path().join("clean"), &bucket, None, NEVER);
+    verify_stream(&clean.cas(), "");
+
+    // 4. Ranged `GetBlob` from bucket: read 1.5 MiB starting at chunk 50 + 123 bytes.
+    let range_off = (50 * CHUNK + 123) as u64;
+    let range_len = (CHUNK + CHUNK / 2) as u64;
+    let mut expected_range = Vec::new();
+    expected_range.extend_from_slice(&make_chunk(50)[123..]);
+    expected_range.extend_from_slice(&make_chunk(51)[..(range_len as usize - (CHUNK - 123))]);
+    let got_range = clean.cas().run(async |client| {
+        let mut stream = client
+            .get_blob(GetBlobRequest {
+                digest: Some(d.clone()),
+                hint_peer: String::new(),
+                offset: range_off,
+                limit: range_len,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.message().await.unwrap() {
+            assert_eq!(chunk.offset, range_off + out.len() as u64);
+            out.extend_from_slice(&chunk.data);
+        }
+        out
+    });
+    assert_eq!(got_range, expected_range);
 }

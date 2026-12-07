@@ -8,8 +8,13 @@
 use super::format::{self, MAX_RESULT};
 use super::proto::{self, cas_server};
 use super::{Cas, Digest, MOST_BYTES, MOST_DIGESTS, sha_of};
+use std::pin::Pin;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
+
+/// Server-side stream returned by `Cas.GetBlob` (board 15908, hotbed question 710).
+pub(crate) type GetBlobStream =
+    Pin<Box<dyn futures::Stream<Item = Result<proto::GetBlobResponse, Status>> + Send + 'static>>;
 
 /// The control API's CAS service, of the daemon's [`Cas`].
 pub(crate) struct Service {
@@ -54,14 +59,13 @@ fn at_most(what: &str, count: usize, most: usize) -> Result<(), Status> {
 
 #[tonic::async_trait]
 impl cas_server::Cas for Service {
+    type GetBlobStream = GetBlobStream;
+
     async fn put_blob(
         &self,
-        request: Request<proto::PutBlobRequest>,
+        request: Request<tonic::Streaming<proto::PutBlobRequest>>,
     ) -> Result<Response<proto::PutBlobResponse>, Status> {
-        let request = request.into_inner();
-        let digest = Digest::of(request.digest.as_ref())?;
-        let answer = self.cas.put(vec![(digest, request.data)]).await.into_iter().next();
-        answer.unwrap_or_else(|| Err(Status::internal("no answer for the blob")))?;
+        self.cas.put_stream(request.into_inner()).await?;
         Ok(Response::new(proto::PutBlobResponse {}))
     }
 
@@ -78,11 +82,24 @@ impl cas_server::Cas for Service {
         let mut at = Vec::new();
         for blob in blobs {
             let named = blob.digest.clone().unwrap_or_default();
+            if blob.offset != 0 {
+                let status = Status::invalid_argument("BatchPutBlobs requires offset == 0");
+                statuses.push(Some(status_of(named, Err(&status))));
+                continue;
+            }
             match Digest::of(blob.digest.as_ref()) {
-                Ok(digest) => {
+                Ok(digest) if digest.size <= MOST_BYTES => {
                     at.push(statuses.len());
                     statuses.push(None);
                     putting.push((digest, blob.data));
+                }
+                Ok(digest) => {
+                    let status = Status::out_of_range(format!(
+                        "{}: {} bytes, past unary batch limit {MOST_BYTES}",
+                        format::hex(&digest.sha),
+                        digest.size
+                    ));
+                    statuses.push(Some(status_of(named, Err(&status))));
                 }
                 Err(status) => statuses.push(Some(status_of(named, Err(&status)))),
             }
@@ -99,12 +116,12 @@ impl cas_server::Cas for Service {
     async fn get_blob(
         &self,
         request: Request<proto::GetBlobRequest>,
-    ) -> Result<Response<proto::GetBlobResponse>, Status> {
+    ) -> Result<Response<Self::GetBlobStream>, Status> {
         let request = request.into_inner();
         let digest = Digest::of(request.digest.as_ref())?;
-        let found = self.cas.get(&[digest], &request.hint_peer).await.into_iter().next();
-        let blob = found.unwrap_or_else(|| Err(Status::internal("no answer for the blob")))?;
-        Ok(Response::new(proto::GetBlobResponse { data: blob.to_vec() }))
+        let stream =
+            self.cas.get_stream(digest, request.hint_peer, request.offset, request.limit).await?;
+        Ok(Response::new(stream))
     }
 
     async fn batch_get_blobs(

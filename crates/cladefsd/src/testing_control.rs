@@ -74,6 +74,16 @@ impl Cas {
         let mut client = self.client.clone();
         self.runtime.block_on(call(&mut client)).map(tonic::Response::into_inner)
     }
+
+    /// Drives an arbitrary async CAS interaction (such as streaming `PutBlob` / `GetBlob`) inside
+    /// the client's runtime.
+    pub fn run<T>(
+        &self,
+        call: impl AsyncFnOnce(&mut crate::cas::proto::cas_client::CasClient<Channel>) -> T,
+    ) -> T {
+        let mut client = self.client.clone();
+        self.runtime.block_on(call(&mut client))
+    }
 }
 
 /// A fixture's path as a control request names it.

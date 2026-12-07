@@ -355,8 +355,17 @@ pub(crate) const MOST_DIGESTS: usize = 16384;
 /// The most digests a peer's call names.
 pub(crate) const MOST_PEER_DIGESTS: usize = 4096;
 
-/// The most blobs' bytes one answer or request carries: a peer's CasRead, a batch's read or put.
-pub(crate) const MOST_BYTES: u64 = MAX_BLOB;
+/// The most blobs' bytes one unary batch answer or request carries: a multi-digest peer CasRead,
+/// a BatchPutBlobs or BatchGetBlobs call. Streaming `PutBlob`/`GetBlob`/single-digest `CasRead`
+/// carry up to [`MAX_BLOB`] (4 GiB) in `STREAM_CHUNK` (1 MiB) frames (board 15908).
+pub(crate) const MOST_BYTES: u64 = format::MAX_UNARY_BLOB;
+
+/// Outcome of attempting to stream a blob from one peer into a caller's `GetBlob` stream.
+enum PeerStreamAttempt {
+    Streamed,
+    FailedAfterPartial,
+    NotFound,
+}
 
 /// The memory the results of actions held take at most.
 const ACTIONS_BYTES: u64 = 64 << 20;
@@ -1546,10 +1555,10 @@ impl Cas {
         disk: Arc<HostDisk>,
         runtime: crate::run::Runtime,
     ) -> std::io::Result<(Arc<Self>, Tasks)> {
-        // Floor covers one full max-size (`MAX_BLOB`) incompressible batch's raw + queued record
+        // Floor covers one full max-size unary batch's (`MAX_UNARY_BLOB`) raw + queued record
         // allocations (review 570 #3663).
         let writer_limit =
-            (settings.memory_bytes / 2).clamp(format::MAX_BLOB * 2 + (4 << 20), 256 << 20);
+            (settings.memory_bytes / 2).clamp(format::MAX_UNARY_BLOB * 2 + (4 << 20), 256 << 20);
         let cache_fill_limit = (settings.memory_bytes / 4).clamp(4 << 20, 32 << 20);
         Self::open_with_limits(
             mesh,
@@ -3941,6 +3950,629 @@ impl Cas {
         }
         self.announce(told).await;
         answers
+    }
+
+    /// Streams a single blob of arbitrary size (up to [`MAX_BLOB`]) from a client-streaming
+    /// `PutBlob` RPC (board 15908, hotbed question 710): small blobs (`< large_blob_bytes`) are
+    /// collected into the group-commit `put()` path; large blobs stream directly to a standalone
+    /// pack on disk while hashing SHA-256 and CRC32C so the blob is never held whole in memory.
+    pub(crate) async fn put_stream(
+        self: &Arc<Self>,
+        mut stream: tonic::Streaming<proto::PutBlobRequest>,
+    ) -> Result<(), Status> {
+        use sha2::Digest as _;
+        let Some(first) = stream.message().await? else {
+            return Err(Status::invalid_argument("empty PutBlob stream"));
+        };
+        let digest = Digest::of(first.digest.as_ref())?;
+        if first.offset != 0 {
+            return Err(Status::invalid_argument(format!(
+                "{}: first PutBlob chunk offset {} != 0",
+                format::hex(&digest.sha),
+                first.offset
+            )));
+        }
+        if first.data.len() > format::STREAM_CHUNK {
+            return Err(Status::out_of_range(format!(
+                "{}: PutBlob chunk {} bytes past {}",
+                format::hex(&digest.sha),
+                first.data.len(),
+                format::STREAM_CHUNK
+            )));
+        }
+        if (first.data.len() as u64) > digest.size {
+            return Err(Status::invalid_argument(format!(
+                "{}: chunk exceeds declared size {}",
+                format::hex(&digest.sha),
+                digest.size
+            )));
+        }
+        let check_next = |chunk: &proto::PutBlobRequest, expected_off: u64| -> Result<(), Status> {
+            if let Some(d) = chunk.digest.as_ref() {
+                let next_digest = Digest::of(Some(d))?;
+                if next_digest != digest {
+                    return Err(Status::invalid_argument(format!(
+                        "{}: PutBlob stream changed digest mid-stream",
+                        format::hex(&digest.sha)
+                    )));
+                }
+            }
+            if chunk.data.len() > format::STREAM_CHUNK {
+                return Err(Status::out_of_range(format!(
+                    "{}: PutBlob chunk {} bytes past {}",
+                    format::hex(&digest.sha),
+                    chunk.data.len(),
+                    format::STREAM_CHUNK
+                )));
+            }
+            if chunk.offset != expected_off {
+                return Err(Status::invalid_argument(format!(
+                    "{}: PutBlob chunk offset {} != expected {expected_off}",
+                    format::hex(&digest.sha),
+                    chunk.offset
+                )));
+            }
+            if expected_off.checked_add(chunk.data.len() as u64).is_none_or(|end| end > digest.size)
+            {
+                return Err(Status::invalid_argument(format!(
+                    "{}: PutBlob stream exceeded declared size {}",
+                    format::hex(&digest.sha),
+                    digest.size
+                )));
+            }
+            Ok(())
+        };
+        // Small blobs (`< large_blob_bytes`, default 2 MiB): collect bounded buffer and delegate
+        // to the group-commit `put()` path.
+        if digest.size < self.settings.large_blob_bytes {
+            let mut buf = Vec::with_capacity(digest.size as usize);
+            buf.extend_from_slice(&first.data);
+            while let Some(chunk) = stream.message().await? {
+                check_next(&chunk, buf.len() as u64)?;
+                buf.extend_from_slice(&chunk.data);
+            }
+            let answer = self.put(vec![(digest, buf)]).await.into_iter().next();
+            return answer.unwrap_or_else(|| Err(Status::internal("no answer for the blob")));
+        }
+        // Large blobs (`>= large_blob_bytes`): check whether already durably kept first. If so,
+        // still drain and verify the incoming stream's length + SHA-256 in O(1) RAM before
+        // deduplicating so corrupt bytes are always refused.
+        let (kept, dirty) = {
+            let index = self.index.lock().unwrap();
+            let entry = index.peek(&digest.sha).filter(|entry| entry.size == digest.size);
+            let local_own_pack =
+                entry.and_then(|entry| entry.local).filter(|local| local.own).map(|l| l.pack);
+            let remote = {
+                let retired_packs = self.retired_packs.lock().unwrap();
+                entry.is_some_and(|entry| entry.live_verified_remote(&retired_packs).is_some())
+            };
+            let own_dirty =
+                !remote && local_own_pack.is_some_and(|pack| self.store.is_dirty_own_pack(pack));
+            (own_dirty || remote, own_dirty)
+        };
+        if kept {
+            let mut hasher = sha2::Sha256::new();
+            let mut written = first.data.len() as u64;
+            hasher.update(&first.data);
+            while let Some(chunk) = stream.message().await? {
+                check_next(&chunk, written)?;
+                hasher.update(&chunk.data);
+                written += chunk.data.len() as u64;
+            }
+            if written != digest.size {
+                return Err(Status::invalid_argument(format!(
+                    "{}: {written} bytes given, not {}",
+                    format::hex(&digest.sha),
+                    digest.size
+                )));
+            }
+            let actual: Sha = hasher.finalize().into();
+            if actual != digest.sha {
+                return Err(Status::invalid_argument(format!(
+                    "{}: the bytes given are {}, not it",
+                    format::hex(&digest.sha),
+                    format::hex(&actual)
+                )));
+            }
+            bucket_cell::buggify::probe("cas_put_dedup");
+            self.counts.kept_already.fetch_add(1, Ordering::Relaxed);
+            if dirty {
+                self.announce(vec![(digest.sha, peer::location(&digest, None, None))]).await;
+            }
+            return Ok(());
+        }
+        self.store.check_writable()?;
+        let packed = format::HEADER
+            .saturating_add(digest.size)
+            .saturating_add(format::ENTRY)
+            .saturating_add(format::TRAILER);
+        let reservation = match self.store.admit(packed) {
+            Ok(reservation) => reservation,
+            Err(_) if self.store.cache_pinned() > 0 => {
+                self.writer.reclaim_cache().await;
+                self.store.admit(packed)?
+            }
+            Err(refused) => return Err(refused),
+        };
+        if self.needs_evict_for_write()
+            && let Err(refused) = self.evict_for_write().await
+        {
+            drop(reservation);
+            return Err(refused);
+        }
+        let mut streaming_pack = local_cell::upload::blocking(|| {
+            self.store.begin_stream_pack(digest.size, reservation.total())
+        })
+        .map_err(|err| {
+            Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
+        })?;
+        let mut written = first.data.len() as u64;
+        if !first.data.is_empty() {
+            local_cell::upload::blocking(|| streaming_pack.write_chunk(&first.data)).map_err(
+                |err| Status::unavailable(format!("keeping the blob on the host's disk: {err}")),
+            )?;
+        }
+        while let Some(chunk) = stream.message().await? {
+            check_next(&chunk, written)?;
+            if !chunk.data.is_empty() {
+                local_cell::upload::blocking(|| streaming_pack.write_chunk(&chunk.data)).map_err(
+                    |err| {
+                        Status::unavailable(format!("keeping the blob on the host's disk: {err}"))
+                    },
+                )?;
+                written += chunk.data.len() as u64;
+            }
+        }
+        let pack = match local_cell::upload::blocking(|| streaming_pack.finish(digest.sha)) {
+            Ok(pack) => pack,
+            Err(store::StreamFinishError::Mismatch(msg)) => {
+                drop(reservation);
+                return Err(Status::invalid_argument(msg));
+            }
+            Err(store::StreamFinishError::Io(err)) => {
+                drop(reservation);
+                log::error!("cladefsd: CAS: keeping {}: {err}", format::hex(&digest.sha));
+                return Err(Status::unavailable(format!(
+                    "keeping the blob on the host's disk: {err}"
+                )));
+            }
+        };
+        let _ = reservation.commit();
+        self.learn_pack(&pack);
+        self.uploads.sealed(pack);
+        self.counts.puts.fetch_add(1, Ordering::Relaxed);
+        self.counts.put_bytes.fetch_add(digest.size, Ordering::Relaxed);
+        self.announce(vec![(digest.sha, peer::location(&digest, None, None))]).await;
+        Ok(())
+    }
+
+    /// Streams a blob (or byte range `[offset .. offset + limit]`) in `<= STREAM_CHUNK` (1 MiB)
+    /// responses without holding large blobs whole in memory (board 15908, hotbed question 710):
+    /// local memory/disk -> hinted peer -> owner-located holders -> bucket ranged GETs.
+    pub(crate) async fn get_stream(
+        self: &Arc<Self>,
+        digest: Digest,
+        hint: String,
+        offset: u64,
+        limit: u64,
+    ) -> Result<service::GetBlobStream, Status> {
+        if offset > digest.size {
+            return Err(Status::out_of_range(format!(
+                "{}: offset {offset} past blob size {}",
+                format::hex(&digest.sha),
+                digest.size
+            )));
+        }
+        let want = if limit == 0 { digest.size - offset } else { limit.min(digest.size - offset) };
+        if digest.intrinsic() {
+            let chunk = proto::GetBlobResponse { data: Vec::new(), offset };
+            return Ok(Box::pin(futures::stream::iter([Ok(chunk)])));
+        }
+        // Small/medium full reads (`<= MAX_UNARY_BLOB`): reuse the full hardened `get()` path
+        // (including caching, batch discovery, and retired-pack probing) and stream the result in
+        // `<= STREAM_CHUNK` frames.
+        if digest.size <= format::MAX_UNARY_BLOB && offset == 0 && want == digest.size {
+            let found = self.get(&[digest], &hint).await.into_iter().next();
+            let blob = found.unwrap_or_else(|| Err(Status::internal("no answer for the blob")))?;
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<proto::GetBlobResponse, Status>>(4);
+            self.spawn(async move {
+                let mut pos = 0usize;
+                while pos < blob.len() {
+                    let take = (blob.len() - pos).min(format::STREAM_CHUNK);
+                    if tx
+                        .send(Ok(proto::GetBlobResponse {
+                            data: blob[pos..pos + take].to_vec(),
+                            offset: pos as u64,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    pos += take;
+                }
+            });
+            return Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)));
+        }
+        // Large blobs (`> MAX_UNARY_BLOB`) or ranged reads: stream end-to-end without buffering
+        // the blob whole in memory.
+        let cas = Arc::clone(self);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<proto::GetBlobResponse, Status>>(4);
+        self.spawn(async move {
+            cas.stream_large_or_ranged(digest, &hint, offset, want, &tx).await;
+        });
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    }
+
+    /// Streams `want` bytes starting at `offset` of `digest` into `tx` from local disk, peers, or
+    /// the bucket without buffering large blobs whole in memory (board 15908).
+    async fn stream_large_or_ranged(
+        self: &Arc<Self>,
+        digest: Digest,
+        hint: &str,
+        offset: u64,
+        want: u64,
+        tx: &tokio::sync::mpsc::Sender<Result<proto::GetBlobResponse, Status>>,
+    ) {
+        use sha2::Digest as _;
+        let full_verify = offset == 0 && want == digest.size;
+        // 1. Local memory hit.
+        let mem_blob = self.memory.lock().unwrap().get(&digest.sha).cloned();
+        if let Some(blob) = mem_blob
+            && blob.len() as u64 == digest.size
+        {
+            bucket_cell::buggify::probe("cas_hit_memory");
+            self.counts.from_memory.fetch_add(1, Ordering::Relaxed);
+            if want == 0 {
+                let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
+                return;
+            }
+            let mut pos = 0u64;
+            while pos < want {
+                let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
+                let off = offset + pos;
+                if tx
+                    .send(Ok(proto::GetBlobResponse {
+                        data: blob[off as usize..off as usize + take].to_vec(),
+                        offset: off,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                pos += take as u64;
+            }
+            return;
+        }
+        // 2. Local disk hit (index, plus batched fallback if index evicted).
+        let mut local = self.index.lock().unwrap().get(&digest.sha).and_then(|entry| entry.local);
+        if local.is_none() && self.index_has_evictions() {
+            let missed = HashSet::from([digest.sha]);
+            let hits = local_cell::upload::blocking(|| {
+                self.store.lookup_local_batch(&missed, &self.settings)
+            });
+            if let Some(&(pack, stored, own, ref remote_key)) = hits.get(&digest.sha) {
+                self.place(digest.sha, stored.raw_len, pack, stored, own);
+                if let Some((key, remote_verified)) = remote_key {
+                    self.learn_remote_with(
+                        digest.sha,
+                        Remote { key: Arc::clone(key), stored },
+                        *remote_verified,
+                    );
+                }
+                local = Some(Local { pack, stored, own });
+            }
+        }
+        if let Some(local) = local
+            && local.stored.raw_len == digest.size
+        {
+            if local.stored.encoding == format::Encoding::Raw
+                && local.stored.len == local.stored.raw_len
+                && let Some(pack) = self.store.pack(local.pack)
+                && let Ok(file) = local_cell::upload::blocking(|| pack.open_read())
+            {
+                if want == 0 {
+                    bucket_cell::buggify::probe("cas_hit_disk");
+                    self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
+                    return;
+                }
+                let file = Arc::new(file);
+                let mut crc = full_verify.then(extent_frame::Crc::new);
+                let mut hasher = full_verify.then(sha2::Sha256::new);
+                let mut sent_any = false;
+                let mut pos = 0u64;
+                let mut held_final: Option<(u64, Vec<u8>)> = None;
+                let mut ok = true;
+                while pos < want {
+                    let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
+                    let Some(file_off) =
+                        local.stored.offset.checked_add(offset).and_then(|v| v.checked_add(pos))
+                    else {
+                        if sent_any {
+                            let _ =
+                                tx.send(Err(Status::data_loss("local pack offset overflow"))).await;
+                            return;
+                        }
+                        ok = false;
+                        break;
+                    };
+                    let file_ref = Arc::clone(&file);
+                    let read = local_cell::upload::blocking(move || {
+                        let mut buf = vec![0u8; take];
+                        bucket_cell::direct::read_at(&file_ref, &mut buf, file_off)?;
+                        Ok::<_, std::io::Error>(buf)
+                    });
+                    let buf = match read {
+                        Ok(buf) => buf,
+                        Err(err) => {
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                                self.forget_placed(&digest.sha, local.pack, local.stored);
+                            }
+                            if sent_any {
+                                let _ = tx
+                                    .send(Err(Status::unavailable(format!(
+                                        "reading local pack mid-stream: {err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                            ok = false;
+                            break;
+                        }
+                    };
+                    if let Some(c) = crc.as_mut() {
+                        c.update(&buf);
+                    }
+                    if let Some(h) = hasher.as_mut() {
+                        h.update(&buf);
+                    }
+                    let chunk_off = offset + pos;
+                    let is_last = pos + take as u64 == want;
+                    if full_verify && is_last {
+                        held_final = Some((chunk_off, buf));
+                    } else {
+                        sent_any = true;
+                        if tx
+                            .send(Ok(proto::GetBlobResponse { data: buf, offset: chunk_off }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    pos += take as u64;
+                }
+                if ok {
+                    if full_verify {
+                        let actual_crc = crc.unwrap().finish();
+                        let actual_sha: Sha = hasher.unwrap().finalize().into();
+                        if actual_crc != local.stored.crc || actual_sha != digest.sha {
+                            bucket_cell::buggify::probe("cas_corrupt_detected");
+                            self.counts.corrupt.fetch_add(1, Ordering::Relaxed);
+                            self.forget_placed(&digest.sha, local.pack, local.stored);
+                            if sent_any {
+                                let _ = tx
+                                    .send(Err(Status::data_loss(format!(
+                                        "{}: corrupt local pack",
+                                        format::hex(&digest.sha)
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                            ok = false;
+                        } else if let Some((chunk_off, buf)) = held_final {
+                            let _ = tx
+                                .send(Ok(proto::GetBlobResponse { data: buf, offset: chunk_off }))
+                                .await;
+                        }
+                    }
+                    if ok {
+                        bucket_cell::buggify::probe("cas_hit_disk");
+                        self.counts.from_disk.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            } else if let Some(blob) = self.here_with(&digest, Some(local)).await {
+                if want == 0 {
+                    let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
+                    return;
+                }
+                let mut pos = 0u64;
+                while pos < want {
+                    let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
+                    let off = offset + pos;
+                    if tx
+                        .send(Ok(proto::GetBlobResponse {
+                            data: blob[off as usize..off as usize + take].to_vec(),
+                            offset: off,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    pos += take as u64;
+                }
+                return;
+            }
+        }
+        // 3. Hinted peer (streaming `Peer.CasRead`).
+        if !hint.is_empty() {
+            match self.stream_from_peer(hint, &digest, offset, want, tx).await {
+                PeerStreamAttempt::Streamed => {
+                    bucket_cell::buggify::probe("cas_hit_peer_hint");
+                    self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                PeerStreamAttempt::FailedAfterPartial => return,
+                PeerStreamAttempt::NotFound => {}
+            }
+        }
+        // 4. Owner-located holders (streaming `Peer.CasRead`) and remote hint.
+        let located = self.locate(vec![digest.sha]).await.into_iter().next().flatten();
+        let mut remote_hint: Option<Remote> = None;
+        if let Some(location) = located {
+            if let Some(blob) = location.data.filter(|blob| check_found(&digest, blob)) {
+                bucket_cell::buggify::probe("cas_hit_peer_inline");
+                self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
+                if want == 0 {
+                    let _ = tx.send(Ok(proto::GetBlobResponse { data: Vec::new(), offset })).await;
+                    return;
+                }
+                let mut pos = 0u64;
+                while pos < want {
+                    let take = (want - pos).min(format::STREAM_CHUNK as u64) as usize;
+                    let off = offset + pos;
+                    if tx
+                        .send(Ok(proto::GetBlobResponse {
+                            data: blob[off as usize..off as usize + take].to_vec(),
+                            offset: off,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    pos += take as u64;
+                }
+                return;
+            }
+            remote_hint = location.remote;
+            for holder in location.holders {
+                match self.stream_from_peer(&holder, &digest, offset, want, tx).await {
+                    PeerStreamAttempt::Streamed => {
+                        bucket_cell::buggify::probe("cas_hit_peer_holder");
+                        self.counts.from_peers.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    PeerStreamAttempt::FailedAfterPartial => return,
+                    PeerStreamAttempt::NotFound => {}
+                }
+            }
+        }
+        // 5. Bucket fallback (streaming ranged GETs via `remote::read_stream`).
+        bucket_cell::buggify::probe("cas_peer_miss_bucket_fallback");
+        self.indexed().await;
+        let mut last_err: Option<String> = None;
+        let initial_remote = {
+            let index = self.index.lock().unwrap();
+            let retired_packs = self.retired_packs.lock().unwrap();
+            remote_hint.filter(|r| retired_packs.peek(&r.key).is_none()).or_else(|| {
+                index.peek(&digest.sha).and_then(|e| e.live_in_bucket(&retired_packs).cloned())
+            })
+        };
+        if let Some(remote) = initial_remote {
+            let seen_gen = self.quarantine_gen();
+            match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await {
+                remote::StreamReadOutcome::Streamed => return,
+                remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
+                remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+            }
+        }
+        if last_err.is_none() {
+            if let Err(err) = self.refresher.refresh_manifests().await {
+                last_err = Some(err);
+            }
+            let auth_remote = {
+                let index = self.index.lock().unwrap();
+                let retired_packs = self.retired_packs.lock().unwrap();
+                index.peek(&digest.sha).and_then(|e| e.live_remote(&retired_packs).cloned())
+            };
+            if let Some(remote) = auth_remote {
+                let seen_gen = self.quarantine_gen();
+                match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await
+                {
+                    remote::StreamReadOutcome::Streamed => return,
+                    remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
+                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                }
+            }
+        }
+        if last_err.is_none() {
+            if let Err(err) = self.refresher.refresh_packs().await {
+                last_err = Some(err);
+            }
+            let auth_remote = {
+                let index = self.index.lock().unwrap();
+                let retired_packs = self.retired_packs.lock().unwrap();
+                index.peek(&digest.sha).and_then(|e| e.live_remote(&retired_packs).cloned())
+            };
+            if let Some(remote) = auth_remote {
+                let seen_gen = self.quarantine_gen();
+                match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await
+                {
+                    remote::StreamReadOutcome::Streamed => return,
+                    remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
+                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                }
+            }
+        }
+        if last_err.is_none() {
+            let wanted_set = HashSet::from([digest]);
+            let tried = HashSet::new();
+            let (recovered, err) = remote::lookup_evicted(self, &wanted_set, &tried).await;
+            if let Some(err) = err {
+                last_err = Some(err);
+            } else if let Some(remote) = recovered.get(&digest).cloned() {
+                self.learn_remote(digest.sha, remote.clone());
+                let seen_gen = self.quarantine_gen();
+                match remote::read_stream(self, &digest, &remote, seen_gen, offset, want, tx).await
+                {
+                    remote::StreamReadOutcome::Streamed => return,
+                    remote::StreamReadOutcome::Failed(err) => last_err = Some(err),
+                    remote::StreamReadOutcome::Missing | remote::StreamReadOutcome::Superseded => {}
+                }
+            }
+        }
+        let sha = format::hex(&digest.sha);
+        let status = match last_err {
+            Some(why) => Status::unavailable(format!("{sha}: the bucket: {why}")),
+            None => {
+                self.counts.missing.fetch_add(1, Ordering::Relaxed);
+                Status::not_found(format!("{sha}: no host has it, nor the bucket"))
+            }
+        };
+        let _ = tx.send(Err(status)).await;
+    }
+
+    /// Streams `want` bytes starting at `offset` of `digest` from peer `address` into `tx`.
+    async fn stream_from_peer(
+        &self,
+        address: &str,
+        digest: &Digest,
+        offset: u64,
+        want: u64,
+        tx: &tokio::sync::mpsc::Sender<Result<proto::GetBlobResponse, Status>>,
+    ) -> PeerStreamAttempt {
+        let Some(mut guard) = self.admit_peer(address) else {
+            return PeerStreamAttempt::NotFound;
+        };
+        if let Err(err) = self.ensure_peer_site(address, &mut guard).await {
+            guard.failed(self, err);
+            return PeerStreamAttempt::NotFound;
+        }
+        match peer::read_blob_stream(self, address, guard.peer_gen(), digest, offset, want, tx)
+            .await
+        {
+            Ok(peer::PeerStreamOutcome::Streamed) => {
+                guard.succeeded();
+                PeerStreamAttempt::Streamed
+            }
+            Ok(peer::PeerStreamOutcome::Missing) => {
+                guard.succeeded();
+                PeerStreamAttempt::NotFound
+            }
+            Ok(peer::PeerStreamOutcome::FailedAfterPartial(err)) => {
+                guard.failed(self, err);
+                PeerStreamAttempt::FailedAfterPartial
+            }
+            Err(err) => {
+                guard.failed(self, err);
+                PeerStreamAttempt::NotFound
+            }
+        }
     }
 
     /// Tells each blob's owner, if another host, what `located` says of it: that this host holds

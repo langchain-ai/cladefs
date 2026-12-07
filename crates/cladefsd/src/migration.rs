@@ -80,8 +80,14 @@ pub(crate) const MARKER: &str = "migrating";
 /// leave, as no part of the cell.
 const MARKER_STAGED: &str = "migrating.new";
 
-/// How much of a file a request carries at most.
-pub(super) const PIECE: usize = 4 << 20;
+/// How much of a file one streamed `MigrateFile` chunk carries at most (1 MiB, matching
+/// `bucket_cell::direct`'s thread-local bounce buffer and pipelining 4 chunks inside
+/// `PEER_H2_STREAM_WINDOW`; hotbed question 710).
+pub(super) const PIECE: usize = 1 << 20;
+
+/// Number of [`PIECE`] chunks buffered between source disk reads and HTTP/2 writes on a
+/// `MigrateFile` client stream.
+const STREAM_PREFETCH: usize = 4;
 
 /// Bounds the number of hole punches a peer can request in one piece (board 10559).
 const HOLES_MOST: usize = 4096;
@@ -1081,10 +1087,10 @@ fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
     Ok(found)
 }
 
-/// Sends the file at `relative` in the cell at `path`, `len` bytes long, whole, its data and its
-/// holes, streaming one [`PIECE`] at a time bypassing the host OS page cache (board 5997), the
-/// last piece carrying the holes, so that it lands as it is here over any copy sent before:
-/// returns the bytes it takes of the disk.
+/// Streams the file at `relative` in the cell at `path`, `len` bytes long, whole — its data in
+/// [`PIECE`] chunks bypassing the host OS page cache (board 5997) and its holes — over a single
+/// client-streaming `MigrateFile` RPC (hotbed question 710), overlapping source reads, wire
+/// transfer, and target writes: returns the bytes it takes of the disk.
 async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Result<u64, Status> {
     let full = path.join(relative);
     let label = relative.to_owned();
@@ -1111,43 +1117,169 @@ async fn send(outgoing: &Outgoing, path: &Path, relative: &str, len: u64) -> Res
     if pieces.is_empty() {
         pieces.push((0, 0));
     }
-    let mut client = outgoing.client.clone();
     let last = pieces.len() - 1;
-    for (piece, (offset, take)) in pieces.into_iter().enumerate() {
-        let bytes = if take == 0 {
-            Vec::new()
-        } else {
-            let file = file.clone();
-            crate::run::off_the_runtime(move || {
-                let mut buf = vec![0u8; take];
-                bucket_cell::direct::read_at(&file, &mut buf, offset)?;
-                Ok::<_, std::io::Error>(buf)
-            })
-            .await
-            .map_err(|err| status(relative, err))?
-            .map_err(|err| status(relative, err))?
-        };
-        let sent = bytes.len() as u64;
-        let request = MigrateFileRequest {
-            migration: outgoing.migration,
-            path: relative.to_owned(),
-            offset,
-            bytes,
-            len,
-            holes: if piece == last {
-                holes.next().unwrap_or_default().to_vec()
-            } else {
+    let (tx, rx) = tokio::sync::mpsc::channel::<MigrateFileRequest>(STREAM_PREFETCH);
+    let mut client = outgoing.client.clone();
+    let rpc = client.migrate_file(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let producer = async move {
+        let mut bytes_sent = 0u64;
+        for (piece, (offset, take)) in pieces.into_iter().enumerate() {
+            let bytes = if take == 0 {
                 Vec::new()
-            },
-        };
-        if bucket_cell::buggify_fault!("migration::stream_piece_err", 0.08) {
-            return Err(Status::unavailable("buggify: stream piece failed"));
+            } else {
+                let file = file.clone();
+                crate::run::off_the_runtime(move || {
+                    let mut buf = vec![0u8; take];
+                    bucket_cell::direct::read_at(&file, &mut buf, offset)?;
+                    Ok::<_, std::io::Error>(buf)
+                })
+                .await
+                .map_err(|err| status(relative, err))?
+                .map_err(|err| status(relative, err))?
+            };
+            let sent = bytes.len() as u64;
+            let request = MigrateFileRequest {
+                migration: outgoing.migration,
+                path: relative.to_owned(),
+                offset,
+                bytes,
+                len,
+                holes: if piece == last {
+                    holes.next().unwrap_or_default().to_vec()
+                } else {
+                    Vec::new()
+                },
+            };
+            if bucket_cell::buggify_fault!("migration::stream_piece_err", 0.08) {
+                return Err(Status::unavailable("buggify: stream piece failed"));
+            }
+            match tokio::time::timeout(PIECE_BOUND, tx.send(request)).await {
+                Ok(Ok(())) => bytes_sent += sent,
+                Ok(Err(_)) => return Ok((bytes_sent, false)),
+                Err(_) => {
+                    return Err(Status::deadline_exceeded(format!(
+                        "no answer within {PIECE_BOUND:?}"
+                    )));
+                }
+            }
         }
-        within(PIECE_BOUND, client.migrate_file(request)).await?;
-        count(&COUNTS.sent_bytes, sent);
+        for hole_chunk in holes {
+            let request = MigrateFileRequest {
+                migration: outgoing.migration,
+                path: relative.to_owned(),
+                offset: 0,
+                bytes: Vec::new(),
+                len,
+                holes: hole_chunk.to_vec(),
+            };
+            match tokio::time::timeout(PIECE_BOUND, tx.send(request)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Ok((bytes_sent, false)),
+                Err(_) => {
+                    return Err(Status::deadline_exceeded(format!(
+                        "no answer within {PIECE_BOUND:?}"
+                    )));
+                }
+            }
+        }
+        drop(tx);
+        Ok((bytes_sent, true))
+    };
+    tokio::pin!(rpc);
+    tokio::pin!(producer);
+    let mut rpc_done: Option<
+        Result<tonic::Response<crate::peers::proto::MigrateFileResponse>, Status>,
+    > = None;
+    let prod_res = loop {
+        tokio::select! {
+            biased;
+            res = &mut rpc, if rpc_done.is_none() => {
+                if let Err(err) = res {
+                    return Err(err);
+                }
+                rpc_done = Some(res);
+            }
+            res = &mut producer => break res,
+        }
+    };
+    let (bytes_sent, all_sent) = prod_res?;
+    match rpc_done {
+        Some(res) => {
+            res?;
+        }
+        None => {
+            within(PIECE_BOUND, rpc).await?;
+        }
     }
-    send_holes(outgoing, relative, len, holes).await?;
+    if !all_sent {
+        return Err(Status::internal(format!(
+            "{relative}: target closed MigrateFile stream before receiving all pieces"
+        )));
+    }
+    count(&COUNTS.sent_bytes, bytes_sent);
     Ok(allocated)
+}
+
+/// Streams a batch of `MigrateFileRequest` messages (directories or holes) over a single
+/// `MigrateFile` client stream with per-message backpressure and completion timeout
+/// ([`PIECE_BOUND`]).
+async fn send_requests(
+    outgoing: &Outgoing,
+    requests: Vec<MigrateFileRequest>,
+) -> Result<(), Status> {
+    if requests.is_empty() {
+        return Ok(());
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<MigrateFileRequest>(STREAM_PREFETCH);
+    let mut client = outgoing.client.clone();
+    let rpc = client.migrate_file(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let producer = async move {
+        for request in requests {
+            match tokio::time::timeout(PIECE_BOUND, tx.send(request)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Ok(false),
+                Err(_) => {
+                    return Err(Status::deadline_exceeded(format!(
+                        "no answer within {PIECE_BOUND:?}"
+                    )));
+                }
+            }
+        }
+        drop(tx);
+        Ok(true)
+    };
+    tokio::pin!(rpc);
+    tokio::pin!(producer);
+    let mut rpc_done: Option<
+        Result<tonic::Response<crate::peers::proto::MigrateFileResponse>, Status>,
+    > = None;
+    let prod_res = loop {
+        tokio::select! {
+            biased;
+            res = &mut rpc, if rpc_done.is_none() => {
+                if let Err(err) = res {
+                    return Err(err);
+                }
+                rpc_done = Some(res);
+            }
+            res = &mut producer => break res,
+        }
+    };
+    let all_sent = prod_res?;
+    match rpc_done {
+        Some(res) => {
+            res?;
+        }
+        None => {
+            within(PIECE_BOUND, rpc).await?;
+        }
+    }
+    if !all_sent {
+        return Err(Status::internal(
+            "target closed MigrateFile stream before receiving all requests",
+        ));
+    }
+    Ok(())
 }
 
 /// Sends batches of holes separately from the bytes they clear in the target's copy.
@@ -1157,19 +1289,17 @@ async fn send_holes(
     len: u64,
     holes: std::slice::Chunks<'_, Range>,
 ) -> Result<(), Status> {
-    let mut client = outgoing.client.clone();
-    for holes in holes {
-        let request = MigrateFileRequest {
+    let requests: Vec<MigrateFileRequest> = holes
+        .map(|holes| MigrateFileRequest {
             migration: outgoing.migration,
             path: relative.to_owned(),
             offset: 0,
             bytes: Vec::new(),
             len,
             holes: holes.to_vec(),
-        };
-        within(PIECE_BOUND, client.migrate_file(request)).await?;
-    }
-    Ok(())
+        })
+        .collect();
+    send_requests(outgoing, requests).await
 }
 
 /// The ranges of data of `file`, `len` bytes long, by its holes, and the bytes it takes of the
@@ -2067,17 +2197,18 @@ async fn finish(outgoing: &Outgoing, path: &Path) -> Result<(), Status> {
     .await
     .map_err(|err| status("listing", err))?
     .map_err(|err| status("listing", err))?;
-    for dir in listed_dirs {
-        let request = MigrateFileRequest {
+    let dir_requests: Vec<MigrateFileRequest> = listed_dirs
+        .into_iter()
+        .map(|dir| MigrateFileRequest {
             migration: outgoing.migration,
             path: format!("{dir}/"),
             offset: 0,
             bytes: Vec::new(),
             len: 0,
             holes: Vec::new(),
-        };
-        within(PIECE_BOUND, outgoing.client.clone().migrate_file(request)).await?;
-    }
+        })
+        .collect();
+    send_requests(outgoing, dir_requests).await?;
     for (relative, len) in listed_files {
         let sent = outgoing.sent.lock().unwrap().get(&relative).copied();
         match sent {
@@ -3095,6 +3226,34 @@ pub(super) mod target {
             ))),
             Err(_) => Err(Status::unavailable(format!("retiring {child}'s reference timed out"))),
         }
+    }
+
+    /// Streams chunks from a client-streaming `MigrateFile` RPC into their migration's staging
+    /// directory (hotbed question 710). Reads each chunk outside `taking` so a slow/stalled sender
+    /// never deadlocks `MigrateAbort`, `MigrateHandOver`, or `reap`, while running every chunk's
+    /// disk write through [`file`] (`taking` + `to_the_end`).
+    pub(crate) async fn file_stream(
+        daemon: &Arc<Daemon>,
+        mut stream: tonic::Streaming<MigrateFileRequest>,
+    ) -> Result<(), Status> {
+        let mut first_migration: Option<u64> = None;
+        while let Some(request) = stream.message().await? {
+            match first_migration {
+                Some(expected) if expected != request.migration => {
+                    return Err(Status::invalid_argument(format!(
+                        "MigrateFile stream changed migration from {expected:x} to {:x}",
+                        request.migration
+                    )));
+                }
+                None => first_migration = Some(request.migration),
+                Some(_) => {}
+            }
+            file(daemon, request).await?;
+        }
+        if first_migration.is_none() {
+            return Err(Status::invalid_argument("empty MigrateFile stream"));
+        }
+        Ok(())
     }
 
     /// Writes the piece of a file `request` carries into its migration's staging directory. It
@@ -8061,7 +8220,7 @@ pub(super) mod target {
 
                 async fn migrate_file(
                     &self,
-                    _request: tonic::Request<MigrateFileRequest>,
+                    _request: tonic::Request<tonic::Streaming<MigrateFileRequest>>,
                 ) -> Result<tonic::Response<crate::peers::proto::MigrateFileResponse>, Status>
                 {
                     Err(Status::unimplemented("unused in test"))
@@ -8109,11 +8268,19 @@ pub(super) mod target {
                     Err(Status::unimplemented("unused in test"))
                 }
 
+                type CasReadStream = std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<
+                                Item = Result<crate::peers::proto::CasReadChunk, Status>,
+                            > + Send
+                            + 'static,
+                    >,
+                >;
+
                 async fn cas_read(
                     &self,
                     _request: tonic::Request<crate::peers::proto::CasReadRequest>,
-                ) -> Result<tonic::Response<crate::peers::proto::CasReadResponse>, Status>
-                {
+                ) -> Result<tonic::Response<Self::CasReadStream>, Status> {
                     Err(Status::unimplemented("unused in test"))
                 }
 

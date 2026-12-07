@@ -42,17 +42,21 @@ package cladefs.cas.v1;
 option go_package = "github.com/semistrict/cladefs/go/cas/v1;casv1";
 
 service Cas {
-  // Keeps a blob: on the host's disk, durably, before it answers, and in the bucket soon after.
-  // INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes'),
-  // OUT_OF_RANGE past the largest blob a call carries (48 MiB), RESOURCE_EXHAUSTED while the host's
-  // disk holds as much as it may of blobs not yet in the bucket (`[cas].disk_bytes`). A blob kept
-  // already is kept again at no cost.
-  rpc PutBlob(PutBlobRequest) returns (PutBlobResponse);
-  // Keeps each blob, as PutBlob does, answering for each: every one kept, or the reason why not.
+  // Streams a blob of any size (up to MAX_BLOB, board 15908, hotbed question 710) in chunks of at
+  // most 1 MiB, writing large blobs directly to a standalone pack on disk while hashing so the
+  // blob is never held whole in memory. Stored durably on disk before answering.
+  // INVALID_ARGUMENT if its bytes are not its digest's (a SHA-256 of 32 bytes, a length its bytes')
+  // or offsets are non-contiguous, OUT_OF_RANGE past MAX_BLOB or past 1 MiB per chunk,
+  // RESOURCE_EXHAUSTED while the host's disk holds as much as it may of blobs not yet in the bucket
+  // (`[cas].disk_bytes`). A blob kept already is kept again at no cost.
+  rpc PutBlob(stream PutBlobRequest) returns (PutBlobResponse);
+  // Keeps each small blob in a single unary batch, answering for each: every one kept, or the
+  // reason why not (16384 blobs and 48 MiB total at most).
   rpc BatchPutBlobs(BatchPutBlobsRequest) returns (BatchPutBlobsResponse);
-  // The bytes of a blob, from wherever it is (the module's comment): NOT_FOUND if nowhere,
-  // UNAVAILABLE if the bucket may hold it and doesn't answer.
-  rpc GetBlob(GetBlobRequest) returns (GetBlobResponse);
+  // Streams the bytes of a blob of any size in chunks of at most 1 MiB (board 15908, hotbed
+  // question 710), from memory, local disk, peer, or bucket, never holding a large blob whole in
+  // memory: NOT_FOUND if nowhere, UNAVAILABLE if the bucket may hold it and doesn't answer.
+  rpc GetBlob(GetBlobRequest) returns (stream GetBlobResponse);
   // The bytes of each blob, as GetBlob finds them, each with its own status: their bytes together
   // 48 MiB at most (OUT_OF_RANGE past it, asking for none).
   rpc BatchGetBlobs(BatchGetBlobsRequest) returns (BatchGetBlobsResponse);
@@ -83,12 +87,16 @@ message Digest {
   uint64 size = 2;
 }
 
-// A blob to keep.
+// A blob (or streamed chunk of a blob) to keep.
 message PutBlobRequest {
-  // Its name.
+  // Its name: required on the first chunk of a PutBlob stream (omitted or identical on subsequent
+  // chunks) and on every item of BatchPutBlobs.
   Digest digest = 1;
-  // Its bytes.
+  // Its bytes (at most 1 MiB per streamed PutBlob chunk; empty for a 0-byte blob).
   bytes data = 2;
+  // Byte offset of `data` within the blob (must start at 0 and advance contiguously on PutBlob
+  // streams; must be 0 in BatchPutBlobs).
+  uint64 offset = 3;
 }
 
 // A blob kept.
@@ -116,19 +124,25 @@ message BlobStatus {
   string message = 3;
 }
 
-// A blob to read.
+// A blob (or byte range of a blob) to read.
 message GetBlobRequest {
   // Its name.
   Digest digest = 1;
   // A peer likely to hold it (`HOST:PORT`, as `[peers]` names it): the host that put it, say. Asked
   // after this host, before the blob's owner. Empty for none.
   string hint_peer = 2;
+  // Optional byte offset to start reading from (default 0; must be <= digest.size).
+  uint64 offset = 3;
+  // Optional maximum number of bytes to read (0 = to end of blob).
+  uint64 limit = 4;
 }
 
-// A blob's bytes.
+// One streamed chunk of a blob's bytes (at most 1 MiB per message).
 message GetBlobResponse {
-  // Its bytes.
+  // Chunk bytes (empty for a 0-byte blob).
   bytes data = 1;
+  // Byte offset within the blob where `data` starts.
+  uint64 offset = 2;
 }
 
 // Blobs to read.

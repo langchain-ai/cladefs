@@ -1111,10 +1111,87 @@ pub(crate) async fn run(cas: Arc<Cas>, Uploading(mut handed): Uploading) {
 
 /// Pack `pack`'s bytes on the host's disk, checked as they are to be uploaded.
 enum Checked {
-    /// As its table says: each blob's checked against its SHA-256 (review 501 finding 3151).
+    /// Small/medium pack (<= `MAX_UNARY_BLOB`) verified whole in memory.
     Whole(Vec<u8>),
-    /// Not: the records of the blobs that are whole, and how many are not.
+    /// Large pack (> `MAX_UNARY_BLOB`) verified by streaming `STREAM_CHUNK` slices directly from
+    /// disk without buffering the full pack in memory (board 15908).
+    StreamWhole(u64),
+    /// Not: the records of the blobs that are whole (for small packs), and how many are not.
     Damaged(Vec<Record>, usize),
+    /// Large pack with damaged entries: the surviving `(Sha, Stored)` coordinates to stream-copy
+    /// into a replacement pack, and how many entries were damaged.
+    StreamDamaged(Vec<(Sha, format::Stored)>, usize),
+}
+
+/// Verifies a single `(sha, stored)` entry directly from `file` in bounded `STREAM_CHUNK` slices
+/// without allocating the full blob in memory (board 15908).
+fn verify_entry_stream(file: &host_fs::File, sha: &Sha, stored: &format::Stored) -> bool {
+    use sha2::Digest as _;
+    match stored.encoding {
+        format::Encoding::Raw => {
+            if stored.len != stored.raw_len {
+                return false;
+            }
+            let mut crc = extent_frame::Crc::new();
+            let mut hasher = sha2::Sha256::new();
+            let mut buf = vec![0u8; format::STREAM_CHUNK];
+            let mut pos = 0u64;
+            while pos < stored.len {
+                let take = (stored.len - pos).min(format::STREAM_CHUNK as u64) as usize;
+                let Some(at) = stored.offset.checked_add(pos) else { return false };
+                if bucket_cell::direct::read_at(file, &mut buf[..take], at).is_err() {
+                    return false;
+                }
+                crc.update(&buf[..take]);
+                hasher.update(&buf[..take]);
+                pos = pos.saturating_add(take as u64);
+            }
+            let actual_sha: Sha = hasher.finalize().into();
+            crc.finish() == stored.crc && actual_sha == *sha
+        }
+        format::Encoding::Zstd => {
+            let Ok(len) = usize::try_from(stored.len) else { return false };
+            if stored.len > format::MAX_UNARY_BLOB {
+                return false;
+            }
+            let mut buf = vec![0u8; len];
+            if bucket_cell::direct::read_at(file, &mut buf, stored.offset).is_err() {
+                return false;
+            }
+            stored.unpack(sha, &buf).is_ok()
+        }
+    }
+}
+
+/// Stream-verifies a large pack (`size > MAX_UNARY_BLOB`) directly on disk: checks its suffix
+/// table against `pack.table()` and verifies every entry's CRC32C and SHA-256 in bounded 1 MiB
+/// slices (board 15908).
+fn check_stream(pack: &Pack) -> std::io::Result<Checked> {
+    let size = pack.size();
+    let table = pack.table();
+    let file = pack.open_read()?;
+    let suffix_len =
+        (table.entries.len() as u64).saturating_mul(format::ENTRY).saturating_add(format::TRAILER);
+    let table_ok = if suffix_len <= size {
+        let mut suffix = vec![0u8; usize::try_from(suffix_len).map_err(std::io::Error::other)?];
+        bucket_cell::direct::read_at(&file, &mut suffix, size - suffix_len)?;
+        Table::decode(&suffix, size).is_ok_and(|read| read == table)
+    } else {
+        false
+    };
+    let mut intact = Vec::with_capacity(table.entries.len());
+    let mut damaged = 0usize;
+    for &(sha, stored) in &table.entries {
+        if verify_entry_stream(&file, &sha, &stored) {
+            intact.push((sha, stored));
+        } else {
+            damaged += 1;
+        }
+    }
+    if damaged == 0 && table_ok {
+        return Ok(Checked::StreamWhole(size));
+    }
+    Ok(Checked::StreamDamaged(intact, damaged))
 }
 
 /// The stored bytes of `entry`, a blob of a table, in `bytes`, its pack's, if they unpack to its
@@ -1141,8 +1218,12 @@ fn whole_records(bytes: &[u8], table: &Table) -> Vec<Record> {
 }
 
 /// `pack`'s bytes, read from the host's disk and checked: its table as the writer made it, each
-/// of its blobs unpacked to its SHA-256's, before any is acknowledged as in the bucket.
+/// of its blobs unpacked to its SHA-256's, before any is acknowledged as in the bucket. Large packs
+/// (`> MAX_UNARY_BLOB`) are verified by streaming slices directly from disk (board 15908).
 fn check(cas: &Cas, pack: &Pack) -> std::io::Result<Checked> {
+    if pack.size() > format::MAX_UNARY_BLOB {
+        return check_stream(pack);
+    }
     let bytes = cas.store.bytes_of(pack)?;
     let table = pack.table();
     let damaged = table.entries.iter().filter(|entry| whole(&bytes, entry).is_none()).count();
@@ -1183,6 +1264,82 @@ async fn put_pack(cas: &Cas, key: &str, bytes: &bucket_cell::Bytes) -> Put {
     }
 }
 
+/// Streams a large pack file from disk into `key` via multipart upload so multi-hundred-MiB / GiB
+/// packs are never buffered whole in memory (board 15908). Checks `head(key)` first to preserve
+/// create-only idempotency (`same_object_file` -> `Put::Uploaded` or `Put::Taken`).
+async fn put_pack_file(cas: &Cas, key: &str, pack: &Pack, size: u64) -> Put {
+    if bucket_cell::buggify!(0.05) {
+        return Put::Taken;
+    }
+    let file = match local_cell::upload::blocking(|| pack.open_read()) {
+        Ok(file) => Arc::new(file),
+        Err(err) => return Put::Failed(format!("opening pack for multipart upload: {err}")),
+    };
+    match cas.bucket.head(key).await {
+        Ok(meta) => match same_object_file(cas, key, &file, size, meta.size).await {
+            Ok(true) => {
+                bucket_cell::buggify::probe("cas_pack_upload_idempotent");
+                return Put::Uploaded;
+            }
+            Ok(false) => return Put::Taken,
+            Err(err) => return Put::Failed(err.to_string()),
+        },
+        Err(Error::NotFound) => {}
+        Err(err) => return Put::Failed(err.to_string()),
+    }
+    match cas.bucket.put_multipart_file(key, Arc::clone(&file), size).await {
+        Ok(_) => Put::Uploaded,
+        Err(Error::AlreadyExists) => match cas.bucket.head(key).await {
+            Ok(meta) => match same_object_file(cas, key, &file, size, meta.size).await {
+                Ok(true) => {
+                    bucket_cell::buggify::probe("cas_pack_upload_idempotent");
+                    Put::Uploaded
+                }
+                Ok(false) => Put::Taken,
+                Err(err) => Put::Failed(err.to_string()),
+            },
+            Err(err) => Put::Failed(err.to_string()),
+        },
+        Err(err) => Put::Failed(err.to_string()),
+    }
+}
+
+/// Compares the bucket object at `key` (of length `remote_size`) against local `file` (`size`
+/// bytes) in `COMPARED_AT_ONCE` slices without buffering the full pack in memory (board 15908).
+async fn same_object_file(
+    cas: &Cas,
+    key: &str,
+    file: &Arc<host_fs::File>,
+    size: u64,
+    remote_size: u64,
+) -> Result<bool, String> {
+    if remote_size != size {
+        return Ok(false);
+    }
+    let mut at = 0u64;
+    while at < size {
+        let end = at.saturating_add(COMPARED_AT_ONCE).min(size);
+        let there = cas
+            .bucket
+            .get_range(key, ByteRange::Bounded(at..end))
+            .await
+            .map_err(|err| err.to_string())?;
+        let take = (end - at) as usize;
+        let file_ref = Arc::clone(file);
+        let here = local_cell::upload::blocking(move || {
+            let mut buf = vec![0u8; take];
+            bucket_cell::direct::read_at(&file_ref, &mut buf, at)?;
+            Ok::<_, std::io::Error>(buf)
+        })
+        .map_err(|err| err.to_string())?;
+        if there.as_slice() != here.as_slice() {
+            return Ok(false);
+        }
+        at = end;
+    }
+    Ok(true)
+}
+
 /// Whether the object at `key` is `bytes`, read [`COMPARED_AT_ONCE`] at a time.
 async fn same_object(cas: &Cas, key: &str, bytes: &[u8]) -> Result<bool, Error> {
     let size = bytes.len() as u64;
@@ -1221,6 +1378,41 @@ fn repack(cas: &Cas, old: &Arc<Pack>, records: &[Record]) -> std::io::Result<Opt
             cas.evict_for_write_blocking(false, false)
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
             let pack = cas.store.pack_of(records, reservation.total())?;
+            let _ = reservation.commit();
+            cas.learn_pack(&pack);
+            Some(pack)
+        }
+    };
+    cas.store.discard(old);
+    cas.forget_local(std::slice::from_ref(old));
+    Ok(pack)
+}
+
+/// Stream-repacks verified `(Sha, Stored)` entries of a large pack under a new ID without
+/// buffering the full pack in memory (board 15908).
+fn repack_stream(
+    cas: &Cas,
+    old: &Arc<Pack>,
+    entries: &[(Sha, format::Stored)],
+) -> std::io::Result<Option<Arc<Pack>>> {
+    let pack = match entries.is_empty() {
+        true => None,
+        false => {
+            let admitted = entries
+                .iter()
+                .fold(0u64, |acc, (_, s)| {
+                    acc.saturating_add(format::HEADER)
+                        .saturating_add(s.len)
+                        .saturating_add(format::ENTRY)
+                })
+                .saturating_add(format::TRAILER);
+            let reservation = cas
+                .store
+                .admit_repack(admitted)
+                .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
+            cas.evict_for_write_blocking(false, false)
+                .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
+            let pack = cas.store.repack_streaming(old, entries, reservation.total())?;
             let _ = reservation.commit();
             cas.learn_pack(&pack);
             Some(pack)
@@ -1288,12 +1480,16 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
     loop {
         let key = pack.key(&cas.settings);
         let checked = local_cell::upload::blocking(|| check(&cas, &pack));
-        let (records, pending_damage) = match checked {
+        enum RepackKind {
+            InMemory(Vec<Record>),
+            Streaming(Vec<(Sha, format::Stored)>),
+        }
+        let (repack_kind, pending_damage) = match checked {
             Ok(Checked::Whole(bytes)) => {
                 let table = pack.table();
                 if force_repack {
                     schedule_corrective(&cas, &key, &mut key_manifest_published);
-                    (whole_records(&bytes, &table), None)
+                    (RepackKind::InMemory(whole_records(&bytes, &table)), None)
                 } else {
                     let fence = cas.pack_upload_fence();
                     let bytes = bucket_cell::Bytes::from(bytes);
@@ -1347,7 +1543,7 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
                                          upload: its blobs uploaded under another key"
                                     );
                                     schedule_corrective(&cas, &key, &mut key_manifest_published);
-                                    (whole_records(&bytes, &table), None)
+                                    (RepackKind::InMemory(whole_records(&bytes, &table)), None)
                                 }
                             }
                         }
@@ -1357,7 +1553,79 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
                                  uploaded under another key"
                             );
                             schedule_corrective(&cas, &key, &mut key_manifest_published);
-                            (whole_records(&bytes, &table), None)
+                            (RepackKind::InMemory(whole_records(&bytes, &table)), None)
+                        }
+                        Put::Failed(why) => {
+                            let failures = failed(why, &key);
+                            cas.bucket.pause(failures).await;
+                            continue;
+                        }
+                    }
+                }
+            }
+            Ok(Checked::StreamWhole(size)) => {
+                let table = pack.table();
+                if force_repack {
+                    schedule_corrective(&cas, &key, &mut key_manifest_published);
+                    (RepackKind::Streaming(table.entries), None)
+                } else {
+                    let fence = cas.pack_upload_fence();
+                    match put_pack_file(&cas, &key, &pack, size).await {
+                        Put::Uploaded => {
+                            let mut manifested = false;
+                            if !super::remote::is_recent_day(&cas, pack.date()) {
+                                key_manifest_published = true;
+                                let listed =
+                                    [Listed { key: Arc::from(key.as_str()), table: table.clone() }];
+                                if let Err(why) = super::remote::write_manifest(&cas, &listed).await
+                                {
+                                    let failures = failed(
+                                        format!("advertising old-dated pack in manifest: {why}"),
+                                        &key,
+                                    );
+                                    cas.bucket.pause(failures).await;
+                                    continue;
+                                }
+                                cas.counts.manifests_written.fetch_add(1, Ordering::Relaxed);
+                                manifested = true;
+                            }
+                            match cas.check_upload_fence(&key, &table.entries, fence) {
+                                super::ConfirmUpload::Confirmed(_) => {
+                                    return Uploaded {
+                                        seq,
+                                        is_reupload,
+                                        pack: Some(pack),
+                                        manifested,
+                                        manifest_published: key_manifest_published,
+                                        fence: Some(fence),
+                                        lost,
+                                    };
+                                }
+                                super::ConfirmUpload::Retry => {
+                                    let failures = failed(
+                                        "pack retired or quarantined during upload".to_owned(),
+                                        &key,
+                                    );
+                                    cas.bucket.pause(failures).await;
+                                    continue;
+                                }
+                                super::ConfirmUpload::Repack => {
+                                    log::warn!(
+                                        "cladefsd: CAS: {key}: pack key invalidated during \
+                                         upload: its blobs uploaded under another key"
+                                    );
+                                    schedule_corrective(&cas, &key, &mut key_manifest_published);
+                                    (RepackKind::Streaming(table.entries), None)
+                                }
+                            }
+                        }
+                        Put::Taken => {
+                            log::error!(
+                                "cladefsd: CAS: {key}: another object is there: its blobs \
+                                 uploaded under another key"
+                            );
+                            schedule_corrective(&cas, &key, &mut key_manifest_published);
+                            (RepackKind::Streaming(table.entries), None)
                         }
                         Put::Failed(why) => {
                             let failures = failed(why, &key);
@@ -1374,7 +1642,16 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
                      uploaded in another pack",
                     whole.len()
                 );
-                (whole, Some((damaged, why)))
+                (RepackKind::InMemory(whole), Some((damaged, why)))
+            }
+            Ok(Checked::StreamDamaged(whole, damaged)) => {
+                schedule_corrective(&cas, &key, &mut key_manifest_published);
+                let why = format!(
+                    "{key}: {damaged} of its blobs not as given on the host's disk: its {} others \
+                     uploaded in another pack",
+                    whole.len()
+                );
+                (RepackKind::Streaming(whole), Some((damaged, why)))
             }
             Err(err) => {
                 let failures = failed(format!("reading it from the host's disk: {err}"), &key);
@@ -1382,7 +1659,15 @@ async fn upload(cas: Arc<Cas>, job: UploadJob) -> Uploaded {
                 continue;
             }
         };
-        match local_cell::upload::blocking(|| repack(&cas, &pack, &records)) {
+        let repacked_res = match &repack_kind {
+            RepackKind::InMemory(records) => {
+                local_cell::upload::blocking(|| repack(&cas, &pack, records))
+            }
+            RepackKind::Streaming(entries) => {
+                local_cell::upload::blocking(|| repack_stream(&cas, &pack, entries))
+            }
+        };
+        match repacked_res {
             Ok(repacked) => {
                 force_repack = false;
                 key_manifest_published = false;
