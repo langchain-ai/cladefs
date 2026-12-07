@@ -16,9 +16,7 @@ if [[ -z ${TLX:-} && -z ${TLX_SRC:-} ]]; then
     fi
 fi
 
-# Keep tlx's per-run C-codegen cache isolated inside TEST_TMPDIR if TLX_CACHE is unset.
-if [[ -n ${TEST_TMPDIR:-} && -z ${TLX_CACHE:-} ]]; then
-    export TLX_CACHE="${TEST_TMPDIR}/tlx-cache"
-fi
-
+# tlx's native-code cache stays check-tla.sh's (the user's cache, which hotbed's bases fill), not
+# TEST_TMPDIR, where each test compiled its model afresh (board 16748): models checked at once share
+# it, as tlx builds each entry under its own lock and renames it into place whole.
 exec bash scripts/check-tla.sh "$@"

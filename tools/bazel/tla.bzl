@@ -2,46 +2,67 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Native Bazel rule for running TLA+ model checking (tlx) against specs/."""
+"""Bazel tests running TLA+ model checking (tlx, through scripts/check-tla.sh) against specs/."""
 
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
-def tla_spec_test(
-        name,
-        spec_dir,
-        srcs,
-        models = None,
-        tags = None,
-        timeout = "long"):
-    """Runs scripts/check-tla.sh using tlx (built/cached from semistrict/tlx, or $TLX)."""
-    if models:
-        spec_args = models
-    else:
-        # Derive SPEC/NAME model arguments from every .cfg in srcs (excluding deep models).
-        spec_args = []
-        for s in srcs:
-            if s.endswith(".cfg"):
-                base = s.rsplit("/", 1)[-1][:-4]
-                spec_args.append("{}/{}".format(spec_dir, base))
-    sh_test(
-        name = name,
-        srcs = ["//tools/bazel:run_tla.sh"],
-        args = spec_args,
-        data = srcs + [
-            "//scripts:check-tla.sh",
-            "//scripts:lib/user-cache.sh",
-        ],
-        env_inherit = [
-            "HOME",
-            "XDG_CACHE_HOME",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "PATH",
-            "TLX",
-            "TLX_SRC",
-            "TLX_CACHE",
-        ],
-        local = True,
-        tags = (tags or []) + ["tla"],
-        timeout = timeout,
+# The cores each model's test reserves (Bazel's `cpu:N`) and its TLC workers take (TLA_WORKERS,
+# which check-tla.sh caps at the host's cores): a host runs as many models at once as it has this
+# many cores for, none oversubscribing them (board 16748).
+_WORKERS = 16
+
+def _model(cfg):
+    """A configuration's model name: specs/SPEC/[mutations/]NAME.cfg's NAME."""
+    return cfg.rsplit("/", 1)[-1][:-len(".cfg")]
+
+def tla_spec(spec):
+    """A test per model of specs/<spec> and a suite of them all.
+
+    Each model, its configuration specs/<spec>/NAME.cfg or specs/<spec>/mutations/NAME.cfg, is the
+    test <spec>_NAME_tla_test (dashes in <spec> as underscores), with its own timeout: one spec's
+    models run in sequence summed past any one test's (board 16748). The suite <spec>_tla_test
+    runs them all. Each test's runfiles hold the spec and its own configuration only, so editing one
+    model's configuration runs that model again, and editing the spec runs them all.
+
+    Args:
+      spec: the spec's directory under specs/.
+    """
+    prefix = spec.replace("-", "_")
+    tla = native.glob([spec + "/**/*.tla"])
+    tests = []
+    for cfg in native.glob([spec + "/*.cfg", spec + "/mutations/*.cfg"]):
+        name = "{}_{}_tla_test".format(prefix, _model(cfg))
+        sh_test(
+            name = name,
+            srcs = ["//tools/bazel:run_tla.sh"],
+            args = ["{}/{}".format(spec, _model(cfg))],
+            data = tla + [
+                cfg,
+                "//scripts:check-tla.sh",
+                "//scripts:lib/user-cache.sh",
+            ],
+            env = {"TLA_WORKERS": str(_WORKERS)},
+            env_inherit = [
+                "HOME",
+                "XDG_CACHE_HOME",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "PATH",
+                "TLX",
+                "TLX_SRC",
+                "TLX_CACHE",
+            ],
+            local = True,
+            tags = [
+                "cpu:{}".format(_WORKERS),
+                "manual",
+                "tla",
+            ],
+            timeout = "long",
+        )
+        tests.append(":" + name)
+    native.test_suite(
+        name = prefix + "_tla_test",
+        tags = ["manual"],
+        tests = tests,
     )
