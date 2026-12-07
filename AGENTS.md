@@ -219,9 +219,9 @@ A decision doesn't wait for the user. Make your best guess, act on it, and recor
 
 Only what you can't do yourself is an open question: an action only the user can take (signing in, anything the user's own instructions reserve to them, such as deleting a test), or a fact only they know with no reasonable guess. Ask open questions in hotbed with `hotbed question add` (AskUserQuestion JSON on stdin or `--file`, under project `cladefs`), then carry on with whatever doesn't depend on them. Check `hotbed question ls` before asking (another session may have asked already) and `hotbed question outbox` before starting work; once you act on an answer or dismissal, acknowledge it with `hotbed question ack ID`. Edit (`hotbed question edit ID`) or delete (`hotbed question rm ID --reason ...`) any open question that becomes wrong or moot.
 
-## Memories: save reusable lessons to hotbed memory
+## Memories: save operational lessons to hotbed memory
 
-Whenever you resolve a non-obvious bug or test-host/build quirk, learn a standing preference from the user, or the user says "remember this" / "add to memory" / `/learn`, save it to hotbed memory (not just a local markdown file) so every future session and harness receives it automatically:
+Repo design, architecture, and coding rules belong in `AGENTS.md` (or beside the code they govern), not in hotbed memory. Use hotbed memory for things without a repo home—test-host/build quirks, cross-project user preferences, or when the user says "remember this" / "add to memory" / `/learn`:
 
 ```sh
 hotbed memory add --slug SHORT-SLUG --summary "Concise rule (<= 240 chars)"          # cladefs always-on rule
@@ -315,6 +315,16 @@ Nor fall back from an error to a value: an `Err(_)` arm that carries on, a `.ok(
 ## Never rely on the OS page cache for substantial data: one memory budget
 
 The user's rule (2026-11-15, TASK-433): cladefs holds what it caches in memory of its own, under one budget, which the extent daemon's governor bounds (`cladefs::cladefsd::memory`, `governor`): the extent cache's arenas, held parts, fetches' parts and tails, uploads, and the open cells' page cache (`local_cell::pages`). The host's page cache is a second memory, counted as free by the governor, unbudgeted by cladefs, holding the same bytes again: two budgets of one memory end badly. So every file holding a cell's data, or a cache's, is read and written bypassing it (`O_DIRECT` on Linux, `F_NOCACHE` on macOS; `bucket_cell::direct`, `local_cell::HostDir`). What the host's page cache gave (write-behind, reads of what was just written, batching into large writes), get from `local_cell::pages`, which does it under the budget; a new data path that needs caching or buffering uses it, or a budgeted holder of its own the governor counts, never the host's. Small metadata (a lock file, a description) may go through it; data, never. A file system that can't bypass it fails the opening (`HostDir`, the part cache: `bucket_cell::direct::bypass` returns an error, and no read or write takes a `direct: bool`), never falling back; tests refuse it with the `direct::bypass` failpoint. Every directory a cell opens holds its data files in the page cache (`local_cell::CachedDir`: `HostDir` in the process's, `MemDir` in a small one of its own with no flusher), so that no test, crash rounds and Shuttle schedules included, runs a cell around it. Tests that read a cell's files behind its back write the page cache back first (`pages::shared().write_back_all()`, or a `MemDir`'s `files()`).
+
+## Keep `fsync` minimal: do only what its guarantees require
+
+The user's rule (2026-12-06, after board 16619): `fsync` (`VIRTIO_EXTENT_COMMIT_DIRTY` on `F_DISK`,
+and the FUSE/9P/NFS/Fxfs sync paths) does the minimum work needed to satisfy its ordering or
+durability guarantee—nothing else. Keep the commit reply path limited to capturing dirty data and
+enforcing the requested barrier (`Ordered` copies and enqueues; `FastWal` waits for WAL
+durability); move housekeeping and non-barrier work (private-page reclaim, RSS scans, discard
+flushing, large-commit writeback, compaction, verification) onto background threads or tasks so it
+never stalls guest `fsync` replies.
 
 ## No trivial unit tests: an end-to-end or simulation test covers it, or nothing
 
