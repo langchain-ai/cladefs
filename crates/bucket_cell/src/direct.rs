@@ -65,9 +65,12 @@ fn bypassed(file: &File) -> bool {
     set
 }
 
-/// cladefs: a simulated host's disk in memory has no page cache to bypass (doc-24).
+/// cladefs: a simulated host's disk in memory has no page cache to bypass (doc-24), but still
+/// enforces Linux `O_DIRECT` block alignment so misaligned reads/writes fail in simulation
+/// (board 16703).
 #[cfg(madsim)]
-fn bypassed(_: &File) -> bool {
+fn bypassed(file: &File) -> bool {
+    file.set_direct_io(DIRECT_BLOCK);
     true
 }
 
@@ -188,11 +191,21 @@ fn blocks(range: &Range<u64>) -> Range<u64> {
 }
 
 /// Reads all of `buf` at `offset` in `file`, zeros past its end.
+///
+/// Every `file.read_at` call stays [`DIRECT_BLOCK`]-aligned for Linux `O_DIRECT` (board 16703):
+/// a short read whose length is not a multiple of [`DIRECT_BLOCK`] has reached EOF mid-block, so
+/// looping with the unaligned remainder would issue an illegal `O_DIRECT` `pread` that returns
+/// `EINVAL` if a concurrent writer momentarily extends `i_size`.
 fn read_fully(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
+        debug_assert!(aligned(buf, offset), "O_DIRECT read_at requires DIRECT_BLOCK alignment");
         match file.read_at(buf, offset) {
             Ok(0) => {
                 buf.fill(0);
+                return Ok(());
+            }
+            Ok(read) if !(read as u64).is_multiple_of(DIRECT_BLOCK) => {
+                buf[read..].fill(0);
                 return Ok(());
             }
             Ok(read) => {
@@ -267,12 +280,20 @@ impl Tail {
 /// would leave it: the blocks written past the end of what was written are cut off. `tail` holds,
 /// after, the block that ends what this wrote, if it ends partway through one. Whole blocks from
 /// memory aligned to them ([`Buffer`]) are written as they are: no copy, nothing merged.
+///
+/// Callers must serialize concurrent writes to the same file (board 16703): an unaligned write
+/// performs a block-granularity read-modify-write and momentarily extends `i_size` to the next
+/// [`DIRECT_BLOCK`] boundary before calling `set_len`.
 pub fn write_at(file: &File, tail: &mut Tail, bytes: &[u8], offset: u64) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
     if aligned(bytes, offset) {
         tail.held = None;
+        debug_assert!(
+            aligned(bytes, offset),
+            "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+        );
         file.write_all_at(bytes, offset)?;
         return Ok(());
     }
@@ -291,10 +312,15 @@ pub fn write_at(file: &File, tail: &mut Tail, bytes: &[u8], offset: u64) -> io::
     }
     let from = (offset - around.start) as usize;
     buf.bytes_mut()[from..from + bytes.len()].copy_from_slice(bytes);
+    fail::fail_point!("direct::write_at::after_merge");
     // cladefs: held no more until this write and its truncation are done (board 5746): failing
     // part way, the disk holds what neither the block held nor this write says, which the next
     // write merging into it reads back.
     tail.held = None;
+    debug_assert!(
+        aligned(buf.bytes(), around.start),
+        "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+    );
     file.write_all_at(buf.bytes(), around.start)?;
     // What a plain write would leave: the file as long as what it held, or what this wrote.
     let end = len.max(range.end);
@@ -505,5 +531,71 @@ mod tests {
                 "unaligned 1 MiB direct read must reuse the retained bounce buffer"
             );
         }
+    }
+
+    /// Board 16703: reading the unaligned tail of an `O_DIRECT` file concurrently with a writer
+    /// updating the preceding slice in the same final `DIRECT_BLOCK` (which momentarily extends
+    /// `i_size` to the next block boundary before `set_len`) must never issue a misaligned
+    /// follow-up `pread` or return `EINVAL`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn concurrent_tail_read_and_write_never_returns_einval() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const FILE_LEN: usize = DIRECT_BLOCK as usize + 3607;
+        const TAIL_LEN: usize = 500;
+        const TAIL_OFFSET: u64 = (FILE_LEN - TAIL_LEN) as u64;
+        const PREFIX_OFFSET: u64 = DIRECT_BLOCK;
+        const PREFIX_LEN: usize = FILE_LEN - DIRECT_BLOCK as usize - TAIL_LEN;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tail-race");
+        let writer = host_fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        bypass(&writer, &path).unwrap();
+        let reader = host_fs::OpenOptions::new().read(true).open(&path).unwrap();
+        bypass(&reader, &path).unwrap();
+
+        let expected_tail: Vec<u8> =
+            (0..TAIL_LEN).map(|i| 0xA0u8.wrapping_add((i % 97) as u8)).collect();
+        let mut init_tail = Tail::default();
+        write_at(&writer, &mut init_tail, &expected_tail, TAIL_OFFSET).unwrap();
+        assert_eq!(writer.metadata().unwrap().len(), FILE_LEN as u64);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let writer_thread = std::thread::spawn(move || {
+            let mut prefix = vec![0u8; PREFIX_LEN];
+            for iter in 0..400u32 {
+                if stop_w.load(Ordering::Relaxed) {
+                    break;
+                }
+                prefix.fill((iter & 0xff) as u8);
+                let mut t = Tail::default();
+                write_at(&writer, &mut t, &prefix, PREFIX_OFFSET).unwrap();
+            }
+            stop_w.store(true, Ordering::Relaxed);
+        });
+
+        let mut buf = vec![0u8; TAIL_LEN];
+        for _ in 0..400 {
+            read_at(&reader, &mut buf, TAIL_OFFSET).unwrap();
+            assert_eq!(buf, expected_tail);
+            read_at_with(&reader, TAIL_OFFSET, TAIL_LEN, |slice| {
+                assert_eq!(slice, expected_tail.as_slice());
+            })
+            .unwrap();
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer_thread.join().unwrap();
+        assert_eq!(reader.metadata().unwrap().len(), FILE_LEN as u64);
     }
 }

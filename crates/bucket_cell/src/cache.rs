@@ -36,7 +36,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The number an object's tail is kept by, among its parts, which count from 0: its footer, table
@@ -3087,6 +3087,15 @@ enum Change {
     Rename,
 }
 
+/// Number of per-key lock stripes serializing `O_DIRECT` block-level read-modify-write / `set_len`
+/// and hole-punching against concurrent fills and reads on the same cached object file (board
+/// 16703).
+const FILE_IO_LOCK_STRIPES: usize = 64;
+
+fn new_file_io_locks() -> Box<[RwLock<()>; FILE_IO_LOCK_STRIPES]> {
+    Box::new(std::array::from_fn(|_| RwLock::new(())))
+}
+
 /// The cache's files, under its directory, each its object's at its key: every change the cache
 /// makes to them is one of these, which the crash tests cut, as a crash would, at each.
 #[derive(Debug)]
@@ -3100,6 +3109,13 @@ struct Files {
     /// directory never race into `NotFound` (board 16449). Leaf lock: never acquire `Shard::kept`,
     /// `Files::disk`, or perform data/fsync I/O while held.
     parent_dirs: Mutex<()>,
+    /// Per-key leaf locks serializing `direct::write_at` / `punch` (exclusive) against other
+    /// writers and `direct::read_at` / `read_at_with` (shared) on the same cached object file
+    /// (board 16703): compressed parts share 4 KiB `DIRECT_BLOCK`s and unaligned writes perform
+    /// read-modify-write plus transient `i_size` extension before `set_len`. Leaf lock: never
+    /// acquire `Shard::kept`, `Files::parent_dirs`, `Files::disk`, or `Cache::marker_locks` while
+    /// held.
+    io_locks: Box<[RwLock<()>; FILE_IO_LOCK_STRIPES]>,
     #[cfg(test)]
     cut: Option<std::sync::Arc<tests::Cut>>,
     /// The bytes read of its files, an opening's included.
@@ -3120,6 +3136,7 @@ impl Files {
             disk: Mutex::new(HostDisk::of_on(host, &dir)?),
             dir,
             parent_dirs: Mutex::new(()),
+            io_locks: new_file_io_locks(),
             #[cfg(test)]
             cut: None,
             #[cfg(test)]
@@ -3139,6 +3156,7 @@ impl Files {
             disk: Mutex::new(HostDisk::in_memory(crate::host_disk::Sample::default)),
             dir,
             parent_dirs: Mutex::new(()),
+            io_locks: new_file_io_locks(),
             #[cfg(test)]
             cut: None,
             #[cfg(test)]
@@ -3150,6 +3168,15 @@ impl Files {
             #[cfg(test)]
             walk_sync_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn io_lock(&self, key: &str) -> &RwLock<()> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        &self.io_locks[(h as usize) % FILE_IO_LOCK_STRIPES]
     }
 
     fn disk(&self) -> Arc<HostDisk> {
@@ -3298,6 +3325,7 @@ impl Files {
     /// cache ([`crate::direct`], TASK-433.4): the cache's copies are on its disk alone, what is
     /// held in memory the fetchers' to hold, within their budget.
     fn write(&self, key: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let _io = self.io_lock(key).write().unwrap();
         let file = opened(&self.path(key), true)?;
         for piece in self.pieces(Change::Write, offset..offset + bytes.len() as u64) {
             let from = (piece.start - offset) as usize..(piece.end - offset) as usize;
@@ -3310,6 +3338,7 @@ impl Files {
     /// Frees the blocks wholly within `place` in the file of the object at `key`, which reads
     /// zeros there after.
     fn punch(&self, key: &str, place: Range<u64>) -> io::Result<()> {
+        let _io = self.io_lock(key).write().unwrap();
         let file = File::options().write(true).open(self.path(key))?;
         for piece in self.pieces(Change::Punch, place) {
             punch(&file, piece.start, piece.end - piece.start)?;
@@ -3417,6 +3446,7 @@ impl Files {
     /// The bytes at `place` in the file of the object at `key`, read bypassing the host's page
     /// cache ([`Files::write`]).
     fn read(&self, key: &str, place: Range<u64>) -> io::Result<Vec<u8>> {
+        let _io = self.io_lock(key).read().unwrap();
         let mut bytes = vec![0; (place.end - place.start) as usize];
         let file = opened(&self.path(key), false)?;
         self.read_exact(&file, &mut bytes, place.start)?;
@@ -3429,6 +3459,7 @@ impl Files {
         place: Range<u64>,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> io::Result<R> {
+        let _io = self.io_lock(key).read().unwrap();
         let file = opened(&self.path(key), false)?;
         let len = (place.end - place.start) as usize;
         if place.start + len as u64 > file.metadata()?.len() {
@@ -5762,5 +5793,194 @@ mod tests {
         assert!(!fits);
         assert!(evicted.is_empty());
         assert!(shard.has_key("cells/1/b"), "impossible fill must not evict unrelated entries");
+    }
+
+    /// Board 16703: concurrent `keep_part` writes on adjacent non-4 KiB-aligned parts sharing
+    /// `DIRECT_BLOCK` boundaries (and the final part sharing the last 4 KiB block with `TAIL`)
+    /// alongside concurrent `tail()` / `part_meta()` reads must never return `EINVAL`, clobber
+    /// adjacent parts' boundary bytes, or leave the cached file over-length.
+    #[cfg(not(madsim))]
+    #[test]
+    fn concurrent_adjacent_unaligned_keep_part_and_tail_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+
+        // Build a 4-part compressible object whose stored parts and total size are not multiples
+        // of DIRECT_BLOCK (4096), so adjacent parts share 4 KiB blocks and the last part shares
+        // the final 4 KiB block with the tail.
+        let make_obj = |extra_len: usize| {
+            let mut payload = Vec::with_capacity((3 * PART) as usize + extra_len);
+            for part in 0..4u64 {
+                let chunk_len = if part < 3 { PART as usize } else { extra_len };
+                for i in 0..chunk_len {
+                    // Moderately compressible pattern so Zstd produces non-4096-aligned stored sizes.
+                    let b = if i % 19 == 0 {
+                        ((part.wrapping_mul(31) + (i as u64).wrapping_mul(17)) & 0xff) as u8
+                    } else {
+                        ((part + 1) * 3 + (i % 7) as u64) as u8
+                    };
+                    payload.push(b);
+                }
+            }
+            Object::new("cells/1/unaligned-race", &payload)
+        };
+        let obj = Arc::new(
+            (100_000..150_000)
+                .step_by(1031)
+                .map(make_obj)
+                .find(|candidate| {
+                    let size = candidate.tail.parts.frame.size();
+                    let last_end = candidate.stored(candidate.parts() - 1).range().end;
+                    size % crate::direct::DIRECT_BLOCK != 0
+                        && last_end % crate::direct::DIRECT_BLOCK != 0
+                        && last_end / crate::direct::DIRECT_BLOCK
+                            == size / crate::direct::DIRECT_BLOCK
+                })
+                .expect("must find payload whose last part and tail share the final 4 KiB block"),
+        );
+        let frame_size = obj.tail.parts.frame.size();
+        assert!(obj.parts() >= 4, "expected >= 4 parts, got {}", obj.parts());
+        assert!(
+            (0..obj.parts() - 1)
+                .any(|p| obj.stored(p).range().end % crate::direct::DIRECT_BLOCK != 0),
+            "test requires adjacent parts sharing a 4 KiB block"
+        );
+
+        for round in 0..16u32 {
+            let key = format!("cells/1/unaligned-race-{round}");
+            let round_tail = object::Tail::of(&key, obj.tail.bytes.clone()).unwrap();
+            cache.keep_tail(&key, &round_tail).unwrap();
+
+            let barrier = Arc::new(std::sync::Barrier::new(obj.parts() as usize + 2));
+            let mut handles = Vec::new();
+            for part in 0..obj.parts() {
+                let cache = Arc::clone(&cache);
+                let obj = Arc::clone(&obj);
+                let key = key.clone();
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    cache.keep_part(&key, part, obj.part(part)).unwrap();
+                }));
+            }
+            for _ in 0..2 {
+                let cache = Arc::clone(&cache);
+                let key = key.clone();
+                let barrier = Arc::clone(&barrier);
+                let want_frame = round_tail.parts.frame;
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..64 {
+                        let got = cache.tail(&key).unwrap().expect("tail must stay readable");
+                        assert_eq!(got.parts.frame, want_frame);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            // Every part must pass CRC (none clobbered by concurrent RMW on a shared 4 KiB block)
+            // and the file length must remain exact (never stuck at align_up(frame_size, 4096)).
+            for part in 0..obj.parts() {
+                let got = cache.part(&key, part).unwrap().unwrap_or_else(|| {
+                    panic!(
+                        "round {round} part {part} missing or CRC-corrupted after concurrent fill"
+                    )
+                });
+                assert_eq!(got, obj.part(part));
+            }
+            let on_disk_len = host_fs::metadata(cache.path(&key)).unwrap().len();
+            assert_eq!(on_disk_len, frame_size, "round {round} cached file size drifted");
+        }
+    }
+
+    /// Board 16703 (deterministic RMW serialization proof): pause the first `keep_part` write
+    /// inside `direct::write_at` right after `merge_from` and before `write_all_at`, then launch
+    /// a second `keep_part` on an adjacent part sharing the same 4 KiB block. Without
+    /// `Files::io_locks`, both writers enter `direct::write_at` concurrently and clobber each
+    /// other's boundary bytes in the shared 4 KiB block (causing a CRC mismatch on readback).
+    #[cfg(not(madsim))]
+    #[test]
+    fn adjacent_unaligned_keep_part_writes_serialize_on_shared_block() {
+        use std::sync::Condvar;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+        let mut payload = Vec::with_capacity((2 * PART) as usize);
+        for part in 0..2u64 {
+            for i in 0..PART as usize {
+                let b = if i % 19 == 0 {
+                    ((part.wrapping_mul(31) + (i as u64).wrapping_mul(17)) & 0xff) as u8
+                } else {
+                    ((part + 1) * 3 + (i % 7) as u64) as u8
+                };
+                payload.push(b);
+            }
+        }
+        let obj = Arc::new(Object::new("cells/1/rmw-serialize", &payload));
+        assert_ne!(
+            obj.stored(0).range().end % crate::direct::DIRECT_BLOCK,
+            0,
+            "part 0 and part 1 must share a 4 KiB block"
+        );
+        obj.keep_tail(&cache);
+
+        let scenario = fail::FailScenario::setup();
+        let state = Arc::new((Mutex::new((0usize, 0usize, false)), Condvar::new()));
+        let state_cb = Arc::clone(&state);
+        fail::cfg_callback("direct::write_at::after_merge", move || {
+            let (lock, cv) = &*state_cb;
+            let mut st = lock.lock().unwrap();
+            st.0 += 1; // active writers inside direct::write_at
+            st.1 = st.1.max(st.0); // max concurrent writers observed
+            cv.notify_all();
+            if !st.2 {
+                // First writer pauses briefly so a concurrent writer would enter here if unlocked.
+                let (mut st2, _) = cv
+                    .wait_timeout_while(st, Duration::from_millis(80), |s| !s.2 && s.0 < 2)
+                    .unwrap();
+                st2.0 -= 1;
+                st2.2 = true;
+                cv.notify_all();
+                return;
+            }
+            st.0 -= 1;
+            cv.notify_all();
+        })
+        .unwrap();
+
+        let c0 = Arc::clone(&cache);
+        let o0 = Arc::clone(&obj);
+        let t0 = std::thread::spawn(move || o0.keep_part(&c0, 0));
+
+        // Wait until part 0 is paused inside `direct::write_at::after_merge`.
+        {
+            let (lock, cv) = &*state;
+            let st = lock.lock().unwrap();
+            drop(cv.wait_while(st, |s| s.1 == 0).unwrap());
+        }
+
+        // Launch part 1 while part 0 is paused between merge_from and write_all_at.
+        let c1 = Arc::clone(&cache);
+        let o1 = Arc::clone(&obj);
+        let t1 = std::thread::spawn(move || o1.keep_part(&c1, 1));
+
+        t0.join().unwrap();
+        t1.join().unwrap();
+        fail::remove("direct::write_at::after_merge");
+        scenario.teardown();
+
+        let max_concurrent = state.0.lock().unwrap().1;
+        assert_eq!(
+            max_concurrent, 1,
+            "concurrent Files::write on the same key must serialize via Files::io_locks"
+        );
+        assert_eq!(obj.read(&cache, 0).as_deref(), Some(obj.part(0)));
+        assert_eq!(obj.read(&cache, 1).as_deref(), Some(obj.part(1)));
+        assert_eq!(
+            host_fs::metadata(cache.path(&obj.key)).unwrap().len(),
+            obj.tail.parts.frame.size()
+        );
     }
 }

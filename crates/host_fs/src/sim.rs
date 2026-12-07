@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -444,8 +445,9 @@ impl OpenOptions {
             locks.opened
         };
         let position = Arc::new(Mutex::new(0));
+        let direct_align = Arc::new(AtomicU64::new(0));
         let at = Arc::new(components(path));
-        Ok(File { disk, inode, opening, append: self.append, position, at })
+        Ok(File { disk, inode, opening, append: self.append, position, direct_align, at })
     }
 }
 
@@ -459,6 +461,9 @@ pub struct File {
     append: bool,
     /// Its offset, which its clones share, as a descriptor's `dup`s do.
     position: Arc<Mutex<u64>>,
+    /// Direct-I/O alignment requirement in bytes (`0` when buffered), matching Linux `O_DIRECT`
+    /// enforcement so simulations catch misaligned `read_at`/`write_at` calls (board 16703).
+    direct_align: Arc<AtomicU64>,
     /// cladefs: the components of the path it was opened at, which a dead disk holding it fails
     /// its calls by ([`dead`]).
     at: Arc<Vec<OsString>>,
@@ -538,8 +543,35 @@ impl File {
             opening: self.opening,
             append: self.append,
             position: self.position.clone(),
+            direct_align: self.direct_align.clone(),
             at: self.at.clone(),
         })
+    }
+
+    /// Marks this file descriptor as bypassing the host page cache (`O_DIRECT`), requiring every
+    /// `FileExt::read_at` and `FileExt::write_at` call to keep offset, length, and buffer pointer
+    /// aligned to `align` bytes (board 16703).
+    pub fn set_direct_io(&self, align: u64) {
+        self.direct_align.store(align, Ordering::Relaxed);
+    }
+
+    fn check_direct_alignment(
+        &self,
+        buf_ptr: usize,
+        buf_len: usize,
+        offset: u64,
+    ) -> io::Result<()> {
+        let align = self.direct_align.load(Ordering::Relaxed);
+        if align == 0 {
+            return Ok(());
+        }
+        if !offset.is_multiple_of(align)
+            || !(buf_len as u64).is_multiple_of(align)
+            || !buf_ptr.is_multiple_of(align as usize)
+        {
+            return Err(errno(libc::EINVAL));
+        }
+        Ok(())
     }
 
     /// Gives the `len` bytes at `offset` back to its disk, keeping its size: zeros after.
@@ -820,6 +852,7 @@ impl FileExt for File {
     #[track_caller]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         assert_may_block("FileExt::read_at");
+        self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();
             read_faulted(format_args!("reading {len} bytes of inode {} at {offset}", self.inode))?;
@@ -843,6 +876,7 @@ impl FileExt for File {
     #[track_caller]
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         assert_may_block("FileExt::write_at");
+        self.check_direct_alignment(buf.as_ptr() as usize, buf.len(), offset)?;
         self.with(|fs| {
             let len = buf.len();
             faulted(format_args!("writing {len} bytes of inode {} at {offset}", self.inode), true)?;
