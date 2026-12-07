@@ -371,6 +371,7 @@ async fn crashed(
     bucket_cell::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let (cell, uploader) =
         host.open(LocalCell::recover_unmade(dir.clone()).unwrap(), 1, interval).await.unwrap();
+    let uploader = Arc::new(uploader);
     cell.made().unwrap();
     // The commits opening it made, the cell's capacity set, hold nothing.
     let first = cell.last_commit().unwrap() as usize;
@@ -395,54 +396,76 @@ async fn crashed(
     let steps = [first_at, second_at];
     let seen_checkpoint = Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
     let bucket_for_ack = host.bucket();
-    let acknowledge = |epoch, burst_segments: std::ops::RangeInclusive<u64>| {
-        let uploaded = uploader.uploaded(epoch);
-        let waiter = waiter.clone();
-        let seen_checkpoint = seen_checkpoint.clone();
-        let bucket = bucket_for_ack.clone();
-        async move {
-            uploaded.await?;
-            // Check unconditionally that this scheduled burst itself spanned at least
-            // `CHECKPOINT_EVERY` segments before inspecting `head.checkpoint`, so an earlier
-            // unrelated burst's checkpoint cannot mask an undersized burst (review 364 #2145).
-            let burst_count = burst_segments.end().saturating_sub(*burst_segments.start()) + 1;
-            assert!(
-                burst_count >= CHECKPOINT_EVERY,
-                "round {round}: scheduled burst spanned only {burst_count} segments \
-                 ({burst_segments:?}), below CHECKPOINT_EVERY={CHECKPOINT_EVERY}"
-            );
-            let prev = *seen_checkpoint.lock().unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let latest = loop {
-                // `InMemory` bucket head reads never fail; panic directly instead of returning
-                // `Err` through `workload_uploading` which treats wait errors as injected local
-                // disk failures (review 363 #2141-#2142).
-                let head = bucket_cell::head::get(&*bucket, CELL)
-                    .await
-                    .unwrap_or_else(|err| panic!("round {round}: reading cell head: {err}"));
-                let current = head.as_ref().and_then(|h| h.checkpoint);
-                if current.is_some_and(|(seg, _)| prev.is_none_or(|(p, _)| seg > p)) {
-                    break current;
+    let (durable, _) = {
+        let acknowledge = |epoch, burst_segments: std::ops::RangeInclusive<u64>| {
+            let uploaded = uploader.uploaded(epoch);
+            let uploader = Arc::clone(&uploader);
+            let waiter = waiter.clone();
+            let seen_checkpoint = seen_checkpoint.clone();
+            let bucket = bucket_for_ack.clone();
+            async move {
+                let is_injected_disk_fault =
+                    |err: &upload::Failure| format!("{err:#}").contains("the file system crashed");
+                if let Err(err) = uploaded.await {
+                    assert!(
+                        is_injected_disk_fault(&err),
+                        "round {round}: unexpected uploader failure awaiting burst upload: {err:#}"
+                    );
+                    return Err(err.into());
                 }
+                // Check unconditionally that this scheduled burst itself spanned at least
+                // `CHECKPOINT_EVERY` segments before inspecting `head.checkpoint`, so an earlier
+                // unrelated burst's checkpoint cannot mask an undersized burst (review 364 #2145).
+                let burst_count = burst_segments.end().saturating_sub(*burst_segments.start()) + 1;
                 assert!(
-                    std::time::Instant::now() < deadline,
-                    "round {round}: expected checkpoint did not land (prev={prev:?}, \
-                     burst_segments={burst_segments:?}, head={head:?})"
+                    burst_count >= CHECKPOINT_EVERY,
+                    "round {round}: scheduled burst spanned only {burst_count} segments \
+                     ({burst_segments:?}), below CHECKPOINT_EVERY={CHECKPOINT_EVERY}"
                 );
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            };
-            *seen_checkpoint.lock().unwrap() = latest;
-            if prev.is_some() {
-                waiter.wait_pass().await;
+                let prev = *seen_checkpoint.lock().unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let latest = loop {
+                    // Since board 16616, `uploader.uploaded(epoch)` wakes on bucket-head
+                    // acknowledgement before local WAL acknowledgement runs: an injected disk
+                    // failure during `acknowledge_pending` stops the uploader before its periodic
+                    // checkpoint runs (board 16813). Match the exact injected `MemDisk` failure
+                    // cause so unrelated uploader errors panic immediately (review 949 #5465).
+                    if let Some(err) = uploader.failed() {
+                        assert!(
+                            is_injected_disk_fault(&err),
+                            "round {round}: unexpected uploader failure before checkpoint: {err:#}"
+                        );
+                        return Err(err.into());
+                    }
+                    // `InMemory` bucket head reads never fail; panic directly instead of returning
+                    // `Err` through `workload_uploading` which treats wait errors as injected local
+                    // disk failures (review 363 #2141-#2142).
+                    let head = bucket_cell::head::get(&*bucket, CELL)
+                        .await
+                        .unwrap_or_else(|err| panic!("round {round}: reading cell head: {err}"));
+                    let current = head.as_ref().and_then(|h| h.checkpoint);
+                    if current.is_some_and(|(seg, _)| prev.is_none_or(|(p, _)| seg > p)) {
+                        break current;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "round {round}: expected checkpoint did not land (prev={prev:?}, \
+                         burst_segments={burst_segments:?}, head={head:?})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                };
+                *seen_checkpoint.lock().unwrap() = latest;
+                if prev.is_some() {
+                    waiter.wait_pass().await;
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        .boxed()
-    };
-    let uploading: Uploading<'_> = (&steps, &acknowledge);
-    let (durable, _) =
+            .boxed()
+        };
+        let uploading: Uploading<'_> = (&steps, &acknowledge);
         workload_uploading(rng, &cell, &mut epochs, (Model::default(), first), Some(uploading))
-            .await;
+            .await
+    };
     let acknowledged = uploader.last_uploaded() as usize;
     let dir = match torn {
         true => dir.crash_corrupting(round),

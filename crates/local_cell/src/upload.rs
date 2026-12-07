@@ -3047,12 +3047,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             return;
         };
-        // The segments uploaded, and as many as were when the last checkpoint was begun; and the
-        // newest segment taken that freed extents, which a clean close checkpoints unless the
-        // head's checkpoint covers it (hotbed question 535): by its number, not a flag a periodic
-        // checkpoint clears, as one begun before that segment was acknowledged covers it not
-        // (board 13938).
-        let (mut segments, mut checkpointed) = (0u64, 0u64);
+        // The segments uploaded (`segments`), acknowledged (`acknowledged_segments`), and as many
+        // acknowledged segments as were when the last checkpoint was begun (`checkpointed`,
+        // board 16813); and the newest segment taken that freed extents, which a clean close
+        // checkpoints unless the head's checkpoint covers it (hotbed question 535): by its number,
+        // not a flag a periodic checkpoint clears, as one begun before that segment was
+        // acknowledged covers it not (board 13938).
+        let (mut segments, mut acknowledged_segments, mut checkpointed) = (0u64, 0u64, 0u64);
         // Seed `freed` from any uncheckpointed segment with frees replayed during takeover so a
         // clean close below `checkpoint_min_on_close` still checkpoints frees uploaded by an
         // earlier uncleanly stopped opening (board 14284).
@@ -3247,7 +3248,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         // 584). Checking each by its segment against `head.checkpoint` covers those
                         // in flight during a periodic checkpoint, or past a failed one; versions,
                         // named in the head, also those persisted across an unclean stop.
-                        let uncheckpointed = segments.saturating_sub(checkpointed);
+                        let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
                         let head = writer.head().await;
                         let checkpoint_at = head.checkpoint.map(|(at, _)| at);
                         let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
@@ -3498,29 +3499,37 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 )
                                 .await
                             {
-                                Ok(AckOutcome::Done) => Ok(()),
-                                Ok(AckOutcome::WaitingForFraming) => {
+                                Ok((count, AckOutcome::Done)) => {
+                                    acknowledged_segments += count as u64;
+                                    Ok(())
+                                }
+                                Ok((count, AckOutcome::WaitingForFraming)) => {
+                                    acknowledged_segments += count as u64;
                                     waiting_for_ack_framing = true;
                                     Ok(())
                                 }
-                                Ok(AckOutcome::RetryLater) => {
+                                Ok((count, AckOutcome::RetryLater)) => {
+                                    acknowledged_segments += count as u64;
                                     ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
                                     Ok(())
                                 }
                                 Err(err) => Err(err),
                             };
-                            // A checkpoint every so many segments, after the commits it covers
-                            // returned, running concurrently with subsequent acknowledgements.
+                            // A checkpoint every so many acknowledged segments, after the commits
+                            // it covers returned, running concurrently with subsequent
+                            // acknowledgements (board 16813). Require a positive delta so
+                            // `checkpoint_every == 0` never spins on an idle cell (review 947
+                            // #5455).
                             // cladefs: BUGGIFY (doc-24, board 14567): one after any segment, as a
                             // knob drawn low would have it, so that what versions alone keep, their
                             // segments before the cell's checkpoint, is the collector's once they
                             // are dropped (`forks_check_versions`).
-                            let due = match bucket_cell::buggify!(0.3) {
-                                true => segments > checkpointed,
-                                false => segments - checkpointed >= self.options.checkpoint_every,
-                            };
+                            let due = acknowledged_segments > checkpointed
+                                && (bucket_cell::buggify!(0.3)
+                                    || acknowledged_segments - checkpointed
+                                        >= self.options.checkpoint_every);
                             if due && checkpoint_work.is_none() && !stop {
-                                checkpointed = segments;
+                                checkpointed = acknowledged_segments;
                                 checkpoint_work = Some(Self::checkpointing(writer.clone()));
                             }
                             if in_flight.ready_to_ack() {
@@ -3544,6 +3553,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // cladefs: queue a relocation round for after this checkpoint (started at the
                     // top of the loop once any earlier round has ended, doc-27, board 10918).
                     relocate_wanted = true;
+                    // cladefs: if enough segments were acknowledged while this checkpoint was in
+                    // flight, start the next checkpoint now instead of waiting for another
+                    // acknowledgement (board 16813). Require `acknowledged_segments > checkpointed`
+                    // so `checkpoint_every == 0` never re-schedules with no fresh acknowledgements
+                    // (review 947 #5455).
+                    let due = acknowledged_segments > checkpointed
+                        && (bucket_cell::buggify!(0.3)
+                            || acknowledged_segments - checkpointed
+                                >= self.options.checkpoint_every);
+                    if due && !stop {
+                        checkpointed = acknowledged_segments;
+                        checkpoint_work = Some(Self::checkpointing(writer.clone()));
+                    }
                     Ok(())
                 }
                 Happened::StateWritten(done) => {
@@ -4123,9 +4145,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                         };
                         spawn(giving_up.boxed());
-                        Err(Failure::msg(format!(
-                            "cell {cell}: its fork of version {version:x} failed: {err}"
-                        )))
+                        // Preserve the typed bucket error so callers (e.g.
+                        // `cladefsd::cells::unuploadable` and `OpenCell::uploading`) see `EROFS`
+                        // rather than generic `EIO` and stop retrying permanently given-up forks
+                        // (board 16816). `Error::NoCell` (parent deleted or absent) also ends the
+                        // child permanently via `give_up_fork`, so report it as `Error::Deleted`.
+                        let typed = match err {
+                            bucket_cell::Error::NoCell => bucket_cell::Error::Deleted,
+                            other => other,
+                        };
+                        Err(Failure::Local(Arc::new(anyhow::Error::new(typed).context(format!(
+                            "cell {cell}: its fork of version {version:x} failed"
+                        )))))
                     }
                 }
             }
@@ -4718,9 +4749,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         through: Option<u64>,
         in_flight: &mut InFlight,
         retry_waiting: bool,
-    ) -> Result<AckOutcome, Failure> {
+    ) -> Result<(usize, AckOutcome), Failure> {
         failing!("upload::acknowledged");
         let acked = in_flight.acknowledged(through);
+        let count = acked.len();
         // Record cold-head acknowledgement immediately once the cold head CAS succeeds so local
         // version reporting matches the bucket head even if local WAL acknowledgement later fails
         // (board 15110). The commits' upload waiters are told now too, not after the record on the
@@ -4731,9 +4763,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         in_flight.acknowledging.extend(acked);
         if retry_waiting {
-            return Ok(AckOutcome::Done);
+            return Ok((count, AckOutcome::Done));
         }
-        self.acknowledge_pending(in_flight).await
+        let outcome = self.acknowledge_pending(in_flight).await?;
+        Ok((count, outcome))
     }
 
     /// cladefs: has the cell record the segments the writer acknowledged, in order, which leave it

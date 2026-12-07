@@ -1196,6 +1196,30 @@ async fn generation_reads(
 async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
     // A collector's node of its own, numbered past the collector family's rounds' (`collector_node`).
     let node = super::collector::collector_node(healed.bucket, 200);
+    // Settle any `cuts` cell left `mid_take()` when a `during` task was aborted or a taker host
+    // died between writing its layout-39 claim record and its first state (doc-33 "No open swap",
+    // board 16817): `fork()` calls `read_trusted`, which refuses a mid-take cell with `Raced`
+    // until the next take completes it.
+    let cut_cells: std::collections::BTreeSet<u64> =
+        forks.cuts.lock().unwrap().iter().map(|cut| cut.cell).collect();
+    for cell in cut_cells {
+        let bucket = healed.bucket.clone();
+        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+        let reading = async move { bucket_cell::head::get(&*bucket, id).await };
+        let head = node
+            .spawn(reading)
+            .await
+            .unwrap()
+            .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
+        if let Some(head) = head
+            && head.mid_take()
+        {
+            let token = head.token.saturating_add(1);
+            if !healed.manager.spawn(take_over(1, cell, token)).await.unwrap() {
+                return Err(format!("mid-take cell {cell} was not settled"));
+            }
+        }
+    }
     if healed.profile.collector {
         let bucket = healed.bucket.clone();
         let sweeping = async move { bucket_cell::testing::collect_until_quiet(&*bucket).await };

@@ -117,6 +117,52 @@ async fn reopened_daemons_compute_what_live_ones_hold() {
     }
 }
 
+/// Board 16816 + review 947 #5456: a cell deleted or local fork given up before its head ever
+/// landed leaves a `Head::FINAL` tombstone with empty `keks`. `Daemon::head_kek` must treat that
+/// tombstone like a missing head (`Ok(None)`), while still rejecting a live head lacking
+/// generation 1.
+#[madsim::test]
+async fn head_kek_treats_never_born_tombstone_as_absent_but_rejects_corrupt_live_head() {
+    let (bucket, _) = crate::world();
+    let (nodes, _) = crate::hosts_keeping(1, &bucket, KEPT);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let host = nodes[0].id();
+    let daemon = served(host, crate::STARTED_WITHIN).await.unwrap();
+    let handle = madsim::runtime::Handle::current();
+    let node = handle.get_node(host).unwrap();
+    let check_bucket = bucket.clone();
+    node.spawn(async move {
+        let unborn = CellId { tenant: 1, id: 100 };
+        assert!(
+            bucket_cell::lifecycle::give_up_fork(&*check_bucket, unborn, 0x42, 1, (1, 0))
+                .await
+                .unwrap(),
+            "give_up_fork on absent head writes a never-born tombstone"
+        );
+        assert!(
+            daemon.head_kek(unborn, 1).await.unwrap().is_none(),
+            "never-born tombstone must be treated as absent"
+        );
+
+        let deleted_unborn = CellId { tenant: 1, id: 101 };
+        bucket_cell::lifecycle::delete(&*check_bucket, deleted_unborn, 1, 0).await.unwrap();
+        assert!(
+            daemon.head_kek(deleted_unborn, 1).await.unwrap().is_none(),
+            "deleted never-born tombstone must be treated as absent"
+        );
+
+        let live_without_kek = CellId { tenant: 1, id: 102 };
+        bucket_cell::lifecycle::create(&*check_bucket, live_without_kek, 1).await.unwrap();
+        let err = daemon
+            .head_kek(live_without_kek, 1)
+            .await
+            .expect_err("live head missing KEK generation 1 must still error");
+        assert!(err.contains("has no KEK of generation 1"), "unexpected error: {err}");
+    })
+    .await
+    .unwrap();
+}
+
 /// Board 15027: a host whose part cache disk died serves on, that shard offline, and boots again,
 /// the shard offline from the start: one disk of a JBOD dying, and a restart, take no host down;
 /// once the disk returns, probes initialize the shard and bring it back online.
@@ -1135,9 +1181,33 @@ async fn compared_on(
     let after = host_fs::walk_disk(shadow.id());
     for (cell, open, _) in &opened {
         let known = decided.get(cell);
-        // A cell not durable yet is a fresh daemon's to drop (board 7420): one the workload has
-        // open says whether it is; one it closed, its close settling it, may not be yet.
+        // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420): one the
+        // workload has open says whether it is; one it closed, its close settling it, may not be
+        // yet.
         if let (Err(Errno::ENOENT), None | Some(Decided { cell: false, .. })) = (open, known) {
+            continue;
+        }
+        // Only excuse `EROFS` when the snapshot bucket head itself proves the cell was ended
+        // (`head.deleted()`, e.g. a local fork given up before landing or a closed cell deleted
+        // since) and either it was not a live durable cell or the live uploader already observed
+        // `EROFS` (board 16816, review 949 #5464). For `ESTALE`, require the live uploader to
+        // agree. Never excuse `EIO` or unproven `EROFS` on a live head (review 947 #5457).
+        if let Err(Errno::EROFS) = open {
+            let live_erofs =
+                held.cells.get(cell).and_then(|c| c.upload_failed) == Some(Errno::EROFS);
+            let may_be_ended =
+                live_erofs || matches!(known, None | Some(Decided { cell: false, .. }));
+            if may_be_ended {
+                let (checking, id) = (daemon.clone(), *cell);
+                let deleted = shadow.spawn(async move { checking.head_deleted(id).await }).await;
+                if matches!(deleted, Ok(Ok(true))) {
+                    continue;
+                }
+            }
+        }
+        if let Err(Errno::ESTALE) = open
+            && held.cells.get(cell).and_then(|c| c.upload_failed) == Some(Errno::ESTALE)
+        {
             continue;
         }
         if let Err(errno) = open {

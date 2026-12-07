@@ -4159,11 +4159,11 @@ async fn large_flushes_use_runs_synced_without_reading_raw_segments_back() {
 }
 
 /// Backing directory wrapper over [`local_cell::MemDisk`] that injects a transient `StorageFull`
-/// error on `write_at` for one configured path while `fail_write` is armed.
+/// error on `write_at` for configured paths while `fail_write` is armed.
 #[derive(Clone)]
 struct FailPathWriteDir {
     disk: local_cell::MemDisk,
-    target: Arc<String>,
+    targets: Arc<Vec<String>>,
     fail_write: Arc<std::sync::atomic::AtomicBool>,
     failed_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -4177,9 +4177,13 @@ struct FailPathWriteFile {
 
 impl FailPathWriteDir {
     fn new(target: String) -> Self {
+        Self::new_many(vec![target])
+    }
+
+    fn new_many(targets: Vec<String>) -> Self {
         Self {
             disk: local_cell::MemDisk::new(),
-            target: Arc::new(target),
+            targets: Arc::new(targets),
             fail_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -4188,7 +4192,7 @@ impl FailPathWriteDir {
     fn wrap(&self, path: &str, file: local_cell::MemDiskFile) -> FailPathWriteFile {
         FailPathWriteFile {
             file,
-            fail: path == self.target.as_str(),
+            fail: self.targets.iter().any(|target| target == path),
             fail_write: Arc::clone(&self.fail_write),
             failed_writes: Arc::clone(&self.failed_writes),
         }
@@ -4577,4 +4581,243 @@ async fn reopened_ephemeral_cell_does_not_regress_next_sequence_into_spent() {
         .expect("writing at reopened info().next_sequence must not fail with SpentExtent");
     reopened.commit(None).await.unwrap();
     assert_eq!(read(&reopened, own(next), 0, BLOCK), [3; BLOCK]);
+}
+
+/// Board 16815: a small commit with `hold = true` keeps its raw segment's dirty pages in
+/// `PageCache` without syncing `raw_0` to disk. When segment 0 closes and frames out-of-place
+/// during a transient `ENOSPC` window, `Phase::Framing` must keep `raw_0`'s cached handle alive
+/// until the raw file retires; otherwise dropping `Unframed` after `frame_as` closes `raw_0`,
+/// `Shared::closed()` discards its dirty pages on `ENOSPC`, and reads while stuck in
+/// `Phase::Framing` reopen the empty backing file and silently return zeros.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_commit_survives_enospc_during_out_of_place_framing() {
+    let seg0_path = format!("{}/0000000000000", of("open-segments", CELL.id));
+    let framing0_path = format!("{}/framing-0000000000000", of("segments", CELL.id));
+    let backing = FailPathWriteDir::new_many(vec![seg0_path, framing0_path]);
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+
+    // Compressible 4 KiB block: `hold = true` skips syncing `raw_0`, and closing segment 0 frames
+    // it out-of-place into `framing-0000000000000`.
+    let expected = vec![0x5Au8; BLOCK];
+    cell.write(extent(1), 0, &expected).await.unwrap();
+    cell.commit(None).await.unwrap();
+
+    // Arm transient ENOSPC on both `raw_0` and `framing-0000000000000`, then close segment 0 so
+    // background framing writes `framing-0000000000000` into PageCache, drops `Unframed`, and
+    // stalls in `make_durable` retrying ENOSPC.
+    backing.fail_write.store(true, std::sync::atomic::Ordering::Release);
+    cell.commit_version(extent_frame::segment::NewVersion { id: 1, keep_last: None }, false)
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while backing.failed_writes.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background framing never hit injected ENOSPC on framing-0000000000000"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(
+        read(&cell, extent(1), 0, BLOCK),
+        expected,
+        "board 16815: held extent read back zeros while segment 0 was stuck in Phase::Framing"
+    );
+
+    // Clear ENOSPC, finish framing cleanly, and verify data survives close and reopen.
+    backing.fail_write.store(false, std::sync::atomic::Ordering::Release);
+    cell.close().await.unwrap();
+    drop(cell);
+    let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+    assert_eq!(read(&reopened, extent(1), 0, BLOCK), expected);
+    reopened.close().await.unwrap();
+}
+
+/// Review 947 #5454: repeating `write + close_segment + commit_ordered + wait_framed` before
+/// calling `flush()` must bound the open raw-segment handles retained in `Segments::raw` (by
+/// writing back and releasing excess handles) while keeping every committed extent intact across
+/// the delayed `flush()` and reopen.
+#[tokio::test(flavor = "multi_thread")]
+async fn framed_segments_before_flush_bound_open_raw_handles_and_preserve_data() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct CountingOpenRawDir {
+        disk: local_cell::MemDisk,
+        open_raw: Arc<AtomicUsize>,
+        peak_open_raw: Arc<AtomicUsize>,
+    }
+
+    struct CountingFile {
+        file: local_cell::MemDiskFile,
+        open_raw: Option<Arc<AtomicUsize>>,
+    }
+
+    impl Drop for CountingFile {
+        fn drop(&mut self) {
+            if let Some(open_raw) = &self.open_raw {
+                open_raw.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    impl local_cell::File for CountingFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            self.file.write_at(buf, offset)
+        }
+        fn size(&self) -> std::io::Result<u64> {
+            self.file.size()
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.file.sync()
+        }
+    }
+
+    impl CountingOpenRawDir {
+        fn wrap(&self, path: &str, file: local_cell::MemDiskFile) -> CountingFile {
+            let open_raw = if path.starts_with("open-segments/") {
+                let now = self.open_raw.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak_open_raw.fetch_max(now, Ordering::AcqRel);
+                Some(Arc::clone(&self.open_raw))
+            } else {
+                None
+            };
+            CountingFile { file, open_raw }
+        }
+    }
+
+    impl Dir for CountingOpenRawDir {
+        type File = CountingFile;
+        fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+            Ok(self.wrap(path, self.disk.create(path, data)?))
+        }
+        fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+            Ok(self.wrap(path, self.disk.open(path, data)?))
+        }
+        fn remove(&self, path: &str) -> std::io::Result<()> {
+            self.disk.remove(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.disk.link(from, to)
+        }
+        fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.disk.replace(path, bytes)
+        }
+        fn create_dir(&self, path: &str) -> std::io::Result<()> {
+            self.disk.create_dir(path)
+        }
+        fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
+            self.disk.list(path)
+        }
+        fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+            self.disk.sync_dir(path)
+        }
+        fn barrier(&self) -> std::io::Result<()> {
+            self.disk.barrier()
+        }
+    }
+
+    let backing = CountingOpenRawDir {
+        disk: local_cell::MemDisk::new(),
+        open_raw: Arc::new(AtomicUsize::new(0)),
+        peak_open_raw: Arc::new(AtomicUsize::new(0)),
+    };
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+
+    const ROUNDS: u64 = 16;
+    for seq in 1..=ROUNDS {
+        let data = vec![seq as u8; BLOCK];
+        cell.write(extent(seq), 0, &data).await.unwrap();
+        cell.close_segment().unwrap();
+        cell.commit_ordered(None).await.unwrap();
+        cell.wait_framed().await.unwrap();
+    }
+
+    // Open raw handles must remain bounded (1 open segment + at most FULL_OPEN_LIMIT=2 retained
+    // in `Segments::raw`, plus at most 1 transient handle during framing), never growing with
+    // ROUNDS.
+    let peak = backing.peak_open_raw.load(Ordering::Acquire);
+    assert!(
+        peak <= 6,
+        "review 947 #5454: open raw handles grew unboundedly before flush (peak={peak}, rounds={ROUNDS})"
+    );
+
+    cell.flush().await.unwrap();
+    for seq in 1..=ROUNDS {
+        assert_eq!(read(&cell, extent(seq), 0, BLOCK), vec![seq as u8; BLOCK]);
+    }
+    cell.close().await.unwrap();
+    drop(cell);
+    let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+    for seq in 1..=ROUNDS {
+        assert_eq!(read(&reopened, extent(seq), 0, BLOCK), vec![seq as u8; BLOCK]);
+    }
+    reopened.close().await.unwrap();
+}
+
+/// Review 952 #5475: `Segments::fill` must not evict a full segment's owning raw handle while an
+/// earlier `begin_write` reservation is still outstanding (`writers > 0`); otherwise the writer
+/// finishing later drops the last handle, `Shared::closed()` discards its dirty page on a single
+/// transient `ENOSPC`, and a later read/commit silently loses the written bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_reservation_survives_full_eviction_and_enospc_on_writeback() {
+    let seg0_path = format!("{}/0000000000000", of("open-segments", CELL.id));
+    let backing = FailPathWriteDir::new(seg0_path);
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    // segment_limit() = segment_size + max_extent = 8 KiB (2 blocks per segment).
+    let options = Options {
+        max_extent: BLOCK as u64,
+        segment_size: BLOCK as u64,
+        large_extent: 32 << 10,
+        open_files: 2,
+        ..OPTIONS
+    };
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+
+    // Hold an unfinished 4 KiB reservation in segment 0 (`writers == 1`).
+    let reserved = cell.begin_write(extent(1), 0, BLOCK as u64).await.unwrap();
+    // Fill segments 0, 1, and 2, pushing `full.len() == 3 > FULL_OPEN_LIMIT == 2` so `fill`
+    // attempts to evict segment 0 while `reserved` is still outstanding.
+    for seq in 2..=7u64 {
+        cell.write(extent(seq), 0, &pattern(seq as u8, 0, BLOCK)).await.unwrap();
+    }
+
+    // Arm transient ENOSPC on segment 0, finish the reserved write (dropping its cloned handle),
+    // then clear ENOSPC and commit. If `fill` evicted segment 0's owning handle, `reserved`'s
+    // drop would be the last handle and `Shared::closed()` would discard the dirty page on ENOSPC.
+    let expected = pattern(0xC3, 0, BLOCK);
+    backing.fail_write.store(true, std::sync::atomic::Ordering::Release);
+    reserved.write(&expected, 0).unwrap();
+    reserved.finish();
+    backing.fail_write.store(false, std::sync::atomic::Ordering::Release);
+
+    cell.commit(None).await.unwrap();
+    assert_eq!(
+        read(&cell, extent(1), 0, BLOCK),
+        expected,
+        "review 952 #5475: reserved extent lost bytes across full-segment eviction + ENOSPC"
+    );
+    cell.close().await.unwrap();
+    drop(cell);
+    let reopened = LocalCell::open(dir, options).unwrap();
+    assert_eq!(read(&reopened, extent(1), 0, BLOCK), expected);
+    reopened.close().await.unwrap();
 }

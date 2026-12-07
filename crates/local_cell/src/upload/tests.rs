@@ -3168,3 +3168,346 @@ async fn cancelling_open_cancellable_after_started_send_stops_uploader_and_relea
     uploader.close().await;
     cell.close().await.unwrap();
 }
+
+/// Board 16813: when `checkpoint_every` more segments are acknowledged while a prior periodic
+/// checkpoint is still in flight, finishing that checkpoint must immediately start the follow-up
+/// checkpoint instead of stalling until another segment is later acknowledged.
+#[tokio::test(flavor = "multi_thread")]
+async fn periodic_checkpoint_fires_after_acknowledging_during_in_flight_checkpoint() {
+    use object_store::ObjectStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct GateFirstCheckpoint {
+        inner: Arc<object_store::memory::InMemory>,
+        hits: Arc<AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl std::fmt::Display for GateFirstCheckpoint {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "GateFirstCheckpoint")
+        }
+    }
+
+    impl ObjectStore for GateFirstCheckpoint {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if matches!(
+                    bucket_cell::layout::kind(location.as_ref()),
+                    bucket_cell::layout::Kind::Checkpoint { .. }
+                ) && self.hits.fetch_add(1, Ordering::AcqRel) == 0
+                {
+                    let wait = self.release.notified();
+                    self.entered.notify_one();
+                    wait.await;
+                }
+                self.inner.put_opts(location, payload, opts).await
+            })
+        }
+
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(GateFirstCheckpoint {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        hits: Arc::new(AtomicUsize::new(0)),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let dir = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///board-16813"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let options = Options {
+        token: 1,
+        interval: Duration::from_secs(3600),
+        checkpoint_every: 2,
+        relocate: false,
+        ..Options::default()
+    };
+    let (cell, uploader) = open(
+        LocalCell::recover_unmade(dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, options),
+        &host,
+    )
+    .await
+    .unwrap();
+    cell.made().unwrap();
+
+    let upload_seg = |seq: u64| {
+        let cell = Arc::clone(&cell);
+        let uploader = &uploader;
+        async move {
+            cell.write(ExtentId::new(CELL.id, seq), 0, &[seq as u8; BLOCK]).await.unwrap();
+            cell.commit(None).await.unwrap();
+            let last = cell.last_commit().unwrap();
+            uploader.uploaded(last).await.unwrap();
+            uploader.recorded(last).await.unwrap();
+        }
+    };
+
+    // First two segments trigger checkpoint #1 (covering segment 1), which pauses inside put_opts.
+    let entered_wait = entered.notified();
+    upload_seg(0).await;
+    upload_seg(1).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("first periodic checkpoint never started");
+
+    // Acknowledge two more segments while checkpoint #1 is still in flight.
+    upload_seg(2).await;
+    upload_seg(3).await;
+
+    // Release checkpoint #1 and ensure checkpoint #2 (at segment 3) lands with no further uploads.
+    release.notify_one();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cp = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().checkpoint;
+        if cp == Some((3, 1)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "board 16813: follow-up periodic checkpoint never landed (head checkpoint={cp:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    uploader.close().await;
+    cell.close().await.unwrap();
+}
+
+/// Board 16816: when a local fork's background `fork_claimed_with_token` fails because its parent
+/// cell or version is gone (`Error::Deleted`), the uploader must preserve the typed
+/// `bucket_cell::Error` in its `Failure` chain so callers classify it as `EROFS` rather than
+/// generic `EIO`.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_local_fork_preserves_deleted_bucket_error() {
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let memory = Arc::new(object_store::memory::InMemory::new());
+    let bucket = Arc::new(ObjectBucket::new(memory, "").unrouted());
+
+    // Create a parent cell, upload one block, and cut version 1.
+    let parent = bucket_cell::layout::test_cell(10);
+    let child = bucket_cell::layout::test_cell(11);
+    let parent_dir = MemDir::new();
+    let parent_desc = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: parent };
+    LocalCell::make(&parent_dir, parent_desc, Some("memory:///fork-err"), None).unwrap();
+    lifecycle::create(&*bucket, parent, 1).await.unwrap();
+    let base_options = Options {
+        token: 1,
+        interval: Duration::from_secs(3600),
+        relocate: false,
+        ..Options::default()
+    };
+    let (parent_cell, parent_uploader) = open(
+        LocalCell::recover_unmade(parent_dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, base_options.clone()),
+        &host,
+    )
+    .await
+    .unwrap();
+    parent_cell.made().unwrap();
+    parent_cell.write(ExtentId::new(parent.id, 1), 0, &[0xAB; BLOCK]).await.unwrap();
+    let v_commit = parent_cell
+        .commit_version(extent_frame::segment::NewVersion { id: 1, keep_last: None }, false)
+        .await
+        .unwrap();
+    parent_uploader.uploaded(v_commit).await.unwrap();
+    parent_uploader.recorded(v_commit).await.unwrap();
+
+    // Open the version read-only and prepare a local fork, then drop version 1 before the child's
+    // background fork protocol runs.
+    let at_dir = MemDir::new();
+    let at_desc = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: parent };
+    LocalCell::make_copy(&at_dir, at_desc, Some("memory:///fork-err"), None, Some(1)).unwrap();
+    let (at_cell, at_uploader) = open(
+        LocalCell::recover_unmade(at_dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, base_options.clone()),
+        &host,
+    )
+    .await
+    .unwrap();
+    let local_fork = at_uploader.local_fork(Child { cell: child, owner: 0x42 }).await.unwrap();
+
+    // Drop version 1 from the parent so `fork_claimed_with_token` fails with `Error::Deleted`.
+    parent_uploader.drop_versions(&BTreeSet::from([1])).await.unwrap();
+
+    let child_dir = MemDir::new();
+    let child_desc = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: child };
+    LocalCell::make(&child_dir, child_desc, Some("memory:///fork-err"), None).unwrap();
+    let (child_cell, child_uploader) = open_first_cancellable(
+        LocalCell::recover_unmade(child_dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (2, base_options),
+        &host,
+        First::Fork(Box::new(local_fork)),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let err = child_uploader.born().await.expect_err("local fork of dropped version must fail");
+    let has_deleted = match &err {
+        Failure::Bucket(bucket_cell::Error::Deleted) => true,
+        Failure::Local(inner) => inner.chain().any(|cause| {
+            matches!(cause.downcast_ref::<bucket_cell::Error>(), Some(bucket_cell::Error::Deleted))
+        }),
+        _ => false,
+    };
+    assert!(
+        has_deleted,
+        "board 16816: expected typed Error::Deleted in failure chain, got: {err:?}"
+    );
+
+    child_uploader.close().await;
+    child_cell.close().await.unwrap();
+    at_uploader.close().await;
+    at_cell.close().await.unwrap();
+    parent_uploader.close().await;
+    parent_cell.close().await.unwrap();
+}
+
+/// Review 947 #5455: `checkpoint_every: 0` must not spin an idle uploader re-scheduling
+/// checkpoints when no fresh segments have been acknowledged since the previous checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_every_zero_does_not_spin_idle_uploader() {
+    let options = Options {
+        interval: Duration::from_secs(3600),
+        checkpoint_every: 0,
+        relocate: false,
+        ..Options::default()
+    };
+    let cell = Doc27::open(options).await;
+
+    cell.segment(0..1, &[]).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cell.checkpoint().await == Some((0, 1)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "first checkpoint never landed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Idle briefly, then verify a subsequent upload is not starved and lands the next checkpoint.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), cell.segment(1..2, &[]))
+        .await
+        .expect("review 947 #5455: uploader starved subsequent upload under checkpoint_every=0");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cell.checkpoint().await == Some((1, 1)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "second checkpoint never landed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    cell.uploader.close().await;
+    cell.cell.close().await.unwrap();
+}

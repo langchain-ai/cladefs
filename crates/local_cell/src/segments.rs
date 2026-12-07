@@ -89,21 +89,23 @@ enum Phase<F> {
     Full { raw: Option<Arc<RawFile<F>>>, encryption: Arc<RawEncryption>, window: Window },
     /// cladefs: closed by commit `last`, its data being framed off the commit, on a thread of its
     /// own, which ends the framing itself ([`Segments::framed`], TASK-153.8): read from its raw
-    /// file (upgrading `raw` while held by its framing or reopening on demand; board 12887) until
-    /// then; its commits' records still appended to its log by the flushes that make them durable,
-    /// which wait for no framing (TASK-165.9). cladefs: its framed file `written`, whole, once the
-    /// framing wrote it, being made durable then, which the uploader waits for no more (TASK-384):
-    /// the bucket's object is what makes its commits durable, its raw file and log holding them
-    /// here until it is.
+    /// file (held strongly until the raw file retires so dirty `PageCache` pages from `hold = true`
+    /// commits cannot be silently discarded by `Shared::closed` if a transient `ENOSPC` hits while
+    /// framing out-of-place, board 16815; bounded by pending durable segments) until then; its
+    /// commits' records still appended to its log by the flushes that make them durable, which wait
+    /// for no framing (TASK-165.9). cladefs: its framed file `written`, whole, once the framing
+    /// wrote it, being made durable then, which the uploader waits for no more (TASK-384): the
+    /// bucket's object is what makes its commits durable, its raw file and log holding them here
+    /// until it is.
     Framing {
-        raw: std::sync::Weak<RawFile<F>>,
+        raw: Option<Arc<RawFile<F>>>,
         encryption: Arc<RawEncryption>,
         last: u64,
         written: Option<Arc<Framed<F>>>,
     },
-    /// cladefs: its framing failed, which failed the cell: read from its raw file, reopened on
-    /// demand.
-    Failed { encryption: Arc<RawEncryption>, error: String },
+    /// cladefs: its framing failed, which failed the cell: read from its raw file (held strongly
+    /// if open, else reopened on demand).
+    Failed { raw: Option<Arc<RawFile<F>>>, encryption: Arc<RawEncryption>, error: String },
     /// Closed, a segment of the write-ahead log until acknowledged in the bucket (or covered by
     /// an ephemeral cell's local checkpoint). Its framed file, if open, is among those kept open
     /// (`Segments::files`).
@@ -332,6 +334,10 @@ pub(crate) struct Segments<F> {
     /// cladefs: those filled since the last commit, oldest first, which the next closes
     /// ([`Phase::Full`]): the first alone may hold commits, those made before it filled.
     full: Vec<SegmentId>,
+    /// cladefs: subset of `full` whose `Phase::Full::raw` handle is still open (`Some`), tracked
+    /// separately so eviction in [`Segments::fill`] is O(1) rather than scanning every prior
+    /// evicted full segment (review 949 #5463).
+    full_open: BTreeSet<SegmentId>,
     /// Incremental sum of `window_checkpoint_growth` over all windows in `full` so
     /// [`Segments::pending_checkpoint_growth`] is O(1) (board 14993, review 484 #3060).
     full_checkpoint_growth: u64,
@@ -373,6 +379,10 @@ pub(crate) struct Segments<F> {
     /// commit its footer names: they go once that commit is durable, so that an opening finding it
     /// not durable closes the segment again from them (`wal::recover`, TASK-92.16, TASK-165.9).
     raw: Vec<(u64, SegmentId)>,
+    /// cladefs: open raw handles retained for framed-but-unflushed segments in `raw`, bounded to
+    /// [`FULL_OPEN_LIMIT`] by off-lock writeback/eviction in `make_written_durable` and tracked in
+    /// a map so lookup, eviction, and retirement stay O(log k) (board 16815, review 949 #5463).
+    raw_open: BTreeMap<SegmentId, Arc<RawFile<F>>>,
     /// cladefs: the spare logs, by the segments they were the logs of ([`spare_path`]), which the
     /// next segments' logs are, rather than files made anew (TASK-301).
     spares: Vec<SegmentId>,
@@ -476,6 +486,7 @@ impl<F: File> Segments<F> {
             open,
             committed_len: 0,
             full: Vec::new(),
+            full_open: BTreeSet::new(),
             full_checkpoint_growth: 0,
             opened: Instant::now(),
             last_written: None,
@@ -490,6 +501,7 @@ impl<F: File> Segments<F> {
             framing: BTreeSet::new(),
             unsynced_entries: BTreeSet::new(),
             raw: Vec::new(),
+            raw_open: BTreeMap::new(),
             spares,
             lifetime,
             keys,
@@ -665,11 +677,13 @@ impl<F: File> Segments<F> {
         let segment = self.tracked.get(&number)?;
         let look = segment.ahead.as_ref()?.look;
         match &segment.phase {
-            Phase::Open { raw, .. } | Phase::Full { raw: Some(raw), .. } => {
-                Some((raw.clone(), look, self.ephemeral))
-            }
-            Phase::Framing { raw, .. } => raw.upgrade().map(|raw| (raw, look, self.ephemeral)),
-            Phase::Full { raw: None, .. } | Phase::Failed { .. } | Phase::Closed => None,
+            Phase::Open { raw, .. }
+            | Phase::Full { raw: Some(raw), .. }
+            | Phase::Framing { raw: Some(raw), .. } => Some((raw.clone(), look, self.ephemeral)),
+            Phase::Full { raw: None, .. }
+            | Phase::Framing { raw: None, .. }
+            | Phase::Failed { .. }
+            | Phase::Closed => None,
         }
     }
 
@@ -898,13 +912,18 @@ impl<F: File> Segments<F> {
     /// cladefs: encrypted, as its records hold its runs (TASK-411.5).
     pub fn raw_file<D: Dir<File = F>>(&self, dir: &D, number: SegmentId) -> Result<Arc<F>, Error> {
         match self.tracked.get(&number).map(|segment| &segment.phase) {
-            Some(Phase::Open { raw, .. } | Phase::Full { raw: Some(raw), .. }) => {
-                Ok(raw.file().clone())
+            Some(
+                Phase::Open { raw, .. }
+                | Phase::Full { raw: Some(raw), .. }
+                | Phase::Framing { raw: Some(raw), .. }
+                | Phase::Failed { raw: Some(raw), .. },
+            ) => Ok(raw.file().clone()),
+            _ => {
+                if let Some(raw) = self.raw_open.get(&number) {
+                    return Ok(raw.file().clone());
+                }
+                Ok(Arc::new(dir.open(&open_segment_path(number), false)?))
             }
-            Some(Phase::Framing { raw, .. }) if let Some(raw) = raw.upgrade() => {
-                Ok(raw.file().clone())
-            }
-            _ => Ok(Arc::new(dir.open(&open_segment_path(number), false)?)),
         }
     }
 
@@ -1161,16 +1180,18 @@ impl<F: File> Segments<F> {
         let segment = self.tracked.get_mut(&number).unwrap();
         let (raw, encryption) = match &segment.phase {
             Phase::Open { raw, .. } => (Some(raw.clone()), raw.encryption().clone()),
-            Phase::Full { raw, encryption, .. } => (raw.clone(), encryption.clone()),
+            Phase::Full { raw, encryption, .. } => {
+                self.full_open.remove(&number);
+                (raw.clone(), encryption.clone())
+            }
             _ => unreachable!("{number:?}, closing, is open or full"),
         };
         if let Some(slot) = segment.log.as_mut() {
             slot.drop_handle();
         }
-        let weak_raw = raw.as_ref().map(Arc::downgrade).unwrap_or_default();
         let weak_file = raw.as_ref().map(|r| Arc::downgrade(r.file())).unwrap_or_default();
         segment.phase = Phase::Framing {
-            raw: weak_raw,
+            raw: raw.clone(),
             encryption: encryption.clone(),
             last: epoch,
             written: None,
@@ -1207,6 +1228,45 @@ impl<F: File> Segments<F> {
     /// segment's room: what it wrote written twice, its daemon writing some 2.3 times what its
     /// guests did (TASK-79.2, TASK-310). Nothing changes if it fails.
     pub fn fill<D: Dir<File = F>>(&mut self, dir: &D, epoch: u64) -> Result<(), Error> {
+        // cladefs: keep at most `FULL_OPEN_LIMIT` full segments' raw handles open between commits
+        // so unbounded writes between commits never exhaust `RLIMIT_NOFILE` (board 12887). Run
+        // eviction BEFORE `create_open` so retrying after a transient writeback/EMFILE fault frees
+        // a descriptor before opening the next segment, scan only `full_open` so eviction stays
+        // O(1) on healthy disks (board 15159, review 949 #5461/#5463), and never evict a segment
+        // with outstanding write reservations (`writers > 0`) so a writer dropping its clone is
+        // never the last handle triggering `Shared::closed()` on ENOSPC (review 952 #5475).
+        if self.full_open.len() >= FULL_OPEN_LIMIT {
+            let excess = self.full_open.len() + 1 - FULL_OPEN_LIMIT;
+            let candidates: Vec<SegmentId> = self
+                .full_open
+                .iter()
+                .copied()
+                .filter(|id| self.tracked.get(id).is_none_or(|s| s.writers == 0))
+                .take(excess)
+                .collect();
+            for evict in candidates {
+                if let Some(segment) = self.tracked.get_mut(&evict)
+                    && let Phase::Full { raw, .. } = &mut segment.phase
+                    && let Some(handle) = raw.as_ref()
+                {
+                    debug_assert_eq!(segment.writers, 0);
+                    match handle.file().write_back(0, u64::MAX) {
+                        Ok(()) => {
+                            *raw = None;
+                            self.full_open.remove(&evict);
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "extent store: keeping full segment {evict:?} raw handle open \
+                                 after write-back error: {err}"
+                            );
+                        }
+                    }
+                } else {
+                    self.full_open.remove(&evict);
+                }
+            }
+        }
         let number = self.open;
         let next = SegmentId { number: number.number + 1, ..number };
         let salt = new_salt(self.lifetime, next);
@@ -1224,29 +1284,8 @@ impl<F: File> Segments<F> {
             slot.drop_handle();
         }
         self.full.push(number);
+        self.full_open.insert(number);
         self.full_checkpoint_growth = self.full_checkpoint_growth.saturating_add(added_growth);
-        // cladefs: keep at most `FULL_OPEN_LIMIT` full segments' raw handles open between commits
-        // so unbounded writes between commits never exhaust `RLIMIT_NOFILE` (board 12887).
-        // Fallibly write back dirty PageCache pages before closing the evicted raw handle; if
-        // write-back fails (e.g. transient ENOSPC/EIO), keep the handle open so `Shared::closed`
-        // cannot silently discard dirty pages before `Syncs::sync_files` (board 15159).
-        if self.full.len() > FULL_OPEN_LIMIT {
-            let evict = self.full[self.full.len() - FULL_OPEN_LIMIT - 1];
-            if let Some(Phase::Full { raw, .. }) =
-                self.tracked.get_mut(&evict).map(|s| &mut s.phase)
-                && let Some(handle) = raw.as_ref()
-            {
-                match handle.file().write_back(0, u64::MAX) {
-                    Ok(()) => *raw = None,
-                    Err(err) => {
-                        log::warn!(
-                            "extent store: keeping full segment {evict:?} raw handle open after \
-                             write-back error: {err}"
-                        );
-                    }
-                }
-            }
-        }
         self.tracked.insert(next, Segment::new_in(phase, self.ephemeral, salt, encryption));
         self.unsynced_entries.insert(next);
         self.open = next;
@@ -1264,16 +1303,22 @@ impl<F: File> Segments<F> {
     /// raw file no more, which goes once the commits its footer names are ([`Segments::raw`]).
     pub fn framed(&mut self, number: SegmentId, framed: Arc<Framed<F>>) {
         let mut closed = 0;
+        let mut raw_handle = None;
         self.change(number, |segment| {
-            let Phase::Framing { last, .. } = segment.phase else {
+            let Phase::Framing { raw, last, .. } =
+                std::mem::replace(&mut segment.phase, Phase::Closed)
+            else {
                 unreachable!("{number:?}, framed, was being framed")
             };
             segment.size = framed.size();
-            segment.phase = Phase::Closed;
             closed = last;
+            raw_handle = raw;
         });
         self.files.insert(number, framed);
         self.raw.push((closed, number));
+        if let Some(raw) = raw_handle {
+            self.raw_open.insert(number, raw);
+        }
         self.framing.remove(&number);
     }
 
@@ -1319,10 +1364,12 @@ impl<F: File> Segments<F> {
     /// from its raw file, which stays.
     pub fn framing_failed(&mut self, number: SegmentId, error: String) {
         let segment = self.tracked.get_mut(&number).expect("a segment being framed is tracked");
-        let Phase::Framing { encryption, .. } = &segment.phase else {
+        let Phase::Framing { raw, encryption, .. } =
+            std::mem::replace(&mut segment.phase, Phase::Closed)
+        else {
             unreachable!("{number:?}, whose framing failed, was being framed")
         };
-        segment.phase = Phase::Failed { encryption: encryption.clone(), error };
+        segment.phase = Phase::Failed { raw, encryption, error };
         self.framing.remove(&number);
     }
 
@@ -1393,18 +1440,75 @@ impl<F: File> Segments<F> {
     /// cladefs: the paths of the raw files, and logs, of the segments framed whose footers name no
     /// commit past `durable`, the last durable, which may go: an opening reads their framed files
     /// (TASK-153.8, TASK-165.9).
-    pub fn raw(&mut self, durable: u64) -> Vec<SegmentId> {
+    pub fn raw(&mut self, durable: u64) -> Vec<(SegmentId, Option<Arc<RawFile<F>>>)> {
         let (going, staying) = std::mem::take(&mut self.raw)
             .into_iter()
             .partition::<Vec<_>, _>(|(last, _)| *last <= durable);
         self.raw = staying;
-        let retired: Vec<SegmentId> = going.into_iter().map(|(_, number)| number).collect();
-        for &number in &retired {
+        let mut retired = Vec::with_capacity(going.len());
+        for (_, number) in going {
             if let Some(segment) = self.tracked.get_mut(&number) {
                 segment.log = None;
             }
+            let handle = self.raw_open.remove(&number);
+            retired.push((number, handle));
         }
         retired
+    }
+
+    /// cladefs: oldest framed-but-unflushed raw handles past [`FULL_OPEN_LIMIT`] to write back
+    /// off-lock and release via [`Self::release_raw_handle`], bounding open raw descriptors even
+    /// when framing outpaces `flush()` (board 16815, review 947 #5454, review 949 #5463).
+    pub fn excess_raw_handles(&self) -> Vec<(SegmentId, Arc<RawFile<F>>)> {
+        let excess = self.raw_open.len().saturating_sub(FULL_OPEN_LIMIT);
+        if excess == 0 {
+            return Vec::new();
+        }
+        self.raw_open
+            .iter()
+            .filter(|(number, _)| self.tracked.get(number).is_none_or(|s| s.writers == 0))
+            .take(excess)
+            .map(|(&number, handle)| (number, Arc::clone(handle)))
+            .collect()
+    }
+
+    /// cladefs: drops the cached raw handle for framed segment `number` after its dirty pages
+    /// were written back cleanly (`Self::excess_raw_handles`, review 947 #5454, review 949 #5463).
+    pub fn release_raw_handle(&mut self, number: SegmentId) {
+        if self.tracked.get(&number).is_none_or(|s| s.writers == 0) {
+            self.raw_open.remove(&number);
+        }
+    }
+
+    /// cladefs: inline version of raw-handle eviction for the synchronous caller-thread framing
+    /// fallback (`make_written_durable_here`, review 947 #5454, review 949 #5463).
+    pub fn evict_excess_raw_inline(&mut self) {
+        let excess = self.raw_open.len().saturating_sub(FULL_OPEN_LIMIT);
+        if excess == 0 {
+            return;
+        }
+        let candidates: Vec<SegmentId> = self
+            .raw_open
+            .keys()
+            .copied()
+            .filter(|id| self.tracked.get(id).is_none_or(|s| s.writers == 0))
+            .take(excess)
+            .collect();
+        for number in candidates {
+            if let Some(handle) = self.raw_open.get(&number) {
+                match handle.file().write_back(0, u64::MAX) {
+                    Ok(()) => {
+                        self.raw_open.remove(&number);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "extent store: keeping framed segment {number:?} raw handle open \
+                             after write-back error: {err}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// cladefs: whether `segment` still has a live log slot: open, full, being framed, failed, or
@@ -1434,11 +1538,11 @@ impl<F: File> Segments<F> {
     ) -> Result<Source<F>, Error> {
         let segment = self.tracked.get(&number).ok_or_else(|| anyhow!("no segment {number:?}"))?;
         match &segment.phase {
-            Phase::Open { raw, .. } | Phase::Full { raw: Some(raw), .. } => {
+            Phase::Open { raw, .. }
+            | Phase::Full { raw: Some(raw), .. }
+            | Phase::Framing { raw: Some(raw), .. }
+            | Phase::Failed { raw: Some(raw), .. } => {
                 return Ok(Source::Raw(raw.clone()));
-            }
-            Phase::Framing { raw, .. } if let Some(raw) = raw.upgrade() => {
-                return Ok(Source::Raw(raw));
             }
             Phase::Full { encryption, .. }
             | Phase::Framing { encryption, .. }

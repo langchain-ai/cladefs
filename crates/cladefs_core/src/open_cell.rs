@@ -1702,7 +1702,7 @@ impl OpenCell {
     /// cladefs: `Ok` unless the open cell's uploader stopped, failed: the open cell's commits are
     /// its cell's no more, as once a later placement took its cell (`EROFS`, TASK-364), so nothing
     /// changes it from then on ([`OpenCell::admit`]).
-    fn uploading(&self) -> Result<()> {
+    pub fn uploading(&self) -> Result<()> {
         match self.uploader.as_ref().and_then(|uploader| uploader.failed()) {
             Some(failure) => Err(upload_errno(failure)),
             None => Ok(()),

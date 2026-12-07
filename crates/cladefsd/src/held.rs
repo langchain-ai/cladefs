@@ -16,7 +16,7 @@
 
 use crate::Daemon;
 use bucket_cell::cell::Kind;
-use cladefs_core::{CellId, ExtentId};
+use cladefs_core::{CellId, Errno, ExtentId};
 use extent_keys::Secret;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -60,6 +60,9 @@ pub struct Cell {
     pub inherited: u64,
     /// The IDs of its versions, uploaded or not; none if its writer's head was busy.
     pub versions: Option<BTreeSet<u64>>,
+    /// If the open cell's uploader has stopped permanently, the errno it refuses further mutations
+    /// with (e.g. `EROFS` for a fenced or given-up local fork, board 16816).
+    pub upload_failed: Option<Errno>,
 }
 
 impl Daemon {
@@ -102,13 +105,16 @@ impl Daemon {
             own: holding.bytes.own,
             inherited: holding.bytes.inherited,
             versions: open.try_versions(),
+            upload_failed: open.uploading().err(),
             path,
         })
     }
 
     /// cladefs: KEK generation `generation` of `cell`, unwrapped afresh from its head in the
     /// daemon's bucket, as a host that never held it unwraps it: what a KEK another host keeps of
-    /// it must be ([`Held::keks`]). None if the bucket holds no head of the cell.
+    /// it must be ([`Held::keks`]). None if the bucket holds no head of the cell or only a
+    /// never-born tombstone (a cell deleted or a fork given up before its head ever landed,
+    /// board 16816).
     pub async fn head_kek(
         self: &Arc<Self>,
         cell: CellId,
@@ -117,8 +123,26 @@ impl Daemon {
         let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
         let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
         let Some(head) = head else { return Ok(None) };
+        if !head.shredded
+            && head.deleted()
+            && head.keks.is_empty()
+            && head.end == 0
+            && head.checkpoint.is_none()
+            && head.versions.is_empty()
+        {
+            return Ok(None);
+        }
         let kms = cladefs_core::bucket::kms_on(&self.host).map_err(|err| format!("{err:?}"))?;
         let keys = bucket_cell::keys::CellKeys::fresh(cell, &head, kms);
         keys.kek(generation).await.map(Some).map_err(|err| err.to_string())
+    }
+
+    /// cladefs: whether `cell`'s head in the daemon's bucket is explicitly ended (`Head::FINAL`,
+    /// `head.deleted() == true`): concrete snapshot evidence used by `madsim::reopen` before
+    /// excusing `Errno::EROFS` on a shadow open (review 949 #5464).
+    pub async fn head_deleted(self: &Arc<Self>, cell: CellId) -> Result<bool, String> {
+        let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
+        let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
+        Ok(head.is_some_and(|head| head.deleted()))
     }
 }

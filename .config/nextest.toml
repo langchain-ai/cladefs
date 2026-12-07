@@ -46,6 +46,7 @@ not (
     | (package(cladefsd) & (
         test(/^tests::transient::/)
         | test(=cas::tests::packs_hold_no_more_blobs_than_a_table_may)
+        | test(=migration::target::tests::ambiguous_retire_taints_ref_and_reaper_skips_fenced_child)
         | test(=tests::whatever_a_vm_process_says_harms_no_other)
         | test(=tests::serves_hundreds_of_forks_of_a_base)
         | test(=tests::hostile::page_ins_in_flight_are_bounded)
@@ -60,13 +61,15 @@ not (
         | test(=tests::snapshots_map_their_windows_again_in_one_request)
         | test(=tests::vm_processes_that_never_exit_hold_up_no_shrink)))
     | (binary_id(cladefs::control) & (
-        test(=shrinks_waiting_for_their_guests_hold_no_threads)
+        test(=cells_are_made_within_their_budget_on_a_spaced_bucket)
+        | test(=shrinks_waiting_for_their_guests_hold_no_threads)
         | test(=tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api)))
     | (binary_id(cladefs::handover) & test(=cells_open_whole_in_another_process_once_their_vm_goes))
     | (package(extent_frame) & test(=tests::objects_of_raw_files_sectors_read_under_their_key_alone))
     | (package(local_cell) & (
         test(/^cell::ephemeral::tests::(random_|openings_and_closings_)/)
         | test(=footprint::tests::footprints_count_what_directories_of_the_hosts_hold)
+        | test(=host::tests::tombstoned_dir_parent_sync_failure_reports_local_removal_and_clears_left_unmade)
         | test(=upload::encrypted::encrypted_cells_frame_in_place_writing_what_clear_cells_write)
         | test(=upload::encrypted::encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing)
         | test(=upload::encrypted::encrypted_cells_raw_files_and_logs_hold_no_plaintext)
