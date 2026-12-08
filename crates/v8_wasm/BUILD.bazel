@@ -14,6 +14,25 @@ filegroup(
     srcs = glob(["Cargo.toml", "src/**/*.rs", "cpp/**/*"], allow_empty = True),
 )
 
+# Placed last in v8_wasm_cc's deps so its linkopts appear after libv8_noicu, abseil,
+# and highway on the static musl linker command line (where rustc passes -nodefaultlibs).
+cc_library(
+    name = "musl_cpp_runtime",
+    linkopts = [
+        "-Wl,-Bstatic",
+        "-Wl,--start-group",
+        "-lstdc++",
+        "-lm",
+        "-lc",
+        "-lgcc",
+        "-lgcc_eh",
+        "-Wl,--end-group",
+        # musl defaults pthread stacks to 128 KiB; V8 compiler/GC worker threads
+        # expect glibc-like 8 MiB stacks.
+        "-Wl,-z,stack-size=8388608",
+    ],
+)
+
 cc_library(
     name = "v8_wasm_cc",
     srcs = ["cpp/v8_wasm.cc"],
@@ -28,12 +47,15 @@ cc_library(
         "-Wno-comment",
     ],
     target_compatible_with = select({
-        "//tools/bazel:linux_gnu_native_v8": [],
+        "//tools/bazel:linux_native_v8": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
         "@v8//:v8_noicu",
-    ],
+    ] + select({
+        "//tools/bazel:is_musl": [":musl_cpp_runtime"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_library(
@@ -43,12 +65,12 @@ rust_library(
         exclude = ["src/tests.rs"],
     ),
     crate_features = select({
-        "//tools/bazel:linux_gnu_native_v8": ["v8"],
+        "//tools/bazel:linux_native_v8": ["v8"],
         "//conditions:default": [],
     }),
     edition = "2024",
     link_deps = select({
-        "//tools/bazel:linux_gnu_native_v8": [":v8_wasm_cc"],
+        "//tools/bazel:linux_native_v8": [":v8_wasm_cc"],
         "//conditions:default": [],
     }),
     deps = [
@@ -60,12 +82,12 @@ rust_test(
     name = "v8_wasm_test",
     srcs = glob(["src/**/*.rs"]),
     crate_features = select({
-        "//tools/bazel:linux_gnu_native_v8": ["v8"],
+        "//tools/bazel:linux_native_v8": ["v8"],
         "//conditions:default": [],
     }),
     edition = "2024",
     link_deps = select({
-        "//tools/bazel:linux_gnu_native_v8": [":v8_wasm_cc"],
+        "//tools/bazel:linux_native_v8": [":v8_wasm_cc"],
         "//conditions:default": [],
     }),
     deps = [

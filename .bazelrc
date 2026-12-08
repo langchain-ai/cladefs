@@ -27,6 +27,7 @@ build:v8 --//tools/bazel:v8=true
 build --@v8//:v8_enable_pointer_compression=False
 build --per_file_copt=external/.*v8@-fno-exceptions,-Wno-error,-Wno-invalid-offsetof,-Wno-unused-function,-Wno-deprecated-declarations,-Wno-unneeded-internal-declaration
 build --per_file_copt=external/.*v8/src/torque@-fexceptions
+build --per_file_copt=external/.*v8/src/objects/simd\.cc@-flax-vector-conversions
 build --per_file_copt=external/.*v8/src@-O3
 
 build --incompatible_default_to_explicit_init_py
@@ -65,9 +66,21 @@ build:guest-kernel --action_env=RUSTUP_HOME
 build:guest-kernel --action_env=HOME
 
 # Fully static Linux musl release builds via toolchains_musl (both x86_64 and aarch64).
-build:musl-x86_64 --config=release
+# - toolchains_musl's default C++ flags pass -std=c++14; bump to C++20 for V8 and abseil-cpp.
+# - toolchains_musl's default_link_flags places -lstdc++ before -static and while rustc's
+#   -Wl,-Bdynamic is active, causing ld to pick libstdc++.so when linking C++ link_deps (V8).
+#   Disable default_link_flags and emit the static-safe link flags via --linkopt instead.
+build:musl-common --config=release
+build:musl-common --cxxopt=-std=c++20
+build:musl-common --features=-default_link_flags
+build:musl-common --linkopt=-Wl,-Bstatic
+build:musl-common --linkopt=-Wl,-z,relro,-z,now
+build:musl-common --linkopt=-no-canonical-prefixes
+build:musl-common --linkopt=-pass-exit-codes
+build:musl-common --linkopt=-Wl,--gc-sections
+build:musl-x86_64 --config=musl-common
 build:musl-x86_64 --platforms=//tools/platforms:linux_x86_64_musl
-build:musl-aarch64 --config=release
+build:musl-aarch64 --config=musl-common
 build:musl-aarch64 --platforms=//tools/platforms:linux_aarch64_musl
 
 # RewindVM probe-guided exploration build: musl + debug assertions + failpoints + /dev/rewind-cov BUGGIFY & probes (no LLVM SanCov).

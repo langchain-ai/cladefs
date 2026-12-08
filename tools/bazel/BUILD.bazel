@@ -114,11 +114,8 @@ config_setting(
 )
 
 config_setting(
-    name = "linux_gnu_native_v8",
-    constraint_values = [
-        "@platforms//os:linux",
-        "//tools/platforms:gnu",
-    ],
+    name = "linux_native_v8",
+    constraint_values = ["@platforms//os:linux"],
     flag_values = {
         ":madsim": "false",
         ":v8": "true",

@@ -19,13 +19,19 @@ crate builds them: binaries (`cladefs-gc`) and examples.
 its `HYPHENATED` lists until board 14600 renames them (`cladefs-examples`, `libmachine-agent`,
 `libmachine-firecracker`): a new crate is never added to that list.
 
-## Keep Cargo and Bazel in sync
+## Always use Bazel: never build, test, or lint with Cargo
 
-Both build systems build the workspace: keep `Cargo.toml`/`Cargo.lock` and `BUILD.bazel`/`MODULE.bazel`
-in sync whenever adding or moving a crate, binary, test, or dependency (`_MEMBER_MANIFESTS` in
-`MODULE.bazel` for new workspace crates). Common configs live in `.bazelrc` (`--config=clippy-cladefs`,
-`--config=madsim`, `--config=sim`, `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`)
-and top-level bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`,
+The user's rule (2026-12-07): **always use `bazel`** for building, testing, running, and linting
+(`bazel build`, `bazel test`, `bazel run`, `bazel build --config=clippy-cladefs`). Direct `cargo`
+invocations (`cargo build`, `cargo check`, `cargo test`, `cargo nextest`, `cargo clippy`, `cargo
+run`) are banned.
+
+Keep `Cargo.toml`/`Cargo.lock` and `BUILD.bazel`/`MODULE.bazel` in sync whenever adding or moving a
+crate, binary, test, or dependency (`_MEMBER_MANIFESTS` in `MODULE.bazel` for new workspace crates),
+since Bazel's `crate_universe` resolves Rust dependencies from `Cargo.toml`/`Cargo.lock`. Common
+configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`,
+`--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`, `--config=v8`) and top-level
+bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`,
 `//guide/...`, `//scripts/...`, `//specs/...`); a setting a build needs goes into `.bazelrc`, not a
 command line.
 
