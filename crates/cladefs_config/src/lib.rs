@@ -208,6 +208,12 @@ pub struct BucketConfig {
     /// Optional override for the shared bucket-I/O worker thread count.
     #[serde(default)]
     pub threads: Option<usize>,
+    /// Start home bucket conditional-write probing and object-ID block allocation in the
+    /// background without blocking `control.sock` readiness (for ephemeral single-workload
+    /// containers; conditional-write probing still runs concurrently with take recovery and
+    /// finishes before any conditional write). Default `false`.
+    #[serde(default)]
+    pub defer_warm: bool,
 }
 
 /// Upper-case non-secret per-bucket override keys permitted under `[buckets.<N>]` in TOML.

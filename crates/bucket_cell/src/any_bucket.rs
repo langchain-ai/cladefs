@@ -48,6 +48,7 @@ trait Erased: Send + Sync + 'static {
     fn delete(&self, key: String) -> BoxFuture<'_, Result<(), Error>>;
     fn delete_batch(&self, keys: Vec<String>) -> BoxFuture<'_, Result<(), Error>>;
     fn rewritable(&self, key: String) -> BoxFuture<'_, ()>;
+    fn rewrites_spaced(&self) -> bool;
     fn now(&self) -> u64;
     fn pause(&self, failures: u32) -> BoxFuture<'_, ()>;
     fn random_u64(&self) -> u64;
@@ -126,6 +127,10 @@ impl<B: Bucket> Erased for B {
 
     fn rewritable(&self, key: String) -> BoxFuture<'_, ()> {
         Box::pin(async move { Bucket::rewritable(self, &key).await })
+    }
+
+    fn rewrites_spaced(&self) -> bool {
+        Bucket::rewrites_spaced(self)
     }
 
     fn now(&self) -> u64 {
@@ -236,6 +241,10 @@ impl Bucket for AnyBucket {
 
     fn rewritable(&self, key: &str) -> impl Future<Output = ()> + Send {
         self.0.rewritable(key.to_owned())
+    }
+
+    fn rewrites_spaced(&self) -> bool {
+        self.0.rewrites_spaced()
     }
 
     fn now(&self) -> u64 {

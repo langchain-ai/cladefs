@@ -204,14 +204,21 @@ pub(crate) struct Disk {
     /// closing to write, so that a closing waits for the requests under way and commits what they
     /// wrote, and every request after finds it closed (`EIO`).
     closed: RwLock<bool>,
-    /// Optional background radix-tree warming task aborted on close/drop (board 16874).
+    /// Optional background radix-tree warming + boot-evidence prefetch task aborted on close/drop
+    /// (board 16874).
     warm_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Persistent boot read-evidence recorder and prediction handle for cold mount + startup
+    /// prefetching across container wakes.
+    evidence: Option<Arc<cladefs_core::evidence::DiskEvidence>>,
 }
 
 impl Drop for Disk {
     fn drop(&mut self) {
         if let Some(handle) = self.warm_task.lock().unwrap_or_else(PoisonError::into_inner).take() {
             handle.abort();
+        }
+        if let Some(ev) = &self.evidence {
+            ev.finish();
         }
     }
 }
@@ -301,11 +308,15 @@ impl Disk {
         }
         let committed = commit(self);
         *closed = committed.is_ok() || anyway(self);
-        if *closed
-            && let Some(handle) =
+        if *closed {
+            if let Some(handle) =
                 self.warm_task.lock().unwrap_or_else(PoisonError::into_inner).take()
-        {
-            handle.abort();
+            {
+                handle.abort();
+            }
+            if let Some(ev) = &self.evidence {
+                ev.finish();
+            }
         }
         committed
     }
@@ -957,6 +968,7 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         log::warn!("cladefsd: {cell}'s image of {size} bytes is no whole number of {}", how.unit);
         return Err(Errno::EINVAL);
     }
+    let evidence = embedded.open_cell().open_disk_evidence().map(Arc::new);
     let disk = Arc::new(Disk {
         blocks,
         embedded,
@@ -964,22 +976,72 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         changes: Changes::new(Arc::clone(&daemon.fuse.dirty)),
         closed: RwLock::new(false),
         warm_task: Mutex::new(None),
+        evidence: evidence.clone(),
     });
-    // Start bounded background small-segment + parallel radix-tree warming on cold open
-    // (board 16874). Coalesces with any warm already started by `take_disk_cell_open` and aborts
-    // immediately if `disk` closes or drops.
+    // Start bounded background small-segment + parallel radix-tree warming and persistent boot
+    // read-evidence prefetching on cold open (board 16874). Coalesces with any warm/prediction
+    // already started by `take_disk_cell_open` and aborts immediately if `disk` closes or drops.
     disk.embedded.open_cell().spawn_warm_small_segments();
     let warm_blocks = Arc::clone(&disk.blocks);
+    let warm_cell = Arc::clone(disk.embedded.open_cell());
     let warm_disk = Arc::downgrade(&disk);
+    let disk_size = size;
     let handle = daemon.spawn(async move {
-        // Speculative background warm: errors will be surfaced authoritatively by demand reads.
-        let _ = warm_blocks
-            .warm_tree_async(256, move || {
-                warm_disk
-                    .upgrade()
-                    .is_some_and(|d| !*d.closed.read().unwrap_or_else(PoisonError::into_inner))
-            })
-            .await;
+        let keep_going = move || {
+            warm_disk
+                .upgrade()
+                .is_some_and(|d| !*d.closed.read().unwrap_or_else(PoisonError::into_inner))
+        };
+        let prefetch_fut = async {
+            let prediction = match evidence {
+                Some(ev) => ev.predicted().await,
+                None => None,
+            };
+            if let Some(prediction) = prediction
+                && !prediction.units.is_empty()
+                && keep_going()
+            {
+                let chunk = bucket_cell::evidence::DISK_CHUNK;
+                let ranges: Vec<(u64, u64)> = prediction
+                    .units
+                    .iter()
+                    .filter(|u| u.extent.cell == 0)
+                    .filter_map(|u| {
+                        let offset = u.extent.sequence.checked_mul(chunk)?;
+                        let len = chunk.min(disk_size.saturating_sub(offset));
+                        (len > 0).then_some((offset, len))
+                    })
+                    .collect();
+                if !ranges.is_empty() {
+                    // Speculative background warm: demand reads surface authoritative errors.
+                    match warm_blocks.resolve_extents_async(&ranges, keep_going.clone()).await {
+                        Ok(resolved) => {
+                            log::debug!(
+                                "cladefsd: disk boot evidence resolved {} units -> {} extents for {cell}",
+                                prediction.units.len(),
+                                resolved.len(),
+                            );
+                            if !resolved.is_empty() {
+                                warm_cell.prefetch_disk_extents(resolved, keep_going.clone()).await;
+                            }
+                        }
+                        Err(err) => {
+                            log::debug!(
+                                "cladefsd: disk boot evidence resolve failed for {cell}: {err:#}"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        // Run general radix-tree BFS warming and targeted boot-evidence resolve+prefetch
+        // concurrently so boot-evidence extents start fetching immediately instead of waiting for
+        // all 256 radix-tree nodes.
+        let _ = futures::future::join(
+            warm_blocks.warm_tree_async(256, keep_going.clone()),
+            prefetch_fut,
+        )
+        .await;
     });
     *disk.warm_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle.abort_handle());
     daemon.fuse.open.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&disk));
@@ -1027,6 +1089,9 @@ pub(crate) fn read(daemon: &Daemon, fh: u64, offset: u64, len: u32) -> Result<Ve
     let len = u64::from(len).min(disk.size.saturating_sub(offset));
     let mut buf = vec![0u8; usize::try_from(len).map_err(|_| Errno::EINVAL)?];
     if !buf.is_empty() {
+        if let Some(ev) = &disk.evidence {
+            ev.record_read(offset, len);
+        }
         let read = disk
             .blocks
             .read(offset, &mut buf)

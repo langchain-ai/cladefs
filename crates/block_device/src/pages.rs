@@ -3756,6 +3756,157 @@ impl TreeSnapshot {
             .collect();
         Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
     }
+
+    /// Resolves logical block ranges (`chunk_ranges`, in boot order) to their current backing
+    /// `(ExtentId, byte_offset, byte_len)` runs without holding `BlockDevice::inner`, loading any
+    /// missing radix-tree nodes along those paths in parallel per level up to `READS_IN_FLIGHT`.
+    pub(crate) async fn resolve_ranges(
+        mut self,
+        device: &dyn Device,
+        chunk_ranges: &[Range<u64>],
+        max_leaves: usize,
+        should_continue: impl Fn() -> bool,
+    ) -> Result<(Vec<(ExtentId, u64, u64)>, LoadedNodes), Error> {
+        let committed = self.tree.counts[0];
+        let block_size = self.tree.block_size as u64;
+        let h = self.tree.height();
+        let fanout = self.tree.fanout;
+
+        if committed == 0 || chunk_ranges.is_empty() || !should_continue() {
+            return Ok((Vec::new(), LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }));
+        }
+
+        // Collect the distinct leaf nodes needed for the requested ranges (bounded by `max_leaves`).
+        let mut needed_leaves = BTreeSet::new();
+        for range in chunk_ranges {
+            let known = range.start.min(committed)..range.end.min(committed);
+            if known.is_empty() || self.journal_covers(&known) {
+                continue;
+            }
+            let first_leaf = known.start / fanout;
+            let last_leaf = (known.end - 1) / fanout;
+            for leaf in first_leaf..=last_leaf {
+                if needed_leaves.len() >= max_leaves {
+                    break;
+                }
+                needed_leaves.insert(leaf);
+            }
+            if needed_leaves.len() >= max_leaves {
+                break;
+            }
+        }
+
+        if let Some(top_ref) = self.tree.top
+            && !needed_leaves.is_empty()
+            && h > 0
+            && should_continue()
+        {
+            let top_place = (h, 0);
+            if !self.tree.nodes.contains_key(&top_place) {
+                let mut block = vec![0u8; self.tree.block_size].into_boxed_slice();
+                read_block(device, top_ref.extent, top_ref.block, &mut block).await?;
+                let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
+                let live = format::validate_node_block(&mut block, h, 0, count)?;
+                self.tree.nodes.insert(top_place, (0, Node { block, live }));
+            }
+
+            // Build per-level target node sets from leaves up to level `h - 1`.
+            let mut per_level: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); h as usize];
+            if h >= 2 {
+                per_level[1] = needed_leaves;
+                for level in 2..h as usize {
+                    let prev = &per_level[level - 1];
+                    per_level[level] = prev.iter().map(|&idx| idx / fanout).collect();
+                }
+            }
+
+            // Load missing nodes top-down, concurrently within each level.
+            for level in (1..h).rev() {
+                if !should_continue() {
+                    break;
+                }
+                let child_count = self.tree.counts[level as usize - 1];
+                let mut missing: Vec<(u64, Ref)> = Vec::new();
+                for &c_idx in &per_level[level as usize] {
+                    let place = (level, c_idx);
+                    if self.tree.nodes.contains_key(&place) {
+                        continue;
+                    }
+                    let p_idx = c_idx / fanout;
+                    let slot = (c_idx % fanout) as usize;
+                    if let Some((_, parent_node)) = self.tree.nodes.get(&(level + 1, p_idx))
+                        && let Some(child_ref) = parent_node.get(slot)
+                    {
+                        missing.push((c_idx, child_ref));
+                    }
+                }
+                if !missing.is_empty() {
+                    let bs = self.tree.block_size;
+                    let mut stream = futures::stream::iter(missing)
+                        .map(|(c_idx, child_ref)| async move {
+                            let mut block = vec![0u8; bs].into_boxed_slice();
+                            read_block(device, child_ref.extent, child_ref.block, &mut block)
+                                .await?;
+                            let count = (child_count - c_idx * fanout).min(fanout) as usize;
+                            let live =
+                                format::validate_node_block(&mut block, level, c_idx, count)?;
+                            Ok::<_, Error>((c_idx, Node { block, live }))
+                        })
+                        .buffered(READS_IN_FLIGHT);
+                    while let Some(res) = stream.next().await {
+                        if !should_continue() {
+                            break;
+                        }
+                        let (c_idx, node) = res?;
+                        self.tree.nodes.insert((level, c_idx), (0, node));
+                    }
+                }
+            }
+        }
+
+        let mut resolved: Vec<(ExtentId, u64, u64)> = Vec::new();
+        for range in chunk_ranges {
+            if !should_continue() {
+                break;
+            }
+            let known = range.start.min(committed)..range.end.min(committed);
+            if known.is_empty() {
+                continue;
+            }
+            for index in known {
+                let at = self.journal.get(&index).copied().or_else(|| {
+                    if h == 0 {
+                        self.tree.top
+                    } else {
+                        self.tree
+                            .nodes
+                            .get(&(1, index / fanout))
+                            .and_then(|(_, leaf)| leaf.get((index % fanout) as usize))
+                    }
+                });
+                let Some(at) = at else { continue };
+                let offset = u64::from(at.block) * block_size;
+                if let Some((last_ext, last_off, last_len)) = resolved.last_mut()
+                    && *last_ext == at.extent
+                    && last_off.saturating_add(*last_len) == offset
+                {
+                    *last_len = last_len.saturating_add(block_size);
+                } else {
+                    resolved.push((at.extent, offset, block_size));
+                }
+            }
+        }
+
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        Ok((resolved, LoadedNodes { epoch: self.epoch, nodes }))
+    }
 }
 
 /// A small in-place commit planned as a single raw delta-journal extent ([`Pages::plan_journal`]).

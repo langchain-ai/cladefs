@@ -2176,10 +2176,13 @@ impl Pass {
         let goes = Fate::of;
         // cladefs: the read evidence that goes (TASK-702.2): of versions the head names no more,
         // all of a dead cell's, all of shredded tenants' (board 2940), and all but each tenant's
-        // newest of each.
-        let named: BTreeSet<u64> = (self.record.as_ref().filter(|head| !head.deleted()))
+        // newest of each. Live cells also retain their own boot read-evidence (`CELL_BOOT_AT`).
+        let mut named: BTreeSet<u64> = (self.record.as_ref().filter(|head| !head.deleted()))
             .map(|head| head.versions.iter().map(|version| version.at).collect())
             .unwrap_or_default();
+        if self.record.as_ref().is_some_and(|head| !head.deleted()) {
+            named.insert(crate::evidence::CELL_BOOT_AT);
+        }
         let evidence = bucket::under(&self.objects, &layout::evidence_of_cell(self.cell));
         let evidence: BTreeSet<String> =
             (crate::evidence::doomed(self.cell, &evidence, Some(&named), shredded, now)

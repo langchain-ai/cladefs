@@ -40,6 +40,19 @@ use std::time::{Duration, Instant};
 /// TASK-702.1 measured it.
 pub const RECORDED_FOR: Duration = Duration::from_secs(10);
 
+/// How long after a FUSE/BlockDevice disk cell opens its logical reads are recorded as its boot
+/// profile (covering both filesystem mount and initial application startup).
+pub const DISK_RECORDED_FOR: Duration = Duration::from_secs(15);
+
+/// Maximum number of 64 KiB logical chunks recorded for a single disk cell boot.
+const DISK_MAX_UNITS: usize = 4096;
+
+/// Maximum bytes of predicted disk-cell extents prefetched per cold open.
+const DISK_PREFETCH_MAX_BYTES: u64 = 64 << 20;
+
+/// Concurrency for disk-cell boot prefetch flights.
+const DISK_PREFETCH_AT_ONCE: usize = 64;
+
 /// How often a host records a fork of a version of a tenant's, and reads the tenant's evidence of
 /// it again: at most once each an interval.
 pub const EVERY: Duration = Duration::from_secs(600);
@@ -411,6 +424,304 @@ fn measured(predicted: Option<&Prediction>, read: &[Unit]) -> [u64; 3] {
         .collect();
     let hits = read.iter().filter(|unit| predicted.contains(&(unit.extent, unit.mib))).count();
     [hits, predicted.len() - hits, read.len() - hits].map(|count| count as u64)
+}
+
+/// Starts (or reuses a fresh in-flight/completed) prediction read for a live disk cell's own boot
+/// read-evidence (`Of::for_cell(cell)`), caching it in `host_ctx.evidence` for [`EVERY`] so
+/// `take_disk_cell_open` can start the bucket `LIST` + `GET` before `fuse::open_disk` runs.
+pub fn start_cell_prediction(
+    host_ctx: &Arc<crate::Host>,
+    cell: CellId,
+    bucket: Arc<RoutedBucket>,
+    ring: Arc<Ring>,
+    runtime: &tokio::runtime::Handle,
+) -> Predicted {
+    let of = Of::for_cell(cell);
+    let now = Instant::now();
+    let fresh = |at: &Instant| now.saturating_duration_since(*at) < EVERY;
+    let of_recordings = |read: &Option<Arc<Prediction>>| {
+        read.as_ref().is_some_and(|prediction| prediction.recordings > 0)
+    };
+    let reusable = |predicted: &Predicted| predicted.peek().is_none_or(of_recordings);
+    let mut host = host_ctx.evidence.0.lock().unwrap();
+    host.retain(|kept, Kept { recorded, predicted }| {
+        *kept == of
+            || recorded.as_ref().is_some_and(fresh)
+            || predicted.as_ref().is_some_and(|(at, _)| fresh(at))
+    });
+    let kept = host.entry(of).or_default();
+    match &kept.predicted {
+        Some((at, predicted)) if fresh(at) && reusable(predicted) => predicted.clone(),
+        _ => {
+            let predicted = predict(runtime, bucket, of, ring);
+            kept.predicted = Some((now, predicted.clone()));
+            predicted
+        }
+    }
+}
+
+/// Boot read-evidence recorder and prediction handle for a persistent `Kind::Disk` cell (whose
+/// backing `ExtentId`s rotate on copy-on-write overwrites while logical `BlockDevice` offsets stay
+/// stable across cold wakes).
+pub struct DiskEvidence {
+    predicted: Predicted,
+    boot: Arc<DiskBoot>,
+    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    ending: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl DiskEvidence {
+    /// Starts or reuses the cell's boot prediction and, if `may_write` and no recording ran on
+    /// this host within [`EVERY`], records logical reads over the first [`DISK_RECORDED_FOR`] (or
+    /// until [`Self::finish`] / drop) and writes one encrypted recording under `Of::for_cell(cell)`.
+    pub fn opened_on(
+        host_ctx: &Arc<crate::Host>,
+        cell: CellId,
+        bucket: Arc<RoutedBucket>,
+        ring: Arc<Ring>,
+        runtime: &tokio::runtime::Handle,
+        may_write: bool,
+    ) -> Self {
+        let of = Of::for_cell(cell);
+        let predicted =
+            start_cell_prediction(host_ctx, cell, bucket.clone(), ring.clone(), runtime);
+        let now = Instant::now();
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < EVERY;
+        let should_record = if may_write {
+            let mut host = host_ctx.evidence.0.lock().unwrap();
+            let kept = host.entry(of).or_default();
+            match kept.recorded {
+                Some(at) if fresh(&at) => false,
+                _ => {
+                    kept.recorded = Some(now);
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        let recorded = should_record.then_some(Recorded { bucket, ring });
+        let boot = Arc::new(DiskBoot::new(of, recorded));
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let ended = boot.clone();
+        let predicting = predicted.clone();
+        let ending = runtime.spawn(async move {
+            drop(tokio::time::timeout(DISK_RECORDED_FOR, stopped).await);
+            ended.end(predicting.peek().cloned().flatten().as_deref()).await;
+        });
+        Self { predicted, boot, stop: Mutex::new(Some(stop)), ending: Mutex::new(Some(ending)) }
+    }
+
+    /// Future resolving to the cell's boot prediction (logical 64 KiB chunk units in boot order).
+    pub fn predicted(&self) -> Predicted {
+        self.predicted.clone()
+    }
+
+    /// Records a logical disk read of `len` bytes at `offset` if still inside the boot window.
+    /// Zero-allocation single atomic check once the boot window ends.
+    pub fn record_read(&self, offset: u64, len: u64) {
+        self.boot.read(offset, len, Instant::now());
+    }
+
+    /// Signals the recording window to end early (non-blocking) so the background task persists
+    /// any captured boot reads before the daemon shuts down.
+    pub fn finish(&self) {
+        self.boot.ended.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.lock().unwrap().take() {
+            // Best-effort wake: the recording task may already have finished its window.
+            let _ = stop.send(());
+        }
+    }
+
+    /// Ends the recording window and awaits persistence of the recording.
+    pub async fn close(&self) {
+        self.finish();
+        let handle = self.ending.lock().unwrap().take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for DiskEvidence {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+struct DiskBoot {
+    of: Of,
+    opened: Instant,
+    chunks: Mutex<HashMap<u64, u32>>,
+    recorded: Option<Recorded>,
+    ended: AtomicBool,
+}
+
+impl DiskBoot {
+    fn new(of: Of, recorded: Option<Recorded>) -> Self {
+        Self {
+            of,
+            opened: Instant::now(),
+            chunks: Mutex::default(),
+            recorded,
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    fn read(&self, offset: u64, len: u64, began: Instant) {
+        if len == 0 || self.ended.load(Ordering::Relaxed) {
+            return;
+        }
+        let elapsed = began.saturating_duration_since(self.opened);
+        if elapsed > DISK_RECORDED_FOR {
+            self.ended.store(true, Ordering::Relaxed);
+            return;
+        }
+        let at = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+        let chunk = bucket_cell::evidence::DISK_CHUNK;
+        let first_chunk = offset / chunk;
+        let last_chunk = offset.saturating_add(len - 1) / chunk;
+        let mut chunks = self.chunks.lock().unwrap();
+        for idx in first_chunk..=last_chunk {
+            let room = chunks.len() < DISK_MAX_UNITS;
+            match chunks.get_mut(&idx) {
+                Some(first) => *first = (*first).min(at),
+                None if room => drop(chunks.insert(idx, at)),
+                None => break,
+            }
+        }
+    }
+
+    async fn end(&self, predicted: Option<&Prediction>) {
+        self.ended.store(true, Ordering::Relaxed);
+        let mut units: Vec<Unit> = (std::mem::take(&mut *self.chunks.lock().unwrap()).into_iter())
+            .map(|(chunk_idx, first)| Unit {
+                extent: ExtentId { cell: 0, sequence: chunk_idx },
+                mib: 0,
+                first,
+            })
+            .collect();
+        measure(predicted, &units);
+        let Some(Recorded { bucket, ring }) = &self.recorded else { return };
+        if units.is_empty() {
+            return;
+        }
+        units.sort_by_key(|unit| (unit.first, unit.extent, unit.mib));
+        let cell = self.of.cell();
+        let Some(encrypting) = ring.encrypting_as(cell.id) else {
+            log::warn!("cladefs: writing the disk boot read evidence of {cell}: cell holds no key");
+            return;
+        };
+        match bucket_cell::evidence::write(&**bucket, self.of, &units, encrypting).await {
+            Ok(key) => {
+                log::debug!("cladefs: disk boot evidence written at {key}: {} chunks", units.len())
+            }
+            Err(err) => log::warn!("cladefs: writing disk boot evidence of {cell}: {err}"),
+        }
+    }
+}
+
+/// Prefetches resolved disk-cell `(ExtentId, byte_offset, byte_len)` runs in boot order into both
+/// the local disk `PartCache` (at `Priority::Ahead`) and `ExtentCache` RAM (`read_ahead`), bounded
+/// by [`DISK_PREFETCH_MAX_BYTES`] and stopping immediately once `should_continue()` returns false.
+pub async fn prefetch_extents(
+    reading: Reading,
+    extents: Vec<(ExtentId, u64, u64)>,
+    should_continue: impl Fn() -> bool + Send + Sync + 'static,
+) {
+    if !reading.fetcher.keeps_parts() || extents.is_empty() || !should_continue() {
+        return;
+    }
+    let part_size = extent_frame::PART;
+    let mut seen_parts: HashSet<(ExtentId, u64)> = HashSet::new();
+    let mut budget = DISK_PREFETCH_MAX_BYTES;
+    let mut work: Vec<(ExtentId, bucket_cell::layout::Location, u64, u64, u64)> = Vec::new();
+    for (extent, offset, len) in extents {
+        if len == 0 || budget == 0 {
+            break;
+        }
+        let Ok(Some(Place::Bucket(location))) = reading.local.place(extent) else { continue };
+        let Ok(Some((ext_len, false))) = reading.local.extent(extent) else { continue };
+        let clamped_end = offset.saturating_add(len).min(ext_len);
+        if offset >= clamped_end {
+            continue;
+        }
+        let first_part = offset / part_size;
+        let last_part = (clamped_end - 1) / part_size;
+        for part in first_part..=last_part {
+            if !seen_parts.insert((extent, part)) {
+                continue;
+            }
+            let part_off = part.saturating_mul(part_size);
+            let part_len = part_size.min(ext_len.saturating_sub(part_off));
+            if part_len == 0 {
+                continue;
+            }
+            if part_len > budget {
+                budget = 0;
+                break;
+            }
+            budget -= part_len;
+            work.push((extent, location.clone(), ext_len, part_off, part_len));
+        }
+    }
+    if work.is_empty() {
+        return;
+    }
+    let reading = Arc::new(reading);
+    let should_continue = Arc::new(should_continue);
+    let mut stream = futures::stream::iter(work)
+        .map(|(extent, location, ext_len, part_off, part_len)| {
+            let reading = Arc::clone(&reading);
+            let should_continue = Arc::clone(&should_continue);
+            async move {
+                if !should_continue() {
+                    return [0u64, 0u64];
+                }
+                let fetched = match reading
+                    .fetcher
+                    .fetch_ahead(extent, &location, part_off, part_len)
+                    .await
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        log::debug!("cladefs: disk prefetch {extent:?} at {part_off}: {err}");
+                        return [0, 0];
+                    }
+                };
+                stats::add(Counter::Prefetches, fetched);
+                if !should_continue() {
+                    return [fetched, 0];
+                }
+                let paged_in = match reading
+                    .arenas
+                    .cached(&reading.local, reading.fetcher.clone(), extent, ext_len)
+                    .await
+                {
+                    Ok(cached) => cached.read_ahead(part_off, part_len).await,
+                    Err(errno) => {
+                        log::debug!(
+                            "cladefs: disk prefetch read_ahead {extent:?} at {part_off}: {errno:?}"
+                        );
+                        0
+                    }
+                };
+                stats::add(Counter::PrefetchPageIns, paged_in);
+                [fetched, paged_in]
+            }
+        })
+        .buffer_unordered(DISK_PREFETCH_AT_ONCE);
+    let (mut total_fetched, mut total_paged_in) = (0u64, 0u64);
+    while let Some([f, p]) = stream.next().await {
+        total_fetched += f;
+        total_paged_in += p;
+        if !should_continue() {
+            break;
+        }
+    }
+    log::debug!(
+        "cladefs: disk boot prefetch done: {total_fetched} parts fetched, {total_paged_in} paged in"
+    );
 }
 
 #[cfg(test)]

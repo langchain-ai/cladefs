@@ -234,10 +234,16 @@ pub(super) async fn boot_embedded(
 
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board
-    // 16544, review 826 #4880).
+    // 16544, review 826 #4880). When `bucket.defer_warm = true` (for ephemeral containers), detach
+    // the warm task so `control.sock` binds right after metadata load and overlaps probing with
+    // the first `take`'s read/recovery RTTs; conditional writes still await `probed`.
     #[cfg(not(madsim))]
     if let Some(task) = warm_task.take() {
-        task.finish().await?;
+        if config.bucket.defer_warm {
+            task.detach(daemon);
+        } else {
+            task.finish().await?;
+        }
     }
 
     // Resume any bucket-backed cell deletions whose durable `delete.bucket` + `store.deleted`
@@ -658,7 +664,7 @@ async fn load_home_bucket_metadata(
 /// drop if `boot_embedded` returns early with an error before serving (board 16544).
 #[cfg(not(madsim))]
 struct BucketWarmTask {
-    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    cancel: Option<tokio::sync::oneshot::Sender<bool>>,
     handle: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -676,13 +682,38 @@ impl BucketWarmTask {
         let _ = self.cancel.take();
         result
     }
+
+    /// Detaches the warm-up task so it continues running in the background while `control.sock`
+    /// serves immediately (`[bucket] defer_warm = true`). Still tracked by `daemon.cleanup_work`
+    /// and cancelled on `daemon.draining`.
+    fn detach(mut self, daemon: &Arc<Daemon>) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(false);
+        }
+        if let Some(handle) = self.handle.take() {
+            let work = daemon.cleanup_work.track();
+            drop(daemon.spawn(async move {
+                let _work = work;
+                match handle.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        log::warn!("cladefsd: deferred home bucket warm-up failed: {err:#}");
+                    }
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => {
+                        log::warn!("cladefsd: deferred home bucket warm-up panicked: {err}");
+                    }
+                }
+            }));
+        }
+    }
 }
 
 #[cfg(not(madsim))]
 impl Drop for BucketWarmTask {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
+            let _ = cancel.send(true);
         }
     }
 }
@@ -698,7 +729,7 @@ fn start_bucket_warm(
     bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
 ) -> BucketWarmTask {
     let mut draining = daemon.draining.subscribe();
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<bool>();
     if *draining.borrow() {
         return BucketWarmTask { cancel: None, handle: None };
     }
@@ -706,6 +737,12 @@ fn start_bucket_warm(
     let daemon_for_del = Arc::clone(daemon);
     let handle = daemon.spawn(async move {
         let _work = work;
+        let cancelled = async move {
+            match cancel_rx.await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => std::future::pending::<()>().await,
+            }
+        };
         let warm = async {
             let probe_fut = async {
                 let probe_key = bucket
@@ -763,7 +800,7 @@ fn start_bucket_warm(
         tokio::select! {
             res = warm => res,
             _ = draining.wait_for(|&d| d) => Ok(()),
-            _ = cancel_rx => Ok(()),
+            _ = cancelled => Ok(()),
         }
     });
     BucketWarmTask { cancel: Some(cancel_tx), handle: Some(handle) }
@@ -1411,6 +1448,53 @@ mod tests {
             "first RPC after boot_embedded must not run probe Delete requests"
         );
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
+
+        // 3. Verify `bucket.defer_warm = true` allows `boot_embedded` to return immediately while
+        //    the detached warm task still warms the bucket in the background and drains cleanly.
+        let defer_dir = tempfile::tempdir().unwrap();
+        let defer_disk = defer_dir.path().join("disk0");
+        std::fs::create_dir(&defer_disk).unwrap();
+        let defer_key = defer_dir.path().join("master.key");
+        std::fs::write(&defer_key, [0x42u8; 32]).unwrap();
+        let defer_daemon = Daemon::new();
+        let defer_store = Arc::new(object_store::memory::InMemory::new());
+        let defer_fmt = ObjectBucket::new(defer_store.clone(), "");
+        futures::executor::block_on(bucket_cell::identity::format(
+            &defer_fmt,
+            &bucket_cell::identity::Details::default(),
+        ))
+        .unwrap();
+        let defer_bucket = Arc::new(ObjectBucket::new(defer_store, "").unrouted());
+        let defer_url = "memory:///boot-defer-warm";
+        cladefs_core::host_cell::use_bucket_on(&defer_daemon.host, defer_url, defer_bucket.clone());
+        let mut defer_cfg = cladefs_config::Config::default();
+        defer_cfg.bucket.url = Some(defer_url.to_owned());
+        defer_cfg.bucket.defer_warm = true;
+        defer_cfg.daemon.token = Some(1);
+        defer_cfg.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+        defer_cfg.disk.part_cache = false;
+        defer_cfg.kms.master_key_file = Some(defer_key);
+        defer_cfg.disks.push(cladefs_config::DiskEntryConfig {
+            id: Some("disk-0".to_owned()),
+            path: defer_disk,
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            placement: cladefs_config::PlacementSpec::default(),
+        });
+        defer_daemon
+            .block_on(boot_embedded(&defer_daemon, defer_cfg))
+            .expect("boot_embedded with defer_warm succeeds");
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !defer_bucket.is_warm() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            defer_bucket.is_warm(),
+            "detached startup warm task must still finish warming the home bucket in background"
+        );
+        defer_daemon.block_on(defer_daemon.drain(Duration::from_secs(5))).unwrap();
     }
 
     /// Review 826 #4881: `warm_home_bucket_if_formatted` must never lower an active host ratchet

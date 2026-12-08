@@ -1395,6 +1395,53 @@ impl OpenCell {
         self.fetcher.spawn_warm_small_segments(keys, move || alive.strong_count() > 0);
     }
 
+    /// Starts (or reuses) the background read of this cell's persistent boot read-evidence
+    /// prediction (`Of::for_cell(cell)`) so `take_disk_cell_open` overlaps the bucket `LIST`+`GET`
+    /// with returning to the caller before `fuse::open_disk` runs.
+    pub fn start_disk_evidence_prediction(&self) {
+        if !self.fetcher.keeps_parts() || self.local.keys().is_revoked() || self.is_public() {
+            return;
+        }
+        drop(crate::evidence::start_cell_prediction(
+            &self.host,
+            self.cell(),
+            self.bucket.clone(),
+            self.local.keys().clone(),
+            self.fetcher.runtime(),
+        ));
+    }
+
+    /// Opens a persistent boot read-evidence handle for this disk cell (recording logical reads
+    /// during the boot window and exposing the prediction future for parallel prefetch).
+    pub fn open_disk_evidence(&self) -> Option<crate::evidence::DiskEvidence> {
+        if self.local.keys().is_revoked() || self.is_public() {
+            return None;
+        }
+        Some(crate::evidence::DiskEvidence::opened_on(
+            &self.host,
+            self.cell(),
+            self.bucket.clone(),
+            self.local.keys().clone(),
+            self.fetcher.runtime(),
+            self.access().may_write().is_ok(),
+        ))
+    }
+
+    /// Prefetches resolved disk-cell `(ExtentId, offset, len)` runs in boot order into both
+    /// `PartCache` and `ExtentCache` RAM (bounded by `DISK_PREFETCH_MAX_BYTES`).
+    pub async fn prefetch_disk_extents(
+        self: &Arc<Self>,
+        extents: Vec<(ExtentId, u64, u64)>,
+        should_continue: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let reading = crate::evidence::Reading {
+            local: self.local.clone(),
+            arenas: self.arenas.clone(),
+            fetcher: self.fetcher.clone(),
+        };
+        crate::evidence::prefetch_extents(reading, extents, should_continue).await;
+    }
+
     /// cladefs: what its cell holds, the bytes (TASK-49) and the number of its extents (TASK-454),
     /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
     /// as [`OpenCell::info`], however many extents it holds.

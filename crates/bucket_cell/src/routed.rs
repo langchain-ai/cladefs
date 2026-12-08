@@ -665,6 +665,10 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         }
     }
 
+    fn rewrites_spaced(&self) -> bool {
+        self.home.rewrites_spaced()
+    }
+
     async fn delete(&self, key: &str) -> Result<(), Error> {
         match self.member(key).await? {
             Some(member) => member.delete(key).await,

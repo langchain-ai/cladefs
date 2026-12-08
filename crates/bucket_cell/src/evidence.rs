@@ -59,6 +59,15 @@ pub const MOST_UNITS: usize = 1 << 16;
 /// The bytes of extents a unit covers: an Fxfs extent is a MiB at most.
 pub const UNIT: u64 = 1 << 20;
 
+/// Sentinel segment number (`at`) under `<cell>/reads/<at>/<tenant>/` for a live cell's own boot
+/// read-evidence recordings (logical `BlockDevice` chunk offsets), distinct from any real version's
+/// segment number so GC retains the newest [`KEPT`] recordings while the cell is live and deletes
+/// them once the cell is deleted or shredded.
+pub const CELL_BOOT_AT: u64 = u64::MAX;
+
+/// Logical disk chunk granularity (64 KiB) for persistent cell boot read-evidence recordings.
+pub const DISK_CHUNK: u64 = 64 << 10;
+
 /// A unit of a version a fork read: a MiB of one of its extents, and when the fork first read it,
 /// in milliseconds after it opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TypeFingerprint)]
@@ -88,6 +97,12 @@ pub struct Of {
 
 #[cfg(any(feature = "full", feature = "wasm-client"))]
 impl Of {
+    /// Read-evidence scope for a live cell's own boot profile (e.g., FUSE `BlockDevice` cold mount
+    /// and startup working set), stored under `<cell>/reads/<CELL_BOOT_AT>/<tenant>/`.
+    pub const fn for_cell(cell: CellId) -> Self {
+        Self { origin: Origin { parent: cell, at: CELL_BOOT_AT, epoch: 0 }, tenant: cell.tenant }
+    }
+
     /// The prefix its recordings are under.
     pub fn prefix(&self) -> String {
         layout::evidence_of(self.origin.parent, self.origin.at, self.tenant)
@@ -452,5 +467,34 @@ mod tests {
         let too_many = vec![Unit { extent, mib: 0, first: 0 }; MOST_UNITS + 1];
         let bytes = encode(&key, &too_many, testing::encrypting(cell));
         assert!(matches!(decode(&key, &bytes, &ring.of(cell.id)), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn cell_boot_evidence_round_trips_and_gc_retains_while_live() {
+        let cell = test_cell(42);
+        let of = Of::for_cell(cell);
+        let bucket = Direct(SimBucket::new());
+        let units = vec![
+            Unit { extent: ExtentId { cell: 0, sequence: 0 }, mib: 0, first: 2 },
+            Unit { extent: ExtentId { cell: 0, sequence: 1024 }, mib: 0, first: 15 },
+        ];
+        let key = block_on(write(&bucket, of, &units, testing::encrypting(cell))).unwrap();
+        assert_eq!(
+            layout::kind(&key),
+            layout::Kind::Evidence { parent: cell, at: CELL_BOOT_AT, tenant: cell.tenant }
+        );
+        let ring = testing::ring([cell]);
+        let got = block_on(read(&bucket, of, &ring.of(cell.id))).unwrap();
+        assert_eq!(got, Read { recordings: vec![units], refused: 0 });
+        let meta = Meta { key: key.clone(), version: Default::default(), size: 64, modified: 0 };
+        let live_named = BTreeSet::from([CELL_BOOT_AT]);
+        assert!(doomed(cell, &[meta.clone()], Some(&live_named), &BTreeSet::new(), 0).is_empty());
+        assert_eq!(
+            doomed(cell, &[meta], Some(&BTreeSet::new()), &BTreeSet::new(), 0)
+                .into_iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>(),
+            vec![key.as_str()]
+        );
     }
 }

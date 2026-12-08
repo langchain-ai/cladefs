@@ -1594,6 +1594,57 @@ impl BlockDevice {
         Ok(count)
     }
 
+    /// Resolves logical byte ranges (`byte_ranges`, in boot order) to their current backing
+    /// `(ExtentId, byte_offset, byte_len)` runs without holding `self.inner` across I/O, loading
+    /// any missing radix-tree nodes along those paths in parallel per level and merging them back
+    /// into the tree cache if the epoch has not changed.
+    pub async fn resolve_extents_async(
+        &self,
+        byte_ranges: &[(u64, u64)],
+        should_continue: impl Fn() -> bool,
+    ) -> Result<Vec<(ExtentId, u64, u64)>, Error> {
+        if byte_ranges.is_empty() || !should_continue() {
+            return Ok(Vec::new());
+        }
+        let block_size = self.block_size();
+        let chunk_ranges: Vec<Range<u64>> = byte_ranges
+            .iter()
+            .filter_map(|&(offset, len)| {
+                if len == 0 {
+                    return None;
+                }
+                let end = offset.saturating_add(len);
+                let start_block = offset / block_size;
+                let end_block = end.saturating_add(block_size - 1) / block_size;
+                (start_block < end_block).then_some(start_block..end_block)
+            })
+            .collect();
+        if chunk_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let snapshot = {
+            let inner = self.lock_async().await?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            snapshot
+        };
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+            }
+        }
+        let _guard = ActiveRunsGuard(self);
+        let cap = crate::pages::MAX_CACHED_NODES / 2;
+        let (resolved, loaded) =
+            snapshot.resolve_ranges(&**self.device, &chunk_ranges, cap, should_continue).await?;
+        self.try_merge_loaded(loaded);
+        Ok(resolved)
+    }
+
     /// Coarse populated/hole summary of `offset..offset + len` (whole blocks), reading at most
     /// the radix tree's single top node (zero reads for an empty image; board 15224).
     ///
@@ -4410,5 +4461,55 @@ mod tests {
         let mut after = vec![0u8; BLOCK];
         blocks.read(0, &mut after).unwrap();
         assert_eq!(after, vec![(((DYING_KEPT + 1) % 200) + 1) as u8; BLOCK]);
+    }
+
+    /// Regression test: `resolve_extents_async` handles sparse multi-level trees containing
+    /// unallocated hole branches, out-of-range offsets, and post-overwrite CoW extents without
+    /// panicking (`Tree::at` panics on missing hole parent nodes).
+    #[test]
+    fn resolve_extents_async_handles_sparse_holes_and_cow_overwrites() {
+        // 4 GiB sparse disk (1<<20 blocks of 4 KiB) forces a height-3 radix tree with sparse holes.
+        let fake = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
+        let disk_size = (1u64 << 20) * BLOCK as u64;
+
+        let first_off = 0u64;
+        let hole_off = 512u64 << 20;
+        let far_off = 2u64 << 30;
+        blocks.write(first_off, &vec![0x11; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+        blocks.write(far_off, &vec![0x22; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+
+        // Reopen cold so no radix-tree nodes are cached in memory yet.
+        let cold =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        let resolved = block_on(cold.resolve_extents_async(
+            &[
+                (hole_off, (BLOCK * 4) as u64),
+                (first_off, (BLOCK * 4) as u64),
+                (far_off, (BLOCK * 4) as u64),
+                (disk_size + 4096, 4096),
+            ],
+            || true,
+        ))
+        .unwrap();
+        assert_eq!(resolved.len(), 2, "must resolve both written regions and skip holes cleanly");
+        assert_eq!(resolved[0].2, (BLOCK * 4) as u64);
+        assert_eq!(resolved[1].2, (BLOCK * 4) as u64);
+
+        // Overwrite `first_off` (CoW rotates its ExtentId) and verify logical offset resolves to
+        // the new extent.
+        blocks.write(first_off, &vec![0x33; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+        let cold2 =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        let resolved2 = block_on(cold2.resolve_extents_async(
+            &[(first_off, (BLOCK * 4) as u64), (hole_off, (BLOCK * 4) as u64)],
+            || true,
+        ))
+        .unwrap();
+        assert_eq!(resolved2.len(), 1);
+        assert_ne!(resolved2[0].0, resolved[0].0, "CoW overwrite must resolve to rotated extent");
     }
 }

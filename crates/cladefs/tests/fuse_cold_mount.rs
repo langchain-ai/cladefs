@@ -156,6 +156,18 @@ impl RunningDaemon {
         token: u64,
         fsync: FuseSync,
     ) -> (Self, Duration) {
+        Self::start_with(host_dir, bucket_url, s3_env, master_key, token, fsync, false)
+    }
+
+    fn start_with(
+        host_dir: &Path,
+        bucket_url: &str,
+        s3_env: &[(String, String)],
+        master_key: &str,
+        token: u64,
+        fsync: FuseSync,
+        defer_warm: bool,
+    ) -> (Self, Duration) {
         let disk_dir = host_dir.join("disk0");
         let fuse_mount = host_dir.join("fuse");
         std::fs::create_dir_all(&disk_dir).unwrap();
@@ -170,6 +182,7 @@ impl RunningDaemon {
         cfg.daemon.token = Some(token);
         cfg.bucket.url = Some(bucket_url.to_owned());
         cfg.bucket.upload_interval_secs = Some(1);
+        cfg.bucket.defer_warm = defer_warm;
         cfg.disk.part_cache = true;
         cfg.kms.allow_local = Some(true);
         cfg.fuse.mountpoint = Some(fuse_mount.clone());
@@ -257,7 +270,7 @@ impl RunningDaemon {
             loop {
                 match child.try_wait().unwrap() {
                     Some(status) => {
-                        if !status.success() {
+                        if !status.success() || std::env::var_os("CLADEFS_BENCH_DEBUG").is_some() {
                             let mut stderr = String::new();
                             if let Some(mut err_pipe) = child.stderr.take() {
                                 let _ = std::io::Read::read_to_string(&mut err_pipe, &mut stderr);
@@ -691,4 +704,199 @@ fn cold_xfs_mount_repro_current_storage() {
     println!();
     cold.print_details();
     warm.print_details();
+}
+
+/// Measures `bucket.defer_warm = true` + persistent disk boot read-evidence across two cold wakes
+/// on an aged 32 GiB XFS volume with 16 incompressible 128 KiB profile files spread across
+/// distinct segments (simulating Chrome's cold profile reads).
+#[test]
+#[ignore = "root's: mounts FUSE and XFS on a loop device under 100 ms S3 RTT"]
+fn cold_xfs_mount_defer_warm_and_boot_evidence() {
+    check_prerequisites();
+
+    let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let server = runtime.block_on(async { S3Server::start(None) });
+    let proxy = FaultProxy::start(server.address()).unwrap();
+    let bucket_url = format!("s3://{BUCKET}/bench");
+    let master_key = master_key_hex();
+
+    let mut s3_env: Vec<(String, String)> =
+        server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
+    s3_env.retain(|(k, _)| k != "AWS_ENDPOINT");
+    s3_env.push(("AWS_ENDPOINT".to_owned(), proxy.endpoint()));
+
+    {
+        let mut fmt = Command::new(resolve_bin(env!("CARGO_BIN_EXE_cladefsctl")));
+        for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
+            fmt.env_remove(name);
+        }
+        fmt.args(["format-bucket", &bucket_url])
+            .env("CLADEFS_MASTER_KEY", &master_key)
+            .env_remove("CLADEFS_KMS");
+        for (k, v) in &s3_env {
+            fmt.env(k, v);
+        }
+        let out = fmt.output().expect("running cladefsctl format-bucket");
+        assert!(
+            out.status.success(),
+            "format-bucket failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let workdir = tempfile::tempdir().unwrap();
+
+    // Build an aged profile volume with 16 incompressible 1.125 MiB files in separate segments
+    // (each > 1 MiB `extent_frame::PART` so general single-part small-segment warming skips them,
+    // mirroring real aged Chrome SQLite/Cache/V8 profile files) followed by 8 newer overwrite
+    // commits.
+    let setup_dir = workdir.path().join("setup");
+    let (setup_daemon, _) =
+        RunningDaemon::start(&setup_dir, &bucket_url, &s3_env, &master_key, 1, FuseSync::Uploaded);
+    let cap_str = VOLUME_CAPACITY.to_string();
+    let cell = setup_daemon.cladefsctl(&["create", "--kind", "disk", &cap_str]).trim().to_owned();
+    let setup_volume = setup_daemon.volume_path(&cell);
+    run_cmd("mkfs.xfs", &["-q", setup_volume.to_str().unwrap()]);
+
+    let setup_xfs = workdir.path().join("setup_xfs");
+    let setup_mnt = MountGuard::mount_xfs(&setup_volume, &setup_xfs);
+    let mut profile_files: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..16u64 {
+        let mut data = Vec::with_capacity(1152 << 10);
+        let mut s = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        while data.len() < (1152 << 10) {
+            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            data.extend_from_slice(&z.to_le_bytes());
+        }
+        let rel = format!("profile_{i:02}.bin");
+        std::fs::write(setup_xfs.join(&rel), &data).unwrap();
+        run_cmd("sync", &["-f", setup_xfs.to_str().unwrap()]);
+        profile_files.push((rel, data));
+    }
+    for j in 0..8u64 {
+        let p = setup_xfs.join(format!("recent_{j:02}.dat"));
+        std::fs::write(&p, vec![(j as u8).wrapping_add(1); 16 << 10]).unwrap();
+        run_cmd("sync", &["-f", setup_xfs.to_str().unwrap()]);
+    }
+    setup_mnt.unmount();
+    setup_daemon.stop_gracefully();
+
+    proxy.set_latency(Duration::from_millis(rtt_ms));
+
+    let run_wake = |dir_name: &str, label: &str, token: u64, defer_warm: bool| {
+        let host_dir = workdir.path().join(dir_name);
+        let s0 = S3Snapshot::capture(&server, &proxy);
+        let (daemon, daemon_dur) = RunningDaemon::start_with(
+            &host_dir,
+            &bucket_url,
+            &s3_env,
+            &master_key,
+            token,
+            FuseSync::Uploaded,
+            defer_warm,
+        );
+        let s1 = S3Snapshot::capture(&server, &proxy);
+        let take_t0 = Instant::now();
+        let token_str = token.to_string();
+        daemon.cladefsctl(&["take", "--kind", "disk", &cap_str, &cell, &token_str]);
+        let take_dur = take_t0.elapsed();
+        let s2 = S3Snapshot::capture(&server, &proxy);
+
+        let vol = daemon.volume_path(&cell);
+        let open_t0 = Instant::now();
+        assert_eq!(std::fs::metadata(&vol).unwrap().len(), VOLUME_CAPACITY);
+        let fd = File::open(&vol).unwrap();
+        let open_dur = open_t0.elapsed();
+        let s3 = S3Snapshot::capture(&server, &proxy);
+
+        let xfs_dir = workdir.path().join(format!("{dir_name}_xfs"));
+        let mount_t0 = Instant::now();
+        let mnt = MountGuard::mount_xfs(&vol, &xfs_dir);
+        let mount_dur = mount_t0.elapsed();
+        let s4 = S3Snapshot::capture(&server, &proxy);
+
+        // Simulate Chrome synchronously reading its 16 older profile files one by one.
+        let read_t0 = Instant::now();
+        for (rel, expected) in &profile_files {
+            let got = std::fs::read(xfs_dir.join(rel)).unwrap();
+            assert_eq!(&got, expected, "{label}: mismatch reading {rel}");
+        }
+        let read_dur = read_t0.elapsed();
+        let s5 = S3Snapshot::capture(&server, &proxy);
+
+        mnt.unmount();
+        drop(fd);
+        // Allow detached boot-evidence recording PUT to land under simulated RTT.
+        std::thread::sleep(Duration::from_millis(rtt_ms * 4 + 250));
+        daemon.stop_gracefully();
+
+        let d_daemon = s1.delta_since(&s0);
+        let d_take = s2.delta_since(&s1);
+        let d_open = s3.delta_since(&s2);
+        let d_mount = s4.delta_since(&s3);
+        let d_read = s5.delta_since(&s4);
+        let d_total = s5.delta_since(&s0);
+        println!(
+            "| {:<28} | {:>5}ms ({:>2}) | {:>5}ms ({:>2}) | {:>4}ms ({:>2}) | {:>5}ms ({:>2}) | {:>5}ms ({:>2}) | {:>5}ms ({:>3}) |",
+            label,
+            daemon_dur.as_millis(),
+            d_daemon.total,
+            take_dur.as_millis(),
+            d_take.total,
+            open_dur.as_millis(),
+            d_open.total,
+            mount_dur.as_millis(),
+            d_mount.total,
+            read_dur.as_millis(),
+            d_read.total,
+            (daemon_dur + take_dur + open_dur + mount_dur + read_dur).as_millis(),
+            d_total.total,
+        );
+        println!(
+            "  details [{label}]: daemon=({}) take=({}) mount=({}) profile=({})",
+            d_daemon.summary(),
+            d_take.summary(),
+            d_mount.summary(),
+            d_read.summary(),
+        );
+        (daemon_dur, take_dur, mount_dur, read_dur)
+    };
+
+    println!("\n=== Defer-Warm + Persistent Boot Read-Evidence Benchmark (RTT = {rtt_ms} ms) ===");
+    println!(
+        "| {:<28} | {:>12} | {:>12} | {:>11} | {:>12} | {:>12} | {:>13} |",
+        "wake", "daemon (S3)", "take (S3)", "open (S3)", "mount (S3)", "profile (S3)", "total (S3)"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|");
+    let (d1, t1, _, r1) = run_wake("wake1", "wake1 (defer, no evidence)", 2, true);
+    let evidence_objs = runtime.block_on(async {
+        let bucket = server.bucket("bench/");
+        bucket.list("").await.unwrap().into_iter().filter(|o| o.key.contains("/reads/")).count()
+    });
+    assert!(evidence_objs > 0, "wake1 must persist at least one disk boot evidence recording");
+    let (d2, t2, _, r2) = run_wake("wake2", "wake2 (defer, with evidence)", 3, true);
+    let (d3, t3, _, _) = run_wake("wake3", "wake3 (sync, with evidence)", 4, false);
+    println!(
+        "\ndefer_warm daemon+take: {}ms+{}ms={}ms (defer) vs {}ms+{}ms={}ms (sync); evidence objs after wake1: {evidence_objs}; aged profile read: {} ms -> {} ms",
+        d2.as_millis(),
+        t2.as_millis(),
+        (d2 + t2).as_millis(),
+        d3.as_millis(),
+        t3.as_millis(),
+        (d3 + t3).as_millis(),
+        r1.as_millis(),
+        r2.as_millis()
+    );
+    assert!(
+        r2 < r1 / 2,
+        "expected boot read-evidence prefetch to cut aged profile reads by >2x ({} ms -> {} ms)",
+        r1.as_millis(),
+        r2.as_millis()
+    );
+    let _ = (d1, t1);
 }

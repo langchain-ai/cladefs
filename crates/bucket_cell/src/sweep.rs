@@ -734,6 +734,10 @@ impl<B: Bucket> Bucket for Counted<B> {
         self.bucket.rewritable(key)
     }
 
+    fn rewrites_spaced(&self) -> bool {
+        self.bucket.rewrites_spaced()
+    }
+
     fn now(&self) -> u64 {
         self.bucket.now()
     }

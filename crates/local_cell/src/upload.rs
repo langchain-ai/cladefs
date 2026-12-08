@@ -840,27 +840,27 @@ pub async fn open_first_cancellable<D: Dir>(
     assert!(shared.stop_token.set(Arc::downgrade(&running)).is_ok(), "an uploader starts once");
     let task = async move {
         let ran = std::panic::AssertUnwindSafe(async {
-            let mut cancel = Cancel::new(cancel);
-            // Its conditional writes checked before any is relied on (doc-7, The head).
-            match cancel.run(async { uploads.probed(holder).await.map_err(Failure::msg) }).await {
-                Ok(()) => {
-                    // Boxed (board 16379): the uploader's run is the largest future of a cell's
-                    // opening; held inline, this task, made on the opener's stack before it is
-                    // spawned, overflowed the 2 MiB stacks of cladefsd's runtime threads.
-                    let running = uploader.run_cancellable(
-                        recovering,
-                        cell_options,
-                        uploads,
-                        holder,
-                        started,
-                        first,
-                        cancel,
-                    );
-                    Box::pin(running).await
-                }
-                // Its opener gone or not, it says why it stopped to whoever listens.
-                Err(err) => drop(started.send(Err(err))),
-            }
+            let cancel = Cancel::new(cancel);
+            // Its conditional writes checked before any is relied on (doc-7, The head). Passed
+            // into `start` so taking an existing cell overlaps probing with its read-only head and
+            // checkpoint recovery while still completing before any conditional write.
+            let probe_bucket = uploads.clone();
+            let probe: BoxFuture<'static, Result<(), Failure>> =
+                Box::pin(async move { probe_bucket.probed(holder).await.map_err(Failure::msg) });
+            // Boxed (board 16379): the uploader's run is the largest future of a cell's opening;
+            // held inline, this task, made on the opener's stack before it is spawned, overflowed
+            // the 2 MiB stacks of cladefsd's runtime threads.
+            let running = uploader.run_cancellable(
+                recovering,
+                cell_options,
+                uploads,
+                holder,
+                started,
+                first,
+                cancel,
+                Some(probe),
+            );
+            Box::pin(running).await
         })
         .catch_unwind()
         .await;
@@ -3497,10 +3497,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         initial_head: Option<head::Read>,
     ) {
         let first = First::Read(initial_head);
-        self.run_cancellable(recovering, options, bucket, holder, started, first, Cancel::none())
-            .await;
+        self.run_cancellable(
+            recovering,
+            options,
+            bucket,
+            holder,
+            started,
+            first,
+            Cancel::none(),
+            None,
+        )
+        .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_cancellable(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -3510,10 +3520,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
         first: First,
         cancel: Cancel,
+        probe: Option<BoxFuture<'static, Result<(), Failure>>>,
     ) {
         // Boxed, as each opening's large futures are (board 16216): a head of 39 naming a stream's
         // key, held across its awaits, overflowed the stack of what spawns it.
-        let upload = self.upload(recovering, options, bucket, holder, started, first, cancel);
+        let upload =
+            self.upload(recovering, options, bucket, holder, started, first, cancel, probe);
         Box::pin(upload).await;
         self.wind_up().await;
     }
@@ -3624,6 +3636,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// Runs the uploader, as [`Shared::run`] does, but for waiting for its keeper.
+    #[allow(clippy::too_many_arguments)]
     async fn upload(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -3633,12 +3646,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
         first: First,
         cancel: Cancel,
+        probe: Option<BoxFuture<'static, Result<(), Failure>>>,
     ) {
         let interval = self.options.interval;
         self.holders.lock().unwrap().0 = holder;
         // Set once: the first start's holder is the initial one; a later start's is not.
         let _ = self.initial_holder.set(holder);
-        let start = self.start(recovering, options, &bucket, holder, first, cancel);
+        let start = self.start(recovering, options, &bucket, holder, first, cancel, probe);
         let started_as = match Box::pin(start).await {
             Ok(started_as) => {
                 // cladefs: urged by its disk as it comes under pressure (doc-22, TASK-539.9).
@@ -4461,6 +4475,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// recovery finds it before the head is taken, so that a cell plainly stale fences no writer;
     /// then, the head taken, the writer recovers it on from there (TASK-92.6) and the cell opens
     /// as the writer found its end, which another writer may have moved on meanwhile.
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -4469,6 +4484,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         holder: u64,
         first: First,
         mut cancel: Cancel,
+        mut probe: Option<BoxFuture<'static, Result<(), Failure>>>,
     ) -> Result<Started<B>, Failure> {
         let cell = recovering.cell();
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
@@ -4477,17 +4493,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let initial_head = match first {
             First::Read(initial_head) => initial_head,
             First::Root { owner } => {
+                if let Some(p) = probe.take() {
+                    cancel.run(p).await?;
+                }
                 // Boxed, as each opening's large futures are (board 16216): what holds them inline
                 // is copied onto the stack of what spawns or polls it.
                 let root = self.start_root(recovering, options, bucket, (holder, owner));
                 return Box::pin(root).await;
             }
             First::Fork(fork) => {
+                if let Some(p) = probe.take() {
+                    cancel.run(p).await?;
+                }
                 let fork = self.start_fork(recovering, options, bucket, (holder, *fork));
                 return Box::pin(fork).await;
             }
         };
         if let Some(id) = recovering.version() {
+            if let Some(p) = probe.take() {
+                cancel.run(p).await?;
+            }
             // cladefs: whether the cell holds the version, decided by a trusted read (doc-33,
             // "Trusting a state"; board 16480), as a fork of it decides: no take mid-way, its record
             // read again. A head read untrusted joins the record with its newest state, which
@@ -4544,98 +4569,115 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                 }
             } else {
+                if let Some(p) = probe.take() {
+                    cancel.run(p).await?;
+                }
                 let adopted = self.start_adopted(recovering, options, bucket, (host, unborn));
                 return Box::pin(adopted).await;
             }
         }
-        let read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
-        // A cell with no head is none: its maker makes it before its cell first opens.
-        let Some(found) = read.head()? else {
-            return Err(bucket_cell::Error::NoCell.into());
-        };
-        // cladefs: refuse deleted, forking, shredded, promoting, stale (`head.token > placement`),
-        // legacy-replicated, legacy-Fast-WAL, or wrong-kind cells immediately after the head read,
-        // before unwrapping keys or downloading checkpoints/segments from object storage (board
-        // 14867).
-        head::check_takeable_for(
-            cell,
-            &found,
-            placement,
-            recovering.kind(),
-            false,
-            self.options.wal.as_ref().map(|w| w.id()),
-            self.options.force_drop_wal,
-        )?;
-        if let Some(required_wal) = self.options.require_wal
-            && found.wal != Some(required_wal)
-        {
-            return Err(bucket_cell::Error::Fenced.into());
-        }
-        // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
-        // configured POSIX WAL (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL
-        // host never fences a live writer or force-drops a marker before failing (review 899
-        // #5291, #5292).
-        let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
-            || found.level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal_cell && self.options.wal.is_none() {
-            return Err(Failure::WalUnavailable);
-        }
-        if is_wal_cell {
-            let storage = bucket.storage_for(cell).await?;
-            if storage < bucket_cell::layout::STORAGE_WAL {
-                return Err(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_WAL,
-                    gated: storage,
-                }
-                .into());
+        // Run conditional-write probing concurrently with read-only head validation and
+        // checkpoint/segment recovery so `defer_warm` daemons hide the probe RTTs completely
+        // behind `take`'s read path while still guaranteeing `probed` completes before any
+        // conditional write (`head::take`).
+        let read_and_recover = async {
+            let read = first_read(&**bucket, cell, initial_head).await?;
+            // A cell with no head is none: its maker makes it before its cell first opens.
+            let Some(found) = read.head()? else {
+                return Err(Failure::from(bucket_cell::Error::NoCell));
+            };
+            // cladefs: refuse deleted, forking, shredded, promoting, stale (`head.token > placement`),
+            // legacy-replicated, legacy-Fast-WAL, or wrong-kind cells immediately after the head read,
+            // before unwrapping keys or downloading checkpoints/segments from object storage (board
+            // 14867).
+            head::check_takeable_for(
+                cell,
+                &found,
+                placement,
+                recovering.kind(),
+                false,
+                self.options.wal.as_ref().map(|w| w.id()),
+                self.options.force_drop_wal,
+            )?;
+            if let Some(required_wal) = self.options.require_wal
+                && found.wal != Some(required_wal)
+            {
+                return Err(Failure::from(bucket_cell::Error::Fenced));
             }
-        }
-        // cladefs: recovered before the taking under its keys, as the taking will hold them,
-        // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
-        // cell's, which its taking gives them, recovered once it is taken.
-        let (before, _pre_ring) = match found.deks.is_empty() {
-            false => {
-                let keys = CellKeys::to_take(cell, &found, kms.clone(), holder);
-                let ring = cancel.run(keys::ring(&**bucket, &keys, cell, &found, true)).await?;
-                // Of a record of 39, walked past its newest state's end only for a log here to
-                // check against what the take will freeze; else its freeze walks once (doc-33, Take
-                // step 2), and the writer recovers on from the state's end.
-                let (origin, named) = (found.origin(), Some(found.clone()));
-                let recovered = match recovering.has_wal() {
-                    true => {
-                        let recovery = bucket_cell::recovery::recover_under_from(
-                            &**bucket, cell, origin, named, &ring,
-                        );
-                        cancel.run(recovery).await?
-                    }
-                    false => {
-                        let recovery = bucket_cell::recovery::recover_under_named(
-                            &**bucket, cell, origin, named, &ring,
-                        );
-                        cancel.run(recovery).await?
-                    }
-                };
-                // Where the writer's chain would go: the log's restamping, not looked at here.
-                // cladefs: refused here only on a head this host may act on (doc-33, Trusting a
-                // state): no take mid-way, its record read again after the walk unchanged. A take
-                // mid-way freezes its epoch before segments of it that land late, which the walk
-                // finds though they stay nothing ("Late writes stay nothing"), and so may a take
-                // landing during the walk: the cell's history may follow the log yet, which
-                // refusing here would have dropped (board 16567). Else left to the opening's own
-                // check, on its taking once counted ([`Recovering::open`]).
-                let chain = Chain::new(cell, 0, recovered.end(), 0);
-                let head = recovered.head.clone().unwrap_or_default();
-                if !recovering.follows(&TakenCell::of(head, &recovered.state, chain))
-                    && found.trusted()
-                    && cancel.run(unchanged_since(&**bucket, cell, &read)).await?
-                {
-                    return Err(bucket_cell::Error::Diverged.into());
-                }
-                (Some(recovered), Some(ring))
+            // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
+            // configured POSIX WAL (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL
+            // host never fences a live writer or force-drops a marker before failing (review 899
+            // #5291, #5292).
+            let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
+                || found.level == Some(bucket_cell::layout::Fsync::Wal);
+            if is_wal_cell && self.options.wal.is_none() {
+                return Err(Failure::WalUnavailable);
             }
-            true => (None, None),
+            if is_wal_cell {
+                let storage = bucket.storage_for(cell).await?;
+                if storage < bucket_cell::layout::STORAGE_WAL {
+                    return Err(Failure::from(bucket_cell::Error::FormatGated {
+                        family: "storage",
+                        needed: bucket_cell::layout::STORAGE_WAL,
+                        gated: storage,
+                    }));
+                }
+            }
+            // cladefs: recovered before the taking under its keys, as the taking will hold them,
+            // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
+            // cell's, which its taking gives them, recovered once it is taken.
+            let (before, _pre_ring) = match found.deks.is_empty() {
+                false => {
+                    let keys = CellKeys::to_take(cell, &found, kms.clone(), holder);
+                    let ring = keys::ring(&**bucket, &keys, cell, &found, true).await?;
+                    // Of a record of 39, walked past its newest state's end only for a log here to
+                    // check against what the take will freeze; else its freeze walks once (doc-33, Take
+                    // step 2), and the writer recovers on from the state's end.
+                    let (origin, named) = (found.origin(), Some(found.clone()));
+                    let recovered = match recovering.has_wal() {
+                        true => {
+                            bucket_cell::recovery::recover_under_from(
+                                &**bucket, cell, origin, named, &ring,
+                            )
+                            .await?
+                        }
+                        false => {
+                            bucket_cell::recovery::recover_under_named(
+                                &**bucket, cell, origin, named, &ring,
+                            )
+                            .await?
+                        }
+                    };
+                    // Where the writer's chain would go: the log's restamping, not looked at here.
+                    // cladefs: refused here only on a head this host may act on (doc-33, Trusting a
+                    // state): no take mid-way, its record read again after the walk unchanged. A take
+                    // mid-way freezes its epoch before segments of it that land late, which the walk
+                    // finds though they stay nothing ("Late writes stay nothing"), and so may a take
+                    // landing during the walk: the cell's history may follow the log yet, which
+                    // refusing here would have dropped (board 16567). Else left to the opening's own
+                    // check, on its taking once counted ([`Recovering::open`]).
+                    let chain = Chain::new(cell, 0, recovered.end(), 0);
+                    let head = recovered.head.clone().unwrap_or_default();
+                    if !recovering.follows(&TakenCell::of(head, &recovered.state, chain))
+                        && found.trusted()
+                        && unchanged_since(&**bucket, cell, &read).await?
+                    {
+                        return Err(Failure::from(bucket_cell::Error::Diverged));
+                    }
+                    (Some(recovered), Some(ring))
+                }
+                true => (None, None),
+            };
+            Ok((read, before, _pre_ring))
         };
+        let probe_fut = async {
+            if let Some(p) = probe.take() {
+                p.await?;
+            }
+            Ok::<(), Failure>(())
+        };
+        let ((read, before, _pre_ring), ()) =
+            cancel.run(futures::future::try_join(read_and_recover, probe_fut)).await?;
         // cladefs: its head taken by this placement, in one conditional write that gives the cell
         // what it lacks (TASK-515): a new cell's KEK from the host's pool, wrapped by its tenant's
         // ahead (every cell is encrypted, TASK-411.28), its DEK, and the kind of the cell, unless

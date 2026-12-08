@@ -377,6 +377,14 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         std::future::ready(())
     }
 
+    /// Whether consecutive writes to the same key must be spaced apart (e.g. GCS's 1 write/s
+    /// per-object rate limit). Used by [`crate::object_bucket::probe`] to avoid queuing a third
+    /// serialized same-key PUT behind transient negative-check failures on GCS while keeping
+    /// 2-RTT parallel probing on unpaced backends (S3, R2, Azure, local, memory).
+    fn rewrites_spaced(&self) -> bool {
+        false
+    }
+
     /// The backend's clock, which [`Meta::modified`] is in, in milliseconds since the Unix epoch,
     /// never the host's own (board 8467): its time now, at least, and never ahead of it, so that a
     /// window measured from an object's date by it closes late, never early, and a lease taken by
