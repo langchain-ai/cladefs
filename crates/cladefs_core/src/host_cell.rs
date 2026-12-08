@@ -1944,7 +1944,7 @@ pub async fn fork_ephemeral_on(
         epoch: 0,
         migrating: None,
     };
-    let made = match host_fs::blocking_async(|| host.note(&entry)).await {
+    let made = match host.note(&entry).await {
         Err(err) => Err(err),
         Ok(()) => match uploader.forked_ephemeral(child, inheriting, host.incarnation()).await {
             Err(err) => Err(fork_failure(cell, err)),
@@ -2110,47 +2110,73 @@ pub async fn open_ephemeral_on(
     Failure,
 > {
     closed_on(host, path).await?;
-    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+    // cladefs (board 15089, review 318 #1838, review 319 #1846-#1849, review 323 #1896):
+    // before claiming or settling the directory, verify ephemeral ownership. Forked ephemeral
+    // cells (`local-checkpoint` naming a parent origin) require an active `ephemeral_host`
+    // journal with a non-migrating entry for `cell` so neither an unaccepted `Receiving` cell
+    // nor a host started without `CLADEFSD_EPHEMERAL` (or with a fresh journal) can open a
+    // cell owned by another host; standalone ephemeral cells (`parent().is_none()`) remain
+    // openable without a journal. Only inspect `local-checkpoint` (through `HostDir`'s
+    // direct-I/O path) when the journal has no entry for `cell`, avoiding extra checkpoint
+    // reads on the normal owned-cell path. Fail closed on description, checkpoint, or journal
+    // I/O errors (board 14722).
+    let peeked_cell = host_fs::blocking_async(|| -> Result<Option<CellId>, Failure> {
         let dir = host_dir_on(host, path)?;
-        // cladefs (board 15089, review 318 #1838, review 319 #1846-#1849, review 323 #1896):
-        // before claiming or settling the directory, verify ephemeral ownership. Forked ephemeral
-        // cells (`local-checkpoint` naming a parent origin) require an active `ephemeral_host`
-        // journal with a non-migrating entry for `cell` so neither an unaccepted `Receiving` cell
-        // nor a host started without `CLADEFSD_EPHEMERAL` (or with a fresh journal) can open a
-        // cell owned by another host; standalone ephemeral cells (`parent().is_none()`) remain
-        // openable without a journal. Only inspect `local-checkpoint` (through `HostDir`'s
-        // direct-I/O path) when the journal has no entry for `cell`, avoiding extra checkpoint
-        // reads on the normal owned-cell path. Fail closed on description, checkpoint, or journal
-        // I/O errors (board 14722).
         match LocalCell::peek_bucket(&dir) {
-            Ok((cell, _)) => match crate::ephemeral_host::host_on(host) {
-                Ok(eph) => match eph.entry(cell)? {
-                    Some(entry) if same_dir(&entry.path, path).map_err(anyhow::Error::from)? => {
-                        if entry.migrating.is_some() {
-                            return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
-                        }
-                    }
-                    Some(_) => {
-                        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
-                    }
-                    None if is_forked_ephemeral(&dir)? => {
-                        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
-                    }
-                    None => {}
-                },
-                Err(_) if is_forked_ephemeral(&dir)? => {
-                    return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
-                }
-                Err(_) => {}
-            },
+            Ok((cell, _)) => Ok(Some(cell)),
             Err(err)
                 if err.chain().any(|cause| {
                     cause
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                }) => {}
-            Err(err) => return Err(err.into()),
+                }) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
         }
+    })
+    .await?;
+    if let Some(cell) = peeked_cell {
+        match crate::ephemeral_host::host_on(host) {
+            Ok(eph) => match eph.entry(cell).await? {
+                Some(entry)
+                    if host_fs::blocking_async(|| same_dir(&entry.path, path))
+                        .await
+                        .map_err(anyhow::Error::from)? =>
+                {
+                    if entry.migrating.is_some() {
+                        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                    }
+                }
+                Some(_) => {
+                    return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                }
+                None => {
+                    if host_fs::blocking_async(|| -> Result<bool, Failure> {
+                        let dir = host_dir_on(host, path)?;
+                        Ok(is_forked_ephemeral(&dir)?)
+                    })
+                    .await?
+                    {
+                        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                    }
+                }
+            },
+            Err(_) => {
+                if host_fs::blocking_async(|| -> Result<bool, Failure> {
+                    let dir = host_dir_on(host, path)?;
+                    Ok(is_forked_ephemeral(&dir)?)
+                })
+                .await?
+                {
+                    return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                }
+            }
+        }
+    }
+    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+        let dir = host_dir_on(host, path)?;
         Ok(LocalCell::recover(dir)?)
     })
     .await?;
@@ -2312,10 +2338,10 @@ async fn retire_deleted_ephemeral(
     eph: &crate::ephemeral_host::Host,
     existing: &crate::ephemeral_host::Entry,
 ) -> anyhow::Result<()> {
-    host_fs::blocking_async(|| host_fs::sync_dir(dir)).await?;
+    host_fs::aio::sync_dir(dir).await?;
     eph.retire_reference(existing).await?;
     host_fs::blocking_async(|| local_cell::remove_local_checkpoint_host(dir)).await?;
-    host_fs::blocking_async(|| eph.forget(existing.child)).await?;
+    eph.forget(existing.child).await?;
     Ok(())
 }
 
@@ -2406,9 +2432,8 @@ pub async fn delete_on_target(
             //      or bucket for a forked cell.
             let (journal_err, owned_entry) = match crate::ephemeral_host::host_on(host_ctx) {
                 Ok(eph) => {
-                    let existing = host_fs::blocking_async(|| eph.entry(cell))
-                        .await
-                        .map_err(|err| Failure::msg(format!("{err:#}")))?;
+                    let existing =
+                        eph.entry(cell).await.map_err(|err| Failure::msg(format!("{err:#}")))?;
                     match existing {
                         Some(existing)
                             if host_fs::blocking_async(|| same_dir(&existing.path, dir))
@@ -2572,7 +2597,7 @@ pub async fn delete_on_target(
         let mut retired_from_journal = false;
         if let Ok(eph) = crate::ephemeral_host::host_on(host_ctx) {
             owned_incarnation = Some(eph.incarnation());
-            let existing = host_fs::blocking_async(|| eph.entry(cell)).await.map_err(Error::new)?;
+            let existing = eph.entry(cell).await.map_err(Error::new)?;
             if let Some(existing) = existing
                 && host_fs::blocking_async(|| same_dir(&existing.path, path))
                     .await

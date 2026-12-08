@@ -68,12 +68,47 @@ fn torn(on: &mut [u8], written: &[u8], draw: &mut dyn FnMut(u64) -> u64) {
     }
 }
 
-/// `on`, the disk's bytes a crash cut `written` short over, as garbage: those `written` changes,
-/// at random; those it writes as they were, as they were.
+/// `on`, the disk's bytes of a sector a crash cut `written` short over, as garbage: those `written`
+/// changes, at random; those it writes as they were, as they were. Always consumes one `draw(256)`
+/// per byte so the crash PRNG stream never depends on file contents (e.g. encrypted sectors with
+/// random nonces under `MADSIM_TEST_CHECK_DETERMINISM=1`).
 pub fn garbled(on: &mut [u8], written: &[u8], draw: &mut dyn FnMut(u64) -> u64) {
     for (byte, &new) in on.iter_mut().zip(written) {
+        let noise = draw(256) as u8;
         if *byte != new {
-            *byte = draw(256) as u8;
+            *byte = noise;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for `MADSIM_TEST_CHECK_DETERMINISM=1`: `crash::write` must draw the exact same
+    /// number of PRNG values (and therefore decide identical sector fates and resulting lengths)
+    /// regardless of whether random ciphertext happens to match existing bytes on disk.
+    #[test]
+    fn write_draw_count_and_length_ignore_payload_contents() {
+        for seed in 0u64..64 {
+            let run = |payload: &[u8]| {
+                let mut state = seed.wrapping_add(1);
+                let mut draws = 0u64;
+                let mut draw = |n: u64| {
+                    draws += 1;
+                    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (z ^ (z >> 31)) % n
+                };
+                let mut data = vec![0u8; SECTOR];
+                write(&mut data, 0, payload, true, &mut draw);
+                (data.len(), draws)
+            };
+            let zeros = vec![0u8; 4 * SECTOR];
+            let ones = vec![0xA5u8; 4 * SECTOR];
+            assert_eq!(run(&zeros), run(&ones), "seed {seed}");
         }
     }
 }

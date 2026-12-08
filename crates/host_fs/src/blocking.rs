@@ -27,6 +27,10 @@ thread_local! {
     // `futures::executor::block_on`) so Fxfs background tasks spawn on a live runtime, where
     // `tokio::task::block_in_place` would panic (board 11691).
     static WITHOUT_BLOCK_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Per thread, outside the simulation: avoids redundant `Handle::try_current()` and
+    // `tokio::task::block_in_place` transitions when `blocking`/`aio` calls are nested inside an
+    // outer blocking scope.
+    static IN_BLOCKING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Runs `work` with `tokio::task::block_in_place` disabled in [`blocking`] and [`blocking_async`]
@@ -57,15 +61,28 @@ pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
     #[cfg(madsim)]
     return may_block(work);
     #[cfg(not(madsim))]
-    if WITHOUT_BLOCK_IN_PLACE.with(|depth| depth.get() == 0)
-        && matches!(
-            tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()),
-            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
-        )
     {
-        tokio::task::block_in_place(|| may_block(work))
-    } else {
-        may_block(work)
+        if IN_BLOCKING.with(|depth| depth.get() > 0) {
+            return may_block(work);
+        }
+        struct BlockingGuard;
+        impl Drop for BlockingGuard {
+            fn drop(&mut self) {
+                IN_BLOCKING.with(|depth| depth.set(depth.get() - 1));
+            }
+        }
+        IN_BLOCKING.with(|depth| depth.set(depth.get() + 1));
+        let _guard = BlockingGuard;
+        if WITHOUT_BLOCK_IN_PLACE.with(|depth| depth.get() == 0)
+            && matches!(
+                tokio::runtime::Handle::try_current().map(|runtime| runtime.runtime_flavor()),
+                Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+            )
+        {
+            tokio::task::block_in_place(|| may_block(work))
+        } else {
+            may_block(work)
+        }
     }
 }
 

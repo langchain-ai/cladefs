@@ -2750,8 +2750,7 @@ fn ephemeral_close_and_delete_evict_owned_extents_keeping_base_warm() {
         let dir = tempfile::tempdir().unwrap();
         let eph_host_dir = dir.path().join("eph-host");
         host_fs::may_block(|| host_fs::create_dir(&eph_host_dir)).unwrap();
-        let _eph_host =
-            host_fs::may_block(|| crate::ephemeral_host::open_on(&host, &eph_host_dir)).unwrap();
+        let _eph_host = crate::ephemeral_host::open_on(&host, &eph_host_dir).await.unwrap();
 
         let bucket = Arc::new(
             ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "ephemeral-evict")

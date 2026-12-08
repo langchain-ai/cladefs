@@ -162,9 +162,7 @@ pub(super) async fn boot_embedded(
     crate::disk::start_on(daemon, disk_cfg).map_err(anyhow::Error::msg)?;
 
     if let Some(dir) = &config.disk.ephemeral_journal {
-        let ephemeral =
-            host_fs::blocking_async(|| cladefs_core::ephemeral_host::open_on(&daemon.host, dir))
-                .await?;
+        let ephemeral = cladefs_core::ephemeral_host::open_on(&daemon.host, dir).await?;
         let let_go = crate::migration::let_go_handed_over_on(daemon, &ephemeral).await?;
         log::info!("cladefsd: let go of {let_go} ephemeral cells handed over");
         let retired = ephemeral.retire_stale().await?;

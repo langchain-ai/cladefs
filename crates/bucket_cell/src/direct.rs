@@ -612,4 +612,29 @@ mod tests {
         writer_thread.join().unwrap();
         assert_eq!(reader.metadata().unwrap().len(), FILE_LEN as u64);
     }
+
+    /// Whole-block writes from a misaligned buffer pointer must bounce cleanly through a
+    /// block-aligned buffer without returning `EINVAL` on real `O_DIRECT` filesystems and leave
+    /// the exact bytes on disk.
+    #[test]
+    fn whole_block_write_ignores_pointer_alignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = opened(dir.path());
+        let mut tail = Tail::default();
+
+        let mut aligned_buf = Buffer::new(2 * DIRECT_BLOCK as usize);
+        aligned_buf.bytes_mut().fill(0x5A);
+        let unaligned_slice = &aligned_buf.bytes()[1..1 + DIRECT_BLOCK as usize];
+        assert!(
+            !(unaligned_slice.as_ptr() as usize).is_multiple_of(DIRECT_BLOCK as usize),
+            "slice must be misaligned to exercise bounce path"
+        );
+
+        write_at(&file, &mut tail, &aligned_buf.bytes()[..DIRECT_BLOCK as usize], 0).unwrap();
+        write_at(&file, &mut tail, unaligned_slice, DIRECT_BLOCK).unwrap();
+
+        let mut got = vec![0u8; 2 * DIRECT_BLOCK as usize];
+        read_at(&file, &mut got, 0).unwrap();
+        assert_eq!(got, vec![0x5Au8; 2 * DIRECT_BLOCK as usize]);
+    }
 }

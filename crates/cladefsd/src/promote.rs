@@ -284,7 +284,56 @@ struct EphemeralMeta {
     promoted: bool,
 }
 
-fn read_meta(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
+async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, Status> {
+    let d = Arc::clone(daemon);
+    let p = path.to_path_buf();
+    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p)))
+        .await
+        .map_err(control_errno)??;
+    if !meta.ephemeral {
+        return Ok(meta);
+    }
+    // Refuse promoting an ephemeral cell whose journal entry still records an incoming
+    // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
+    // migration, or a forked ephemeral cell whose ownership entry is missing from the host journal
+    // (board 15005, review 236 finding 1216, review 323 finding 1894). Forked cells require
+    // `CLADEFSD_EPHEMERAL`; standalone disk cells may be created and promoted even when
+    // `CLADEFSD_EPHEMERAL` is unset (board 15048, review 241 finding 1247).
+    let host_res = ephemeral_host::host_on(&daemon.host);
+    match host_res {
+        Ok(host) => {
+            let entry = host.entry(meta.cell).await.map_err(|err| {
+                log::warn!("cladefsd: reading ephemeral journal for {}: {err:#}", meta.cell);
+                control_errno(Errno::EIO)
+            })?;
+            match entry {
+                Some(e)
+                    if host_fs::blocking_async(|| {
+                        crate::cells::same_dir_checked(&e.path, path)
+                    })
+                    .await
+                    .map_err(control_errno)? =>
+                {
+                    if e.migrating.is_some() {
+                        return Err(control_errno(Errno::EBUSY));
+                    }
+                }
+                Some(_) => {
+                    return Err(control_errno(Errno::EBUSY));
+                }
+                None if meta.origin.is_some() => {
+                    return Err(control_errno(Errno::EBUSY));
+                }
+                None => {}
+            }
+        }
+        Err(Errno::ENOTSUP) if meta.origin.is_none() => {}
+        Err(err) => return Err(control_errno(err)),
+    }
+    Ok(meta)
+}
+
+fn read_meta_local(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
     let local = daemon.host.local();
     if crate::cells::exists(&path.join(crate::migration::MARKER)).map_err(control_errno)? {
         return Err(control_errno(Errno::EBUSY));
@@ -336,39 +385,6 @@ fn read_meta(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
         at: parent.at,
         epoch: parent.epoch,
     });
-    // Refuse promoting an ephemeral cell whose journal entry still records an incoming
-    // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
-    // migration, or a forked ephemeral cell whose ownership entry is missing from the host journal
-    // (board 15005, review 236 finding 1216, review 323 finding 1894). Forked cells require
-    // `CLADEFSD_EPHEMERAL`; standalone disk cells may be created and promoted even when
-    // `CLADEFSD_EPHEMERAL` is unset (board 15048, review 241 finding 1247).
-    let host_res = ephemeral_host::host_on(&daemon.host);
-    match host_res {
-        Ok(host) => {
-            let entry = host.entry(cell).map_err(|err| {
-                log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
-                control_errno(Errno::EIO)
-            })?;
-            match entry {
-                Some(e)
-                    if crate::cells::same_dir_checked(&e.path, path).map_err(control_errno)? =>
-                {
-                    if e.migrating.is_some() {
-                        return Err(control_errno(Errno::EBUSY));
-                    }
-                }
-                Some(_) => {
-                    return Err(control_errno(Errno::EBUSY));
-                }
-                None if origin.is_some() => {
-                    return Err(control_errno(Errno::EBUSY));
-                }
-                None => {}
-            }
-        }
-        Err(Errno::ENOTSUP) if origin.is_none() => {}
-        Err(err) => return Err(control_errno(err)),
-    }
     Ok(EphemeralMeta {
         cell,
         kind,
@@ -494,20 +510,12 @@ async fn prepare_inner(
     let slot = SlotGuard::new(daemon, path.clone(), Entry::Preparing).map_err(control_errno)?;
     let _token = resolve_token(daemon, requested_token)?;
 
+    let meta = read_meta(daemon, &path).await?;
     let read_path = path.clone();
     let d_check = Arc::clone(daemon);
-    let meta = crate::cells::blocking(move || {
-        // Defer error conversion outside blocking via Result<Result<_, Status>, Errno>.
-        Ok(match read_meta(&d_check, &read_path) {
-            Ok(meta) => match check_part_cache_fs(&d_check, &read_path) {
-                Ok(()) => Ok(meta),
-                Err(status) => Err(status),
-            },
-            Err(status) => Err(status),
-        })
-    })
-    .await
-    .map_err(control_errno)??;
+    crate::cells::blocking(move || Ok(check_part_cache_fs(&d_check, &read_path)))
+        .await
+        .map_err(control_errno)??;
 
     if !meta.ephemeral {
         return Err(bucket_backed_refusal("PrepareEphemeralPromotion"));
@@ -1355,11 +1363,7 @@ async fn promote_live_memory_inner(
 
     let (effective_requested, token) =
         resolve_effective_token(&daemon, &path, requested_token, active.as_ref()).await?;
-    let read_path = path.clone();
-    let d_check = Arc::clone(&daemon);
-    let meta = crate::cells::blocking(move || Ok(read_meta(&d_check, &read_path)))
-        .await
-        .map_err(control_errno)??;
+    let meta = read_meta(&daemon, &path).await?;
 
     // Already bucket-backed while live: idempotent retry if previously promoted, else ENOTSUP,
     // without disturbing the running VM. Hold `taking(meta.cell)` across `retire_if_noted` so
@@ -1664,11 +1668,7 @@ async fn promote_inner(
 
     let (effective_requested, token) =
         resolve_effective_token(&daemon, &path, requested_token, active.as_ref()).await?;
-    let read_path = path.clone();
-    let d_check = Arc::clone(&daemon);
-    let meta = crate::cells::blocking(move || Ok(read_meta(&d_check, &read_path)))
-        .await
-        .map_err(control_errno)??;
+    let meta = read_meta(&daemon, &path).await?;
 
     // Crash recovery or idempotent lost-reply retry after `store` flipped to `ephemeral: false`
     // (review 231 finding 1176, review 236 finding 1221):
@@ -1824,7 +1824,7 @@ async fn retire_if_noted(daemon: &Daemon, cell: CellId) -> Result<bool, Status> 
     let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
         return Ok(false);
     };
-    let entry = host_fs::blocking_async(|| host.entry(cell)).await.map_err(|err| {
+    let entry = host.entry(cell).await.map_err(|err| {
         log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
         control_errno(Errno::EIO)
     })?;

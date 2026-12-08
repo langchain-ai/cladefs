@@ -4375,7 +4375,10 @@ fn live_promote_ephemeral_memory_multi_hop_delete_and_gc() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let daemon = crate::Daemon::process();
     let tenant = default_tenant().unwrap();
     let runtime = daemon.runtime().handle().clone();
@@ -4579,7 +4582,10 @@ fn live_promote_ephemeral_memory_abort_safety_and_bucket_refusal() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let daemon = crate::Daemon::process();
     let tenant = default_tenant().unwrap();
     let runtime = daemon.runtime().handle().clone();
@@ -4682,7 +4688,10 @@ fn live_promote_ephemeral_memory_survives_public_extent_promotion() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let daemon = crate::Daemon::process();
     let tenant = default_tenant().unwrap();
     let runtime = daemon.runtime().handle().clone();

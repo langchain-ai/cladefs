@@ -1265,19 +1265,23 @@ impl Control {
         let id = cell_id(tenant, cell)?;
         let pool = Arc::clone(self.disk_pool()?);
         let host = Arc::clone(&self.daemon.host);
-        let path = cells::blocking(move || {
-            if let Some(found) = pool.find_cell(id)? {
-                return Ok(found);
+        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let path = if let Some(found) = found {
+            found
+        } else {
+            match cladefs_core::ephemeral_host::host_on(&host) {
+                Ok(ephemeral) => match ephemeral.entry(id).await {
+                    Ok(Some(entry)) => entry.path,
+                    Ok(None) => return Err(status(Errno::ENOENT)),
+                    Err(err) => {
+                        log::warn!("cladefsd: reading ephemeral journal for {id}: {err:#}");
+                        return Err(status(Errno::EIO));
+                    }
+                },
+                Err(Errno::ENOTSUP) => return Err(status(Errno::ENOENT)),
+                Err(err) => return Err(status(err)),
             }
-            if let Ok(ephemeral) = cladefs_core::ephemeral_host::host_on(&host)
-                && let Ok(Some(entry)) = ephemeral.entry(id)
-            {
-                return Ok(entry.path);
-            }
-            Err(Errno::ENOENT)
-        })
-        .await
-        .map_err(status)?;
+        };
         Ok((id, path))
     }
 }

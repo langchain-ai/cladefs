@@ -567,3 +567,193 @@ fn blocking_async_nvme_latency_is_deterministic() {
     assert_eq!(first, second, "same seed under NVMe latency must replay identically");
     assert!(first.0.iter().all(|t| *t > Duration::ZERO));
 }
+
+/// Stage 2: per-syscall `host_fs::aio` allows concurrent tasks to interleave between syscalls of
+/// a durable write protocol (`create -> write_all -> sync_all -> rename -> sync_dir`) and allows
+/// node kills mid-protocol while preserving atomic durable state.
+#[test]
+fn aio_protocol_interleaves_and_crashes_between_syscalls() {
+    use host_fs::aio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(91, Default::default());
+    let node =
+        runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let node_id = node.id();
+
+    runtime
+        .block_on(node.spawn(async move {
+            // Seed durable v1 record.
+            aio::create_dir_all_durably("/j/cells").await.unwrap();
+            let mut v1 = aio::File::create("/j/cells/rec.tmp").await.unwrap();
+            v1.write_all(b"version-1").await.unwrap();
+            v1.sync_all().await.unwrap();
+            drop(v1);
+            aio::rename("/j/cells/rec.tmp", "/j/cells/rec").await.unwrap();
+            aio::sync_dir("/j/cells").await.unwrap();
+
+            // Enable NVMe latency so each `aio` syscall yields independently.
+            host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+            let saw_staging_with_v1 = Arc::new(AtomicBool::new(false));
+            let saw_bg = Arc::clone(&saw_staging_with_v1);
+            let writer_done = Arc::new(AtomicBool::new(false));
+            let done_bg = Arc::clone(&writer_done);
+
+            // Concurrent observer watches mid-protocol state between `create(tmp)` and `rename`.
+            let observer = madsim::task::spawn(async move {
+                while !done_bg.load(Ordering::SeqCst) {
+                    if aio::exists("/j/cells/rec.tmp").await.unwrap()
+                        && aio::read("/j/cells/rec").await.unwrap() == b"version-1"
+                    {
+                        saw_bg.store(true, Ordering::SeqCst);
+                    }
+                    madsim::time::sleep(Duration::from_micros(20)).await;
+                }
+            });
+
+            let mut v2 = aio::File::create("/j/cells/rec.tmp").await.unwrap();
+            v2.write_all(b"version-2").await.unwrap();
+            v2.sync_all().await.unwrap();
+            drop(v2);
+            aio::rename("/j/cells/rec.tmp", "/j/cells/rec").await.unwrap();
+            aio::sync_dir("/j/cells").await.unwrap();
+            writer_done.store(true, Ordering::SeqCst);
+            observer.await.unwrap();
+
+            assert!(
+                saw_staging_with_v1.load(Ordering::SeqCst),
+                "concurrent observer must interleave between aio syscalls and see staging + v1"
+            );
+            assert_eq!(aio::read("/j/cells/rec").await.unwrap(), b"version-2");
+
+            // Now stall mid-protocol during `write_all` of v3, leaving v2 intact.
+            let mut v3 = aio::File::create("/j/cells/rec.v3.tmp").await.unwrap();
+            host_fs::faults::stall_disk(node_id, Path::new("/j/cells"));
+            let stalled = madsim::task::spawn(async move {
+                v3.write_all(b"version-3").await.unwrap();
+                v3.sync_all().await.unwrap();
+                aio::rename("/j/cells/rec.v3.tmp", "/j/cells/rec").await.unwrap();
+                aio::sync_dir("/j/cells").await.unwrap();
+            });
+            madsim::time::sleep(Duration::from_millis(20)).await;
+            assert!(!stalled.is_finished(), "v3 write must stall before rename");
+            // Abort mid-flight (modeling a crash before sync/rename).
+            stalled.abort();
+            host_fs::faults::unstall_disk(node_id, Path::new("/j/cells"));
+            assert_eq!(
+                aio::read("/j/cells/rec").await.unwrap(),
+                b"version-2",
+                "aborted mid-protocol write must leave prior durable v2 intact"
+            );
+        }))
+        .unwrap();
+
+    // Kill and restart node: durable v2 survives crash recovery cleanly.
+    runtime.handle().kill(node_id);
+    runtime.handle().restart(node_id);
+    let recovered = runtime
+        .block_on(runtime.handle().get_node(node_id).unwrap().spawn(async move {
+            let mut entries = aio::read_dir("/j/cells").await.unwrap();
+            assert!(entries.next_entry().await.unwrap().is_some());
+            aio::read("/j/cells/rec").await.unwrap()
+        }))
+        .unwrap();
+    assert_eq!(recovered, b"version-2");
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+}
+
+/// Regression for review #950 finding #5467: if a prior `create_dir_all_durably` created a
+/// directory (either the leaf or a partial ancestor) and was cancelled/failed before syncing its
+/// parent, retrying `create_dir_all_durably` must still sync the parent so a crash keeps it.
+#[test]
+fn aio_create_dir_all_durably_retry_syncs_parent_after_cancel() {
+    use host_fs::aio;
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(42, Default::default());
+    let node =
+        runtime.create_node().name("dir-retry").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let node_id = node.id();
+
+    runtime
+        .block_on(node.spawn(async move {
+            host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+            // Establish durable `/root`.
+            aio::create_dir_all_durably("/root").await.unwrap();
+            // Case 1: partial ancestor `/root/a` exists without `/root` synced.
+            aio::create_dir("/root/a").await.unwrap();
+            // Retry must sync `/root` before creating `/root/a/b` and syncing `/root/a`.
+            aio::create_dir_all_durably("/root/a/b").await.unwrap();
+            // Case 2: leaf `/root/a/b/c` exists without `/root/a/b` synced.
+            aio::create_dir("/root/a/b/c").await.unwrap();
+            // Retry sees `is_dir("/root/a/b/c") == true`, yet must still sync `/root/a/b`.
+            aio::create_dir_all_durably("/root/a/b/c").await.unwrap();
+        }))
+        .unwrap();
+
+    runtime.handle().kill(node_id);
+    runtime.handle().restart(node_id);
+
+    let survived = runtime
+        .block_on(
+            runtime
+                .handle()
+                .get_node(node_id)
+                .unwrap()
+                .spawn(async move { aio::is_dir("/root/a/b/c").await.unwrap() }),
+        )
+        .unwrap();
+    assert!(survived, "retried create_dir_all_durably must survive crash recovery");
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+}
+
+/// Regression for `MADSIM_TEST_CHECK_DETERMINISM=1`: two sequential madsim `Runtime`s driven on
+/// the same OS thread without calling `clear_thread_state()` in between must not share simulated
+/// disks or latency/fault settings across runtimes.
+#[test]
+fn two_runtimes_on_same_thread_isolate_disks_and_faults() {
+    use host_fs::aio;
+
+    let run = |write_file: bool| {
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(7, Default::default());
+        let node =
+            runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+        let node_id = node.id();
+        let existed = runtime
+            .block_on(node.spawn(async move {
+                let existed = aio::exists("/state/file").await.unwrap();
+                if write_file {
+                    host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+                    aio::create_dir_all_durably("/state").await.unwrap();
+                    let mut f = aio::File::create("/state/file").await.unwrap();
+                    f.write_all(b"run1").await.unwrap();
+                    f.sync_all().await.unwrap();
+                    aio::sync_dir("/state").await.unwrap();
+                }
+                existed
+            }))
+            .unwrap();
+        // Bump generation inside run 1 via kill+restart so any leak into run 2 would also
+        // observe a generation mismatch and trigger a spurious crash RNG draw.
+        if write_file {
+            runtime.handle().kill(node_id);
+            runtime.handle().restart(node_id);
+            runtime
+                .block_on(runtime.handle().get_node(node_id).unwrap().spawn(async move {
+                    assert!(aio::exists("/state/file").await.unwrap());
+                }))
+                .unwrap();
+        }
+        drop(runtime);
+        existed
+    };
+
+    assert!(!run(true), "first runtime starts with an empty disk");
+    assert!(
+        !run(false),
+        "second runtime on the same thread must start with a fresh empty disk, not run 1's"
+    );
+    host_fs::clear_thread_state();
+}

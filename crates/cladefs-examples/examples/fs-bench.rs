@@ -666,8 +666,7 @@ async fn bench_part_cache() {
 async fn bench_ephemeral_host() {
     let dir = bench_dir();
     let host_ctx = cladefs::Host::new();
-    let eph =
-        local_cell::upload::blocking(|| ephemeral_host::open_on(&host_ctx, dir.path())).unwrap();
+    let eph = ephemeral_host::open_on(&host_ctx, dir.path()).await.unwrap();
 
     let ops = 80usize;
     let cases: Vec<(Entry, u64)> = (0..ops as u64)
@@ -693,15 +692,12 @@ async fn bench_ephemeral_host() {
         let child = entry.child;
         let migration = *migration;
         let s = Instant::now();
-        let listed_non_empty = local_cell::upload::blocking(|| -> anyhow::Result<bool> {
-            eph.note(entry)?;
-            eph.accept(migration, child)?;
-            let listed = eph.entries()?;
-            eph.release(migration)?;
-            eph.forget(child)?;
-            Ok(!listed.is_empty())
-        })
-        .unwrap();
+        eph.note(entry).await.unwrap();
+        eph.accept(migration, child).await.unwrap();
+        let listed = eph.entries().await.unwrap();
+        eph.release(migration).await.unwrap();
+        eph.forget(child).await.unwrap();
+        let listed_non_empty = !listed.is_empty();
         let elapsed = s.elapsed();
         assert!(listed_non_empty);
         lats.push(elapsed);

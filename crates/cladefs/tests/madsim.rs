@@ -2773,6 +2773,24 @@ async fn ephemeral_cells_survive_crashes_and_migrations() {
     }
 }
 
+/// Ephemeral migrations, aborts, and crashes under `host_fs::faults::Latency::NVME`, exercising
+/// per-syscall `host_fs::aio` interleavings and crashes across ephemeral journal writes
+/// (`create -> write_all -> sync_all -> rename -> sync_dir`).
+#[madsim::test]
+async fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
+    struct ResetLatency;
+    impl Drop for ResetLatency {
+        fn drop(&mut self) {
+            host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+        }
+    }
+    host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+    let _reset = ResetLatency;
+    if let Err(lost) = ephemeral_attrition(false, true).await {
+        panic!("{lost}");
+    }
+}
+
 /// Board 5654: the ephemeral profile, the hosts' disks failing calls too, as the seed says, once
 /// the cell is forked: its host journal, its migrations' staging, notes and markers, its own
 /// checkpoints among them.

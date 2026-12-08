@@ -2640,7 +2640,11 @@ mod tests {
 
         let (cell_dir, host) = {
             let daemon = Daemon::new();
-            let _eph = cladefs_core::ephemeral_host::open_on(&daemon.host, &eph_dir).unwrap();
+            let _eph = futures::executor::block_on(cladefs_core::ephemeral_host::open_on(
+                &daemon.host,
+                &eph_dir,
+            ))
+            .unwrap();
             let pool = Arc::new(
                 crate::disks::DiskPool::from_roots(
                     daemon.host.bucket_host(),

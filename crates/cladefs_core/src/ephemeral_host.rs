@@ -43,9 +43,9 @@
 use crate::CellId;
 use anyhow::{Context as _, Error, bail};
 use bucket_cell::layout::Origin;
+use host_fs::aio;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -57,8 +57,13 @@ pub struct Host {
     local: Arc<local_cell::Host>,
     host_cells: Arc<crate::host_cell::State>,
     /// Temp filenames currently being staged by concurrent `write_durably` calls, so live
-    /// `entries()` scans skip them rather than unlinking in-flight staged notes (board 11556).
+    /// `entries()` and `accepted_cells()` scans skip them rather than unlinking in-flight staged
+    /// files (board 11556).
     staging: Mutex<std::collections::HashSet<std::ffi::OsString>>,
+    /// Temp file paths abandoned by abruptly cancelled `write_durably` calls (recorded in `Drop`
+    /// without synchronous disk I/O and unlinked asynchronously by the next `write_durably`,
+    /// review #950 #5468).
+    abandoned: Mutex<Vec<PathBuf>>,
     /// Number of full `verify_held` invocations on this host, for unit tests verifying retry
     /// deduplication (review 402 #2456).
     #[cfg(any(test, feature = "testing"))]
@@ -141,21 +146,35 @@ pub fn staging(path: &Path, migration: u64) -> PathBuf {
 
 /// Opens the host's ephemeral cells' directory at `dir` on `host_ctx`, made if it is not there
 /// with a new incarnation, as `host_ctx`'s from now on.
-pub fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
+pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
     for made in [CELLS, ACCEPTED] {
         let made = dir.join(made);
-        host_fs::create_dir_all_durably(&made)
+        aio::create_dir_all_durably(&made)
+            .await
             .with_context(|| format!("making {}", made.display()))?;
     }
     let path = dir.join(INCARNATION);
-    let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES)? {
+    let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES).await? {
         Some(incarnation) => incarnation,
         None => {
             let incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
-            write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?)?;
+            write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?).await?;
             incarnation
         }
     };
+    // Reap any stale `incarnation` staging files (`incarnation.new` or
+    // `incarnation.new.<16 hex>`) left in the host root by a cancelled or crashed `open_on`,
+    // without touching unrelated neighboring files (review #954 #5477, review #957 #5481).
+    let mut root_dir = aio::read_dir(dir).await?;
+    while let Some(found) = root_dir.next_entry().await? {
+        let entry_path = found.path();
+        if is_staged_incarnation(&entry_path)
+            && let Err(err) = aio::remove_file(&entry_path).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+    }
     let host = Arc::new(Host {
         dir: dir.to_owned(),
         incarnation,
@@ -163,6 +182,7 @@ pub fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
         local: host_ctx.local().clone(),
         host_cells: host_ctx.host_cells().clone(),
         staging: Mutex::new(std::collections::HashSet::new()),
+        abandoned: Mutex::new(Vec::new()),
         #[cfg(any(test, feature = "testing"))]
         verify_calls: std::sync::atomic::AtomicU64::new(0),
     });
@@ -174,8 +194,8 @@ pub fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
 /// Opens the host's ephemeral cells' directory at `dir`, made if it is not there with a new
 /// incarnation, as this process's from now on.
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn open(dir: &Path) -> Result<Arc<Host>, Error> {
-    open_on(crate::Host::process(), dir)
+pub async fn open(dir: &Path) -> Result<Arc<Host>, Error> {
+    open_on(crate::Host::process(), dir).await
 }
 
 /// What the daemon logs as it opens the host's ephemeral cells' directory at `dir`, of
@@ -217,11 +237,12 @@ impl Host {
     }
 
     /// Notes, durably, that it may hold `entry`'s ephemeral cell: before its reference is written.
-    pub fn note(&self, entry: &Entry) -> Result<(), Error> {
+    pub async fn note(&self, entry: &Entry) -> Result<(), Error> {
         self.write_durably(
             &self.entry_path(entry.child),
             &encode_bounded(entry, MAX_ENTRY_RECORD_BYTES)?,
         )
+        .await
     }
 
     /// Forgets `child`, its reference gone: durably, so that no crash brings its entry back
@@ -229,69 +250,84 @@ impl Host {
     /// refuse every later migration of the cell to it, the cell "here"), for its caller to try
     /// again: forgetting an entry gone already syncs its directory still, finishing a removal whose
     /// sync failed.
-    pub fn forget(&self, child: CellId) -> Result<(), Error> {
+    pub async fn forget(&self, child: CellId) -> Result<(), Error> {
         let path = self.entry_path(child);
-        let forgotten = match host_fs::remove_file(&path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            removed => removed,
-        };
-        let forgotten = forgotten.and_then(|()| host_fs::sync_dir(self.dir.join(CELLS)));
-        forgotten.with_context(|| format!("forgetting {}", path.display()))
+        match aio::remove_file(&path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("forgetting {}", path.display())),
+        }
+        aio::sync_dir(self.dir.join(CELLS))
+            .await
+            .with_context(|| format!("forgetting {}", path.display()))
     }
 
     /// Remembers, durably, that it accepted migration `migration`, of the cell `child`, until its
     /// source releases it.
-    pub fn accept(&self, migration: u64, child: CellId) -> Result<(), Error> {
+    pub async fn accept(&self, migration: u64, child: CellId) -> Result<(), Error> {
         self.write_durably(
             &self.accepted_path(migration),
             &encode_bounded(&child, MAX_FIXED_RECORD_BYTES)?,
         )
+        .await
     }
 
     /// The cell migration `migration` took, if this host accepted it. Failing if its acceptance is
     /// there but unread, its disk failing, not whole, which its durable write never leaves, or of
     /// another format: taken for none, the cell would go unnoted as taken, and a crash lose it
     /// (boards 6908, 8461).
-    pub fn accepted_cell(&self, migration: u64) -> Result<Option<CellId>, Error> {
-        read_bounded(&self.accepted_path(migration), MAX_FIXED_RECORD_BYTES)
+    pub async fn accepted_cell(&self, migration: u64) -> Result<Option<CellId>, Error> {
+        read_bounded(&self.accepted_path(migration), MAX_FIXED_RECORD_BYTES).await
     }
 
     /// Whether it accepted migration `migration`: a `stat` that fails, its error, never taken for
     /// no acceptance, which would refuse or drop a cell it accepted (board 14722).
-    pub fn accepted(&self, migration: u64) -> Result<bool, Error> {
-        Ok(host_fs::exists(self.accepted_path(migration))?)
+    pub async fn accepted(&self, migration: u64) -> Result<bool, Error> {
+        Ok(aio::exists(self.accepted_path(migration)).await?)
+    }
+
+    /// Syncs `accepted/` durably so a retried release observing an already-unlinked acceptance
+    /// finishes making that removal durable without unlinking any racing acceptance (review #954
+    /// #5476).
+    pub async fn sync_accepted(&self) -> Result<(), Error> {
+        aio::sync_dir(self.dir.join(ACCEPTED)).await?;
+        Ok(())
     }
 
     /// Forgets, durably, that it accepted migration `migration`: its source let the cell go, and
-    /// asks no more (board 5734).
-    pub fn release(&self, migration: u64) -> Result<(), Error> {
-        match host_fs::remove_file(self.accepted_path(migration)) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            removed => Ok(removed.and_then(|()| host_fs::sync_dir(self.dir.join(ACCEPTED)))?),
+    /// asks no more (board 5734). As with [`Self::forget`], releasing an acceptance already gone
+    /// still syncs `accepted/` so retrying after a failed or cancelled directory sync finishes
+    /// making the removal durable (review #950 #5471).
+    pub async fn release(&self, migration: u64) -> Result<(), Error> {
+        match aio::remove_file(self.accepted_path(migration)).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
+        self.sync_accepted().await
     }
 
     /// The entry of the cell migration `migration` is taking here, if one is.
-    pub fn receiving(&self, migration: u64) -> Result<Option<Entry>, Error> {
+    pub async fn receiving(&self, migration: u64) -> Result<Option<Entry>, Error> {
         let taking = |entry: &Entry| entry.receiving().is_some_and(|(id, _)| id == migration);
-        Ok(self.entries()?.into_iter().find(taking))
+        Ok(self.entries().await?.into_iter().find(taking))
     }
 
     /// The entries of the cells handed over from `path`, not yet let go of.
-    pub fn handed_over(&self, path: &Path) -> Result<Vec<Entry>, Error> {
+    pub async fn handed_over(&self, path: &Path) -> Result<Vec<Entry>, Error> {
         let handed = |entry: &Entry| {
             matches!(entry.migrating, Some(Migrating::HandedOver { .. })) && entry.path == path
         };
-        Ok(self.entries()?.into_iter().filter(handed).collect())
+        Ok(self.entries().await?.into_iter().filter(handed).collect())
     }
 
     /// The ephemeral cell `child`'s entry, if it has one.
     /// cladefs: failing if it is unread, its disk failing (board 5748), not whole or of another
     /// format (board 8461), or naming a different child than its filename (board 5536), rather
     /// than as none, which a migration's prepare would write over.
-    pub fn entry(&self, child: CellId) -> Result<Option<Entry>, Error> {
+    pub async fn entry(&self, child: CellId) -> Result<Option<Entry>, Error> {
         let path = self.entry_path(child);
-        let Some(entry) = read::<Entry>(&path)? else {
+        let Some(entry) = read::<Entry>(&path).await? else {
             return Ok(None);
         };
         if entry.child != child {
@@ -304,28 +340,45 @@ impl Host {
         Ok(Some(entry))
     }
 
+    /// Unlinks a staged temp file if it is not currently in flight in `self.staging`.
+    async fn reap_stale_staged(&self, path: &Path) -> Result<(), Error> {
+        let in_flight =
+            path.file_name().is_some_and(|name| self.staging.lock().unwrap().contains(name));
+        if !in_flight
+            && let Err(err) = aio::remove_file(path).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Best-effort async unlink of any staged temp files abandoned by abruptly cancelled
+    /// `write_durably` calls (review #950 #5468).
+    async fn drain_abandoned(&self) {
+        let paths = std::mem::take(&mut *self.abandoned.lock().unwrap());
+        for staged in paths {
+            // Best-effort cleanup of an uncommitted temp file from a cancelled write;
+            // `entries()` / `accepted_cells()` also reap any leftovers on scan or restart.
+            let _ = aio::remove_file(&staged).await;
+        }
+    }
+
     /// Its journal's entries. A note staged (`.new`), which a crash in [`write_durably`] may
     /// leave, goes; one there but unread, not whole, of another format, or whose filename does not
     /// match its decoded `child` fails it, removed never (boards 5536, 5748, 8461): removed, its
     /// cell's entry went, the cell noted on no host, its reference never retired.
-    pub fn entries(&self) -> Result<Vec<Entry>, Error> {
+    pub async fn entries(&self) -> Result<Vec<Entry>, Error> {
         let mut entries = Vec::new();
-        for found in host_fs::read_dir(self.dir.join(CELLS))? {
-            let path = found?.path();
+        let mut dir = aio::read_dir(self.dir.join(CELLS)).await?;
+        while let Some(found) = dir.next_entry().await? {
+            let path = found.path();
             if is_staged(&path) {
-                let in_flight = path
-                    .file_name()
-                    .is_some_and(|name| self.staging.lock().unwrap().contains(name));
-                if !in_flight
-                    && let Err(err) = host_fs::remove_file(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(err.into());
-                }
+                self.reap_stale_staged(&path).await?;
                 continue;
             }
             // Listed, then gone: forgotten meanwhile, no entry.
-            if let Some(entry) = read::<Entry>(&path)? {
+            if let Some(entry) = read::<Entry>(&path).await? {
                 let expected = self.entry_path(entry.child);
                 if path.file_name() != expected.file_name() {
                     bail!(
@@ -343,53 +396,74 @@ impl Host {
 
     /// Writes `bytes` to a file at `path`, whole, durably, over any there, using a unique sibling
     /// temp name registered in `self.staging` so concurrent writers for the same tenant (or live
-    /// `entries()` scans) never collide on or unlink each other's temp file (board 11556).
-    fn write_durably(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    /// `entries()`/`accepted_cells()` scans) never collide on or unlink each other's temp file
+    /// (board 11556). If this future is dropped mid-write, `Drop` queues the temp path in
+    /// `self.abandoned` without synchronous disk I/O so the next `write_durably` unlinks it
+    /// asynchronously (review #950 #5468).
+    async fn write_durably(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+        const MAX_ABANDONED_STAGING: usize = 256;
         struct StagingGuard<'a> {
             staging: &'a Mutex<std::collections::HashSet<std::ffi::OsString>>,
+            abandoned: &'a Mutex<Vec<PathBuf>>,
             name: std::ffi::OsString,
-            path: PathBuf,
-            armed: bool,
+            staged: Option<PathBuf>,
         }
         impl Drop for StagingGuard<'_> {
             fn drop(&mut self) {
-                if self.armed {
-                    // Best-effort cleanup of an uncommitted temp file on error.
-                    let _ = host_fs::remove_file(&self.path);
-                }
                 self.staging.lock().unwrap().remove(&self.name);
+                if let Some(staged) = self.staged.take() {
+                    let mut abandoned = self.abandoned.lock().unwrap();
+                    if abandoned.len() < MAX_ABANDONED_STAGING {
+                        abandoned.push(staged);
+                    }
+                }
             }
         }
+        self.drain_abandoned().await;
         let staged = staged_path(path)?;
         let name = staged
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("{} has no filename", staged.display()))?
             .to_os_string();
         self.staging.lock().unwrap().insert(name.clone());
-        let mut guard =
-            StagingGuard { staging: &self.staging, name, path: staged.clone(), armed: true };
-        write_staged_durably(&staged, path, bytes)?;
-        guard.armed = false;
-        Ok(())
+        let mut guard = StagingGuard {
+            staging: &self.staging,
+            abandoned: &self.abandoned,
+            name,
+            staged: Some(staged.clone()),
+        };
+        let res = write_staged_durably(&staged, path, bytes).await;
+        if res.is_err() {
+            // Best-effort cleanup of an uncommitted temp file on error (stale files after abrupt
+            // cancellation are also drained by `drain_abandoned()` and reaped by directory scans).
+            let _ = aio::remove_file(&staged).await;
+        }
+        // Either committed or explicitly unlinked above; no need for `Drop` to queue it.
+        guard.staged = None;
+        res
     }
 
     /// Returns whether any non-staged acceptance record under `accepted/` currently names `child`
     /// (review 394 #2393).
-    pub fn has_accepted_for(&self, child: CellId) -> Result<bool, Error> {
-        Ok(self.accepted_cells()?.contains(&child))
+    pub async fn has_accepted_for(&self, child: CellId) -> Result<bool, Error> {
+        Ok(self.accepted_cells().await?.contains(&child))
     }
 
     /// Returns the set of cell IDs currently named by non-staged acceptance records under
     /// `accepted/`. Unreadable, oversized, non-regular, or corrupt acceptance records fail cleanly
-    /// (board 8461, review 394 #2398).
-    fn accepted_cells(&self) -> Result<std::collections::HashSet<CellId>, Error> {
+    /// (board 8461, review 394 #2398). Stale staged temp files left by crashes or cancelled
+    /// `accept()` calls are reaped incrementally while streaming directory entries (review #950
+    /// #5468, #5469).
+    async fn accepted_cells(&self) -> Result<std::collections::HashSet<CellId>, Error> {
         let mut cells = std::collections::HashSet::new();
-        for found in host_fs::read_dir(self.dir.join(ACCEPTED))? {
-            let path = found?.path();
+        let mut dir = aio::read_dir(self.dir.join(ACCEPTED)).await?;
+        while let Some(found) = dir.next_entry().await? {
+            let path = found.path();
             if is_staged(&path) {
+                self.reap_stale_staged(&path).await?;
                 continue;
             }
-            if let Some(child) = read_bounded::<CellId>(&path, MAX_FIXED_RECORD_BYTES)? {
+            if let Some(child) = read_bounded::<CellId>(&path, MAX_FIXED_RECORD_BYTES).await? {
                 cells.insert(child);
             }
         }
@@ -406,9 +480,8 @@ impl Host {
     /// cladefs: fails first if the host's incarnation was decommissioned, as the bucket of any
     /// entry's reference says ([`Host::refuse_decommissioned`], board 8519).
     pub async fn retire_stale(&self) -> Result<usize, Error> {
-        let (entries, accepted_cells) =
-            host_fs::blocking_async(|| Ok::<_, Error>((self.entries()?, self.accepted_cells()?)))
-                .await?;
+        let entries = self.entries().await?;
+        let accepted_cells = self.accepted_cells().await?;
         self.refuse_decommissioned(&entries).await?;
         let mut retired = 0;
         for entry in entries {
@@ -463,14 +536,14 @@ impl Host {
         // A migration it accepted, crashed before it noted the cell taken: taken, as the
         // hand-over did (TASK-713); the cell its, as its source let it go.
         let accepted = match entry.receiving() {
-            Some((migration, _)) => host_fs::blocking_async(|| self.accepted(migration)).await?,
+            Some((migration, _)) => self.accepted(migration).await?,
             None => false,
         };
         if accepted {
             let reason = self.verify_held(&entry).await?;
             if reason.is_none() {
                 let taken = Entry { migrating: None, ..entry };
-                host_fs::blocking_async(|| self.note(&taken)).await?;
+                self.note(&taken).await?;
                 return Ok(false);
             }
             // Only retire an accepted `Receiving` entry if the cell on disk was genuinely
@@ -501,24 +574,24 @@ impl Host {
         }
         // A migration being taken, which the daemon's going stopped: given up (TASK-698.4).
         if let Some((migration, _)) = entry.receiving() {
-            host_fs::blocking_async(|| self.drop_moved(&entry)).await?;
+            self.drop_moved(&entry).await?;
             // Its entry and reference, then its files: dropped part way, a staging an entry names
             // is one a retry of its migration may take for whole (board 5721).
             self.retire(&entry).await?;
             let staged = staging(&entry.path, migration);
-            host_fs::blocking_async(|| {
-                let dropped = match host_fs::exists(&staged) {
-                    Ok(false) => Ok(()),
-                    Ok(true) => local_cell::remove_dir_all_on(&self.local, &staged),
-                    Err(err) => Err(err),
-                };
-                if let Err(err) = dropped {
-                    log::warn!("cladefsd: dropping {}, given up: {err}", staged.display());
+            let dropped = match aio::exists(&staged).await {
+                Ok(false) => Ok(()),
+                Ok(true) => {
+                    host_fs::blocking_async(|| local_cell::remove_dir_all_on(&self.local, &staged))
+                        .await
                 }
-            })
-            .await;
+                Err(err) => Err(err),
+            };
+            if let Err(err) = dropped {
+                log::warn!("cladefsd: dropping {}, given up: {err}", staged.display());
+            }
             return Ok(true);
-        } else if host_fs::blocking_async(|| self.holds(&entry)).await? {
+        } else if self.holds(&entry).await? {
             return Ok(false);
         }
         // If `entry.path` was committed to deletion (`store.deleted`), ensure the rename is synced
@@ -545,11 +618,11 @@ impl Host {
             }
         }
         if deleting {
-            host_fs::blocking_async(|| host_fs::sync_dir(&entry.path)).await?;
+            aio::sync_dir(&entry.path).await?;
             self.retire_reference(&entry).await?;
             host_fs::blocking_async(|| local_cell::remove_local_checkpoint_host(&entry.path))
                 .await?;
-            host_fs::blocking_async(|| self.forget(entry.child)).await?;
+            self.forget(entry.child).await?;
         } else {
             self.retire(&entry).await?;
         }
@@ -560,7 +633,7 @@ impl Host {
     /// finishes it.
     pub async fn retire(&self, entry: &Entry) -> Result<(), Error> {
         self.retire_reference(entry).await?;
-        host_fs::blocking_async(|| self.forget(entry.child)).await
+        self.forget(entry.child).await
     }
 
     /// Retires the bucket reference, leaving the caller to forget the journal entry.
@@ -595,15 +668,15 @@ impl Host {
     /// letting the cell go only once it is accepted, holds it still; left, a retry took it after
     /// its reference was retired, and it kept the path from every later migration to it. Its
     /// removal no more held at its first step.
-    pub fn drop_moved(&self, entry: &Entry) -> Result<(), Error> {
-        if self.holds(entry)? {
+    pub async fn drop_moved(&self, entry: &Entry) -> Result<(), Error> {
+        if self.holds(entry).await? {
             log::warn!(
                 "cladefsd: {}: a migration's cell, never accepted, removed",
                 entry.path.display()
             );
             let path = entry.path.clone();
             let local = self.local.clone();
-            local_cell::upload::blocking(move || local_cell::remove_cell_dir_on(&local, &path))?;
+            host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path)).await?;
         }
         Ok(())
     }
@@ -611,9 +684,8 @@ impl Host {
     /// Whether it holds `entry`'s cell: its cell directory there, whole, its ephemeral cell's.
     /// Failing to read it says neither (board 5721): an entry retired as a reading of its cell
     /// failed, its disk failing, left a cell this host held with no entry and no reference.
-    pub fn holds(&self, entry: &Entry) -> Result<bool, Error> {
-        local_cell::upload::blocking(|| held(&self.local, entry))
-            .with_context(|| format!("reading {}", entry.path.display()))
+    pub async fn holds(&self, entry: &Entry) -> Result<bool, Error> {
+        held(&self.local, entry).await.with_context(|| format!("reading {}", entry.path.display()))
     }
 
     /// Number of full `verify_held` invocations on this host (tests only, review 402 #2456).
@@ -634,7 +706,7 @@ impl Host {
         #[cfg(any(test, feature = "testing"))]
         self.verify_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let check = || async {
-            let exists = host_fs::blocking_async(|| host_fs::exists(&entry.path)).await?;
+            let exists = aio::exists(&entry.path).await?;
             if !exists {
                 return Ok(Some(format!("{} does not exist", entry.path.display())));
             }
@@ -698,18 +770,17 @@ struct UnverifiedCheckpoint {
 
 /// Reads and validates a cell directory's description and unauthenticated `local-checkpoint`
 /// before unwrapping keys through the host KMS.
-fn read_unverified_checkpoint(
+async fn read_unverified_checkpoint(
     host_ctx: &crate::Host,
     dir: &Path,
     expected: ExpectedEphemeral<'_>,
 ) -> Result<Result<UnverifiedCheckpoint, String>, Error> {
-    use std::io::Read as _;
     let local = host_ctx.local();
-    if local_cell::unmade_host_on(local, dir)? {
+    if host_fs::blocking_async(|| local_cell::unmade_host_on(local, dir)).await? {
         return Ok(Err(format!("{} is no cell made whole", dir.display())));
     }
     let description = dir.join(local_cell::DESCRIPTION);
-    let desc_meta = match host_fs::symlink_metadata(&description) {
+    let desc_meta = match aio::symlink_metadata(&description).await {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Err(format!("{} has no description", dir.display())));
@@ -730,7 +801,7 @@ fn read_unverified_checkpoint(
                 .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
         })
     };
-    let ephemeral = match local_cell::host_ephemeral(dir) {
+    let ephemeral = match host_fs::blocking_async(|| local_cell::host_ephemeral(dir)).await {
         Ok(ephemeral) => ephemeral,
         Err(err) if is_io_err(&err) => return Err(err),
         Err(err) => return Ok(Err(format!("{} description is invalid: {err:#}", dir.display()))),
@@ -739,7 +810,7 @@ fn read_unverified_checkpoint(
         return Ok(Err(format!("{} is no ephemeral cell's", dir.display())));
     }
     let child = expected.child();
-    let cell = match local_cell::host_cell(dir) {
+    let cell = match host_fs::blocking_async(|| local_cell::host_cell(dir)).await {
         Ok(cell) => cell,
         Err(err) if is_io_err(&err) => return Err(err),
         Err(err) => return Ok(Err(format!("{} description is invalid: {err:#}", dir.display()))),
@@ -747,7 +818,7 @@ fn read_unverified_checkpoint(
     if cell != child {
         return Ok(Err(format!("{} is cell {cell}'s, not {child}'s", dir.display())));
     }
-    let bucket = match local_cell::host_bucket(dir) {
+    let bucket = match host_fs::blocking_async(|| local_cell::host_bucket(dir)).await {
         Ok(bucket) => bucket,
         Err(err) if is_io_err(&err) => return Err(err),
         Err(err) => return Ok(Err(format!("{} description is invalid: {err:#}", dir.display()))),
@@ -761,11 +832,13 @@ fn read_unverified_checkpoint(
         }
         ExpectedEphemeral::Standalone { .. } => match bucket {
             Some(url) => url,
-            None => crate::host_cell::bucket_for_on(host_ctx, dir)?,
+            None => {
+                host_fs::blocking_async(|| crate::host_cell::bucket_for_on(host_ctx, dir)).await?
+            }
         },
     };
     let checkpoint_path = dir.join(local_cell::LOCAL_CHECKPOINT);
-    let checkpoint_meta = match host_fs::symlink_metadata(&checkpoint_path) {
+    let checkpoint_meta = match aio::symlink_metadata(&checkpoint_path).await {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Err(format!("{} has no local-checkpoint", dir.display())));
@@ -782,27 +855,26 @@ fn read_unverified_checkpoint(
             local_cell::MAX_LOCAL_CHECKPOINT_BYTES
         )));
     }
-    let mut ckpt_opts = host_fs::OpenOptions::new();
+    let mut ckpt_opts = aio::OpenOptions::new();
     ckpt_opts.read(true);
     #[cfg(unix)]
     {
-        use host_fs::OpenOptionsExt as _;
         ckpt_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = match ckpt_opts.open(&checkpoint_path) {
+    let mut file = match ckpt_opts.open(&checkpoint_path).await {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Err(format!("{} has no local-checkpoint", dir.display())));
         }
         Err(err) => return Err(err.into()),
     };
-    let fd_meta = file.metadata()?;
+    let fd_meta = file.metadata().await?;
     if !fd_meta.is_file() {
         return Ok(Err(format!("{}'s local-checkpoint is not a regular file", dir.display())));
     }
     let mut checkpoint_bytes = Vec::new();
     let max_read = local_cell::MAX_LOCAL_CHECKPOINT_BYTES.saturating_add(1);
-    file.take(max_read).read_to_end(&mut checkpoint_bytes)?;
+    file.read_to_end_bounded(&mut checkpoint_bytes, max_read).await?;
     if checkpoint_bytes.len() as u64 > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
         return Ok(Err(format!(
             "its local-checkpoint grew past {} bytes",
@@ -890,14 +962,13 @@ async fn unwrap_ephemeral_ring(
 /// Reads exactly `out.len()` bytes starting at `offset` from `file` (opened with
 /// `bucket_cell::direct::bypass`), returning `UnexpectedEof` if the file ends before
 /// `offset + out.len()` instead of silently zero-filling past EOF (review 402 #2452).
-fn read_direct_exact(
-    file: &host_fs::File,
+async fn read_direct_exact(
+    file: &aio::File,
     out: &mut [u8],
     offset: u64,
     scratch: &mut bucket_cell::direct::Buffer,
 ) -> std::io::Result<()> {
     use bucket_cell::direct::DIRECT_BLOCK;
-    use host_fs::FileExt as _;
     if out.is_empty() {
         return Ok(());
     }
@@ -915,7 +986,7 @@ fn read_direct_exact(
     let buf = &mut scratch.bytes_mut()[..span];
     let mut done = 0usize;
     while aligned_start + (done as u64) < end {
-        match file.read_at(&mut buf[done..], aligned_start + (done as u64)) {
+        match file.read_at(&mut buf[done..], aligned_start + (done as u64)).await {
             Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
             Ok(n) => done += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -929,13 +1000,12 @@ fn read_direct_exact(
 
 /// Reads exactly `len` sector-aligned bytes at sector-aligned `offset` directly into `buf`
 /// (bypassing the page cache), returning `UnexpectedEof` on short reads (review 402 #2452).
-fn read_direct_aligned_exact(
-    file: &host_fs::File,
+async fn read_direct_aligned_exact(
+    file: &aio::File,
     buf: &mut bucket_cell::direct::Buffer,
     offset: u64,
     len: usize,
 ) -> std::io::Result<()> {
-    use host_fs::FileExt as _;
     if len == 0 {
         return Ok(());
     }
@@ -945,7 +1015,7 @@ fn read_direct_aligned_exact(
     let slice = &mut buf.bytes_mut()[..len];
     let mut done = 0usize;
     while done < len {
-        match file.read_at(&mut slice[done..], offset + (done as u64)) {
+        match file.read_at(&mut slice[done..], offset + (done as u64)).await {
             Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
             Ok(n) => done += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -958,7 +1028,7 @@ fn read_direct_aligned_exact(
 /// Returns whether any byte in `range` of `file` falls inside a sparse/punched hole according to
 /// `SEEK_HOLE` (review 402 #2452).
 #[cfg(all(unix, not(madsim)))]
-fn has_sparse_hole(file: &host_fs::File, range: std::ops::Range<u64>) -> std::io::Result<bool> {
+async fn has_sparse_hole(file: &aio::File, range: std::ops::Range<u64>) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd as _;
     if range.is_empty() {
         return Ok(false);
@@ -966,32 +1036,35 @@ fn has_sparse_hole(file: &host_fs::File, range: std::ops::Range<u64>) -> std::io
     let Ok(start) = libc::off_t::try_from(range.start) else {
         return Ok(false);
     };
-    // SAFETY: `file` is a valid open regular file descriptor; `SEEK_HOLE` performs no pointer
-    // dereference, and all reads use positional `pread`/`read_at` independent of the fd offset.
-    let hole = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_HOLE) };
-    if hole < 0 {
-        let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ENXIO) => Ok(true),
-            Some(libc::EINVAL | libc::EOPNOTSUPP) => Ok(false),
-            _ => Err(err),
+    host_fs::blocking_async(|| {
+        // SAFETY: `file` is a valid open regular file descriptor; `SEEK_HOLE` performs no pointer
+        // dereference, and all reads use positional `pread`/`read_at` independent of the fd offset.
+        let hole = unsafe { libc::lseek(file.as_inner().as_raw_fd(), start, libc::SEEK_HOLE) };
+        if hole < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENXIO) => Ok(true),
+                Some(libc::EINVAL | libc::EOPNOTSUPP) => Ok(false),
+                _ => Err(err),
+            };
+        }
+        let Ok(hole) = u64::try_from(hole) else {
+            return Ok(false);
         };
-    }
-    let Ok(hole) = u64::try_from(hole) else {
-        return Ok(false);
-    };
-    Ok(hole < range.end)
+        Ok(hole < range.end)
+    })
+    .await
 }
 
 #[cfg(not(all(unix, not(madsim))))]
-fn has_sparse_hole(_file: &host_fs::File, _range: std::ops::Range<u64>) -> std::io::Result<bool> {
+async fn has_sparse_hole(_file: &aio::File, _range: std::ops::Range<u64>) -> std::io::Result<bool> {
     Ok(false)
 }
 
 /// Authenticates `checkpoint_bytes` and every live local segment under `ring` via direct I/O
 /// (review 273 #1511, review 397 #2428, review 400 #2442-#2444, #2447, review 402 #2451-#2453,
 /// #2459).
-fn verify_ephemeral_segments_under(
+async fn verify_ephemeral_segments_under(
     dir: &Path,
     child: CellId,
     checkpoint_bytes: &[u8],
@@ -1022,7 +1095,7 @@ fn verify_ephemeral_segments_under(
     let mut part_buf = bucket_cell::direct::Buffer::new(VERIFY_CHUNK);
     for (rel, (_seg_number, extents)) in required {
         let seg_path = dir.join(&rel);
-        let meta = match host_fs::symlink_metadata(&seg_path) {
+        let meta = match aio::symlink_metadata(&seg_path).await {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(format!("{} is missing live segment {rel}", dir.display())));
@@ -1035,21 +1108,20 @@ fn verify_ephemeral_segments_under(
                 dir.display()
             )));
         }
-        let mut opts = host_fs::OpenOptions::new();
+        let mut opts = aio::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         {
-            use host_fs::OpenOptionsExt as _;
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = match opts.open(&seg_path) {
+        let file = match opts.open(&seg_path).await {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(format!("{} is missing live segment {rel}", dir.display())));
             }
             Err(err) => return Err(err.into()),
         };
-        let fd_meta = file.metadata()?;
+        let fd_meta = file.metadata().await?;
         if !fd_meta.is_file() {
             return Ok(Some(format!(
                 "{}'s live segment {rel} is not a regular file",
@@ -1070,10 +1142,11 @@ fn verify_ephemeral_segments_under(
                 local_cell::MAX_FRAMED_BYTES
             )));
         }
-        bucket_cell::direct::bypass(&file, &seg_path)?;
+        host_fs::blocking_async(|| bucket_cell::direct::bypass(file.as_inner(), &seg_path)).await?;
         let mut trailer = [0u8; extent_frame::TRAILER as usize];
         if let Err(err) =
             read_direct_exact(&file, &mut trailer, file_len - extent_frame::TRAILER, &mut scratch)
+                .await
         {
             if err.kind() == std::io::ErrorKind::UnexpectedEof {
                 return Ok(Some(format!(
@@ -1113,7 +1186,8 @@ fn verify_ephemeral_segments_under(
             )));
         };
         let mut tail_bytes = vec![0u8; tail_len];
-        if let Err(err) = read_direct_exact(&file, &mut tail_bytes, tail.start, &mut scratch) {
+        if let Err(err) = read_direct_exact(&file, &mut tail_bytes, tail.start, &mut scratch).await
+        {
             if err.kind() == std::io::ErrorKind::UnexpectedEof {
                 return Ok(Some(format!(
                     "{}'s live segment {rel} truncated while reading tail",
@@ -1263,6 +1337,7 @@ fn verify_ephemeral_segments_under(
                 };
                 if let Err(err) =
                     read_direct_aligned_exact(&file, &mut part_buf, part.stored.offset, part_len)
+                        .await
                 {
                     if err.kind() == std::io::ErrorKind::UnexpectedEof {
                         return Ok(Some(format!(
@@ -1280,7 +1355,7 @@ fn verify_ephemeral_segments_under(
                 }
             } else {
                 for range in subranges {
-                    if has_sparse_hole(&file, range.clone())? {
+                    if has_sparse_hole(&file, range.clone()).await? {
                         return Ok(Some(format!(
                             "{}'s live segment {rel} has a sparse hole in live extent range \
                              {}..{}",
@@ -1292,7 +1367,8 @@ fn verify_ephemeral_segments_under(
                     let mut pos = range.start;
                     while pos < range.end {
                         let take = (range.end - pos).min(VERIFY_CHUNK as u64) as usize;
-                        if let Err(err) = read_direct_aligned_exact(&file, &mut scratch, pos, take)
+                        if let Err(err) =
+                            read_direct_aligned_exact(&file, &mut scratch, pos, take).await
                         {
                             if err.kind() == std::io::ErrorKind::UnexpectedEof {
                                 return Ok(Some(format!(
@@ -1334,14 +1410,10 @@ async fn verify_ephemeral_dir_on(
     expected: ExpectedEphemeral<'_>,
 ) -> Result<Option<String>, Error> {
     let child = expected.child();
-    let dir_buf = dir.to_path_buf();
-    let unverified =
-        match host_fs::blocking_async(|| read_unverified_checkpoint(host_ctx, &dir_buf, expected))
-            .await?
-        {
-            Ok(unverified) => unverified,
-            Err(reason) => return Ok(Some(reason)),
-        };
+    let unverified = match read_unverified_checkpoint(host_ctx, dir, expected).await? {
+        Ok(unverified) => unverified,
+        Err(reason) => return Ok(Some(reason)),
+    };
     let ring = match unwrap_ephemeral_ring(
         host_ctx,
         dir,
@@ -1355,12 +1427,7 @@ async fn verify_ephemeral_dir_on(
         Ok(ring) => ring,
         Err(reason) => return Ok(Some(reason)),
     };
-    let dir_buf = dir.to_path_buf();
-    let checkpoint_bytes = unverified.checkpoint_bytes;
-    host_fs::blocking_async(move || {
-        verify_ephemeral_segments_under(&dir_buf, child, &checkpoint_bytes, &ring)
-    })
-    .await
+    verify_ephemeral_segments_under(dir, child, &unverified.checkpoint_bytes, &ring).await
 }
 
 /// Why the cell directory at `dir` is not `entry`'s ephemeral cell, whole, authenticated under its
@@ -1387,16 +1454,22 @@ pub async fn verify_standalone_on(
 }
 
 /// Whether the cell directory at `entry`'s path is its ephemeral cell's, whole.
-fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Error> {
+async fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Error> {
     // A `stat` that fails says neither, as its docs say (board 5721): never "not held", which
     // would retire the reference of a cell still here (board 14795).
-    if !host_fs::exists(&entry.path)? || local_cell::unmade_host_on(local, &entry.path)? {
+    if !aio::exists(&entry.path).await? {
         return Ok(false);
     }
-    if local_cell::host_local_checkpoint_on(local, &entry.path)?.is_none() {
-        return Ok(false);
-    }
-    Ok(local_cell::host_cell(&entry.path)? == entry.child)
+    host_fs::blocking_async(|| {
+        if local_cell::unmade_host_on(local, &entry.path)? {
+            return Ok(false);
+        }
+        if local_cell::host_local_checkpoint_on(local, &entry.path)?.is_none() {
+            return Ok(false);
+        }
+        Ok(local_cell::host_cell(&entry.path)? == entry.child)
+    })
+    .await
 }
 
 /// `value` as a file of the host's ephemeral cells' directory holds it: its version's line, then
@@ -1422,8 +1495,8 @@ fn encode_bounded(value: &impl Serialize, max_bytes: u64) -> Result<Vec<u8>, Err
 
 /// What the file at `path` of the host's ephemeral cells' directory holds, as [`encode_bounded`]
 /// wrote it: none if it is not there, bounded by [`MAX_ENTRY_RECORD_BYTES`].
-fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
-    read_bounded(path, MAX_ENTRY_RECORD_BYTES)
+async fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+    read_bounded(path, MAX_ENTRY_RECORD_BYTES).await
 }
 
 /// Maximum byte length of the version header line (`"cladefs ephemeral host <u32>\n"`).
@@ -1433,9 +1506,11 @@ const MAX_HEADER_LINE_BYTES: u64 = 128;
 /// or deserializing so damaged/oversized files cannot exhaust memory at startup (review 394 #2398,
 /// review 397 #2429, review 400 #2446, review 402 #2450). Validates the bounded header line first
 /// so bad-header files within `max_bytes` fail without buffering the rest of the file.
-fn read_bounded<T: DeserializeOwned>(path: &Path, max_bytes: u64) -> Result<Option<T>, Error> {
-    use std::io::{BufRead as _, Read as _};
-    let meta = match host_fs::symlink_metadata(path) {
+async fn read_bounded<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<T>, Error> {
+    let meta = match aio::symlink_metadata(path).await {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(Error::new(err).context(format!("reading {}", path.display()))),
@@ -1446,54 +1521,61 @@ fn read_bounded<T: DeserializeOwned>(path: &Path, max_bytes: u64) -> Result<Opti
     if meta.len() > max_bytes {
         bail!("reading {}: {} bytes exceeds {max_bytes} byte limit", path.display(), meta.len());
     }
-    let mut opts = host_fs::OpenOptions::new();
+    let mut opts = aio::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
-        use host_fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = match opts.open(path) {
+    let mut file = match opts.open(path).await {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(Error::new(err).context(format!("reading {}", path.display()))),
     };
-    let fd_meta = file.metadata().with_context(|| format!("reading {}", path.display()))?;
+    let fd_meta = file.metadata().await.with_context(|| format!("reading {}", path.display()))?;
     if !fd_meta.is_file() {
         bail!("reading {}: not a regular file", path.display());
     }
     if fd_meta.len() > max_bytes {
         bail!("reading {}: {} bytes exceeds {max_bytes} byte limit", path.display(), fd_meta.len());
     }
-    let mut reader = std::io::BufReader::new(file);
-    let mut header_line = Vec::with_capacity(MAX_HEADER_LINE_BYTES as usize);
-    let n = (&mut reader)
-        .take(MAX_HEADER_LINE_BYTES)
-        .read_until(b'\n', &mut header_line)
+    let first_limit = MAX_HEADER_LINE_BYTES.min(max_bytes.saturating_add(1));
+    let mut buf = Vec::with_capacity(fd_meta.len().min(first_limit) as usize);
+    let n = file
+        .read_to_end_bounded(&mut buf, first_limit)
+        .await
         .with_context(|| format!("reading {}", path.display()))?;
     if n == 0 {
         return Err(Error::new(Format { found: String::new() })
             .context(format!("reading {}", path.display())));
     }
-    let has_newline = header_line.last() == Some(&b'\n');
-    let line = if has_newline { &header_line[..header_line.len() - 1] } else { &header_line[..] };
+    let newline_pos = buf.iter().position(|&b| b == b'\n');
+    let line = match newline_pos {
+        Some(pos) => &buf[..pos],
+        None => &buf[..],
+    };
     let version =
         parse_header_version(line).with_context(|| format!("reading {}", path.display()))?;
     FORMAT.check(version).with_context(|| format!("reading {}", path.display()))?;
-    if !has_newline {
+    let Some(pos) = newline_pos else {
         bail!("reading {}: truncated after header", path.display());
+    };
+    let header_end = pos + 1;
+    if (n as u64) == first_limit && (buf.len() as u64) <= max_bytes {
+        let remaining_limit = max_bytes.saturating_sub(buf.len() as u64);
+        let more_cap = fd_meta.len().saturating_sub(buf.len() as u64).min(remaining_limit) as usize;
+        buf.reserve(more_cap);
+        file.read_to_end_bounded(&mut buf, remaining_limit.saturating_add(1))
+            .await
+            .with_context(|| format!("reading {}", path.display()))?;
     }
-    let remaining_limit = max_bytes.saturating_sub(n as u64);
-    let mut json =
-        Vec::with_capacity(fd_meta.len().saturating_sub(n as u64).min(remaining_limit) as usize);
-    (&mut reader)
-        .take(remaining_limit.saturating_add(1))
-        .read_to_end(&mut json)
-        .with_context(|| format!("reading {}", path.display()))?;
-    if json.len() as u64 > remaining_limit {
+    if buf.len() as u64 > max_bytes {
         bail!("reading {}: grew past {max_bytes} byte limit", path.display());
     }
-    Ok(Some(serde_json::from_slice(&json).with_context(|| format!("reading {}", path.display()))?))
+    Ok(Some(
+        serde_json::from_slice(&buf[header_end..])
+            .with_context(|| format!("reading {}", path.display()))?,
+    ))
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -1535,6 +1617,21 @@ fn is_staged(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".new") || name.contains(".new."))
 }
 
+/// Whether `path` is a staged temp file specifically for [`INCARNATION`] (`incarnation.new` or
+/// `incarnation.new.<16 lowercase hex digits>`), matching [`staged_path`] without deleting
+/// unrelated files in the host root directory (review #957 #5481).
+fn is_staged_incarnation(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == "incarnation.new" {
+        return true;
+    }
+    name.strip_prefix("incarnation.new.").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Builds a unique sibling staging path for `path` by appending `.new.<rand>` to the full
 /// filename instead of calling `Path::with_extension` (which stripped `.<cell_id>` from
 /// `<tenant>.<cell_id>` and collided every concurrent writer of the same tenant on `<tenant>.new`,
@@ -1549,12 +1646,17 @@ fn staged_path(path: &Path) -> Result<PathBuf, Error> {
 }
 
 /// Writes `bytes` to `staged`, syncs it, renames it over `path`, and syncs the parent directory.
-fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let mut file = host_fs::File::create(staged)
+async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut file = aio::File::create(staged)
+        .await
         .with_context(|| format!("creating staged file {}", staged.display()))?;
-    file.write_all(bytes).with_context(|| format!("writing staged file {}", staged.display()))?;
-    file.sync_all().with_context(|| format!("syncing staged file {}", staged.display()))?;
-    host_fs::rename(staged, path)
+    file.write_all(bytes)
+        .await
+        .with_context(|| format!("writing staged file {}", staged.display()))?;
+    file.sync_all().await.with_context(|| format!("syncing staged file {}", staged.display()))?;
+    drop(file);
+    aio::rename(staged, path)
+        .await
         .with_context(|| format!("renaming {} to {}", staged.display(), path.display()))?;
     let Some(parent) = path.parent() else { bail!("{} has no directory", path.display()) };
     // An acceptance renamed into place, its directory not synced: a power cut may lose it, so a
@@ -1562,16 +1664,21 @@ fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Result<(), 
     fail::fail_point!("ephemeral_host::accepted_renamed", parent.ends_with(ACCEPTED), |_| {
         Err(anyhow::anyhow!("syncing {}: failpoint accepted_renamed", parent.display()))
     });
-    host_fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
+    aio::sync_dir(parent)
+        .await
         .with_context(|| format!("syncing directory {}", parent.display()))?;
     Ok(())
 }
 
 /// Writes `bytes` to a file at `path`, whole, durably, over any there.
-fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+async fn write_durably(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let staged = staged_path(path)?;
-    write_staged_durably(&staged, path, bytes)
+    let res = write_staged_durably(&staged, path, bytes).await;
+    if res.is_err() {
+        // Best-effort cleanup of an uncommitted temp file on error.
+        let _ = aio::remove_file(&staged).await;
+    }
+    res
 }
 
 #[cfg(test)]
@@ -1581,30 +1688,35 @@ mod tests {
     /// A host's directory keeps its incarnation across openings, and its journal its notes, until
     /// forgotten; a note staged goes as it is listed. Board 6908: an acceptance there but not whole
     /// fails, never read as none.
-    #[test]
-    fn hosts_keep_their_incarnation_and_their_notes() {
+    #[tokio::test]
+    async fn hosts_keep_their_incarnation_and_their_notes() {
         let dir = tempfile::tempdir().unwrap();
-        let incarnation = open(dir.path()).unwrap().incarnation();
-        let host = open(dir.path()).unwrap();
+        let incarnation = open(dir.path()).await.unwrap().incarnation();
+        let host = open(dir.path()).await.unwrap();
         assert_eq!(host.incarnation(), incarnation);
         let child = CellId { tenant: 3, id: 9 };
         let entry = entry(dir.path(), child);
-        host.note(&entry).unwrap();
-        host_fs::write(dir.path().join(CELLS).join("staged.new"), b"{}").unwrap();
-        assert_eq!(host.entries().unwrap(), vec![entry.clone()]);
-        assert_eq!(host_fs::read_dir(dir.path().join(CELLS)).unwrap().count(), 1);
-        assert_eq!(host.entry(child).unwrap(), Some(entry));
-        host.forget(child).unwrap();
-        assert_eq!(host.entries().unwrap(), vec![]);
-        assert!(!host.accepted(0x3c).unwrap());
-        host.accept(0x3c, child).unwrap();
-        assert!(open(dir.path()).unwrap().accepted(0x3c).unwrap());
-        assert_eq!(host.accepted_cell(0x3c).unwrap(), Some(child));
-        assert_eq!(host.accepted_cell(0x3d).unwrap(), None);
+        host.note(&entry).await.unwrap();
+        aio::write(dir.path().join(CELLS).join("staged.new"), b"{}").await.unwrap();
+        assert_eq!(host.entries().await.unwrap(), vec![entry.clone()]);
+        let mut count = 0usize;
+        let mut dir_entries = aio::read_dir(dir.path().join(CELLS)).await.unwrap();
+        while dir_entries.next_entry().await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 1);
+        assert_eq!(host.entry(child).await.unwrap(), Some(entry));
+        host.forget(child).await.unwrap();
+        assert_eq!(host.entries().await.unwrap(), vec![]);
+        assert!(!host.accepted(0x3c).await.unwrap());
+        host.accept(0x3c, child).await.unwrap();
+        assert!(open(dir.path()).await.unwrap().accepted(0x3c).await.unwrap());
+        assert_eq!(host.accepted_cell(0x3c).await.unwrap(), Some(child));
+        assert_eq!(host.accepted_cell(0x3d).await.unwrap(), None);
         let file = host.accepted_path(0x3e);
         assert_eq!(file, dir.path().join(ACCEPTED).join("000000000001y"));
-        host_fs::write(&file, format!("{HEADER}2\n{{\"tenant").as_bytes()).unwrap();
-        let unread = host.accepted_cell(0x3e).map_err(|err| format!("{err:#}"));
+        aio::write(&file, format!("{HEADER}2\n{{\"tenant").as_bytes()).await.unwrap();
+        let unread = host.accepted_cell(0x3e).await.map_err(|err| format!("{err:#}"));
         assert_eq!(
             unread,
             Err(format!(
@@ -1633,14 +1745,14 @@ mod tests {
     /// none, the cell directory it names untouched. The cases: each file without the format's line
     /// (as every build before it wrote them), of another format, of a schema this build's does
     /// not know (a field added) and torn after the format's line.
-    #[test]
-    fn files_of_another_format_are_refused_never_dropped() {
+    #[tokio::test]
+    async fn files_of_another_format_are_refused_never_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let host = open(dir.path()).unwrap();
+        let host = open(dir.path()).await.unwrap();
         let child = CellId { tenant: 3, id: 9 };
         let noted = entry(dir.path(), child);
-        host_fs::create_dir(&noted.path).unwrap();
-        host_fs::write(noted.path.join("store"), b"kept").unwrap();
+        aio::create_dir(&noted.path).await.unwrap();
+        aio::write(noted.path.join("store"), b"kept").await.unwrap();
         let json = serde_json::to_string(&noted).unwrap();
         let schema = json.replacen('{', "{\"tier\":2,", 1);
         let note = host.entry_path(child);
@@ -1686,22 +1798,22 @@ mod tests {
             ),
         ];
         for (bytes, refused) in cases {
-            host_fs::write(&note, &bytes).unwrap();
+            aio::write(&note, &bytes).await.unwrap();
             fn said<T>(result: Result<T, Error>) -> Result<(), String> {
                 result.map(drop).map_err(|err| format!("{err:#}"))
             }
-            assert_eq!(said(host.entry(child)), Err(refused.clone()), "{bytes}");
-            assert_eq!(said(host.entries()), Err(refused.clone()), "{bytes}");
-            let starting = futures::executor::block_on(host.retire_stale());
+            assert_eq!(said(host.entry(child).await), Err(refused.clone()), "{bytes}");
+            assert_eq!(said(host.entries().await), Err(refused.clone()), "{bytes}");
+            let starting = host.retire_stale().await;
             assert_eq!(said(starting), Err(refused), "{bytes}");
-            assert_eq!(host_fs::read(&note).unwrap(), bytes.as_bytes(), "the note kept");
-            assert_eq!(host_fs::read(noted.path.join("store")).unwrap(), b"kept");
+            assert_eq!(aio::read(&note).await.unwrap(), bytes.as_bytes(), "the note kept");
+            assert_eq!(aio::read(noted.path.join("store")).await.unwrap(), b"kept");
         }
 
         // An acceptance, and an incarnation, of an older build's: refused alike.
         let accepted = host.accepted_path(0x3e);
-        host_fs::write(&accepted, serde_json::to_vec(&child).unwrap()).unwrap();
-        let refused = host.accepted_cell(0x3e).map_err(|err| format!("{err:#}"));
+        aio::write(&accepted, serde_json::to_vec(&child).unwrap()).await.unwrap();
+        let refused = host.accepted_cell(0x3e).await.map_err(|err| format!("{err:#}"));
         let found = serde_json::to_string(&child).unwrap();
         assert_eq!(
             refused,
@@ -1711,8 +1823,8 @@ mod tests {
             ))
         );
         let incarnation = dir.path().join(INCARNATION);
-        host_fs::write(&incarnation, b"12345").unwrap();
-        let refused = open(dir.path()).map(drop).map_err(|err| format!("{err:#}"));
+        aio::write(&incarnation, b"12345").await.unwrap();
+        let refused = open(dir.path()).await.map(drop).map_err(|err| format!("{err:#}"));
         assert_eq!(
             refused,
             Err(format!(
@@ -1721,7 +1833,7 @@ mod tests {
                 incarnation.display()
             ))
         );
-        assert_eq!(host_fs::read(&incarnation).unwrap(), b"12345");
+        assert_eq!(aio::read(&incarnation).await.unwrap(), b"12345");
     }
 
     /// The family's golden corpus (doc-28): each kind of file, each kind of entry, as every
@@ -1796,7 +1908,7 @@ mod tests {
     #[test]
     fn concurrent_notes_for_same_tenant_never_collide() {
         let dir = tempfile::tempdir().unwrap();
-        let host = open(dir.path()).unwrap();
+        let host = futures::executor::block_on(open(dir.path())).unwrap();
         let barrier = Arc::new(std::sync::Barrier::new(9));
         let mut threads = Vec::new();
         for id in 1..=8u64 {
@@ -1807,7 +1919,7 @@ mod tests {
                 barrier.wait();
                 for round in 0..20u64 {
                     let child = CellId { tenant: 0, id: id * 100 + round };
-                    host.note(&entry(&root, child)).unwrap();
+                    futures::executor::block_on(host.note(&entry(&root, child))).unwrap();
                 }
             }));
         }
@@ -1816,23 +1928,23 @@ mod tests {
         threads.push(std::thread::spawn(move || {
             reader_barrier.wait();
             for _ in 0..40 {
-                reader_host.entries().unwrap();
+                futures::executor::block_on(reader_host.entries()).unwrap();
             }
         }));
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(host.entries().unwrap().len(), 8 * 20);
+        assert_eq!(futures::executor::block_on(host.entries()).unwrap().len(), 8 * 20);
     }
 
-    #[test]
-    fn refuse_decommissioned_checks_each_bucket_url_with_same_number() {
+    #[tokio::test]
+    async fn refuse_decommissioned_checks_each_bucket_url_with_same_number() {
         let dir = tempfile::tempdir().unwrap();
-        let host = open(dir.path()).unwrap();
+        let host = open(dir.path()).await.unwrap();
         let bucket_a = dir.path().join("bucket-a");
         let bucket_b = dir.path().join("bucket-b");
-        host_fs::create_dir_all(&bucket_a).unwrap();
-        host_fs::create_dir_all(&bucket_b).unwrap();
+        aio::create_dir_all(&bucket_a).await.unwrap();
+        aio::create_dir_all(&bucket_b).await.unwrap();
         let url_a = format!("file://{}", bucket_a.display());
         let url_b = format!("file://{}", bucket_b.display());
 
@@ -1843,12 +1955,12 @@ mod tests {
         let mut entry_b = entry(dir.path(), CellId { tenant: 0, id: 2 });
         entry_b.origin.parent = CellId { tenant: 0, id: 200 };
         entry_b.bucket = url_b;
-        host.note(&entry_a).unwrap();
-        host.note(&entry_b).unwrap();
+        host.note(&entry_a).await.unwrap();
+        host.note(&entry_b).await.unwrap();
 
         // Decommission this incarnation in whichever bucket `host.entries()` visits SECOND, so the
         // first bucket (not decommissioned) inserts bucket number `0` into `asked`.
-        let entries = host.entries().unwrap();
+        let entries = host.entries().await.unwrap();
         assert_eq!(entries.len(), 2);
         let second_bucket_url = entries[1].bucket.clone();
         let second_parent = entries[1].origin.parent;
@@ -1857,50 +1969,48 @@ mod tests {
             bucket_cell::layout::ephemeral_bucket(second_parent),
         );
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let bucket = crate::host_cell::bucket_in(&host.host_cells, &second_bucket_url).unwrap();
-            let tombstone = bucket_cell::layout::decommissioned(
-                bucket_cell::layout::ephemeral_bucket(second_parent),
-                host.incarnation(),
-            );
-            bucket_cell::Bucket::put(
-                &*bucket,
-                &tombstone,
-                Default::default(),
-                bucket_cell::bucket::PutMode::Create,
-            )
-            .await
-            .unwrap();
+        let bucket = crate::host_cell::bucket_in(&host.host_cells, &second_bucket_url).unwrap();
+        let tombstone = bucket_cell::layout::decommissioned(
+            bucket_cell::layout::ephemeral_bucket(second_parent),
+            host.incarnation(),
+        );
+        bucket_cell::Bucket::put(
+            &*bucket,
+            &tombstone,
+            Default::default(),
+            bucket_cell::bucket::PutMode::Create,
+        )
+        .await
+        .unwrap();
 
-            let err = host.retire_stale().await.expect_err(
-                "retire_stale must refuse when a second bucket decommissioned this incarnation",
-            );
-            assert!(
-                format!("{err:#}").contains("decommissioned"),
-                "expected decommissioned error, got: {err:#}"
-            );
-        });
+        let err = host.retire_stale().await.expect_err(
+            "retire_stale must refuse when a second bucket decommissioned this incarnation",
+        );
+        assert!(
+            format!("{err:#}").contains("decommissioned"),
+            "expected decommissioned error, got: {err:#}"
+        );
     }
 
     /// Review 394 #2398 & review 397 #2429: `accepted_cells` rejects oversized and non-regular
     /// files in `accepted/`, while variable-size `Entry` journal records over 64 KiB remain
     /// readable for frozen format compatibility.
-    #[test]
-    fn oversized_or_non_regular_acceptance_file_is_rejected() {
+    #[tokio::test]
+    async fn oversized_or_non_regular_acceptance_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let host = open(dir.path()).unwrap();
+        let host = open(dir.path()).await.unwrap();
         let big = host.accepted_path(0x99);
-        host_fs::write(&big, vec![b'x'; (MAX_FIXED_RECORD_BYTES as usize) + 1]).unwrap();
-        let err = host.accepted_cells().expect_err("oversized acceptance file must be rejected");
+        aio::write(&big, vec![b'x'; (MAX_FIXED_RECORD_BYTES as usize) + 1]).await.unwrap();
+        let err =
+            host.accepted_cells().await.expect_err("oversized acceptance file must be rejected");
         assert!(format!("{err:#}").contains("exceeds"), "unexpected error: {err:#}");
-        host_fs::remove_file(&big).unwrap();
+        aio::remove_file(&big).await.unwrap();
 
         let subdir = host.accepted_path(0x9a);
-        host_fs::create_dir(&subdir).unwrap();
-        let err = host.accepted_cells().expect_err("directory in accepted/ must be rejected");
+        aio::create_dir(&subdir).await.unwrap();
+        let err = host.accepted_cells().await.expect_err("directory in accepted/ must be rejected");
         assert!(format!("{err:#}").contains("not a regular file"), "unexpected error: {err:#}");
-        host_fs::remove_dir(&subdir).unwrap();
+        aio::remove_dir(&subdir).await.unwrap();
 
         // Variable-size `Entry` records exceeding `MAX_FIXED_RECORD_BYTES` must stay readable.
         let large_entry = Entry {
@@ -1911,22 +2021,22 @@ mod tests {
             epoch: 1,
             migrating: None,
         };
-        host.note(&large_entry).unwrap();
-        assert_eq!(host.entry(large_entry.child).unwrap(), Some(large_entry.clone()));
-        assert_eq!(host.entries().unwrap(), vec![large_entry]);
+        host.note(&large_entry).await.unwrap();
+        assert_eq!(host.entry(large_entry.child).await.unwrap(), Some(large_entry.clone()));
+        assert_eq!(host.entries().await.unwrap(), vec![large_entry]);
 
         // Review 400 #2446: a large corrupt entry with an invalid header must be rejected on its
         // bounded header line without buffering the whole file.
         let corrupt_child = CellId { tenant: 1, id: 778 };
         let corrupt_path = host.entry_path(corrupt_child);
-        host_fs::write(&corrupt_path, vec![b'Z'; MAX_ENTRY_RECORD_BYTES as usize]).unwrap();
+        aio::write(&corrupt_path, vec![b'Z'; MAX_ENTRY_RECORD_BYTES as usize]).await.unwrap();
         let corrupt_err =
-            host.entry(corrupt_child).expect_err("corrupt large entry must be rejected");
+            host.entry(corrupt_child).await.expect_err("corrupt large entry must be rejected");
         assert!(
             corrupt_err.chain().any(|c| c.is::<Format>()),
             "expected Format error on bad header, got: {corrupt_err:#}"
         );
-        host_fs::remove_file(&corrupt_path).unwrap();
+        aio::remove_file(&corrupt_path).await.unwrap();
 
         // Review 402 #2450 & review 397 #2429: entries exceeding `MAX_ENTRY_RECORD_BYTES` are
         // rejected symmetrically on both write (`Host::note`) and read (even with a valid header
@@ -1939,15 +2049,17 @@ mod tests {
             epoch: 1,
             migrating: None,
         };
-        let note_err = host.note(&huge_entry).expect_err("oversized entry note must be rejected");
+        let note_err =
+            host.note(&huge_entry).await.expect_err("oversized entry note must be rejected");
         assert!(format!("{note_err:#}").contains("exceeds"), "unexpected error: {note_err:#}");
         let huge_path = host.entry_path(huge_entry.child);
         let mut huge_json = format!("{HEADER}2\n{{\"bucket\":\"").into_bytes();
         huge_json.resize((MAX_ENTRY_RECORD_BYTES as usize) + 1, b'a');
-        host_fs::write(&huge_path, &huge_json).unwrap();
-        let read_err = host.entry(huge_entry.child).expect_err("oversized entry must be rejected");
+        aio::write(&huge_path, &huge_json).await.unwrap();
+        let read_err =
+            host.entry(huge_entry.child).await.expect_err("oversized entry must be rejected");
         assert!(format!("{read_err:#}").contains("exceeds"), "unexpected error: {read_err:#}");
-        let entries_err = host.entries().expect_err("entries() must reject oversized entry");
+        let entries_err = host.entries().await.expect_err("entries() must reject oversized entry");
         assert!(
             format!("{entries_err:#}").contains("exceeds"),
             "unexpected error: {entries_err:#}"
@@ -1956,10 +2068,10 @@ mod tests {
 
     /// Board 5536: a journal note whose filename does not match its decoded `child` must be
     /// reported as an error by both `entries()` and `entry()` rather than acted on.
-    #[test]
-    fn mismatched_note_filename_is_rejected() {
+    #[tokio::test]
+    async fn mismatched_note_filename_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let host = open(dir.path()).unwrap();
+        let host = open(dir.path()).await.unwrap();
         let child_a = CellId { tenant: 3, id: 9 };
         let child_b = CellId { tenant: 3, id: 10 };
         let entry_b = Entry {
@@ -1972,12 +2084,70 @@ mod tests {
         };
         let bytes = encode_bounded(&entry_b, MAX_ENTRY_RECORD_BYTES).unwrap();
         let wrong_path = host.entry_path(child_a);
-        host_fs::write(&wrong_path, &bytes).unwrap();
+        aio::write(&wrong_path, &bytes).await.unwrap();
 
-        let err = host.entries().expect_err("entries() must reject filename/child mismatch");
+        let err = host.entries().await.expect_err("entries() must reject filename/child mismatch");
         assert!(format!("{err:#}").contains("expected filename"), "unexpected error: {err:#}");
-        let err = host.entry(child_a).expect_err("entry() must reject filename/child mismatch");
+        let err =
+            host.entry(child_a).await.expect_err("entry() must reject filename/child mismatch");
         assert!(format!("{err:#}").contains("expected"), "unexpected error: {err:#}");
         assert!(wrong_path.exists(), "mismatched note must not be silently deleted");
+    }
+
+    /// Review #950 #5468: stale staged files in `accepted/` are reaped by `accepted_cells()`
+    /// while preserving in-flight staged files, and abandoned staging files queued on drop are
+    /// unlinked asynchronously on the next `write_durably`.
+    #[tokio::test]
+    async fn accepted_staged_files_are_reaped_and_abandoned_drained() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = open(dir.path()).await.unwrap();
+        let child = CellId { tenant: 7, id: 42 };
+        host.accept(0x10, child).await.unwrap();
+
+        let stale = dir.path().join(ACCEPTED).join("000000000000g.new.0000000000000001");
+        let in_flight = dir.path().join(ACCEPTED).join("000000000000h.new.0000000000000002");
+        aio::write(&stale, b"stale").await.unwrap();
+        aio::write(&in_flight, b"in-flight").await.unwrap();
+        host.staging.lock().unwrap().insert(in_flight.file_name().unwrap().to_os_string());
+
+        let cells = host.accepted_cells().await.unwrap();
+        assert!(cells.contains(&child));
+        assert!(!aio::exists(&stale).await.unwrap(), "stale accepted staging file must be reaped");
+        assert!(
+            aio::exists(&in_flight).await.unwrap(),
+            "in-flight accepted staging file must not be unlinked"
+        );
+        host.staging.lock().unwrap().remove(in_flight.file_name().unwrap());
+
+        // Queued abandoned temp path (as pushed by `StagingGuard::drop` on abrupt cancellation)
+        // must be unlinked asynchronously on the next `write_durably`.
+        host.abandoned.lock().unwrap().push(in_flight.clone());
+        host.accept(0x11, child).await.unwrap();
+        assert!(
+            !aio::exists(&in_flight).await.unwrap(),
+            "abandoned staging file must be drained on next durable write"
+        );
+
+        // Review #954 #5477 & review #957 #5481: stale `incarnation.new.<16 hex>` in the host
+        // root is reaped on open, while unrelated neighboring files are preserved.
+        let stale_inc = dir.path().join("incarnation.new.0000000000000003");
+        let backup_inc = dir.path().join("incarnation.new.backup");
+        let neighbor = dir.path().join("other.new.0000000000000003");
+        aio::write(&stale_inc, b"stale").await.unwrap();
+        aio::write(&backup_inc, b"keep").await.unwrap();
+        aio::write(&neighbor, b"keep").await.unwrap();
+        let _reopened = open(dir.path()).await.unwrap();
+        assert!(
+            !aio::exists(&stale_inc).await.unwrap(),
+            "stale incarnation staging file in host root must be reaped by open_on"
+        );
+        assert!(
+            aio::exists(&backup_inc).await.unwrap(),
+            "incarnation.new.backup must not be deleted by open_on"
+        );
+        assert!(
+            aio::exists(&neighbor).await.unwrap(),
+            "unrelated *.new.<hex> file in host root must not be deleted by open_on"
+        );
     }
 }

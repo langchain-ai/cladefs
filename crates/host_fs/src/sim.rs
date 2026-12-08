@@ -104,18 +104,32 @@ impl Disk {
     }
 }
 
-/// A simulated host: the simulation's thread, and its node, as `node_local` keys them.
-type Host = (std::thread::ThreadId, Option<madsim::task::NodeId>);
+/// Simulation scope: the live madsim runtime ID (when inside a runtime) and OS thread ID, so
+/// sequential runtimes on the same thread (e.g. `MADSIM_TEST_CHECK_DETERMINISM=1`) never share
+/// simulated disks or fault configuration across runs.
+type SimKey = (Option<u64>, std::thread::ThreadId);
 
-/// Every simulated host's disk, which outlives its kills: paired with the node generation
-/// (`node_local::generation()`) at which it was last used, so a host started again after a kill
-/// or restart finds its disk crashed at its first call after.
+/// A simulated host: its simulation scope and its node ID within that runtime.
+type Host = (SimKey, Option<madsim::task::NodeId>);
+
+fn current_sim() -> SimKey {
+    (node_local::runtime_id(), std::thread::current().id())
+}
+
+fn sim_alive(sim: SimKey) -> bool {
+    sim.0.is_none_or(node_local::is_runtime_live)
+}
+
+/// Every simulated host's disk, which outlives its kills within a runtime: paired with the node
+/// generation (`node_local::generation()`) at which it was last used, so a host started again
+/// after a kill or restart finds its disk crashed at its first call after.
 static DISKS: Mutex<Vec<(Host, u64, Arc<Disk>)>> = Mutex::new(Vec::new());
 
 /// The current host's disk: outside a simulation's node, its thread's.
 fn disk() -> Arc<Disk> {
-    let node = madsim::runtime::Handle::try_current().ok().map(|_| madsim::plugin::node());
-    let host = (std::thread::current().id(), node);
+    let sim = current_sim();
+    let node = sim.0.map(|_| madsim::plugin::node());
+    let host = (sim, node);
     let generation = node_local::generation();
     let mut disks = DISKS.lock().unwrap();
     let found = disks.iter().position(|(of, _, _)| *of == host);
@@ -138,6 +152,9 @@ fn disk() -> Arc<Disk> {
         }
         Some(at) => disks[at].2.clone(),
         None => {
+            // Prune disks belonging to dropped runtimes so repeated runtimes on one thread do not
+            // accumulate stale disks.
+            disks.retain(|((s, _), _, _)| sim_alive(*s));
             let disk = Disk::new(mem::Fs::new(), 0);
             disks.push((host, generation, disk.clone()));
             disk
@@ -156,7 +173,7 @@ pub fn lose(node: madsim::task::NodeId) {
         madsim::runtime::Handle::current().is_exit(node),
         "losing the disk of node {node}, which runs: lose a node killed and down still"
     );
-    let host = (std::thread::current().id(), Some(node));
+    let host = (current_sim(), Some(node));
     DISKS.lock().unwrap().retain(|(of, _, _)| *of != host);
 }
 
@@ -166,7 +183,7 @@ pub fn lose(node: madsim::task::NodeId) {
 /// first call finds it so, crashing nothing, and the two disks go their own ways from then on. A
 /// shadow host booted on it opens what `from`'s daemon left on its disk, where `from` runs on.
 pub fn copy_disk(from: madsim::task::NodeId, to: madsim::task::NodeId) {
-    let simulation = std::thread::current().id();
+    let simulation = current_sim();
     let mut disks = DISKS.lock().unwrap();
     let fs = match disks.iter().find(|(of, _, _)| *of == (simulation, Some(from))) {
         Some((_, _, disk)) => disk.fs.lock().unwrap().clone(),
@@ -180,7 +197,7 @@ pub fn copy_disk(from: madsim::task::NodeId, to: madsim::task::NodeId) {
 /// file and directory by its path from the root (relative), with what `stat` says of it, in
 /// order. What a test compares a disk with as it was before something worked on it (board 15001).
 pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
-    let host = (std::thread::current().id(), Some(node));
+    let host = (current_sim(), Some(node));
     let disks = DISKS.lock().unwrap();
     match disks.iter().find(|(of, _, _)| *of == host) {
         Some((_, _, disk)) => disk.fs.lock().unwrap().walk().into_iter().collect(),
@@ -195,22 +212,22 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
 /// simulations on fresh threads do not retain prior disks in process-wide tables.
 pub fn clear_thread_state() {
     let thread = std::thread::current().id();
-    DISKS.lock().unwrap().retain(|((tid, _), _, _)| *tid != thread);
-    DEAD.lock().unwrap().retain(|((tid, _), _)| *tid != thread);
-    ODDS.lock().unwrap().retain(|(tid, _)| *tid != thread);
+    DISKS.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
+    DEAD.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
+    ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     {
         let mut lat = LATENCY.lock().unwrap();
-        lat.retain(|(tid, _)| *tid != thread);
+        lat.retain(|((_, tid), _)| *tid != thread);
         LATENCY_COUNT.store(lat.len(), Ordering::Release);
     }
     {
         let mut slow = SLOW.lock().unwrap();
-        slow.retain(|((tid, _), _, _)| *tid != thread);
+        slow.retain(|(((_, tid), _), _, _)| *tid != thread);
         SLOW_COUNT.store(slow.len(), Ordering::Release);
     }
     {
         let mut stalled = STALLED.lock().unwrap();
-        stalled.retain(|((tid, _), _, _, tx)| {
+        stalled.retain(|(((_, tid), _), _, _, tx)| {
             if *tid == thread {
                 let _ = tx.send(false);
                 false
@@ -237,7 +254,7 @@ pub fn detach_crashed_volume(node: madsim::task::NodeId, dir: &Path) -> Volume {
         "detaching volume {} from node {node}, which runs: kill the node first",
         dir.display()
     );
-    let host = (std::thread::current().id(), Some(node));
+    let host = (current_sim(), Some(node));
     let seed = madsim::rand::random::<u64>();
     let mut disks = DISKS.lock().unwrap();
     let Some(at) = disks.iter().position(|(of, _, _)| *of == host) else {
@@ -260,11 +277,12 @@ pub fn attach_volume(node: madsim::task::NodeId, dir: &Path, volume: &Volume) {
         "attaching volume {} onto node {node}, which runs: kill the node first",
         dir.display()
     );
-    let host = (std::thread::current().id(), Some(node));
+    let host = (current_sim(), Some(node));
     let mut disks = DISKS.lock().unwrap();
     if let Some(at) = disks.iter().position(|(of, _, _)| *of == host) {
         disks[at].2.fs.lock().unwrap().install_dir(dir, volume);
     } else {
+        disks.retain(|((s, _), _, _)| sim_alive(*s));
         let mut fs = mem::Fs::new();
         fs.install_dir(dir, volume);
         disks.push((host, GIVEN, Disk::new(fs, 0)));
@@ -359,9 +377,10 @@ pub mod faults {
     /// what keeps a shard on each of several disks meets one going away while the others serve
     /// (board 15001). A file opened under it before fails too.
     pub fn kill_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
-        let host = (std::thread::current().id(), Some(node));
+        let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut dead = super::DEAD.lock().unwrap();
+        dead.retain(|((s, _), _)| super::sim_alive(*s));
         if !dead.iter().any(|(of, at)| *of == host && *at == dir) {
             dead.push((host, dir));
         }
@@ -370,7 +389,7 @@ pub mod faults {
     /// cladefs: has the disk at `dir` on `node` that [`kill_disk`] killed serve again, all it
     /// held as it was.
     pub fn revive_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
-        let host = (std::thread::current().id(), Some(node));
+        let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         super::DEAD.lock().unwrap().retain(|(of, at)| !(*of == host && *at == dir));
     }
@@ -378,9 +397,9 @@ pub mod faults {
     /// Has the calls of every host's disk of this simulation fail from now on as `odds` says:
     /// [`Odds::NONE`] heals them.
     pub fn set(odds: Odds) {
-        let simulation = std::thread::current().id();
+        let simulation = super::current_sim();
         let mut all = super::ODDS.lock().unwrap();
-        all.retain(|(of, _)| *of != simulation);
+        all.retain(|(of, _)| *of != simulation && super::sim_alive(*of));
         if odds != Odds::NONE {
             all.push((simulation, odds));
         }
@@ -444,9 +463,9 @@ pub mod faults {
         ] {
             assert!(min <= max, "host_fs::faults::Latency.{name} invalid range {min}..={max}");
         }
-        let simulation = std::thread::current().id();
+        let simulation = super::current_sim();
         let mut all = super::LATENCY.lock().unwrap();
-        all.retain(|(of, _)| *of != simulation);
+        all.retain(|(of, _)| *of != simulation && super::sim_alive(*of));
         if latency != Latency::NONE {
             all.push((simulation, latency));
         }
@@ -460,10 +479,10 @@ pub mod faults {
         dir: &std::path::Path,
         extra: std::time::Duration,
     ) {
-        let host = (std::thread::current().id(), Some(node));
+        let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut slow = super::SLOW.lock().unwrap();
-        slow.retain(|(of, at, _)| !(*of == host && *at == dir));
+        slow.retain(|(of, at, _)| super::sim_alive(of.0) && !(*of == host && *at == dir));
         if !extra.is_zero() {
             slow.push((host, dir, extra));
         }
@@ -472,10 +491,10 @@ pub mod faults {
 
     /// Removes any [`slow_disk`] delay previously injected for `dir` on `node`.
     pub fn heal_slow_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
-        let host = (std::thread::current().id(), Some(node));
+        let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut slow = super::SLOW.lock().unwrap();
-        slow.retain(|(of, at, _)| !(*of == host && *at == dir));
+        slow.retain(|(of, at, _)| super::sim_alive(of.0) && !(*of == host && *at == dir));
         super::SLOW_COUNT.store(slow.len(), std::sync::atomic::Ordering::Release);
     }
 
@@ -483,24 +502,32 @@ pub mod faults {
     /// hung drive or frozen JBOD shard does) until [`unstall_disk`] is called or the task is
     /// cancelled/killed. Healthy mounts on the same host continue serving without stalling.
     pub fn stall_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
-        let host = (std::thread::current().id(), Some(node));
+        let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut stalled = super::STALLED.lock().unwrap();
+        stalled.retain(|(of, _, _, tx)| {
+            if !super::sim_alive(of.0) {
+                let _ = tx.send(false);
+                false
+            } else {
+                true
+            }
+        });
         if !stalled.iter().any(|(of, at, _, _)| *of == host && *at == dir) {
             let id = super::NEXT_STALL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (tx, _rx) = tokio::sync::watch::channel(true);
             stalled.push((host, dir, id, tx));
-            super::STALLED_COUNT.store(stalled.len(), std::sync::atomic::Ordering::Release);
         }
+        super::STALLED_COUNT.store(stalled.len(), std::sync::atomic::Ordering::Release);
     }
 
     /// Releases a disk stalled with [`stall_disk`], waking all tasks waiting on `dir` on `node`.
     pub fn unstall_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
-        let host = (std::thread::current().id(), Some(node));
+        let host = (super::current_sim(), Some(node));
         let dir = super::components(dir);
         let mut stalled = super::STALLED.lock().unwrap();
         stalled.retain(|(of, at, _, tx)| {
-            if *of == host && *at == dir {
+            if !super::sim_alive(of.0) || (*of == host && *at == dir) {
                 let _ = tx.send(false);
                 false
             } else {
@@ -511,8 +538,8 @@ pub mod faults {
     }
 }
 
-// Per-simulation baseline disk latency profiles keyed by simulation ThreadId.
-static LATENCY: Mutex<Vec<(std::thread::ThreadId, faults::Latency)>> = Mutex::new(Vec::new());
+// Per-simulation baseline disk latency profiles keyed by SimKey.
+static LATENCY: Mutex<Vec<(SimKey, faults::Latency)>> = Mutex::new(Vec::new());
 // Fast-path count of active latency profiles (0 avoids locking LATENCY on every async disk scope).
 static LATENCY_COUNT: AtomicUsize = AtomicUsize::new(0);
 // Per-mount slow-disk injections keyed by (Host, mount path components).
@@ -618,7 +645,7 @@ fn check_mount_faults(scope: &mut ScopeActivity, at: &[OsString]) {
     if madsim::runtime::Handle::try_current().is_err() {
         return;
     }
-    let host = (std::thread::current().id(), Some(madsim::plugin::node()));
+    let host = (current_sim(), Some(madsim::plugin::node()));
     if SLOW_COUNT.load(Ordering::Acquire) != 0 {
         let slow = SLOW.lock().unwrap();
         for (of, dir, extra) in slow.iter() {
@@ -713,7 +740,7 @@ fn current_latency() -> faults::Latency {
     if LATENCY_COUNT.load(Ordering::Acquire) == 0 {
         return faults::Latency::NONE;
     }
-    let simulation = std::thread::current().id();
+    let simulation = current_sim();
     LATENCY
         .lock()
         .unwrap()
@@ -798,7 +825,7 @@ static DEAD: Mutex<Vec<(Host, Vec<OsString>)>> = Mutex::new(Vec::new());
 /// host holds it ([`faults::kill_disk`]).
 fn dead(at: &[OsString]) -> io::Result<()> {
     let Ok(_) = madsim::runtime::Handle::try_current() else { return Ok(()) };
-    let host = (std::thread::current().id(), Some(madsim::plugin::node()));
+    let host = (current_sim(), Some(madsim::plugin::node()));
     let dead = DEAD.lock().unwrap();
     match dead.iter().find(|(of, dir)| *of == host && at.starts_with(dir)) {
         Some(_) => Err(errno(libc::EIO)),
@@ -811,9 +838,9 @@ fn dead_at(path: &Path) -> io::Result<()> {
     dead(&components(path))
 }
 
-/// The odds the disks' calls fail at ([`faults::set`]), of each simulation: by its thread, as madsim
-/// runs each on one, so that simulations sharing a process don't share them.
-static ODDS: Mutex<Vec<(std::thread::ThreadId, faults::Odds)>> = Mutex::new(Vec::new());
+/// The odds the disks' calls fail at ([`faults::set`]), of each simulation: by its runtime and
+/// thread, so simulations sharing a process or thread don't share them.
+static ODDS: Mutex<Vec<(SimKey, faults::Odds)>> = Mutex::new(Vec::new());
 
 /// Fails `what`, a call changing a simulated host's disk, adding data if `adds`, as the odds say:
 /// drawn only while they are above none, so that a seed's run with none draws as before; and
@@ -850,7 +877,7 @@ fn read_faulted(what: std::fmt::Arguments<'_>) -> io::Result<()> {
 /// The odds `of` the simulation's faults say, if above none and on a host's node: the
 /// simulation's own calls never fail.
 fn drawn(of: impl Fn(&faults::Odds) -> f64) -> Option<f64> {
-    let simulation = std::thread::current().id();
+    let simulation = current_sim();
     let odds = ODDS.lock().unwrap().iter().find(|(at, _)| *at == simulation).map(|(_, odds)| *odds);
     let odds = odds.map(|odds| of(&odds)).filter(|odds| *odds > 0.0)?;
     madsim::runtime::Handle::try_current().is_ok().then_some(odds)
@@ -948,6 +975,7 @@ impl DirEntry {
 }
 
 /// The entries of a directory of a disk, as they were when it was read.
+#[derive(Debug)]
 pub struct ReadDir(std::vec::IntoIter<DirEntry>);
 
 impl Iterator for ReadDir {

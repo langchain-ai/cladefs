@@ -543,12 +543,20 @@ impl OpenCell {
         let (public, forked_from, fetcher) = match made {
             Ok(made) => made,
             Err(err) => {
-                drop((local, bucket));
+                // Close uploader before closing `local` so `LocalCell` is never dropped unclosed
+                // on an async worker thread (doc-24, TASK-685.3, MADSIM_TEST_SEED=636).
+                local.closing();
                 if let Some(uploader) = uploader {
                     // Boxed (board 16379): a close is a large future, held inline in every
                     // opening's otherwise.
                     Box::pin(uploader.close()).await;
                 }
+                if let Err(close_err) = local.close().await {
+                    log::error!(
+                        "cladefs: closing an extent store after assemble failure: {close_err:#}"
+                    );
+                }
+                drop(bucket);
                 return Err(err);
             }
         };
@@ -577,10 +585,18 @@ impl OpenCell {
         // a `SeqCst` fence BEFORE scanning `host.halts`.
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
-            drop((hydration, evidence, local, bucket));
+            local.closing();
+            drop(hydration);
+            if let Some(evidence) = evidence {
+                evidence.close().await;
+            }
             if let Some(uploader) = uploader {
                 Box::pin(uploader.close()).await;
             }
+            if let Err(close_err) = local.close().await {
+                log::error!("cladefs: closing a revoked/forgotten extent store: {close_err:#}");
+            }
+            drop(bucket);
             return Err(Errno::EACCES.into());
         }
         Ok(Self {

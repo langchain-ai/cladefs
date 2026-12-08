@@ -43,8 +43,11 @@ fn place_refuses_promoting_marker_with_ebusy() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let daemon = crate::Daemon::new();
-    let _ephemeral =
-        cladefs_core::ephemeral_host::open_on(&daemon.host, &dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open_on(
+        &daemon.host,
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
 
     // 1. Ephemeral cell crashed mid-promotion before flipping `store`.
     let eph_path = dir.path().join("eph-promoting");
@@ -186,8 +189,11 @@ fn place_refuses_ephemeral_cell_with_enotsup() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let daemon = crate::Daemon::new();
-    let _ephemeral =
-        cladefs_core::ephemeral_host::open_on(&daemon.host, &dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open_on(
+        &daemon.host,
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
 
     let eph_path = dir.path().join("owned-ephemeral");
     make_ephemeral_cell(&daemon, &eph_path);

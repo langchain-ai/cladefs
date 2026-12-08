@@ -759,7 +759,8 @@ pub(super) async fn migrate_on(
         let Some(_taking) = target::taking_unless_draining(daemon, cell).await else {
             return Err(draining_status());
         };
-        let entry = host_fs::blocking_async(|| host.entry(cell))
+        let entry = host
+            .entry(cell)
             .await
             .map_err(|err| {
                 log::warn!("cladefsd: the journal: {err:#}");
@@ -773,7 +774,7 @@ pub(super) async fn migrate_on(
         // The cell's next epoch, noted before any target hears of it: newer than every
         // migration of the cell before, this host's restarted too.
         let entry = Entry { epoch: entry.epoch + 1, ..entry };
-        host_fs::blocking_async(|| host.note(&entry)).await.map_err(|err| {
+        host.note(&entry).await.map_err(|err| {
             log::warn!("cladefsd: noting {}'s epoch: {err:#}", entry.child);
             control_errno(Errno::EIO)
         })?;
@@ -1378,18 +1379,14 @@ async fn peek_outgoing_child(
     if let Some(cell) = crate::cells::peek_ephemeral_child(path).await? {
         return Ok(Some(cell));
     }
-    let Some(host) = host.cloned() else {
+    let Some(host) = host else {
         return Ok(None);
     };
-    let looking = path.to_owned();
-    crate::cells::blocking(move || {
-        let handed = host.handed_over(&looking).map_err(|err| {
-            log::error!("cladefsd: the journal: {err:#}");
-            Errno::EIO
-        })?;
-        Ok(handed.first().map(|entry| entry.child))
-    })
-    .await
+    let handed = host.handed_over(path).await.map_err(|err| {
+        log::error!("cladefsd: the journal: {err:#}");
+        Errno::EIO
+    })?;
+    Ok(handed.first().map(|entry| entry.child))
 }
 
 /// Acquires `target::taking(child)` BEFORE `cells::hold_cell_alone(path)` (matching
@@ -1560,14 +1557,10 @@ async fn let_go_handed_over_at(
     host: &Arc<ephemeral_host::Host>,
     path: &Path,
 ) -> Result<bool, Errno> {
-    let (journal, looking) = (host.clone(), path.to_owned());
-    let handed = crate::cells::blocking(move || {
-        journal.handed_over(&looking).map_err(|err| {
-            log::error!("cladefsd: the journal: {err:#}");
-            Errno::EIO
-        })
-    })
-    .await?;
+    let handed = host.handed_over(path).await.map_err(|err| {
+        log::error!("cladefsd: the journal: {err:#}");
+        Errno::EIO
+    })?;
     for entry in &handed {
         log::info!("cladefsd: {} handed over: letting it go", entry.child);
         let_go(daemon, host, entry).await?;
@@ -1650,23 +1643,20 @@ async fn ask(
     // Accepted: noted so in the cell's entry, durably, then let go of, as asking again, or the
     // daemon starting again, finds it noted (board 5730).
     let (path, host, peer) = (path.to_owned(), host.clone(), outgoing.peer.clone());
-    let journal = host.clone();
-    let handed = crate::cells::blocking(move || {
-        let cell = local_cell::host_cell(&path).map_err(|_| Errno::EIO)?;
-        let entry = journal.entry(cell).map_err(|err| {
-            log::warn!("cladefsd: the journal: {err:#}");
-            Errno::EIO
-        })?;
-        let entry = entry.ok_or(Errno::EIO)?;
-        let handed =
-            Entry { migrating: Some(Migrating::HandedOver { id: migration, peer }), ..entry };
-        journal.note(&handed).map_err(|err| {
-            log::warn!("cladefsd: noting {} handed over: {err:#}", path.display());
-            Errno::EIO
-        })?;
-        Ok(handed)
-    })
-    .await?;
+    let cell_path = path.clone();
+    let cell =
+        crate::cells::blocking(move || local_cell::host_cell(&cell_path).map_err(|_| Errno::EIO))
+            .await?;
+    let entry = host.entry(cell).await.map_err(|err| {
+        log::warn!("cladefsd: the journal: {err:#}");
+        Errno::EIO
+    })?;
+    let entry = entry.ok_or(Errno::EIO)?;
+    let handed = Entry { migrating: Some(Migrating::HandedOver { id: migration, peer }), ..entry };
+    host.note(&handed).await.map_err(|err| {
+        log::warn!("cladefsd: noting {} handed over: {err:#}", path.display());
+        Errno::EIO
+    })?;
     let_go(daemon, &host, &handed).await
 }
 
@@ -1779,7 +1769,8 @@ pub(super) async fn wait_hand_over_on(
                         let ready_on_disk = if blocked_by_marker {
                             false
                         } else {
-                            let entry = host_fs::blocking_async(|| host.entry(cell))
+                            let entry = host
+                                .entry(cell)
                                 .await
                                 .map_err(|err| status("reading ephemeral journal entry", err))?;
                             match entry {
@@ -1797,7 +1788,8 @@ pub(super) async fn wait_hand_over_on(
                                     if !same {
                                         false
                                     } else if migration != 0
-                                        && host_fs::blocking_async(|| host.accepted_cell(migration))
+                                        && host
+                                            .accepted_cell(migration)
                                             .await
                                             .map_err(|err| status("reading its acceptance", err))?
                                             != Some(cell)
@@ -1834,10 +1826,10 @@ pub(super) async fn wait_hand_over_on(
                                 }
                                 Some(_) => false,
                                 None if migration == 0 => {
-                                    let has_accepted =
-                                        host_fs::blocking_async(|| host.has_accepted_for(cell))
-                                            .await
-                                            .map_err(|err| status("reading acceptances", err))?;
+                                    let has_accepted = host
+                                        .has_accepted_for(cell)
+                                        .await
+                                        .map_err(|err| status("reading acceptances", err))?;
                                     if has_accepted {
                                         false
                                     } else {
@@ -1930,17 +1922,18 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     // Nothing of it under way, given up or handed over: nothing to end, its guest running or not.
     // A hand-over gives it up only under way, which a migration begun since is.
     let under_way = daemon.migrations.outgoing.lock().unwrap().contains_key(&path);
-    let (journal, looking) = (host.clone(), path.clone());
-    let (handed, has_marker) = crate::cells::blocking(move || {
-        let handed = journal.handed_over(&looking).map_err(|err| {
-            log::error!("cladefsd: the journal: {err:#}");
-            Errno::EIO
-        })?;
-        let has_marker = !under_way && handed.is_empty() && marker_at(&looking)?.is_some();
-        Ok((handed, has_marker))
-    })
-    .await
-    .map_err(control_errno)?;
+    let handed = host.handed_over(&path).await.map_err(|err| {
+        log::error!("cladefsd: the journal: {err:#}");
+        control_errno(Errno::EIO)
+    })?;
+    let has_marker = if !under_way && handed.is_empty() {
+        let looking = path.clone();
+        crate::cells::blocking(move || Ok(marker_at(&looking)?.is_some()))
+            .await
+            .map_err(control_errno)?
+    } else {
+        false
+    };
     if !under_way && handed.is_empty() && !has_marker {
         return Err(control_errno(Errno::ENOENT));
     }
@@ -2156,25 +2149,24 @@ async fn let_go(
         taint.ref_key = None;
     }
     drop(taint);
-    let journal = host.clone();
-    let retired = crate::cells::blocking(move || {
-        let retired = retired.and_then(|()| journal.forget(child));
-        match retired {
-            Ok(()) => Ok(()),
-            // The entry gone, its directory's sync failing: let go of all the same (board 5721), as
-            // asking again would find nothing to go on from (`ENOENT`). A crash may bring the entry
-            // back, which the daemon starting lets go of again, each step again as before.
-            Err(err) if matches!(journal.entry(child), Ok(None)) => {
-                log::warn!("cladefsd: {child} let go of, its entry's removal not durable: {err:#}");
-                Ok(())
-            }
-            Err(err) => {
-                log::warn!("cladefsd: retiring {child}'s reference, handed over: {err:#}");
-                Err(Errno::EIO)
-            }
+    let retired = match retired {
+        Ok(()) => host.forget(child).await,
+        Err(err) => Err(err),
+    };
+    match retired {
+        Ok(()) => Ok(()),
+        // The entry gone, its directory's sync failing: let go of all the same (board 5721), as
+        // asking again would find nothing to go on from (`ENOENT`). A crash may bring the entry
+        // back, which the daemon starting lets go of again, each step again as before.
+        Err(err) if matches!(host.entry(child).await, Ok(None)) => {
+            log::warn!("cladefsd: {child} let go of, its entry's removal not durable: {err:#}");
+            Ok(())
         }
-    });
-    retired.await
+        Err(err) => {
+            log::warn!("cladefsd: retiring {child}'s reference, handed over: {err:#}");
+            Err(Errno::EIO)
+        }
+    }
 }
 
 /// Tells the target at `peer` it may forget it accepted `migration`, its cell let go of here
@@ -2196,7 +2188,7 @@ pub(super) async fn let_go_handed_over_on(
     host: &Arc<ephemeral_host::Host>,
 ) -> anyhow::Result<usize> {
     let mut let_go_of = 0;
-    for entry in host_fs::blocking_async(|| host.entries()).await? {
+    for entry in host.entries().await? {
         if !matches!(entry.migrating, Some(Migrating::HandedOver { .. })) {
             continue;
         }
@@ -2446,9 +2438,7 @@ pub(super) mod target {
         migration: u64,
     ) -> Result<Option<Entry>, Status> {
         // As the request served before this one left it.
-        let Some(entry) =
-            host_fs::blocking_async(|| host.receiving(migration)).await.map_err(journal)?
-        else {
+        let Some(entry) = host.receiving(migration).await.map_err(journal)? else {
             return Ok(None);
         };
         if !daemon.migrations.prepared.lock().unwrap().contains_key(&migration) {
@@ -2474,9 +2464,7 @@ pub(super) mod target {
         host: &Arc<ephemeral_host::Host>,
         migration: u64,
     ) -> Result<Option<(Taking, Entry)>, Status> {
-        let Some(entry) =
-            host_fs::blocking_async(|| host.receiving(migration)).await.map_err(journal)?
-        else {
+        let Some(entry) = host.receiving(migration).await.map_err(journal)? else {
             return Ok(None);
         };
         let taking = taking(daemon, entry.child).await;
@@ -2520,8 +2508,7 @@ pub(super) mod target {
         migration: u64,
         purpose: NotePurpose,
     ) -> Result<Option<(Entry, bool)>, Status> {
-        let Some(entry) = host_fs::blocking_async(|| host.entry(child)).await.map_err(journal)?
-        else {
+        let Some(entry) = host.entry(child).await.map_err(journal)? else {
             daemon.migrations.clear_verified_accepted(migration, child);
             return Ok(None);
         };
@@ -2628,8 +2615,7 @@ pub(super) mod target {
             }
         }
         let taken = Entry { migrating: None, ..entry };
-        host_fs::blocking_async(|| host.note(&taken).map_err(|err| status("noting the cell", err)))
-            .await?;
+        host.note(&taken).await.map_err(|err| status("noting the cell", err))?;
         daemon.migrations.note_verified_accepted(migration, child);
         Ok(Some((taken, from_receiving)))
     }
@@ -2742,7 +2728,7 @@ pub(super) mod target {
         /// source's naming none among them, or its bucket is not this host's, or it requests a
         /// bucket-backed migration, or this host takes no ephemeral migrations; `INVALID_ARGUMENT`
         /// if its `to` names no allowed new cell path.
-        pub(crate) fn decode(
+        pub(crate) async fn decode(
             daemon: &Daemon,
             request: MigratePrepareRequest,
         ) -> Result<Self, Status> {
@@ -2805,6 +2791,7 @@ pub(super) mod target {
                 let existing = match ephemeral_host::host_on(&daemon.host) {
                     Ok(host) => host
                         .entry(child)
+                        .await
                         .map_err(|err| status("reading ephemeral host entry", err))?
                         .filter(|e| {
                             matches!(e.migrating, Some(Migrating::Receiving { id, .. }) if id == migration)
@@ -2822,17 +2809,22 @@ pub(super) mod target {
                             "no managed disks configured for incoming migrations",
                         )
                     })?;
-                    let disk = pool.pick_disk().map_err(|_| {
-                        Status::resource_exhausted(format!(
-                            "migration {migration:x}: no writable disk with spare space"
-                        ))
-                    })?;
-                    crate::disks::DiskPool::ensure_tenant_dir(&disk, tenant).map_err(|errno| {
-                        Status::internal(format!(
-                            "migration {migration:x}: creating tenant dir: {errno}"
-                        ))
-                    })?;
-                    crate::disks::DiskPool::cell_path(&disk, child)
+                    host_fs::blocking_async(|| -> Result<PathBuf, Status> {
+                        let disk = pool.pick_disk().map_err(|_| {
+                            Status::resource_exhausted(format!(
+                                "migration {migration:x}: no writable disk with spare space"
+                            ))
+                        })?;
+                        crate::disks::DiskPool::ensure_tenant_dir(&disk, tenant).map_err(
+                            |errno| {
+                                Status::internal(format!(
+                                    "migration {migration:x}: creating tenant dir: {errno}"
+                                ))
+                            },
+                        )?;
+                        Ok(crate::disks::DiskPool::cell_path(&disk, child))
+                    })
+                    .await?
                 }
             } else {
                 let roots = cells_roots(daemon).map_err(Status::failed_precondition)?;
@@ -2860,7 +2852,7 @@ pub(super) mod target {
         daemon: &Arc<Daemon>,
         request: MigratePrepareRequest,
     ) -> Result<(u64, u64), Status> {
-        let prepare = host_fs::blocking_async(|| Prepare::decode(daemon, request)).await?;
+        let prepare = Prepare::decode(daemon, request).await?;
         to_the_end(daemon, take(Arc::clone(daemon), prepare)).await
     }
 
@@ -2891,15 +2883,12 @@ pub(super) mod target {
             return Err(Status::unavailable("buggify: target prepare unavailable"));
         }
         // Its source has its answer: asked again, late.
-        if host_fs::blocking_async(|| host.accepted(migration))
-            .await
-            .map_err(|err| status("reading its acceptance", err))?
-        {
+        if host.accepted(migration).await.map_err(|err| status("reading its acceptance", err))? {
             return Err(Status::already_exists(format!("migration {migration:x} accepted")));
         }
         // Another cell's migration going to the same path: the later rename would fail, or find
         // the other cell there.
-        let entries = host_fs::blocking_async(|| host.entries()).await.map_err(journal)?;
+        let entries = host.entries().await.map_err(journal)?;
         if let Some(other) = entries
             .iter()
             .find(|other| other.path == path && other.child != child && other.receiving().is_some())
@@ -2931,7 +2920,7 @@ pub(super) mod target {
             }
             // Prepared by a daemon before this one, whose staging it trusts not: taken afresh.
             Some((found, Some(Migrating::Receiving { id, .. }))) if *id == migration => {
-                host.drop_moved(found).map_err(journal)?;
+                host.drop_moved(found).await.map_err(journal)?;
                 None
             }
             Some((found, Some(Migrating::Receiving { id: older, .. }))) if found.epoch < epoch => {
@@ -2940,7 +2929,7 @@ pub(super) mod target {
                 // supersede or delete its moved cell directory (board 15088): release our per-cell
                 // lock so `finish_accepted` -> `noted_taken` can finish noting it taken without
                 // self-deadlocking, then refuse the superseding prepare.
-                if host_fs::blocking_async(|| host.accepted(*older)).await.map_err(journal)? {
+                if host.accepted(*older).await.map_err(journal)? {
                     let older = *older;
                     drop(_taking);
                     finish_accepted(&daemon, &host, older).await?;
@@ -2985,12 +2974,10 @@ pub(super) mod target {
             // #2393) so a preserved acceptance entry with a missing directory is never retired or
             // replaced before the source's retry is answered.
             Some((found, None))
-                if !host_fs::blocking_async(|| host_fs::exists(&found.path)).await.map_err(
-                    |err| status(format_args!("a stat of {}", found.path.display()), err),
-                )? && !host_fs::blocking_async(|| host.has_accepted_for(found.child))
-                    .await
-                    .map_err(journal)?
-                    && matches!(host.holds(found), Ok(false)) =>
+                if !host_fs::aio::exists(&found.path).await.map_err(|err| {
+                    status(format_args!("a stat of {}", found.path.display()), err)
+                })? && !host.has_accepted_for(found.child).await.map_err(journal)?
+                    && matches!(host.holds(found).await, Ok(false)) =>
             {
                 log::info!("cladefsd: {child} noted here, held not: its entry retired");
                 retire(&daemon, &host, found, RetireKind::Stale).await?;
@@ -3048,9 +3035,7 @@ pub(super) mod target {
             token.unwrap_or_else(|| node_local::sim_random_u64().unwrap_or_else(rand::random) | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
         let entry = Entry { child, origin, path, bucket, epoch, migrating };
-        host_fs::blocking_async(|| host.note(&entry))
-            .await
-            .map_err(|err| status("noting the cell", err))?;
+        host.note(&entry).await.map_err(|err| status("noting the cell", err))?;
         heard_prepared(&daemon, migration);
         // The older migration's files dropped once no entry names it: dropped part way, a staging
         // an entry names is one a retry of its migration may take for whole (board 5721).
@@ -3125,7 +3110,7 @@ pub(super) mod target {
         origin: Origin,
         bucket: &str,
     ) -> Result<bool, Status> {
-        host.drop_moved(found).map_err(journal)?;
+        host.drop_moved(found).await.map_err(journal)?;
         if (found.origin, found.bucket.as_str()) != (origin, bucket) {
             retire(daemon, host, found, RetireKind::Supersede).await?;
             return Ok(true);
@@ -3213,15 +3198,11 @@ pub(super) mod target {
             }
             let remote_ok = remote.is_ok();
             let retired = match remote {
-                Ok(()) => host_fs::blocking_async(|| host_bg.forget(entry_bg.child)).await,
+                Ok(()) => host_bg.forget(entry_bg.child).await,
                 Err(err) => Err(err),
             };
             let entry_gone = retired.is_ok()
-                || (remote_ok
-                    && matches!(
-                        host_fs::blocking_async(|| host_bg.entry(entry_bg.child)).await,
-                        Ok(None)
-                    ));
+                || (remote_ok && matches!(host_bg.entry(entry_bg.child).await, Ok(None)));
             // For `RetireKind::Supersede`, complete supersession bookkeeping and drop staging
             // BEFORE signaling `tx.send` (while still holding `_guard`) whenever the old journal
             // entry is confirmed absent—even if `sync_dir` failed after unlink—eliminating any
@@ -3312,9 +3293,7 @@ pub(super) mod target {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         };
-        let Some(entry) =
-            host_fs::blocking_async(|| host.receiving(migration)).await.map_err(journal)?
-        else {
+        let Some(entry) = host.receiving(migration).await.map_err(journal)? else {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         };
         // Only the cell-lock wait is cancellable; once `taking` is held, both stale-entry
@@ -3580,10 +3559,7 @@ pub(super) mod target {
                 host.incarnation()
             )));
         }
-        if host_fs::blocking_async(|| host.accepted(migration))
-            .await
-            .map_err(|err| status("reading its acceptance", err))?
-        {
+        if host.accepted(migration).await.map_err(|err| status("reading its acceptance", err))? {
             finish_accepted(&daemon, &host, migration).await?;
             return Ok(true);
         }
@@ -3591,7 +3567,8 @@ pub(super) mod target {
             // An overlapping hand-over may have durably accepted the cell and cleared `Receiving`
             // while we waited for the per-cell lock: recheck durable acceptance so we never reply
             // `false` (refused) after acceptance (review 273 #1512).
-            if host_fs::blocking_async(|| host.accepted(migration))
+            if host
+                .accepted(migration)
                 .await
                 .map_err(|err| status("reading its acceptance", err))?
             {
@@ -3704,27 +3681,23 @@ pub(super) mod target {
             }
         }
         let incarnation = host.incarnation();
-        let daemon_for_accept = Arc::clone(&daemon);
-        off(move || {
-            fail::fail_point!("migration::accepting");
-            host.accept(migration, taken.child)
-                .map_err(|err| status("remembering it accepted", err))?;
-            // Once acceptance is durable, clear renewable state immediately so a post-accept
-            // noting or promotion-transfer failure cannot leave `renew` succeeding (review 337
-            // #2010).
-            daemon_for_accept.migrations.prepared.lock().unwrap().remove(&migration);
-            daemon_for_accept.migrations.heard.lock().unwrap().remove(&migration);
-            fail::fail_point!("migration::noting_taken", |_| {
-                Err(status("noting the cell", "failpoint migration::noting_taken"))
-            });
-            if bucket_cell::buggify_fault!("migration::noting_taken_err", 0.10) {
-                return Err(status("noting the cell", "buggify: migration::noting_taken"));
-            }
-            host.note(&taken).map_err(|err| status("noting the cell", err))?;
-            daemon_for_accept.migrations.note_verified_accepted(migration, taken.child);
-            Ok(())
-        })
-        .await?;
+        fail::fail_point!("migration::accepting");
+        host.accept(migration, taken.child)
+            .await
+            .map_err(|err| status("remembering it accepted", err))?;
+        // Once acceptance is durable, clear renewable state immediately so a post-accept
+        // noting or promotion-transfer failure cannot leave `renew` succeeding (review 337
+        // #2010).
+        daemon.migrations.prepared.lock().unwrap().remove(&migration);
+        daemon.migrations.heard.lock().unwrap().remove(&migration);
+        fail::fail_point!("migration::noting_taken", |_| {
+            Err(status("noting the cell", "failpoint migration::noting_taken"))
+        });
+        if bucket_cell::buggify_fault!("migration::noting_taken_err", 0.10) {
+            return Err(status("noting the cell", "buggify: migration::noting_taken"));
+        }
+        host.note(&taken).await.map_err(|err| status("noting the cell", err))?;
+        daemon.migrations.note_verified_accepted(migration, taken.child);
         // Transfer any staged `Head::promoting` ownership ONLY AFTER `host.accept` succeeds so a
         // refused or failed acceptance never leaves the destination owning a live source cell's
         // staged head; retries after a post-accept timeout finish transfer in the `accepted_before`
@@ -3838,9 +3811,7 @@ pub(super) mod target {
         // 5721): its acceptance made durable again, and the cell noted taken. A failure past
         // the acceptance's writing left it there but not for good; answered yes at once, a
         // crash then lost it, and its entry, its cell's source having let the cell go.
-        let Some(child) =
-            host_fs::blocking_async(|| host.accepted_cell(migration)).await.map_err(journal)?
-        else {
+        let Some(child) = host.accepted_cell(migration).await.map_err(journal)? else {
             forget(daemon, migration);
             return Ok(());
         };
@@ -3855,14 +3826,14 @@ pub(super) mod target {
         // guest writer (review 355 #2093), never skipping `transfer_promotion` (review 356 #2103),
         // and always durably finalizing a `Receiving` journal entry (review 356 #2104).
         let _taking = taking(daemon, child).await;
-        let still_accepted = host_fs::blocking_async(|| -> Result<bool, Status> {
-            if !host.accepted(migration).map_err(journal)? {
-                return Ok(false);
-            }
-            host.accept(migration, child).map_err(|err| status("remembering it accepted", err))?;
-            Ok(true)
-        })
-        .await?;
+        let still_accepted = if !host.accepted(migration).await.map_err(journal)? {
+            false
+        } else {
+            host.accept(migration, child)
+                .await
+                .map_err(|err| status("remembering it accepted", err))?;
+            true
+        };
         // Ensure renewable state is cleared even when resuming acceptance after a prior failure
         // (review 337 #2010).
         forget(daemon, migration);
@@ -3936,10 +3907,7 @@ pub(super) mod target {
 
     async fn give_up(daemon: Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        if host_fs::blocking_async(|| host.accepted(migration))
-            .await
-            .map_err(|err| status("reading its acceptance", err))?
-        {
+        if host.accepted(migration).await.map_err(|err| status("reading its acceptance", err))? {
             return Ok(());
         }
         // Accepted while this waited its turn: refused not ([`refuse`]).
@@ -3974,7 +3942,8 @@ pub(super) mod target {
             // acknowledge a migration once refusal starts (from `prepare`, `held`, `take_over`,
             // `abort`, or `reap_idle`, review 330 #1955, review 331 #1963).
             mark_retiring(daemon, migration);
-            if host_fs::blocking_async(|| host.accepted(migration))
+            if host
+                .accepted(migration)
                 .await
                 .map_err(|err| status("reading its acceptance", err))?
             {
@@ -3983,11 +3952,9 @@ pub(super) mod target {
                 // writing may have failed past its rename, before its directory's sync, which a crash
                 // then undid, the cell noted taken here while its source, refused, served it again
                 // (Codex's review, hotbed review 86).
-                host_fs::blocking_async(|| {
-                    host.accept(migration, entry.child)
-                        .map_err(|err| status("remembering it accepted", err))
-                })
-                .await?;
+                host.accept(migration, entry.child)
+                    .await
+                    .map_err(|err| status("remembering it accepted", err))?;
                 // Run the same held-state validation as `finish_accepted` before finalizing the
                 // journal entry or publishing a successful `WaitEphemeralHandOver` outcome so idle
                 // reaping never finalizes a damaged `Receiving` cell (review 394 #2392).
@@ -4015,7 +3982,7 @@ pub(super) mod target {
             daemon.migrations.clear_verified_accepted(migration, entry.child);
         }
         let retired = async {
-            host.drop_moved(entry).map_err(journal)?;
+            host.drop_moved(entry).await.map_err(journal)?;
             retire(daemon, host, entry, RetireKind::Refuse).await
         }
         .await;
@@ -4074,16 +4041,18 @@ pub(super) mod target {
     /// more (board 5734). The cell noted taken first, durably ([`note_taken_held`]).
     pub(crate) async fn release(daemon: &Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        // Return immediately when no acceptance record exists so a premature `Release` never
+        // Return without unlinking when no acceptance record exists so a premature `Release` never
         // discards an active `Receiving` transfer or races to unlink a concurrent `host.accept`
-        // before `host.note(&taken)` runs (review 339 #2024, review 341 #2026).
-        let Some(child) =
-            host_fs::blocking_async(|| host.accepted_cell(migration)).await.map_err(journal)?
-        else {
+        // before `host.note(&taken)` runs (review 339 #2024, review 341 #2026), while still
+        // syncing `accepted/` so a retried `Release` after a failed directory sync makes any
+        // prior unlink durable before acknowledging (review #954 #5476).
+        let Some(child) = host.accepted_cell(migration).await.map_err(journal)? else {
+            host.sync_accepted().await.map_err(|err| status("syncing accepted directory", err))?;
             return Ok(());
         };
         let _taking = taking(daemon, child).await;
-        if !host_fs::blocking_async(|| host.accepted(migration)).await.map_err(journal)? {
+        if !host.accepted(migration).await.map_err(journal)? {
+            host.sync_accepted().await.map_err(|err| status("syncing accepted directory", err))?;
             return Ok(());
         }
         // `_taking` serializes against `hand_over_on`, `abort_on`, `migrate_on`,
@@ -4094,9 +4063,7 @@ pub(super) mod target {
         let _ = note_taken_held(daemon, &host, child, migration, NotePurpose::Release).await?;
         daemon.migrations.clear_verified_accepted(migration, child);
         forget(daemon, migration);
-        host_fs::blocking_async(|| host.release(migration))
-            .await
-            .map_err(|err| status("forgetting it accepted", err))
+        host.release(migration).await.map_err(|err| status("forgetting it accepted", err))
     }
 
     /// Gives up, every so often, each migration being taken on `daemon` that it heard nothing of
@@ -4133,7 +4100,8 @@ pub(super) mod target {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
             return Ok(());
         };
-        let ephemeral_taken: Vec<u64> = host_fs::blocking_async(|| host.entries())
+        let ephemeral_taken: Vec<u64> = host
+            .entries()
             .await
             .map_err(journal)?
             .iter()
@@ -4390,7 +4358,11 @@ pub(super) mod target {
             );
             let cells_root = daemon.disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
             (
-                ephemeral_host::open_on(&daemon.host, &cells_root.join("ephemeral")).unwrap(),
+                futures::executor::block_on(ephemeral_host::open_on(
+                    &daemon.host,
+                    &cells_root.join("ephemeral"),
+                ))
+                .unwrap(),
                 cells_root,
             )
         }
@@ -4549,7 +4521,11 @@ pub(super) mod target {
                     "{name}"
                 );
             }
-            assert_eq!(host.entries().unwrap(), vec![], "nothing noted");
+            assert_eq!(
+                futures::executor::block_on(host.entries()).unwrap(),
+                vec![],
+                "nothing noted"
+            );
             assert_eq!(listed(&root), before, "nothing made");
             assert_eq!(listed(outside.path()), vec!["alias".to_owned()], "nothing made");
         }
@@ -4606,8 +4582,12 @@ pub(super) mod target {
                 assert_eq!(answered, Ok(false), "{migration:x}");
                 assert!(!cell.exists(), "taken into place");
                 assert!(!staged.exists(), "what it took kept");
-                assert_eq!(host.entries().unwrap(), vec![], "its entry kept");
-                assert!(!host.accepted(migration).unwrap());
+                assert_eq!(
+                    futures::executor::block_on(host.entries()).unwrap(),
+                    vec![],
+                    "its entry kept"
+                );
+                assert!(!futures::executor::block_on(host.accepted(migration)).unwrap());
             }
         }
 
@@ -4683,7 +4663,7 @@ pub(super) mod target {
                 cell.join(local_cell::LOCAL_CHECKPOINT).exists()
             );
             assert!(!cell.exists(), "corrupt cell directory must not be moved into place");
-            assert!(!host.accepted(migration).unwrap());
+            assert!(!futures::executor::block_on(host.accepted(migration)).unwrap());
         }
 
         /// A source hand-over must write its durable marker away from the control worker.
@@ -5044,9 +5024,9 @@ pub(super) mod target {
             fail::remove("migration::noting_taken");
             assert_eq!(handed, Err(Code::Internal), "its noting of the cell taken failing");
             assert_eq!(aborted, Ok(()));
-            assert!(host.accepted(migration).unwrap());
+            assert!(futures::executor::block_on(host.accepted(migration)).unwrap());
             assert!(cell.exists(), "the cell accepted, given up");
-            let noted = host.entry(child).unwrap();
+            let noted = futures::executor::block_on(host.entry(child)).unwrap();
             assert!(matches!(noted, Some(Entry { migrating: None, .. })), "{noted:?}");
             let again =
                 runtime.block_on(hand_over(&daemon, request)).map_err(|status| status.code());
@@ -5142,9 +5122,9 @@ pub(super) mod target {
             fail::remove("migration::noting_taken");
             assert_eq!(handed, Err(Code::Internal), "its noting of the cell taken failing");
             assert_eq!(aborted, Ok(()));
-            assert!(host.accepted(migration).unwrap());
+            assert!(futures::executor::block_on(host.accepted(migration)).unwrap());
             assert!(cell.exists(), "the cell accepted, given up");
-            let noted = host.entry(child).unwrap();
+            let noted = futures::executor::block_on(host.entry(child)).unwrap();
             assert!(matches!(noted, Some(Entry { migrating: None, .. })), "{noted:?}");
             let again = runtime
                 .block_on(hand_over(&daemon, request.clone()))
@@ -5514,7 +5494,11 @@ pub(super) mod target {
 
             let failed = runtime.block_on(prepare(&daemon, prepare_of(migration, &cell)));
             assert!(failed.is_err(), "prepare must fail when staging directory cannot be created");
-            assert_eq!(host.entries().unwrap(), vec![], "failed prepare rolled back journal entry");
+            assert_eq!(
+                futures::executor::block_on(host.entries()).unwrap(),
+                vec![],
+                "failed prepare rolled back journal entry"
+            );
             assert!(
                 !daemon.migrations.prepared.lock().unwrap().contains_key(&migration),
                 "failed prepare must not be marked prepared"
@@ -5551,7 +5535,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: migration, token: 0x99 }),
             };
-            host.note(&orphan).unwrap();
+            futures::executor::block_on(host.note(&orphan)).unwrap();
             let refused_orphan = runtime.block_on(hand_over(
                 &daemon,
                 MigrateHandOverRequest {
@@ -5571,7 +5555,7 @@ pub(super) mod target {
             ));
             assert_eq!(refused_orphan.map_err(|s| s.code()), Ok(false));
 
-            host.note(&orphan).unwrap();
+            futures::executor::block_on(host.note(&orphan)).unwrap();
             std::fs::remove_file(&staged).unwrap();
             let (incarnation, token) =
                 runtime.block_on(prepare(&daemon, prepare_of(migration, &cell))).unwrap();
@@ -5748,12 +5732,14 @@ pub(super) mod target {
                 .await
                 .unwrap()
             });
-            let entry = host.entry(child).unwrap().expect("forked ephemeral entry");
+            let entry = futures::executor::block_on(host.entry(child))
+                .unwrap()
+                .expect("forked ephemeral entry");
             let origin = entry.origin;
             let bucket = entry.bucket;
             // Remove the source's journal entry on `host` since this test uses one `host`
             // instance to simulate the target receiving `child` from another host.
-            host.forget(child).unwrap();
+            futures::executor::block_on(host.forget(child)).unwrap();
             let req = MigratePrepareRequest {
                 tenant: child.tenant,
                 cell: child.id,
@@ -5827,10 +5813,18 @@ pub(super) mod target {
             let handed = runtime.block_on(hand_over(&daemon, hand_over_m1.clone()));
             fail::remove("migration::noting_taken");
             assert_eq!(handed.map_err(|s| s.code()), Err(Code::Internal));
-            assert!(host.accepted(m1).unwrap(), "M1 must be durably accepted");
-            let entry = host.entry(child).unwrap().expect("journal entry present");
+            assert!(
+                futures::executor::block_on(host.accepted(m1)).unwrap(),
+                "M1 must be durably accepted"
+            );
+            let entry = futures::executor::block_on(host.entry(child))
+                .unwrap()
+                .expect("journal entry present");
             assert!(entry.receiving().is_some(), "entry still Receiving after noting_taken failed");
-            assert!(host.holds(&entry).unwrap(), "target must hold the moved cell directory");
+            assert!(
+                futures::executor::block_on(host.holds(&entry)).unwrap(),
+                "target must hold the moved cell directory"
+            );
 
             // A superseding MigratePrepare for the same cell with higher epoch arrives before
             // M1's retry notes the cell taken. It must NOT delete the already-accepted cell.
@@ -5886,8 +5880,13 @@ pub(super) mod target {
             let handed = runtime.block_on(hand_over(&daemon, hand_over_m1));
             fail::remove("migration::accepting");
             assert!(handed.is_err(), "hand-over must fail before acceptance");
-            assert!(!host.accepted(m1).unwrap(), "M1 must NOT be accepted");
-            let entry = host.entry(child).unwrap().expect("journal entry present");
+            assert!(
+                !futures::executor::block_on(host.accepted(m1)).unwrap(),
+                "M1 must NOT be accepted"
+            );
+            let entry = futures::executor::block_on(host.entry(child))
+                .unwrap()
+                .expect("journal entry present");
             assert!(entry.receiving().is_some(), "entry must still be Migrating::Receiving");
             assert!(cell.exists(), "cell directory was already moved into place before accept");
 
@@ -5924,8 +5923,11 @@ pub(super) mod target {
             // intact fork with `EBUSY` (review 323 #1894, review 337 #2007).
             let fresh_daemon = Daemon::new();
             let fresh_journal_dir = dir.path().join("fresh-ephemeral");
-            let _fresh_eph =
-                ephemeral_host::open_on(&fresh_daemon.host, &fresh_journal_dir).unwrap();
+            let _fresh_eph = futures::executor::block_on(ephemeral_host::open_on(
+                &fresh_daemon.host,
+                &fresh_journal_dir,
+            ))
+            .unwrap();
             let prep_fresh =
                 runtime.block_on(crate::promote::prepare_on(&fresh_daemon, cell.clone(), 0));
             assert_eq!(
@@ -6038,11 +6040,10 @@ pub(super) mod target {
                 bucket_backed: false,
             };
             let ans_missing = runtime.block_on(hand_over(&daemon, req_missing)).unwrap();
-            let missing_holds = host
-                .entry(child_missing)
-                .unwrap()
-                .as_ref()
-                .map(|e| host.holds(e).map_err(|err| format!("{err:#}")));
+            let missing_holds =
+                futures::executor::block_on(host.entry(child_missing)).unwrap().as_ref().map(|e| {
+                    futures::executor::block_on(host.holds(e)).map_err(|err| format!("{err:#}"))
+                });
 
             // Sub-case B: real ephemeral cell whose `local-checkpoint` has `parent() == None`
             // (different from `prepare_of`'s declared origin `parent_cell = 9`).
@@ -6154,12 +6155,17 @@ pub(super) mod target {
             let first = runtime.block_on(hand_over(&daemon, request.clone()));
             fail::remove("migration::noting_taken");
             assert_eq!(first.map_err(|s| s.code()), Err(Code::Internal));
-            assert!(host.accepted(migration).unwrap(), "migration must be durably accepted");
+            assert!(
+                futures::executor::block_on(host.accepted(migration)).unwrap(),
+                "migration must be durably accepted"
+            );
 
             // Attempt 2 retries `MigrateHandOver` via the `accepted_before` path and succeeds.
             let second = runtime.block_on(hand_over(&daemon, request));
             assert_eq!(second.map_err(|s| s.code()), Ok(true));
-            let entry = host.entry(child).unwrap().expect("journal entry present");
+            let entry = futures::executor::block_on(host.entry(child))
+                .unwrap()
+                .expect("journal entry present");
             assert!(entry.migrating.is_none(), "entry must be noted taken on disk");
 
             // `WaitEphemeralHandOver` (for both explicit migration ID and migration=0) must return
@@ -6212,8 +6218,8 @@ pub(super) mod target {
 
             // Historical acceptance record for `old_migration`, while the cell itself has already
             // left this host (no journal entry for `child`).
-            host.accept(old_migration, child).unwrap();
-            assert!(host.entry(child).unwrap().is_none());
+            futures::executor::block_on(host.accept(old_migration, child)).unwrap();
+            assert!(futures::executor::block_on(host.entry(child)).unwrap().is_none());
 
             // A newer migration for `child` subsequently fails on this host.
             daemon.migrations.note_incoming_failed(
@@ -6278,7 +6284,7 @@ pub(super) mod target {
 
             // Migration A was accepted earlier.
             daemon.migrations.note_incoming_preparing(old_migration, child);
-            host.accept(old_migration, child).unwrap();
+            futures::executor::block_on(host.accept(old_migration, child)).unwrap();
             daemon.migrations.note_incoming_accepted(old_migration, child, true, true);
 
             // Cell later returns through newer migration B with an owned journal entry and valid
@@ -6302,9 +6308,12 @@ pub(super) mod target {
                 make_checkpoint_bytes(child, origin_b),
             )
             .unwrap();
-            host.accept(new_migration, child).unwrap();
-            let entry_b = Entry { migrating: None, ..host.entry(child).unwrap().unwrap() };
-            host.note(&entry_b).unwrap();
+            futures::executor::block_on(host.accept(new_migration, child)).unwrap();
+            let entry_b = Entry {
+                migrating: None,
+                ..futures::executor::block_on(host.entry(child)).unwrap().unwrap()
+            };
+            futures::executor::block_on(host.note(&entry_b)).unwrap();
             complete_accepted(&daemon, new_migration, child, Some(cell.clone()), true, true);
 
             // Retrying historical migration A sees `entry.migrating == None`, completes promotion
@@ -6382,7 +6391,7 @@ pub(super) mod target {
 
             // Migration A was accepted earlier, then the cell departed (no journal entry).
             daemon.migrations.note_incoming_preparing(old_migration, child);
-            host.accept(old_migration, child).unwrap();
+            futures::executor::block_on(host.accept(old_migration, child)).unwrap();
             daemon.migrations.note_incoming_accepted(old_migration, child, true, true);
 
             // Plant a regular file at `staging(&cell, new_migration)` so `create_dir(&staged)`
@@ -6433,7 +6442,7 @@ pub(super) mod target {
             req.bucket = "not-a-real-bucket://unreachable".to_owned();
             let child = CellId { tenant: req.tenant, id: req.cell };
 
-            host.accept(migration, child).unwrap();
+            futures::executor::block_on(host.accept(migration, child)).unwrap();
             let entry = Entry {
                 child,
                 path: cell.clone(),
@@ -6446,7 +6455,7 @@ pub(super) mod target {
                 epoch: req.epoch,
                 migrating: None,
             };
-            host.note(&entry).unwrap();
+            futures::executor::block_on(host.note(&entry)).unwrap();
 
             // Create the ephemeral cell description file on disk so `hold_outgoing` resolves
             // `child` via `peek_ephemeral_child` and acquires `taking(child)` before holding
@@ -6478,7 +6487,7 @@ pub(super) mod target {
                 );
 
                 // Outgoing hand-over removes the journal entry and releases its holds.
-                local_cell::upload::blocking(|| host.forget(child)).unwrap();
+                futures::executor::block_on(host.forget(child)).unwrap();
                 drop(path_hold);
                 drop(taking_hold);
 
@@ -6602,7 +6611,7 @@ pub(super) mod target {
                 "not-a-real-bucket://unreachable",
                 true,
             );
-            host.accept(m_marked, child_marked).unwrap();
+            futures::executor::block_on(host.accept(m_marked, child_marked)).unwrap();
             let entry_marked = Entry {
                 child: child_marked,
                 path: cell_marked.clone(),
@@ -6615,7 +6624,7 @@ pub(super) mod target {
                 epoch: req.epoch,
                 migrating: None,
             };
-            host.note(&entry_marked).unwrap();
+            futures::executor::block_on(host.note(&entry_marked)).unwrap();
             let outgoing_marker = super::super::Marker {
                 migration: 0xdead_beef,
                 peer: "127.0.0.1:9".to_owned(),
@@ -6635,7 +6644,7 @@ pub(super) mod target {
                 "#2116: release on finalized entry with onward MARKER must clean up acceptance",
             );
             assert!(
-                !host.accepted(m_marked).unwrap(),
+                !futures::executor::block_on(host.accepted(m_marked)).unwrap(),
                 "#2116: release must unlink accepted/<migration> instead of leaking it"
             );
             assert!(
@@ -6646,13 +6655,13 @@ pub(super) mod target {
             // #2120: finalized `release` must also succeed when the onward `MARKER` is corrupt or
             // unreadable (never propagating a marker decode/I/O error and leaking acceptance),
             // preserving the corrupt marker on disk.
-            host.accept(m_marked, child_marked).unwrap();
+            futures::executor::block_on(host.accept(m_marked, child_marked)).unwrap();
             std::fs::write(cell_marked.join(super::super::MARKER), b"corrupt-marker").unwrap();
             runtime.block_on(release(&daemon, m_marked)).expect(
                 "#2120: release on finalized entry with corrupt MARKER must still clean up acceptance",
             );
             assert!(
-                !host.accepted(m_marked).unwrap(),
+                !futures::executor::block_on(host.accepted(m_marked)).unwrap(),
                 "#2120: release must unlink accepted/<migration> despite corrupt onward MARKER"
             );
             assert_eq!(
@@ -6663,7 +6672,7 @@ pub(super) mod target {
 
             // Simulate onward hand-over refused: re-seed acceptance, remove `MARKER`, and verify
             // retry now transfers the staged promotion still naming `source_inc`.
-            host.accept(m_marked, child_marked).unwrap();
+            futures::executor::block_on(host.accept(m_marked, child_marked)).unwrap();
             std::fs::remove_file(cell_marked.join(super::super::MARKER)).unwrap();
             let entry_marked_live =
                 Entry { bucket: "memory:///live-writer-promo".to_owned(), ..entry_marked.clone() };
@@ -6674,7 +6683,7 @@ pub(super) mod target {
                 "memory:///live-writer-promo",
                 true,
             );
-            host.note(&entry_marked_live).unwrap();
+            futures::executor::block_on(host.note(&entry_marked_live)).unwrap();
             runtime.block_on(async {
                 let bucket = cladefs_core::host_cell::bucket_loaded_on(
                     &daemon.host,
@@ -6718,7 +6727,7 @@ pub(super) mod target {
             let cell_live = root.join("vm-live-writer");
             std::fs::create_dir_all(&cell_live).unwrap();
             let child_live = CellId { tenant: req.tenant, id: req.cell + 1 };
-            host.accept(m_live, child_live).unwrap();
+            futures::executor::block_on(host.accept(m_live, child_live)).unwrap();
             let entry_live = Entry {
                 child: child_live,
                 path: cell_live.clone(),
@@ -6727,7 +6736,7 @@ pub(super) mod target {
                 epoch: req.epoch,
                 migrating: Some(Migrating::Receiving { id: m_live, token: 5 }),
             };
-            host.note(&entry_live).unwrap();
+            futures::executor::block_on(host.note(&entry_live)).unwrap();
             // Missing description -> UNAVAILABLE (#2115).
             let missing_err = runtime
                 .block_on(finish_accepted(&daemon, &host, m_live))
@@ -6791,7 +6800,7 @@ pub(super) mod target {
                     Some(host.incarnation()),
                     "#2110: finish_accepted under Claim::Writer must transfer Head::promoting to destination"
                 );
-                let finalized = local_cell::upload::blocking(|| host.entry(child_live))
+                let finalized = futures::executor::block_on(host.entry(child_live))
                     .unwrap()
                     .unwrap();
                 assert!(
@@ -6805,23 +6814,23 @@ pub(super) mod target {
                 // #2104 for `release`: reset entry to `Receiving` with durable acceptance while
                 // `Claim::Writer` is still held, call `release`, and verify the journal entry is
                 // finalized to `migrating = None` before the acceptance record is removed.
-                local_cell::upload::blocking(|| host.note(&entry_live)).unwrap();
+                futures::executor::block_on(host.note(&entry_live)).unwrap();
                 release(&daemon, m_live).await.unwrap();
-                let after_release = local_cell::upload::blocking(|| host.entry(child_live))
+                let after_release = futures::executor::block_on(host.entry(child_live))
                     .unwrap()
                     .unwrap();
                 assert!(
                     after_release.migrating.is_none(),
                     "#2104: release must finalize Receiving -> None before deleting acceptance"
                 );
-                assert!(!local_cell::upload::blocking(|| host.accepted(m_live)).unwrap());
+                assert!(!futures::executor::block_on(host.accepted(m_live)).unwrap());
 
                 // #2119 & #2121: deterministically pause a duplicate `finish_accepted` right AFTER
                 // `host.accepted_cell(m_dup)` returns `Some(child_live)` and BEFORE acquiring
                 // `taking(child)` or rewriting `host.accept`; run `release` while the duplicate is
                 // paused, then resume it and assert `accepted/<m_dup>` stays absent.
                 let m_dup = 0xb5;
-                local_cell::upload::blocking(|| host.accept(m_dup, child_live)).unwrap();
+                futures::executor::block_on(host.accept(m_dup, child_live)).unwrap();
                 let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
                 let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
                 let d_dup = Arc::clone(&daemon);
@@ -6839,7 +6848,7 @@ pub(super) mod target {
                     .unwrap();
                 release(&daemon, m_dup).await.unwrap();
                 assert!(
-                    !local_cell::upload::blocking(|| host.accepted(m_dup)).unwrap(),
+                    !futures::executor::block_on(host.accepted(m_dup)).unwrap(),
                     "#2121: release must remove accepted/<m_dup> while duplicate is paused"
                 );
                 resume_tx.send(()).unwrap();
@@ -6849,7 +6858,7 @@ pub(super) mod target {
                     .unwrap()
                     .expect("#2119: duplicate finish_accepted after release must return Ok");
                 assert!(
-                    !local_cell::upload::blocking(|| host.accepted(m_dup)).unwrap(),
+                    !futures::executor::block_on(host.accepted(m_dup)).unwrap(),
                     "#2119/#2121: duplicate finish_accepted must not recreate released acceptance record"
                 );
             });
@@ -6883,7 +6892,7 @@ pub(super) mod target {
                 "not-a-real-bucket://unreachable",
                 true,
             );
-            host.accept(m_promo, child_promo).unwrap();
+            futures::executor::block_on(host.accept(m_promo, child_promo)).unwrap();
             let entry_promo = Entry {
                 child: child_promo,
                 path: cell_promo.clone(),
@@ -6892,7 +6901,7 @@ pub(super) mod target {
                 epoch: req.epoch,
                 migrating: None,
             };
-            host.note(&entry_promo).unwrap();
+            futures::executor::block_on(host.note(&entry_promo)).unwrap();
             runtime.block_on(async {
                 let (taking_hold, path_hold) =
                     crate::promote::hold_for_promote(&daemon, &cell_promo).await.unwrap();
@@ -6915,7 +6924,7 @@ pub(super) mod target {
                     "not-a-real-bucket://unreachable",
                     false,
                 );
-                local_cell::upload::blocking(|| host.forget(child_promo)).unwrap();
+                futures::executor::block_on(host.forget(child_promo)).unwrap();
                 drop(path_hold);
                 drop(taking_hold);
                 tokio::time::timeout(Duration::from_secs(5), fin_task)
@@ -6929,7 +6938,7 @@ pub(super) mod target {
                     .unwrap()
                     .expect("#2108: release after promotion retirement must succeed");
                 assert!(
-                    local_cell::upload::blocking(|| host.entry(child_promo)).unwrap().is_none(),
+                    futures::executor::block_on(host.entry(child_promo)).unwrap().is_none(),
                     "#2108: acceptance retry/release must never recreate retired promoted journal entry"
                 );
 
@@ -6937,8 +6946,8 @@ pub(super) mod target {
                 // remains after `store` already flipped to bucket-backed, `finish_accepted` must
                 // skip `transfer_promotion` (unreachable bucket never opened) and return `Ok(())`.
                 local_cell::upload::blocking(|| {
-                    host.accept(m_promo, child_promo).unwrap();
-                    host.note(&entry_promo).unwrap();
+                    futures::executor::block_on(host.accept(m_promo, child_promo)).unwrap();
+                    futures::executor::block_on(host.note(&entry_promo)).unwrap();
                 });
                 finish_accepted(&daemon, &host, m_promo).await.expect(
                     "#2108: already bucket-backed cell must skip transfer_promotion and journal rewrite",
@@ -7028,7 +7037,10 @@ pub(super) mod target {
                 Path::new(""),
                 1,
             );
-            let canonical_a = host.entry(child).unwrap().expect("receiving entry").path;
+            let canonical_a = futures::executor::block_on(host.entry(child))
+                .unwrap()
+                .expect("receiving entry")
+                .path;
 
             // #2024: Premature `release` on an active `Receiving` migration must be a no-op and
             // leave `renew` succeeding.
@@ -7095,9 +7107,11 @@ pub(super) mod target {
                 "store.deleted fork with pending local-checkpoint must be refused without journal"
             );
             let fresh_daemon = Daemon::new();
-            let _fresh_eph =
-                ephemeral_host::open_on(&fresh_daemon.host, &dir.path().join("fresh-eph-339"))
-                    .unwrap();
+            let _fresh_eph = futures::executor::block_on(ephemeral_host::open_on(
+                &fresh_daemon.host,
+                &dir.path().join("fresh-eph-339"),
+            ))
+            .unwrap();
             assert_eq!(
                 runtime.block_on(crate::cells::drop_here(&fresh_daemon, other_copy.clone())),
                 Err(Errno::EBUSY),
@@ -7160,7 +7174,7 @@ pub(super) mod target {
                 "PROMOTING_MARKER remains on disk after delete::cell interruption"
             );
             assert!(
-                host.entry(child).unwrap().is_none(),
+                futures::executor::block_on(host.entry(child)).unwrap().is_none(),
                 "journal entry retired after committing store.deleted"
             );
             let open_deleting = runtime.block_on(
@@ -7260,7 +7274,7 @@ pub(super) mod target {
             let child_missing = CellId { tenant: 1, id: 501 };
             let dir_missing = root.join("accepted-missing-store");
             std::fs::create_dir_all(&dir_missing).unwrap();
-            host.accept(m_missing, child_missing).unwrap();
+            futures::executor::block_on(host.accept(m_missing, child_missing)).unwrap();
             let entry_missing = Entry {
                 child: child_missing,
                 path: dir_missing.clone(),
@@ -7269,7 +7283,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: m_missing, token: 1 }),
             };
-            host.note(&entry_missing).unwrap();
+            futures::executor::block_on(host.note(&entry_missing)).unwrap();
 
             // 2. Accepted `Receiving` entry with `store` present but missing `local-checkpoint`:
             //    `retire_stale` must keep the entry and `finish_accepted` must defer `UNAVAILABLE`.
@@ -7277,7 +7291,7 @@ pub(super) mod target {
             let child_no_ckpt = CellId { tenant: 1, id: 502 };
             let dir_no_ckpt = root.join("accepted-missing-ckpt");
             write_store(&dir_no_ckpt, child_no_ckpt, true, false);
-            host.accept(m_no_ckpt, child_no_ckpt).unwrap();
+            futures::executor::block_on(host.accept(m_no_ckpt, child_no_ckpt)).unwrap();
             let entry_no_ckpt = Entry {
                 child: child_no_ckpt,
                 path: dir_no_ckpt.clone(),
@@ -7286,7 +7300,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: m_no_ckpt, token: 2 }),
             };
-            host.note(&entry_no_ckpt).unwrap();
+            futures::executor::block_on(host.note(&entry_no_ckpt)).unwrap();
 
             // 3. Accepted entry already finalized to `migrating == None` with missing `store`
             //    while `accepted/<migration>` still exists: `retire_stale` must also preserve the
@@ -7295,7 +7309,7 @@ pub(super) mod target {
             let child_finalized = CellId { tenant: 1, id: 503 };
             let dir_finalized = root.join("accepted-finalized-missing-store");
             std::fs::create_dir_all(&dir_finalized).unwrap();
-            host.accept(m_finalized, child_finalized).unwrap();
+            futures::executor::block_on(host.accept(m_finalized, child_finalized)).unwrap();
             let entry_finalized = Entry {
                 child: child_finalized,
                 path: dir_finalized.clone(),
@@ -7304,7 +7318,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: None,
             };
-            host.note(&entry_finalized).unwrap();
+            futures::executor::block_on(host.note(&entry_finalized)).unwrap();
 
             // 4. Accepted `Receiving` entry whose cell was genuinely promoted to bucket-backed on
             //    disk: `retire_stale` retires it cleanly.
@@ -7312,7 +7326,7 @@ pub(super) mod target {
             let child_promoted = CellId { tenant: 1, id: 504 };
             let dir_promoted = root.join("accepted-promoted");
             write_store(&dir_promoted, child_promoted, false, false);
-            host.accept(m_promoted, child_promoted).unwrap();
+            futures::executor::block_on(host.accept(m_promoted, child_promoted)).unwrap();
             let entry_promoted = Entry {
                 child: child_promoted,
                 path: dir_promoted.clone(),
@@ -7321,7 +7335,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: m_promoted, token: 4 }),
             };
-            host.note(&entry_promoted).unwrap();
+            futures::executor::block_on(host.note(&entry_promoted)).unwrap();
 
             // 5. Review 394 #2390: a bucket-backed cell with a DIFFERENT CellId at `entry.path`
             //    must NOT be treated as promoted (retire_stale preserves entry, finish_accepted
@@ -7330,7 +7344,7 @@ pub(super) mod target {
             let child_other = CellId { tenant: 1, id: 505 };
             let dir_other = root.join("accepted-different-bucket-cell");
             write_store(&dir_other, CellId { tenant: 1, id: 9999 }, false, false);
-            host.accept(m_other_cell, child_other).unwrap();
+            futures::executor::block_on(host.accept(m_other_cell, child_other)).unwrap();
             let entry_other = Entry {
                 child: child_other,
                 path: dir_other.clone(),
@@ -7339,7 +7353,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: m_other_cell, token: 5 }),
             };
-            host.note(&entry_other).unwrap();
+            futures::executor::block_on(host.note(&entry_other)).unwrap();
 
             // 6. Review 394 #2391: an ephemeral cell with valid `store` and valid
             //    `local-checkpoint` whose referenced live segment is missing must NOT be finalized
@@ -7425,7 +7439,7 @@ pub(super) mod target {
                     std::fs::write(&trunc_path, b"x").unwrap();
                 }
             }
-            host.accept(m_missing_seg, child_missing_seg).unwrap();
+            futures::executor::block_on(host.accept(m_missing_seg, child_missing_seg)).unwrap();
             let entry_missing_seg = Entry {
                 child: child_missing_seg,
                 path: dir_missing_seg.clone(),
@@ -7434,7 +7448,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: m_missing_seg, token: 6 }),
             };
-            host.note(&entry_missing_seg).unwrap();
+            futures::executor::block_on(host.note(&entry_missing_seg)).unwrap();
 
             // 7. Review 397 #2428: a 1-byte truncated live segment must fail `verify_held`
             //    instead of passing a nonzero-length check.
@@ -7493,32 +7507,32 @@ pub(super) mod target {
             let retired = runtime.block_on(host.retire_stale()).unwrap();
             assert_eq!(retired, 1, "only the genuinely promoted accepted cell should be retired");
             assert_eq!(
-                host.entry(child_missing).unwrap(),
+                futures::executor::block_on(host.entry(child_missing)).unwrap(),
                 Some(entry_missing.clone()),
                 "board 15554: accepted Receiving entry with missing store must stay intact"
             );
             assert_eq!(
-                host.entry(child_no_ckpt).unwrap(),
+                futures::executor::block_on(host.entry(child_no_ckpt)).unwrap(),
                 Some(entry_no_ckpt),
                 "board 15554: accepted Receiving entry with missing local-checkpoint must stay intact"
             );
             assert_eq!(
-                host.entry(child_finalized).unwrap(),
+                futures::executor::block_on(host.entry(child_finalized)).unwrap(),
                 Some(entry_finalized.clone()),
                 "board 15554: accepted finalized entry with missing store must stay intact"
             );
             assert_eq!(
-                host.entry(child_other).unwrap(),
+                futures::executor::block_on(host.entry(child_other)).unwrap(),
                 Some(entry_other),
                 "review 394 #2390: mismatched bucket-backed cell must not retire accepted entry"
             );
             assert_eq!(
-                host.entry(child_missing_seg).unwrap(),
+                futures::executor::block_on(host.entry(child_missing_seg)).unwrap(),
                 Some(entry_missing_seg),
                 "review 394 #2391: missing live checkpoint segment must keep Receiving intact"
             );
             assert!(
-                host.entry(child_promoted).unwrap().is_none(),
+                futures::executor::block_on(host.entry(child_promoted)).unwrap().is_none(),
                 "promoted accepted entry must retire cleanly"
             );
 
@@ -7555,7 +7569,7 @@ pub(super) mod target {
                 .expect_err("review 394 #2392: refuse must not finalize damaged Receiving cell");
             assert_eq!(refuse_err.code(), tonic::Code::Unavailable);
             assert_eq!(
-                host.entry(child_missing).unwrap(),
+                futures::executor::block_on(host.entry(child_missing)).unwrap(),
                 Some(entry_missing.clone()),
                 "review 394 #2392: damaged Receiving entry must remain Receiving after refuse"
             );
@@ -7582,7 +7596,7 @@ pub(super) mod target {
                 .expect_err("review 394 #2393: prepare must not retire preserved acceptance");
             assert_eq!(prep_err.code(), tonic::Code::AlreadyExists, "{prep_err:?}");
             assert_eq!(
-                host.entry(child_finalized).unwrap(),
+                futures::executor::block_on(host.entry(child_finalized)).unwrap(),
                 Some(entry_finalized),
                 "review 394 #2393: preserved finalized entry must remain intact after prepare"
             );
@@ -7603,7 +7617,7 @@ pub(super) mod target {
             );
             assert_eq!(same_id_err.code(), tonic::Code::AlreadyExists, "{same_id_err:?}");
             assert_eq!(
-                host.entry(child_missing).unwrap(),
+                futures::executor::block_on(host.entry(child_missing)).unwrap(),
                 Some(entry_missing),
                 "review 394 #2393: preserved Receiving entry must remain intact after same-id prepare"
             );
@@ -7718,7 +7732,7 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: None,
             };
-            host.note(&entry_a).unwrap();
+            futures::executor::block_on(host.note(&entry_a)).unwrap();
             let waited_wrong_m = runtime.block_on(async {
                 tokio::time::timeout(
                     Duration::from_millis(120),
@@ -7753,7 +7767,10 @@ pub(super) mod target {
             // ready even if that other directory holds a valid cell for `cell_a`.
             let other_path_a = root.join("cell-a-elsewhere");
             write_store(&other_path_a, cell_a, true, true);
-            host.note(&Entry { path: other_path_a, ..entry_a.clone() }).unwrap();
+            futures::executor::block_on(
+                host.note(&Entry { path: other_path_a, ..entry_a.clone() }),
+            )
+            .unwrap();
             let waited_wrong_dir = runtime.block_on(async {
                 tokio::time::timeout(
                     Duration::from_millis(120),
@@ -7766,7 +7783,7 @@ pub(super) mod target {
                 "review 402 #2457: finalized entry pointing to a different directory must not \
                  satisfy wait_hand_over_on, got {waited_wrong_dir:?}"
             );
-            host.note(&entry_a).unwrap();
+            futures::executor::block_on(host.note(&entry_a)).unwrap();
 
             // Review 400 #2442-#2443 & review 402 #2451-#2453 & #2456:
             // - WAL-recovered `Encryption::Sectors` segment (`footer.segment == 0` under file 1)
@@ -7876,8 +7893,8 @@ pub(super) mod target {
                 // #2456: `finish_accepted` caches verification across retries and clears on
                 // release so large cells do not repeatedly re-scan every live byte.
                 let m_cached = 0xdd;
-                host.accept(m_cached, child_wal).unwrap();
-                host.note(&entry_wal).unwrap();
+                futures::executor::block_on(host.accept(m_cached, child_wal)).unwrap();
+                futures::executor::block_on(host.note(&entry_wal)).unwrap();
                 let before_calls = host.verify_calls();
                 runtime.block_on(finish_accepted(&daemon, &host, m_cached)).unwrap();
                 let after_first = host.verify_calls();
@@ -8396,14 +8413,14 @@ pub(super) mod target {
                 make_checkpoint_bytes(child, origin),
             )
             .unwrap();
-            host.note(&Entry {
+            futures::executor::block_on(host.note(&Entry {
                 child,
                 path: cell_path.clone(),
                 origin,
                 bucket: "memory:///cells".into(),
                 epoch: 1,
                 migrating: None,
-            })
+            }))
             .unwrap();
 
             let tls_dir = std::env::var_os("CLADEFSD_PEER_TLS")
@@ -8642,14 +8659,14 @@ pub(super) mod target {
                 make_checkpoint_bytes(child, origin),
             )
             .unwrap();
-            host.note(&Entry {
+            futures::executor::block_on(host.note(&Entry {
                 child,
                 path: cell_path.clone(),
                 origin,
                 bucket: "memory:///cells".into(),
                 epoch: 1,
                 migrating: None,
-            })
+            }))
             .unwrap();
 
             let tls_dir = std::env::var("CLADEFS_PEER_TLS_DIR")
@@ -8834,7 +8851,9 @@ pub(super) mod target {
 
             let daemon = Daemon::new();
             cladefs_core::host_cell::use_bucket_on(&daemon.host, bucket_url, Arc::clone(&bucket));
-            let host = ephemeral_host::open_on(&daemon.host, &journal_dir).unwrap();
+            let host =
+                futures::executor::block_on(ephemeral_host::open_on(&daemon.host, &journal_dir))
+                    .unwrap();
             let child = CellId { tenant: 7, id: 15836 };
             let origin = Origin { parent: CellId { tenant: 7, id: 1 }, at: 1, epoch: 1 };
             let entry = Entry {
@@ -8846,7 +8865,7 @@ pub(super) mod target {
                 migrating: Some(Migrating::Receiving { id: 0xAA, token: 1 }),
             };
 
-            host.note(&entry).unwrap();
+            futures::executor::block_on(host.note(&entry)).unwrap();
 
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async {
@@ -9063,7 +9082,9 @@ pub(super) mod target {
             let bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
             let daemon = Daemon::new();
             cladefs_core::host_cell::use_bucket_on(&daemon.host, bucket_url, Arc::clone(&bucket));
-            let host = ephemeral_host::open_on(&daemon.host, &journal_dir).unwrap();
+            let host =
+                futures::executor::block_on(ephemeral_host::open_on(&daemon.host, &journal_dir))
+                    .unwrap();
 
             let origin = Origin { parent: CellId { tenant: 7, id: 1 }, at: 1, epoch: 1 };
             let origin2 = Origin { parent: CellId { tenant: 7, id: 1 }, at: 2, epoch: 1 };
@@ -9103,10 +9124,10 @@ pub(super) mod target {
                 epoch: 1,
                 migrating: Some(Migrating::Receiving { id: 0x201, token: 4 }),
             };
-            host.note(&entry_a).unwrap();
-            host.note(&entry_b).unwrap();
-            host.note(&entry_c).unwrap();
-            host.note(&entry_d).unwrap();
+            futures::executor::block_on(host.note(&entry_a)).unwrap();
+            futures::executor::block_on(host.note(&entry_b)).unwrap();
+            futures::executor::block_on(host.note(&entry_c)).unwrap();
+            futures::executor::block_on(host.note(&entry_d)).unwrap();
             let staged_d = super::super::target::staging(&entry_d.path, 0x201);
             std::fs::create_dir_all(&staged_d).unwrap();
             let conflict_d_path = dir.path().join("cell-d-existing");
@@ -9229,7 +9250,7 @@ pub(super) mod target {
                     .expect("reap_idle must not abort sweep on a fenced child");
                 daemon.migrations.retiring_children.lock().unwrap().remove(&child_a);
                 assert!(
-                    local_cell::upload::blocking(|| host.entry(child_b)).unwrap().is_none(),
+                    futures::executor::block_on(host.entry(child_b)).unwrap().is_none(),
                     "reap_idle must still reap other idle children when one child is fenced"
                 );
 
@@ -9248,7 +9269,7 @@ pub(super) mod target {
                         peer: "http://127.0.0.1:1".to_owned(),
                     }),
                 };
-                local_cell::upload::blocking(|| host.note(&entry_e)).unwrap();
+                futures::executor::block_on(host.note(&entry_e)).unwrap();
                 fail_remaining.store(1, Ordering::Release);
                 super::super::let_go(&daemon, &host, &entry_e)
                     .await

@@ -1996,8 +1996,16 @@ mod tests {
         drop(UnixListener::bind(&replaced_api).unwrap());
         replaced.api = replaced_api.clone();
         replaced.api_inode = socket_inode(&replaced_api).unwrap();
-        std::fs::remove_file(&replaced_api).unwrap();
-        let replacement_listener = UnixListener::bind(&replaced_api).unwrap();
+        // Board 16810: bind the replacement socket while `replaced_api` still holds its original
+        // inode so Linux ext4/tmpfs assigns a distinct inode, then atomically rename it into place.
+        let replacement_tmp = dir.path().join("replaced.api.new");
+        let replacement_listener = UnixListener::bind(&replacement_tmp).unwrap();
+        assert_ne!(
+            socket_inode(&replacement_tmp).unwrap(),
+            replaced.api_inode,
+            "replacement socket must hold a distinct inode"
+        );
+        std::fs::rename(&replacement_tmp, &replaced_api).unwrap();
         let _ = replaced.wait().unwrap();
         assert!(
             replaced_api.exists(),

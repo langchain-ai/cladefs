@@ -296,6 +296,167 @@ def off_host_fs(path, text):
                     "(doc-24, TASK-685.4)")
 
 
+# Synchronous host_fs operations disallowed in modules already migrated to host_fs::aio
+# (Stage 2 ratchet): allows host_fs::aio, host_fs::blocking_async, host_fs::faults, types, etc.
+SYNC_HOST_FS = re.compile(
+    r"\bhost_fs::(?:File\b|Flock\b|OpenOptions\b|read\b|read_to_string\b|write\b|metadata\b|"
+    r"symlink_metadata\b|exists\b|is_dir\b|is_file\b|read_dir\b|create_dir\b|"
+    r"create_dir_all\b|create_dir_all_durably\b|remove_file\b|remove_dir\b|"
+    r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|"
+    r"punch_hole\b|data_ranges\b|allocated\b|blocking\b|may_block\b)"
+)
+USE_STMT_START = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+")
+HOST_FS_PREFIX = re.compile(r"^(?:::)?host_fs\b")
+# Items from `host_fs::` that are async or pure metadata/type definitions and may be imported
+# freely in modules migrated to `host_fs::aio`. Everything else (`File`, `Flock`, `read`, `self`,
+# `*`, module aliases, etc.) is rejected so grouped/aliased imports cannot bypass the ratchet.
+ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
+    "aio",
+    "blocking_async",
+    "faults",
+    "without_block_in_place",
+    "FileType",
+    "Metadata",
+    "MetadataExt",
+    "OpenOptionsExt",
+    "Permissions",
+    "PermissionsExt",
+})
+# Modules fully migrated to per-syscall `host_fs::aio`; grows as each Stage 2 subsystem lands.
+ASYNC_HOST_FS_FILES = (
+    "/cladefs_core/src/ephemeral_host.rs",
+)
+
+
+def _split_top_level_commas(group):
+    """Split a Rust `use { ... }` group by commas at brace depth 0."""
+    parts = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(group):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            part = group[start:idx].strip()
+            if part:
+                parts.append(part)
+            start = idx + 1
+    tail = group[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _bad_host_fs_tree(tree):
+    """Return disallowed imported items from a Rust use-tree fragment."""
+    tree = tree.strip()
+    if not tree:
+        return []
+    if tree.startswith("::{") and tree.endswith("}"):
+        tree = tree[2:]
+    if tree.startswith("{") and tree.endswith("}"):
+        bad = []
+        for branch in _split_top_level_commas(tree[1:-1]):
+            bad.extend(_bad_host_fs_tree(branch))
+        return bad
+    match = HOST_FS_PREFIX.match(tree)
+    if match is None:
+        return []
+    rest = tree[match.end():].strip()
+    if not rest.startswith("::"):
+        # `use host_fs;` or `use host_fs as alias;`
+        return ["host_fs"]
+    rest = rest[2:].strip()
+    if rest.startswith("{") and rest.endswith("}"):
+        items = _split_top_level_commas(rest[1:-1])
+    else:
+        items = [rest]
+    bad = []
+    for item in items:
+        if not item:
+            continue
+        if item == "*":
+            bad.append("*")
+            continue
+        head = re.split(r"::|\s+as\b|\{", item, maxsplit=1)[0].strip()
+        if head not in ASYNC_HOST_FS_ALLOWED_IMPORTS:
+            bad.append(head or item)
+    return bad
+
+
+def _bad_host_fs_imports(use_stmt):
+    """Return disallowed imported items from a `use ...;` statement."""
+    if "host_fs" not in use_stmt:
+        return []
+    match = USE_STMT_START.search(use_stmt)
+    if match is None:
+        return []
+    rest = use_stmt[match.end():].strip()
+    if rest.endswith(";"):
+        rest = rest[:-1].strip()
+    return _bad_host_fs_tree(rest)
+
+
+def async_host_fs(path, text):
+    """Synchronous `host_fs::*` disk calls or imports in modules already migrated to `host_fs::aio`:
+    each syscall must go through `host_fs::aio` so MadSim can simulate per-syscall latency,
+    task interleavings, and mid-protocol crashes. Add a justifying `sync host_fs:` comment
+    only when an individual call is genuinely synchronous (e.g., an unavoidable Drop path)."""
+    posix = path.as_posix()
+    if not any(posix.endswith(suffix) for suffix in ASYNC_HOST_FS_FILES):
+        return
+    lines = text.splitlines()
+    pending_use = None  # (start_line, chunks)
+    for number, line in outside_tests(lines):
+        code = line.split("//", 1)[0]
+        if pending_use is not None:
+            start_line, chunks = pending_use
+            if ";" in code:
+                before, code = code.split(";", 1)
+                chunks.append(before)
+                stmt = " ".join(chunks)
+                pending_use = None
+                bad = _bad_host_fs_imports(stmt)
+                if bad:
+                    above = lines[max(0, start_line - 1 - UNSEAMED_REASON_LINES):number]
+                    if not any("sync host_fs:" in near for near in above):
+                        yield Match(
+                            path, start_line, "async-host-fs",
+                            f"synchronous `host_fs` import ({', '.join(bad)}) in a module migrated "
+                            "to `host_fs::aio`: import from `host_fs::aio` instead, "
+                            "or justify with a `sync host_fs:` comment")
+            else:
+                chunks.append(code)
+                continue
+        if USE_STMT_START.search(code):
+            if ";" in code:
+                use_part, code = code.split(";", 1)
+                bad = _bad_host_fs_imports(use_part)
+                if bad:
+                    above = lines[max(0, number - 1 - UNSEAMED_REASON_LINES):number]
+                    if not any("sync host_fs:" in near for near in above):
+                        yield Match(
+                            path, number, "async-host-fs",
+                            f"synchronous `host_fs` import ({', '.join(bad)}) in a module migrated "
+                            "to `host_fs::aio`: import from `host_fs::aio` instead, "
+                            "or justify with a `sync host_fs:` comment")
+            else:
+                pending_use = (number, [code])
+                continue
+        hit = SYNC_HOST_FS.search(code)
+        if hit is None:
+            continue
+        above = lines[max(0, number - 1 - UNSEAMED_REASON_LINES):number]
+        if any("sync host_fs:" in near for near in above):
+            continue
+        yield Match(path, number, "async-host-fs",
+                    f"`{hit.group(0)}` is synchronous in a module migrated to `host_fs::aio`: "
+                    "use `host_fs::aio` so MadSim can interleave and crash between syscalls, "
+                    "or justify with a `sync host_fs:` comment")
+
+
 # cladefs: the crates whose code falls back silently at its peril: the daemon's, and what it is
 # built of, cladefs's own. Fuchsia's crates are upstream's; the simulations and examples are tests.
 FALLBACK_CRATES = (
@@ -589,6 +750,7 @@ def unseeded_rand(path, text):
 RULES = [
     (outside_the_seam, []),
     (off_host_fs, []),
+    (async_host_fs, []),
     (silent_fallback, []),
     (process_wide_static, []),
     (unseeded_rand, []),

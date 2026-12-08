@@ -160,6 +160,82 @@ class OffHostFs(unittest.TestCase):
             """), [(9, "off-host-fs")])
 
 
+class AsyncHostFs(unittest.TestCase):
+    """Modules migrated to `host_fs::aio` must not reintroduce synchronous `host_fs::*` calls."""
+
+    def matches(self, source, path="crates/cladefs_core/src/ephemeral_host.rs"):
+        return [(match.line, match.rule)
+                for match in rules.async_host_fs(Path(path), textwrap.dedent(source))]
+
+    def test_sync_host_fs_calls_are_flagged_in_migrated_files(self):
+        self.assertEqual(self.matches("""\
+            async fn f(p: &Path) {
+                let _ = host_fs::read(p);
+                let _ = host_fs::File::create(p);
+                let _ = host_fs::rename(p, p);
+                let _ = host_fs::blocking(|| 1);
+            }
+            """), [
+                (2, "async-host-fs"),
+                (3, "async-host-fs"),
+                (4, "async-host-fs"),
+                (5, "async-host-fs"),
+            ])
+
+    def test_aio_blocking_async_justified_and_unmigrated_files_pass(self):
+        self.assertEqual(self.matches("""\
+            use host_fs::aio;
+            async fn f(p: &Path) {
+                let _ = aio::read(p).await;
+                let _ = host_fs::aio::rename(p, p).await;
+                let _ = host_fs::blocking_async(|| 1).await;
+                // sync host_fs: unavoidable synchronous Drop fallback.
+                let _ = host_fs::remove_file(p);
+            }
+            #[cfg(test)]
+            mod tests {
+                fn t(p: &Path) { let _ = host_fs::read(p); }
+            }
+            """), [])
+        self.assertEqual(
+            self.matches("fn f(p: &Path) { let _ = host_fs::read(p); }\n",
+                         path="crates/cladefs_core/src/other.rs"),
+            [],
+        )
+
+    def test_grouped_aliased_and_glob_host_fs_imports_are_flagged(self):
+        self.assertEqual(self.matches("""\
+            use host_fs::{File, read};
+            use host_fs::{
+                aio,
+                write,
+            };
+            use host_fs::*;
+            use host_fs as hfs;
+            use host_fs::{self, aio};
+            use {host_fs::{read as read_sync}, std::path::Path};
+            use {
+                std::io,
+                host_fs::aio,
+            };
+            use ::{
+                std::io,
+                host_fs::File,
+            };
+            // sync host_fs: justified legacy import.
+            use host_fs::File as SyncFile;
+            use host_fs::{aio::{self, File as AioFile}, Metadata};
+            """), [
+                (1, "async-host-fs"),
+                (2, "async-host-fs"),
+                (6, "async-host-fs"),
+                (7, "async-host-fs"),
+                (8, "async-host-fs"),
+                (9, "async-host-fs"),
+                (14, "async-host-fs"),
+            ])
+
+
 class SilentFallback(unittest.TestCase):
     """cladefs: an error dropped says why, or fails (board 6908)."""
 

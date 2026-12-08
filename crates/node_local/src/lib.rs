@@ -108,6 +108,12 @@ pub(crate) type RuntimeId = u64;
 #[cfg(madsim)]
 pub(crate) type Node = (RuntimeId, madsim::task::NodeId);
 
+/// Live madsim runtimes indexed by their per-runtime [`NetSim`] allocation, pruned whenever a
+/// runtime drops so reused addresses never alias an older runtime (review 697 #4338).
+#[cfg(madsim)]
+static RUNTIMES: std::sync::Mutex<Vec<(std::sync::Weak<madsim::net::NetSim>, RuntimeId)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Identifies the currently entered madsim runtime via its per-runtime [`NetSim`] allocation,
 /// pruning dropped runtimes before matching so reused addresses never alias an older runtime
 /// (review 697 #4338).
@@ -116,8 +122,6 @@ fn current_runtime_id() -> Option<RuntimeId> {
     madsim::runtime::Handle::try_current().ok()?;
     let net = madsim::net::NetSim::current();
     let ptr = std::sync::Arc::as_ptr(&net);
-    static RUNTIMES: std::sync::Mutex<Vec<(std::sync::Weak<madsim::net::NetSim>, RuntimeId)>> =
-        std::sync::Mutex::new(Vec::new());
     static NEXT_RUNTIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut runtimes = RUNTIMES.lock().unwrap();
     runtimes.retain(|(weak, _)| weak.strong_count() > 0);
@@ -127,6 +131,24 @@ fn current_runtime_id() -> Option<RuntimeId> {
     let id = NEXT_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     runtimes.push((std::sync::Arc::downgrade(&net), id));
     Some(id)
+}
+
+/// Unique identifier for the currently entered madsim runtime, or `None` outside a runtime.
+///
+/// Distinct runtimes driven sequentially on the same OS thread (e.g., under
+/// `MADSIM_TEST_CHECK_DETERMINISM=1`) receive distinct IDs so per-simulation state such as
+/// `host_fs` simulated disks and faults never leaks between runs.
+#[cfg(madsim)]
+pub fn runtime_id() -> Option<u64> {
+    current_runtime_id()
+}
+
+/// Returns whether the madsim runtime with `id` is still alive.
+#[cfg(madsim)]
+pub fn is_runtime_live(id: u64) -> bool {
+    let mut runtimes = RUNTIMES.lock().unwrap();
+    runtimes.retain(|(weak, _)| weak.strong_count() > 0);
+    runtimes.iter().any(|(_, existing)| *existing == id)
 }
 
 #[cfg(madsim)]

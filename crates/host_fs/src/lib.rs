@@ -22,6 +22,7 @@
 //! A host's locks of files ([`Flock`]) are its disk's, and go with its crash, as a process's go
 //! with its death.
 
+pub mod aio;
 mod blocking;
 pub mod crash;
 pub mod mem;

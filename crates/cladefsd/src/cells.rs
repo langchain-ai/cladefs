@@ -4808,10 +4808,11 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
     // #1893). An ephemeral cell still carrying `PROMOTING_MARKER` after a failed promotion proceeds
     // into `OpenCell::delete_on`, which ends any unpromoted `Head` (`end == 0`) or refuses with
     // `EBUSY` if the bucket `Head` was already promoted (`end > 0`) (board 15065).
+    if let Err(errno) = check_ephemeral_owned(&daemon.host, &path, false).await {
+        return DeleteResult { outcome: Err(errno.into()), local_removed: false };
+    }
     let check = path.clone();
-    let host = daemon.host.clone();
     match blocking(move || {
-        let _ = check_ephemeral_owned(&host, &check, false)?;
         let promoting_blocks = if exists(&check.join(local_cell::PROMOTING_MARKER))? {
             if exists(&check.join(local_cell::DESCRIPTION))? {
                 match local_cell::host_ephemeral(&check) {
@@ -5015,104 +5016,138 @@ pub(crate) fn same_dir_checked(a: &Path, b: &Path) -> Result<bool, Errno> {
 /// and `Ok(false)` otherwise. Interrupted deletions commit `store -> store.deleted` before retiring
 /// the journal entry so retries resume without an active `store`, while `unmade` directories
 /// (`require_journal == false`) remain removable without touching another path's journal entry.
-fn check_ephemeral_owned(
+async fn check_ephemeral_owned(
     host: &cladefs_core::Host,
     path: &Path,
     require_journal: bool,
 ) -> Result<bool, Errno> {
-    let not_found = |err: &anyhow::Error| {
-        err.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-        })
-    };
-    let unmade = if require_journal {
-        false
-    } else {
-        match local_cell::unmade_host_on(host.local(), path) {
-            Ok(unmade) => unmade,
-            Err(err) => return Err(stat_failed(path, err)),
-        }
-    };
-    let ephemeral = match local_cell::host_ephemeral(path) {
-        Ok(ephemeral) => ephemeral,
-        Err(err) if not_found(&err) => {
-            if !require_journal {
-                match local_cell::host_deleted_ephemeral_cell(path) {
-                    Ok(Some((cell, _))) => {
-                        if let Ok(eph) = cladefs_core::ephemeral_host::host_on(host) {
-                            match eph.entry(cell) {
-                                Ok(Some(entry)) if same_dir_checked(&entry.path, path)? => {
-                                    if entry.migrating.is_some() {
-                                        return Err(Errno::EBUSY);
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    log::warn!(
-                                        "cladefsd: reading ephemeral journal for {cell}: {err:#}"
-                                    );
-                                    return Err(Errno::EIO);
-                                }
-                            }
+    enum Probe {
+        Done(bool),
+        DeletedEphemeral(CellId),
+        LiveEphemeral { cell: CellId, unmade: bool },
+    }
+    let probe = host_fs::blocking_async(|| -> Result<Probe, Errno> {
+        let not_found = |err: &anyhow::Error| {
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            })
+        };
+        let unmade = if require_journal {
+            false
+        } else {
+            match local_cell::unmade_host_on(host.local(), path) {
+                Ok(unmade) => unmade,
+                Err(err) => return Err(stat_failed(path, err)),
+            }
+        };
+        let ephemeral = match local_cell::host_ephemeral(path) {
+            Ok(ephemeral) => ephemeral,
+            Err(err) if not_found(&err) => {
+                if !require_journal {
+                    match local_cell::host_deleted_ephemeral_cell(path) {
+                        Ok(Some((cell, _))) => return Ok(Probe::DeletedEphemeral(cell)),
+                        Ok(None) => {}
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: reading {} deleted description: {err:#}",
+                                path.display()
+                            );
+                            return Err(Errno::EIO);
                         }
                     }
-                    Ok(None) => {}
+                }
+                return Ok(Probe::Done(false));
+            }
+            Err(err) => {
+                log::warn!("cladefsd: reading {} description: {err:#}", path.display());
+                return Err(Errno::EIO);
+            }
+        };
+        if !ephemeral {
+            return Ok(Probe::Done(false));
+        }
+        let cell = match local_cell::host_cell(path) {
+            Ok(cell) => cell,
+            Err(err) if not_found(&err) => return Ok(Probe::Done(false)),
+            Err(err) => {
+                log::warn!("cladefsd: reading {} cell id: {err:#}", path.display());
+                return Err(Errno::EIO);
+            }
+        };
+        Ok(Probe::LiveEphemeral { cell, unmade })
+    })
+    .await?;
+
+    let (cell, unmade) = match probe {
+        Probe::Done(v) => return Ok(v),
+        Probe::DeletedEphemeral(cell) => {
+            if let Ok(eph) = cladefs_core::ephemeral_host::host_on(host) {
+                match eph.entry(cell).await {
+                    Ok(Some(entry))
+                        if host_fs::blocking_async(|| same_dir_checked(&entry.path, path))
+                            .await? =>
+                    {
+                        if entry.migrating.is_some() {
+                            return Err(Errno::EBUSY);
+                        }
+                    }
+                    Ok(_) => {}
                     Err(err) => {
-                        log::warn!(
-                            "cladefsd: reading {} deleted description: {err:#}",
-                            path.display()
-                        );
+                        log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
                         return Err(Errno::EIO);
                     }
                 }
             }
             return Ok(false);
         }
-        Err(err) => {
-            log::warn!("cladefsd: reading {} description: {err:#}", path.display());
-            return Err(Errno::EIO);
-        }
+        Probe::LiveEphemeral { cell, unmade } => (cell, unmade),
     };
-    if !ephemeral {
-        return Ok(false);
-    }
-    let cell = match local_cell::host_cell(path) {
-        Ok(cell) => cell,
-        Err(err) if not_found(&err) => return Ok(false),
-        Err(err) => {
-            log::warn!("cladefsd: reading {} cell id: {err:#}", path.display());
-            return Err(Errno::EIO);
-        }
-    };
-    let is_forked = || -> Result<bool, Errno> {
-        let dir = local_cell::HostDir::new_on(host.local(), path).map_err(|err| {
-            log::warn!("cladefsd: opening {} for ownership check: {err:#}", path.display());
-            Errno::EIO
-        })?;
-        match local_cell::LocalCheckpoint::read(&dir) {
-            Ok(checkpoint) => Ok(checkpoint.parent().is_some()),
-            Err(err) if not_found(&err) => {
-                log::warn!("cladefsd: {} missing local-checkpoint: {err:#}", path.display());
-                Err(Errno::ENOENT)
+
+    let is_forked = || async {
+        host_fs::blocking_async(|| -> Result<bool, Errno> {
+            let not_found = |err: &anyhow::Error| {
+                err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                })
+            };
+            let dir = local_cell::HostDir::new_on(host.local(), path).map_err(|err| {
+                log::warn!("cladefsd: opening {} for ownership check: {err:#}", path.display());
+                Errno::EIO
+            })?;
+            match local_cell::LocalCheckpoint::read(&dir) {
+                Ok(checkpoint) => Ok(checkpoint.parent().is_some()),
+                Err(err) if not_found(&err) => {
+                    log::warn!("cladefsd: {} missing local-checkpoint: {err:#}", path.display());
+                    Err(Errno::ENOENT)
+                }
+                Err(err) => {
+                    log::warn!("cladefsd: reading {} local-checkpoint: {err:#}", path.display());
+                    Err(Errno::EIO)
+                }
             }
-            Err(err) => {
-                log::warn!("cladefsd: reading {} local-checkpoint: {err:#}", path.display());
-                Err(Errno::EIO)
-            }
-        }
+        })
+        .await
     };
     match cladefs_core::ephemeral_host::host_on(host) {
-        Ok(eph) => match eph.entry(cell) {
-            Ok(Some(entry)) if same_dir_checked(&entry.path, path)? => {
-                if entry.migrating.is_some() { Err(Errno::EBUSY) } else { Ok(true) }
+        Ok(eph) => match eph.entry(cell).await {
+            Ok(Some(entry))
+                if host_fs::blocking_async(|| same_dir_checked(&entry.path, path)).await? =>
+            {
+                if entry.migrating.is_some() {
+                    Err(Errno::EBUSY)
+                } else {
+                    Ok(true)
+                }
             }
             Ok(Some(_)) if unmade => Ok(true),
             Ok(Some(_)) => Err(Errno::EBUSY),
             Ok(None) if unmade => Ok(true),
             Ok(None) => {
-                if is_forked()? {
+                if is_forked().await? {
                     Err(Errno::EBUSY)
                 } else {
                     Ok(true)
@@ -5125,7 +5160,7 @@ fn check_ephemeral_owned(
         },
         Err(_) if unmade => Ok(true),
         Err(_) => {
-            if is_forked()? {
+            if is_forked().await? {
                 Err(Errno::EBUSY)
             } else {
                 Ok(true)
@@ -5150,9 +5185,10 @@ pub(super) async fn place(
     // board 15726).
     let migration_guard = crate::migration::guard_delete(daemon, &key)?;
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
+    let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();
     let place_path = path.clone();
-    let (held, migration_guard, promote_guard, meta) = blocking(move || {
+    blocking(move || {
         if exists(&place_path.join(crate::migration::MARKER))?
             || exists(&place_path.join(local_cell::PROMOTING_MARKER))?
         {
@@ -5165,20 +5201,23 @@ pub(super) async fn place(
         {
             return Err(Errno::ENOENT);
         }
-        if check_ephemeral_owned(&host, &place_path, true)? {
-            return Err(Errno::ENOTSUP);
-        }
+        Ok(())
+    })
+    .await?;
+    if check_ephemeral_owned(&daemon.host, &path, true).await? {
+        return Err(Errno::ENOTSUP.into());
+    }
+    let host = daemon.host.clone();
+    let place_path = path.clone();
+    let meta = blocking(move || {
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
         }
-        let meta = local_cell::place_host_local_on(host.local(), &place_path, token, false)
+        Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
             .map_err(cladefs_core::Error::new)
-            .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err));
-        Ok((held, migration_guard, promote_guard, meta))
+            .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
     })
-    .await?;
-    let _guards = (held, migration_guard, promote_guard);
-    let meta = meta?;
+    .await??;
     if meta.version.is_none() {
         let bucket = match meta.bucket.as_deref() {
             Some(url) => cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url)

@@ -76,3 +76,49 @@ async fn hosts_take_a_cells_head_in_turn_and_one_killed_takes_it_back() {
     let before = taken.iter().filter(|(host, _)| *host == 3).next().unwrap().1.clone().unwrap();
     assert!(again.clone().unwrap() > before, "{taken:?}");
 }
+
+/// Regression for MadSim `MADSIM_TEST_CHECK_DETERMINISM=1`: writing a block-aligned range from an
+/// unaligned heap pointer must issue the exact same simulated filesystem operations (zero `meta`
+/// calls, one `write`) as writing from a page-aligned buffer, so allocator address differences
+/// across runs cannot shift simulated disk latency or RNG draws.
+#[madsim::test]
+async fn whole_block_direct_write_op_counts_ignore_pointer_alignment() {
+    use bucket_cell::direct::{Buffer, DIRECT_BLOCK, Tail, bypass, read_at, write_at};
+    use std::path::Path;
+
+    let path = Path::new("/direct-align-test-file");
+    let file = host_fs::may_block(|| {
+        let file =
+            host_fs::OpenOptions::new().read(true).write(true).create_new(true).open(path).unwrap();
+        bypass(&file, path).unwrap();
+        file
+    });
+    let mut tail = Tail::default();
+
+    let mut aligned_buf = Buffer::new(2 * DIRECT_BLOCK as usize);
+    aligned_buf.bytes_mut().fill(0x5A);
+    let unaligned_slice = &aligned_buf.bytes()[1..1 + DIRECT_BLOCK as usize];
+    assert!(
+        !(unaligned_slice.as_ptr() as usize).is_multiple_of(DIRECT_BLOCK as usize),
+        "slice must be misaligned to exercise bounce path"
+    );
+
+    let aligned_ops = host_fs::may_block(|| {
+        let before = host_fs::op_counts();
+        write_at(&file, &mut tail, &aligned_buf.bytes()[..DIRECT_BLOCK as usize], 0).unwrap();
+        host_fs::op_counts().since(before)
+    });
+    let unaligned_ops = host_fs::may_block(|| {
+        let before = host_fs::op_counts();
+        write_at(&file, &mut tail, unaligned_slice, DIRECT_BLOCK).unwrap();
+        host_fs::op_counts().since(before)
+    });
+
+    assert_eq!(aligned_ops.meta, 0, "whole-block write must not query metadata");
+    assert_eq!(aligned_ops.writes, 1, "whole-block write must perform one write");
+    assert_eq!(aligned_ops, unaligned_ops, "op counts must not depend on pointer alignment");
+
+    let mut got = vec![0u8; 2 * DIRECT_BLOCK as usize];
+    host_fs::may_block(|| read_at(&file, &mut got, 0).unwrap());
+    assert_eq!(got, vec![0x5Au8; 2 * DIRECT_BLOCK as usize]);
+}
