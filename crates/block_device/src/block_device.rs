@@ -1007,7 +1007,15 @@ impl BlockDevice {
     }
 
     /// Reads into `buf` from `offset`, as far as the contents go: how many bytes it read.
+    ///
+    /// For unmapped devices (`self.window.is_none()`), copies any dirty/recent/journal-cached
+    /// chunks under a brief lock, pins `active_runs` so concurrent flushes cannot free referenced
+    /// extents, releases `self.inner`, and runs radix loading and multi-extent device reads
+    /// concurrently without holding the mutex (board 16872).
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.window.is_none() {
+            return block_on(self.read_unlocked_async(offset, buf, false));
+        }
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         self.map_reached(inner, offset, buf.len() as u64);
@@ -1023,21 +1031,65 @@ impl BlockDevice {
             self.window.is_none(),
             "async block_device operations do not support synchronous mapped windows"
         );
-        let mut inner = self.lock_async().await?;
-        let inner = &mut *inner;
-        self.check_window_live(inner)?;
-        inner.pages.read(&**self.device, offset, buf).await
+        self.read_unlocked_async(offset, buf, false).await
     }
 
     /// Like [`BlockDevice::read`], reading leaf data extents via [`Device::read_no_fill`] so cold
     /// verification reads (e.g. `reclaim_disk_private`) do not allocate `ExtentCache` slabs on a
     /// miss (board 15816).
     pub fn read_no_fill(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if self.window.is_none() {
+            return block_on(self.read_unlocked_async(offset, buf, true));
+        }
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         self.map_reached(inner, offset, buf.len() as u64);
         self.check_window_live(inner)?;
         block_on(inner.pages.read_no_fill(&**self.device, offset, buf))
+    }
+
+    async fn read_unlocked_async(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        no_fill: bool,
+    ) -> Result<usize, Error> {
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+            }
+        }
+        let (total_len, unresolved, runs, _guard) = {
+            let mut inner = self.lock_async().await?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            let plan = inner.pages.plan_unlocked_read(offset, buf, epoch);
+            let Some(runs) = plan.runs else {
+                return Ok(plan.total_len);
+            };
+            {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            }
+            (plan.total_len, plan.unresolved, runs, ActiveRunsGuard(self))
+        };
+        let span = unresolved[0].index..unresolved[unresolved.len() - 1].index + 1;
+        let runs = match runs {
+            Ok(runs) => runs,
+            Err(snapshot) => {
+                let (runs, loaded, _) = snapshot
+                    .runs_checked_with(&**self.device, span, no_fill, || true)
+                    .await?
+                    .expect("unconditional runs_checked_with never cancels");
+                self.try_merge_loaded(loaded);
+                runs
+            }
+        };
+        let pieces =
+            crate::pages::build_extent_pieces_from_runs(self.block_size(), buf, &unresolved, &runs);
+        crate::pages::read_extent_pieces(&**self.device, no_fill, buf, pieces).await?;
+        Ok(total_len)
     }
 
     /// Writes `data` at `offset`, growing the contents if it ends past them.
@@ -1286,6 +1338,9 @@ impl BlockDevice {
     /// uncontended and `self.tree_epoch` has not changed (never blocks a runtime thread behind a
     /// slow concurrent flush; review 387 #2327, review 389 #2352).
     fn try_merge_loaded(&self, loaded: crate::pages::LoadedNodes) {
+        if loaded.is_empty() {
+            return;
+        }
         if let Some(mut inner) = self.inner.try_lock()
             && inner.failed.is_none()
             && self.tree_epoch.load(Ordering::Acquire) == loaded.epoch
@@ -1501,6 +1556,40 @@ impl BlockDevice {
         }
         let _guard = ActiveRunsGuard(self);
         let (loaded, count) = snapshot.warm_with(cap, should_continue, read_node).await?;
+        self.try_merge_loaded(loaded);
+        Ok(count)
+    }
+
+    /// Parallel BFS variant of [`BlockDevice::warm_tree_async_with`] that reads missing radix-tree
+    /// nodes directly from `self.device` concurrently per level up to `READS_IN_FLIGHT`, bounded
+    /// by `max_leaves` (capped at `MAX_CACHED_NODES / 2`), and merges loaded nodes back if the
+    /// tree epoch has not changed (board 16874).
+    pub async fn warm_tree_async(
+        &self,
+        max_leaves: usize,
+        should_continue: impl Fn() -> bool,
+    ) -> Result<usize, Error> {
+        let cap = max_leaves.min(crate::pages::MAX_CACHED_NODES / 2);
+        if cap == 0 || !should_continue() {
+            return Ok(0);
+        }
+        let snapshot = {
+            let inner = self.lock_async().await?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            snapshot
+        };
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+            }
+        }
+        let _guard = ActiveRunsGuard(self);
+        let (loaded, count) = snapshot.warm_device(&**self.device, cap, should_continue).await?;
         self.try_merge_loaded(loaded);
         Ok(count)
     }
@@ -4008,5 +4097,318 @@ mod tests {
         for ext in &ready {
             assert!(!held_after.contains(ext), "dying extent {ext:?} remained after reclaim");
         }
+    }
+
+    /// Gated `Device` wrapper for board 16872 concurrency tests: pauses matching `read` calls
+    /// until `release` is signaled, tracking peak concurrent reads in flight.
+    struct GatedReadDevice {
+        inner: DeviceHolder,
+        gate_target: Arc<std::sync::Mutex<Option<GateState>>>,
+    }
+
+    struct GateState {
+        wait_for: usize,
+        arrived: usize,
+        peak: usize,
+        waiters: Vec<futures::channel::oneshot::Sender<()>>,
+        /// Optional external hold: if `true`, stays parked even once `arrived >= wait_for` until
+        /// explicitly released by the test.
+        hold_open: bool,
+        notify_arrived: Option<futures::channel::oneshot::Sender<()>>,
+    }
+
+    impl GateState {
+        fn new(wait_for: usize) -> Self {
+            Self {
+                wait_for,
+                arrived: 0,
+                peak: 0,
+                waiters: Vec::new(),
+                hold_open: false,
+                notify_arrived: None,
+            }
+        }
+    }
+
+    impl GatedReadDevice {
+        fn wrap(inner: DeviceHolder) -> (Self, Arc<std::sync::Mutex<Option<GateState>>>) {
+            let gate = Arc::new(std::sync::Mutex::new(None));
+            (Self { inner, gate_target: Arc::clone(&gate) }, gate)
+        }
+    }
+
+    impl Device for GatedReadDevice {
+        fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+        fn read<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+            offset: u64,
+            buffer: storage_device::buffer::MutableBufferRef<'life1>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let rx = {
+                    let mut guard = self.gate_target.lock().unwrap();
+                    if let Some(state) = guard.as_mut() {
+                        state.arrived += 1;
+                        state.peak = state.peak.max(state.arrived);
+                        if state.arrived >= state.wait_for {
+                            if let Some(tx) = state.notify_arrived.take() {
+                                // Receiver may have been dropped if test timed out.
+                                let _ = tx.send(());
+                            }
+                            if !state.hold_open {
+                                for tx in state.waiters.drain(..) {
+                                    // Best-effort wake of concurrent sibling readers.
+                                    let _ = tx.send(());
+                                }
+                                None
+                            } else {
+                                let (tx, rx) = futures::channel::oneshot::channel();
+                                state.waiters.push(tx);
+                                Some(rx)
+                            }
+                        } else {
+                            let (tx, rx) = futures::channel::oneshot::channel();
+                            state.waiters.push(tx);
+                            Some(rx)
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.inner.read(extent, offset, buffer).await
+            })
+        }
+        fn write_with_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+            offset: u64,
+            buffer: storage_device::buffer::BufferRef<'life1>,
+            write_opts: storage_device::WriteOptions<'life2>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.write_with_opts(extent, offset, buffer, write_opts)
+        }
+        fn cell(&self) -> u64 {
+            self.inner.cell()
+        }
+        fn storage_version(&self) -> Option<u32> {
+            self.inner.storage_version()
+        }
+        fn next_sequence<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<u64, Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.next_sequence()
+        }
+        fn free<'life0, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.free(extent)
+        }
+        fn root<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<u8>, Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.root()
+        }
+        fn commit_root<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            root: &'life1 [u8],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.commit_root(root)
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.close()
+        }
+        fn flush<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.flush()
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+    }
+
+    /// Board 16872: two concurrent unmapped `BlockDevice::read` calls execute their device I/O in
+    /// parallel without holding `BlockDevice`'s mutex, and a single multi-extent read fetches all
+    /// distinct extents concurrently.
+    #[test]
+    fn unlocked_reads_and_multi_extent_reads_execute_in_parallel() {
+        // Commit 4 separate extents (one per block) and reopen cold so `journal_cache` is empty
+        // and every block must be fetched from its distinct extent on `Device`.
+        let setup = BlockDevice::open(
+            DeviceHolder::new(FakeDevice::new(4096, BLOCK as u32).calm()),
+            Options::default(),
+        )
+        .unwrap();
+        setup.resize(BLOCK as u64 * 4).unwrap();
+        for b in 0..4u8 {
+            setup.write(b as u64 * BLOCK as u64, &vec![b + 1; BLOCK]).unwrap();
+            setup.flush().unwrap();
+        }
+        let snapshot = setup.device().snapshot().unwrap();
+        let (gated, gate) = GatedReadDevice::wrap(snapshot);
+        let blocks = BlockDevice::open(DeviceHolder::new(gated), Options::default()).unwrap();
+        // Populate radix tree cache first by reading with gate disabled.
+        let mut warm = vec![0u8; BLOCK * 4];
+        blocks.read(0, &mut warm).unwrap();
+
+        // 1. Single multi-extent read across 4 distinct extents must issue all 4 device reads
+        //    concurrently (would deadlock on wait_for=4 if read_extent_pieces were serial).
+        *gate.lock().unwrap() = Some(GateState::new(4));
+        let mut got = vec![0u8; BLOCK * 4];
+        blocks.read(0, &mut got).unwrap();
+        assert_eq!(got, warm);
+        assert_eq!(gate.lock().unwrap().as_ref().unwrap().peak, 4);
+
+        // 2. Two independent threads calling `BlockDevice::read` on different offsets must overlap
+        //    at `Device::read` (would deadlock on wait_for=2 if `BlockDevice::read` held mutex).
+        *gate.lock().unwrap() = Some(GateState::new(2));
+        let b1 = Arc::clone(&blocks);
+        let b2 = Arc::clone(&blocks);
+        let t1 = std::thread::spawn(move || {
+            let mut buf = vec![0u8; BLOCK];
+            b1.read(0, &mut buf).unwrap();
+            buf
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut buf = vec![0u8; BLOCK];
+            b2.read(BLOCK as u64 * 2, &mut buf).unwrap();
+            buf
+        });
+        assert_eq!(t1.join().unwrap(), vec![1u8; BLOCK]);
+        assert_eq!(t2.join().unwrap(), vec![3u8; BLOCK]);
+        assert_eq!(gate.lock().unwrap().as_ref().unwrap().peak, 2);
+        assert_eq!(blocks.reclaim.lock().unwrap().active_runs, 0);
+    }
+
+    /// Board 16872: an unlocked `BlockDevice::read` pins `active_runs` so concurrent writes and
+    /// flushes cannot free its referenced extents before the read finishes, and returns consistent
+    /// pre-overwrite bytes.
+    #[test]
+    fn unlocked_read_defers_extent_reclaim_across_concurrent_flush() {
+        let fake = FakeDevice::new(4096, BLOCK as u32).calm();
+        let (gated, gate) = GatedReadDevice::wrap(DeviceHolder::new(fake));
+        let blocks = BlockDevice::open(DeviceHolder::new(gated), Options::default()).unwrap();
+        blocks.resize(BLOCK as u64 * 4).unwrap();
+        blocks.write(0, &vec![0xAA; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        // Warm tree nodes so only the data extent read hits the gate.
+        let mut warm = vec![0u8; BLOCK];
+        blocks.read(0, &mut warm).unwrap();
+        assert_eq!(warm, vec![0xAA; BLOCK]);
+
+        let (arrived_tx, arrived_rx) = futures::channel::oneshot::channel();
+        {
+            let mut st = GateState::new(1);
+            st.hold_open = true;
+            st.notify_arrived = Some(arrived_tx);
+            *gate.lock().unwrap() = Some(st);
+        }
+        let reader_blocks = Arc::clone(&blocks);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; BLOCK];
+            reader_blocks.read(0, &mut buf).unwrap();
+            buf
+        });
+        block_on(arrived_rx).unwrap();
+        assert_eq!(
+            blocks.reclaim.lock().unwrap().active_runs,
+            1,
+            "in-flight unlocked read must hold active_runs == 1"
+        );
+
+        // Overwrite and flush enough times to pass DYING_KEPT; active_runs > 0 must defer freeing
+        // the extent the paused reader is reading.
+        for i in 0..(DYING_KEPT + 2) {
+            let byte = ((i % 200) + 1) as u8;
+            blocks.write(0, &vec![byte; BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+        assert!(
+            !blocks.ready_dying_extents().is_empty(),
+            "dying extents must be deferred while unlocked read is active"
+        );
+
+        // Release the paused reader; it must still read the original 0xAA extent cleanly!
+        {
+            let mut guard = gate.lock().unwrap();
+            let state = guard.as_mut().unwrap();
+            state.hold_open = false;
+            for tx in state.waiters.drain(..) {
+                let _ = tx.send(());
+            }
+            *guard = None;
+        }
+        assert_eq!(reader.join().unwrap(), vec![0xAA; BLOCK]);
+        assert_eq!(blocks.reclaim.lock().unwrap().active_runs, 0);
+        let mut after = vec![0u8; BLOCK];
+        blocks.read(0, &mut after).unwrap();
+        assert_eq!(after, vec![(((DYING_KEPT + 1) % 200) + 1) as u8; BLOCK]);
     }
 }

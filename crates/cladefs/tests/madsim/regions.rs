@@ -1777,6 +1777,36 @@ async fn peer_parts() -> (u64, u64) {
     (given, served)
 }
 
+/// Like [`cut_version`], writing incompressible extents larger than the 64 KiB suffix tail GET so
+/// `read_tail` fetches only the object trailer/table and reading each extent fetches parts through
+/// the region's consistent-hash peer owners (board 16871).
+async fn cut_large_version(round: u64, count: u64) -> Option<(u64, u64, Blocks)> {
+    const EXTENT_BYTES: usize = 128 << 10;
+    let guest = guest().await;
+    let cell = guest.open_new(0, 64 << 20).await.ok()?;
+    let first = guest.next_sequence().await.ok()?;
+    let mut blocks = Blocks::new();
+    for sequence in first..first + count {
+        let mut payload = Vec::with_capacity(EXTENT_BYTES);
+        let mut state = round.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ sequence;
+        while payload.len() < EXTENT_BYTES {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            payload.extend_from_slice(&z.to_le_bytes());
+        }
+        guest.write(cladefs::ExtentId { cell, sequence }, 0, &payload).await.ok()?;
+        guest.commit(cladefs::Commit::Uploaded).await.ok()?;
+        blocks.insert(sequence, payload[..4096].to_vec());
+    }
+    let version = guest.make_version().await.ok()?;
+    guest.commit(cladefs::Commit::Uploaded).await.ok()?;
+    guest.close();
+    Some((cell, version, blocks))
+}
+
 /// Board 14521, TASK-633.4: peers serve parts within their cloud region alone, whatever a host's
 /// list of them says. Two regions, two hosts each, every host told all four as its peers. A cell
 /// of region 1's, taken by its second host, is read there; a version of it forked in region 2,
@@ -1787,9 +1817,9 @@ async fn peer_parts() -> (u64, u64) {
 async fn peers_serve_parts_within_their_cloud_region_alone() {
     let world = Regions::boot(vec![Kms::trusting(); 2], Odds::NONE).await;
     let manager = manager();
-    // Blocks enough that some of their parts' owners are the readers' peers, whatever the seed:
+    // Extents enough that some of their parts' owners are the readers' peers, whatever the seed:
     // an owner is a host of the region, the reader itself as often as its peer.
-    let made = on(world.node(1), cut_version(None, 0, 4 * BLOCKS)).await.flatten();
+    let made = on(world.node(1), cut_large_version(0, 4 * BLOCKS)).await.flatten();
     let (cell, version, blocks) = made.expect("a parent made");
     manager
         .spawn(async move {

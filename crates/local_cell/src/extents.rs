@@ -168,7 +168,35 @@ impl Density {
         sparse.sort_unstable_by(|a, b| b.dead().cmp(&a.dead()).then_with(|| a.key.cmp(&b.key)));
         sparse
     }
+
+    /// Its small non-sparse own segments (`len <= SMALL_SEGMENT_BYTES`, `live * 2 >= len`),
+    /// excluding pinned segments, when more than `SMALL_SEGMENT_THRESHOLD` such segments have
+    /// accumulated (board 16875). Sorted smallest-first so relocation packs the most tiny
+    /// segments per byte of allowance into one consolidated segment.
+    fn coalescable_small(&self, pinned: impl Fn(&str) -> bool) -> Vec<Sparse> {
+        let live = self.live.as_ref().expect("counted");
+        let mut small: Vec<Sparse> = (live.iter())
+            .filter_map(|(key, &live)| {
+                let len = *self.lens.get(key)?;
+                let eligible =
+                    len <= SMALL_SEGMENT_BYTES && live.saturating_mul(2) >= len && !pinned(key);
+                eligible.then(|| Sparse { key: key.clone(), live, len })
+            })
+            .collect();
+        if small.len() <= SMALL_SEGMENT_THRESHOLD {
+            return Vec::new();
+        }
+        small.sort_unstable_by(|a, b| a.live.cmp(&b.live).then_with(|| a.key.cmp(&b.key)));
+        small
+    }
 }
+
+/// Maximum data length of a live own segment eligible for small-segment coalescing (board 16875).
+pub(crate) const SMALL_SEGMENT_BYTES: u64 = 512 << 10;
+
+/// Minimum count of unpinned small own segments before writer relocations coalesce them into a
+/// larger segment (board 16875).
+pub(crate) const SMALL_SEGMENT_THRESHOLD: usize = 8;
 
 /// What the cells of this process hold of their own ([`own_held`]).
 static OWN_ENTRIES: AtomicU64 = AtomicU64::new(0);
@@ -352,6 +380,19 @@ impl Extents {
     /// an order no map's decides. Their live bytes counted the first time it is asked
     /// ([`Density`]).
     pub fn sparse(&mut self, pinned: impl Fn(&str) -> bool) -> Vec<Sparse> {
+        self.ensure_density_counted();
+        self.density.sparse(pinned)
+    }
+
+    /// cladefs: its small non-sparse own segments eligible for coalescing once more than
+    /// [`SMALL_SEGMENT_THRESHOLD`] unpinned segments of `<= SMALL_SEGMENT_BYTES` have accumulated
+    /// (board 16875).
+    pub fn coalescable_small(&mut self, pinned: impl Fn(&str) -> bool) -> Vec<Sparse> {
+        self.ensure_density_counted();
+        self.density.coalescable_small(pinned)
+    }
+
+    fn ensure_density_counted(&mut self) {
         if self.density.live.is_none() {
             let mut density = std::mem::replace(&mut self.density, Density::new(self.cell));
             density.count(self.iter().filter_map(|(_, entry)| match entry {
@@ -360,7 +401,6 @@ impl Extents {
             }));
             self.density = density;
         }
-        self.density.sparse(pinned)
     }
 
     /// cladefs: the extents it holds in the bucket in each of the objects `keys` names, where they
@@ -526,6 +566,71 @@ impl Extents {
         for key in self.density.lens.keys() {
             assert!(live.contains_key(key.as_str()), "{key}'s length kept, nothing held there");
         }
+    }
+
+    /// Returns up to `max_segments` newest live remote segment keys of this cell whose known
+    /// maximum extent end (`offset + len`) is `<= max_segment_bytes`, plus up to 4 newest
+    /// consolidated segments (`max_segment_bytes < max_end <= 8 * max_segment_bytes`), tagged with
+    /// `whole_hydrate = true` for consolidated multi-part segments (board 16874, board 16875).
+    pub fn small_remote_segments(
+        &self,
+        max_segment_bytes: u64,
+        max_segments: usize,
+        max_total_bytes: u64,
+    ) -> Vec<(String, bool)> {
+        if max_segments == 0 || max_total_bytes == 0 {
+            return Vec::new();
+        }
+        let mut by_key: HashMap<&str, (u64, u64, u64)> = HashMap::new();
+        for (_, entry) in self.iter() {
+            let at = match entry {
+                Entry::Own(Extent { data: Data::Bucket(at), .. }) | Entry::Bucket(at) => at,
+                Entry::Own(_) => continue,
+            };
+            let bucket_cell::layout::Kind::Segment { segment, epoch, .. } =
+                bucket_cell::layout::kind(&at.key)
+            else {
+                continue;
+            };
+            let end = at.offset.saturating_add(at.len);
+            by_key
+                .entry(&*at.key)
+                .and_modify(|e| e.2 = e.2.max(end))
+                .or_insert((segment, epoch, end));
+        }
+        let max_consolidated_bytes = max_segment_bytes.saturating_mul(8);
+        let mut small: Vec<(&str, u64, u64, u64)> = Vec::new();
+        let mut consolidated: Vec<(&str, u64, u64, u64)> = Vec::new();
+        for (key, (seg, epoch, max_end)) in by_key {
+            if max_end <= max_segment_bytes {
+                small.push((key, seg, epoch, max_end));
+            } else if max_end <= max_consolidated_bytes {
+                consolidated.push((key, seg, epoch, max_end));
+            }
+        }
+        let newest_first = |a: &(&str, u64, u64, u64), b: &(&str, u64, u64, u64)| {
+            b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.0.cmp(a.0))
+        };
+        small.sort_unstable_by(newest_first);
+        consolidated.sort_unstable_by(newest_first);
+        let mut out = Vec::with_capacity(small.len().min(max_segments) + consolidated.len().min(4));
+        let mut total = 0u64;
+        for (key, _, _, max_end) in consolidated.into_iter().take(4) {
+            total = total.saturating_add(max_end);
+            out.push((key.to_owned(), true));
+        }
+        for (key, _, _, max_end) in small {
+            if out.len() >= max_segments {
+                break;
+            }
+            let est = max_end.max(4096);
+            if total.saturating_add(est) > max_total_bytes && !out.is_empty() {
+                break;
+            }
+            total = total.saturating_add(est);
+            out.push((key.to_owned(), false));
+        }
+        out
     }
 
     /// cladefs: whether it shares its bucket's layer with `other`'s: one map, not two alike.
@@ -785,5 +890,40 @@ mod tests {
         assert_eq!(extents.live_since_page(100, 2), vec![100, 105]);
         assert_eq!(extents.live_since_page(106, 2), vec![115, 120]);
         assert_eq!(extents.live_since_page(100, 10), vec![100, 105, 115, 120]);
+    }
+
+    /// Board 16875: `coalescable_small` returns nothing at or below `SMALL_SEGMENT_THRESHOLD`,
+    /// skips pinned and sparse segments, and returns small fully-live segments smallest-first once
+    /// unpinned small segments exceed the threshold.
+    #[test]
+    fn coalescable_small_respects_threshold_pins_and_sparsity() {
+        let own_cell = cell();
+        let paths = bucket_cell::testing::paths();
+        let mut base = bucket_cell::recovery::Extents::new();
+        let mut keys = Vec::new();
+        for i in 1..=(SMALL_SEGMENT_THRESHOLD as u64 + 3) {
+            let key: Arc<str> = paths.segment(own_cell, i, 1).into();
+            let len = (i * 4096).min(SMALL_SEGMENT_BYTES);
+            base.insert(
+                ExtentId::new(own_cell.id, i),
+                Location { key: key.clone(), offset: 0, len },
+            );
+            keys.push((key.to_string(), len));
+        }
+        let layer = bucket_cell::State::of(own_cell, base.clone());
+        let mut extents = Extents::over(base, Some(Arc::new(layer)), own_cell);
+        for (key, len) in &keys {
+            extents.sized(key, *len);
+        }
+        // Pin enough segments to drop unpinned count to `SMALL_SEGMENT_THRESHOLD`: none returned.
+        let pinned_three: HashSet<String> = keys.iter().take(3).map(|(k, _)| k.clone()).collect();
+        assert!(extents.coalescable_small(|k| pinned_three.contains(k)).is_empty());
+
+        // With 1 segment pinned, 10 unpinned small segments exceed threshold (8) -> smallest first.
+        let pinned_one = keys[0].0.clone();
+        let small = extents.coalescable_small(|k| k == pinned_one);
+        assert_eq!(small.len(), SMALL_SEGMENT_THRESHOLD + 2);
+        assert_eq!(small[0].key, keys[1].0);
+        assert!(small.windows(2).all(|w| w[0].live <= w[1].live));
     }
 }

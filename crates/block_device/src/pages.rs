@@ -406,18 +406,6 @@ impl Tree {
         Ok(())
     }
 
-    /// Variant of [`Tree::load`] that invokes `should_continue` before each level of device reads
-    /// and returns `Ok(None)` if aborted early, or `Ok(Some(blocks_read))` with the count of
-    /// actual device block reads performed (review 387 finding 2335).
-    async fn load_checked(
-        &mut self,
-        device: &dyn Device,
-        places: impl IntoIterator<Item = Place>,
-        should_continue: impl FnMut() -> bool,
-    ) -> Result<Option<usize>, Error> {
-        self.load_checked_with(device, places, false, should_continue).await
-    }
-
     async fn load_checked_with(
         &mut self,
         device: &dyn Device,
@@ -1821,6 +1809,63 @@ impl Pages {
         self.read_with(device, offset, buf, true).await
     }
 
+    /// Copies any already-resident (dirty, discarded, cut, recent, journal-cached, or
+    /// beyond-committed-tree hole) chunks into `buf` and returns either cached committed runs or a
+    /// [`TreeSnapshot`] for the remaining committed chunks so [`BlockDevice`] can perform radix
+    /// loading and extent reads without holding `BlockDevice`'s mutex (board 16872).
+    pub(crate) fn plan_unlocked_read(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+        epoch: u64,
+    ) -> UnlockedReadPlan {
+        let end = offset.saturating_add(buf.len() as u64).min(self.size).max(offset);
+        let total_len = (end - offset) as usize;
+        if total_len == 0 {
+            return UnlockedReadPlan { total_len: 0, unresolved: Vec::new(), runs: None };
+        }
+        let block_size = self.block_size() as u64;
+        let first_chunk = offset / block_size;
+        let last_chunk = end.div_ceil(block_size);
+        let committed = self.tree.counts[0];
+        let mut unresolved = Vec::new();
+        for index in first_chunk..last_chunk {
+            let chunk_start = (index * block_size).max(offset);
+            let chunk_end = ((index + 1) * block_size).min(end);
+            let dst_start = (chunk_start - offset) as usize;
+            let dst_len = (chunk_end - chunk_start) as usize;
+            let within = (chunk_start - index * block_size) as usize;
+            let out = &mut buf[dst_start..dst_start + dst_len];
+            if let Some(&off) = self.dirty.get(&index) {
+                out.copy_from_slice(&self.dirty_buf[off + within..off + within + dst_len]);
+            } else if self.discarded(index) || index >= self.cut {
+                out.fill(0);
+            } else if let Some(chunk) = self.recent.get(&index) {
+                out.copy_from_slice(&chunk[within..within + dst_len]);
+            } else if let Some(chunk) = self.journal_cache.get(&index) {
+                out.copy_from_slice(&chunk[within..within + dst_len]);
+            } else if index >= committed && !self.journal_overlay.contains_key(&index) {
+                out.fill(0);
+            } else {
+                unresolved.push(UnresolvedChunk {
+                    index,
+                    buf_offset: dst_start,
+                    within,
+                    len: dst_len,
+                });
+            }
+        }
+        if unresolved.is_empty() {
+            return UnlockedReadPlan { total_len, unresolved, runs: None };
+        }
+        let span = unresolved[0].index..unresolved[unresolved.len() - 1].index + 1;
+        let runs = match self.try_runs_cached(span.clone()) {
+            Some(runs) => Ok(runs),
+            None => Err(self.snapshot_tree_for(span, epoch)),
+        };
+        UnlockedReadPlan { total_len, unresolved, runs: Some(runs) }
+    }
+
     async fn read_with(
         &mut self,
         device: &dyn Device,
@@ -1828,76 +1873,53 @@ impl Pages {
         buf: &mut [u8],
         no_fill: bool,
     ) -> Result<usize, Error> {
-        let end = (offset + buf.len() as u64).min(self.size).max(offset);
+        let end = offset.saturating_add(buf.len() as u64).min(self.size).max(offset);
         let block_size = self.block_size() as u64;
         self.load_chunks_with(device, offset / block_size..end.div_ceil(block_size), no_fill)
             .await?;
-        let mut scratch = Vec::new();
+        let mut pieces: Vec<ExtentPiece> = Vec::new();
         let mut at = offset;
         while at < end {
             let (index, within) = (at / block_size, (at % block_size) as usize);
-            let on_device = |index| {
-                if self.dirty.contains_key(&index)
-                    || self.discarded(index)
-                    || self.recent.contains_key(&index)
-                    || self.journal_cache.contains_key(&index)
-                    || self.mapped(index * block_size, block_size).is_some()
-                {
-                    return None;
-                }
-                self.committed_chunk(index)
-            };
-            if let Some(first) = on_device(index) {
-                let mut blocks = 1;
-                let limit = (TRANSFER_PIECE as u64 / block_size).max(1);
-                while blocks < limit
-                    && index + blocks < end.div_ceil(block_size)
-                    && on_device(index + blocks).is_some_and(|next| {
-                        next.extent == first.extent
-                            && u64::from(next.block) == u64::from(first.block) + blocks
-                    })
-                {
-                    blocks += 1;
-                }
-                let mut transfer = device.allocate_buffer((blocks * block_size) as usize).await;
-                if no_fill {
-                    device
-                        .read_no_fill(
-                            first.extent,
-                            u64::from(first.block) * block_size,
-                            transfer.as_mut(),
-                        )
-                        .await?;
-                } else {
-                    device
-                        .read(first.extent, u64::from(first.block) * block_size, transfer.as_mut())
-                        .await?;
-                }
-                let len = (end - at).min(blocks * block_size - within as u64) as usize;
-                transfer
-                    .subslice(within..within + len)
-                    .copy_to_slice(&mut buf[(at - offset) as usize..][..len]);
-                at += len as u64;
-                continue;
-            }
             let len = ((block_size - within as u64).min(end - at)) as usize;
-            let out = &mut buf[(at - offset) as usize..][..len];
-            match self.dirty.get(&index) {
-                Some(&off) => {
-                    out.copy_from_slice(&self.dirty_buf[off + within..off + within + len])
-                }
-                None if self.discarded(index) => out.fill(0),
-                None if len == block_size as usize => {
-                    self.read_committed_with(device, index, out, no_fill).await?
-                }
-                None => {
-                    scratch.resize(block_size as usize, 0);
-                    self.read_committed_with(device, index, &mut scratch, no_fill).await?;
-                    out.copy_from_slice(&scratch[within..within + len]);
+            let buf_offset = (at - offset) as usize;
+            let out = &mut buf[buf_offset..buf_offset + len];
+            if let Some(&off) = self.dirty.get(&index) {
+                out.copy_from_slice(&self.dirty_buf[off + within..off + within + len]);
+            } else if self.discarded(index) || index >= self.cut {
+                out.fill(0);
+            } else if let Some(chunk) = self.recent.get(&index) {
+                out.copy_from_slice(&chunk[within..within + len]);
+            } else if let Some(chunk) = self.journal_cache.get(&index) {
+                out.copy_from_slice(&chunk[within..within + len]);
+            } else {
+                match self.committed_chunk(index) {
+                    None => out.fill(0),
+                    Some(first) => {
+                        if let Some(mapped) = self.mapped(index * block_size, block_size) {
+                            // SAFETY: the window maps the chunk, read-only, until the next commit
+                            // marks it stale, which takes `&mut self` (mark_stale), not while this
+                            // read borrows it.
+                            let slice =
+                                unsafe { std::slice::from_raw_parts(mapped, block_size as usize) };
+                            out.copy_from_slice(&slice[within..within + len]);
+                        } else {
+                            push_extent_piece(
+                                &mut pieces,
+                                block_size as usize,
+                                buf_offset,
+                                within,
+                                len,
+                                first.extent,
+                                u64::from(first.block) * block_size,
+                            );
+                        }
+                    }
                 }
             }
             at += len as u64;
         }
+        read_extent_pieces(device, no_fill, buf, pieces).await?;
         self.tree.trim();
         Ok((end - offset) as usize)
     }
@@ -3301,12 +3323,169 @@ pub(crate) struct TreeSnapshot {
     epoch: u64,
 }
 
+/// A single contiguous extent read piece coalesced up to [`TRANSFER_PIECE`] (board 16872).
+pub(crate) struct ExtentPiece {
+    buf_offset: usize,
+    copy_len: usize,
+    extent: ExtentId,
+    extent_offset: u64,
+    within: usize,
+    transfer_len: usize,
+}
+
+/// One uncommitted-miss chunk scheduled for unlocked committed reading (board 16872).
+pub(crate) struct UnresolvedChunk {
+    pub(crate) index: u64,
+    pub(crate) buf_offset: usize,
+    pub(crate) within: usize,
+    pub(crate) len: usize,
+}
+
+/// Plan returned by [`Pages::plan_unlocked_read`] under a brief `BlockDevice` lock so radix node
+/// loading and extent reads can execute without holding the mutex (board 16872).
+pub(crate) struct UnlockedReadPlan {
+    pub(crate) total_len: usize,
+    pub(crate) unresolved: Vec<UnresolvedChunk>,
+    pub(crate) runs: Option<Result<Extents, TreeSnapshot>>,
+}
+
+/// Appends one committed chunk to `pieces`, coalescing contiguous blocks of the same extent up to
+/// [`TRANSFER_PIECE`] when both destination and extent offsets are adjacent.
+fn push_extent_piece(
+    pieces: &mut Vec<ExtentPiece>,
+    block_size: usize,
+    buf_offset: usize,
+    within: usize,
+    len: usize,
+    extent: ExtentId,
+    extent_offset: u64,
+) {
+    let max_transfer = TRANSFER_PIECE.max(block_size);
+    if let Some(prev) = pieces.last_mut()
+        && prev.buf_offset + prev.copy_len == buf_offset
+        && within == 0
+        && prev.within + prev.copy_len == prev.transfer_len
+        && prev.extent == extent
+        && prev.extent_offset + prev.transfer_len as u64 == extent_offset
+        && prev.transfer_len + block_size <= max_transfer
+    {
+        prev.copy_len += len;
+        prev.transfer_len += block_size;
+        return;
+    }
+    pieces.push(ExtentPiece {
+        buf_offset,
+        copy_len: len,
+        extent,
+        extent_offset,
+        within,
+        transfer_len: block_size,
+    });
+}
+
+/// Resolves `unresolved` chunks against committed `runs`: fills holes with zeros in `buf` and
+/// returns coalesced [`ExtentPiece`] reads for extent-backed chunks (board 16872).
+pub(crate) fn build_extent_pieces_from_runs(
+    block_size: u64,
+    buf: &mut [u8],
+    unresolved: &[UnresolvedChunk],
+    runs: &Extents,
+) -> Vec<ExtentPiece> {
+    let mut pieces = Vec::new();
+    let mut run_idx = 0usize;
+    for chunk in unresolved {
+        while run_idx < runs.len() && runs[run_idx].0.end <= chunk.index {
+            run_idx += 1;
+        }
+        let contents = runs.get(run_idx).filter(|(r, _)| r.contains(&chunk.index));
+        match contents {
+            Some((range, Some(Contents::Extent { extent, offset }))) => {
+                let extent_offset = offset + (chunk.index - range.start) * block_size;
+                push_extent_piece(
+                    &mut pieces,
+                    block_size as usize,
+                    chunk.buf_offset,
+                    chunk.within,
+                    chunk.len,
+                    *extent,
+                    extent_offset,
+                );
+            }
+            _ => {
+                buf[chunk.buf_offset..chunk.buf_offset + chunk.len].fill(0);
+            }
+        }
+    }
+    pieces
+}
+
+/// Executes coalesced [`ExtentPiece`] reads into disjoint slices of `buf`, issuing multi-extent
+/// reads concurrently up to [`READS_IN_FLIGHT`] while allocating each transfer buffer inside its
+/// bounded task to avoid `TransferBudget` deadlocks (board 16872).
+pub(crate) async fn read_extent_pieces(
+    device: &dyn Device,
+    no_fill: bool,
+    buf: &mut [u8],
+    pieces: Vec<ExtentPiece>,
+) -> Result<(), Error> {
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    if pieces.len() == 1 {
+        let p = pieces.into_iter().next().unwrap();
+        let mut transfer = device.allocate_buffer(p.transfer_len).await;
+        if no_fill {
+            device.read_no_fill(p.extent, p.extent_offset, transfer.as_mut()).await?;
+        } else {
+            device.read(p.extent, p.extent_offset, transfer.as_mut()).await?;
+        }
+        transfer
+            .subslice(p.within..p.within + p.copy_len)
+            .copy_to_slice(&mut buf[p.buf_offset..p.buf_offset + p.copy_len]);
+        return Ok(());
+    }
+    let mut cursor = 0usize;
+    let mut rest = buf;
+    let mut tasks = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        debug_assert!(p.buf_offset >= cursor);
+        let skip = p.buf_offset - cursor;
+        let (_, after_skip) = rest.split_at_mut(skip);
+        let (dst, tail) = after_skip.split_at_mut(p.copy_len);
+        cursor = p.buf_offset + p.copy_len;
+        rest = tail;
+        tasks.push((p, dst));
+    }
+    let mut stream = futures::stream::iter(tasks)
+        .map(|(p, dst)| async move {
+            let mut transfer = device.allocate_buffer(p.transfer_len).await;
+            if no_fill {
+                device.read_no_fill(p.extent, p.extent_offset, transfer.as_mut()).await?;
+            } else {
+                device.read(p.extent, p.extent_offset, transfer.as_mut()).await?;
+            }
+            transfer.subslice(p.within..p.within + p.copy_len).copy_to_slice(dst);
+            Ok::<(), Error>(())
+        })
+        .buffer_unordered(READS_IN_FLIGHT);
+    while let Some(res) = stream.next().await {
+        res?;
+    }
+    Ok(())
+}
+
 /// Tree nodes loaded during an unlocked [`TreeSnapshot::runs_checked`] call, tagged with
 /// `Inner::tree_epoch` so they are merged back only if no commit, stage, or rollback replaced the
 /// tree meanwhile (review 387 finding 2327).
 pub(crate) struct LoadedNodes {
     pub(crate) epoch: u64,
     nodes: HashMap<Place, Node>,
+}
+
+impl LoadedNodes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
 }
 
 impl TreeSnapshot {
@@ -3317,9 +3496,19 @@ impl TreeSnapshot {
     }
 
     pub(crate) async fn runs_checked(
+        self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+        should_continue: impl FnMut() -> bool,
+    ) -> Result<Option<(Extents, LoadedNodes, usize)>, Error> {
+        self.runs_checked_with(device, chunks, false, should_continue).await
+    }
+
+    pub(crate) async fn runs_checked_with(
         mut self,
         device: &dyn Device,
         chunks: Range<u64>,
+        no_fill: bool,
         should_continue: impl FnMut() -> bool,
     ) -> Result<Option<(Extents, LoadedNodes, usize)>, Error> {
         let committed = self.tree.counts[0];
@@ -3329,7 +3518,7 @@ impl TreeSnapshot {
             let nodes = known.start / fanout..(known.end - 1) / fanout + 1;
             let Some(read) = self
                 .tree
-                .load_checked(device, nodes.map(|index| (1, index)), should_continue)
+                .load_checked_with(device, nodes.map(|index| (1, index)), no_fill, should_continue)
                 .await?
             else {
                 return Ok(None);
@@ -3462,6 +3651,99 @@ impl TreeSnapshot {
                 loaded_count += 1;
                 parent_indices.push(c_idx);
             }
+        }
+
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
+    }
+
+    /// Walks non-hole committed radix-tree nodes top-down from `device`, fetching each BFS level's
+    /// missing nodes concurrently up to [`READS_IN_FLIGHT`], stopping early if `should_continue()`
+    /// returns `false` or `max_leaves` leaf nodes have been visited (board 16874).
+    pub(crate) async fn warm_device(
+        mut self,
+        device: &dyn Device,
+        max_leaves: usize,
+        should_continue: impl Fn() -> bool,
+    ) -> Result<(LoadedNodes, usize), Error> {
+        let h = self.tree.height();
+        let Some(top_ref) = self.tree.top else {
+            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+        };
+        if max_leaves == 0 || h == 0 || !should_continue() {
+            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+        }
+        let block_size = self.tree.block_size;
+        let fanout = self.tree.fanout;
+        let mut loaded_count = 0usize;
+
+        let top_place = (h, 0);
+        if !self.tree.nodes.contains_key(&top_place) {
+            let mut block = vec![0u8; block_size].into_boxed_slice();
+            read_block(device, top_ref.extent, top_ref.block, &mut block).await?;
+            let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
+            let live = format::validate_node_block(&mut block, h, 0, count)?;
+            self.tree.nodes.insert(top_place, (0, Node { block, live }));
+            loaded_count += 1;
+        }
+
+        let mut parent_indices: Vec<u64> = vec![0];
+        for level in (1..h).rev() {
+            if !should_continue() || parent_indices.is_empty() {
+                break;
+            }
+            let level_count = self.tree.counts[level as usize];
+            let child_count = self.tree.counts[level as usize - 1];
+            let mut missing: Vec<(u64, Ref)> = Vec::new();
+            let mut next_parents: Vec<u64> = Vec::new();
+            'parents: for &p_idx in &parent_indices {
+                let Some((_, parent_node)) = self.tree.nodes.get(&(level + 1, p_idx)) else {
+                    continue;
+                };
+                let slots = (level_count - p_idx * fanout).min(fanout) as usize;
+                for slot in 0..slots {
+                    if let Some(child_ref) = parent_node.get(slot) {
+                        let c_idx = p_idx * fanout + slot as u64;
+                        let place = (level, c_idx);
+                        if self.tree.nodes.contains_key(&place) {
+                            next_parents.push(c_idx);
+                        } else {
+                            missing.push((c_idx, child_ref));
+                        }
+                        if level == 1 && next_parents.len() + missing.len() >= max_leaves {
+                            break 'parents;
+                        }
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let mut stream = futures::stream::iter(missing)
+                    .map(|(c_idx, child_ref)| async move {
+                        let mut block = vec![0u8; block_size].into_boxed_slice();
+                        read_block(device, child_ref.extent, child_ref.block, &mut block).await?;
+                        let count = (child_count - c_idx * fanout).min(fanout) as usize;
+                        let live = format::validate_node_block(&mut block, level, c_idx, count)?;
+                        Ok::<_, Error>((c_idx, Node { block, live }))
+                    })
+                    .buffered(READS_IN_FLIGHT);
+                while let Some(res) = stream.next().await {
+                    if !should_continue() {
+                        break;
+                    }
+                    let (c_idx, node) = res?;
+                    self.tree.nodes.insert((level, c_idx), (0, node));
+                    loaded_count += 1;
+                    next_parents.push(c_idx);
+                }
+            }
+            parent_indices = next_parents;
         }
 
         let preloaded = self.preloaded;

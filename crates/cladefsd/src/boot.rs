@@ -703,16 +703,28 @@ fn start_bucket_warm(
         return BucketWarmTask { cancel: None, handle: None };
     }
     let work = daemon.cleanup_work.track();
+    let daemon_for_del = Arc::clone(daemon);
     let handle = daemon.spawn(async move {
         let _work = work;
         let warm = async {
             let probe_fut = async {
-                bucket
-                    .probed(node_local::sim_random_u64().unwrap_or_else(rand::random))
+                let probe_key = bucket
+                    .probed_defer_delete(node_local::sim_random_u64().unwrap_or_else(rand::random))
                     .await
                     .map_err(|err| {
                         anyhow::anyhow!("home bucket conditional-write probe failed: {err}")
-                    })
+                    })?;
+                if let Some(key) = probe_key {
+                    let del_bucket = Arc::clone(&bucket);
+                    let del_work = daemon_for_del.cleanup_work.track();
+                    drop(daemon_for_del.spawn(async move {
+                        let _work = del_work;
+                        // Best-effort cleanup off the boot critical path; `cladefs-gc` reaps
+                        // leftover probe objects if this process exits first (board 14544, 16876).
+                        let _ = bucket_cell::Bucket::delete(&*del_bucket, &key).await;
+                    }));
+                }
+                Ok(())
             };
             let ids_fut = async {
                 match bucket.warm_objectid().await {
@@ -815,12 +827,26 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         let home_bucket = crate::storage::install_daemon_bucket_on(daemon, home_bucket);
         home_bucket.seed_home_metadata(identity.number, effective_gates.storage);
         let (probed, ids) = futures::future::join(
-            home_bucket.probed(node_local::sim_random_u64().unwrap_or_else(rand::random)),
+            home_bucket
+                .probed_defer_delete(node_local::sim_random_u64().unwrap_or_else(rand::random)),
             home_bucket.warm_objectid(),
         )
         .await;
-        if let Err(err) = probed {
-            log::warn!("cladefsd: home bucket probe warm-up failed: {err}");
+        match probed {
+            Ok(Some(key)) => {
+                let del_bucket = Arc::clone(&home_bucket);
+                let del_work = daemon.cleanup_work.track();
+                drop(daemon.spawn(async move {
+                    let _work = del_work;
+                    // Best-effort cleanup off the boot critical path; `cladefs-gc` reaps leftover
+                    // probe objects if this process exits first (board 14544, board 16876).
+                    let _ = bucket_cell::Bucket::delete(&*del_bucket, &key).await;
+                }));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!("cladefsd: home bucket probe warm-up failed: {err}");
+            }
         }
         if let Err(err) = ids {
             log::warn!("cladefsd: home bucket objectid warm-up failed: {err}");

@@ -161,10 +161,12 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
     ats.extend(lifecycle::referenced_at(&**bucket, writer.cell()).await?);
     let pinned = pins.of(&**bucket, writer, &ats).await?;
     let sparse = cell.sparse(|key| pinned.contains(key))?;
-    if sparse.is_empty() {
+    let small = cell.coalescable_small(|key| pinned.contains(key))?;
+    if sparse.is_empty() && small.is_empty() {
         return Ok(Relocated::default());
     }
-    let keys: HashSet<String> = sparse.iter().map(|sparse| sparse.key.clone()).collect();
+    let keys: HashSet<String> =
+        sparse.iter().chain(&small).map(|candidate| candidate.key.clone()).collect();
     let mut held = cell.held_in(&keys)?;
     // Sparsest first, as many whole segments as the allowance takes, and of the next as much.
     let mut chosen = Vec::new();
@@ -177,6 +179,34 @@ pub(crate) async fn round<D: Dir, B: Bucket>(
             left -= at.len;
             chosen.push((extent, at));
         }
+    }
+    // Board 16875: after reclaiming dead space from sparse segments, coalesce accumulated small
+    // fully-live segments (smallest first) when remaining allowance fits at least 2 whole small
+    // segments (so coalescing strictly reduces bucket object count and never re-copies 1 -> 1).
+    if small.len() >= 2 {
+        let mut small_chosen: Vec<(storage_device::ExtentId, extent_frame::segment::Location)> =
+            Vec::new();
+        let mut small_segments_packed = 0usize;
+        let mut small_left = left;
+        for candidate in &small {
+            let extents = held.remove(&candidate.key).unwrap_or_default();
+            if extents.is_empty() {
+                continue;
+            }
+            let seg_bytes: u64 = extents.iter().map(|(_, at)| at.len).sum();
+            if seg_bytes > small_left {
+                break;
+            }
+            small_left -= seg_bytes;
+            small_segments_packed += 1;
+            small_chosen.extend(extents);
+        }
+        if small_segments_packed >= 2 {
+            chosen.extend(small_chosen);
+        }
+    }
+    if chosen.is_empty() {
+        return Ok(Relocated::default());
     }
     // What it reads it holds until relocated: in the budget of the host's uploads, behind them.
     let bytes = chosen.iter().map(|(_, at)| at.len).sum();

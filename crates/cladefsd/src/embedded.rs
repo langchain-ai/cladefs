@@ -356,7 +356,7 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
-            embed(&daemon, &path, None, arena_of(&daemon, cell.tenant)?, false).await
+            embed_adopting(&daemon, &path, cell.tenant, false).await
         })
         .await
     }
@@ -375,7 +375,7 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
-            embed(&daemon, &path, None, arena_of(&daemon, cell.tenant)?, true).await
+            embed_adopting(&daemon, &path, cell.tenant, true).await
         })
         .await
     }
@@ -405,6 +405,35 @@ impl Daemon {
     }
 }
 
+/// Returns the shared arena for `tenant` if one exists on `daemon` (the default tenant's arena or
+/// a registered tenant arena), or `None` when `tenant` gets a per-cell private arena.
+pub(crate) fn shared_arena_of(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+) -> Result<Option<Arc<Arena>>, Errno> {
+    if tenant == cladefs_core::host_cell::DEFAULT_TENANT {
+        return Ok(Some(crate::server::default_tenant_on(daemon)?.memory_arena().clone()));
+    }
+    Ok(crate::memory::tenant_on(daemon, tenant).map(|tenant| tenant.memory_arena().clone()))
+}
+
+/// Returns `(arena, shared_arena)` for `tenant`: `arena` is the arena to attach to an `OpenCell`,
+/// and `shared_arena` is `Some(arena)` when that arena is shared across cells of `tenant` or
+/// `None` when it is a freshly created private arena (board 16873).
+pub(crate) fn arena_pair_of(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+) -> Result<(Arc<Arena>, Option<Arc<Arena>>), Errno> {
+    if let Some(shared) = shared_arena_of(daemon, tenant)? {
+        return Ok((Arc::clone(&shared), Some(shared)));
+    }
+    let private = Arena::new_on(&daemon.host).map_err(|err| {
+        log::error!("cladefsd: an embedded cell's arena, tenant {tenant}'s: {err}");
+        Errno::EIO
+    })?;
+    Ok((private, None))
+}
+
 /// The arena an embedded cell of `tenant` keeps its pages in, as a VM process of `tenant`'s would
 /// (TASK-43): the tenant's own, alive on `daemon`, its limits counting them; the default tenant's
 /// for the default tenant; otherwise, a tenant with no arena on the daemon, an arena of the
@@ -412,16 +441,7 @@ impl Daemon {
 /// memory every VM process of the daemon's own socket maps, and a tenant's cell's pages there
 /// were theirs to read (board 14449).
 fn arena_of(daemon: &Arc<Daemon>, tenant: u64) -> Result<Arc<Arena>, Errno> {
-    if tenant == cladefs_core::host_cell::DEFAULT_TENANT {
-        return Ok(crate::server::default_tenant_on(daemon)?.memory_arena().clone());
-    }
-    if let Some(tenant) = crate::memory::tenant_on(daemon, tenant) {
-        return Ok(tenant.memory_arena().clone());
-    }
-    Arena::new_on(&daemon.host).map_err(|err| {
-        log::error!("cladefsd: an embedded cell's arena, tenant {tenant}'s: {err}");
-        Errno::EIO
-    })
+    arena_pair_of(daemon, tenant).map(|(arena, _)| arena)
 }
 
 /// cladefs: the existing cell at `path`, its pages in `arena`, open in this process: a VM's memory
@@ -561,6 +581,45 @@ async fn embed(
     embed_into(daemon, path, new, arena, embedded, hold).await
 }
 
+/// Like [`embed`] for an existing managed cell of `tenant`, adopting a freshly taken parked
+/// [`cells::Kept`] `OpenCell` in-place when its arena matches so `take -> FUSE lookup -> FUSE open`
+/// incurs zero extra R2 round trips (board 16873).
+async fn embed_adopting(
+    daemon: &Arc<Daemon>,
+    path: &std::path::Path,
+    tenant: u64,
+    capacity_held: bool,
+) -> Result<Arc<EmbeddedCell>, Errno> {
+    let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
+    let shared_arena = shared_arena_of(daemon, tenant)?;
+    let embedded = Arc::new(EmbeddedCell {
+        daemon: Arc::clone(daemon),
+        open_cell: OnceLock::new(),
+        behind: Mutex::new(None),
+        hold: Mutex::new(None),
+        going: AtomicBool::new(false),
+        capacity_held,
+        doing: Some(doing),
+    });
+    let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
+    let (hold, kept) =
+        cells::hold_to_write_taking_kept(daemon, &cells::cell_dir_key(path), writer).await?;
+    if let Some(kept) = kept {
+        match kept.try_adopt(tenant, shared_arena.as_ref()) {
+            Ok(open_cell) => return embed_with_open_cell(daemon, embedded, hold, open_cell).await,
+            Err(kept) => cells::close_kept(daemon, Some(kept)).await,
+        }
+    }
+    let arena = match shared_arena {
+        Some(shared) => shared,
+        None => Arena::new_on(&daemon.host).map_err(|err| {
+            log::error!("cladefsd: an embedded cell's arena, tenant {tenant}'s: {err}");
+            Errno::EIO
+        })?,
+    };
+    embed_into(daemon, path, None, arena, embedded, hold).await
+}
+
 async fn embed_into(
     daemon: &Arc<Daemon>,
     path: &std::path::Path,
@@ -571,6 +630,15 @@ async fn embed_into(
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     // Closed before its hold lets its path go, if it fails here.
     let open_cell = Arc::new(cells::open_cell_at(daemon, path, new, Some(&arena)).await?);
+    embed_with_open_cell(daemon, embedded, hold, open_cell).await
+}
+
+async fn embed_with_open_cell(
+    daemon: &Arc<Daemon>,
+    embedded: Arc<EmbeddedCell>,
+    hold: Hold,
+    open_cell: Arc<OpenCell>,
+) -> Result<Arc<EmbeddedCell>, Errno> {
     if let Err(err) = open_cell.access().may_write().and_then(|()| hold.open(&open_cell)) {
         cladefs_core::open_cell::release(open_cell).await;
         return Err(err);

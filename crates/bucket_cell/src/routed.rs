@@ -418,6 +418,12 @@ impl RoutedBucket<ObjectBucket> {
     pub async fn probed(&self, nonce: u64) -> Result<(), String> {
         self.home.probed(nonce).await
     }
+
+    /// Like [`Self::probed`], returning the probe object key for asynchronous deletion off the
+    /// daemon boot critical path (board 16876).
+    pub async fn probed_defer_delete(&self, nonce: u64) -> Result<Option<String>, String> {
+        self.home.probed_defer_delete(nonce).await
+    }
 }
 
 impl From<ObjectBucket> for RoutedBucket<ObjectBucket> {

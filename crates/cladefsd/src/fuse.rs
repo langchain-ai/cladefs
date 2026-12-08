@@ -204,6 +204,16 @@ pub(crate) struct Disk {
     /// closing to write, so that a closing waits for the requests under way and commits what they
     /// wrote, and every request after finds it closed (`EIO`).
     closed: RwLock<bool>,
+    /// Optional background radix-tree warming task aborted on close/drop (board 16874).
+    warm_task: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        if let Some(handle) = self.warm_task.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            handle.abort();
+        }
+    }
 }
 
 /// What changed of an image since it opened, counted only up: its changes (writes, discards), and
@@ -291,6 +301,12 @@ impl Disk {
         }
         let committed = commit(self);
         *closed = committed.is_ok() || anyway(self);
+        if *closed
+            && let Some(handle) =
+                self.warm_task.lock().unwrap_or_else(PoisonError::into_inner).take()
+        {
+            handle.abort();
+        }
         committed
     }
 
@@ -947,7 +963,25 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         size,
         changes: Changes::new(Arc::clone(&daemon.fuse.dirty)),
         closed: RwLock::new(false),
+        warm_task: Mutex::new(None),
     });
+    // Start bounded background small-segment + parallel radix-tree warming on cold open
+    // (board 16874). Coalesces with any warm already started by `take_disk_cell_open` and aborts
+    // immediately if `disk` closes or drops.
+    disk.embedded.open_cell().spawn_warm_small_segments();
+    let warm_blocks = Arc::clone(&disk.blocks);
+    let warm_disk = Arc::downgrade(&disk);
+    let handle = daemon.spawn(async move {
+        // Speculative background warm: errors will be surfaced authoritatively by demand reads.
+        let _ = warm_blocks
+            .warm_tree_async(256, move || {
+                warm_disk
+                    .upgrade()
+                    .is_some_and(|d| !*d.closed.read().unwrap_or_else(PoisonError::into_inner))
+            })
+            .await;
+    });
+    *disk.warm_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle.abort_handle());
     daemon.fuse.open.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&disk));
     Ok(disk)
 }

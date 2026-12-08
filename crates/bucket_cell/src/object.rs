@@ -75,6 +75,17 @@ pub async fn tail(bucket: &impl Bucket, key: &str) -> Result<Option<Tail>, Error
     Ok(tail_counted(bucket, key).await?.map(|(tail, _, _)| tail))
 }
 
+/// Result of reading an object's tail via [`tail_with_parts`]: the parsed [`Tail`], any complete
+/// stored parts already downloaded in the initial [`TAIL`]-byte suffix GET (each verified against
+/// its CRC32C in `tail.parts.stored`), and `(gets, wire_bytes)` measured at the bucket boundary
+/// (board 16871).
+pub struct TailRead {
+    pub tail: Tail,
+    pub parts: Vec<(u64, extent_frame::Stored, Vec<u8>)>,
+    pub gets: u64,
+    pub wire_bytes: u64,
+}
+
 /// Like [`tail`], also returning `(transport_gets, received_wire_bytes)` measured directly at the
 /// bucket range-GET boundary so metrics reflect real suffix/second-GET traffic (review 372 #2228).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -82,6 +93,16 @@ pub async fn tail_counted(
     bucket: &impl Bucket,
     key: &str,
 ) -> Result<Option<(Tail, u64, u64)>, Error> {
+    Ok(tail_with_parts(bucket, key).await?.map(|r| (r.tail, r.gets, r.wire_bytes)))
+}
+
+/// Like [`tail_counted`], also retaining any complete stored parts that already arrived inside the
+/// initial [`TAIL`]-byte suffix GET so callers (e.g. [`crate::fetch`]) avoid a redundant second
+/// serial GET for small segments or trailing parts (board 16871). Only parts whose bytes pass
+/// `stored.check(slice)` (CRC32C) are returned; any corrupt suffix part is omitted so demand reads
+/// still report `Error::Corrupt` on the part fetch path.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub async fn tail_with_parts(bucket: &impl Bucket, key: &str) -> Result<Option<TailRead>, Error> {
     let Some(mut suffix) = bucket::get_range(bucket, key, ByteRange::Suffix(TAIL)).await? else {
         return Ok(None);
     };
@@ -93,21 +114,62 @@ pub async fn tail_counted(
         return Err(Error::Corrupt(format!("{key}, by its trailer")));
     }
     let tail = frame.tail();
+    let tail_start = tail.start;
     let len = tail
         .end
         .checked_sub(tail.start)
         .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| Error::Corrupt(format!("{key}, by its trailer")))?;
-    if len > suffix.len() {
+    let captured_prefix = if len > suffix.len() {
         let Some(longer) = bucket::get_range(bucket, key, ByteRange::Bounded(tail)).await? else {
             return Ok(None);
         };
         gets = gets.saturating_add(1);
         wire_bytes = wire_bytes.saturating_add(longer.len() as u64);
         suffix = longer;
+        None
+    } else {
+        let suffix_start = frame
+            .size()
+            .checked_sub(suffix.len() as u64)
+            .ok_or_else(|| Error::Corrupt(format!("{key}, by its trailer")))?;
+        Some(suffix_start)
+    };
+    let split_at = suffix.len().saturating_sub(len);
+    let tail_bytes = suffix.split_off(split_at);
+    let parsed = Tail::of(key, tail_bytes)?;
+    let mut parts = Vec::new();
+    if let Some(suffix_start) = captured_prefix
+        && !suffix.is_empty()
+    {
+        for (idx, stored) in parsed.parts.stored.iter().enumerate() {
+            let range = stored.range();
+            if range.start < suffix_start || range.end > tail_start {
+                continue;
+            }
+            // Offsets past `usize` cannot sit inside `suffix`; skip them so demand reads fetch
+            // those parts normally.
+            let Some(local_start) =
+                range.start.checked_sub(suffix_start).and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            // Offsets past `usize` cannot sit inside `suffix`; skip them so demand reads fetch
+            // those parts normally.
+            let Some(local_end) =
+                range.end.checked_sub(suffix_start).and_then(|n| usize::try_from(n).ok())
+            else {
+                continue;
+            };
+            let Some(slice) = suffix.get(local_start..local_end) else {
+                continue;
+            };
+            if stored.check(slice).is_ok() {
+                parts.push((idx as u64, *stored, slice.to_vec()));
+            }
+        }
     }
-    let bytes = suffix.split_off(suffix.len().saturating_sub(len));
-    Ok(Some((Tail::of(key, bytes)?, gets, wire_bytes)))
+    Ok(Some(TailRead { tail: parsed, parts, gets, wire_bytes }))
 }
 
 #[cfg(all(test, feature = "full"))]

@@ -746,6 +746,32 @@ impl OpenCell {
         .await
     }
 
+    /// cladefs: stages creation of a taken/placed cell at `staging`, atomically publishes its
+    /// `UNMADE`-marked directory to `final_path` before opening `LocalCell`, completes head take
+    /// and placement at `final_path`, and returns the live [`OpenCell`] bound to `final_path`
+    /// without closing and reopening from the bucket (board 16873).
+    pub async fn create_placed_open_staged_on(
+        staging: impl AsRef<Path>,
+        final_path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Kind,
+        opening: Opening,
+    ) -> Result<Self, Error> {
+        let staging = staging.as_ref();
+        let final_path = final_path.as_ref();
+        let opened = Self::made_placed_with_mode_staged_on(
+            &opening.host,
+            staging,
+            Some(final_path),
+            (capacity, of, token),
+            Some(kind),
+            opening.keeping.clone(),
+            true,
+        )
+        .await?;
+        Self::new(final_path, opened, opening).await
+    }
+
     async fn made_placed_with_mode_on(
         host: &crate::Host,
         path: &Path,
@@ -754,12 +780,35 @@ impl OpenCell {
         keeping: local_cell::upload::Options,
         mark_made: bool,
     ) -> Result<host_cell::Opened, Error> {
+        Self::made_placed_with_mode_staged_on(
+            host,
+            path,
+            None,
+            (capacity, of, token),
+            expected_kind,
+            keeping,
+            mark_made,
+        )
+        .await
+    }
+
+    async fn made_placed_with_mode_staged_on(
+        host: &crate::Host,
+        path: &Path,
+        publish_to: Option<&Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        expected_kind: Option<Kind>,
+        keeping: local_cell::upload::Options,
+        mark_made: bool,
+    ) -> Result<host_cell::Opened, Error> {
         let keeping =
             local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
-        let opened = Self::creating(path, async |span| {
-            let opened = host_cell::create_unmade_with_kind_on(
+        let final_path = publish_to.unwrap_or(path);
+        let opened = Self::creating(final_path, async |span| {
+            let opened = host_cell::create_unmade_with_kind_staged_on(
                 host,
                 path,
+                publish_to,
                 capacity,
                 of,
                 expected_kind,
@@ -796,7 +845,7 @@ impl OpenCell {
             opened.close().await;
             host_cell::retire_and_discard_created_on(
                 host,
-                path,
+                final_path,
                 Some(&bucket),
                 Some(expected_cell),
                 retire_token,

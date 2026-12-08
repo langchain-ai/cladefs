@@ -1370,6 +1370,31 @@ impl OpenCell {
         self.local.live_extents_since_page(since, limit).map_err(errno)
     }
 
+    /// Spawns a bounded background warm wave hydrating up to 160 newest single-part remote
+    /// segments (`<= extent_frame::PART` uncompressed live data, capped at 64 MiB uncompressed
+    /// estimate; actual RAM admission is strictly bounded to half of governed `PartMemory`) into
+    /// `PartCache` and `PartMemory` (board 16874). Holds only a `Weak<OpenCell>` liveness check
+    /// so it never blocks cell close or `Kept` adoption.
+    pub fn spawn_warm_small_segments(self: &Arc<Self>) {
+        if !self.fetcher.keeps_parts() {
+            return;
+        }
+        const MAX_SEGMENT_BYTES: u64 = extent_frame::PART;
+        const MAX_SEGMENTS: usize = 160;
+        const MAX_TOTAL_BYTES: u64 = 64 << 20;
+        // Best-effort speculative warm: skip silently if cell is halted or closing.
+        let Ok(keys) =
+            self.local.small_remote_segments(MAX_SEGMENT_BYTES, MAX_SEGMENTS, MAX_TOTAL_BYTES)
+        else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let alive = Arc::downgrade(self);
+        self.fetcher.spawn_warm_small_segments(keys, move || alive.strong_count() > 0);
+    }
+
     /// cladefs: what its cell holds, the bytes (TASK-49) and the number of its extents (TASK-454),
     /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
     /// as [`OpenCell::info`], however many extents it holds.

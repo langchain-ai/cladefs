@@ -974,7 +974,37 @@ pub async fn create_unmade_with_kind_on(
     bucket: Option<&str>,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
+    create_unmade_with_kind_staged_on(
+        host,
+        path,
+        None,
+        capacity,
+        of,
+        expected_kind,
+        bucket,
+        keeping,
+    )
+    .await
+}
+
+/// Like [`create_unmade_with_kind_on`], optionally staging the initial directory (`UNMADE`,
+/// `store`, `description`) at `path` and atomically renaming it to `publish_to` BEFORE opening
+/// `LocalCell` / `HostDir` (board 16873). Preserves review 341 #2028 crash-safety (never exposing
+/// an unmarked partial directory at `publish_to`) while returning an already-open [`Opened`] bound
+/// directly to the canonical `publish_to` path.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_unmade_with_kind_staged_on(
+    host: &crate::Host,
+    path: &Path,
+    publish_to: Option<&Path>,
+    capacity: u64,
+    of: CellOf,
+    expected_kind: Option<cell::Kind>,
+    bucket: Option<&str>,
+    keeping: upload::Options,
+) -> Result<Opened, Failure> {
     let mut created_dir = false;
+    let mut active_path: &Path = path;
     let mut created_dir_inode: Option<(u64, u64)> = None;
     let mut created_bucket: Option<Arc<RoutedBucket>> = None;
     let mut created_cell: Option<CellId> = None;
@@ -997,17 +1027,31 @@ pub async fn create_unmade_with_kind_on(
                 // Check the directory entry itself with `symlink_metadata` (not `exists`, which
                 // follows symlinks) so dangling symlinks still fail `AlreadyExists` immediately
                 // before consulting the bucket (board 14867, hotbed review 261).
-                match host_fs::blocking_async(|| host_fs::symlink_metadata(path)).await {
-                    Ok(_) => {
-                        return Err(Failure::local(
-                            std::io::Error::from(std::io::ErrorKind::AlreadyExists),
-                            format!("creating {}", path.display()),
-                        ));
+                let check_target = publish_to.unwrap_or(path);
+                match host_fs::blocking_async(|| {
+                    for p in [path, check_target] {
+                        match host_fs::symlink_metadata(p) {
+                            Ok(_) => {
+                                return Err(Failure::local(
+                                    std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                                    format!("creating {}", p.display()),
+                                ));
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                return Err(Failure::local(
+                                    err,
+                                    format!("a stat of {}", p.display()),
+                                ));
+                            }
+                        }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(Failure::local(err, format!("a stat of {}", path.display())));
-                    }
+                    Ok(())
+                })
+                .await
+                {
+                    Ok(()) => {}
+                    Err(err) => return Err(err),
                 }
             }
         }
@@ -1132,11 +1176,20 @@ pub async fn create_unmade_with_kind_on(
             } else {
                 local_cell::create_host_on(host.local(), path, description, &url, kind)?;
             }
-            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+            if let Some(final_path) = publish_to {
+                host_fs::rename(path, final_path).map_err(|err| {
+                    Failure::local(
+                        err,
+                        format!("publishing {} to {}", path.display(), final_path.display()),
+                    )
+                })?;
+                active_path = final_path;
+            }
+            let parent = active_path.parent().filter(|parent| !parent.as_os_str().is_empty());
             let synced = host_fs::File::open(parent.unwrap_or(Path::new(".")))
                 .and_then(|parent| parent.sync_all());
             synced.map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
-            Ok(LocalCell::recover_unmade(host_dir_on(host, path)?)?)
+            Ok(LocalCell::recover_unmade(host_dir_on(host, active_path)?)?)
         })
         .await?;
         // Taking an existing cell (`initial_head.is_some()`) remains cancellable until the cell
@@ -1179,7 +1232,7 @@ pub async fn create_unmade_with_kind_on(
     if made.is_err() && created_dir {
         let retiring = retire_and_discard_created_on(
             host,
-            path,
+            active_path,
             created_bucket.as_deref(),
             created_cell,
             keeping_token,

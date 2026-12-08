@@ -71,9 +71,20 @@ pub(super) async fn hold_to_write(
     key: &Path,
     connection: Weak<dyn CellWriter>,
 ) -> Result<Hold, Errno> {
-    let (hold, kept) = daemon.table.hold_to_write(key, connection, CLOSING_WAIT).await?;
+    let (hold, kept) = hold_to_write_taking_kept(daemon, key, connection).await?;
     close_kept(daemon, kept).await;
     Ok(hold)
+}
+
+/// Like [`hold_to_write`], returning any displaced [`Kept`] cell to the caller so an embedded
+/// opener can adopt a parked taken `OpenCell` in-place instead of closing and reopening it from
+/// the bucket (board 16873).
+pub(super) async fn hold_to_write_taking_kept(
+    daemon: &Arc<Daemon>,
+    key: &Path,
+    connection: Weak<dyn CellWriter>,
+) -> Result<(Hold, Option<Kept>), Errno> {
+    daemon.table.hold_to_write(key, connection, CLOSING_WAIT).await
 }
 
 /// How long holding a cell waits for a connection whose VM process is gone to let it go: as a VM
@@ -393,6 +404,15 @@ impl Here {
 /// before it.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Identifies when a parked [`Kept`] `OpenCell` (freshly taken by `CreateCell(cell != 0)`) can be
+/// adopted in-place by `embedded::embed` without closing and reopening from the bucket
+/// (board 16873).
+#[cfg(not(madsim))]
+pub(super) struct AdoptableFor {
+    tenant: u64,
+    shared_arena: Option<Arc<Arena>>,
+}
+
 /// cladefs: a kept cell the daemon opened to fork, kept open for the forks after it ([`keep`]): its
 /// cell, which they fork at once, as it is; what says it is closed, to what closes it, once the
 /// forks forking it are done; and when it was last forked. Kept in the daemon's [`table`], at the
@@ -410,6 +430,48 @@ pub(super) struct Kept {
     /// cladefs: the mounted disks of it ([`pin_version`], board 15893): while any is, it is never
     /// idle, its lingering counted from the last one's going.
     pins: usize,
+    /// Present when this kept cell was parked by `CreateCell(cell != 0)` for `Kind::Disk` and may
+    /// be adopted in-place by an embedded disk opener with a matching arena (board 16873).
+    #[cfg(not(madsim))]
+    adoptable: Option<AdoptableFor>,
+}
+
+#[cfg(not(madsim))]
+impl Kept {
+    /// Adopts this parked `OpenCell` in-place when it was taken for `tenant` with a matching
+    /// shared arena (or private arena when `shared_arena` is `None`), is not a version cell, has
+    /// no mounted pins, is writable, and has no other active `HeldCell` clones (board 16873).
+    /// Otherwise returns `Err(self)` so the caller closes it and opens normally.
+    pub(super) fn try_adopt(
+        self,
+        tenant: u64,
+        shared_arena: Option<&Arc<Arena>>,
+    ) -> Result<Arc<OpenCell>, Self> {
+        let matches = self.version_dir.is_none()
+            && self.pins == 0
+            && self.adoptable.as_ref().is_some_and(|a| {
+                a.tenant == tenant
+                    && match (&a.shared_arena, shared_arena) {
+                        (Some(a1), Some(a2)) => Arc::ptr_eq(a1, a2),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+            && self.held.open_cell.access().may_write().is_ok();
+        if !matches {
+            return Err(self);
+        }
+        match Arc::try_unwrap(self.held) {
+            Ok(HeldCell { open_cell, _then }) => {
+                // Nobody awaits `self.closed`: this `Kept` was already removed from `daemon.table`
+                // and handed exclusively to us.
+                drop(_then);
+                drop(self.closed);
+                Ok(open_cell)
+            }
+            Err(held) => Err(Self { held, ..self }),
+        }
+    }
 }
 
 /// cladefs: the cell kept open at `key` on `daemon`, if one is, forked now.
@@ -443,6 +505,34 @@ enum Of {
 /// cladefs: keeps `open_cell`, opened to fork at the key `hold` holds, of a version or of a cell
 /// as `of` says, open for the forks after it (TASK-92.5).
 fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell, of: Of) -> Arc<HeldCell> {
+    keep_inner(
+        daemon,
+        hold,
+        open_cell,
+        of,
+        #[cfg(not(madsim))]
+        None,
+    )
+}
+
+#[cfg(not(madsim))]
+fn keep_with(
+    daemon: &Arc<Daemon>,
+    hold: &Hold,
+    open_cell: OpenCell,
+    of: Of,
+    adoptable: Option<AdoptableFor>,
+) -> Arc<HeldCell> {
+    keep_inner(daemon, hold, open_cell, of, adoptable)
+}
+
+fn keep_inner(
+    daemon: &Arc<Daemon>,
+    hold: &Hold,
+    open_cell: OpenCell,
+    of: Of,
+    #[cfg(not(madsim))] adoptable: Option<AdoptableFor>,
+) -> Arc<HeldCell> {
     let (closing, closed) = futures::channel::oneshot::channel();
     // What says it is closed goes after the cell.
     let held = Arc::new(HeldCell {
@@ -455,6 +545,8 @@ fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell, of: Of) -> Arc<H
         closed,
         forked: std::time::Instant::now(),
         pins: 0,
+        #[cfg(not(madsim))]
+        adoptable,
     };
     match hold.keep(kept) {
         Ok(()) => {
@@ -478,7 +570,7 @@ fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell, of: Of) -> Arc<H
 /// cladefs: closes `kept`, if given, a cell kept open its holder took, and returns once it is
 /// closed, its directory gone ([`discard_version`]): once the forks forking it are done, holding
 /// no thread while it waits.
-async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
+pub(super) async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
     let Some(Kept { version_dir, held, closed, .. }) = kept else { return };
     drop(release_held_behind(daemon, held));
     // Its sender dropped: closed, as said.
@@ -1820,6 +1912,66 @@ async fn made_cell(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(cell_dir_key(&path), interval);
     }
+    Ok(made)
+}
+
+/// cladefs: takes an existing bucket-backed `Kind::Disk` cell (`cell != 0`), staging its initial
+/// `UNMADE`-marked directory at `staging` and atomically publishing it to `final_path` before
+/// opening, then parks the live `OpenCell` in `daemon.table` (`Kept`) so the immediate
+/// `FUSE_LOOKUP` (`logical_capacity`) and `FUSE_OPEN` (`open_embedded_image`) reuse it with zero
+/// extra R2 round trips (board 16873).
+#[cfg(not(madsim))]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn take_disk_cell_open(
+    daemon: &Arc<Daemon>,
+    hold: &Hold,
+    staging: &Path,
+    final_path: &Path,
+    capacity: u64,
+    cell: CellId,
+    (token, upload_interval): (Option<u64>, Option<std::time::Duration>),
+    fsync: bucket_cell::layout::Fsync,
+    force_drop_wal: bool,
+    arena: Arc<Arena>,
+    shared_arena: Option<Arc<Arena>>,
+) -> Result<CellId, CellError> {
+    let checked = final_path.to_owned();
+    blocking(move || {
+        if exists(&checked)? {
+            return Err(Errno::EEXIST);
+        }
+        Ok(())
+    })
+    .await?;
+    let open_cell = attached_detailed(daemon, final_path, async |keeping| {
+        let interval = upload_interval.unwrap_or(keeping.interval);
+        let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
+        let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(Some(arena));
+        OpenCell::create_placed_open_staged_on(
+            staging,
+            final_path,
+            (capacity, CellOf::Taken(cell), token),
+            Kind::Disk,
+            opening,
+        )
+        .await
+    })
+    .await?;
+    let made = open_cell.cell();
+    if let Some(interval) = upload_interval {
+        daemon
+            .upload_intervals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cell_dir_key(final_path), interval);
+    }
+    let adoptable = AdoptableFor { tenant: made.tenant, shared_arena };
+    let held = keep_with(daemon, hold, open_cell, Of::Cell, Some(adoptable));
+    // Kick off a bounded background warm of newest small segments (<= 64 KiB) while `cladefsctl
+    // take` returns and the caller sets up FUSE/loop/mount (board 16874). Holds only a
+    // `Weak<OpenCell>`, so it never blocks `Kept::try_adopt` or close.
+    held.open_cell.spawn_warm_small_segments();
+    release_held(held).await;
     Ok(made)
 }
 
@@ -5458,6 +5610,11 @@ fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
 pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Result<u64, Errno> {
     if let Some(open_cell) = open_by_connection(daemon, &path) {
         return inspect(daemon, open_cell, logical_capacity_of);
+    }
+    if let Some(kept) = kept(daemon, &cell_dir_key(&path)) {
+        let cap = logical_capacity_of(&kept.open_cell);
+        release_held(kept).await;
+        return cap;
     }
     let held = match daemon.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
         cladefs_core::cell_table::Holding::Writer(writer) => {

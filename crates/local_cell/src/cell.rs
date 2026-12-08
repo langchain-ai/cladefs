@@ -6412,6 +6412,12 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.state()?.extents.sparse(pinned))
     }
 
+    /// cladefs: the cell's small non-sparse own segments eligible for coalescing once more than
+    /// `SMALL_SEGMENT_THRESHOLD` unpinned small segments have accumulated (board 16875).
+    pub fn coalescable_small(&self, pinned: impl Fn(&str) -> bool) -> Result<Vec<Sparse>, Error> {
+        Ok(self.state()?.extents.coalescable_small(pinned))
+    }
+
     /// cladefs: how many bytes a relocation now would take ([`LocalCell::relocate`]): what the open
     /// segment has room for, none while the guest has filled a segment since its last commit or a
     /// run of an extent it has open ends where a copy would go, as a relocation then relocates
@@ -6493,6 +6499,22 @@ impl<D: Dir> LocalCell<D> {
     /// `sequence >= since` (review 550 #3555).
     pub fn live_extents_since_page(&self, since: u64, limit: usize) -> Result<Vec<u64>, Error> {
         Ok(self.state()?.extents.live_since_page(since, limit))
+    }
+
+    /// Up to `max_segments` newest live remote segment keys of this cell whose live data ends
+    /// within `max_segment_bytes` (capped by `max_total_bytes`), for cold-open hydration
+    /// (board 16874).
+    pub fn small_remote_segments(
+        &self,
+        max_segment_bytes: u64,
+        max_segments: usize,
+        max_total_bytes: u64,
+    ) -> Result<Vec<(String, bool)>, Error> {
+        Ok(self.state()?.extents.small_remote_segments(
+            max_segment_bytes,
+            max_segments,
+            max_total_bytes,
+        ))
     }
 
     /// The number of the last commit, read from the lock-free snapshot (board 7416, review 494

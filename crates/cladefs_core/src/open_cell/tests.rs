@@ -128,6 +128,24 @@ fn pattern(byte: u8, len: usize) -> Vec<u8> {
     (0..len).map(|i| byte ^ (i % 251) as u8).collect()
 }
 
+/// Deterministic incompressible payload so multi-part extents stay larger than the 64 KiB suffix
+/// tail GET after Zstd compression and exercise per-part fetching/caching.
+fn incompressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        let take = bytes.len().min(len - out.len());
+        out.extend_from_slice(&bytes[..take]);
+    }
+    out
+}
+
 async fn write(cell: &OpenCell, extent: ExtentId, offset: u64, data: &[u8]) -> Result<()> {
     // In two buffers, as a request's descriptors may hold it.
     let (first, second) = data.split_at(data.len() / 2);
@@ -1801,7 +1819,9 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     use bucket_cell::evidence::UNIT;
     let (base, dir) = cell(64 << 20).await;
     let extent = id(&base, 1);
-    write(&base, extent, 0, &pattern(5, 4 * UNIT as usize)).await.unwrap();
+    // Incompressible so the 4-part extent stays larger than the 64 KiB tail GET and exercises
+    // selective per-part prefetching of only the two predicted units (board 16871).
+    write(&base, extent, 0, &incompressible(5, 4 * UNIT as usize)).await.unwrap();
     // An extent the version holds, which the second fork frees.
     let freed = id(&base, 2);
     write(&base, freed, 0, &pattern(6, UNIT as usize)).await.unwrap();
@@ -2885,8 +2905,12 @@ fn bring_in_local_ahead_reads_ahead_from_warm_part_cache() {
         let ext = id(&base, 1);
         let ext_partial = id(&base, 2);
         let len = 4 * extent_frame::PART;
-        write(&base, ext, 0, &pattern(0x77, len as usize)).await.unwrap();
-        write(&base, ext_partial, 0, &pattern(0x88, len as usize)).await.unwrap();
+        // Incompressible so each 1 MiB part stays larger than the 64 KiB tail GET and parts 2..4
+        // of `ext_partial` genuinely remain cold in the bucket after reading part 0 (board 16871).
+        let ext_bytes = incompressible(0x77, len as usize);
+        let ext_partial_bytes = incompressible(0x88, len as usize);
+        write(&base, ext, 0, &ext_bytes).await.unwrap();
+        write(&base, ext_partial, 0, &ext_partial_bytes).await.unwrap();
         base.commit(None).await.unwrap();
         let ver_path = dir.path().join("version");
         base.uploaded_version_at(&ver_path).await.unwrap();
@@ -2912,9 +2936,12 @@ fn bring_in_local_ahead_reads_ahead_from_warm_part_cache() {
         // `ext_partial` cold, then evict ExtentCache RAM completely.
         let warm =
             Opening::keeping_on(Arc::clone(&host), keeping.clone()).open(&fork_path).await.unwrap();
-        assert_eq!(read(&warm, ext, 0, len as usize).await, Ok(pattern(0x77, len as usize)));
+        assert_eq!(read(&warm, ext, 0, len as usize).await, Ok(ext_bytes));
         let partial_len = 4096usize;
-        assert_eq!(read(&warm, ext_partial, 0, partial_len).await, Ok(pattern(0x88, partial_len)));
+        assert_eq!(
+            read(&warm, ext_partial, 0, partial_len).await,
+            Ok(ext_partial_bytes[..partial_len].to_vec())
+        );
         warm.close().await;
         // Let the 1-part background fetcher read-ahead from the warming read of `ext_partial`
         // populate part 1 (leaving parts 2..4 cold in the bucket), then evict RAM.

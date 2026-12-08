@@ -1683,8 +1683,45 @@ impl Cladefsd for Control {
             }
             // Stage explicit-ID creation before publishing the canonical `<TENANT>/<CELL>`
             // directory so a crash mid-creation never leaves an unmarked partial directory that
-            // blocks retries with `EEXIST` (review 341 #2028).
+            // blocks retries with `EEXIST` (review 341 #2028). For `Kind::Disk`, atomically
+            // publish the `UNMADE`-marked directory to `final_path` before opening so the taken
+            // `OpenCell` stays parked in `daemon.table` (`Kept`) for zero-RTT `FUSE_LOOKUP` and
+            // `FUSE_OPEN` adoption (board 16873).
             let (disk, staging) = stage_for(&self.daemon, tenant).await?;
+            #[cfg(not(madsim))]
+            if kind == Kind::Disk {
+                let final_path = crate::disks::DiskPool::cell_path(&disk, target_id);
+                let hold = cells::hold(&self.daemon, &final_path).await.map_err(status)?;
+                let (arena, shared_arena) =
+                    crate::embedded::arena_pair_of(&self.daemon, tenant).map_err(status)?;
+                let made = match cells::take_disk_cell_open(
+                    &self.daemon,
+                    &hold,
+                    &staging,
+                    &final_path,
+                    capacity,
+                    target_id,
+                    (token, upload_interval),
+                    fsync,
+                    force_drop_wal,
+                    arena,
+                    shared_arena,
+                )
+                .await
+                {
+                    Ok(made) => made,
+                    Err(err) => {
+                        cleanup_staging(&self.daemon, staging).await;
+                        return Err(cell_status(err));
+                    }
+                };
+                pool.register_cell(made, final_path);
+                drop(hold);
+                return Ok(Response::new(CreateCellResponse {
+                    tenant: made.tenant,
+                    cell: made.id,
+                }));
+            }
             let made = match cells::create_with_wal(
                 &self.daemon,
                 staging.clone(),
