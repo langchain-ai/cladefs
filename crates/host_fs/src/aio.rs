@@ -408,3 +408,18 @@ pub async fn sync_dir(path: impl AsRef<Path>) -> io::Result<()> {
     let dir = File::open(path).await?;
     dir.sync_all().await
 }
+
+/// Async exclusive advisory file lock mirroring [`crate::Flock`].
+#[derive(Debug)]
+pub struct Flock {
+    _inner: crate::Flock,
+}
+
+impl Flock {
+    /// Attempts to acquire an exclusive non-blocking lock on `file` (`flock(LOCK_EX | LOCK_NB)`).
+    pub async fn try_lock(file: File) -> io::Result<Self> {
+        crate::blocking_async(|| crate::Flock::try_lock(file.into_inner()))
+            .await
+            .map(|_inner| Self { _inner })
+    }
+}

@@ -3,10 +3,11 @@
 // found in the LICENSE file.
 
 //! Board 16717: MadSim deterministic simulation of the host-shared POSIX WAL (`Fsync::Wal`),
-//! exercising async disk I/O yields between `write_aligned` / `sync_data` / segment rolls,
-//! multi-cell group commit, Kubernetes StatefulSet PVC detach/reattach onto empty-JBOD hosts,
-//! startup drainer recovery under bucket and disk faults, GCS rewrite pacing, `force_drop_wal`
-//! disaster recovery, and negative protocol rule searches (`_needs_`).
+//! exercising per-syscall `host_fs::aio` NVMe disk latency and mount-stall faults across
+//! `write_aligned` / `sync_data` / segment rolls, multi-cell group commit, Kubernetes StatefulSet
+//! PVC detach/reattach onto empty-JBOD hosts, startup drainer recovery under bucket and disk
+//! faults, GCS rewrite pacing, `force_drop_wal` disaster recovery, and negative protocol rule
+//! searches (`_needs_`).
 
 use super::{
     DISK_FAULTS, Kept, LOST, SEARCH_SEED, SEARCH_SEED_TIME, block_of, calling, connect,
@@ -21,6 +22,24 @@ use cladefs::cladefsd::control::proto::{
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Enables `host_fs::faults::Latency::NVME` for the duration of a WAL simulation test so every
+/// `host_fs::aio` syscall yields independently on the MadSim virtual clock, resetting to
+/// `Latency::NONE` on drop.
+struct WalLatencyGuard;
+
+impl WalLatencyGuard {
+    fn nvme() -> Self {
+        host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+        Self
+    }
+}
+
+impl Drop for WalLatencyGuard {
+    fn drop(&mut self) {
+        host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+    }
+}
 
 fn wal_block(tag: u64, seq: u64, len: usize) -> Vec<u8> {
     let base = block_of(tag, seq);
@@ -165,8 +184,8 @@ async fn verify_blocks(
 }
 
 /// Board 16717: Full end-to-end Kubernetes StatefulSet PVC simulation under MadSim:
-/// - 3 hosts booted with async POSIX WAL volumes (64 KiB segments, seeded I/O delays between
-///   `write_aligned` and `sync_data`), bucket faults (`ODDS`), and disk faults (`DISK_FAULTS`).
+/// - 3 hosts booted with async POSIX WAL volumes (64 KiB segments, `host_fs::aio` + `Latency::NVME`
+///   per-syscall virtual-clock yields), bucket faults (`ODDS`), and disk faults (`DISK_FAULTS`).
 /// - 2 concurrent `Fsync::Wal` cells on Host 1 write small + 96 KiB (3 x 32 KiB) multi-part
 ///   commits with `Commit::Ordered` (upgraded to `make_wal_durable`; NOT yet uploaded to cold).
 /// - Host 1 is killed mid-workload, its local JBOD is WIPED (`host_fs::lose`), and its crashed WAL
@@ -179,6 +198,7 @@ async fn verify_blocks(
 /// - Host 3 then cleanly takes both cells and reads back every acknowledged block identically.
 #[madsim::test]
 async fn wal_commits_survive_crashes_and_pvc_reattach() {
+    let _latency = WalLatencyGuard::nvme();
     const BUCKET_OUTAGE: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
         fail_before: 1.0,
         fail_after: 0.0,
@@ -369,7 +389,11 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
                             }
                             break;
                         }
-                        () = madsim::time::sleep(Duration::from_millis(100)) => continue,
+                        // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
+                        // 156 under `Latency::NVME`), fall through after 500ms to issue a
+                        // keepalive WAL commit so cold catch-up cannot detach this cell out of
+                        // phase before both cells hold `head.wal` simultaneously.
+                        () = madsim::time::sleep(Duration::from_millis(500)) => {}
                     }
                 }
                 let data = wal_block(101, seq, 4096);
@@ -482,7 +506,11 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
                             }
                             break;
                         }
-                        () = madsim::time::sleep(Duration::from_millis(100)) => continue,
+                        // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
+                        // 156 under `Latency::NVME`), fall through after 500ms to issue a
+                        // keepalive WAL commit so cold catch-up cannot detach this cell out of
+                        // phase before both cells hold `head.wal` simultaneously.
+                        () = madsim::time::sleep(Duration::from_millis(500)) => {}
                     }
                 }
                 let data = wal_block(202, seq, 4096);
@@ -540,23 +568,27 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     // before entering the outage phase.
     let deadline = madsim::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let a_wal =
+        let a_head =
             bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell_a })
                 .await
-                .unwrap()
-                .and_then(|h| h.wal);
-        let b_wal =
+                .unwrap();
+        let b_head =
             bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell_b })
                 .await
-                .unwrap()
-                .and_then(|h| h.wal);
+                .unwrap();
+        let a_wal = a_head.as_ref().and_then(|h| h.wal);
+        let b_wal = b_head.as_ref().and_then(|h| h.wal);
         if a_wal.is_some() && b_wal.is_some() {
             break;
         }
         assert!(
             madsim::time::Instant::now() < deadline,
             "cells A and B must both hold head.wal right before BUCKET_OUTAGE \
-             (a={a_wal:?}, b={b_wal:?})"
+             (a={a_wal:?} epoch={:?} acked={}, b={b_wal:?} epoch={:?} acked={})",
+            a_head.as_ref().map(|h| h.epoch),
+            acked_a.lock().unwrap().len(),
+            b_head.as_ref().map(|h| h.epoch),
+            acked_b.lock().unwrap().len(),
         );
         madsim::time::sleep(Duration::from_millis(25)).await;
     }
@@ -653,6 +685,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
 #[madsim::test]
 async fn wal_commits_survive_attrition() {
     use madsim::rand::Rng as _;
+    let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());
     let handle = madsim::runtime::Handle::current();
@@ -838,6 +871,7 @@ async fn wal_commits_survive_attrition() {
 /// clean cross-host takeover without closing the cell first.
 #[madsim::test]
 async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
+    let _latency = WalLatencyGuard::nvme();
     let (bucket, faults, _) = world_spaced(GCS_REWRITE_EVERY);
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
@@ -929,6 +963,7 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
 /// `<C>head.wal = None` and recovers all cold-uploaded state cleanly.
 #[madsim::test]
 async fn wal_force_drop_recovers_after_permanent_volume_loss() {
+    let _latency = WalLatencyGuard::nvme();
     const HEAD_SPACE: Duration = Duration::from_secs(5);
     const BUCKET_OUTAGE: bucket_cell::faults::Odds =
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
@@ -1040,11 +1075,231 @@ async fn wal_force_drop_recovers_after_permanent_volume_loss() {
         .unwrap();
 }
 
+/// Stalling the POSIX WAL volume (`host_fs::faults::stall_disk` on `wal_dir`) blocks `Fsync::Wal`
+/// commits inside `host_fs::aio` until `unstall_disk` is called, while a non-WAL `Fsync::Ordered`
+/// cell on the same host continues committing and serving reads uninterrupted.
+#[madsim::test]
+async fn wal_stalled_disk_blocks_wal_commits_without_stalling_non_wal_cell() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::wal());
+    let handle = madsim::runtime::Handle::current();
+    let node = handle.get_node(nodes[0].id()).unwrap();
+    let mgr = manager();
+
+    let (wal_cell, ordered_cell) = mgr
+        .spawn(async move {
+            let _ = wait_for_wal_id(1).await;
+            let wal_cell = connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell;
+            let ordered_cell = connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Ordered as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell;
+            (wal_cell, ordered_cell)
+        })
+        .await
+        .unwrap();
+
+    // Keep the WAL guest open across both writes so `stall_disk` is applied strictly after
+    // `write(seq 2)` has finished and only `g.commit(Commit::Ordered)` runs under the stall
+    // (review 971 #5500).
+    let block1 = wal_block(55, 1, 4096);
+    let block2 = wal_block(55, 2, 4096);
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<()>();
+    let (go_commit_tx, go_commit_rx) = futures::channel::oneshot::channel::<()>();
+    let (commit_done_tx, mut commit_done_rx) = futures::channel::oneshot::channel::<()>();
+    let wal_task = node.spawn({
+        let b1 = block1.clone();
+        let b2 = block2.clone();
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: wal_cell }).await.unwrap();
+            g.write(cladefs::ExtentId { cell: wal_cell, sequence: 1 }, 0, &b1).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            g.write(cladefs::ExtentId { cell: wal_cell, sequence: 2 }, 0, &b2).await.unwrap();
+            let _ = ready_tx.send(());
+            go_commit_rx.await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            let _ = commit_done_tx.send(());
+            g.close();
+        }
+    });
+
+    ready_rx.await.unwrap();
+
+    // Stall ONLY the WAL volume mount on Host 1 right before the WAL commit begins.
+    let wal_mount = wal_dir(&roots[0]);
+    host_fs::faults::stall_disk(nodes[0].id(), &wal_mount);
+    let _ = go_commit_tx.send(());
+
+    madsim::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        commit_done_rx.try_recv().unwrap().is_none(),
+        "Fsync::Wal commit must stay blocked while its WAL mount is stalled"
+    );
+
+    // Non-WAL cell on the same host continues committing and serving reads without stalling.
+    let ordered_block = wal_block(66, 1, 4096);
+    node.spawn({
+        let b = ordered_block.clone();
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: ordered_cell }).await.unwrap();
+            g.write(cladefs::ExtentId { cell: ordered_cell, sequence: 1 }, 0, &b).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            assert_eq!(
+                g.read(cladefs::ExtentId { cell: ordered_cell, sequence: 1 }, 0, 4096)
+                    .await
+                    .unwrap(),
+                b
+            );
+            g.close();
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        commit_done_rx.try_recv().unwrap().is_none(),
+        "Fsync::Wal commit must remain stalled until unstall_disk is called"
+    );
+
+    // Releasing the WAL mount stall completes the queued commit cleanly.
+    host_fs::faults::unstall_disk(nodes[0].id(), &wal_mount);
+    commit_done_rx.await.unwrap();
+    wal_task.await.unwrap();
+
+    let mut expected = BTreeMap::new();
+    expected.insert(1, block1);
+    expected.insert(2, block2);
+    verify_blocks(node, wal_cell, expected).await.unwrap();
+}
+
+/// Regression for review 971 #5499: cancelling `OsWalStore::create_segment` during MadSim's
+/// post-`rename` latency sleep (after the simulated rename already moved the popped `prealloc-*`
+/// spare to `seg-<seq>.wal`) must NOT requeue the moved spare path into `self.spares`.
+#[madsim::test]
+async fn wal_cancelled_rename_does_not_requeue_consumed_spare() {
+    use local_cell::posix_wal::format::{PredecessorInfo, SECTOR_SIZE, SegmentHeader};
+    use local_cell::posix_wal::{FORMAT, OsWalStore, WalStore as _};
+    use std::path::PathBuf;
+
+    let _latency = WalLatencyGuard::nvme();
+    let handle = madsim::runtime::Handle::current();
+    let node = handle
+        .create_node()
+        .name("wal-cancel-rename")
+        .ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1)))
+        .build();
+    let node_id = node.id();
+
+    node.spawn(async move {
+        let dir = PathBuf::from("/wal-cancel");
+        let store = Arc::new(OsWalStore::open(&dir).await.unwrap());
+        let seg_bytes = 64 * 1024;
+        store.replenish_spares(seg_bytes, 1).await.unwrap();
+
+        // Make metadata ops (including `rename`) sleep 50ms post-mutation so we can reliably
+        // cancel `create_segment` after `rename` moved the spare to `seg-2.wal` and before the
+        // `blocking_async` future returns.
+        host_fs::faults::set_latency(host_fs::faults::Latency {
+            pre_us: (0, 0),
+            pre_yield: false,
+            read_us: (0, 0),
+            write_us: (0, 0),
+            sync_us: (0, 0),
+            meta_us: (50_000, 50_000),
+        });
+
+        let wal_id = [0x42u8; 16];
+        let hdr = SegmentHeader {
+            version: FORMAT.current,
+            sector_size: SECTOR_SIZE as u32,
+            wal_id,
+            segment_seq: 2,
+            segment_bytes: seg_bytes,
+            predecessor: PredecessorInfo::default(),
+            flags: 0,
+        };
+        let store_bg = Arc::clone(&store);
+        let create_task =
+            madsim::task::spawn(async move { store_bg.create_segment(2, seg_bytes, hdr).await });
+
+        // Poll without latency-affected aio calls (direct `may_block` check on simulated FS)
+        // until `rename` has actually created `seg-00000000000000000002.wal`, then abort while
+        // `rename`'s 50ms post-op sleep is still pending.
+        let dest = dir.join("seg-00000000000000000002.wal");
+        let deadline = madsim::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if host_fs::may_block(|| host_fs::exists(&dest).unwrap()) {
+                break;
+            }
+            assert!(
+                madsim::time::Instant::now() < deadline,
+                "timed out waiting for simulated rename to publish {dest:?}"
+            );
+            madsim::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !create_task.is_finished(),
+            "create_segment must still be in post-rename sleep when cancelled"
+        );
+        create_task.abort();
+        let _ = create_task.await;
+
+        host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
+        // If `SpareReservation::drop` had requeued the already-moved `prealloc-*` path,
+        // `replenish_spares(seg_bytes, 1)` would see `len() == 1` and allocate nothing!
+        store.replenish_spares(seg_bytes, 1).await.unwrap();
+
+        let mut spares_on_disk = 0usize;
+        let mut entries = host_fs::aio::read_dir(&dir).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            if entry.file_name().to_string_lossy().starts_with("prealloc-") {
+                spares_on_disk += 1;
+            }
+        }
+        assert_eq!(
+            spares_on_disk, 1,
+            "replenish_spares must allocate a real spare on disk after post-rename cancel (node {node_id})"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 /// Focused WAL crash + foreign-takeover scenario used by negative rule searches (`_needs_`):
 /// Host 1 acks `Commit::Ordered` (`Fsync::Wal`), crashes with JBOD wiped, and foreign Host 2
 /// attempts takeover (which MUST be refused; if a disabled rule lets Host 2 steal the cell,
 /// reading back the acknowledged block detects the data loss).
 async fn wal_foreign_takeover_check() -> Result<(), VerifyError> {
+    let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, roots) = hosts_keeping(2, &bucket, Kept::wal());
@@ -1115,6 +1370,7 @@ async fn wal_foreign_takeover_check() -> Result<(), VerifyError> {
 /// Host 2 cleared `head.wal = None` on take, letting foreign Host 3 steal the cell and lose the
 /// acknowledged commit!
 async fn wal_crash_during_recovery_check() -> Result<(), VerifyError> {
+    let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());

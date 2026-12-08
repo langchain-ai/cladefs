@@ -757,3 +757,49 @@ fn two_runtimes_on_same_thread_isolate_disks_and_faults() {
     );
     host_fs::clear_thread_state();
 }
+
+/// `host_fs::aio::Flock::try_lock` enforces mutual exclusion across handles, participates in
+/// MadSim `Latency::NVME` virtual-clock timing and `stall_disk`, and releases the lock on drop so
+/// a subsequent acquisition succeeds.
+#[test]
+fn aio_flock_mutual_exclusion_and_release_on_drop() {
+    use host_fs::aio;
+
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(19, Default::default());
+    let node =
+        runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let node_id = node.id();
+    runtime
+        .block_on(node.spawn(async move {
+            aio::create_dir_all_durably("/wal").await.unwrap();
+            let first = aio::File::create("/wal/LOCK").await.unwrap();
+            let second = aio::File::open("/wal/LOCK").await.unwrap();
+
+            host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+            let t0 = madsim::time::Instant::now();
+            let guard = aio::Flock::try_lock(first).await.unwrap();
+            assert!(
+                t0.elapsed() > Duration::ZERO,
+                "aio::Flock::try_lock must advance virtual time under Latency::NVME"
+            );
+            let err = aio::Flock::try_lock(second).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+            drop(guard);
+            let third = aio::File::open("/wal/LOCK").await.unwrap();
+            host_fs::faults::stall_disk(node_id, Path::new("/wal"));
+            let stalled_lock =
+                madsim::task::spawn(async move { aio::Flock::try_lock(third).await.unwrap() });
+            madsim::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !stalled_lock.is_finished(),
+                "aio::Flock::try_lock must stay blocked while /wal is stalled"
+            );
+            host_fs::faults::unstall_disk(node_id, Path::new("/wal"));
+            let _guard2 = stalled_lock.await.unwrap();
+        }))
+        .unwrap();
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+}

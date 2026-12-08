@@ -289,28 +289,10 @@ pub fn attach_volume(node: madsim::task::NodeId, dir: &Path, volume: &Volume) {
     }
 }
 
-/// Draws a seeded simulated disk I/O delay in microseconds under madsim (0 outside a madsim
-/// runtime) so async POSIX WAL operations (`write_aligned`, `sync_data`, segment rolls) yield to
-/// the deterministic scheduler and expose group-commit coalescing, mid-write power-loss crashes,
-/// and attach/detach CAS races (board 16717).
-pub fn sim_disk_delay_us() -> u64 {
-    use madsim::rand::Rng as _;
-    if madsim::runtime::Handle::try_current().is_err() {
-        return 0;
-    }
-    let mut rng = madsim::rand::thread_rng();
-    if rng.gen_bool(0.15) {
-        // Occasional slow NVMe/EBS tail sync so concurrent writers coalesce and races trigger.
-        rng.gen_range(500..6000)
-    } else {
-        rng.gen_range(0..800)
-    }
-}
-
 /// Deterministic `(random_bytes, unix_ts_ms)` source for RFC 9562 UUIDv7 generation under madsim
-/// (board 16717, review 899 #5303) scoped to the live [`madsim::runtime::Runtime`] via its
-/// per-runtime [`madsim::net::NetSim`] allocation (pruning dropped runtimes before matching so
-/// sequential simulations on the same OS thread never reuse an earlier runtime's clock origin).
+/// (board 16717, review 899 #5303) scoped to the live simulation (`current_sim()`, pruning dropped
+/// runtimes before matching so sequential simulations on the same OS thread never reuse an earlier
+/// runtime's clock origin).
 pub fn sim_uuid_v7_source() -> ([u8; 16], u64) {
     // Fixed deterministic epoch base (2026-01-01T00:00:00Z).
     const BASE_MS: u64 = 1_767_225_600_000;
@@ -323,19 +305,16 @@ pub fn sim_uuid_v7_source() -> ([u8; 16], u64) {
     bytes[0..8].copy_from_slice(&a);
     bytes[8..16].copy_from_slice(&b);
 
-    let net = madsim::net::NetSim::current();
-    let ptr = Arc::as_ptr(&net);
+    let sim = current_sim();
     let now = madsim::time::Instant::now();
-    static SIM_EPOCH_BASES: Mutex<
-        Vec<(std::sync::Weak<madsim::net::NetSim>, madsim::time::Instant)>,
-    > = Mutex::new(Vec::new());
+    static SIM_EPOCH_BASES: Mutex<Vec<(SimKey, madsim::time::Instant)>> = Mutex::new(Vec::new());
     let base = {
         let mut bases = SIM_EPOCH_BASES.lock().unwrap();
-        bases.retain(|(weak, _)| weak.strong_count() > 0);
-        if let Some((_, existing)) = bases.iter().find(|(weak, _)| weak.as_ptr() == ptr) {
+        bases.retain(|(key, _)| sim_alive(*key));
+        if let Some((_, existing)) = bases.iter().find(|(key, _)| *key == sim) {
             *existing
         } else {
-            bases.push((Arc::downgrade(&net), now));
+            bases.push((sim, now));
             now
         }
     };

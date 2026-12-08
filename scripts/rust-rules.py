@@ -325,6 +325,7 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
 # Modules fully migrated to per-syscall `host_fs::aio`; grows as each Stage 2 subsystem lands.
 ASYNC_HOST_FS_FILES = (
     "/cladefs_core/src/ephemeral_host.rs",
+    "/local_cell/src/posix_wal/io.rs",
 )
 
 

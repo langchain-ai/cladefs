@@ -4,15 +4,15 @@
 
 //! Async storage backends for the host-shared POSIX WAL: [`OsWalStore`] (direct-I/O POSIX
 //! directory with `flock` exclusivity, `fallocate` pre-extension, and `fdatasync`/`F_FULLFSYNC`,
-//! offloaded via `spawn_blocking` in production and cooperatively yielding with seeded I/O delays
-//! under `madsim`) and [`MemWalStore`] (in-memory crash/torn-sector test backend).
+//! executed via per-syscall [`host_fs::aio`] — inline zero-copy under `block_in_place` in
+//! production and two-phase virtual disk latency/stall simulation under `madsim`) and
+//! [`MemWalStore`] (in-memory crash/torn-sector test backend).
 
 use super::format::{
     FormatError, SECTOR_SIZE, SegmentHeader, Superblock, parse_segment_filename, segment_filename,
 };
 use bucket_cell::direct;
 use futures::future::BoxFuture;
-use host_fs::FileExt as _;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,45 +23,6 @@ const SUPERBLOCK_FILE: &str = "wal.sb";
 const SUPERBLOCK_TMP_FILE: &str = "wal.sb.tmp";
 const PREALLOC_PREFIX: &str = "prealloc-";
 const SEG_TMP_SUFFIX: &str = ".tmp";
-
-/// Runs a blocking `host_fs` closure on Tokio's blocking pool outside `madsim` (so async worker
-/// threads never block on `fdatasync` / `pwrite`), or directly under `host_fs::may_block` inside
-/// `madsim` (surrounded by seeded async yields so MadSim explores arbitrary I/O interleavings and
-/// mid-write power-loss crashes; board 16717).
-async fn run_disk_io<T, F>(op: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    #[cfg(madsim)]
-    {
-        sim_io_yield().await;
-        let out = host_fs::may_block(op);
-        sim_io_yield().await;
-        out
-    }
-    #[cfg(not(madsim))]
-    {
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => rt.spawn_blocking(move || host_fs::may_block(op)).await.map_err(|err| {
-                io::Error::other(format!("POSIX WAL disk I/O task failed: {err}"))
-            })?,
-            // Outside a Tokio runtime (e.g. a synchronous helper), run the blocking disk call
-            // directly on the calling thread under `host_fs::may_block`.
-            Err(_) => host_fs::may_block(op),
-        }
-    }
-}
-
-#[cfg(madsim)]
-async fn sim_io_yield() {
-    let us = host_fs::sim_disk_delay_us();
-    if us > 0 {
-        tokio::time::sleep(std::time::Duration::from_micros(us)).await;
-    } else {
-        tokio::task::yield_now().await;
-    }
-}
 
 /// Open handle to one fixed-size pre-extended WAL segment file.
 pub trait WalSegmentFile: Send + Sync {
@@ -134,22 +95,24 @@ pub trait WalStore: Send + Sync {
     ) -> BoxFuture<'_, io::Result<()>>;
 }
 
-/// Real POSIX directory WAL store backed by `host_fs` (`O_DIRECT` + `fdatasync` on Linux,
+/// Real POSIX directory WAL store backed by [`host_fs::aio`] (`O_DIRECT` + `fdatasync` on Linux,
 /// `F_NOCACHE` + `F_FULLFSYNC` on macOS, simulated crash-consistent disk under `madsim`).
+///
+/// Production I/O runs through `host_fs::aio` / `host_fs::blocking_async`, which uses
+/// `tokio::task::block_in_place` on multi-thread Tokio runtimes (such as `cladefsd`) and executes
+/// inline on current-thread runtimes.
 pub struct OsWalStore {
     dir: PathBuf,
-    /// Shared ownership of the exclusive `wal.lock` flock, cloned into every mutating blocking
-    /// disk closure so even if the last `PosixWal` / `OsWalStore` handle is dropped while a
-    /// cancelled `spawn_blocking` write is still in flight, no new owner can acquire `wal.lock`
-    /// until the in-flight syscall returns (review 934 #5404).
-    lock: Arc<host_fs::Flock>,
+    /// Shared ownership of the exclusive `wal.lock` flock, kept alive by every open
+    /// [`OsWalSegmentFile`] handle so no new owner can acquire `wal.lock` while any handle is
+    /// still in use (review 934 #5404).
+    lock: Arc<host_fs::aio::Flock>,
     /// Serializes spare-pool file accounting (`prealloc-*.wal`).
     spares: Arc<Mutex<Vec<PathBuf>>>,
     /// Counter for fresh spare filenames.
     next_spare_id: std::sync::atomic::AtomicU64,
-    /// Serializes mutating blocking disk operations (`write_aligned`, `sync_data`, segment
-    /// creation, and segment removal/recycling) through completion — even if a leader future is
-    /// cancelled mid-`spawn_blocking` during runtime shutdown (review 932 #5397).
+    /// Serializes mutating WAL disk operations (`write_aligned`, `sync_data`, segment creation,
+    /// and segment removal/recycling) across concurrent tasks (review 932 #5397).
     io_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -158,87 +121,85 @@ impl OsWalStore {
     /// any interrupted `.tmp` files from prior crashes, and discovers pre-allocated spare files.
     pub async fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        run_disk_io(move || {
-            host_fs::create_dir_all_durably(&dir)?;
-            let lock_path = dir.join(LOCK_FILE);
-            let lock_file = host_fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)?;
-            let lock = host_fs::Flock::try_lock(lock_file).map_err(|err| {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!(
-                            "POSIX WAL directory {} is already locked by another process",
-                            dir.display()
-                        ),
-                    )
-                } else {
-                    err
+        host_fs::aio::create_dir_all_durably(&dir).await?;
+        let lock_path = dir.join(LOCK_FILE);
+        let lock_file = host_fs::aio::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .await?;
+        let lock = host_fs::aio::Flock::try_lock(lock_file).await.map_err(|err| {
+            if err.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "POSIX WAL directory {} is already locked by another process",
+                        dir.display()
+                    ),
+                )
+            } else {
+                err
+            }
+        })?;
+        // Clean up any stale temporary superblock or interrupted segment-roll `.tmp` files.
+        let mut removed_any_tmp = false;
+        let tmp_sb = dir.join(SUPERBLOCK_TMP_FILE);
+        if host_fs::aio::exists(&tmp_sb).await? {
+            match host_fs::aio::remove_file(&tmp_sb).await {
+                Ok(()) => removed_any_tmp = true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut spares = Vec::new();
+        let mut max_spare: u64 = 0;
+        let mut has_published_segments = false;
+        let mut entries = host_fs::aio::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str() {
+                if parse_segment_filename(s).is_some() {
+                    has_published_segments = true;
+                } else if s.starts_with("seg-") && s.ends_with(SEG_TMP_SUFFIX) {
+                    match host_fs::aio::remove_file(dir.join(s)).await {
+                        Ok(()) => removed_any_tmp = true,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                } else if let Some(rest) = s.strip_prefix(PREALLOC_PREFIX)
+                    && let Some(digits) = rest.strip_suffix(".wal")
+                    && let Ok(id) = digits.parse::<u64>()
+                {
+                    max_spare = max_spare.max(id);
+                    spares.push(dir.join(s));
                 }
-            })?;
-            // Clean up any stale temporary superblock or interrupted segment-roll `.tmp` files.
-            let mut removed_any_tmp = false;
-            let tmp_sb = dir.join(SUPERBLOCK_TMP_FILE);
-            if host_fs::exists(&tmp_sb)? {
-                match host_fs::remove_file(&tmp_sb) {
+            }
+        }
+        // If no published segments remain on disk (fresh WAL or manually emptied directory),
+        // purge any recycled spare files so old segment frames with the same `(wal_id, seq)`
+        // identity can never be resurrected under `seq = 1` (review 932 #5400).
+        if !has_published_segments && !spares.is_empty() {
+            for spare_path in spares.drain(..) {
+                match host_fs::aio::remove_file(&spare_path).await {
                     Ok(()) => removed_any_tmp = true,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => return Err(err),
                 }
             }
-            let mut spares = Vec::new();
-            let mut max_spare: u64 = 0;
-            let mut has_published_segments = false;
-            for entry in host_fs::read_dir(&dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if let Some(s) = name.to_str() {
-                    if parse_segment_filename(s).is_some() {
-                        has_published_segments = true;
-                    } else if s.starts_with("seg-") && s.ends_with(SEG_TMP_SUFFIX) {
-                        match host_fs::remove_file(dir.join(s)) {
-                            Ok(()) => removed_any_tmp = true,
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                            Err(err) => return Err(err),
-                        }
-                    } else if let Some(rest) = s.strip_prefix(PREALLOC_PREFIX)
-                        && let Some(digits) = rest.strip_suffix(".wal")
-                        && let Ok(id) = digits.parse::<u64>()
-                    {
-                        max_spare = max_spare.max(id);
-                        spares.push(dir.join(s));
-                    }
-                }
-            }
-            // If no published segments remain on disk (fresh WAL or manually emptied directory),
-            // purge any recycled spare files so old segment frames with the same `(wal_id, seq)`
-            // identity can never be resurrected under `seq = 1` (review 932 #5400).
-            if !has_published_segments && !spares.is_empty() {
-                for spare_path in spares.drain(..) {
-                    match host_fs::remove_file(&spare_path) {
-                        Ok(()) => removed_any_tmp = true,
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            if removed_any_tmp {
-                host_fs::sync_dir(&dir)?;
-            }
-            spares.sort();
-            Ok(Self {
-                dir,
-                lock: Arc::new(lock),
-                spares: Arc::new(Mutex::new(spares)),
-                next_spare_id: std::sync::atomic::AtomicU64::new(max_spare.saturating_add(1)),
-                io_fence: Arc::new(tokio::sync::Mutex::new(())),
-            })
+        }
+        if removed_any_tmp {
+            host_fs::aio::sync_dir(&dir).await?;
+        }
+        spares.sort();
+        Ok(Self {
+            dir,
+            lock: Arc::new(lock),
+            spares: Arc::new(Mutex::new(spares)),
+            next_spare_id: std::sync::atomic::AtomicU64::new(max_spare.saturating_add(1)),
+            io_fence: Arc::new(tokio::sync::Mutex::new(())),
         })
-        .await
     }
 
     pub fn dir(&self) -> &Path {
@@ -250,66 +211,82 @@ impl OsWalStore {
         self.spares.lock().unwrap().len()
     }
 
-    fn preextend_file(file: &host_fs::File, segment_bytes: u64) -> io::Result<()> {
+    async fn preextend_file(file: &host_fs::aio::File, segment_bytes: u64) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(madsim)))]
         {
             use std::os::fd::AsRawFd as _;
             let len = libc::off_t::try_from(segment_bytes).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "segment_bytes exceeds off_t")
             })?;
-            // SAFETY: valid open file descriptor; mode 0 allocates extents and sets file length
-            // without FALLOC_FL_KEEP_SIZE so subsequent fdatasync needs no inode size update.
-            let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
-            if rc == 0 {
+            let fd = file.as_inner().as_raw_fd();
+            let fallocated = host_fs::blocking_async(move || {
+                // SAFETY: valid open file descriptor; mode 0 allocates extents and sets file
+                // length without FALLOC_FL_KEEP_SIZE so subsequent fdatasync needs no inode size
+                // update.
+                let rc = unsafe { libc::fallocate(fd, 0, 0, len) };
+                if rc == 0 {
+                    return Ok(true);
+                }
+                let err = io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                ) {
+                    return Ok(false);
+                }
+                Err(err)
+            })
+            .await?;
+            if fallocated {
                 return Ok(());
             }
-            let err = io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)) {
-                return Err(err);
-            }
         }
-        file.set_len(segment_bytes)
+        file.set_len(segment_bytes).await
     }
 
-    fn sync_file_data(file: &host_fs::File) -> io::Result<()> {
+    async fn sync_file_data(file: &host_fs::aio::File) -> io::Result<()> {
         #[cfg(all(target_os = "macos", not(madsim)))]
         {
             use std::os::fd::AsRawFd as _;
-            let fd = file.as_raw_fd();
-            loop {
-                // SAFETY: `fd` is a valid open file descriptor; require `F_FULLFSYNC` without
-                // falling back to plain `fsync` so drive write caches are always flushed before
-                // acknowledging WAL commits (review 899 #5297).
-                if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } != -1 {
-                    return Ok(());
+            let fd = file.as_inner().as_raw_fd();
+            host_fs::blocking_async(move || {
+                loop {
+                    // SAFETY: `fd` is a valid open file descriptor; require `F_FULLFSYNC` without
+                    // falling back to plain `fsync` so drive write caches are always flushed
+                    // before acknowledging WAL commits (review 899 #5297).
+                    if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } != -1 {
+                        return Ok(());
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
                 }
-                let err = io::Error::last_os_error();
-                if err.kind() != io::ErrorKind::Interrupted {
-                    return Err(err);
-                }
-            }
+            })
+            .await
         }
         #[cfg(not(all(target_os = "macos", not(madsim))))]
         {
-            file.sync_data()
+            file.sync_data().await
         }
     }
 
-    fn open_direct(path: &Path, create: bool) -> io::Result<host_fs::File> {
-        let file = host_fs::OpenOptions::new()
+    async fn open_direct(path: &Path, create: bool) -> io::Result<host_fs::aio::File> {
+        let file = host_fs::aio::OpenOptions::new()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
-            .open(path)?;
+            .open(path)
+            .await?;
         // Bypass host page cache (`O_DIRECT` on Linux, `F_NOCACHE` on macOS) and propagate any
         // refusal so WAL I/O never escapes the daemon's single memory budget (review 899 #5296).
-        direct::bypass(&file, path)?;
+        host_fs::blocking_async(|| direct::bypass(file.as_inner(), path)).await?;
         Ok(file)
     }
 
-    fn write_aligned_sync(
-        file: &host_fs::File,
+    async fn write_aligned_async(
+        file: &host_fs::aio::File,
         segment_bytes: u64,
         offset: u64,
         data: &[u8],
@@ -332,11 +309,14 @@ impl OsWalStore {
                 format!("WAL write end {end} exceeds segment_bytes {segment_bytes}"),
             ));
         }
-        // Copy into a 4 KiB-aligned bounce buffer so `O_DIRECT` alignment holds regardless of
-        // caller Vec alignment.
-        let mut aligned = direct::Buffer::new(data.len());
-        aligned.bytes_mut().copy_from_slice(data);
-        file.write_all_at(aligned.bytes(), offset)
+        // Whole-block direct write (zero-copy when `data` is 4 KiB-aligned, aligned bounce
+        // buffer otherwise, without calling `file.metadata()`) through `host_fs::blocking_async`
+        // so MadSim simulates per-op latency and mount stalls uniformly.
+        host_fs::blocking_async(|| {
+            let mut tail = direct::Tail::default();
+            direct::write_at(file.as_inner(), &mut tail, data, offset)
+        })
+        .await
     }
 }
 
@@ -374,61 +354,46 @@ impl Drop for SpareReservation {
 
 /// Direct-I/O segment file handle on [`OsWalStore`].
 pub struct OsWalSegmentFile {
-    file: Arc<host_fs::File>,
+    file: Arc<host_fs::aio::File>,
     segment_bytes: u64,
-    lock: Arc<host_fs::Flock>,
+    _lock: Arc<host_fs::aio::Flock>,
     io_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WalSegmentFile for OsWalSegmentFile {
     fn write_aligned(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, io::Result<()>> {
-        let file = Arc::clone(&self.file);
-        let segment_bytes = self.segment_bytes;
-        let lock = Arc::clone(&self.lock);
-        let io_fence = Arc::clone(&self.io_fence);
         Box::pin(async move {
-            let guard = io_fence.lock_owned().await;
-            run_disk_io(move || {
-                let (_lock, _hold) = (lock, guard);
-                OsWalStore::write_aligned_sync(&file, segment_bytes, offset, &data)
-            })
-            .await
+            let _guard = self.io_fence.lock().await;
+            OsWalStore::write_aligned_async(&self.file, self.segment_bytes, offset, &data).await
         })
     }
 
     fn sync_data(&self) -> BoxFuture<'_, io::Result<()>> {
-        let file = Arc::clone(&self.file);
-        let lock = Arc::clone(&self.lock);
-        let io_fence = Arc::clone(&self.io_fence);
         Box::pin(async move {
-            let guard = io_fence.lock_owned().await;
-            run_disk_io(move || {
-                let (_lock, _hold) = (lock, guard);
-                OsWalStore::sync_file_data(&file)
-            })
-            .await
+            let _guard = self.io_fence.lock().await;
+            OsWalStore::sync_file_data(&self.file).await
         })
     }
 
     fn read_range(&self, offset: u64, len: usize) -> BoxFuture<'_, io::Result<Vec<u8>>> {
-        let file = Arc::clone(&self.file);
-        let segment_bytes = self.segment_bytes;
-        let lock = Arc::clone(&self.lock);
-        Box::pin(run_disk_io(move || {
-            let _lock = lock;
+        Box::pin(async move {
             let end = offset.checked_add(len as u64).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "WAL read offset overflow")
             })?;
-            if end > segment_bytes {
+            if end > self.segment_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    format!("WAL read range {offset}..{end} exceeds segment_bytes {segment_bytes}"),
+                    format!(
+                        "WAL read range {offset}..{end} exceeds segment_bytes {}",
+                        self.segment_bytes
+                    ),
                 ));
             }
             let mut out = vec![0u8; len];
-            direct::read_at(&file, &mut out, offset)?;
+            host_fs::blocking_async(|| direct::read_at(self.file.as_inner(), &mut out, offset))
+                .await?;
             Ok(out)
-        }))
+        })
     }
 }
 
@@ -439,20 +404,13 @@ impl WalStore for OsWalStore {
         &self,
         init_superblock: Box<dyn FnOnce() -> Result<Superblock, FormatError> + Send>,
     ) -> BoxFuture<'_, io::Result<(Superblock, bool)>> {
-        let dir = self.dir.clone();
         Box::pin(async move {
-            let sb_path = dir.join(SUPERBLOCK_FILE);
-            let existing = run_disk_io({
-                let sb_path = sb_path.clone();
-                move || {
-                    let file = match host_fs::File::open(&sb_path) {
-                        Ok(file) => file,
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                        Err(err) => return Err(err),
-                    };
+            let sb_path = self.dir.join(SUPERBLOCK_FILE);
+            let existing = match host_fs::aio::File::open(&sb_path).await {
+                Ok(file) => {
                     // Bound the superblock read BEFORE allocating so an oversized or sparsely
                     // extended `wal.sb` fails closed with `InvalidData` (review 916 #5365).
-                    let len = file.metadata()?.len();
+                    let len = file.metadata().await?.len();
                     if len != SECTOR_SIZE as u64 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -463,73 +421,46 @@ impl WalStore for OsWalStore {
                         ));
                     }
                     let mut bytes = [0u8; SECTOR_SIZE];
-                    file.read_exact_at(&mut bytes, 0)?;
+                    file.read_exact_at(&mut bytes, 0).await?;
                     let sb = Superblock::decode(&bytes).map_err(|err| {
                         io::Error::new(io::ErrorKind::InvalidData, err.to_string())
                     })?;
-                    Ok(Some(sb))
+                    Some(sb)
                 }
-            })
-            .await?;
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
             if let Some(sb) = existing {
                 return Ok((sb, false));
             }
             let sb = init_superblock()
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
             let encoded = sb.encode();
-            let tmp_path = dir.join(SUPERBLOCK_TMP_FILE);
-            let lock = Arc::clone(&self.lock);
+            let tmp_path = self.dir.join(SUPERBLOCK_TMP_FILE);
             // Step 1: write temp superblock.
-            let tmp_file = run_disk_io({
-                let tmp_path = tmp_path.clone();
-                let lock = Arc::clone(&lock);
-                move || {
-                    let _lock = lock;
-                    let tmp = host_fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&tmp_path)?;
-                    tmp.write_all_at(&encoded, 0)?;
-                    Ok(Arc::new(tmp))
-                }
-            })
-            .await?;
+            let tmp_file = host_fs::aio::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .await?;
+            tmp_file.write_all_at(&encoded, 0).await?;
             // Step 2: sync temp superblock data before rename.
-            run_disk_io({
-                let lock = Arc::clone(&lock);
-                move || {
-                    let _lock = lock;
-                    Self::sync_file_data(&tmp_file)
-                }
-            })
-            .await?;
+            Self::sync_file_data(&tmp_file).await?;
             // Step 3: atomically rename into place.
-            run_disk_io({
-                let lock = Arc::clone(&lock);
-                move || {
-                    let _lock = lock;
-                    host_fs::rename(&tmp_path, &sb_path)
-                }
-            })
-            .await?;
+            host_fs::aio::rename(&tmp_path, &sb_path).await?;
             // Step 4: sync directory.
-            run_disk_io(move || {
-                let _lock = lock;
-                host_fs::sync_dir(&dir)
-            })
-            .await?;
+            host_fs::aio::sync_dir(&self.dir).await?;
             Ok((sb, true))
         })
     }
 
     fn list_segments(&self) -> BoxFuture<'_, io::Result<Vec<u64>>> {
-        let dir = self.dir.clone();
-        Box::pin(run_disk_io(move || {
+        Box::pin(async move {
             let mut seqs = Vec::new();
-            for entry in host_fs::read_dir(&dir)? {
-                let entry = entry?;
+            let mut entries = host_fs::aio::read_dir(&self.dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
                 if let Some(name) = entry.file_name().to_str()
                     && let Some(seq) = parse_segment_filename(name)
                 {
@@ -538,7 +469,7 @@ impl WalStore for OsWalStore {
             }
             seqs.sort_unstable();
             Ok(seqs)
-        }))
+        })
     }
 
     fn open_segment(
@@ -546,12 +477,10 @@ impl WalStore for OsWalStore {
         seq: u64,
         segment_bytes: u64,
     ) -> BoxFuture<'_, io::Result<Arc<Self::Segment>>> {
-        let path = self.dir.join(segment_filename(seq));
-        let lock = Arc::clone(&self.lock);
-        let io_fence = Arc::clone(&self.io_fence);
-        Box::pin(run_disk_io(move || {
-            let file = Self::open_direct(&path, false)?;
-            let actual = file.metadata()?.len();
+        Box::pin(async move {
+            let path = self.dir.join(segment_filename(seq));
+            let file = Self::open_direct(&path, false).await?;
+            let actual = file.metadata().await?.len();
             // Every published segment is pre-extended and synced before rename into place, so a
             // shortened or wrong-sized segment indicates lost bytes and must be rejected rather
             // than silently zero-extended (review 899 #5302).
@@ -564,8 +493,13 @@ impl WalStore for OsWalStore {
                     ),
                 ));
             }
-            Ok(Arc::new(OsWalSegmentFile { file: Arc::new(file), segment_bytes, lock, io_fence }))
-        }))
+            Ok(Arc::new(OsWalSegmentFile {
+                file: Arc::new(file),
+                segment_bytes,
+                _lock: Arc::clone(&self.lock),
+                io_fence: Arc::clone(&self.io_fence),
+            }))
+        })
     }
 
     fn create_segment(
@@ -574,193 +508,134 @@ impl WalStore for OsWalStore {
         segment_bytes: u64,
         header: SegmentHeader,
     ) -> BoxFuture<'_, io::Result<Arc<Self::Segment>>> {
-        let dir = self.dir.clone();
-        let lock = Arc::clone(&self.lock);
-        let io_fence = Arc::clone(&self.io_fence);
-        let spares = Arc::clone(&self.spares);
         Box::pin(async move {
             let seg_name = segment_filename(seq);
-            let dest = dir.join(&seg_name);
+            let dest = self.dir.join(&seg_name);
             let hdr_bytes = header.encode();
 
             // Idempotent retry path: if an earlier roll renamed `stage_path` -> `dest` before
             // failing `sync_dir` (review 916 #5346), verify the already-published header matches
             // `header`, finish `sync_dir`, and return it without popping any spare or creating a
             // duplicate (PR #12 review).
-            let guard = io_fence.clone().lock_owned().await;
-            let already_published = run_disk_io({
-                let dest = dest.clone();
-                let dir = dir.clone();
-                let seg_lock = Arc::clone(&lock);
-                let seg_fence = Arc::clone(&io_fence);
-                move || {
-                    let _hold = guard;
-                    if !host_fs::exists(&dest)? {
-                        return Ok(None);
-                    }
-                    let file = Self::open_direct(&dest, false)?;
-                    let actual = file.metadata()?.len();
-                    if actual != segment_bytes {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "existing segment {} length {actual} != expected {segment_bytes}",
-                                dest.display()
-                            ),
-                        ));
-                    }
-                    let mut existing_hdr = vec![0u8; SECTOR_SIZE];
-                    direct::read_at(&file, &mut existing_hdr, 0)?;
-                    let decoded = SegmentHeader::decode(&existing_hdr).map_err(|err| {
-                        io::Error::new(io::ErrorKind::InvalidData, err.to_string())
-                    })?;
-                    if decoded != header {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "existing segment {} header mismatch on roll retry",
-                                dest.display()
-                            ),
-                        ));
-                    }
-                    host_fs::sync_dir(&dir)?;
-                    Ok(Some(Arc::new(OsWalSegmentFile {
-                        file: Arc::new(file),
-                        segment_bytes,
-                        lock: seg_lock,
-                        io_fence: seg_fence,
-                    })))
+            let _guard = self.io_fence.lock().await;
+            if host_fs::aio::exists(&dest).await? {
+                let file = Self::open_direct(&dest, false).await?;
+                let actual = file.metadata().await?.len();
+                if actual != segment_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "existing segment {} length {actual} != expected {segment_bytes}",
+                            dest.display()
+                        ),
+                    ));
                 }
-            })
-            .await?;
-            if let Some(published) = already_published {
-                return Ok(published);
+                let mut existing_hdr = vec![0u8; SECTOR_SIZE];
+                host_fs::blocking_async(|| direct::read_at(file.as_inner(), &mut existing_hdr, 0))
+                    .await?;
+                let decoded = SegmentHeader::decode(&existing_hdr)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+                if decoded != header {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "existing segment {} header mismatch on roll retry",
+                            dest.display()
+                        ),
+                    ));
+                }
+                host_fs::aio::sync_dir(&self.dir).await?;
+                return Ok(Arc::new(OsWalSegmentFile {
+                    file: Arc::new(file),
+                    segment_bytes,
+                    _lock: Arc::clone(&self.lock),
+                    io_fence: Arc::clone(&self.io_fence),
+                }));
             }
 
             // Never reuse a recycled spare for `seq == 1` (fresh/reinitialized sequence space) so
             // stale frames under the same `(wal_id, 1)` identity can never survive (review 932
             // #5400). Guard the popped spare with `SpareReservation` so any error or cancellation
             // before `rename` returns it to `self.spares` instead of stranding its disk space.
-            let popped = if seq > 1 { spares.lock().unwrap().pop() } else { None };
-            let mut reserved = SpareReservation::new(Arc::clone(&spares), popped);
+            let popped = if seq > 1 { self.spares.lock().unwrap().pop() } else { None };
+            let mut reserved = SpareReservation::new(Arc::clone(&self.spares), popped);
 
             // Stage into a spare file or `seg-<seq>.wal.tmp`, write and sync sector 0 BEFORE
             // renaming to `seg-<seq>.wal` so a power-loss crash at any point never exposes a
             // segment file with an unwritten, torn, or stale recycled header.
             let stage_path = match reserved.path().cloned() {
                 Some(spare_path) => {
-                    let exists = run_disk_io({
-                        let p = spare_path.clone();
-                        let lock = Arc::clone(&lock);
-                        move || {
-                            let _lock = lock;
-                            host_fs::exists(&p)
-                        }
-                    })
-                    .await?;
-                    if exists {
+                    if host_fs::aio::exists(&spare_path).await? {
                         spare_path
                     } else {
                         // External removal: drop the missing path rather than re-queuing it.
                         reserved.disarm();
-                        dir.join(format!("{seg_name}{SEG_TMP_SUFFIX}"))
+                        self.dir.join(format!("{seg_name}{SEG_TMP_SUFFIX}"))
                     }
                 }
-                None => dir.join(format!("{seg_name}{SEG_TMP_SUFFIX}")),
+                None => self.dir.join(format!("{seg_name}{SEG_TMP_SUFFIX}")),
             };
 
             // Step 1: open/create stage file, ensure pre-extended size, write sector 0 header.
-            let guard = io_fence.clone().lock_owned().await;
-            let staged_file = run_disk_io({
-                let stage_path = stage_path.clone();
-                let lock = Arc::clone(&lock);
-                move || {
-                    let (_lock, _hold) = (lock, guard);
-                    let file = Self::open_direct(&stage_path, true)?;
-                    if file.metadata()?.len() != segment_bytes {
-                        Self::preextend_file(&file, segment_bytes)?;
-                    }
-                    Self::write_aligned_sync(&file, segment_bytes, 0, &hdr_bytes)?;
-                    Ok(Arc::new(file))
-                }
-            })
-            .await?;
+            let staged_file = Self::open_direct(&stage_path, true).await?;
+            if staged_file.metadata().await?.len() != segment_bytes {
+                Self::preextend_file(&staged_file, segment_bytes).await?;
+            }
+            Self::write_aligned_async(&staged_file, segment_bytes, 0, &hdr_bytes).await?;
 
             // Step 2: sync sector 0 header + allocation before exposing the final filename.
-            let guard = io_fence.clone().lock_owned().await;
-            run_disk_io({
-                let staged_file = Arc::clone(&staged_file);
-                let lock = Arc::clone(&lock);
-                move || {
-                    let (_lock, _hold) = (lock, guard);
-                    Self::sync_file_data(&staged_file)
-                }
-            })
-            .await?;
+            Self::sync_file_data(&staged_file).await?;
 
-            // Step 3: atomically rename into `seg-<seq>.wal`. Move `reserved` into the blocking
-            // closure so cancellation before `rename` or a failed `rename` (with the spare still
-            // on disk) returns the spare to `self.spares`, while a successful `rename` disarms it.
-            let guard = io_fence.clone().lock_owned().await;
-            run_disk_io({
-                let dest = dest.clone();
-                let lock = Arc::clone(&lock);
-                move || {
-                    let (_lock, _hold) = (lock, guard);
-                    match host_fs::rename(&stage_path, &dest) {
-                        Ok(()) => {
-                            reserved.disarm();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            if let Some(spare_path) = reserved.path()
-                                && !host_fs::exists(spare_path).unwrap_or(false)
-                            {
-                                reserved.disarm();
-                            }
-                            Err(err)
-                        }
-                    }
+            // Step 3: atomically rename into `seg-<seq>.wal` and disarm `reserved` in the same
+            // synchronous `blocking_async` closure so cancelling during MadSim's post-op sleep or
+            // stall wait cannot drop an armed `SpareReservation` after the rename already moved
+            // the spare to `dest` (review 971 #5499).
+            let rename_res = host_fs::blocking_async(|| {
+                // sync host_fs: `rename` and `SpareReservation::disarm` stay atomic within one
+                // `blocking_async` scope so post-op cancellation under MadSim cannot requeue it.
+                let res = host_fs::rename(&stage_path, &dest);
+                if res.is_ok() {
+                    reserved.disarm();
                 }
+                res
             })
-            .await?;
+            .await;
+            if let Err(err) = rename_res {
+                // Only disarm on a confirmed missing source file; transient stat errors leave the
+                // reservation armed so a still-present spare is not stranded (review 971 #5501).
+                if let Some(spare_path) = reserved.path()
+                    && matches!(host_fs::aio::exists(spare_path).await, Ok(false))
+                {
+                    reserved.disarm();
+                }
+                return Err(err);
+            }
 
             // Step 4: sync directory entry and reuse the already-open direct handle (eliminating
             // transient post-rename reopen failures, review 916 #5346).
-            let guard = io_fence.clone().lock_owned().await;
-            let seg_fence = Arc::clone(&io_fence);
-            run_disk_io(move || {
-                let _hold = guard;
-                host_fs::sync_dir(&dir)?;
-                Ok(Arc::new(OsWalSegmentFile {
-                    file: staged_file,
-                    segment_bytes,
-                    lock,
-                    io_fence: seg_fence,
-                }))
-            })
-            .await
+            host_fs::aio::sync_dir(&self.dir).await?;
+            Ok(Arc::new(OsWalSegmentFile {
+                file: Arc::new(staged_file),
+                segment_bytes,
+                _lock: Arc::clone(&self.lock),
+                io_fence: Arc::clone(&self.io_fence),
+            }))
         })
     }
 
     fn remove_segment(&self, seq: u64) -> BoxFuture<'_, io::Result<()>> {
-        let dir = self.dir.clone();
-        let path = dir.join(segment_filename(seq));
-        let lock = Arc::clone(&self.lock);
-        let io_fence = Arc::clone(&self.io_fence);
         Box::pin(async move {
-            let guard = io_fence.lock_owned().await;
-            run_disk_io(move || {
-                let (_lock, _hold) = (lock, guard);
-                match host_fs::remove_file(&path) {
-                    Ok(()) => host_fs::sync_dir(&dir),
-                    // Finish the directory sync barrier even when retrying after a previous unlink
-                    // or rename succeeded and its `sync_dir` failed (review 916 #5361).
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => host_fs::sync_dir(&dir),
-                    Err(err) => Err(err),
+            let path = self.dir.join(segment_filename(seq));
+            let _guard = self.io_fence.lock().await;
+            match host_fs::aio::remove_file(&path).await {
+                Ok(()) => host_fs::aio::sync_dir(&self.dir).await,
+                // Finish the directory sync barrier even when retrying after a previous unlink
+                // or rename succeeded and its `sync_dir` failed (review 916 #5361).
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    host_fs::aio::sync_dir(&self.dir).await
                 }
-            })
-            .await
+                Err(err) => Err(err),
+            }
         })
     }
 
@@ -770,36 +645,26 @@ impl WalStore for OsWalStore {
         segment_bytes: u64,
         target_spares: usize,
     ) -> BoxFuture<'_, io::Result<()>> {
-        let dir = self.dir.clone();
         let want_recycle = target_spares > 0 && self.spares.lock().unwrap().len() < target_spares;
         if !want_recycle {
             return self.remove_segment(seq);
         }
         let id = self.next_spare_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let src = dir.join(segment_filename(seq));
-        let dest = dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
-        let lock = Arc::clone(&self.lock);
-        let io_fence = Arc::clone(&self.io_fence);
+        let src = self.dir.join(segment_filename(seq));
+        let dest = self.dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
         Box::pin(async move {
-            let guard = io_fence.lock_owned().await;
-            let recycled = run_disk_io({
-                let dir = dir.clone();
-                let src = src.clone();
-                let dest = dest.clone();
-                move || {
-                    let (_lock, _hold) = (lock, guard);
-                    if host_fs::exists(&src)? {
-                        let len = host_fs::metadata(&src)?.len();
-                        if len == segment_bytes {
-                            host_fs::rename(&src, &dest)?;
-                            host_fs::sync_dir(&dir)?;
-                            return Ok(true);
-                        }
-                    }
-                    Ok(false)
+            let recycled = {
+                let _guard = self.io_fence.lock().await;
+                if host_fs::aio::exists(&src).await?
+                    && host_fs::aio::metadata(&src).await?.len() == segment_bytes
+                {
+                    host_fs::aio::rename(&src, &dest).await?;
+                    host_fs::aio::sync_dir(&self.dir).await?;
+                    true
+                } else {
+                    false
                 }
-            })
-            .await?;
+            };
             if recycled {
                 self.spares.lock().unwrap().push(dest);
                 Ok(())
@@ -821,22 +686,15 @@ impl WalStore for OsWalStore {
                     return Ok(());
                 }
                 let id = self.next_spare_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let dir = self.dir.clone();
-                let path = dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
-                let lock = Arc::clone(&self.lock);
-                let guard = self.io_fence.clone().lock_owned().await;
-                run_disk_io({
-                    let path = path.clone();
-                    move || {
-                        let (_lock, _hold) = (lock, guard);
-                        let file = Self::open_direct(&path, true)?;
-                        Self::preextend_file(&file, segment_bytes)?;
-                        Self::sync_file_data(&file)?;
-                        drop(file);
-                        host_fs::sync_dir(&dir)
-                    }
-                })
-                .await?;
+                let path = self.dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
+                {
+                    let _guard = self.io_fence.lock().await;
+                    let file = Self::open_direct(&path, true).await?;
+                    Self::preextend_file(&file, segment_bytes).await?;
+                    Self::sync_file_data(&file).await?;
+                    drop(file);
+                    host_fs::aio::sync_dir(&self.dir).await?;
+                }
                 self.spares.lock().unwrap().push(path);
             }
         })
@@ -975,8 +833,6 @@ impl MemWalStore {
 impl WalSegmentFile for MemWalSegmentFile {
     fn write_aligned(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            #[cfg(madsim)]
-            sim_io_yield().await;
             if !offset.is_multiple_of(SECTOR_SIZE as u64) || !data.len().is_multiple_of(SECTOR_SIZE)
             {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "unaligned write"));
@@ -997,8 +853,6 @@ impl WalSegmentFile for MemWalSegmentFile {
 
     fn sync_data(&self) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            #[cfg(madsim)]
-            sim_io_yield().await;
             if let Some(store) = self.store.upgrade()
                 && let Some(fault) = store.lock().unwrap().fail_next_sync.take()
             {
