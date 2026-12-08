@@ -533,6 +533,20 @@ pub enum Error {
     /// `cladefsctl take` drops the log (doc-14, Opening a cell).
     #[error("another writer's commits moved the cell on from the write-ahead log's")]
     Diverged,
+    /// cladefs: the cell's head names a POSIX WAL UUIDv7 that may still hold acknowledged commits
+    /// not yet uploaded to object storage (board 16717). A host that does not hold that WAL
+    /// refuses to take the cell over unless explicitly told to drop the WAL (`force_drop_wal`).
+    #[error(
+        "cell {cell} has un-uploaded commits in WAL {}; wait for that WAL to drain, \
+         reattach its volume, or pass force_drop_wal to drop un-uploaded WAL commits",
+        layout::format_wal_uuid(*.wal)
+    )]
+    WalHeld { cell: layout::CellId, wal: [u8; 16] },
+    /// cladefs: the cell requires a host-shared POSIX WAL (`Fsync::Wal`) but the taking host has
+    /// no POSIX WAL configured (board 16717, review 899 #5292). Refused before taking the head so
+    /// a non-WAL host never fences an active writer or clears `Record::wal`.
+    #[error("cell {cell} requires a configured host POSIX WAL ([wal].dir)")]
+    WalUnavailable { cell: layout::CellId },
     /// cladefs: the cell is of another kind, this one: a cell has one (doc-20).
     #[error("the cell is of kind {0}")]
     OtherKind(&'static str),
@@ -823,6 +837,22 @@ pub struct Rules {
     /// the newest, and a taker going on from it lacks those commits, told uploaded.
     /// TLA+: `specs/bucket/mutations/NoWalAcksAfterState.cfg`.
     pub wal_acks_after_state: bool,
+    /// cladefs (board 16717): `head::take` refuses takeover from a host not holding `<C>head.wal`
+    /// unless `force_drop_wal` is set.
+    /// TLA+: `specs/wal/mutations/NoRefuseForeignWal.cfg`.
+    pub wal_refuse_foreign: bool,
+    /// cladefs (board 16717): same-WAL `head::take` preserves `<C>head.wal` until replayed commits
+    /// are acknowledged in cold storage.
+    /// TLA+: `specs/wal/mutations/NoPreserveWalOnTake.cfg`.
+    pub wal_preserve_on_take: bool,
+    /// cladefs (board 16717): `Fsync::Wal` CAS-attaches `<C>head.wal = Some(wal_id)` before
+    /// acknowledging the commit to the guest.
+    /// TLA+: `specs/wal/mutations/NoCasBeforeAck.cfg`.
+    pub wal_cas_before_ack: bool,
+    /// cladefs (board 16717): `WalHeadController::maybe_detach` never clears `<C>head.wal` while
+    /// an `Fsync::Wal` append is in flight.
+    /// TLA+: `specs/wal/mutations/NoDetachWaitsInFlight.cfg`.
+    pub wal_detach_waits_in_flight: bool,
 }
 
 impl Rules {
@@ -859,6 +889,10 @@ impl Rules {
         trusted_cleanup: true,
         state_before_ack: true,
         wal_acks_after_state: true,
+        wal_refuse_foreign: true,
+        wal_preserve_on_take: true,
+        wal_cas_before_ack: true,
+        wal_detach_waits_in_flight: true,
     };
 
     /// cladefs: turns off the rule named `name`, as its field is named: whether there is one. What a
@@ -899,6 +933,10 @@ impl Rules {
             "trusted_cleanup" => rules.trusted_cleanup = false,
             "state_before_ack" => rules.state_before_ack = false,
             "wal_acks_after_state" => rules.wal_acks_after_state = false,
+            "wal_refuse_foreign" => rules.wal_refuse_foreign = false,
+            "wal_preserve_on_take" => rules.wal_preserve_on_take = false,
+            "wal_cas_before_ack" => rules.wal_cas_before_ack = false,
+            "wal_detach_waits_in_flight" => rules.wal_detach_waits_in_flight = false,
             _ => return false,
         }
         true

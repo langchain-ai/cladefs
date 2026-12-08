@@ -487,6 +487,8 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
     match err {
         Error::Fenced | Error::Deleted => Some(Errno::EROFS),
         Error::Stale | Error::Diverged => Some(Errno::ESTALE),
+        Error::WalHeld { .. } => Some(Errno::EBUSY),
+        Error::WalUnavailable { .. } => Some(Errno::ENOTSUP),
         Error::NoCell => Some(Errno::ENOENT),
         Error::IdTaken(_) | Error::OtherKind(_) => Some(Errno::EEXIST),
         Error::NotShared(_) => Some(Errno::EACCES),
@@ -550,8 +552,23 @@ pub fn errno(failure: &Failure) -> Option<crate::Errno> {
         Failure::Bucket(err) => bucket_error_errno(err),
         Failure::VersionDropped => Some(Errno::ENOENT),
         Failure::Cancelled => Some(Errno::ECONNABORTED),
+        Failure::WalUnavailable => Some(Errno::ENOTSUP),
         Failure::Local(err) => err.chain().find_map(|cause| {
-            cause.downcast_ref::<bucket_cell::Error>().and_then(bucket_error_errno)
+            cause.downcast_ref::<bucket_cell::Error>().and_then(bucket_error_errno).or_else(|| {
+                cause.downcast_ref::<std::io::Error>().and_then(|io| {
+                    if io.kind() == std::io::ErrorKind::StorageFull {
+                        return Some(Errno::ENOSPC);
+                    }
+                    match io.raw_os_error() {
+                        Some(code) if code == libc::ENOSPC => Some(Errno::ENOSPC),
+                        #[cfg(unix)]
+                        Some(code) if code == libc::EDQUOT => Some(Errno::ENOSPC),
+                        Some(code) if code == libc::EROFS => Some(Errno::EROFS),
+                        Some(code) if code == libc::ENOMEM => Some(Errno::ENOMEM),
+                        _ => None,
+                    }
+                })
+            })
         }),
     }
 }

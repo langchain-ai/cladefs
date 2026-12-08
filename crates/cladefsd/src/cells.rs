@@ -1570,6 +1570,7 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
         token,
         interval,
         upload_closed: upload_closed(),
+        wal: daemon.wal().cloned(),
         ..Default::default()
     })
 }
@@ -1660,7 +1661,29 @@ pub(super) fn create(
     cell: CellId,
     making: Making,
 ) -> futures::future::BoxFuture<'_, Result<CellId, CellError>> {
-    Box::pin(made_cell(daemon, path, capacity, cell, making))
+    create_with_wal(
+        daemon,
+        path,
+        capacity,
+        cell,
+        making,
+        bucket_cell::layout::Fsync::Ordered,
+        false,
+    )
+}
+
+/// Like [`create`], forwarding an explicit `fsync` level and `force_drop_wal` override (board
+/// 16717).
+pub(super) fn create_with_wal(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    capacity: u64,
+    cell: CellId,
+    making: Making,
+    fsync: bucket_cell::layout::Fsync,
+    force_drop_wal: bool,
+) -> futures::future::BoxFuture<'_, Result<CellId, CellError>> {
+    Box::pin(made_cell(daemon, path, capacity, cell, making, fsync, force_drop_wal))
 }
 
 /// How [`create`] makes a cell: placed at a token, of a kind, with its uploader interval,
@@ -1674,6 +1697,8 @@ async fn made_cell(
     capacity: u64,
     cell: CellId,
     (token, kind, upload_interval, ephemeral): Making,
+    fsync: bucket_cell::layout::Fsync,
+    force_drop_wal: bool,
 ) -> Result<CellId, CellError> {
     // Let go of once the work is done.
     let _held = hold(daemon, &path).await?;
@@ -1772,7 +1797,7 @@ async fn made_cell(
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-"));
     let made = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { interval, ..keeping };
+        let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
         if staged_new {
             OpenCell::create_placed_staged_on(
                 &daemon.host,
@@ -1801,23 +1826,25 @@ async fn made_cell(
 /// cladefs: makes `minted`, a new cell whose ID its bucket's allocator just gave
 /// ([`new_managed_cell`]), in its canonical directory `path` on `daemon`, which must not exist
 /// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, with the upload
-/// interval asked for (board 16305, doc-33 "Cells made off the bucket path"): made on the host,
-/// its head created by its opening, in the background at the Ordered level, and closed behind, the
-/// daemon's drain waiting for it, so that making it waits for no bucket. Its next opening here
-/// waits for that close, and goes on from its taking with no take.
-pub(super) async fn create_minted(
+/// interval and `fsync` level asked for (board 16305, doc-33 "Cells made off the bucket path",
+/// board 16717): made on the host, its head created by its opening, in the background at the
+/// Ordered level, and closed behind, the daemon's drain waiting for it, so that making it waits
+/// for no bucket. Its next opening here waits for that close, and goes on from its taking with no
+/// take.
+pub(super) async fn create_minted_with_fsync(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
     minted: CellId,
     (token, kind, upload_interval): (Option<u64>, Kind, Option<std::time::Duration>),
+    fsync: bucket_cell::layout::Fsync,
 ) -> Result<CellId, CellError> {
     let _held = hold(daemon, &path).await?;
     let checked = path.clone();
     blocking(move || if exists(&checked)? { Err(Errno::EEXIST) } else { Ok(()) }).await?;
     let (made, closing) = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { interval, ..keeping };
+        let keeping = local_cell::upload::Options { interval, fsync, ..keeping };
         let of = CellOf::Minted(minted);
         OpenCell::create_placed_closing_on(
             &daemon.host,
@@ -2495,11 +2522,24 @@ pub(super) async fn fork_of_version(
 /// for one but to read the version's head if this host holds the version open not yet. A
 /// capacity smaller than the version's, or misaligned for a disk's growth, is refused before
 /// anything is made, as [`fork_kept`] refuses it.
+#[cfg(test)]
 pub(super) async fn fork_local(
+    daemon: &Arc<Daemon>,
+    of_version: (CellId, u64, Option<u64>),
+    into: (&Arc<crate::disks::ManagedDisk>, u64),
+    asked: (Option<u64>, u64),
+) -> Result<(CellId, PathBuf), CellError> {
+    fork_local_with_fsync(daemon, of_version, into, asked, bucket_cell::layout::Fsync::Ordered)
+        .await
+}
+
+/// Like [`fork_local`], setting the forked child's `fsync` durability level (board 16717).
+pub(super) async fn fork_local_with_fsync(
     daemon: &Arc<Daemon>,
     (cell, version, tenant): (CellId, u64, Option<u64>),
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     (token, capacity): (Option<u64>, u64),
+    fsync: bucket_cell::layout::Fsync,
 ) -> Result<(CellId, PathBuf), CellError> {
     // The version first: refused, nothing is minted (a version of a bucket no root records,
     // `NotFound`, board 15163).
@@ -2555,6 +2595,7 @@ pub(super) async fn fork_local(
         // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         let opened = attached_detailed(daemon, &path, async |keeping| {
+            let keeping = local_cell::upload::Options { fsync, ..keeping };
             let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
             kept.open_cell.fork_local(&path, (child, token), opening).await
         })
@@ -3191,17 +3232,35 @@ async fn acquire_for_fork(
 /// version, opens the child at once on the writer's in-memory state, and runs the fork's bucket
 /// protocol in the background (`OpenCell::fork_live_local` + `close_behind`), matching
 /// [`fork_local`]'s crash, collector, and failed-fork retirement guarantees.
+#[cfg(test)]
 pub(super) async fn fork_live_local(
     daemon: &Arc<Daemon>,
     from: PathBuf,
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     token: Option<u64>,
 ) -> Result<(CellId, PathBuf), CellError> {
+    fork_live_local_with_fsync(
+        daemon,
+        from,
+        (disk, child_tenant),
+        token,
+        bucket_cell::layout::Fsync::Ordered,
+    )
+    .await
+}
+
+pub(super) async fn fork_live_local_with_fsync(
+    daemon: &Arc<Daemon>,
+    from: PathBuf,
+    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
+    token: Option<u64>,
+    fsync: bucket_cell::layout::Fsync,
+) -> Result<(CellId, PathBuf), CellError> {
     let key = cell_dir_key(&from);
     let was_kept = kept(daemon, &key).is_some();
-    match fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token).await {
+    match fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await {
         Err(err) if was_kept && cell_at_fault(err.errno) => {
-            fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token).await
+            fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await
         }
         forked => forked,
     }
@@ -3214,6 +3273,7 @@ async fn fork_live_local_held(
     key: &Path,
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     token: Option<u64>,
+    fsync: bucket_cell::layout::Fsync,
 ) -> Result<(CellId, PathBuf), CellError> {
     let forking = acquire_for_fork(daemon, from, key).await?;
     let (held, live) = (forking.here.held().clone(), forking.live);
@@ -3234,6 +3294,7 @@ async fn fork_live_local_held(
         let fresh =
             !blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await?;
         let opened = attached_detailed(daemon, &path, async |keeping| {
+            let keeping = local_cell::upload::Options { fsync, ..keeping };
             let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
             held.open_cell.fork_live_local(&path, (child, token), live, opening).await
         })
@@ -3248,6 +3309,17 @@ async fn fork_live_local_held(
                 drop(child_held);
                 if let Some(token) = token
                     && let Err(err) = place(daemon, path.clone(), token).await
+                {
+                    if fresh {
+                        cladefs_core::caller::finish_to_end(retire_failed_fork(
+                            daemon, child, path, &err,
+                        ))
+                        .await;
+                    }
+                    return Err(err);
+                }
+                if fsync == bucket_cell::layout::Fsync::Wal
+                    && let Err(err) = set_fsync_wal(daemon, path.clone()).await
                 {
                     if fresh {
                         cladefs_core::caller::finish_to_end(retire_failed_fork(
@@ -5490,6 +5562,277 @@ pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::Route
 
 #[cfg(all(test, not(madsim)))]
 pub(super) use crate::storage::uploads_when_asked;
+
+/// Sets a newly forked cell's bucket head `level` to `Fsync::Wal` by opening and cleanly closing
+/// it with `fsync: Fsync::Wal` (board 16717).
+pub(super) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
+    let _hold = hold_alone(daemon, &path).await?;
+    let open_cell = attached_detailed(daemon, &path, async |keeping| {
+        let keeping =
+            local_cell::upload::Options { fsync: bucket_cell::layout::Fsync::Wal, ..keeping };
+        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+        OpenCell::open_with(&path, opening).await
+    })
+    .await?;
+    open_cell.close().await;
+    Ok(())
+}
+
+/// Spawns the background POSIX WAL startup/reattach drainer task tracked under `cleanup_work`
+/// (board 16717).
+pub(super) fn spawn_wal_drainer(daemon: &Arc<Daemon>, wal: Arc<local_cell::posix_wal::PosixWal>) {
+    let cells = wal.recovered_cells();
+    if cells.is_empty() {
+        return;
+    }
+    let daemon_bg = Arc::clone(daemon);
+    let cleanup = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _cleanup = cleanup;
+        drain_recovered_wal_cells(&daemon_bg, &wal, cells).await;
+    }));
+}
+
+/// Drains every cell carrying recovered entries in `wal`:
+/// - If `<C>head.wal == Some(wal.id())`, replays the WAL entries, uploads them to cold storage,
+///   clears `<C>head.wal = None`, and releases the WAL segments (skipping cells already opened by
+///   a live writer, which perform the same replay and detach).
+/// - If `<C>head.wal != Some(wal.id())` or the cell is gone/deleted, discards the orphaned WAL
+///   entries immediately so segments reclaim.
+async fn drain_recovered_wal_cells(
+    daemon: &Arc<Daemon>,
+    wal: &Arc<local_cell::posix_wal::PosixWal>,
+    cells: Vec<CellId>,
+) {
+    let Ok(bucket) = daemon_bucket_on(daemon) else {
+        log::warn!(
+            "cladefsd: POSIX WAL drainer could not open home bucket; leaving entries for open"
+        );
+        return;
+    };
+    let Some(pool) = daemon.disk_pool.get().cloned() else {
+        return;
+    };
+    let mut pending = cells;
+    let mut backoff = std::time::Duration::from_millis(200);
+    while !pending.is_empty() {
+        if *daemon.draining.borrow() {
+            log::info!("cladefsd: stopping POSIX WAL drainer early due to daemon drain");
+            break;
+        }
+        let mut retry = Vec::new();
+        for cell_id in pending {
+            if *daemon.draining.borrow() {
+                log::info!("cladefsd: stopping POSIX WAL drainer early due to daemon drain");
+                return;
+            }
+            let read = match bucket_cell::head::read(&*bucket, cell_id).await {
+                Ok(read) => read,
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer failed reading head for {cell_id}: {err}"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+            };
+            let head = match read.head() {
+                Ok(Some(head)) => head,
+                Ok(None) | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => {
+                    log::info!(
+                        "cladefsd: POSIX WAL drainer discarding entries for absent/deleted {cell_id}"
+                    );
+                    wal.discard_recovered_cell(cell_id).await;
+                    continue;
+                }
+                Err(err) => {
+                    log::warn!("cladefsd: POSIX WAL drainer reading head for {cell_id}: {err}");
+                    retry.push(cell_id);
+                    continue;
+                }
+            };
+            if head.deleted() || head.shredded || head.wal != Some(wal.id()) {
+                log::info!(
+                    "cladefsd: POSIX WAL drainer discarding entries for {cell_id} (head.wal={:?})",
+                    head.wal.map(bucket_cell::layout::format_wal_uuid)
+                );
+                wal.discard_recovered_cell(cell_id).await;
+                continue;
+            }
+
+            // Check whether this cell already lives on a local managed disk of this host.
+            // Preserve `find_cell` errors (e.g. degraded disk returning EIO) and retry rather than
+            // staging a duplicate copy on another disk (review 899 #5293).
+            let pool_find = Arc::clone(&pool);
+            let existing = match blocking(move || pool_find.find_cell(cell_id)).await {
+                Ok(found) => found,
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer scanning local disks for {cell_id}: {err}; \
+                         retrying"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+            };
+            if let Some(path) = existing {
+                if open_by_connection(daemon, &path).is_some() {
+                    // Live writer already opened the cell and handles replay + upload + detach.
+                    continue;
+                }
+                let Ok(held) =
+                    hold_alone_within(daemon, &path, std::time::Duration::from_millis(100)).await
+                else {
+                    retry.push(cell_id);
+                    continue;
+                };
+                // Require `head.wal == Some(wal.id())` on EVERY takeover CAS attempt so a stale
+                // drainer never fences a live replacement writer that force-dropped the WAL even
+                // when a local managed directory exists on this host (review 934 #5403).
+                let local_open = attached_detailed(daemon, &path, async |keeping| {
+                    let keeping =
+                        local_cell::upload::Options { require_wal: Some(wal.id()), ..keeping };
+                    let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+                    OpenCell::open_with(&path, opening).await
+                })
+                .await;
+                match local_open {
+                    Ok(open_cell) => {
+                        let uploaded = open_cell.wait_uploaded().await;
+                        open_cell.close().await;
+                        let detached = uploaded.is_ok()
+                            && bucket_cell::head::read(&*bucket, cell_id)
+                                .await
+                                .ok()
+                                .and_then(|r| r.head().ok().flatten())
+                                .is_some_and(|h| h.wal != Some(wal.id()));
+                        if let Err(err) = uploaded {
+                            log::warn!("cladefsd: POSIX WAL drainer uploading {cell_id}: {err}");
+                            retry.push(cell_id);
+                        } else if !detached {
+                            log::warn!(
+                                "cladefsd: POSIX WAL drainer uploaded local {cell_id} but head.wal \
+                                 still set; retrying"
+                            );
+                            retry.push(cell_id);
+                        } else {
+                            log::info!("cladefsd: POSIX WAL drainer drained local cell {cell_id}");
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: POSIX WAL drainer opening local cell {cell_id}: {err}"
+                        );
+                        retry.push(cell_id);
+                    }
+                }
+                drop(held);
+                continue;
+            }
+
+            // Reattached PVC / fresh host with empty local JBOD: stage a temporary directory, take
+            // the cell at `head.token` (so a replacement host with a lower node ID never fails with
+            // `Stale` while draining its own WAL volume), replay from `wal`, wait for cold upload,
+            // cleanly close (detaching `Record::wal = None` and releasing WAL segments), then remove
+            // the temp directory.
+            let Ok(_reserved) = pool.reserve_cell(cell_id) else {
+                // Concurrent CreateCell is already taking this cell.
+                retry.push(cell_id);
+                continue;
+            };
+            let pool_recheck = Arc::clone(&pool);
+            match blocking(move || pool_recheck.find_cell(cell_id)).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    retry.push(cell_id);
+                    continue;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer re-scanning local disks for {cell_id}: {err}; \
+                         retrying"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+            }
+            let Ok(disk) = pool.pick_disk() else {
+                log::warn!("cladefsd: POSIX WAL drainer has no writable disk for {cell_id}");
+                retry.push(cell_id);
+                continue;
+            };
+            let disk_clone = Arc::clone(&disk);
+            let Ok(drain_dir) =
+                blocking(move || crate::disks::DiskPool::staging_path(&disk_clone, cell_id.tenant))
+                    .await
+            else {
+                retry.push(cell_id);
+                continue;
+            };
+            let drain_token = Some(head.token);
+            let drain_capacity =
+                cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
+            let drain_result = attached_detailed(daemon, &drain_dir, |keeping| {
+                // Require `head.wal == Some(wal.id())` on EVERY takeover CAS attempt so a stale
+                // drainer never fences a live replacement writer after `--force-drop-wal` or
+                // concurrent detachment (review 932 #5402).
+                let keeping =
+                    local_cell::upload::Options { require_wal: Some(wal.id()), ..keeping };
+                let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+                Box::pin(OpenCell::take_with_head(
+                    &drain_dir,
+                    (drain_capacity, cell_id, drain_token),
+                    opening,
+                    Some(read),
+                ))
+            })
+            .await;
+            let mut drained_ok = false;
+            match drain_result {
+                Ok(open_cell) => {
+                    let uploaded = open_cell.wait_uploaded().await;
+                    open_cell.close().await;
+                    let detached = uploaded.is_ok()
+                        && bucket_cell::head::read(&*bucket, cell_id)
+                            .await
+                            .ok()
+                            .and_then(|r| r.head().ok().flatten())
+                            .is_some_and(|h| h.wal != Some(wal.id()));
+                    if let Err(err) = uploaded {
+                        log::warn!(
+                            "cladefsd: POSIX WAL drainer uploading reattached {cell_id}: {err}"
+                        );
+                    } else if !detached {
+                        log::warn!(
+                            "cladefsd: POSIX WAL drainer uploaded reattached {cell_id} but \
+                             head.wal still set; retrying"
+                        );
+                    } else {
+                        log::info!("cladefsd: POSIX WAL drainer drained reattached cell {cell_id}");
+                        drained_ok = true;
+                    }
+                }
+                Err(err) => {
+                    log::warn!("cladefsd: POSIX WAL drainer taking reattached {cell_id}: {err}");
+                }
+            }
+            let cleanup_dir = drain_dir.clone();
+            let _ = blocking(move || {
+                let _ = host_fs::remove_dir_all(&cleanup_dir);
+                Ok(())
+            })
+            .await;
+            if !drained_ok {
+                retry.push(cell_id);
+            }
+        }
+        pending = retry;
+        if !pending.is_empty() {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
+        }
+    }
+}
 
 #[cfg(all(test, not(madsim)))]
 type AsyncPauseHook = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);

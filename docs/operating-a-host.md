@@ -735,6 +735,45 @@ What it sets, and why:
   disk files (`[fuse].mountpoint`) as a user other than root drops `NoNewPrivileges`, which takes
   away fusermount3's setuid.
 
+## POSIX WAL (`[wal]`, `FSYNC_LEVEL_WAL`)
+
+For workloads that require acknowledged guest `fsync` to survive `cladefsd` crashes, host reboots, or
+(when mounted on an attached zonal or replicated block volume such as AWS EBS, GCP Hyperdisk, or a
+Kubernetes StatefulSet PVC backed by LINSTOR/DRBD or Mayastor) host loss without paying cold
+object-storage round-trips on every `fsync`, configure a host-shared POSIX WAL in `cladefs.toml` and
+ratchet the home bucket to `storage >= 7`:
+
+```toml
+[wal]
+dir = "/var/lib/cladefsd/wal"
+segment_bytes = "64MiB"
+preallocate_segments = 2
+# max_bytes = "4GiB" # optional soft byte cap before new WAL commits pause and nudge pinning uploads
+```
+
+- **Persistent WAL identity (`wal_id`):** On first boot, `cladefsd` writes a persistent RFC 9562
+  UUIDv7 into `<wal.dir>/wal.sb` and acquires an exclusive `flock` on `<wal.dir>/wal.lock`. Each
+  daemon advertises its `wal_id` via `GetStatsResponse.wal_id` (`cladefsctl stats`) and Prometheus
+  gauge `cladefsd_wal_info{wal_id="..."} 1`.
+- **Space budget & metrics:** When `[wal].max_bytes` is configured (`>= segment_bytes`), `cladefsd`
+  proactively nudges cells pinning the oldest closed WAL segment to flush to cold storage once live
+  usage passes 50%, and applies admission backpressure at `max_bytes` so a slow or idle cell cannot
+  drive the WAL volume into `ENOSPC`. The disk governor samples `[wal].dir` (`fstatvfs`) every
+  100 ms and exposes `cladefsd_wal_used_bytes`, `cladefsd_wal_max_bytes`,
+  `cladefsd_wal_device_size_bytes`, and `cladefsd_wal_device_free_bytes` on `/metrics`.
+- **Automatic crash & StatefulSet PVC reattach drain:** Whenever a cell has un-uploaded `FSYNC_LEVEL_WAL`
+  commits, its bucket head records `<C>head.wal = Some(wal_id)` (visible via `cladefsctl stat`). Any
+  host that does not hold that WAL volume is refused takeover (`FAILED_PRECONDITION`, naming the
+  owning `wal_id`). When the pod restarts or the StatefulSet PVC reattaches to a replacement node,
+  `cladefsd`'s startup drainer automatically replays every cell still owned by `wal_id`, uploads the
+  commits to cold object storage, clears `<C>head.wal = None`, and recycles the WAL segments — even
+  if the new node's local JBOD disk is empty and no VM opens those cells.
+- **Disaster recovery (`--force-drop-wal`):** If a WAL volume is permanently destroyed before its
+  tail uploaded to cold storage, look up the stuck `wal_id` in `cladefsctl stat`, verify via
+  `cladefsd_wal_info` / StatefulSet PVCs that the volume is unrecoverable, and explicitly override
+  ownership on another host with `cladefsctl take --force-drop-wal CAPACITY CELL [TOKEN]` to resume
+  from the latest cold-uploaded bucket state.
+
 ## Alerts
 
 `docs/examples/cladefsd-alerts.yml` holds Prometheus alerting rules for the daemons, scraped as
@@ -756,6 +795,8 @@ and `scripts/tests/test_ops_examples.py` that every metric they name is one the 
 | `CladefsdVmProcessesWedged` | warning | VM processes it killed that have not gone, for 15 minutes. |
 | `CladefsdDiskPressure` | warning | A disk under pressure for 10 minutes: uploads urged, tenants held to their shares. |
 | `CladefsdDiskFull` | critical | A disk's free space under its headroom for 5 minutes: another writer (`cladefsd_host_disk_other_bytes`), and guests' writes refused `ENOSPC` soon. |
+| `CladefsdWalSpaceLow` | warning | The POSIX WAL device (`[wal].dir`) has less than 20% free space (`cladefsd_wal_device_free_bytes / cladefsd_wal_device_size_bytes`) for 5 minutes. |
+| `CladefsdWalSpaceCritical` | critical | The POSIX WAL device (`[wal].dir`) has less than 10% free space for 2 minutes: `FSYNC_LEVEL_WAL` commits risk `ENOSPC` unless cold uploads catch up or `[wal].max_bytes` / volume size is adjusted. |
 | `CladefsdUnqualifiedBuild` | warning | `cladefsd_build_info` names a `-dirty` or `unknown` build. |
 | `CladefsdBuildsDiffer` | warning | The hosts run more than one build for a day: an upgrade left part way. |
 

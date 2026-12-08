@@ -283,7 +283,14 @@ pub async fn create_fork_head(
         // abandonment CAS itself fails; review 533 #3422).
         let abandoned = change(bucket, child, Start::Found(left), |found| match found {
             Some(h) if !h.deleted() && h.forking().is_some() => Ok(Step::Write(
-                Head { epoch: Head::FINAL, holder: 0, token: u64::MAX, versions: Vec::new(), ..h },
+                Head {
+                    epoch: Head::FINAL,
+                    holder: 0,
+                    token: u64::MAX,
+                    versions: Vec::new(),
+                    wal: None,
+                    ..h
+                },
                 true,
             )),
             Some(h) if h.deleted() => Ok(Step::Stop(true)),
@@ -1744,6 +1751,7 @@ fn ended(mut head: Head, holder: u64) -> Head {
         deks,
         inherited,
         promoting: None,
+        wal: None,
         ..head
     }
 }
@@ -1804,7 +1812,8 @@ fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
         && found.end == 0
         && found.checkpoint.is_none()
         && found.versions.is_empty()
-        && found.fast_wal.is_none();
+        && found.fast_wal.is_none()
+        && found.wal.is_none();
     match expected {
         UnmadeHead::Untaken => untaken,
         UnmadeHead::OwnedBy { holder } => {
@@ -3494,14 +3503,7 @@ mod tests {
                 &*bucket,
                 c93,
                 read93,
-                &head::Taking {
-                    holder: 777,
-                    token: 50,
-                    kind: None,
-                    keys: None,
-                    for_promotion: false,
-                    without_states: false,
-                },
+                &head::Taking { holder: 777, token: 50, ..head::Taking::default() },
             )
             .await
             .unwrap();

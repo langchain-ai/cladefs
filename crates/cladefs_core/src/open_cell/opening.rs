@@ -186,6 +186,8 @@ impl Opening {
                     local_cell::upload::InspectedDurability {
                         uploaded: upload.uploaded,
                         pending_bytes: upload.pending_bytes,
+                        fsync: upload.fsync,
+                        wal: upload.wal,
                     }
                 }),
                 ephemeral: open_cell.is_ephemeral(),

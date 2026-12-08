@@ -31,6 +31,10 @@ tests:
         values: '0 1 1 1 1 1 1 1'
       - series: 'cladefsd_vm_reclaim_errors_total{job="cladefsd", instance="h1"}'
         values: '0 1 2 3 4 5 6 7 8 9 10 11 12 13 14'
+      - series: 'cladefsd_wal_device_size_bytes{job="cladefsd", instance="h1"}'
+        values: '100 100 100 100 100 100 100 100 100 100'
+      - series: 'cladefsd_wal_device_free_bytes{job="cladefsd", instance="h1"}'
+        values: '50 15 15 15 15 15 15 5 5 5'
     alert_rule_test:
       - eval_time: 1m
         alertname: CladefsdDown
@@ -92,3 +96,21 @@ tests:
           - exp_labels: {severity: warning, job: cladefsd, instance: h1}
             exp_annotations:
               summary: "cladefsd on h1: proactive VM memory.reclaim failing for 10 minutes"
+      - eval_time: 5m
+        alertname: CladefsdWalSpaceLow
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CladefsdWalSpaceLow
+        exp_alerts:
+          - exp_labels: {severity: warning, job: cladefsd, instance: h1}
+            exp_annotations:
+              summary: "cladefsd on h1: POSIX WAL device has less than 20% space remaining"
+      - eval_time: 8m
+        alertname: CladefsdWalSpaceCritical
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: CladefsdWalSpaceCritical
+        exp_alerts:
+          - exp_labels: {severity: critical, job: cladefsd, instance: h1}
+            exp_annotations:
+              summary: "cladefsd on h1: POSIX WAL device has less than 10% space remaining: guest fsyncs risk ENOSPC"

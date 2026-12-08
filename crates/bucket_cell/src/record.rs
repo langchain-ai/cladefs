@@ -106,11 +106,11 @@ mod tests {
         let bytes = crate::layout::encode_head(&head);
         assert_eq!(&bytes[..4], &38u32.to_le_bytes());
         assert_eq!(Head::decode(test_cell(3), &bytes), Ok(head.clone()));
-        // A record of 39 alone is no head: refused by its format, read only with its states.
+        // A record of 39+ alone is no head: refused by its format, read only with its states.
         let record = crate::layout::Record::of(&head).encode();
         assert_eq!(
             Head::decode(test_cell(3), &record),
-            Err(Error::Format { cell: test_cell(3), format: 39 })
+            Err(Error::Format { cell: test_cell(3), format: FORMAT.current })
         );
         let mut trailing = bytes.clone();
         trailing.push(0);
@@ -124,7 +124,7 @@ mod tests {
         // Versions before 31 are refused: 31 is where the bucket layout froze (doc-28, board
         // 10038), with every object saying its version and bucket numbers in keys in base 32.
         assert_eq!(FORMAT.oldest, 31);
-        assert_eq!(FORMAT.current, 39);
+        assert_eq!(FORMAT.current, 40);
         for format in [
             1u32, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
             27, 28, 29, 30,

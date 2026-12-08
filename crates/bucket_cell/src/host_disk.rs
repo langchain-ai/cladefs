@@ -758,6 +758,12 @@ fn fs_sample(dir: &host_fs::File) -> io::Result<Sample> {
     Ok(Sample { size: blocks * size, free: available * size, used: (blocks - free) * size })
 }
 
+/// Samples total, free, and used bytes for an open directory descriptor (`fstatvfs` on real OSes,
+/// 1 TiB synthetic free space under `madsim`).
+pub fn sample_dir(dir: &host_fs::File) -> io::Result<Sample> {
+    fs_sample(dir)
+}
+
 /// Has `host`'s governor look at its disks again at once: a write refused, or the part cache past
 /// what the cells leave it.
 pub fn wake_governor_on(host: &crate::Host) {

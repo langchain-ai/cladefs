@@ -534,6 +534,7 @@ fn govern_disks(
     if let Some(cache) = &cache {
         cache.probe_unhealthy();
     }
+    daemon.sample_wal_device();
     crate::cells::drain_pending_version_discards(daemon);
 }
 

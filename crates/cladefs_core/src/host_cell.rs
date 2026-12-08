@@ -1056,7 +1056,14 @@ pub async fn create_unmade_with_kind_on(
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
-                match learn_taken(&bucket, cell, (keeping.token, Some(kind))).await? {
+                let wal_id = keeping.wal.as_ref().map(|w| w.id());
+                match learn_taken(
+                    &bucket,
+                    cell,
+                    (keeping.token, Some(kind), wal_id, keeping.force_drop_wal),
+                )
+                .await?
+                {
                     Some(read) => {
                         // Head preconditions validated by the read before creating any directory on
                         // disk (board 14867) so stale, deleted, shredded, promoting, or wrong-kind
@@ -1078,7 +1085,14 @@ pub async fn create_unmade_with_kind_on(
                 }
             }
             CellOf::Taken(cell) => {
-                match learn_taken(&bucket, cell, (keeping.token, expected_kind)).await? {
+                let wal_id = keeping.wal.as_ref().map(|w| w.id());
+                match learn_taken(
+                    &bucket,
+                    cell,
+                    (keeping.token, expected_kind, wal_id, keeping.force_drop_wal),
+                )
+                .await?
+                {
                     Some(read) => {
                         let Some(head) = read.head()? else {
                             return Err(bucket_cell::Error::NoCell.into());
@@ -1213,12 +1227,14 @@ async fn make_keys_on(
 async fn learn_taken(
     bucket: &RoutedBucket,
     cell: CellId,
-    (token, kind): (u64, Option<cell::Kind>),
+    (token, kind, wal, force_drop_wal): (u64, Option<cell::Kind>, Option<[u8; 16]>, bool),
 ) -> Result<Option<bucket_cell::head::Read>, Failure> {
     // Refused by what its record says before any state of it is read: a stale, deleted, shredded,
-    // promoting or wrong-kind cell's take one GET (board 14867, doc-33).
+    // promoting, foreign-WAL-held, or wrong-kind cell's take one GET (board 14867, doc-33, board
+    // 16717).
     let takeable = |head: &bucket_cell::layout::Head| -> Result<(), bucket_cell::Error> {
-        bucket_cell::head::check_takeable(cell, head, token, kind, false).map(drop)
+        bucket_cell::head::check_takeable_for(cell, head, token, kind, false, wal, force_drop_wal)
+            .map(drop)
     };
     let read = bucket_cell::head::read_unless(bucket, cell, takeable);
     let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;

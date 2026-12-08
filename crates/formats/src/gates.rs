@@ -53,7 +53,8 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// 5: host-shared multi-cell fast WAL (`bucket layout` v38 `ActiveWal::shared`, `fast wal` v2).
 /// 6 (doc-33, board 16319): `bucket layout` v39, the taking record and per-epoch states, commits
 /// acknowledged by a GET of the record.
-pub const CURRENT_STORAGE: u32 = 6;
+/// 7 (board 16717): `bucket layout` v40 (`Fsync::Wal`, `Record::wal` UUIDv7) and `local wal` v1.
+pub const CURRENT_STORAGE: u32 = 7;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

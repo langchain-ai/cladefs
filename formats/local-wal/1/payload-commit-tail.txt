@@ -1,0 +1,27 @@
+CommitTail {
+    frees: [
+        ExtentId {
+            cell: 844424930131975,
+            sequence: 2,
+        },
+    ],
+    root: Some(
+        [
+            114,
+            111,
+            111,
+            116,
+            45,
+            115,
+            116,
+            114,
+            101,
+            97,
+            109,
+        ],
+    ),
+    capacity: Some(
+        2147483648,
+    ),
+    next_sequence: 10,
+}

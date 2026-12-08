@@ -8723,6 +8723,7 @@ pub(super) mod target {
             struct GatedDeleteStore {
                 inner: object_store::memory::InMemory,
                 gate_deletes: Arc<std::sync::atomic::AtomicBool>,
+                delete_released: Arc<std::sync::atomic::AtomicBool>,
                 delete_entered: Arc<tokio::sync::Notify>,
                 delete_release: Arc<tokio::sync::Notify>,
             }
@@ -8767,13 +8768,22 @@ pub(super) mod target {
                 > {
                     use futures::StreamExt as _;
                     let gate_deletes = Arc::clone(&self.gate_deletes);
+                    let delete_released = Arc::clone(&self.delete_released);
                     let delete_entered = Arc::clone(&self.delete_entered);
                     let delete_release = Arc::clone(&self.delete_release);
                     let inner = self.inner.clone();
                     let gated = futures::stream::once(async move {
                         if gate_deletes.swap(false, Ordering::AcqRel) {
                             delete_entered.notify_one();
-                            delete_release.notified().await;
+                            while !delete_released.load(Ordering::Acquire) {
+                                let notified = delete_release.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if delete_released.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                notified.await;
+                            }
                         }
                         inner.delete_stream(locations)
                     })
@@ -8810,11 +8820,13 @@ pub(super) mod target {
             let cell_path = dir.path().join("cell");
             let bucket_url = "memory:///retire-fence-15836";
             let gate_deletes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let delete_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let delete_entered = Arc::new(tokio::sync::Notify::new());
             let delete_release = Arc::new(tokio::sync::Notify::new());
             let store = Arc::new(GatedDeleteStore {
                 inner: object_store::memory::InMemory::new(),
                 gate_deletes: Arc::clone(&gate_deletes),
+                delete_released: Arc::clone(&delete_released),
                 delete_entered: Arc::clone(&delete_entered),
                 delete_release: Arc::clone(&delete_release),
             });
@@ -8903,6 +8915,8 @@ pub(super) mod target {
                 assert_eq!(replacement_err.code(), tonic::Code::Unavailable, "{replacement_err:?}");
 
                 // Release the delayed DELETE and wait for the background retirement to finish.
+                tokio::time::resume();
+                delete_released.store(true, Ordering::Release);
                 delete_release.notify_waiters();
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
                 while daemon.migrations.is_retiring(child) {

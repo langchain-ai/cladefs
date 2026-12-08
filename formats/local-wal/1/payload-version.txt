@@ -1,0 +1,10 @@
+Version {
+    cut: NewVersion {
+        id: 99,
+        keep_last: Some(
+            3,
+        ),
+    },
+    capacity: None,
+    next_sequence: 7,
+}

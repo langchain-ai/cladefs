@@ -577,12 +577,15 @@ mod cli {
             tenant: u64,
             capacity: u64,
             kind: cladefs::cladefsd::control::proto::CellKind,
+            fsync: cladefs::cladefsd::control::proto::FsyncLevel,
         },
         Take {
             capacity: u64,
             cell: cladefs::CellId,
             token: Option<u64>,
             kind: cladefs::cladefsd::control::proto::CellKind,
+            fsync: cladefs::cladefsd::control::proto::FsyncLevel,
+            force_drop_wal: bool,
         },
         Place {
             target: cladefs::CellId,
@@ -966,14 +969,37 @@ mod cli {
                     }
                 }
             };
+            let fsync_level = |name: &str| {
+                use cladefs::cladefsd::control::proto::FsyncLevel;
+                match name {
+                    "ordered" => Ok(FsyncLevel::Ordered),
+                    "wal" => Ok(FsyncLevel::Wal),
+                    other => anyhow::bail!("unknown --fsync {other:?} (expected ordered or wal)"),
+                }
+            };
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
             Ok(match words[..] {
                 ["take", ref rest @ ..] => {
                     let mut kind = cladefs::cladefsd::control::proto::CellKind::Disk;
+                    let mut fsync = cladefs::cladefsd::control::proto::FsyncLevel::Ordered;
+                    let mut force_drop_wal = false;
                     let mut r = rest;
-                    while let ["--kind", k, tail @ ..] = r {
-                        kind = cell_kind(k)?;
-                        r = tail;
+                    loop {
+                        match r {
+                            ["--kind", k, tail @ ..] => {
+                                kind = cell_kind(k)?;
+                                r = tail;
+                            }
+                            ["--fsync", level, tail @ ..] => {
+                                fsync = fsync_level(level)?;
+                                r = tail;
+                            }
+                            ["--force-drop-wal", tail @ ..] => {
+                                force_drop_wal = true;
+                                r = tail;
+                            }
+                            _ => break,
+                        }
                     }
                     match r {
                         [size, cell, tail @ ..] if tail.len() <= 1 => Self::Take {
@@ -981,6 +1007,8 @@ mod cli {
                             cell: parse_cell(cell)?,
                             token: tail.first().map(|rest| token(rest)).transpose()?,
                             kind,
+                            fsync,
+                            force_drop_wal,
                         },
                         _ => return Err(usage()),
                     }
@@ -988,6 +1016,7 @@ mod cli {
                 ["create", ref rest @ ..] => {
                     let mut t = bucket_cell::layout::DEFAULT_TENANT;
                     let mut kind = cladefs::cladefsd::control::proto::CellKind::Disk;
+                    let mut fsync = cladefs::cladefsd::control::proto::FsyncLevel::Ordered;
                     let mut r = rest;
                     loop {
                         match r {
@@ -999,11 +1028,17 @@ mod cli {
                                 kind = cell_kind(k)?;
                                 r = tail;
                             }
+                            ["--fsync", level, tail @ ..] => {
+                                fsync = fsync_level(level)?;
+                                r = tail;
+                            }
                             _ => break,
                         }
                     }
                     match r {
-                        [size] => Self::Create { tenant: t, capacity: capacity(size)?, kind },
+                        [size] => {
+                            Self::Create { tenant: t, capacity: capacity(size)?, kind, fsync }
+                        }
                         _ => return Err(usage()),
                     }
                 }
@@ -1300,23 +1335,26 @@ mod cli {
                 };
             }
             match self {
-                Self::Create { tenant, capacity, kind } => {
+                Self::Create { tenant, capacity, kind, fsync } => {
                     let request = CreateCellRequest {
                         capacity,
                         tenant,
                         kind: kind.into(),
+                        fsync: fsync.into(),
                         ..Default::default()
                     };
                     let made = call!("making a cell", create_cell, request);
                     println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
                 }
-                Self::Take { capacity, cell, token, kind } => {
+                Self::Take { capacity, cell, token, kind, fsync, force_drop_wal } => {
                     let request = CreateCellRequest {
                         capacity,
                         tenant: cell.tenant,
                         cell: cell.id,
                         token,
                         kind: kind.into(),
+                        fsync: fsync.into(),
+                        force_drop_wal,
                         ..Default::default()
                     };
                     call!(format!("taking cell {cell}"), create_cell, request);
@@ -3155,6 +3193,7 @@ mod cli {
                 // cladefs: in base 32, as `decommission-host` takes it (board 8521).
                 "incarnation": (stats.incarnation != 0)
                     .then(|| base32_id::Short(stats.incarnation).to_string()),
+                "wal_id": nonempty(&stats.wal_id),
             },
             "vms": vms.collect::<Vec<_>>(),
         })
@@ -3199,6 +3238,7 @@ mod cli {
             disk_bytes,
             disk_charged_bytes,
             disk_granted_bytes,
+            wal_id,
         } = stat;
         serde_json::json!({
             "tenant": base32_id::Short(*tenant).to_string(),
@@ -3226,6 +3266,7 @@ mod cli {
             "disk_bytes": disk_bytes,
             "disk_charged_bytes": disk_charged_bytes,
             "disk_granted_bytes": disk_granted_bytes,
+            "wal_id": (!wal_id.is_empty()).then_some(wal_id),
         })
     }
 

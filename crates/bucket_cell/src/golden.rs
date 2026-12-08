@@ -32,6 +32,10 @@ use storage_device::ExtentId;
 const CELL: CellId = CellId { tenant: 0x2f, id: (3 << 48) | 7 };
 const PARENT: CellId = CellId { tenant: 0x2f, id: (1 << 48) | 5 };
 const CHILD: CellId = CellId { tenant: 0x3a, id: (2 << 48) | 9 };
+/// Deterministic RFC 9562 UUIDv7 pinned in `formats/bucket-layout/40/`.
+const GOLDEN_WAL_UUID: [u8; 16] = [
+    0x01, 0x95, 0xa3, 0xb2, 0xc4, 0xd5, 0x7a, 0xbc, 0x91, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+];
 
 #[test]
 fn every_frozen_version_is_read() {
@@ -450,6 +454,66 @@ fn head_made() -> Head {
     Head { epoch: 1, opened: Some(1), level: Some(Fsync::FastWal), ..head_root() }
 }
 
+/// Format 40 (board 16717): a cell created at `Fsync::Wal` with an attached POSIX WAL UUIDv7.
+fn head_wal() -> Head {
+    Head {
+        epoch: 1,
+        opened: Some(1),
+        level: Some(Fsync::Wal),
+        wal: Some(GOLDEN_WAL_UUID),
+        ..head_root()
+    }
+}
+
+/// Format 40 (board 16717): a pre-existing cell (`level: None`) with an attached POSIX WAL UUIDv7.
+fn head_wal_attached() -> Head {
+    Head { opened: Some(1), level: None, wal: Some(GOLDEN_WAL_UUID), ..head_root() }
+}
+
+/// Format 40 (board 16717): a cell created at `Fsync::Wal` after cold uploads caught up and
+/// detached its POSIX WAL (`wal: None`).
+fn head_wal_clear() -> Head {
+    Head { epoch: 1, opened: Some(1), level: Some(Fsync::Wal), wal: None, ..head_root() }
+}
+
+/// Checks format 39 records and states convert cleanly to format 40 (`wal: None`), while storage
+/// v6 writes frozen format 39 and refuses `Record::wal` / `Fsync::Wal` until storage v7.
+#[test]
+fn v39_records_convert_and_wal_is_gated_until_storage_v7() {
+    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 39);
+    for (name, bytes) in cases {
+        if name.starts_with("head-") {
+            let decoded = Record::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.format, 39, "{name}");
+            assert_eq!(decoded.wal, None, "{name}");
+        } else if name.starts_with("state-") {
+            let raw: layout::v39::EpochState = layout::decode(&bytes).unwrap();
+            let decoded = EpochState::decode(CELL, raw.epoch, raw.n, &bytes).unwrap();
+            assert_eq!(decoded.format, 39, "{name}");
+        }
+    }
+
+    let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
+    assert!(matches!(
+        wal_rec.encode_for_storage(layout::STORAGE_EPOCH_STATES),
+        Err(crate::Error::FormatGated {
+            family: "storage",
+            needed: layout::STORAGE_WAL,
+            gated: layout::STORAGE_EPOCH_STATES,
+        })
+    ));
+    let plain = Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_root() });
+    let (fmt6, bytes6) = plain.encode_for_storage(layout::STORAGE_EPOCH_STATES).unwrap();
+    assert_eq!(fmt6, layout::FORMAT_STORAGE_V6);
+    assert_eq!(Record::decode(CELL, &bytes6).unwrap().format, 39);
+    let (fmt7, bytes7) = wal_rec.encode_for_storage(layout::STORAGE_WAL).unwrap();
+    assert_eq!(fmt7, 40);
+    let decoded7 = Record::decode(CELL, &bytes7).unwrap();
+    assert_eq!(decoded7.format, 40);
+    assert_eq!(decoded7.level, Some(Fsync::Wal));
+    assert_eq!(decoded7.wal, Some(GOLDEN_WAL_UUID));
+}
+
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.
 fn record(head: Head) -> Vec<u8> {
     Record::of(&Head { paths: Paths::NEW, origin_paths: Some(Paths::NEW), ..head }).encode()
@@ -642,6 +706,9 @@ impl formats::golden::Family for BucketLayout {
             ("head-disk", record(Head { opened: Some(1), ..head_disk() })),
             ("head-legacy", Record::of(&head_legacy()).encode()),
             ("head-made", record(head_made())),
+            ("head-wal", record(head_wal())),
+            ("head-wal-attached", record(head_wal_attached())),
+            ("head-wal-clear", record(head_wal_clear())),
             ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
             ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
@@ -781,7 +848,31 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(38)),
             },
-            39 => Self::read_as(case, bytes, Some(39)),
+            39 => match case {
+                "head-root" | "head-forking" | "head-clone" | "head-promoting" | "head-disk"
+                | "head-legacy" | "head-made" => {
+                    let record: layout::v39::Record =
+                        layout::decode(bytes).map_err(|err| err.to_string())?;
+                    if record.format != 39 {
+                        return Err(format!("expected format 39 record, got {}", record.format));
+                    }
+                    Ok(format!("{record:#?}"))
+                }
+                "state-root"
+                | "state-first"
+                | "state-fast-wal"
+                | "state-shared-fast-wal"
+                | "state-keyed-shared-fast-wal" => {
+                    let state: layout::v39::EpochState =
+                        layout::decode(bytes).map_err(|err| err.to_string())?;
+                    if state.format != 39 {
+                        return Err(format!("expected format 39 state, got {}", state.format));
+                    }
+                    Ok(format!("{state:#?}"))
+                }
+                _ => Self::read_as(case, bytes, Some(39)),
+            },
+            40 => Self::read_as(case, bytes, Some(40)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -798,16 +889,18 @@ impl formats::golden::Family for BucketLayout {
             36 => layout::v36::Head::fingerprint(),
             37 => layout::v37::Head::fingerprint(),
             38 => layout::v38::Head::fingerprint(),
-            39 => Record::fingerprint(),
+            39 => layout::v39::Record::fingerprint(),
+            40 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=39 => Mirror::fingerprint(),
+            34..=40 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
-            39.. => vec![format!("EpochState = {}", EpochState::fingerprint())],
+            39 => vec![format!("EpochState = {}", layout::v39::EpochState::fingerprint())],
+            40.. => vec![format!("EpochState = {}", EpochState::fingerprint())],
             _ => Vec::new(),
         };
         Some(
@@ -848,7 +941,10 @@ impl BucketLayout {
             | "head-promoting"
             | "head-disk"
             | "head-legacy"
-            | "head-made" => match crate::states::format_of(bytes) {
+            | "head-made"
+            | "head-wal"
+            | "head-wal-attached"
+            | "head-wal-clear" => match crate::states::format_of(bytes) {
                 Some(39..) => fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}"))),
                 _ => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
             },

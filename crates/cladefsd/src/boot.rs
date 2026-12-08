@@ -171,6 +171,37 @@ pub(super) async fn boot_embedded(
         log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
     }
 
+    let opened_wal = if let Some(dir) = &config.wal.dir {
+        let mut opts = local_cell::posix_wal::WalOptions::default();
+        if let Some(bytes) = config.wal.segment_bytes {
+            opts.segment_bytes = bytes.bytes();
+        }
+        if let Some(prealloc) = config.wal.preallocate_segments {
+            opts.preallocate_segments = prealloc;
+        }
+        if let Some(max_bytes) = config.wal.max_bytes {
+            opts.max_bytes = Some(max_bytes.bytes());
+        }
+        let wal = local_cell::posix_wal::PosixWal::open(dir, opts)
+            .await
+            .with_context(|| format!("opening POSIX WAL at {}", dir.display()))?;
+        let recovered = wal.recovered_cells().len();
+        log::info!(
+            "cladefsd: opened POSIX WAL {} at {} ({recovered} cell(s) with recovered entries)",
+            bucket_cell::layout::format_wal_uuid(wal.id()),
+            dir.display()
+        );
+        {
+            let daemon = Arc::clone(daemon);
+            let wal = Arc::clone(&wal);
+            let dir = dir.clone();
+            host_fs::blocking_async(move || daemon.set_wal(wal, &dir)).await;
+        }
+        Some(wal)
+    } else {
+        None
+    };
+
     if governed {
         let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
         crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
@@ -293,6 +324,14 @@ pub(super) async fn boot_embedded(
         }
 
         crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
+
+        // Drain any cells recovered from an attached POSIX WAL (`[wal].dir`) in the background
+        // once all fallible startup steps (warm-up, socket bind, FUSE mount) have succeeded, so
+        // reattached PVCs clear `<C>head.wal = None` promptly even if no VM opens those cells on
+        // this host (board 16717).
+        if let Some(wal) = opened_wal {
+            crate::cells::spawn_wal_drainer(daemon, wal);
+        }
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {

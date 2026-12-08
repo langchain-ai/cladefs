@@ -2779,10 +2779,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
             &bucket_cell::head::Taking {
                 holder: bucket.random_u64(),
                 token: bumped,
-                kind: None,
-                keys: None,
-                for_promotion: false,
-                without_states: false,
+                ..bucket_cell::head::Taking::default()
             },
         )
         .await
@@ -6177,8 +6174,8 @@ fn local_forks_failing_as_their_children_open_leave_none() {
     let failing = fail::FailGuard::new("open_cell::assembling", "1*return").unwrap();
     assert!(fork().is_err(), "the fork whose child failed to open answered made");
     drop(failing);
-    assert_eq!(cells(), before, "the failed fork left its child's directory");
     assert_eq!(live(), heads, "the failed fork left its child's head live");
+    assert_eq!(cells(), before, "the failed fork left its child's directory");
     drop(made);
 }
 
@@ -6240,8 +6237,8 @@ fn live_local_forks_failing_as_their_children_open_leave_none() {
         control(crate::cells::fork_live_local(daemon, from_path.clone(), (&disk, 1), None));
     drop(failing);
     assert!(failed.is_err(), "live fork whose child failed to open must return an error");
-    assert_eq!(cells(), before, "failed live fork must leave no child directory");
     assert_eq!(live(), heads, "failed live fork must leave no live child head");
+    assert_eq!(cells(), before, "failed live fork must leave no child directory");
     drop(made);
 
     // Review 897 #5264: forking a closed source cell (opened on demand as sole owner) drops
@@ -12237,6 +12234,9 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         )
         .await
         .unwrap();
+        // `create_placed_on` creates a root cell's bucket head asynchronously (`First::Root`,
+        // board 16305); wait for its making to settle before asserting the bucket head exists.
+        daemon.host.local().makings_settled().await;
         assert!(
             bucket_cell::head::live(&*bucket, id1).await.unwrap().is_some(),
             "cell 1 must have a live bucket head before interrupted drop"
@@ -12262,6 +12262,7 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         )
         .await
         .unwrap();
+        daemon.host.local().makings_settled().await;
         assert!(
             bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
             "cell 2 must have a live bucket head before interrupted drop"

@@ -1,0 +1,12 @@
+FreeSlice {
+    frees: [
+        ExtentId {
+            cell: 844424930131975,
+            sequence: 1,
+        },
+        ExtentId {
+            cell: 844424930131975,
+            sequence: 3,
+        },
+    ],
+}

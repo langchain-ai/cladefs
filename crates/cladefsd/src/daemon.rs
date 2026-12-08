@@ -25,11 +25,9 @@ use crate::{
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::RoutedBucket;
 use std::future::Future;
-#[cfg(not(madsim))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, Weak};
 use tokio::sync::{Semaphore, watch};
 
 /// Worker threads for the daemon's consolidated async runtime (`cladefsd`), replacing the separate
@@ -124,6 +122,12 @@ pub struct Daemon {
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
+    /// Host-shared POSIX write-ahead log (`[wal].dir`, board 16717), if configured.
+    pub(super) wal: OnceLock<Arc<local_cell::posix_wal::PosixWal>>,
+    /// Open directory descriptor for `[wal].dir`, sampled periodically by the disk governor.
+    pub(super) wal_dir: OnceLock<host_fs::File>,
+    /// Most recent cached `fstatvfs` sample of `[wal].dir` (read by `/metrics` without syscalls).
+    pub(super) wal_device_space: Mutex<Option<bucket_cell::host_disk::Sample>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
@@ -272,6 +276,9 @@ impl Daemon {
             default_upload_interval: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
+            wal: OnceLock::new(),
+            wal_dir: OnceLock::new(),
+            wal_device_space: Mutex::new(None),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
             default_tenant: OnceLock::new(),
@@ -339,6 +346,54 @@ impl Daemon {
     /// The per-host context backing this daemon.
     pub fn host(&self) -> &Arc<cladefs_core::Host> {
         &self.host
+    }
+
+    /// The daemon's opened host-shared POSIX WAL (`[wal].dir`, board 16717), if configured.
+    pub fn wal(&self) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+        self.wal.get()
+    }
+
+    /// Persistent RFC 9562 UUIDv7 of this daemon's open POSIX WAL, if configured (board 16717).
+    pub fn wal_id(&self) -> Option<[u8; 16]> {
+        self.wal.get().map(|wal| wal.id())
+    }
+
+    /// Installs the opened POSIX WAL and its directory descriptor for periodic `fstatvfs` sampling
+    /// (board 16717). Must be called on a blocking thread / inside `host_fs::blocking_async`.
+    pub(super) fn set_wal(&self, wal: Arc<local_cell::posix_wal::PosixWal>, dir: &Path) {
+        let _ = self.wal.set(wal);
+        match host_fs::File::open(dir) {
+            Ok(file) => {
+                let _ = self.wal_dir.set(file);
+                self.sample_wal_device();
+            }
+            Err(err) => {
+                log::warn!(
+                    "cladefsd: opening POSIX WAL dir {} for space metrics failed: {err}",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    /// Refreshes the cached `fstatvfs` space sample of `[wal].dir` from the disk governor thread.
+    pub(super) fn sample_wal_device(&self) {
+        let Some(dir) = self.wal_dir.get() else { return };
+        match bucket_cell::host_disk::sample_dir(dir) {
+            Ok(sample) => {
+                *self.wal_device_space.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(sample);
+            }
+            Err(err) => {
+                log::warn!("cladefsd: sampling POSIX WAL device space failed: {err}");
+            }
+        }
+    }
+
+    /// Returns the most recently cached `fstatvfs` sample of `[wal].dir` without invoking a
+    /// syscall during Prometheus scrapes.
+    pub(super) fn wal_device_space(&self) -> Option<bucket_cell::host_disk::Sample> {
+        *self.wal_device_space.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.

@@ -585,6 +585,53 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
     let _ = writeln!(out, "# HELP {name} The daemon's build, by the commit it was built of.");
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name}{{commit=\"{}\"}} 1", label_value(cladefs_core::BUILD_COMMIT));
+    if let Some(wal) = daemon.wal() {
+        let name = "cladefsd_wal_info";
+        let _ = writeln!(
+            out,
+            "# HELP {name} The daemon's open POSIX WAL volume, by its persistent RFC 9562 UUIDv7."
+        );
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        let _ = writeln!(
+            out,
+            "{name}{{wal_id=\"{}\"}} 1",
+            bucket_cell::layout::format_wal_uuid(wal.id())
+        );
+        let used = "cladefsd_wal_used_bytes";
+        family(
+            &mut out,
+            used,
+            "gauge",
+            "Pre-extended bytes allocated across live (closed + active) POSIX WAL segments.",
+        );
+        let _ = writeln!(out, "{used} {}", wal.allocated_bytes());
+        let max = "cladefsd_wal_max_bytes";
+        family(
+            &mut out,
+            max,
+            "gauge",
+            "Configured [wal].max_bytes soft budget for the POSIX WAL (0 if uncapped).",
+        );
+        let _ = writeln!(out, "{max} {}", wal.max_bytes().unwrap_or(0));
+        if let Some(sample) = daemon.wal_device_space() {
+            let size = "cladefsd_wal_device_size_bytes";
+            family(
+                &mut out,
+                size,
+                "gauge",
+                "Total filesystem size of the POSIX WAL device ([wal].dir).",
+            );
+            let _ = writeln!(out, "{size} {}", sample.size);
+            let free = "cladefsd_wal_device_free_bytes";
+            family(
+                &mut out,
+                free,
+                "gauge",
+                "Remaining free space available on the POSIX WAL device ([wal].dir).",
+            );
+            let _ = writeln!(out, "{free} {}", sample.free);
+        }
+    }
     let name = "cladefsd_vm_build_info";
     let _ = writeln!(
         out,

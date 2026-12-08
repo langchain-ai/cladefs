@@ -832,6 +832,11 @@ message CreateCellRequest {
   // `upload_interval_ms` unset and `fsync == FSYNC_LEVEL_ORDERED`
   // (INVALID_ARGUMENT otherwise).
   bool ephemeral = 14;
+  // When taking an existing cell (`cell != 0`) whose bucket head still names another host's POSIX
+  // WAL (`Record::wal`), explicitly clear that WAL ownership and take over from the latest
+  // cold-uploaded bucket state, discarding any commits that existed only in that unreachable WAL
+  // (board 16717). Refused (`INVALID_ARGUMENT`) when `cell == 0` or `ephemeral == true`.
+  bool force_drop_wal = 15;
 }
 
 // What a guest's fsync, fdatasync, msync and O_SYNC wait for in a cell (doc-12).
@@ -845,6 +850,11 @@ enum FsyncLevel {
   // 3 (`FSYNC_LEVEL_FAST_WAL`): retired with Fast WAL (hotbed question 711).
   reserved 2, 3;
   reserved "FSYNC_LEVEL_REPLICATED", "FSYNC_LEVEL_FAST_WAL";
+  // Synced to the daemon's POSIX WAL (`[wal].dir`) with the WAL's persistent UUIDv7 CAS-recorded
+  // in `<C>head.wal` before acknowledging fsync (storage ratchet v7, board 16717). Survives host
+  // crashes and (when mounted on an attached zonal or replicated block volume) host loss until
+  // background cold uploads catch up.
+  FSYNC_LEVEL_WAL = 4;
 }
 
 // What a cell holds, which says what opens it (the type's name is renamed with the rest,
@@ -1280,6 +1290,10 @@ message StatCellResponse {
   // The grant ceiling its guest currently holds (doc-4's `F_GRANT` / `RESERVE`, board 14982),
   // in bytes of cell usage (`INFO`'s `used`), or 0 if the cell holds no grant.
   uint64 disk_granted_bytes = 36;
+  // Hyphenated RFC 9562 UUIDv7 of the POSIX WAL currently recorded in this cell's bucket head as
+  // holding unuploaded commits (`Record::wal`, board 16717), or empty if no WAL owns unuploaded
+  // commits.
+  string wal_id = 37;
 }
 
 // Asks for the cells the daemon serves.
@@ -1389,6 +1403,9 @@ message GetStatsResponse {
   // The incarnation of its ephemeral cells' directory (CLADEFSD_EPHEMERAL), which their
   // references name and DecommissionHost takes (board 8521): 0 if it keeps none.
   uint64 incarnation = 6;
+  // Hyphenated RFC 9562 UUIDv7 of this daemon's open POSIX WAL (`[wal].dir`, board 16717), or
+  // empty if `[wal].dir` is not configured.
+  string wal_id = 7;
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.

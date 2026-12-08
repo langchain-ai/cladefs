@@ -330,6 +330,22 @@ pub struct Taking {
     /// claim of a record of 39 is refused it, [`Error::Format`], on every attempt, its CAS retries
     /// included, before anything is written (board 16378, review 706).
     pub without_states: bool,
+    /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 of this host's POSIX WAL volume, if any.
+    /// When the cell's head names `wal = Some(W)`, only a taker presenting `wal == Some(W)` (or
+    /// setting [`Self::force_drop_wal`]) may take it over.
+    pub wal: Option<[u8; 16]>,
+    /// cladefs (format 40, board 16717): operator disaster-recovery override allowing takeover of
+    /// a cell whose head names an unavailable POSIX WAL UUIDv7, clearing `Record::wal` to `None`
+    /// and discarding any un-uploaded commits that only lived on that WAL.
+    pub force_drop_wal: bool,
+    /// cladefs (format 40, board 16717, review 932 #5402): when `Some(W)`, require that the head
+    /// used on EVERY takeover CAS attempt still carries `head.wal == Some(W)`; if another host
+    /// force-dropped or cleared `head.wal`, fail with [`Error::Fenced`] instead of taking over and
+    /// fencing a live replacement writer.
+    pub require_wal: Option<[u8; 16]>,
+    /// cladefs (format 40, board 16717): optional explicit fsync durability level to record in
+    /// `Head::level` on takeover (`None` preserves the existing head's `level`).
+    pub level: Option<layout::Fsync>,
 }
 
 impl std::fmt::Debug for Taking {
@@ -341,6 +357,10 @@ impl std::fmt::Debug for Taking {
             .field("keys", &self.keys)
             .field("for_promotion", &self.for_promotion)
             .field("without_states", &self.without_states)
+            .field("wal", &self.wal.map(layout::format_wal_uuid))
+            .field("force_drop_wal", &self.force_drop_wal)
+            .field("require_wal", &self.require_wal.map(layout::format_wal_uuid))
+            .field("level", &self.level)
             .finish()
     }
 }
@@ -373,6 +393,20 @@ pub fn check_takeable(
     token: u64,
     kind: Option<Kind>,
     for_promotion: bool,
+) -> Result<Option<Kind>, Error> {
+    check_takeable_for(cell, head, token, kind, for_promotion, None, false)
+}
+
+/// [`check_takeable`], checking POSIX WAL ownership (`head.wal`, board 16717) against the taking
+/// host's `wal` UUIDv7 and `force_drop_wal` override.
+pub fn check_takeable_for(
+    cell: CellId,
+    head: &Head,
+    token: u64,
+    kind: Option<Kind>,
+    for_promotion: bool,
+    wal: Option<[u8; 16]>,
+    force_drop_wal: bool,
 ) -> Result<Option<Kind>, Error> {
     head.writable()?;
     if head.deleted() {
@@ -407,6 +441,16 @@ pub fn check_takeable(
              in a fast WAL bucket alone"
         )));
     }
+    // cladefs (format 40, board 16717): a cell whose head names a POSIX WAL UUIDv7 may hold
+    // acknowledged commits not yet uploaded to object storage; refuse takeover from any host not
+    // holding that WAL unless explicitly forced to drop it.
+    if crate::rules().wal_refuse_foreign
+        && let Some(held_wal) = head.wal
+        && wal != Some(held_wal)
+        && !force_drop_wal
+    {
+        return Err(Error::WalHeld { cell, wal: held_wal });
+    }
     match (head.kind, kind) {
         (Some(had), Some(kind)) if had != kind => Err(Error::OtherKind(had.name())),
         (had, given) => Ok(had.or(given)),
@@ -420,7 +464,8 @@ pub fn check_takeable(
 /// its maker makes ([`crate::lifecycle::create`]) and a taking never ([`Error::NoCell`]): one being
 /// made, or removed, too; for a deleted cell's ([`Error::Deleted`]), a shredded one's, a fork's not
 /// made ([`Error::NoCell`]), one a later placement took, whose token is higher ([`Error::Stale`]),
-/// and one whose keys changed from those [`Taking::keys`] were made for ([`Error::Raced`]).
+/// one held by another host's POSIX WAL ([`Error::WalHeld`]), and one whose keys changed from those
+/// [`Taking::keys`] were made for ([`Error::Raced`]).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn take(
     bucket: &impl Bucket,
@@ -432,25 +477,76 @@ pub async fn take(
     let mut found = found;
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
-        let kind = check_takeable(cell, &head, token, taking.kind, taking.for_promotion)?;
+        let kind = check_takeable_for(
+            cell,
+            &head,
+            token,
+            taking.kind,
+            taking.for_promotion,
+            taking.wal,
+            taking.force_drop_wal,
+        )?;
+        // Recovery-only drainer takeovers must verify the expected WAL UUID on EVERY CAS attempt
+        // (including retries after a conflict) so a stale drainer can never fence a replacement
+        // writer that already force-dropped or cleared `head.wal` (review 932 #5402).
+        if let Some(required_wal) = taking.require_wal
+            && head.wal != Some(required_wal)
+        {
+            return Err(Error::Fenced);
+        }
         let epoch = head
             .epoch
             .checked_add(1)
             .filter(|&next_epoch| next_epoch < Head::FINAL)
             .ok_or_else(|| Error::Corrupt(format!("{cell}: head epoch exhausted")))?;
-        let mut next = Head { epoch, holder, token, kind, ..head.clone() };
-        // cladefs: a claim of a record of 39 (doc-33), the bucket ratcheted to it or the cell's
+        let next_wal = if taking.force_drop_wal {
+            if let Some(dropped) = head.wal {
+                log::warn!(
+                    "cladefs: force-dropping POSIX WAL {} from cell {cell} on takeover \
+                     (epoch {} -> {epoch})",
+                    layout::format_wal_uuid(dropped),
+                    head.epoch
+                );
+            }
+            None
+        } else if !crate::rules().wal_refuse_foreign && head.wal.is_some() && taking.wal != head.wal
+        {
+            None
+        } else if !crate::rules().wal_preserve_on_take {
+            None
+        } else {
+            // Preserve `head.wal` across takes on the host holding that WAL until recovery
+            // uploads all WAL commits to object storage and detaches it via `Writer::set_wal(None)`.
+            head.wal
+        };
+        let level = taking.level.or(head.level);
+        if level == Some(layout::Fsync::Wal) && taking.wal.is_none() {
+            return Err(Error::WalUnavailable { cell });
+        }
+        let mut next = Head { epoch, holder, token, kind, wal: next_wal, level, ..head.clone() };
+        // cladefs: a claim of a record of 39+ (doc-33), the bucket ratcheted to it or the cell's
         // head one already.
         let storage = bucket.storage_for(cell).await?;
+        if level == Some(layout::Fsync::Wal) && storage < layout::STORAGE_WAL {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_WAL,
+                gated: storage,
+            });
+        }
         let claim = storage >= layout::STORAGE_EPOCH_STATES || head.of_states();
         if claim && taking.without_states {
-            return Err(Error::Format { cell, format: layout::FORMAT.current });
+            return Err(Error::Format { cell, format: layout::format_for_storage(storage) });
         }
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
         if claim {
-            next.format = layout::FORMAT.current;
+            next.format = layout::format_for_storage(storage.max(if head.format >= 40 {
+                layout::STORAGE_WAL
+            } else {
+                layout::STORAGE_EPOCH_STATES
+            }));
             // What a 38 head named, kept whole in the record until a state of 39 lands; its
             // epochs before the claim's keep their flat keys, the claim's on are under their own
             // paths (doc-33, Keys).
@@ -587,8 +683,16 @@ async fn write(
                     "{cell}: a record of 39 naming no paths of its epochs (doc-33, Keys)"
                 ))));
             }
-            next.format = layout::FORMAT.current;
-            Record::of(&next).encode()
+            let record_storage = if found_head.is_some_and(|found| found.format >= 40) {
+                storage.max(layout::STORAGE_WAL)
+            } else {
+                storage.max(layout::STORAGE_EPOCH_STATES)
+            };
+            let (format, bytes) = Record::of(&next)
+                .encode_for_storage(record_storage)
+                .map_err(Unwritten::FormatGated)?;
+            next.format = format;
+            bytes
         }
         false => {
             let (format, bytes) =
@@ -654,7 +758,12 @@ pub(crate) async fn birth(
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
     let mut head = as_made(Head { swaps: 0, ..head }, storage);
     let bytes = match as_record(&head, None, storage) {
-        true => born_record(&head),
+        true => {
+            let (format, bytes) =
+                born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
+            head.format = format;
+            bytes
+        }
         false => {
             let (format, bytes) =
                 head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
@@ -674,22 +783,24 @@ pub(crate) async fn birth(
 }
 
 /// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
-/// (doc-33, Keys): a record of 39, every epoch's objects under its own path ([`layout::Paths::NEW`]);
-/// a head of 38 or older, as it is. Its maker's writer holds what its create writes, whether the
-/// create is this host's [`birth`] or a making's behind it (board 16305): keyed otherwise, its
-/// objects are where no reader of its record looks.
+/// (doc-33, Keys): a record of 39+, every epoch's objects under its own path
+/// ([`layout::Paths::NEW`]); a head of 38 or older, as it is. Its maker's writer holds what its
+/// create writes, whether the create is this host's [`birth`] or a making's behind it (board
+/// 16305): keyed otherwise, its objects are where no reader of its record looks.
 pub fn as_made(head: Head, storage: u32) -> Head {
     match as_record(&head, None, storage) {
-        true => Head { format: layout::FORMAT.current, paths: layout::Paths::NEW, ..head },
+        true => {
+            Head { format: layout::format_for_storage(storage), paths: layout::Paths::NEW, ..head }
+        }
         false => head,
     }
 }
 
-/// cladefs: the bytes of the record a cell's making creates of `head` at layout 39 ([`birth`]): what
-/// its zonal made record holds too, unchanged (doc-33, [`layout::made`]); every epoch's objects
-/// under its own path (doc-33, Keys).
-pub fn born_record(head: &Head) -> Vec<u8> {
-    Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() }).encode()
+/// cladefs: the format and bytes of the record a cell's making creates of `head` at `storage`
+/// ([`birth`]); every epoch's objects under its own path (doc-33, Keys).
+pub fn born_record_for_storage(head: &Head, storage: u32) -> Result<(u32, Vec<u8>), Error> {
+    Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() })
+        .encode_for_storage(storage)
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes
@@ -964,5 +1075,176 @@ mod tests {
                 "head::write wrapped swaps from u64::MAX to 0 instead of refusing or saturating"
             );
         }
+    }
+
+    /// Board 16717: POSIX WAL UUIDv7 ownership on `head::take` — foreign hosts without the WAL
+    /// receive `Error::WalHeld { cell, wal }`, the host holding the matching WAL takes over and
+    /// preserves `head.wal` until drained, `force_drop_wal` overrides and clears `head.wal`, and
+    /// deletion/shredding clear `head.wal`.
+    #[test]
+    fn wal_held_refuses_foreign_take_preserves_on_same_wal_and_clears_on_force_drop() {
+        let wal_a = layout::new_wal_uuid_v7();
+        let wal_b = layout::new_wal_uuid_v7();
+        assert_ne!(wal_a, wal_b);
+
+        let bucket = SimBucket::new();
+        bucket.served(crate::lifecycle::create(&*bucket, CELL, 7)).0.unwrap();
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let held = bucket.served(take(&*bucket, CELL, found, &taking(1))).0.unwrap();
+        assert_eq!(held.head.wal, None);
+        assert_eq!(held.head.format, 40);
+
+        // Attach WAL A via conditional swap.
+        let with_wal = Head { wal: Some(wal_a), ..held.head.clone() };
+        let held = bucket.served(swap(&*bucket, CELL, &held, with_wal)).0.unwrap();
+        assert_eq!(held.head.wal, Some(wal_a));
+
+        // Foreign host with no WAL is refused with `WalHeld { cell, wal: wal_a }`.
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let err = bucket.served(take(&*bucket, CELL, found.clone(), &taking(2))).0.unwrap_err();
+        assert_eq!(err, Error::WalHeld { cell: CELL, wal: wal_a });
+        assert!(err.to_string().contains(&layout::format_wal_uuid(wal_a)));
+
+        // Foreign host with a different WAL B is also refused.
+        let take_b = Taking { holder: 2, wal: Some(wal_b), ..Taking::default() };
+        let err = bucket.served(take(&*bucket, CELL, found.clone(), &take_b)).0.unwrap_err();
+        assert_eq!(err, Error::WalHeld { cell: CELL, wal: wal_a });
+
+        // Host holding WAL A succeeds and preserves `wal = Some(wal_a)` across the take.
+        let take_a = Taking { holder: 3, wal: Some(wal_a), ..Taking::default() };
+        let held = bucket.served(take(&*bucket, CELL, found, &take_a)).0.unwrap();
+        assert_eq!(held.head.epoch, 2);
+        assert_eq!(held.head.wal, Some(wal_a));
+
+        // Foreign host with `force_drop_wal: true` succeeds and clears `wal` to `None`.
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let forced = Taking { holder: 4, force_drop_wal: true, ..Taking::default() };
+        let held = bucket.served(take(&*bucket, CELL, found, &forced)).0.unwrap();
+        assert_eq!(held.head.epoch, 3);
+        assert_eq!(held.head.wal, None);
+
+        // Re-attach WAL A, then delete the cell: deleted record must clear `wal = None` and decode.
+        let with_wal = Head { wal: Some(wal_a), ..held.head.clone() };
+        let _ = bucket.served(swap(&*bucket, CELL, &held, with_wal)).0.unwrap();
+        bucket.served(crate::lifecycle::delete(&*bucket, CELL, 5, 0)).0.unwrap();
+        let deleted = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
+        assert!(deleted.deleted());
+        assert_eq!(deleted.wal, None);
+    }
+
+    /// Board 16717: storage v6 buckets write frozen format 39 records (readable by v39 decoders)
+    /// and refuse `Record::wal` with `Error::FormatGated` until ratcheted to storage v7.
+    #[test]
+    fn storage_v6_writes_v39_records_and_gates_wal_until_storage_v7() {
+        let wal_a = layout::new_wal_uuid_v7();
+        let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+        let bucket = SimBucket::new().with_ratchet(ratchet.clone());
+        bucket.served(crate::lifecycle::create(&*bucket, CELL, 7)).0.unwrap();
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let held = bucket.served(take(&*bucket, CELL, found, &taking(1))).0.unwrap();
+        assert_eq!(held.head.format, layout::FORMAT_STORAGE_V6);
+        // Raw bucket object decodes strictly as frozen `v39::Record`.
+        let raw = bucket.served(bucket::get(&*bucket, &layout::head(CELL))).0.unwrap().unwrap();
+        let v39_rec: layout::v39::Record = layout::decode(&raw.bytes).unwrap();
+        assert_eq!(v39_rec.format, 39);
+
+        // Attempting to attach a WAL before ratcheting to storage v7 fails with `FormatGated`.
+        let with_wal = Head { wal: Some(wal_a), ..held.head.clone() };
+        assert!(matches!(
+            bucket.served(swap(&*bucket, CELL, &held, with_wal.clone())).0,
+            Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_WAL,
+                gated: layout::STORAGE_EPOCH_STATES,
+            })
+        ));
+
+        // After ratcheting to storage v7, attaching the WAL upgrades the record to format 40.
+        ratchet.advance(formats::Gates::current()).unwrap();
+        let held = bucket.served(swap(&*bucket, CELL, &held, with_wal)).0.unwrap();
+        assert_eq!(held.head.format, 40);
+        assert_eq!(held.head.wal, Some(wal_a));
+    }
+
+    /// Review 899 #5291 & #5292: taking a converted legacy (layout 38) cell with `Fsync::Wal`
+    /// after ratcheting to storage v7 writes a decodable layout-40 record (`legacy.is_some()` +
+    /// `level == Some(Fsync::Wal)`), while taking a WAL-level cell without `taking.wal` fails with
+    /// `Error::WalUnavailable` BEFORE CAS (never fencing or clearing `head.wal`).
+    #[test]
+    fn wal_take_on_legacy_cell_decodes_and_non_wal_host_fails_before_cas() {
+        let wal_a = layout::new_wal_uuid_v7();
+        let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES - 1);
+        let bucket = SimBucket::new().with_ratchet(ratchet.clone());
+        bucket.served(crate::lifecycle::create(&*bucket, CELL, 7)).0.unwrap();
+
+        // Take once at layout 38 (epoch 1 -> opened = 1, no states), then ratchet to storage v7.
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let held = bucket.served(take(&*bucket, CELL, found, &taking(1))).0.unwrap();
+        assert!(!held.head.of_states());
+        ratchet.advance(formats::Gates::current()).unwrap();
+
+        // Take with `Fsync::Wal` + `wal_a`: converts layout 38 -> layout 40 with `legacy: Some(_)`
+        // AND `level: Some(Fsync::Wal)`; must round-trip cleanly through `head::get` / `decode`!
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let wal_take = Taking {
+            holder: 2,
+            wal: Some(wal_a),
+            level: Some(layout::Fsync::Wal),
+            ..Taking::default()
+        };
+        let held = bucket.served(take(&*bucket, CELL, found, &wal_take)).0.unwrap();
+        assert_eq!(held.head.format, 40);
+        assert_eq!(held.head.level, Some(layout::Fsync::Wal));
+        assert!(held.head.legacy.is_some());
+        let reread = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
+        assert_eq!(reread.level, Some(layout::Fsync::Wal));
+        assert!(reread.legacy.is_some());
+
+        // Attach WAL A, then have a non-WAL host attempt `take` (both normal and `force_drop_wal`):
+        // must fail `Error::WalUnavailable` BEFORE CAS without mutating epoch or clearing `wal`!
+        let with_wal = Head { wal: Some(wal_a), ..held.head.clone() };
+        let held = bucket.served(swap(&*bucket, CELL, &held, with_wal)).0.unwrap();
+        let epoch_before = held.head.epoch;
+
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let non_wal_forced = Taking { holder: 3, force_drop_wal: true, ..Taking::default() };
+        let err = bucket.served(take(&*bucket, CELL, found, &non_wal_forced)).0.unwrap_err();
+        assert_eq!(err, Error::WalUnavailable { cell: CELL });
+
+        let after = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
+        assert_eq!(after.epoch, epoch_before, "failed take must not fence prior writer");
+        assert_eq!(after.wal, Some(wal_a), "failed take must not clear Record::wal");
+
+        // Review 932 #5402: a recovery-only drainer (`require_wal: Some(wal_a)`) holding a stale
+        // pre-force-drop `Read` MUST fail with `Error::Fenced` on CAS retry if a replacement host
+        // already force-dropped `wal_a` (even at the same placement token) rather than fencing
+        // the live replacement writer.
+        let stale_drainer_read = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let replacement_read = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let replacement_take = Taking {
+            holder: 4,
+            token: after.token,
+            wal: Some(layout::new_wal_uuid_v7()),
+            force_drop_wal: true,
+            ..Taking::default()
+        };
+        let replacement_held =
+            bucket.served(take(&*bucket, CELL, replacement_read, &replacement_take)).0.unwrap();
+        assert_eq!(replacement_held.head.wal, None);
+        let replacement_epoch = replacement_held.head.epoch;
+
+        let drainer_take = Taking {
+            holder: 5,
+            token: after.token,
+            wal: Some(wal_a),
+            require_wal: Some(wal_a),
+            ..Taking::default()
+        };
+        let err =
+            bucket.served(take(&*bucket, CELL, stale_drainer_read, &drainer_take)).0.unwrap_err();
+        assert_eq!(err, Error::Fenced, "stale drainer must not fence replacement writer");
+        let final_head = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
+        assert_eq!(final_head.epoch, replacement_epoch, "replacement writer must remain unfenced");
+        assert_eq!(final_head.holder, 4);
     }
 }

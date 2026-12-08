@@ -115,6 +115,22 @@ groups:
           severity: critical
         annotations:
           summary: "disk {{ $labels.device }} on {{ $labels.instance }}: free space under its headroom"
+      # POSIX WAL device ([wal].dir) running low on remaining space: cold uploads are lagging or
+      # the WAL volume is undersized for the host's concurrent FSYNC_LEVEL_WAL workload.
+      - alert: CladefsdWalSpaceLow
+        expr: cladefsd_wal_device_size_bytes{job="cladefsd"} > 0 and (cladefsd_wal_device_free_bytes{job="cladefsd"} / cladefsd_wal_device_size_bytes{job="cladefsd"}) < 0.20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "cladefsd on {{ $labels.instance }}: POSIX WAL device has less than 20% space remaining"
+      - alert: CladefsdWalSpaceCritical
+        expr: cladefsd_wal_device_size_bytes{job="cladefsd"} > 0 and (cladefsd_wal_device_free_bytes{job="cladefsd"} / cladefsd_wal_device_size_bytes{job="cladefsd"}) < 0.10
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "cladefsd on {{ $labels.instance }}: POSIX WAL device has less than 10% space remaining: guest fsyncs risk ENOSPC"
       # A build no commit names (a dirty tree's, or of no checkout): not what was qualified.
       - alert: CladefsdUnqualifiedBuild
         expr: cladefsd_build_info{job="cladefsd", commit=~".*-dirty|unknown"} == 1

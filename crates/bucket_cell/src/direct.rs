@@ -288,13 +288,27 @@ pub fn write_at(file: &File, tail: &mut Tail, bytes: &[u8], offset: u64) -> io::
     if bytes.is_empty() {
         return Ok(());
     }
-    if aligned(bytes, offset) {
+    if offset.is_multiple_of(DIRECT_BLOCK) && (bytes.len() as u64).is_multiple_of(DIRECT_BLOCK) {
+        // Whole blocks at a block-aligned offset never need edge-block read-modify-write or
+        // `set_len`. Skipping `file.metadata()` here both avoids an unnecessary `fstat` and keeps
+        // the `host_fs` operation sequence independent of whether `bytes.as_ptr()` happens to be
+        // `DIRECT_BLOCK`-aligned (required for MadSim determinism under `host_fs::faults::Latency`).
         tail.held = None;
-        debug_assert!(
-            aligned(bytes, offset),
-            "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
-        );
-        file.write_all_at(bytes, offset)?;
+        if (bytes.as_ptr() as usize).is_multiple_of(DIRECT_BLOCK as usize) {
+            debug_assert!(
+                aligned(bytes, offset),
+                "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+            );
+            file.write_all_at(bytes, offset)?;
+        } else {
+            let mut buf = Buffer::new(bytes.len());
+            buf.bytes_mut().copy_from_slice(bytes);
+            debug_assert!(
+                aligned(buf.bytes(), offset),
+                "O_DIRECT write_all_at requires DIRECT_BLOCK alignment"
+            );
+            file.write_all_at(buf.bytes(), offset)?;
+        }
         return Ok(());
     }
     let range = offset..offset + bytes.len() as u64;

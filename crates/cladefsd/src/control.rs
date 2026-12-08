@@ -17,6 +17,7 @@ use crate::grants::Grants;
 use crate::grpc::Served;
 use crate::memory;
 use crate::storage;
+use bucket_cell::Bucket as _;
 use bucket_cell::cell::Kind;
 use cladefs_core::Errno;
 use proto::cladefsd_client::CladefsdClient;
@@ -547,7 +548,7 @@ fn most_answer() -> usize {
 /// cladefs: `stats`, as the API has it (TASK-111.4), the guests' histograms left out if
 /// `leave_out_histograms`, and their stats if `leave_out_guests` (board 8581).
 fn stats_response(
-    host: &cladefs_core::Host,
+    daemon: &Daemon,
     stats: crate::stats::HostStats,
     (leave_out_histograms, leave_out_guests): (bool, bool),
 ) -> GetStatsResponse {
@@ -582,8 +583,9 @@ fn stats_response(
         vms: vms.collect(),
         // cladefs: its ephemeral cells' directory's incarnation (board 8521); none opened
         // (ENOTSUP), it keeps no ephemeral cells, which 0 says.
-        incarnation: cladefs_core::ephemeral_host::host_on(host)
+        incarnation: cladefs_core::ephemeral_host::host_on(&daemon.host)
             .map_or(0, |host| host.incarnation()),
+        wal_id: daemon.wal_id().map(bucket_cell::layout::format_wal_uuid).unwrap_or_default(),
     }
 }
 
@@ -873,19 +875,67 @@ pub(crate) fn saying(errno: Errno, message: String) -> Status {
     status
 }
 
-/// cladefs: checks the requested `fsync` level (doc-12).
-fn check_fsync_level(fsync: i32) -> Result<(), Status> {
+/// cladefs: checks the requested `fsync` level (doc-12, board 16717), resolving the storage format
+/// gate against the target routed member bucket when taking an existing cell (`target = Some(id)`,
+/// review 916 #5358).
+async fn check_fsync_level(
+    daemon: &Daemon,
+    fsync: i32,
+    target: Option<bucket_cell::layout::CellId>,
+) -> Result<bucket_cell::layout::Fsync, Status> {
     #[allow(deprecated)]
     match FsyncLevel::try_from(fsync) {
-        Ok(FsyncLevel::Ordered) => Ok(()),
+        Ok(FsyncLevel::Ordered) => Ok(bucket_cell::layout::Fsync::Ordered),
         Ok(FsyncLevel::Local) => {
             log::warn!(
                 "cladefsd: FSYNC_LEVEL_LOCAL is deprecated and removed; using FSYNC_LEVEL_ORDERED"
             );
-            Ok(())
+            Ok(bucket_cell::layout::Fsync::Ordered)
+        }
+        Ok(FsyncLevel::Wal) => {
+            if daemon.wal().is_none() {
+                return Err(saying(
+                    Errno::ENOTSUP,
+                    "FSYNC_LEVEL_WAL requires [wal].dir to be configured on this daemon".to_owned(),
+                ));
+            }
+            check_wal_storage_gate(daemon, target, "FSYNC_LEVEL_WAL").await?;
+            Ok(bucket_cell::layout::Fsync::Wal)
         }
         Err(_) => Err(status(Errno::EINVAL)),
     }
+}
+
+/// Fails fast with `FAILED_PRECONDITION` (`ENOTSUP`) when the target bucket's storage format gate
+/// is below `STORAGE_WAL` (7), pointing the operator at `cladefsctl ratchet <URL>` (board 16717,
+/// review 916 #5358).
+async fn check_wal_storage_gate(
+    daemon: &Daemon,
+    target: Option<bucket_cell::layout::CellId>,
+    what: &str,
+) -> Result<(), Status> {
+    let gated = match (target, daemon.bucket.get()) {
+        (Some(cell), Some(bucket)) => match bucket.storage_for_once(cell).await {
+            Ok(storage) => storage,
+            // Defer transient bucket errors to `Shared::start`, which retries and enforces
+            // `bucket.storage_for(cell)` before any `head::take` CAS.
+            Err(_) => return Ok(()),
+        },
+        _ => daemon.host.bucket_host().ratchet().storage(),
+    };
+    let needed = bucket_cell::layout::STORAGE_WAL;
+    if gated < needed {
+        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
+            .filter(|u| !u.contains('@') && !u.contains('?'))
+            .unwrap_or_else(|| "URL".to_owned());
+        let message = format!(
+            "bucket storage format gate is {gated}, POSIX WAL (FSYNC_LEVEL_WAL) requires storage \
+             version {needed}; run `cladefsctl ratchet {url}` to raise it"
+        );
+        log::warn!("cladefsd: {what}: {message}");
+        return Err(saying(Errno::ENOTSUP, message));
+    }
+    Ok(())
 }
 
 /// The reply to a call that did, or failed with an errno.
@@ -905,6 +955,8 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         uploaded,
         pending_upload_bytes,
         oldest_pending_ms,
+        fsync_level,
+        wal,
     ) = match state.upload {
         Some(upload) => (
             upload.taking.map_or(0, |taking| taking.token),
@@ -913,12 +965,21 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
             upload.uploaded,
             upload.pending_bytes,
             upload.oldest_pending.map_or(0, waited),
+            upload.fsync,
+            upload.wal,
         ),
         None => match state.durable {
-            Some(durable) => (0, 0, 0, durable.uploaded, durable.pending_bytes, 0),
-            None => (0, 0, 0, 0, 0, 0),
+            Some(durable) => {
+                (0, 0, 0, durable.uploaded, durable.pending_bytes, 0, durable.fsync, durable.wal)
+            }
+            None => (0, 0, 0, 0, 0, 0, bucket_cell::layout::Fsync::Ordered, None),
         },
     };
+    let fsync = match fsync_level {
+        bucket_cell::layout::Fsync::Wal => FsyncLevel::Wal as i32,
+        _ => FsyncLevel::Ordered as i32,
+    };
+    let wal_id = wal.map(bucket_cell::layout::format_wal_uuid).unwrap_or_default();
     StatCellResponse {
         tenant: state.cell.tenant,
         cell: state.cell.id,
@@ -939,12 +1000,13 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         uploaded,
         pending_upload_bytes,
         oldest_pending_ms,
-        fsync: FsyncLevel::Ordered as i32,
+        fsync,
         ephemeral: state.ephemeral,
         placement_token: state.placement.unwrap_or(0),
         disk_bytes: state.disk.bytes,
         disk_charged_bytes: state.disk.charged,
         disk_granted_bytes: state.disk.granted,
+        wal_id,
     }
 }
 
@@ -1541,19 +1603,25 @@ impl Cladefsd for Control {
             fsync,
             upload_interval_ms,
             ephemeral,
+            force_drop_wal,
         } = request.into_inner();
         if ephemeral
             && (cell != 0
                 || token.is_some()
                 || fsync != FsyncLevel::Ordered as i32
-                || upload_interval_ms.is_some())
+                || upload_interval_ms.is_some()
+                || force_drop_wal)
         {
+            return Err(status(Errno::EINVAL));
+        }
+        if force_drop_wal && cell == 0 {
             return Err(status(Errno::EINVAL));
         }
         let upload_interval =
             cells::parse_upload_interval_ms(upload_interval_ms).map_err(status)?;
         room_for_a_cell(&self.daemon)?;
-        check_fsync_level(fsync)?;
+        let wal_target = (cell != 0).then_some(bucket_cell::layout::CellId { tenant, id: cell });
+        let fsync = check_fsync_level(&self.daemon, fsync, wal_target).await?;
         #[allow(deprecated)]
         let kind = match CellKind::try_from(kind) {
             Ok(CellKind::Fxfs) if cell == 0 => {
@@ -1613,12 +1681,14 @@ impl Cladefsd for Control {
             // directory so a crash mid-creation never leaves an unmarked partial directory that
             // blocks retries with `EEXIST` (review 341 #2028).
             let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-            let made = match cells::create(
+            let made = match cells::create_with_wal(
                 &self.daemon,
                 staging.clone(),
                 capacity,
                 target_id,
                 (token, kind, upload_interval, false),
+                fsync,
+                force_drop_wal,
             )
             .await
             {
@@ -1639,8 +1709,15 @@ impl Cladefsd for Control {
             let (path, minted) =
                 cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
             let asked = (token, kind, upload_interval);
-            let made =
-                cells::create_minted(&self.daemon, path.clone(), capacity, minted, asked).await;
+            let made = cells::create_minted_with_fsync(
+                &self.daemon,
+                path.clone(),
+                capacity,
+                minted,
+                asked,
+                fsync,
+            )
+            .await;
             let made = made.map_err(cell_status)?;
             pool.register_cell(made, path);
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
@@ -1760,7 +1837,7 @@ impl Cladefsd for Control {
             fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
-        check_fsync_level(fsync)?;
+        let fsync = check_fsync_level(&self.daemon, fsync, None).await?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
         if ephemeral && persistent == Some(true) {
             return Err(status(Errno::EINVAL));
@@ -1769,6 +1846,9 @@ impl Cladefsd for Control {
             Some(persistent) => !persistent,
             None => ephemeral,
         };
+        if is_ephemeral && fsync == bucket_cell::layout::Fsync::Wal {
+            return Err(status(Errno::EINVAL));
+        }
         room_for_a_cell(&self.daemon)?;
         if version == 0 && is_ephemeral {
             return Err(status(Errno::EINVAL));
@@ -1826,7 +1906,8 @@ impl Cladefsd for Control {
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
             let asked = (token, capacity);
-            let forking = cells::fork_local(&self.daemon, of_version, into, asked);
+            let forking =
+                cells::fork_local_with_fsync(&self.daemon, of_version, into, asked, fsync);
             // Boxed (board 16216): it holds a cell's opening.
             let forked = Box::pin(forking).await;
             let (forked, path) = match forked {
@@ -1844,7 +1925,13 @@ impl Cladefsd for Control {
         // 16541): no child head/reference request runs on ForkCell's path.
         let disk = pool.pick_disk().map_err(status)?;
         let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-        let forking = cells::fork_live_local(&self.daemon, from_path, (&disk, dest_tenant), token);
+        let forking = cells::fork_live_local_with_fsync(
+            &self.daemon,
+            from_path,
+            (&disk, dest_tenant),
+            token,
+            fsync,
+        );
         // Boxed (board 16216): it holds a cell's opening.
         let forked = Box::pin(forking).await;
         let (forked, path) = match forked {
@@ -2475,8 +2562,7 @@ impl Cladefsd for Control {
             ms => std::time::Duration::from_millis(ms.into()),
         };
         let stats = crate::stats::take_on(&self.daemon, wait, !leave_out_vms).await;
-        let answer =
-            stats_response(&self.daemon.host, stats, (leave_out_histograms, leave_out_guests));
+        let answer = stats_response(&self.daemon, stats, (leave_out_histograms, leave_out_guests));
         let smaller = match (leave_out_histograms, leave_out_guests, leave_out_vms) {
             (false, false, _) => "leave out the guests' histograms (leave_out_histograms)",
             (true, false, _) => "leave out the guests' stats (leave_out_guests)",
@@ -3079,6 +3165,7 @@ mod tests {
                 fsync: FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
                 ephemeral: false,
+                force_drop_wal: false,
             }),
         )
         .await
@@ -3154,6 +3241,7 @@ mod tests {
                 fsync: FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
                 ephemeral: false,
+                force_drop_wal: false,
             }),
         )
         .await
@@ -3364,5 +3452,140 @@ mod tests {
             "drained daemon must drop even while Health/Watch client remains open"
         );
         drop(held_watch);
+    }
+
+    /// board 16717: POSIX WAL (`FSYNC_LEVEL_WAL`) daemon wiring — `GetStatsResponse.wal_id` and
+    /// `cladefsd_wal_info` Prometheus gauge expose the WAL UUIDv7, `FSYNC_LEVEL_WAL` fails fast
+    /// without `[wal].dir` or before storage ratchet v7, and succeeds with `StatCellResponse.fsync`
+    /// reporting `FSYNC_LEVEL_WAL` once `[wal].dir` and storage v7 are active.
+    #[cfg(not(madsim))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wal_control_api_reports_wal_id_in_stats_stat_metrics_and_gates_storage_v7() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_root = dir.path().join("disk0");
+
+        // 1. Daemon without `[wal].dir` refuses `FSYNC_LEVEL_WAL` with ENOTSUP.
+        let daemon_no_wal = Daemon::new();
+        daemon_no_wal
+            .host
+            .bucket_host()
+            .ratchet()
+            .load(formats::Gates { storage: 7, ..formats::Gates::current() })
+            .unwrap();
+        local_cell::upload::blocking({
+            let d = Arc::clone(&daemon_no_wal);
+            let r = disk_root.clone();
+            move || d.configure_disks(&[r])
+        })
+        .unwrap();
+        let grants_no_wal =
+            Arc::new(Grants::new(Arc::clone(&daemon_no_wal), dir.path().join("grants-no-wal")));
+        let control_no_wal = Control { daemon: Arc::clone(&daemon_no_wal), grants: grants_no_wal };
+        let err = Cladefsd::create_cell(
+            &control_no_wal,
+            Request::new(CreateCellRequest {
+                capacity: 1 << 20,
+                kind: CellKind::Disk as i32,
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert_eq!(errno(&err), Some(Errno::ENOTSUP));
+        assert!(err.message().contains("[wal].dir"), "got: {}", err.message());
+        let stats_no_wal = Cladefsd::get_stats(
+            &control_no_wal,
+            Request::new(GetStatsRequest { leave_out_vms: true, ..Default::default() }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(stats_no_wal.wal_id.is_empty());
+
+        // 2. Daemon with `[wal].dir` opened on storage gate v6 refuses `FSYNC_LEVEL_WAL` with
+        //    ratchet guidance, and exposes `wal_id` in `GetStatsResponse` and `/metrics`.
+        let wal_dir = dir.path().join("wal");
+        let wal = local_cell::posix_wal::PosixWal::open(
+            &wal_dir,
+            local_cell::posix_wal::WalOptions {
+                segment_bytes: 256 * 1024,
+                preallocate_segments: 1,
+                max_bytes: Some(512 * 1024),
+            },
+        )
+        .await
+        .unwrap();
+        let expected_wal_uuid = bucket_cell::layout::format_wal_uuid(wal.id());
+
+        let daemon = Daemon::new();
+        local_cell::upload::blocking({
+            let d = Arc::clone(&daemon);
+            let w = Arc::clone(&wal);
+            let dir = wal_dir.clone();
+            move || d.set_wal(w, &dir)
+        });
+        daemon
+            .host
+            .bucket_host()
+            .ratchet()
+            .load(formats::Gates { storage: 6, ..formats::Gates::current() })
+            .unwrap();
+        let disk_root2 = dir.path().join("disk1");
+        local_cell::upload::blocking({
+            let d = Arc::clone(&daemon);
+            let r = disk_root2.clone();
+            move || d.configure_disks(&[r])
+        })
+        .unwrap();
+        let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants-wal")));
+        let control = Control { daemon: Arc::clone(&daemon), grants };
+
+        let stats = Cladefsd::get_stats(
+            &control,
+            Request::new(GetStatsRequest { leave_out_vms: true, ..Default::default() }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(stats.wal_id, expected_wal_uuid);
+        let metrics = daemon.metrics();
+        assert!(
+            metrics.contains(&format!("cladefsd_wal_info{{wal_id=\"{expected_wal_uuid}\"}} 1")),
+            "metrics missing cladefsd_wal_info:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_used_bytes 262144"),
+            "metrics missing cladefsd_wal_used_bytes:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_max_bytes 524288"),
+            "metrics missing cladefsd_wal_max_bytes:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_device_size_bytes "),
+            "metrics missing cladefsd_wal_device_size_bytes:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_device_free_bytes "),
+            "metrics missing cladefsd_wal_device_free_bytes:\n{metrics}"
+        );
+
+        let gated_err = Cladefsd::create_cell(
+            &control,
+            Request::new(CreateCellRequest {
+                capacity: 1 << 20,
+                kind: CellKind::Disk as i32,
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(gated_err.code(), Code::FailedPrecondition);
+        assert_eq!(errno(&gated_err), Some(Errno::ENOTSUP));
+        assert!(gated_err.message().contains("storage version 7"), "got: {}", gated_err.message());
+        assert!(gated_err.message().contains("cladefsctl ratchet"), "got: {}", gated_err.message());
     }
 }

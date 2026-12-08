@@ -345,6 +345,12 @@ struct Inner {
     cached_spent: Option<Arc<extent_frame::spent::Spent>>,
     /// Shared copy of `state.root` reused across version cuts while `root` is unchanged.
     cached_root: Option<Option<Arc<[u8]>>>,
+    /// Mirror of `held.head.wal` for lock-free/sync reads (`Writer::wal`).
+    wal: Option<[u8; 16]>,
+    /// True after a `Writer::set_wal` future was dropped while its `head::swap` was in flight
+    /// (review 899 #5288): the next `set_wal` must reconcile against `head::read` before
+    /// short-circuiting or swapping, and `held_for_handoff` returns `None`.
+    wal_uncertain: bool,
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment and the versions cut at
@@ -503,6 +509,7 @@ impl<B: Bucket> Writer<B> {
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
+        let initial_wal = held.head.wal;
         let lazy = open == Open::Lazy;
         let mut writer = Self {
             bucket,
@@ -529,6 +536,8 @@ impl<B: Bucket> Writer<B> {
                 version_state_order: std::collections::VecDeque::new(),
                 cached_spent: None,
                 cached_root: None,
+                wal: initial_wal,
+                wal_uncertain: false,
             }),
             keys,
             layer,
@@ -755,6 +764,131 @@ impl<B: Bucket> Writer<B> {
     /// Why the writer stopped, if it did.
     pub fn stopped(&self) -> Option<Error> {
         self.inner().stopped.clone()
+    }
+
+    /// The POSIX WAL UUIDv7 currently recorded on this writer's cell head, if any (board 16717).
+    pub fn wal(&self) -> Option<[u8; 16]> {
+        self.inner().wal
+    }
+
+    /// Reconciles `held` ETag and `Record::wal` against object storage after an earlier
+    /// cancelled `set_wal` swap whose remote outcome was unknown (review 899 #5288).
+    async fn reconcile_wal_if_uncertain(&self, held: &mut head::Held) -> Result<(), Error> {
+        if !self.inner().wal_uncertain {
+            return Ok(());
+        }
+        let read = match head::read(&*self.bucket, self.cell).await {
+            Ok(read) => read,
+            Err(error) => return Err(self.stop(Error::from(error))),
+        };
+        let refreshed = match read.into_held() {
+            Ok(Some(refreshed))
+                if (refreshed.head.epoch, refreshed.head.holder) == (self.epoch, self.holder)
+                    && !refreshed.head.deleted()
+                    && !refreshed.head.shredded =>
+            {
+                refreshed
+            }
+            Ok(_) => return Err(self.stop(Error::Fenced)),
+            Err(error) => return Err(self.stop(error)),
+        };
+        let opens_later = held.opens_later;
+        let remote_wal = refreshed.head.wal;
+        *held = refreshed;
+        held.opens_later = opens_later;
+        let mut inner = self.inner();
+        inner.wal = remote_wal;
+        inner.wal_uncertain = false;
+        Ok(())
+    }
+
+    /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717), respecting the
+    /// bucket's rewrite pacing (`Bucket::rewritable`) and `storage >= STORAGE_WAL` ratchet gate.
+    ///
+    /// Returns `Ok(true)` if the head object was swapped, `Ok(false)` if `Record::wal` already
+    /// equaled `wal`, `Err(Error::FormatGated)` if setting `Some(_)` before the bucket is ratcheted
+    /// to storage v7, or `Err(Error::Fenced)` (stopping the writer) if another writer took the
+    /// cell over.
+    pub async fn set_wal(&self, wal: Option<[u8; 16]>) -> Result<bool, Error> {
+        if let Some(error) = &self.inner().stopped {
+            return Err(error.clone());
+        }
+        if let Some(uuid) = wal {
+            if !layout::is_valid_wal_uuid(uuid) {
+                return Err(Error::Corrupt(format!(
+                    "{}: invalid WAL UUIDv7 {}",
+                    self.cell,
+                    layout::format_wal_uuid(uuid)
+                )));
+            }
+            if !self.states {
+                return Err(Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_WAL,
+                    gated: self.storage(),
+                });
+            }
+            let mut storage = self.storage();
+            if storage < layout::STORAGE_WAL {
+                storage = self.bucket.storage_for(self.cell).await?;
+                self.storage.store(storage, std::sync::atomic::Ordering::Release);
+            }
+            if storage < layout::STORAGE_WAL {
+                return Err(Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_WAL,
+                    gated: storage,
+                });
+            }
+        }
+        {
+            let inner = self.inner();
+            if !inner.wal_uncertain && inner.wal == wal {
+                return Ok(false);
+            }
+        }
+        failpoint!("writer::set_wal");
+        self.bucket.rewritable(&layout::head(self.cell)).await;
+        let mut held = self.held.lock().await;
+        if let Some(error) = &self.inner().stopped {
+            return Err(error.clone());
+        }
+        let was_uncertain = self.inner().wal_uncertain;
+        self.reconcile_wal_if_uncertain(&mut held).await?;
+        // When an earlier `set_wal` was cancelled (`was_uncertain`), its delayed conditional PUT
+        // could still land against the old ETag even if our GET saw `held.head.wal == wal`: always
+        // execute a fencing `head::swap` to advance the ETag before acknowledging (review 916 #5345).
+        if !was_uncertain && held.head.wal == wal {
+            self.inner().wal = wal;
+            return Ok(false);
+        }
+        let mut next = held.head.clone();
+        next.wal = wal;
+        struct UncertainGuard<'a, B: Bucket> {
+            writer: &'a Writer<B>,
+            armed: bool,
+        }
+        impl<B: Bucket> Drop for UncertainGuard<'_, B> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.writer.inner().wal_uncertain = true;
+                }
+            }
+        }
+        let mut guard = UncertainGuard { writer: self, armed: true };
+        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
+        guard.armed = false;
+        match swapped {
+            Ok(swapped) => {
+                *held = swapped;
+                let mut inner = self.inner();
+                inner.wal = wal;
+                inner.wal_uncertain = false;
+                Ok(true)
+            }
+            Err(err @ Error::FormatGated { .. }) => Err(err),
+            Err(error) => Err(self.stop(error)),
+        }
     }
 
     fn stop(&self, error: Error) -> Error {
@@ -1003,7 +1137,7 @@ impl<B: Bucket> Writer<B> {
     pub async fn held_for_handoff(&self) -> Option<Held> {
         let held = self.held.lock().await;
         let inner = self.inner();
-        if inner.stopped.is_some() || inner.uncounted_pub.is_some() {
+        if inner.stopped.is_some() || inner.uncounted_pub.is_some() || inner.wal_uncertain {
             return None;
         }
         let expected_next =
@@ -1448,6 +1582,10 @@ impl<B: Bucket> Writer<B> {
             }
             let base_head = inner.uncounted_pub.as_ref().map_or(&held.head, |p| &p.head);
             let mut next = base_head.clone();
+            // `Record::wal` is owned by the head record (`held.head`), never by `EpochState`;
+            // always carry `held.head.wal` so a concurrent `set_wal` is never reverted by an
+            // uncounted state publication retry.
+            next.wal = held.head.wal;
             let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
             let prior_named: BTreeSet<u64> =
                 inner.uncounted_pub.as_ref().map(|p| p.named.clone()).unwrap_or_default();
@@ -1772,6 +1910,7 @@ impl<B: Bucket> Writer<B> {
         }
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
+        self.reconcile_wal_if_uncertain(&mut held).await?;
         let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };
         match head::swap(&*self.bucket, self.cell, &held, next).await {
             Ok(swapped) => *held = swapped,
@@ -3153,7 +3292,7 @@ mod tests {
         }
 
         /// A segment cutting version `id`, uploaded: its number.
-        async fn cutting(writer: &Writer<ObjectBucket>, tag: u64, id: u64) -> u64 {
+        async fn cutting<B: Bucket>(writer: &Writer<B>, tag: u64, id: u64) -> u64 {
             let segment = cut(writer, tag, version(id, None)).unwrap();
             writer.upload(segment).await.unwrap();
             segment
@@ -4705,6 +4844,140 @@ mod tests {
             let states_after_periodic =
                 bucket.journal().iter().filter(|k| k.contains("/state/")).count();
             assert_eq!(states_after_periodic, states_after_cp);
+        }
+
+        /// Board 16717: `Writer::set_wal` gates on `storage >= 7`, attaches and detaches the
+        /// UUIDv7 via conditional CAS, stays idempotent on repeat calls, preserves `wal` across
+        /// `acknowledge` / `write_state`, and stops with `Error::Fenced` if another writer took
+        /// over.
+        #[test]
+        fn set_wal_attaches_detaches_gates_and_fences() {
+            futures::executor::block_on(async {
+                let wal_id = layout::new_wal_uuid_v7();
+                let ratchet = crate::testing::ratchet_at(layout::STORAGE_EPOCH_STATES);
+                let bucket = Arc::new(
+                    ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet.clone()),
+                );
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                assert_eq!(writer.wal(), None);
+
+                // Before ratchet to storage v7: `set_wal(Some(..))` fails with FormatGated without
+                // stopping the writer; `set_wal(None)` is a no-op.
+                assert_eq!(writer.set_wal(None).await, Ok(false));
+                assert!(matches!(
+                    writer.set_wal(Some(wal_id)).await,
+                    Err(Error::FormatGated {
+                        family: "storage",
+                        needed: layout::STORAGE_WAL,
+                        gated: layout::STORAGE_EPOCH_STATES,
+                    })
+                ));
+                assert_eq!(writer.stopped(), None);
+
+                // Advance bucket ratchet to storage v7 live: `set_wal` now succeeds!
+                ratchet.advance(formats::Gates::current()).unwrap();
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Ok(true));
+                assert_eq!(writer.wal(), Some(wal_id));
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Ok(false));
+                assert_eq!(head::get(&*bucket, CELL).await.unwrap().unwrap().wal, Some(wal_id));
+
+                // Uploading and acknowledging segments preserves `Record::wal`.
+                cutting(&writer, 1, 0xaa).await;
+                writer.acknowledge().await.unwrap();
+                assert_eq!(writer.wal(), Some(wal_id));
+                assert_eq!(head::get(&*bucket, CELL).await.unwrap().unwrap().wal, Some(wal_id));
+
+                // Detaching clears `Record::wal` via CAS.
+                assert_eq!(writer.set_wal(None).await, Ok(true));
+                assert_eq!(writer.wal(), None);
+                assert_eq!(writer.set_wal(None).await, Ok(false));
+                assert_eq!(head::get(&*bucket, CELL).await.unwrap().unwrap().wal, None);
+
+                // Re-attach, then have a same-WAL successor take over: old writer's `set_wal`
+                // fails with `Error::Fenced` and stops the old writer.
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Ok(true));
+                let read = head::read(&*bucket, CELL).await.unwrap();
+                let taking =
+                    head::Taking { holder: 11, token: 0, wal: Some(wal_id), ..Default::default() };
+                let successor = head::take(&*bucket, CELL, read, &taking).await.unwrap();
+                assert_eq!(successor.head.wal, Some(wal_id));
+                assert_eq!(writer.set_wal(None).await, Err(Error::Fenced));
+                assert_eq!(writer.stopped(), Some(Error::Fenced));
+            });
+        }
+
+        /// Review 899 #5288: after a cancelled `set_wal` leaves `wal_uncertain = true` while the
+        /// remote PUT actually landed (advancing the head's ETag and clearing `Record::wal`),
+        /// `held_for_handoff` returns `None` and the next `set_wal` reconciles via `head::read`
+        /// instead of short-circuiting on stale local state or spuriously fencing.
+        #[test]
+        fn set_wal_reconciles_remote_head_after_in_flight_cancellation() {
+            futures::executor::block_on(async {
+                let wal_id = layout::new_wal_uuid_v7();
+                let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+                lifecycle::create(&*bucket, CELL, 0).await.unwrap();
+                let writer = Writer::open(bucket.clone(), CELL, 10, 0).await.unwrap();
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Ok(true));
+
+                // Simulate a cancelled `set_wal(None)` whose remote CAS succeeded before the
+                // local future was dropped: remote head now has `wal = None` and a newer ETag,
+                // while `writer`'s local state still holds `wal = Some(wal_id)` + `wal_uncertain`.
+                let remote =
+                    head::read(&*bucket, CELL).await.unwrap().into_held().unwrap().unwrap();
+                let cleared = layout::Head { wal: None, ..remote.head.clone() };
+                head::swap(&*bucket, CELL, &remote, cleared).await.unwrap();
+                writer.inner().wal_uncertain = true;
+
+                // Handoff must refuse to cache a potentially stale ETag while uncertain.
+                assert!(writer.held_for_handoff().await.is_none());
+
+                // Next `set_wal(Some(wal_id))` must NOT short-circuit `Ok(false)` and must NOT
+                // fail `Error::Fenced`: it reconciles via `head::read` and re-attaches `wal_id`!
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Ok(true));
+                assert_eq!(writer.wal(), Some(wal_id));
+                assert_eq!(head::get(&*bucket, CELL).await.unwrap().unwrap().wal, Some(wal_id));
+                assert!(writer.held_for_handoff().await.is_some());
+
+                // Review 916 #5345: if a cancelled `set_wal(None)` has NOT landed yet, the GET
+                // sees `wal == Some(wal_id)` at the old ETag; `set_wal(Some(wal_id))` MUST still
+                // perform a fencing swap so a delayed PUT against the old ETag gets `Changed`!
+                let stale_held =
+                    head::read(&*bucket, CELL).await.unwrap().into_held().unwrap().unwrap();
+                writer.inner().wal_uncertain = true;
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Ok(true));
+                let after = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                assert_eq!(after.wal, Some(wal_id));
+                assert!(after.swaps > stale_held.head.swaps, "fencing swap must advance swaps");
+                let delayed_detach = layout::Head { wal: None, ..stale_held.head.clone() };
+                assert!(
+                    matches!(
+                        head::swap(&*bucket, CELL, &stale_held, delayed_detach).await,
+                        Err(Error::Fenced)
+                    ),
+                    "delayed detach against old ETag must be fenced"
+                );
+
+                // Review 932 #5398: if the cell was shredded while `wal_uncertain` was true
+                // (preserving `epoch` and `holder` while setting `shredded: true, wal: None`),
+                // reconciliation MUST fence the writer instead of adopting the shredded ETag and
+                // writing `wal = Some(wal_id)` onto a shredded record.
+                let live_held =
+                    head::read(&*bucket, CELL).await.unwrap().into_held().unwrap().unwrap();
+                let shredded = layout::Head {
+                    keks: Vec::new(),
+                    shredded: true,
+                    wal: None,
+                    ..live_held.head.clone()
+                };
+                head::swap(&*bucket, CELL, &live_held, shredded).await.unwrap();
+                writer.inner().wal_uncertain = true;
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Err(Error::Fenced));
+                assert_eq!(writer.stopped(), Some(Error::Fenced));
+                let after_shred = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                assert!(after_shred.shredded);
+                assert_eq!(after_shred.wal, None);
+            });
         }
     }
 }

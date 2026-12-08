@@ -28,6 +28,8 @@ mod cold_base;
 mod regions;
 #[path = "madsim/reopen.rs"]
 mod reopen;
+#[path = "madsim/wal.rs"]
+mod wal;
 
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket, RoutedBucket};
 use cladefs::cladefsd::control::proto::{
@@ -76,6 +78,10 @@ struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     cache_bytes: Option<u64>,
+    /// cladefs (board 16717): whether each host mounts a POSIX WAL volume (`[wal].dir`) at
+    /// [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet PVC reattachment
+    /// can be simulated independently.
+    wal: bool,
 }
 
 impl Kept {
@@ -86,7 +92,13 @@ impl Kept {
         ephemeral: false,
         more_shards: 0,
         cache_bytes: None,
+        wal: false,
     };
+
+    /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
+    const fn wal() -> Self {
+        Self { wal: true, ..Self::NONE }
+    }
 
     /// Local disk part cache without peer sharing.
     const fn part_cache() -> Self {
@@ -221,6 +233,13 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.disk.cache_cap = kept.cache_bytes.map(ByteSize);
     if kept.ephemeral {
         cfg.disk.ephemeral_journal = Some(root.join("ephemeral"));
+    }
+    if kept.wal {
+        cfg.wal.dir = Some(wal_dir(root));
+        // Small 64 KiB segments so MadSim runs trigger frequent rolls, recycling, and multi-part
+        // chunking under fault injection.
+        cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
+        cfg.wal.preallocate_segments = Some(2);
     }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
@@ -417,6 +436,13 @@ async fn connect(
 /// its name drawn from the test's thread's ID, which libtest gives its threads in the order the
 /// real host ran them: something outside the simulation, a seed's outcome changing with it.
 const ROOTS: &str = "/hosts";
+
+/// Separate mount directory for a host's POSIX WAL volume (outside its JBOD root so local JBOD
+/// loss and StatefulSet PVC detach/reattach operate independently; board 16717).
+fn wal_dir(root: &Path) -> PathBuf {
+    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("host");
+    root.with_file_name(format!("{name}-wal"))
+}
 
 /// How often the bucket lets a waiting request go ([`bucket_cell::faults::Seeded::schedule`]).
 const SCHEDULED_EVERY: Duration = Duration::from_micros(200);

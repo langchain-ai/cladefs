@@ -217,6 +217,11 @@ const (
 	//
 	// Deprecated: Marked as deprecated in cladefs/cladefsd/v1/cladefsd.proto.
 	FsyncLevel_FSYNC_LEVEL_LOCAL FsyncLevel = 1
+	// Synced to the daemon's POSIX WAL (`[wal].dir`) with the WAL's persistent UUIDv7 CAS-recorded
+	// in `<C>head.wal` before acknowledging fsync (storage ratchet v7, board 16717). Survives host
+	// crashes and (when mounted on an attached zonal or replicated block volume) host loss until
+	// background cold uploads catch up.
+	FsyncLevel_FSYNC_LEVEL_WAL FsyncLevel = 4
 )
 
 // Enum value maps for FsyncLevel.
@@ -224,10 +229,12 @@ var (
 	FsyncLevel_name = map[int32]string{
 		0: "FSYNC_LEVEL_ORDERED",
 		1: "FSYNC_LEVEL_LOCAL",
+		4: "FSYNC_LEVEL_WAL",
 	}
 	FsyncLevel_value = map[string]int32{
 		"FSYNC_LEVEL_ORDERED": 0,
 		"FSYNC_LEVEL_LOCAL":   1,
+		"FSYNC_LEVEL_WAL":     4,
 	}
 )
 
@@ -2879,7 +2886,12 @@ type CreateCellRequest struct {
 	// versions and no bucket reference. Must be a new cell (`cell == 0`) with `token` and
 	// `upload_interval_ms` unset and `fsync == FSYNC_LEVEL_ORDERED`
 	// (INVALID_ARGUMENT otherwise).
-	Ephemeral     bool `protobuf:"varint,14,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
+	Ephemeral bool `protobuf:"varint,14,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
+	// When taking an existing cell (`cell != 0`) whose bucket head still names another host's POSIX
+	// WAL (`Record::wal`), explicitly clear that WAL ownership and take over from the latest
+	// cold-uploaded bucket state, discarding any commits that existed only in that unreachable WAL
+	// (board 16717). Refused (`INVALID_ARGUMENT`) when `cell == 0` or `ephemeral == true`.
+	ForceDropWal  bool `protobuf:"varint,15,opt,name=force_drop_wal,json=forceDropWal,proto3" json:"force_drop_wal,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2966,6 +2978,13 @@ func (x *CreateCellRequest) GetUploadIntervalMs() uint64 {
 func (x *CreateCellRequest) GetEphemeral() bool {
 	if x != nil {
 		return x.Ephemeral
+	}
+	return false
+}
+
+func (x *CreateCellRequest) GetForceDropWal() bool {
+	if x != nil {
+		return x.ForceDropWal
 	}
 	return false
 }
@@ -4983,8 +5002,12 @@ type StatCellResponse struct {
 	// The grant ceiling its guest currently holds (doc-4's `F_GRANT` / `RESERVE`, board 14982),
 	// in bytes of cell usage (`INFO`'s `used`), or 0 if the cell holds no grant.
 	DiskGrantedBytes uint64 `protobuf:"varint,36,opt,name=disk_granted_bytes,json=diskGrantedBytes,proto3" json:"disk_granted_bytes,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Hyphenated RFC 9562 UUIDv7 of the POSIX WAL currently recorded in this cell's bucket head as
+	// holding unuploaded commits (`Record::wal`, board 16717), or empty if no WAL owns unuploaded
+	// commits.
+	WalId         string `protobuf:"bytes,37,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StatCellResponse) Reset() {
@@ -5190,6 +5213,13 @@ func (x *StatCellResponse) GetDiskGrantedBytes() uint64 {
 		return x.DiskGrantedBytes
 	}
 	return 0
+}
+
+func (x *StatCellResponse) GetWalId() string {
+	if x != nil {
+		return x.WalId
+	}
+	return ""
 }
 
 // Asks for the cells the daemon serves.
@@ -5690,7 +5720,10 @@ type GetStatsResponse struct {
 	Vms []*VmStats `protobuf:"bytes,5,rep,name=vms,proto3" json:"vms,omitempty"`
 	// The incarnation of its ephemeral cells' directory (CLADEFSD_EPHEMERAL), which their
 	// references name and DecommissionHost takes (board 8521): 0 if it keeps none.
-	Incarnation   uint64 `protobuf:"varint,6,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Incarnation uint64 `protobuf:"varint,6,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	// Hyphenated RFC 9562 UUIDv7 of this daemon's open POSIX WAL (`[wal].dir`, board 16717), or
+	// empty if `[wal].dir` is not configured.
+	WalId         string `protobuf:"bytes,7,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5765,6 +5798,13 @@ func (x *GetStatsResponse) GetIncarnation() uint64 {
 		return x.Incarnation
 	}
 	return 0
+}
+
+func (x *GetStatsResponse) GetWalId() string {
+	if x != nil {
+		return x.WalId
+	}
+	return ""
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.
@@ -8273,7 +8313,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\n" +
 	"references\x18\x02 \x01(\x04R\n" +
 	"references\x12&\n" +
-	"\x0edecommissioned\x18\x03 \x01(\bR\x0edecommissioned\"\x91\x03\n" +
+	"\x0edecommissioned\x18\x03 \x01(\bR\x0edecommissioned\"\xb7\x03\n" +
 	"\x11CreateCellRequest\x12\x1a\n" +
 	"\bcapacity\x18\x02 \x01(\x04R\bcapacity\x12\x19\n" +
 	"\x05token\x18\x04 \x01(\x04H\x00R\x05token\x88\x01\x01\x12\x16\n" +
@@ -8283,7 +8323,8 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x05fsync\x18\n" +
 	" \x01(\x0e2\x1f.cladefs.cladefsd.v1.FsyncLevelR\x05fsync\x121\n" +
 	"\x12upload_interval_ms\x18\f \x01(\x04H\x01R\x10uploadIntervalMs\x88\x01\x01\x12\x1c\n" +
-	"\tephemeral\x18\x0e \x01(\bR\tephemeralB\b\n" +
+	"\tephemeral\x18\x0e \x01(\bR\tephemeral\x12$\n" +
+	"\x0eforce_drop_wal\x18\x0f \x01(\bR\fforceDropWalB\b\n" +
 	"\x06_tokenB\x15\n" +
 	"\x13_upload_interval_msJ\x04\b\x01\x10\x02J\x04\b\x03\x10\x04J\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\v\x10\fJ\x04\b\r\x10\x0eR\breplicasR\x05forceR\bfast_wal\"F\n" +
@@ -8410,7 +8451,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x10SyncCellResponse\"C\n" +
 	"\x0fStatCellRequest\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x03 \x01(\x04R\x04cellJ\x04\b\x01\x10\x02\"\x89\b\n" +
+	"\x04cell\x18\x03 \x01(\x04R\x04cellJ\x04\b\x01\x10\x02\"\xa0\b\n" +
 	"\x10StatCellResponse\x12\x1a\n" +
 	"\bcapacity\x18\x02 \x01(\x04R\bcapacity\x12\x12\n" +
 	"\x04used\x18\x03 \x01(\x04R\x04used\x12\x1c\n" +
@@ -8441,7 +8482,8 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\n" +
 	"disk_bytes\x18\" \x01(\x04R\tdiskBytes\x12,\n" +
 	"\x12disk_charged_bytes\x18# \x01(\x04R\x10diskChargedBytes\x12,\n" +
-	"\x12disk_granted_bytes\x18$ \x01(\x04R\x10diskGrantedBytesJ\x04\b\x01\x10\x02J\x04\b\x15\x10\x16J\x04\b\x16\x10\x17J\x04\b\x18\x10\x19J\x04\b\x19\x10\x1aJ\x04\b\x1a\x10\x1bJ\x04\b\x1b\x10\x1cJ\x04\b\x1c\x10\x1dJ\x04\b\x1d\x10\x1eJ\x04\b\x1e\x10\x1fJ\x04\b\x1f\x10 R\breplicasR\rconfigurationR\bdegradedR\n" +
+	"\x12disk_granted_bytes\x18$ \x01(\x04R\x10diskGrantedBytes\x12\x15\n" +
+	"\x06wal_id\x18% \x01(\tR\x05walIdJ\x04\b\x01\x10\x02J\x04\b\x15\x10\x16J\x04\b\x16\x10\x17J\x04\b\x18\x10\x19J\x04\b\x19\x10\x1aJ\x04\b\x1a\x10\x1bJ\x04\b\x1b\x10\x1cJ\x04\b\x1c\x10\x1dJ\x04\b\x1d\x10\x1eJ\x04\b\x1e\x10\x1fJ\x04\b\x1f\x10 R\breplicasR\rconfigurationR\bdegradedR\n" +
 	"members_upR\x0factive_replicasR\fforced_afterR\bfast_walR\x0ffast_wal_bucketR\x11fast_wal_degraded\"\x12\n" +
 	"\x10ListCellsRequest\"L\n" +
 	"\x11ListCellsResponse\x127\n" +
@@ -8482,14 +8524,15 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\await_ms\x18\x01 \x01(\rR\x06waitMs\x120\n" +
 	"\x14leave_out_histograms\x18\x02 \x01(\bR\x12leaveOutHistograms\x12(\n" +
 	"\x10leave_out_guests\x18\x03 \x01(\bR\x0eleaveOutGuests\x12\"\n" +
-	"\rleave_out_vms\x18\x04 \x01(\bR\vleaveOutVms\"\xb2\x03\n" +
+	"\rleave_out_vms\x18\x04 \x01(\bR\vleaveOutVms\"\xc9\x03\n" +
 	"\x10GetStatsResponse\x12\"\n" +
 	"\rtaken_unix_ns\x18\x01 \x01(\x04R\vtakenUnixNs\x12\x14\n" +
 	"\x05build\x18\x02 \x01(\tR\x05build\x12O\n" +
 	"\bcounters\x18\x03 \x03(\v23.cladefs.cladefsd.v1.GetStatsResponse.CountersEntryR\bcounters\x12I\n" +
 	"\x06gauges\x18\x04 \x03(\v21.cladefs.cladefsd.v1.GetStatsResponse.GaugesEntryR\x06gauges\x12.\n" +
 	"\x03vms\x18\x05 \x03(\v2\x1c.cladefs.cladefsd.v1.VmStatsR\x03vms\x12 \n" +
-	"\vincarnation\x18\x06 \x01(\x04R\vincarnation\x1a;\n" +
+	"\vincarnation\x18\x06 \x01(\x04R\vincarnation\x12\x15\n" +
+	"\x06wal_id\x18\a \x01(\tR\x05walId\x1a;\n" +
 	"\rCountersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1a9\n" +
@@ -8671,11 +8714,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x12DISK_HEALTH_ONLINE\x10\x00\x12\x17\n" +
 	"\x13DISK_HEALTH_SUSPECT\x10\x01\x12\x17\n" +
 	"\x13DISK_HEALTH_OFFLINE\x10\x02\x12\x19\n" +
-	"\x15DISK_HEALTH_RETURNING\x10\x03*z\n" +
+	"\x15DISK_HEALTH_RETURNING\x10\x03*\x8f\x01\n" +
 	"\n" +
 	"FsyncLevel\x12\x17\n" +
 	"\x13FSYNC_LEVEL_ORDERED\x10\x00\x12\x19\n" +
-	"\x11FSYNC_LEVEL_LOCAL\x10\x01\x1a\x02\b\x01\"\x04\b\x02\x10\x02\"\x04\b\x03\x10\x03*\x16FSYNC_LEVEL_REPLICATED*\x14FSYNC_LEVEL_FAST_WAL*b\n" +
+	"\x11FSYNC_LEVEL_LOCAL\x10\x01\x1a\x02\b\x01\x12\x13\n" +
+	"\x0fFSYNC_LEVEL_WAL\x10\x04\"\x04\b\x02\x10\x02\"\x04\b\x03\x10\x03*\x16FSYNC_LEVEL_REPLICATED*\x14FSYNC_LEVEL_FAST_WAL*b\n" +
 	"\bCellKind\x12\x16\n" +
 	"\x0eCELL_KIND_FXFS\x10\x00\x1a\x02\b\x01\x12\x14\n" +
 	"\x10CELL_KIND_SQLITE\x10\x01\x12\x14\n" +

@@ -1215,6 +1215,7 @@ impl Remembered {
             head.epoch = Head::FINAL;
             head.token = u64::MAX;
             head.versions.clear();
+            head.wal = None;
         }
         let mut live = Live::default();
         let read = self.read(bucket, &checkpoints, cell, &mut record, &mut live, writes);
@@ -1633,7 +1634,7 @@ async fn abandon(
                     }
                     other => other,
                 };
-                Head { epoch: Head::FINAL, promoting: None, made, ..head.clone() }
+                Head { epoch: Head::FINAL, promoting: None, made, wal: None, ..head.clone() }
             }
         };
         *record = Some(abandoned);
@@ -1645,7 +1646,7 @@ async fn abandon(
     }
     let abandoned = match writes {
         Writes::Some => lifecycle::abandon(bucket, cell).await?,
-        Writes::None => Head { epoch: Head::FINAL, ..head.clone() },
+        Writes::None => Head { epoch: Head::FINAL, wal: None, ..head.clone() },
     };
     *record = Some(abandoned);
     Ok(())

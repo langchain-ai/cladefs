@@ -1092,6 +1092,7 @@ mod linux_main {
             fsync: proto::FsyncLevel::Ordered as i32,
             upload_interval_ms: None,
             ephemeral,
+            force_drop_wal: false,
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.create_cell(grpc_req)).await {
             Ok(Ok(resp)) => {
@@ -1203,6 +1204,7 @@ mod linux_main {
             fsync: proto::FsyncLevel::Ordered as i32,
             upload_interval_ms: None,
             ephemeral: false,
+            force_drop_wal: false,
         };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.create_cell(grpc_req)).await {
             Ok(Ok(resp)) => {
@@ -2503,6 +2505,7 @@ mod linux_main {
                 fsync: proto::FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
                 ephemeral: true,
+                force_drop_wal: false,
             }),
         )
         .await
@@ -4379,6 +4382,7 @@ mod linux_main {
                 fsync: proto::FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
                 ephemeral: true,
+                force_drop_wal: false,
             }),
         )
         .await
@@ -4526,6 +4530,7 @@ mod linux_main {
                     fsync: proto::FsyncLevel::Ordered as i32,
                     upload_interval_ms: None,
                     ephemeral: true,
+                    force_drop_wal: false,
                 }),
             )
             .await
@@ -4618,6 +4623,7 @@ mod linux_main {
                     fsync: proto::FsyncLevel::Ordered as i32,
                     upload_interval_ms: None,
                     ephemeral: true,
+                    force_drop_wal: false,
                 }),
             )
             .await
@@ -4967,6 +4973,7 @@ mod linux_main {
                             fsync: proto::FsyncLevel::Ordered as i32,
                             upload_interval_ms: None,
                             ephemeral: true,
+                            force_drop_wal: false,
                         }),
                     )
                     .await
@@ -5241,6 +5248,7 @@ mod linux_main {
                     fsync: proto::FsyncLevel::Ordered as i32,
                     upload_interval_ms: None,
                     ephemeral: false,
+                    force_drop_wal: false,
                 }) => Some(r.map(|_| ())),
                 () = &mut sleep => None,
             },

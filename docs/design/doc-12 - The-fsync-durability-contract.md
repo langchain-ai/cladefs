@@ -24,7 +24,8 @@ recovery.
 | Ordered | `COMMIT` returned: cladefsd has it, in order: its data in the cell directory's files, its commit record in cladefsd's memory (`Pending`, `Store::commit_locked`) | as `fsync` returns |
 | Local | the data synced, then the record written and synced (`Store::make_durable`) | within 50 ms at the median (32 ms on main); the crash bound, 1 s, at most (below) |
 | Replicated | of a replicated cell (doc-21): on the disks of f+1 of its configuration's 2f+1 members, the writer's own Local copy one, each synced; or Uploaded | a member's round trip and sync, overlapping the writer's own (TASK-537.3.3) |
-| Fast WAL | of a fast-WAL cell (doc-29): appended via offset-checked write to an appendable zonal object store (`CLADEFSD_FAST_WAL_BUCKET`), with extents >= 256 KiB pre-uploaded to the cold regional bucket, or Uploaded | one zonal append RTT (~2-3 ms; 0 ms linger when serial, adaptive group commit under concurrency) |
+| Fast WAL | of a fast-WAL cell (doc-29, removed 2026-12-06, board 16674): appended via offset-checked write to an appendable zonal object store | removed |
+| WAL | of an `FSYNC_LEVEL_WAL` cell (storage ratchet v7, board 16717): encrypted under the cell's DEK, synced to the daemon's host-shared POSIX WAL (`[wal].dir`, `O_DIRECT` + `fdatasync`), with that WAL's persistent UUIDv7 CAS-recorded in `<C>head.wal` before ack; cleared back to `None` once cold uploads catch up | one group-committed `fdatasync` (~0.1-1 ms on NVMe/EBS/Hyperdisk; one head CAS only when transitioning from detached to attached) |
 | Uploaded | in the bucket, a contiguous prefix, acknowledged by the head's swap while the writer holds it | the lag (below) |
 
 *Revised 2026-11-08 (TASK-221, the user's decision: the window is what main achieves):* "within
@@ -132,6 +133,29 @@ before writing a metadata-only reference into the fast WAL, avoiding double uplo
 | Writer fenced by takeover on another host (same or different AZ) | old writer's delayed appends fail precondition against fence/rolled 16-byte tombstones; returns `EROFS` | old writer fenced | `specs/fast-wal/FastWal.tla`; `local_cell::fast_wal::tests::takeover_fences_recovers_large_extents_and_rejects_zombie_after_sweep`; `local_cell::fast_wal::tests::cfwf_fence_rejects_tampered_offset_and_epoch_and_preserves_next_sequence` |
 
 `StatCell` reports `fast_wal`, `fast_wal_bucket`, `fast_wal_degraded`, and `fsync`.
+
+### A POSIX WAL cell's (`FSYNC_LEVEL_WAL`, storage ratchet v7, board 16717)
+
+*Added 2026-12-07 (board 16717):* a cell created or forked with `fsync = FSYNC_LEVEL_WAL` (requires
+`[wal].dir` configured on the daemon and the bucket ratcheted to `storage >= 7` via `cladefsctl ratchet`)
+routes every guest `fsync`, `fdatasync`, `msync`, `O_SYNC`, and `F_DISK` flush through the host-shared
+POSIX WAL (`local_cell::posix_wal`, frozen format `local wal` v1). Each commit is encrypted under the
+cell's own DEK (`AES-256-GCM`), appended via lock-free leader-election group commit to pre-extended
+4 KiB-aligned segments (`O_DIRECT` + `fdatasync` on Linux; `F_NOCACHE` + `F_FULLFSYNC` on macOS), and
+the WAL volume's persistent RFC 9562 UUIDv7 (`wal.sb`) is CAS-recorded into `<C>head.wal` via the
+4-state `WalHeadController` before acknowledging `fsync`. As soon as background cold uploads catch up
+(and on clean close or after startup/reattach drain), `<C>head.wal` is cleared back to `None` and old
+WAL segments are recycled/reclaimed.
+
+| Failure | fsync (`FSYNC_LEVEL_WAL`) acknowledged | sync acknowledged | Verified by |
+|---|---|---|---|
+| Guest crash, VMM killed, `cladefsd` killed, host reboot (WAL disk kept) | kept: startup drainer or reopen replays un-uploaded encrypted entries from `[wal].dir`, uploads them to cold storage, and clears `<C>head.wal = None` | kept | `specs/wal/Wal.tla` (6 safety mutations + 3 reachability models); `local_cell::upload::tests::posix_wal_commit_crash_foreign_refusal_reattach_and_detach` |
+| Host lost, WAL mounted on attached zonal/replicated block volume (EBS / Hyperdisk / StatefulSet PVC / LINSTOR / Mayastor) | kept: any other host without that WAL UUID is refused (`Error::WalHeld { cell, wal }`); once the PVC reattaches to a new pod/host, its startup drainer or reopen replays entries using only the WAL + cold bucket + KMS (no local JBOD needed), uploads to cold, and clears `<C>head.wal = None` | kept | `specs/wal/Wal.tla` (`ReachesReattachDrain`); `local_cell::upload::tests::posix_wal_commit_crash_foreign_refusal_reattach_and_detach` |
+| Host + WAL volume permanently lost | refused on foreign hosts with `Error::WalHeld` naming the lost WAL's UUIDv7; operator can explicitly take over from cold bucket state with `CreateCellRequest.force_drop_wal = true` (`cladefsctl take --force-drop-wal`) | kept | `specs/wal/Wal.tla` (`ReachesForceDrop`); `local_cell::upload::tests::posix_wal_force_drop_wal_clears_marker_and_takes_over` |
+
+`StatCell` reports `fsync = FSYNC_LEVEL_WAL` and `wal_id` (the owning WAL's hyphenated UUIDv7, or
+empty once cold-caught-up); `GetStats` reports the daemon's `wal_id`; `/metrics` exposes
+`cladefsd_wal_info{wal_id="..."} 1` for Kubernetes StatefulSet `wal_id -> pod/PVC` lookup.
 
 ### An ephemeral cell's (doc-25, TASK-698)
 

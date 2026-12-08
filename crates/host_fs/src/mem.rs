@@ -659,6 +659,130 @@ impl Fs {
         }
         Fs { inodes, next: self.next, making: Vec::new() }
     }
+
+    /// Snapshots all subdirectories and files under `dir` into a portable [`Volume`] and removes
+    /// `dir` from this filesystem (used under madsim to detach a crashed CSI PVC / WAL volume from
+    /// a killed node and reattach it onto another node, board 16717).
+    pub fn extract_dir(&mut self, dir: &Path) -> Volume {
+        let Ok(root_inode) = self.lookup(dir) else {
+            return Volume::default();
+        };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let mut stack = vec![(PathBuf::new(), root_inode)];
+        while let Some((rel, inode)) = stack.pop() {
+            match self.inodes.get(&inode) {
+                Some(Inode::Dir(d)) => {
+                    if !rel.as_os_str().is_empty() {
+                        dirs.push(rel.clone());
+                    }
+                    for (name, &child) in &d.entries {
+                        stack.push((rel.join(name), child));
+                    }
+                }
+                Some(Inode::File(f)) => {
+                    if !rel.as_os_str().is_empty() {
+                        files.push((rel, f.data.clone()));
+                    }
+                }
+                None => {}
+            }
+        }
+        dirs.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Ok((parent, name)) = self.parent(dir)
+            && let Ok(p) = self.dir(parent)
+        {
+            p.entries.remove(&name);
+            p.durable.remove(&name);
+        }
+        Volume { dirs, files }
+    }
+
+    /// Durably installs `volume` at `dir` (creating missing parent directories and replacing any
+    /// previous entry at `dir` so all installed directories and files are already durable).
+    pub fn install_dir(&mut self, dir: &Path, volume: &Volume) {
+        let names = components(dir);
+        let Some((leaf, parents)) = names.split_last() else {
+            return;
+        };
+        let mut cur = ROOT;
+        for comp in parents {
+            let next = match self.inodes.get(&cur) {
+                Some(Inode::Dir(d)) => d.entries.get(comp).copied(),
+                _ => None,
+            };
+            cur = match next {
+                Some(inode) => inode,
+                None => {
+                    let made = self.make(Inode::Dir(DirData::default()));
+                    if let Some(Inode::Dir(d)) = self.inodes.get_mut(&cur) {
+                        d.entries.insert(comp.clone(), made);
+                        d.durable.insert(comp.clone(), made);
+                    }
+                    made
+                }
+            };
+        }
+        // Replace any existing directory/file at `dir` cleanly with a fresh durable root dir.
+        let vol_root = self.make(Inode::Dir(DirData::default()));
+        if let Some(Inode::Dir(d)) = self.inodes.get_mut(&cur) {
+            d.entries.insert(leaf.clone(), vol_root);
+            d.durable.insert(leaf.clone(), vol_root);
+        }
+
+        let ensure_subdir = |fs: &mut Fs, rel: &Path| -> u64 {
+            let mut at = vol_root;
+            for comp in components(rel) {
+                let next = match fs.inodes.get(&at) {
+                    Some(Inode::Dir(d)) => d.entries.get(&comp).copied(),
+                    _ => None,
+                };
+                at = match next {
+                    Some(inode) => inode,
+                    None => {
+                        let made = fs.make(Inode::Dir(DirData::default()));
+                        if let Some(Inode::Dir(d)) = fs.inodes.get_mut(&at) {
+                            d.entries.insert(comp.clone(), made);
+                            d.durable.insert(comp.clone(), made);
+                        }
+                        made
+                    }
+                };
+            }
+            at
+        };
+
+        for rel_dir in &volume.dirs {
+            // Only the side-effect of creating missing subdirectories matters here; the returned
+            // inode is unused.
+            let _ = ensure_subdir(self, rel_dir);
+        }
+        for (rel_file, bytes) in &volume.files {
+            let rel_comps = components(rel_file);
+            let Some((file_name, dir_comps)) = rel_comps.split_last() else {
+                continue;
+            };
+            let mut parent_path = PathBuf::new();
+            for c in dir_comps {
+                parent_path.push(c);
+            }
+            let parent_inode = ensure_subdir(self, &parent_path);
+            let file_inode = self.make(Inode::File(FileData::new(bytes.clone())));
+            if let Some(Inode::Dir(d)) = self.inodes.get_mut(&parent_inode) {
+                d.entries.insert(file_name.clone(), file_inode);
+                d.durable.insert(file_name.clone(), file_inode);
+            }
+        }
+    }
+}
+
+/// A detached, power-loss-crashed directory volume (e.g. a Kubernetes StatefulSet CSI PVC) that
+/// can be reattached onto another simulated node via `host_fs::attach_volume` (board 16717).
+#[derive(Clone, Debug, Default)]
+pub struct Volume {
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
 }
 
 /// The names of `path`'s components, from the root, `.` and `..` resolved.

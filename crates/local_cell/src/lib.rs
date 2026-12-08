@@ -191,6 +191,7 @@ pub mod hot_budget;
 mod on_disk;
 pub mod pages;
 pub mod pool;
+pub mod posix_wal;
 mod raw;
 mod relocations;
 mod seals;

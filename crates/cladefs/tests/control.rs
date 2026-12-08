@@ -188,6 +188,7 @@ fn cells_through_the_control_api() {
             disk_bytes: stat.disk_bytes,
             disk_charged_bytes: stat.disk_charged_bytes,
             disk_granted_bytes: 0,
+            wal_id: String::new(),
         }
     );
     // Closed, framed and uploaded: what it takes, and of no data to frame or seal, a reserve of

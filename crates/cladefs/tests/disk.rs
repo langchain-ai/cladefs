@@ -116,8 +116,10 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
     drop(vm);
     daemon.sync(base).unwrap();
     let forks: Vec<_> = (0..4).map(|_| daemon.fork(base, None).unwrap()).collect();
-    // What it takes is what its cells' files do.
+    // What it takes is what its cells' files do (flush the daemon's page cache first so on-disk
+    // file lengths reflect dirty pages still awaiting background writeback).
     let (taken, limit) = daemon.tenant_disk(Some(1)).unwrap();
+    daemon.inner.host().local().pages().write_back_all().unwrap();
     assert_eq!((taken, limit), (cells(&acme_dir), None));
     // Live forks (`fork_live_local`, board 16541) already open each child and create its `wal`
     // start file before `ForkCell` returns, whereas synced forks create `wal` lazily on the first
@@ -164,6 +166,10 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
     let wals: u64 = forks.iter().map(|&fork| bucket_cell::host_disk::counted(wal(fork))).sum();
     let new_wals = wals - wals_before;
     assert_eq!(open, taken + new_wals);
+    // Flush uncommitted writes from the daemon's page cache before reading on-disk file lengths
+    // behind the cell's back; otherwise background writeback may still be in flight and
+    // `cells(&acme_dir)` observes a smaller size than `full`.
+    daemon.inner.host().local().pages().write_back_all().unwrap();
     assert_eq!(
         (full, cells(&acme_dir)),
         (taken + 16 * EXTENT + new_wals, taken + 16 * EXTENT + new_wals),

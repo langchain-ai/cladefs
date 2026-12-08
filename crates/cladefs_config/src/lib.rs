@@ -155,6 +155,9 @@ pub struct Config {
     /// Every disk cell of the daemon's disks as a file of a FUSE mount (`volume.img`, board 16153).
     #[serde(default)]
     pub fuse: FuseConfig,
+    /// Host-shared POSIX write-ahead log (`Fsync::Wal`, board 16717).
+    #[serde(default)]
+    pub wal: WalConfig,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -813,6 +816,84 @@ impl FuseConfig {
     }
 }
 
+/// `[wal]` section: host-shared POSIX write-ahead log (`Fsync::Wal`, board 16717).
+///
+/// Mount on local NVMe or an attached zonal/replicated block volume (e.g. EBS / Hyperdisk /
+/// Kubernetes StatefulSet PVC / LINSTOR / Mayastor). Each WAL directory carries a persistent
+/// RFC 9562 UUIDv7 in `wal.sb` recorded into `<C>head.wal` for cells with unuploaded commits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalConfig {
+    /// Directory holding `wal.sb`, `wal.lock`, and segment files (`seg-*.wal`). When unset,
+    /// `FSYNC_LEVEL_WAL` cells are refused on this daemon.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Pre-extended segment file size (4 KiB multiple, `64 KiB..=1 GiB`; default `64 MiB`).
+    #[serde(default)]
+    pub segment_bytes: Option<ByteSize>,
+    /// Number of recycled/pre-allocated spare segments to keep ready (default 2, max 64).
+    #[serde(default)]
+    pub preallocate_segments: Option<usize>,
+    /// Optional soft cap on total bytes retained in the host-shared POSIX WAL before new WAL
+    /// commits pause and proactively nudge pinning cells' cold uploads to flush (`>= segment_bytes`;
+    /// unset = uncapped, bounded only by the WAL filesystem).
+    #[serde(default)]
+    pub max_bytes: Option<ByteSize>,
+}
+
+impl WalConfig {
+    /// Default WAL segment size (64 MiB).
+    pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+    /// Minimum allowed WAL segment size (64 KiB).
+    pub const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
+    /// Maximum allowed WAL segment size (1 GiB).
+    pub const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
+    /// Required WAL segment alignment (4 KiB sector).
+    pub const SECTOR_BYTES: u64 = 4096;
+    /// Maximum recycled/pre-allocated spare segments kept ready.
+    pub const MAX_PREALLOCATE_SEGMENTS: usize = 64;
+
+    /// Validates `[wal]` settings.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(dir) = &self.dir
+            && dir.as_os_str().is_empty()
+        {
+            return Err("wal.dir must not be empty when set".to_owned());
+        }
+        let effective_segment_bytes =
+            self.segment_bytes.map(|size| size.bytes()).unwrap_or(Self::DEFAULT_SEGMENT_BYTES);
+        if let Some(size) = self.segment_bytes {
+            let bytes = size.bytes();
+            if !(Self::MIN_SEGMENT_BYTES..=Self::MAX_SEGMENT_BYTES).contains(&bytes)
+                || !bytes.is_multiple_of(Self::SECTOR_BYTES)
+            {
+                return Err(format!(
+                    "wal.segment_bytes must be a 4 KiB multiple in {}..={}, got {bytes}",
+                    Self::MIN_SEGMENT_BYTES,
+                    Self::MAX_SEGMENT_BYTES
+                ));
+            }
+        }
+        if let Some(n) = self.preallocate_segments
+            && n > Self::MAX_PREALLOCATE_SEGMENTS
+        {
+            return Err(format!(
+                "wal.preallocate_segments must be <= {}, got {n}",
+                Self::MAX_PREALLOCATE_SEGMENTS
+            ));
+        }
+        if let Some(max) = self.max_bytes
+            && max.bytes() < effective_segment_bytes
+        {
+            return Err(format!(
+                "wal.max_bytes must be >= wal.segment_bytes ({effective_segment_bytes}), got {}",
+                max.bytes()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `[serve_nfs]` section: remote NFSv4 (`knfsd`) cell exports (`ServeNfs`, board 16074).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1192,6 +1273,7 @@ impl Config {
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
         self.fuse.validate()?;
+        self.wal.validate()?;
         self.validate_bucket_overrides()?;
         Ok(())
     }
@@ -1658,6 +1740,38 @@ memory_mib = 512
         assert_eq!(mode("0"), Ok(0));
         for bad in ["", "0o", "0800", "1777", "4755", "07777", "rw-r--r--", "-1", "00000"] {
             assert!(mode(bad).is_err(), "{bad:?} refused");
+        }
+    }
+
+    #[test]
+    fn wal_section_parses_and_validates() {
+        let cfg = Config::from_toml_str(
+            r#"
+[wal]
+dir = "/var/lib/cladefsd/wal"
+segment_bytes = "64MiB"
+preallocate_segments = 4
+max_bytes = "512MiB"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.wal.dir.as_deref(), Some(Path::new("/var/lib/cladefsd/wal")));
+        assert_eq!(cfg.wal.segment_bytes, Some(ByteSize(64 << 20)));
+        assert_eq!(cfg.wal.preallocate_segments, Some(4));
+        assert_eq!(cfg.wal.max_bytes, Some(ByteSize(512 << 20)));
+
+        for bad in [
+            "dir = \"\"",
+            "segment_bytes = 4096",
+            "segment_bytes = 65537",
+            "segment_bytes = \"2GiB\"",
+            "preallocate_segments = 65",
+            "max_bytes = 0",
+            "max_bytes = \"32MiB\"",
+            "segment_bytes = \"128MiB\"\nmax_bytes = \"64MiB\"",
+        ] {
+            let res = Config::from_toml_str(&format!("[wal]\n{bad}\n"));
+            assert!(res.is_err(), "expected wal config error for {bad}");
         }
     }
 }

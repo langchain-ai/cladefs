@@ -141,7 +141,11 @@ pub struct Child {
 /// ([`EpochState`], [`state`]), each written once, and its commits are acknowledged by a GET of the
 /// record ([`crate::states`]). Version 31..=38 heads decode through frozen [`v38::Head`] and read as
 /// a record whose progress is the head's own ([`Head::opened_epoch`]).
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 39);
+/// 40 (board 16717), ungated at `storage` v7 ([`STORAGE_WAL`]): [`Fsync::Wal`] (POSIX WAL, local
+/// NVMe or attached zonal block storage) and [`Record::wal`] (`Option<[u8; 16]>` RFC 9562 UUIDv7
+/// naming the WAL volume holding un-uploaded commits for this cell); version 39 records decode
+/// through frozen [`v39::Record`] (`wal: None`).
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 40);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
@@ -159,6 +163,10 @@ pub const STORAGE_SHARED_FAST_WAL: u32 = 5;
 /// Bucket `storage` ratchet version that ungates `bucket layout` v39: the taking [`Record`], the
 /// per-epoch [`EpochState`]s, and acknowledgements by a GET of the record (doc-33, board 16319).
 pub const STORAGE_EPOCH_STATES: u32 = 6;
+
+/// Bucket `storage` ratchet version that ungates `bucket layout` v40 ([`Fsync::Wal`] and
+/// [`Record::wal`] UUIDv7) and `local wal` v1 (board 16717).
+pub const STORAGE_WAL: u32 = 7;
 
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
@@ -193,10 +201,16 @@ pub const FORMAT_STORAGE_V3: u32 = 37;
 /// of [`v38::Head`], acknowledged by their swaps.
 pub const FORMAT_STORAGE_V5: u32 = 38;
 
+/// Bucket layout format written when a bucket's `storage` ratchet is at version 6 (doc-28): taking
+/// records of [`v39::Record`] and per-epoch [`v39::EpochState`]s without [`Record::wal`].
+pub const FORMAT_STORAGE_V6: u32 = 39;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_EPOCH_STATES {
+    if storage >= STORAGE_WAL {
         FORMAT.current
+    } else if storage >= STORAGE_EPOCH_STATES {
+        FORMAT_STORAGE_V6
     } else if storage >= STORAGE_SHARED_FAST_WAL {
         FORMAT_STORAGE_V5
     } else if storage >= STORAGE_DISK_KIND {
@@ -206,6 +220,89 @@ pub const fn format_for_storage(storage: u32) -> u32 {
     } else {
         FORMAT_STORAGE_V1
     }
+}
+
+/// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub const fn is_valid_wal_uuid(uuid: [u8; 16]) -> bool {
+    (uuid[6] >> 4) == 0x7 && (uuid[8] >> 6) == 0b10
+}
+
+/// Generates a fresh RFC 9562 UUIDv7 (`48-bit unix_ts_ms | 0x7 | 12-bit rand_a | 0b10 | 62-bit rand_b`)
+/// identifying a POSIX WAL volume (board 16717).
+#[cfg(feature = "full")]
+pub fn new_wal_uuid_v7() -> [u8; 16] {
+    #[cfg(madsim)]
+    let (mut bytes, ts) = host_fs::sim_uuid_v7_source();
+    #[cfg(not(madsim))]
+    let (mut bytes, ts) = {
+        let mut bytes = [0u8; 16];
+        extent_keys::random::fill(&mut bytes);
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        (bytes, u64::try_from(ms).unwrap_or(u64::MAX))
+    };
+    let ts_be = ts.to_be_bytes();
+    bytes[0..6].copy_from_slice(&ts_be[2..8]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+/// Formats a 16-byte WAL UUID in canonical lowercase RFC 9562 hyphenated form
+/// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn format_wal_uuid(uuid: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    for (idx, &byte) in uuid.iter().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(h));
+            out.push(char::from(l));
+        }
+    }
+    out
+}
+
+/// Parses a canonical 36-character RFC 9562 hyphenated UUIDv7 string (case-insensitive).
+/// Returns `None` if malformed or if the version/variant bits are not UUIDv7.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn parse_wal_uuid(s: &str) -> Option<[u8; 16]> {
+    let raw = s.as_bytes();
+    if raw.len() != 36 {
+        return None;
+    }
+    let hex_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
+            b'a'..=b'f' => Some(b.wrapping_sub(b'a').wrapping_add(10)),
+            b'A'..=b'F' => Some(b.wrapping_sub(b'A').wrapping_add(10)),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    let mut pos: usize = 0;
+    for (idx, slot) in out.iter_mut().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            if *raw.get(pos)? != b'-' {
+                return None;
+            }
+            pos = pos.checked_add(1)?;
+        }
+        let hi = hex_nibble(*raw.get(pos)?)?;
+        let next = pos.checked_add(1)?;
+        let lo = hex_nibble(*raw.get(next)?)?;
+        *slot = (hi << 4) | lo;
+        pos = next.checked_add(1)?;
+    }
+    is_valid_wal_uuid(out).then_some(out)
 }
 
 /// cladefs: the prefix of every tenant's cells' objects: all the bucket's cells (TASK-364).
@@ -1311,6 +1408,12 @@ pub struct Head {
     /// ([`Record::level`], board 16425); none for a cell made without fast WAL, a record written
     /// before it named it, and heads of older formats.
     pub level: Option<Fsync>,
+    /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 identifying the POSIX WAL volume that
+    /// may currently hold acknowledged commits not yet uploaded to object storage for this cell.
+    /// Written via CAS before acknowledging WAL-backed commits and cleared via CAS as soon as
+    /// cold uploads catch up (or on clean close / startup drain). Always `None` on formats <= 39
+    /// and on deleted/shredded/unclaimed cells.
+    pub wal: Option<[u8; 16]>,
 }
 
 /// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
@@ -1413,19 +1516,23 @@ pub struct FastWal {
     pub active: Option<ActiveWal>,
 }
 
-/// cladefs: what a guest's fsync waits for in a cell (doc-12, doc-21, doc-29): its commit's level.
-/// The sync family (sync, syncfs, unmount) waits for [`Fsync::Replicated`] in a replicated cell,
-/// [`Fsync::FastWal`] in a fast-WAL cell, and for its upload in any other.
+/// cladefs: what a guest's fsync waits for in a cell (doc-12, doc-21, doc-29, board 16717): its
+/// commit's level. The sync family (sync, syncfs, unmount) waits for [`Fsync::Wal`] in a POSIX
+/// WAL cell, and for its upload in an [`Fsync::Ordered`] cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub enum Fsync {
     /// In the daemon's memory, in order: survives what leaves the daemon alive.
     #[default]
     Ordered,
-    /// On f+1 members' disks (or uploaded): survives the writer's host.
+    /// On f+1 members' disks (or uploaded): survives the writer's host (retired, kept for frozen
+    /// v31..=39 decoders).
     Replicated,
-    /// Appended to the cell's fast WAL in appendable zonal object storage (or uploaded): survives
-    /// the writer's host with stateless cache-only nodes (doc-29).
+    /// Appended to the cell's fast WAL in appendable zonal object storage (retired, kept for
+    /// frozen v35..=39 decoders).
     FastWal,
+    /// Appended and `fdatasync`ed to the host's POSIX WAL volume (local NVMe or attached zonal
+    /// block storage) with the WAL's UUIDv7 CAS-recorded in `<C>head` (board 16717).
+    Wal,
 }
 
 /// Frozen format 31 head types, kept for decoding existing version 31 heads (doc-28).
@@ -1611,7 +1718,7 @@ pub(crate) mod v32 {
 /// Frozen format 35 head type, kept for reading existing v35 heads and encoding heads on buckets
 /// whose `storage` ratchet is still at version 1 (doc-28, board 15005).
 pub(crate) mod v35 {
-    use super::{Replication, Version, v37};
+    use super::{Version, v37, v39};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -1633,7 +1740,7 @@ pub(crate) mod v35 {
         pub(crate) runs: Vec<(u64, u64)>,
         pub(crate) checkpoint: Option<(u64, u64)>,
         pub(crate) versions: Vec<Version>,
-        pub(crate) replication: Option<Replication>,
+        pub(crate) replication: Option<v39::Replication>,
         pub(crate) fast_wal: Option<v37::FastWal>,
     }
 
@@ -1656,7 +1763,7 @@ pub(crate) mod v35 {
                 runs: self.runs,
                 checkpoint: self.checkpoint,
                 versions: self.versions,
-                replication: self.replication,
+                replication: self.replication.map(v39::Replication::into_current),
                 fast_wal: self.fast_wal.map(v37::FastWal::into_current),
                 promoting: None,
                 ..super::Head::default()
@@ -1666,6 +1773,10 @@ pub(crate) mod v35 {
         pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
             let kind = match head.kind {
                 Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
+                None => None,
+            };
+            let replication = match &head.replication {
+                Some(r) => Some(v39::Replication::try_from_current(r)?),
                 None => None,
             };
             let fast_wal = match &head.fast_wal {
@@ -1689,7 +1800,7 @@ pub(crate) mod v35 {
                 runs: head.runs.clone(),
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
-                replication: head.replication.clone(),
+                replication,
                 fast_wal,
             })
         }
@@ -1699,7 +1810,7 @@ pub(crate) mod v35 {
 /// Frozen format 36 head type, kept for reading existing v36 heads and encoding heads on buckets
 /// whose `storage` ratchet is still at version 2 (doc-28, before `Kind::Disk` at storage v3).
 pub(crate) mod v36 {
-    use super::{Replication, Version, v37};
+    use super::{Version, v37, v39};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -1721,7 +1832,7 @@ pub(crate) mod v36 {
         pub(crate) runs: Vec<(u64, u64)>,
         pub(crate) checkpoint: Option<(u64, u64)>,
         pub(crate) versions: Vec<Version>,
-        pub(crate) replication: Option<Replication>,
+        pub(crate) replication: Option<v39::Replication>,
         pub(crate) fast_wal: Option<v37::FastWal>,
         pub(crate) promoting: Option<u64>,
     }
@@ -1745,7 +1856,7 @@ pub(crate) mod v36 {
                 runs: self.runs,
                 checkpoint: self.checkpoint,
                 versions: self.versions,
-                replication: self.replication,
+                replication: self.replication.map(v39::Replication::into_current),
                 fast_wal: self.fast_wal.map(v37::FastWal::into_current),
                 promoting: self.promoting,
                 ..super::Head::default()
@@ -1755,6 +1866,10 @@ pub(crate) mod v36 {
         pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
             let kind = match head.kind {
                 Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
+                None => None,
+            };
+            let replication = match &head.replication {
+                Some(r) => Some(v39::Replication::try_from_current(r)?),
                 None => None,
             };
             let fast_wal = match &head.fast_wal {
@@ -1778,7 +1893,7 @@ pub(crate) mod v36 {
                 runs: head.runs.clone(),
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
-                replication: head.replication.clone(),
+                replication,
                 fast_wal,
                 promoting: head.promoting,
             })
@@ -1790,7 +1905,7 @@ pub(crate) mod v36 {
 /// encoding heads on buckets whose `storage` ratchet is at version 3 or 4 (doc-28, before
 /// `ActiveWal::shared` at storage v5).
 pub(crate) mod v37 {
-    use super::{Fsync, Replication, Version};
+    use super::{Version, v39};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -1802,14 +1917,14 @@ pub(crate) mod v37 {
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
     pub(crate) struct FastWal {
-        pub(crate) fsync: Fsync,
+        pub(crate) fsync: v39::Fsync,
         pub(crate) active: Option<ActiveWal>,
     }
 
     impl FastWal {
         pub(crate) fn into_current(self) -> super::FastWal {
             super::FastWal {
-                fsync: self.fsync,
+                fsync: self.fsync.into_current(),
                 active: self.active.map(|a| super::ActiveWal {
                     epoch: a.epoch,
                     bucket: a.bucket,
@@ -1819,6 +1934,7 @@ pub(crate) mod v37 {
         }
 
         pub(crate) fn try_from_current(fw: &super::FastWal) -> Option<Self> {
+            let fsync = v39::Fsync::try_from_current(fw.fsync)?;
             let active = match &fw.active {
                 Some(a) => {
                     if a.shared.is_some() {
@@ -1828,7 +1944,7 @@ pub(crate) mod v37 {
                 }
                 None => None,
             };
-            Some(Self { fsync: fw.fsync, active })
+            Some(Self { fsync, active })
         }
     }
 
@@ -1850,7 +1966,7 @@ pub(crate) mod v37 {
         pub(crate) runs: Vec<(u64, u64)>,
         pub(crate) checkpoint: Option<(u64, u64)>,
         pub(crate) versions: Vec<Version>,
-        pub(crate) replication: Option<Replication>,
+        pub(crate) replication: Option<v39::Replication>,
         pub(crate) fast_wal: Option<FastWal>,
         pub(crate) promoting: Option<u64>,
     }
@@ -1874,7 +1990,7 @@ pub(crate) mod v37 {
                 runs: self.runs,
                 checkpoint: self.checkpoint,
                 versions: self.versions,
-                replication: self.replication,
+                replication: self.replication.map(v39::Replication::into_current),
                 fast_wal: self.fast_wal.map(FastWal::into_current),
                 promoting: self.promoting,
                 ..super::Head::default()
@@ -1882,6 +1998,10 @@ pub(crate) mod v37 {
         }
 
         pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
+            let replication = match &head.replication {
+                Some(r) => Some(v39::Replication::try_from_current(r)?),
+                None => None,
+            };
             let fast_wal = match &head.fast_wal {
                 Some(fw) => Some(FastWal::try_from_current(fw)?),
                 None => None,
@@ -1903,7 +2023,7 @@ pub(crate) mod v37 {
                 runs: head.runs.clone(),
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
-                replication: head.replication.clone(),
+                replication,
                 fast_wal,
                 promoting: head.promoting,
             })
@@ -1915,7 +2035,7 @@ pub(crate) mod v37 {
 /// taking [`Record`] and per-epoch [`EpochState`]s, written still on buckets whose `storage` ratchet
 /// is at version 5, and read through [`Head`].
 pub mod v38 {
-    use super::{Fsync, Replication, Version};
+    use super::{Version, v39};
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -1936,14 +2056,14 @@ pub mod v38 {
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
     pub struct FastWal {
-        pub fsync: Fsync,
+        pub(crate) fsync: v39::Fsync,
         pub active: Option<ActiveWal>,
     }
 
     impl FastWal {
         pub(crate) fn into_current(self) -> super::FastWal {
             super::FastWal {
-                fsync: self.fsync,
+                fsync: self.fsync.into_current(),
                 active: self.active.map(|active| super::ActiveWal {
                     epoch: active.epoch,
                     bucket: active.bucket,
@@ -1958,8 +2078,9 @@ pub mod v38 {
         }
 
         /// `fw` as 38 holds it: none if it names a stream of `fast wal` v3, by its key, which only
-        /// 39 holds.
+        /// 39 holds, or `Fsync::Wal`, which only 40 holds.
         pub(crate) fn of(fw: &super::FastWal) -> Option<Self> {
+            let fsync = v39::Fsync::try_from_current(fw.fsync)?;
             let active = match &fw.active {
                 Some(active) => Some(ActiveWal {
                     epoch: active.epoch,
@@ -1976,7 +2097,7 @@ pub mod v38 {
                 }),
                 None => None,
             };
-            Some(Self { fsync: fw.fsync, active })
+            Some(Self { fsync, active })
         }
     }
 
@@ -1998,7 +2119,7 @@ pub mod v38 {
         pub runs: Vec<(u64, u64)>,
         pub checkpoint: Option<(u64, u64)>,
         pub versions: Vec<Version>,
-        pub replication: Option<Replication>,
+        pub(crate) replication: Option<v39::Replication>,
         pub fast_wal: Option<FastWal>,
         pub promoting: Option<u64>,
     }
@@ -2022,7 +2143,7 @@ pub mod v38 {
                 runs: self.runs,
                 checkpoint: self.checkpoint,
                 versions: self.versions,
-                replication: self.replication,
+                replication: self.replication.map(v39::Replication::into_current),
                 fast_wal: self.fast_wal.map(FastWal::into_current),
                 promoting: self.promoting,
                 ..super::Head::default()
@@ -2030,8 +2151,12 @@ pub mod v38 {
         }
 
         /// `head` as format 38 holds it: what a head of an older format, or one of 38, holds; none
-        /// if it names a stream of `fast wal` v3, which only 39 holds.
+        /// if it names a stream of `fast wal` v3 (39+) or `Fsync::Wal` (40+).
         pub fn try_of(head: &super::Head) -> Option<Self> {
+            let replication = match &head.replication {
+                Some(r) => Some(v39::Replication::try_from_current(r)?),
+                None => None,
+            };
             let fast_wal = match &head.fast_wal {
                 Some(fw) => Some(FastWal::of(fw)?),
                 None => None,
@@ -2053,7 +2178,7 @@ pub mod v38 {
                 runs: head.runs.clone(),
                 checkpoint: head.checkpoint,
                 versions: head.versions.clone(),
-                replication: head.replication.clone(),
+                replication,
                 fast_wal,
                 promoting: head.promoting,
             })
@@ -2061,10 +2186,201 @@ pub mod v38 {
     }
 }
 
-/// cladefs: a cell's taking record, format 39 (doc-33, board 16319): its head object, which holds
-/// what a take, a deletion, a shred, a key rotation and a promotion's cutover change, and is
-/// written by those alone, with the condition every head write has (S3 If-Match, GCS generation,
-/// Azure ETag). A writer's progress is in its [`EpochState`]s; no commit writes the record.
+/// Frozen format 39 types (doc-28, board 16717): 3-variant [`Fsync`] (`Ordered`, `Replicated`,
+/// `FastWal`), [`Record`] without `wal: Option<[u8; 16]>`, and [`EpochState`], kept for decoding
+/// existing format 35..=39 objects and encoding format 39 objects on buckets gated at `storage` v6.
+pub(crate) mod v39 {
+    use super::{ActiveWal, Configuration, Version};
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(
+        Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint,
+    )]
+    pub(crate) enum Fsync {
+        #[default]
+        Ordered,
+        Replicated,
+        FastWal,
+    }
+
+    impl Fsync {
+        pub(crate) fn into_current(self) -> super::Fsync {
+            match self {
+                Self::Ordered => super::Fsync::Ordered,
+                Self::Replicated => super::Fsync::Replicated,
+                Self::FastWal => super::Fsync::FastWal,
+            }
+        }
+
+        pub(crate) fn try_from_current(fsync: super::Fsync) -> Option<Self> {
+            match fsync {
+                super::Fsync::Ordered => Some(Self::Ordered),
+                super::Fsync::Replicated => Some(Self::Replicated),
+                super::Fsync::FastWal => Some(Self::FastWal),
+                super::Fsync::Wal => None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Wish {
+        pub(crate) f: u8,
+        pub(crate) fsync: Fsync,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Replication {
+        pub(crate) wish: Wish,
+        pub(crate) configuration: Option<Configuration>,
+    }
+
+    impl Replication {
+        pub(crate) fn into_current(self) -> super::Replication {
+            super::Replication {
+                wish: super::Wish { f: self.wish.f, fsync: self.wish.fsync.into_current() },
+                configuration: self.configuration,
+            }
+        }
+
+        pub(crate) fn try_from_current(r: &super::Replication) -> Option<Self> {
+            Some(Self {
+                wish: Wish { f: r.wish.f, fsync: Fsync::try_from_current(r.wish.fsync)? },
+                configuration: r.configuration.clone(),
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct FastWal {
+        pub(crate) fsync: Fsync,
+        pub(crate) active: Option<ActiveWal>,
+    }
+
+    impl FastWal {
+        pub(crate) fn into_current(self) -> super::FastWal {
+            super::FastWal { fsync: self.fsync.into_current(), active: self.active }
+        }
+
+        pub(crate) fn try_from_current(fw: &super::FastWal) -> Option<Self> {
+            Some(Self { fsync: Fsync::try_from_current(fw.fsync)?, active: fw.active.clone() })
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct EpochState {
+        pub(crate) format: u32,
+        pub(crate) epoch: u64,
+        pub(crate) n: u64,
+        pub(crate) end: u64,
+        pub(crate) runs: Vec<(u64, u64)>,
+        pub(crate) closed_end: u64,
+        pub(crate) checkpoint: Option<(u64, u64)>,
+        pub(crate) versions: Vec<Version>,
+        pub(crate) dropped: Vec<u64>,
+        pub(crate) fast_wal: Option<FastWal>,
+    }
+
+    impl EpochState {
+        pub(crate) fn into_current(self) -> super::EpochState {
+            super::EpochState {
+                format: self.format,
+                epoch: self.epoch,
+                n: self.n,
+                end: self.end,
+                runs: self.runs,
+                closed_end: self.closed_end,
+                checkpoint: self.checkpoint,
+                versions: self.versions,
+                dropped: self.dropped,
+                fast_wal: self.fast_wal.map(FastWal::into_current),
+            }
+        }
+
+        pub(crate) fn try_from_current(state: &super::EpochState) -> Option<Self> {
+            let fast_wal = match &state.fast_wal {
+                Some(fw) => Some(FastWal::try_from_current(fw)?),
+                None => None,
+            };
+            Some(Self {
+                format: super::FORMAT_STORAGE_V6,
+                epoch: state.epoch,
+                n: state.n,
+                end: state.end,
+                runs: state.runs.clone(),
+                closed_end: state.closed_end,
+                checkpoint: state.checkpoint,
+                versions: state.versions.clone(),
+                dropped: state.dropped.clone(),
+                fast_wal,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Record {
+        pub(crate) format: u32,
+        pub(crate) owner: u64,
+        pub(crate) made: crate::record::Made,
+        pub(crate) kind: Option<crate::cell::Kind>,
+        pub(crate) keks: Vec<crate::keys::Kek>,
+        pub(crate) shredded: bool,
+        pub(crate) deks: Vec<crate::keys::Dek>,
+        pub(crate) inherited: Vec<crate::keys::InheritedDek>,
+        pub(crate) epoch: u64,
+        pub(crate) holder: u64,
+        pub(crate) token: u64,
+        pub(crate) swaps: u64,
+        pub(crate) promoting: Option<u64>,
+        pub(crate) opened: Option<u64>,
+        pub(crate) legacy: Option<EpochState>,
+        pub(crate) paths_from: u64,
+        pub(crate) origin_paths_from: Option<u64>,
+        pub(crate) level: Option<Fsync>,
+    }
+
+    impl Record {
+        pub(crate) fn try_from_current(record: &super::Record) -> Option<Self> {
+            if record.wal.is_some() {
+                return None;
+            }
+            let level = match record.level {
+                Some(level) => Some(Fsync::try_from_current(level)?),
+                None => None,
+            };
+            let legacy = match &record.legacy {
+                Some(legacy) => Some(EpochState::try_from_current(legacy)?),
+                None => None,
+            };
+            Some(Self {
+                format: super::FORMAT_STORAGE_V6,
+                owner: record.owner,
+                made: record.made,
+                kind: record.kind,
+                keks: record.keks.clone(),
+                shredded: record.shredded,
+                deks: record.deks.clone(),
+                inherited: record.inherited.clone(),
+                epoch: record.epoch,
+                holder: record.holder,
+                token: record.token,
+                swaps: record.swaps,
+                promoting: record.promoting,
+                opened: record.opened,
+                legacy,
+                paths_from: record.paths_from,
+                origin_paths_from: record.origin_paths_from,
+                level,
+            })
+        }
+    }
+}
+
+/// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
+/// 16717): its head object, which holds what a take, a deletion, a shred, a key rotation, a
+/// promotion's cutover, and a POSIX WAL attach/detach change, with the condition every head write
+/// has (S3 If-Match, GCS generation, Azure ETag). A writer's progress is in its [`EpochState`]s;
+/// no ordinary commit writes the record.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct Record {
     /// [`FORMAT`], 39 or later, first, as every head's.
@@ -2105,21 +2421,21 @@ pub struct Record {
     /// layout's key, tried in turn.
     pub origin_paths_from: Option<u64>,
     /// The level its maker made the cell at (board 16425; the user, 2026-12-06, in conversation):
-    /// its fast WAL and its guest's fsync level, None for a cell made without fast WAL; set by its
-    /// making, and carried by every write of the record after, as `made` is. What a taker of the
-    /// epoch opened goes by while no state of the cell names a fast WAL ([`Head::unstated_level`]):
-    /// a cell made at the Fast WAL level, its epoch 1's WAL named by its zonal made record alone,
-    /// which a host that can't serve that level finds none of, and refuses rather than open it at
-    /// the Ordered level. A record of 39 written before it ([`v39_first::Record`]) decodes naming
-    /// none.
+    /// `Ordered`, `FastWal`, or `Wal`, of a cell made at layout 39+; set by its making, and
+    /// carried by every write of the record after, as `made` is. A record of 39 written before it
+    /// ([`v39_first::Record`]) decodes naming none.
     pub level: Option<Fsync>,
+    /// Format 40 (board 16717): RFC 9562 UUIDv7 naming the POSIX WAL volume that may hold
+    /// acknowledged commits not yet uploaded to object storage for this cell. Always `None` on
+    /// format 39 records and on deleted, shredded, promoting, or unclaimed (`epoch == 0`) records.
+    pub wal: Option<[u8; 16]>,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
-/// cell's level ([`Record::level`], board 16425): its fields, in order, which a record's bytes
-/// begin with still; frozen, so that a record they wrote is read ([`Record::decode`]).
+/// cell's level ([`Record::level`], board 16425): its fields, in order, which a format 39 record's
+/// bytes begin with; frozen, so that a record they wrote is read ([`Record::decode`]).
 pub mod v39_first {
-    use super::EpochState;
+    use super::v39;
     use fprint::TypeFingerprint;
     use serde::{Deserialize, Serialize};
 
@@ -2139,14 +2455,14 @@ pub mod v39_first {
         pub swaps: u64,
         pub promoting: Option<u64>,
         pub opened: Option<u64>,
-        pub legacy: Option<EpochState>,
+        pub(crate) legacy: Option<v39::EpochState>,
         pub paths_from: u64,
         pub origin_paths_from: Option<u64>,
     }
 
     impl Record {
         /// The record, naming `level`: none of a record its first writers wrote.
-        pub(crate) fn naming(self, level: Option<super::Fsync>) -> super::Record {
+        pub(crate) fn naming(self, level: Option<v39::Fsync>) -> super::Record {
             super::Record {
                 format: self.format,
                 owner: self.owner,
@@ -2162,10 +2478,11 @@ pub mod v39_first {
                 swaps: self.swaps,
                 promoting: self.promoting,
                 opened: self.opened,
-                legacy: self.legacy,
+                legacy: self.legacy.map(v39::EpochState::into_current),
                 paths_from: self.paths_from,
                 origin_paths_from: self.origin_paths_from,
-                level,
+                level: level.map(v39::Fsync::into_current),
+                wal: None,
             }
         }
     }
@@ -2200,7 +2517,7 @@ pub struct EpochState {
 }
 
 impl Record {
-    /// `head`'s record: what its taking holds, its progress none of. Of this format, 39.
+    /// `head`'s record: what its taking holds, its progress none of. Of this format, 40.
     pub fn of(head: &Head) -> Self {
         Self {
             format: FORMAT.current,
@@ -2221,6 +2538,7 @@ impl Record {
             paths_from: head.paths.from,
             origin_paths_from: head.origin().and(head.origin_paths).map(|paths| paths.from),
             level: head.level,
+            wal: head.wal,
         }
     }
 
@@ -2234,10 +2552,11 @@ impl Record {
     pub fn decode(cell: CellId, bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
-        if format < 39 {
-            return Err(crate::Error::Format { cell, format });
-        }
-        let record = Self::decode_fields(bytes)?;
+        let record = match format {
+            39 => Self::decode_v39_fields(bytes)?,
+            40 => decode::<Self>(bytes)?,
+            _ => return Err(crate::Error::Format { cell, format }),
+        };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
         if record.epoch == Head::FINAL.saturating_sub(1) {
             return corrupt(format!("live epoch {} exhausted (adjacent to FINAL)", record.epoch));
@@ -2281,25 +2600,65 @@ impl Record {
                 record.origin_paths_from, record.made
             ));
         }
-        // Its level, its making's (board 16425): Ordered or Fast WAL, of a cell made at layout 39,
-        // which a making claims at epoch 1, opening it there; never of a 38 head a claim converted.
-        if let Some(level) = record.level
-            && (level == Fsync::Replicated || record.opened != Some(1) || record.legacy.is_some())
-        {
-            return corrupt(format!(
-                "level {level:?} of a cell opened at {:?}, legacy {}",
-                record.opened,
-                record.legacy.is_some()
-            ));
+        // Its level (board 16425, board 16717, review 899 #5291):
+        // - `Fsync::Replicated` is retired and never valid.
+        // - `Fsync::Ordered` / `Fsync::FastWal` came only from layout 39+ creation (`opened ==
+        //   Some(1)` and no `legacy` layout-38 bridge).
+        // - `Fsync::Wal` (v40+) may be enabled on a cell converted from layout 38 after ratcheting
+        //   to storage v7 (`legacy.is_some()` or `paths_from > 1` once state clears `legacy`),
+        //   while still refusing unclaimed (`epoch == 0`) or never-opened (`opened == None &&
+        //   legacy == None && paths_from <= 1`) records.
+        if let Some(level) = record.level {
+            let invalid = match level {
+                Fsync::Replicated => true,
+                Fsync::Wal => {
+                    record.epoch == 0
+                        || (record.opened.is_none()
+                            && record.legacy.is_none()
+                            && record.paths_from <= 1)
+                }
+                Fsync::Ordered | Fsync::FastWal => {
+                    record.opened != Some(1) || record.legacy.is_some()
+                }
+            };
+            if invalid {
+                return corrupt(format!(
+                    "level {level:?} of a cell epoch {}, opened {:?}, legacy {}, paths_from {}",
+                    record.epoch,
+                    record.opened,
+                    record.legacy.is_some(),
+                    record.paths_from
+                ));
+            }
+        }
+        // Format 40 POSIX WAL identity (board 16717): must be a valid RFC 9562 UUIDv7 and present
+        // only on an active, claimed, non-deleted, non-shredded, non-promoting record.
+        if let Some(wal) = record.wal {
+            if !is_valid_wal_uuid(wal) {
+                return corrupt(format!("invalid WAL UUIDv7 {}", format_wal_uuid(wal)));
+            }
+            if record.deleted()
+                || record.shredded
+                || record.epoch == 0
+                || record.promoting.is_some()
+            {
+                return corrupt(format!(
+                    "WAL {} on non-active record (epoch {}, shredded {}, promoting {:?})",
+                    format_wal_uuid(wal),
+                    record.epoch,
+                    record.shredded,
+                    record.promoting
+                ));
+            }
         }
         Ok(record)
     }
 
-    /// The fields `bytes` encode, unchecked: [`v39_first::Record`]'s, then, from the writers that
-    /// name it on, its level (board 16425): bytes ending with the first ones name none. Nothing
-    /// may follow.
+    /// Decodes a frozen format 39 taking record's fields, unchecked: [`v39_first::Record`]'s,
+    /// then, from the writers that name it on, its level (`Option<v39::Fsync>`, board 16425):
+    /// bytes ending with the first ones name none. Nothing may follow.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    fn decode_fields(bytes: &[u8]) -> Result<Self, crate::Error> {
+    fn decode_v39_fields(bytes: &[u8]) -> Result<Self, crate::Error> {
         let options = bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes();
         // A reader of a slice, which a read moves past what it read.
         let mut rest = bytes;
@@ -2308,11 +2667,37 @@ impl Record {
             .map_err(|error| crate::Error::Corrupt(error.to_string()))?;
         let level = match rest.is_empty() {
             true => None,
-            false => decode::<Option<Fsync>>(rest)?,
+            false => decode::<Option<v39::Fsync>>(rest)?,
         };
         Ok(first.naming(level))
     }
 
+    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717): writes format 40 when
+    /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when `storage ==
+    /// STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)` with
+    /// [`crate::Error::FormatGated`]).
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if storage >= STORAGE_WAL {
+            return Ok((FORMAT.current, encode(&Self { format: FORMAT.current, ..self.clone() })));
+        }
+        if storage < STORAGE_EPOCH_STATES {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_EPOCH_STATES,
+                gated: storage,
+            });
+        }
+        let v39 = v39::Record::try_from_current(self).ok_or(crate::Error::FormatGated {
+            family: "storage",
+            needed: STORAGE_WAL,
+            gated: storage,
+        })?;
+        Ok((FORMAT_STORAGE_V6, encode(&v39)))
+    }
+
+    /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must
+    /// call [`Self::encode_for_storage`] with the bucket's storage gate, doc-28).
+    #[cfg(any(test, feature = "testing"))]
     pub fn encode(&self) -> Vec<u8> {
         encode(&Self { format: FORMAT.current, ..self.clone() })
     }
@@ -2359,10 +2744,11 @@ impl EpochState {
     pub fn decode(cell: CellId, epoch: u64, n: u64, bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
-        if format < 39 {
-            return Err(crate::Error::Format { cell, format });
-        }
-        let state: Self = decode(bytes)?;
+        let state: Self = match format {
+            39 => decode::<v39::EpochState>(bytes)?.into_current(),
+            40 => decode(bytes)?,
+            _ => return Err(crate::Error::Format { cell, format }),
+        };
         if (state.epoch, state.n) != (epoch, n) {
             return Err(crate::Error::Corrupt(format!(
                 "{}: holds the state of {}.{}",
@@ -2375,6 +2761,31 @@ impl EpochState {
         Ok(state)
     }
 
+    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40 when
+    /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::EpochState`]) when `storage ==
+    /// STORAGE_EPOCH_STATES`.
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if storage >= STORAGE_WAL {
+            return Ok((FORMAT.current, encode(&Self { format: FORMAT.current, ..self.clone() })));
+        }
+        if storage < STORAGE_EPOCH_STATES {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_EPOCH_STATES,
+                gated: storage,
+            });
+        }
+        let v39 = v39::EpochState::try_from_current(self).ok_or(crate::Error::FormatGated {
+            family: "storage",
+            needed: STORAGE_WAL,
+            gated: storage,
+        })?;
+        Ok((FORMAT_STORAGE_V6, encode(&v39)))
+    }
+
+    /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must
+    /// call [`Self::encode_for_storage`], doc-28).
+    #[cfg(any(test, feature = "testing"))]
     pub fn encode(&self) -> Vec<u8> {
         encode(&Self { format: FORMAT.current, ..self.clone() })
     }
@@ -2410,6 +2821,9 @@ impl EpochState {
         if self.versions.iter().any(|version| version.at >= self.end) {
             return corrupt(format!("a version past end {}", self.end));
         }
+        if self.fast_wal.as_ref().is_some_and(|fw| fw.fsync == Fsync::Wal) {
+            return corrupt("retired fast_wal field cannot carry Fsync::Wal".into());
+        }
         if let Some(shared) =
             self.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).and_then(|a| a.shared)
             && (shared.host_incarnation == 0
@@ -2434,11 +2848,12 @@ pub struct Wish {
 }
 
 impl Wish {
-    /// A wish of `f` and `fsync`, unless `f` is past [`MAX_F`], `fsync` is [`Fsync::FastWal`]
-    /// (which belongs on [`Head::fast_wal`], not replication), or `fsync` waits for copies an f of
-    /// 0 never makes.
+    /// A wish of `f` and `fsync`, unless `f` is past [`MAX_F`], `fsync` is [`Fsync::FastWal`] or
+    /// [`Fsync::Wal`], or `fsync` waits for copies an f of 0 never makes.
     pub fn new(f: u8, fsync: Fsync) -> Option<Self> {
-        (f <= MAX_F && fsync != Fsync::FastWal && !(f == 0 && fsync == Fsync::Replicated))
+        (f <= MAX_F
+            && !matches!(fsync, Fsync::FastWal | Fsync::Wal)
+            && !(f == 0 && fsync == Fsync::Replicated))
             .then_some(Self { f, fsync })
     }
 }
@@ -2604,6 +3019,13 @@ impl Head {
     /// STORAGE_PROMOTING_HEAD` (refusing `Kind::Disk`), or v35 when `storage < 2` (refusing
     /// `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if self.wal.is_some() || self.level == Some(Fsync::Wal) {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_WAL,
+                gated: storage,
+            });
+        }
         if storage >= STORAGE_SHARED_FAST_WAL {
             let head = v38::Head::try_of(self).ok_or(crate::Error::FormatGated {
                 family: "storage",
@@ -2729,6 +3151,7 @@ impl Head {
             paths: Paths { from: record.paths_from },
             origin_paths: record.origin_paths_from.map(|from| Paths { from }),
             level: record.level,
+            wal: record.wal,
         }))
     }
 
@@ -3496,7 +3919,7 @@ mod tests {
             let record = Record { level, ..Record::of(head) };
             Record::decode(TEST_CELL, &record.encode()).map(|record| record.level)
         };
-        for level in [None, Some(Fsync::Ordered), Some(Fsync::FastWal)] {
+        for level in [None, Some(Fsync::Ordered), Some(Fsync::FastWal), Some(Fsync::Wal)] {
             assert_eq!(decoded(&made, level), Ok(level), "{level:?}");
             // Taken since, and deleted: the making's level carried.
             let taken = Head { epoch: 2, ..made.clone() };
@@ -3509,14 +3932,27 @@ mod tests {
         assert!(corrupt(&made, Some(Fsync::Replicated)), "a retired level");
         let unopened = Head { opened: None, ..made.clone() };
         assert!(corrupt(&unopened, Some(Fsync::FastWal)), "a level of a cell no making opened");
+        assert!(corrupt(&unopened, Some(Fsync::Wal)), "Fsync::Wal of a cell no making opened");
         let claimed = Head { epoch: 3, opened: Some(3), ..made.clone() };
         assert!(corrupt(&claimed, Some(Fsync::FastWal)), "a level of a cell a claim opened");
         let legacy = Some(EpochState { epoch: 1, ..EpochState::default() });
         let converted = Head { epoch: 2, legacy, paths: Paths { from: 2 }, ..made.clone() };
         assert!(corrupt(&converted, Some(Fsync::FastWal)), "a level of a converted 38 head");
+        assert_eq!(
+            decoded(&converted, Some(Fsync::Wal)),
+            Ok(Some(Fsync::Wal)),
+            "Fsync::Wal is allowed on a converted 38 head after storage v7 ratchet"
+        );
+        let converted_post_state =
+            Head { epoch: 3, opened: None, legacy: None, paths: Paths { from: 2 }, ..made.clone() };
+        assert_eq!(
+            decoded(&converted_post_state, Some(Fsync::Wal)),
+            Ok(Some(Fsync::Wal)),
+            "Fsync::Wal remains valid once state clears legacy on a converted 38 head"
+        );
         assert_eq!(decoded(&converted, None), Ok(None));
 
-        // A record of its first writers, its bytes ending with `origin_paths_from`: no level.
+        // A record of 39's first writers, its bytes ending with `origin_paths_from`: no level.
         let first = v39_first::Record {
             format: 39,
             owner: 7,
@@ -3528,17 +3964,119 @@ mod tests {
         let bytes = encode(&first);
         let read = Record::decode(TEST_CELL, &bytes).expect("a record of its first writers");
         assert_eq!(read, first.clone().naming(None));
-        // Its fields are the record's first: a record naming none of a level is its bytes and one.
-        let named = Record::of(&Head { owner: 7, ..made.clone() }).encode();
-        assert_eq!(named.len(), bytes.len() + 1);
-        assert_eq!(named[..bytes.len()], bytes[..]);
-        // Anything past its level, or past its fields but no level, is refused.
+        // v39 records with level=None are `first`'s bytes plus 1 byte (Option::None).
+        let (fmt39, named39) = Record::of(&Head { owner: 7, ..made.clone() })
+            .encode_for_storage(STORAGE_EPOCH_STATES)
+            .unwrap();
+        assert_eq!(fmt39, FORMAT_STORAGE_V6);
+        assert_eq!(named39.len(), bytes.len() + 1);
+        assert_eq!(named39[..bytes.len()], bytes[..]);
+        // v40 records append `wal: Option<[u8; 16]>` (1 byte for None).
+        let named40 = Record::of(&Head { owner: 7, ..made.clone() }).encode();
+        assert_eq!(named40.len(), bytes.len() + 2);
+        // Anything past its fields, or past v39's fields with a bad tag, is refused.
         let mut trailing = Record { level: Some(Fsync::FastWal), ..read.clone() }.encode();
         trailing.push(0);
         assert!(matches!(Record::decode(TEST_CELL, &trailing), Err(crate::Error::Corrupt(_))));
         let mut unlevelled = bytes.clone();
         unlevelled.push(9);
         assert!(matches!(Record::decode(TEST_CELL, &unlevelled), Err(crate::Error::Corrupt(_))));
+    }
+
+    /// Board 16717: format 40 `Record::wal` UUIDv7 validation, storage 6->7 gating, and refusal
+    /// of illegal combinations (invalid UUIDv7 bits, deleted/shredded/unclaimed/promoting records,
+    /// forged v39 records carrying `wal` or `Fsync::Wal`).
+    #[test]
+    fn record_wal_uuid_and_storage_v7_gating() {
+        let valid_uuid: [u8; 16] = [
+            0x01, 0x95, 0xa3, 0xb2, 0xc4, 0xd5, 0x7a, 0xbc, 0x91, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        assert!(is_valid_wal_uuid(valid_uuid));
+        let formatted = format_wal_uuid(valid_uuid);
+        assert_eq!(formatted, "0195a3b2-c4d5-7abc-9123-456789abcdef");
+        assert_eq!(parse_wal_uuid(&formatted), Some(valid_uuid));
+        assert_eq!(parse_wal_uuid(&formatted.to_uppercase()), Some(valid_uuid));
+        assert_eq!(parse_wal_uuid("00000000-0000-0000-0000-000000000000"), None);
+        assert_eq!(parse_wal_uuid("not-a-uuid"), None);
+        assert!(!is_valid_wal_uuid([0u8; 16]));
+        // Wrong version nibble (v4 instead of v7).
+        let mut v4 = valid_uuid;
+        v4[6] = (v4[6] & 0x0f) | 0x40;
+        assert!(!is_valid_wal_uuid(v4));
+        // Wrong variant bits (0b00 instead of 0b10).
+        let mut bad_variant = valid_uuid;
+        bad_variant[8] &= 0x3f;
+        assert!(!is_valid_wal_uuid(bad_variant));
+
+        #[cfg(feature = "full")]
+        {
+            let generated = new_wal_uuid_v7();
+            assert!(is_valid_wal_uuid(generated));
+            assert_eq!(parse_wal_uuid(&format_wal_uuid(generated)), Some(generated));
+        }
+
+        let live = Head {
+            format: FORMAT.current,
+            epoch: 2,
+            holder: 9,
+            opened: Some(1),
+            paths: Paths::NEW,
+            wal: Some(valid_uuid),
+            level: Some(Fsync::Wal),
+            ..Head::default()
+        };
+        let rec = Record::of(&live);
+        // Storage v6 must refuse `wal.is_some()` and `level == Some(Fsync::Wal)`.
+        assert!(matches!(
+            rec.encode_for_storage(STORAGE_EPOCH_STATES),
+            Err(crate::Error::FormatGated { needed: STORAGE_WAL, gated: STORAGE_EPOCH_STATES, .. })
+        ));
+        assert!(matches!(
+            Record { wal: None, ..rec.clone() }.encode_for_storage(STORAGE_EPOCH_STATES),
+            Err(crate::Error::FormatGated { needed: STORAGE_WAL, gated: STORAGE_EPOCH_STATES, .. })
+        ));
+        assert!(matches!(
+            Record { level: None, ..rec.clone() }.encode_for_storage(STORAGE_EPOCH_STATES),
+            Err(crate::Error::FormatGated { needed: STORAGE_WAL, gated: STORAGE_EPOCH_STATES, .. })
+        ));
+        // Storage v7 encodes v40 and decodes back faithfully.
+        let (fmt, bytes) = rec.encode_for_storage(STORAGE_WAL).unwrap();
+        assert_eq!(fmt, 40);
+        let decoded = Record::decode(TEST_CELL, &bytes).unwrap();
+        assert_eq!(decoded.wal, Some(valid_uuid));
+        assert_eq!(decoded.level, Some(Fsync::Wal));
+
+        // Forging a v40 record's format down to 39 must fail decode (either `Fsync::Wal`
+        // discriminant or trailing `wal` bytes).
+        let mut forged = bytes.clone();
+        forged[..4].copy_from_slice(&39u32.to_le_bytes());
+        assert!(matches!(Record::decode(TEST_CELL, &forged), Err(crate::Error::Corrupt(_))));
+
+        let mut forged_wal_only =
+            Record { level: None, ..rec.clone() }.encode_for_storage(STORAGE_WAL).unwrap().1;
+        forged_wal_only[..4].copy_from_slice(&39u32.to_le_bytes());
+        assert!(matches!(
+            Record::decode(TEST_CELL, &forged_wal_only),
+            Err(crate::Error::Corrupt(_))
+        ));
+
+        // Illegal combinations on v40 decode must be rejected as corrupt.
+        for bad in [
+            Record { wal: Some([0u8; 16]), ..rec.clone() },
+            Record { wal: Some(v4), ..rec.clone() },
+            Record { wal: Some(bad_variant), ..rec.clone() },
+            Record { epoch: Head::FINAL, ..rec.clone() },
+            Record { shredded: true, ..rec.clone() },
+            Record { epoch: 0, opened: None, level: None, ..rec.clone() },
+            Record { promoting: Some(42), ..rec.clone() },
+        ] {
+            let encoded = bad.encode();
+            assert!(
+                matches!(Record::decode(TEST_CELL, &encoded), Err(crate::Error::Corrupt(_))),
+                "illegal v40 record must be rejected: {bad:?}"
+            );
+        }
     }
 
     /// TASK-394, TASK-395.2: every kind of a cell's objects is the cell's, the head slots of

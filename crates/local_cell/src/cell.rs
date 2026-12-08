@@ -296,6 +296,37 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
     /// host dies skips `close()` just as a killed process does (doc-24, board 16323).
     incarnation: node_local::Incarnation,
+    /// Enabled on `Fsync::Wal` cells after startup WAL replay so subsequent commits capture
+    /// metadata into [`Self::wal_captures`] for the host-shared POSIX WAL (board 16717).
+    wal_capture: std::sync::atomic::AtomicBool,
+    /// Ordered queue of commits pending write to the host-shared POSIX WAL (drained on
+    /// `Uploader::make_wal_durable` and discarded as cold uploads acknowledge them).
+    wal_captures: std::sync::Mutex<std::collections::VecDeque<WalCapture>>,
+}
+
+/// Metadata captured by [`LocalCell`] for one commit when POSIX WAL capture is enabled
+/// (board 16717). Extent bytes are read lazily from `read_kept` only if the commit is flushed to
+/// the POSIX WAL before cold object storage acknowledges it.
+#[derive(Clone, Debug)]
+pub(crate) struct WalCapture {
+    pub epoch: u64,
+    pub kind: WalCaptureKind,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum WalCaptureKind {
+    Data {
+        extents: Vec<(ExtentId, u64)>,
+        frees: Vec<ExtentId>,
+        root: Option<Vec<u8>>,
+        capacity: Option<u64>,
+        next_sequence: u64,
+    },
+    Version {
+        cut: NewVersion,
+        capacity: Option<u64>,
+        next_sequence: u64,
+    },
 }
 
 /// Active read pins per ephemeral segment number, shared across all openings of a cell directory
@@ -1785,8 +1816,12 @@ impl<D: Dir> ClaimedReadOnly<D> {
         let root = state.root.unwrap_or_default();
         let (disk_bytes, disk_charged) =
             self.dir.footprint().map_or((0, 0), |fp| (fp.bytes(), fp.charged()));
-        let durability =
-            crate::upload::InspectedDurability { uploaded: cold_uploaded, pending_bytes };
+        let durability = crate::upload::InspectedDurability {
+            uploaded: cold_uploaded,
+            pending_bytes,
+            fsync: taken.head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered),
+            wal: taken.head.wal,
+        };
         Ok(InspectedMetadata {
             cell: self.file.cell,
             kind: self.file.kind,
@@ -1980,6 +2015,8 @@ impl<D: Dir> LocalCell<D> {
             ephemeral_punched: std::sync::Mutex::new(BTreeSet::new()),
             punch_pins,
             incarnation: node_local::Incarnation::now(),
+            wal_capture: std::sync::atomic::AtomicBool::new(false),
+            wal_captures: std::sync::Mutex::new(std::collections::VecDeque::new()),
         }
     }
 }
@@ -2440,6 +2477,15 @@ impl<D: Dir> LocalCell<D> {
     /// take too: none lands between the check and the commit. Returns the commit's number: the
     /// version is local until the bucket acknowledges it ([`LocalCell::local_versions`]).
     pub async fn commit_version(&self, cut: NewVersion, quiescent: bool) -> Result<u64, Error> {
+        self.commit_version_inner(cut, quiescent, None).await
+    }
+
+    async fn commit_version_inner(
+        &self,
+        cut: NewVersion,
+        quiescent: bool,
+        explicit_capacity: Option<u64>,
+    ) -> Result<u64, Error> {
         let committing = self.acquire_committing().await?;
         let epoch = {
             let mut state = self.between_writes(&committing).await?;
@@ -2450,7 +2496,8 @@ impl<D: Dir> LocalCell<D> {
                 return Err(anyhow::Error::new(NotQuiescent)
                     .context("its guest filled a segment since its last commit"));
             }
-            let cut_in = crate::upload::blocking(|| self.cut_in(&mut state, cut));
+            let cut_in =
+                crate::upload::blocking(|| self.cut_in(&mut state, cut, explicit_capacity));
             if let Err(error) = &cut_in
                 && !is_transient_io(error)
             {
@@ -3843,6 +3890,21 @@ impl<D: Dir> LocalCell<D> {
         let bucket_seg = state.segments.next_bucket_segment();
         let records =
             records.into_iter().map(|(seg, contents)| (seg, bucket_seg, contents)).collect();
+        // Record a lightweight empty capture on relocation when WAL capture is active so local
+        // commit epochs stay strictly 1:1 with `PosixWal` `commit_seq` across crash-mid-recovery
+        // (review 916 #5352).
+        if self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
+            self.wal_captures.lock().unwrap().push_back(WalCapture {
+                epoch,
+                kind: WalCaptureKind::Data {
+                    extents: Vec::new(),
+                    frees: Vec::new(),
+                    root: None,
+                    capacity: None,
+                    next_sequence,
+                },
+            });
+        }
         self.queue_flush(state, epoch, records, Vec::new());
         Ok((Relocated { bytes: relocated, commit: Some(epoch) }, failed))
     }
@@ -3896,7 +3958,17 @@ impl<D: Dir> LocalCell<D> {
     /// version `cut` and nothing of the guest's, which closes the open segment, the version at its
     /// end; what the guest has open written in it is copied out by the commit that seals it, as
     /// after any closing between commits.
-    fn cut_in(&self, state: &mut State<D::File>, cut: NewVersion) -> Result<(), Error> {
+    fn cut_in(
+        &self,
+        state: &mut State<D::File>,
+        cut: NewVersion,
+        explicit_capacity: Option<u64>,
+    ) -> Result<(), Error> {
+        if let Some(target) = explicit_capacity {
+            let block_size = self.block_size as u64;
+            ensure!(target >= block_size, "a capacity of {target} is less than a block");
+            state.space.check_capacity(target)?;
+        }
         // Reserve the next open segment on disk BEFORE mutating any cut/window/capacity state so
         // a transient OS error creating it leaves the cell completely untouched (review 245).
         let prepared = state.segments.prepare_next(&*self.dir)?;
@@ -3904,8 +3976,18 @@ impl<D: Dir> LocalCell<D> {
         state.trim_kept(epoch);
         state.segments.close_for_version(cut);
         let next_sequence = state.next_sequence;
-        // A capacity set since the last commit, the cell's, not the guest's, as a commit records it.
-        let capacity = state.uncommitted.take_capacity();
+        // A capacity set since the last commit, or explicitly replayed in the same version commit
+        // (review 899 #5304).
+        let mut capacity = state.uncommitted.take_capacity();
+        if let Some(target) = explicit_capacity {
+            state.space.set_capacity(target);
+            if let Some(granted) = state.granted.as_mut() {
+                granted.ceiling = granted.ceiling.min(target);
+            }
+            Self::regrant(state);
+            state.space.clear_staged_capacity(None);
+            capacity = Some(target);
+        }
         let records = state.segments.record_cut(epoch, capacity, &state.extents, next_sequence)?;
         self.committed(state, epoch, records, Some(prepared))
     }
@@ -4039,9 +4121,224 @@ impl<D: Dir> LocalCell<D> {
             .collect();
         self.frame_behind(state, closed);
         due?;
+        if self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
+            self.record_wal_capture(epoch, &records);
+        }
         let Unreferenced { doomed } = state.unreferenced.take();
         self.queue_flush(state, epoch, records, doomed);
         Ok(())
+    }
+
+    /// Enables capturing subsequent commits into the in-memory POSIX WAL queue (called by
+    /// `Uploader` after any startup WAL replay has completed, board 16717).
+    pub(crate) fn enable_wal_capture(&self) {
+        self.wal_capture.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Captures the commit metadata from `records` into `self.wal_captures` (called under
+    /// `state` lock right before `queue_flush` so commits enter the queue in strict epoch order).
+    fn record_wal_capture(&self, epoch: u64, records: &[(SegmentId, u64, Contents)]) {
+        let mut extents: Vec<(ExtentId, u64)> = Vec::new();
+        let mut frees: Vec<ExtentId> = Vec::new();
+        let mut root: Option<Vec<u8>> = None;
+        let mut capacity: Option<u64> = None;
+        let mut next_sequence: u64 = 0;
+        let mut version: Option<NewVersion> = None;
+        for (_, _, contents) in records {
+            // Visit both top-level runs AND `contents.continued.extents` so multi-segment commits
+            // capture every extent written into earlier full segments (review 899 #5284).
+            for &(extent, _offset, len) in contents.runs() {
+                extents.push((extent, len));
+            }
+            for &(sequence, len) in &contents.own {
+                extents.push((ExtentId::new(self.cell.id, sequence), len));
+            }
+            frees.extend_from_slice(&contents.frees);
+            if contents.root.is_some() {
+                root.clone_from(&contents.root);
+            }
+            if contents.capacity.is_some() {
+                capacity = contents.capacity;
+            }
+            next_sequence = next_sequence.max(contents.next_sequence);
+            if let Some(&cut) = contents.versions.last() {
+                version = Some(cut);
+            }
+        }
+        let kind = match version {
+            Some(cut) if extents.is_empty() && frees.is_empty() && root.is_none() => {
+                WalCaptureKind::Version { cut, capacity, next_sequence }
+            }
+            _ => WalCaptureKind::Data { extents, frees, root, capacity, next_sequence },
+        };
+        self.wal_captures.lock().unwrap().push_back(WalCapture { epoch, kind });
+    }
+
+    /// Estimates the serialized byte footprint (extents + frees + root + overhead) of one
+    /// [`WalCapture`] for bounded batch pagination (review 916 #5359).
+    fn wal_capture_estimated_bytes(cap: &WalCapture) -> usize {
+        match &cap.kind {
+            WalCaptureKind::Data { extents, frees, root, .. } => {
+                let ext_bytes: usize = extents.iter().fold(0usize, |acc, &(_, l)| {
+                    acc.saturating_add(usize::try_from(l).unwrap_or(usize::MAX))
+                });
+                let free_bytes = frees.len().saturating_mul(16);
+                let root_bytes = root.as_ref().map_or(0, Vec::len);
+                ext_bytes.saturating_add(free_bytes).saturating_add(root_bytes).saturating_add(128)
+            }
+            WalCaptureKind::Version { .. } => 128,
+        }
+    }
+
+    /// Returns a bounded page of captured commits with `after_epoch < epoch <= through` in
+    /// ascending epoch order WITHOUT removing them from the queue (always returning at least one
+    /// capture when available so forward progress is guaranteed; review 899 #5283, review 916
+    /// #5359).
+    pub(crate) fn peek_wal_captures_batch(
+        &self,
+        after_epoch: u64,
+        through: u64,
+        max_bytes: usize,
+    ) -> Vec<WalCapture> {
+        let q = self.wal_captures.lock().unwrap();
+        let mut out = Vec::new();
+        let mut total_bytes: usize = 0;
+        for cap in q.iter() {
+            if cap.epoch <= after_epoch {
+                continue;
+            }
+            if cap.epoch > through {
+                break;
+            }
+            let est = Self::wal_capture_estimated_bytes(cap);
+            if !out.is_empty() && total_bytes.saturating_add(est) > max_bytes {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(est);
+            out.push(cap.clone());
+        }
+        out
+    }
+
+    /// Discards captured commits already confirmed durable in the POSIX WAL or cold object storage.
+    pub(crate) fn discard_wal_captures_through(&self, through: u64) {
+        let mut q = self.wal_captures.lock().unwrap();
+        while q.front().is_some_and(|c| c.epoch <= through) {
+            q.pop_front();
+        }
+    }
+
+    /// Stages in-memory capacity headroom before replaying a streamed WAL commit whose `CommitTail`
+    /// grows capacity (review 899 #5299).
+    pub(crate) fn replay_wal_stage_capacity(
+        &self,
+        capacity: Option<u64>,
+    ) -> Result<Option<CapacityGrowth<D>>, Error> {
+        match capacity {
+            Some(cap) if cap > self.description().capacity => self.stage_capacity_growth(cap),
+            _ => Ok(None),
+        }
+    }
+
+    /// Stages freed extents BEFORE replaying replacement writes so a full cell at quota can free
+    /// old extents and write equal-sized replacements within the same atomic commit (review 916
+    /// #5347).
+    pub(crate) fn replay_wal_stage_frees(&self, frees: &[ExtentId]) -> Result<(), Error> {
+        for &extent in frees {
+            self.free(extent)?;
+        }
+        Ok(())
+    }
+
+    /// Replays one bounded extent slice of a streamed WAL commit (review 899 #5299).
+    pub(crate) async fn replay_wal_extent_slice(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        if !data.is_empty() {
+            self.write(extent, offset, data).await?;
+        }
+        Ok(())
+    }
+
+    /// Atomically commits frees, root, and optional capacity at the end of a streamed WAL commit
+    /// (review 899 #5299, review 916 #5347) and returns the resulting local commit epoch.
+    pub(crate) async fn replay_wal_commit_tail(
+        &self,
+        frees: &[ExtentId],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        had_extents_or_frees: bool,
+    ) -> Result<u64, Error> {
+        if !had_extents_or_frees
+            && frees.is_empty()
+            && root.is_none()
+            && let Some(cap) = capacity
+        {
+            self.set_capacity(cap).await?;
+            return self.last_commit();
+        }
+        self.replay_wal_stage_frees(frees)?;
+        match capacity {
+            Some(cap) => self.commit_ordered_with_capacity(root, cap).await?,
+            None => self.commit_ordered(root).await?,
+        }
+        self.last_commit()
+    }
+
+    /// Replays one decrypted [`crate::posix_wal::WalCommitPayload`] onto this cell during
+    /// startup/reattach recovery (before enabling live WAL capture) and returns the resulting
+    /// local commit epoch.
+    pub(crate) async fn replay_wal_commit(
+        &self,
+        payload: &crate::posix_wal::WalCommitPayload,
+    ) -> Result<u64, Error> {
+        match payload {
+            crate::posix_wal::WalCommitPayload::Data {
+                extents,
+                frees,
+                root,
+                capacity,
+                next_sequence: _,
+            } => {
+                if extents.is_empty()
+                    && frees.is_empty()
+                    && root.is_none()
+                    && let Some(cap) = *capacity
+                {
+                    self.set_capacity(cap).await?;
+                    return self.last_commit();
+                }
+                let _growth = self.replay_wal_stage_capacity(*capacity)?;
+                // Apply frees BEFORE replacement writes so a full cell at quota never fails with
+                // `ENOSPC` during WAL replay (review 916 #5347).
+                self.replay_wal_stage_frees(frees)?;
+                for (extent, data) in extents {
+                    if !data.is_empty() {
+                        self.write(*extent, 0, data).await?;
+                    }
+                }
+                self.replay_wal_commit_tail(
+                    &[],
+                    root.as_deref(),
+                    *capacity,
+                    !extents.is_empty() || !frees.is_empty(),
+                )
+                .await
+            }
+            crate::posix_wal::WalCommitPayload::Version { cut, capacity, next_sequence: _ } => {
+                // Apply both the version cut and any accompanying capacity change in ONE atomic
+                // local commit epoch so replay epochs stay 1:1 with WAL commits (review 899 #5304).
+                self.commit_version_inner(*cut, false, *capacity).await
+            }
+            crate::posix_wal::WalCommitPayload::ExtentSlice { .. }
+            | crate::posix_wal::WalCommitPayload::FreeSlice { .. }
+            | crate::posix_wal::WalCommitPayload::CommitTail { .. } => {
+                bail!("streamed WAL commit payload must be replayed through streaming replay")
+            }
+        }
     }
 
     /// cladefs: commit `epoch`, whose contents are `records`, by the segments it spans, is the
@@ -7554,6 +7851,108 @@ mod tests {
             assert!(msg.contains("the extent store failed: injected disk failure"), "{msg}");
         }
         drop(_guard);
+        cell.close().await.unwrap();
+    }
+
+    /// Review 899 #5283, #5284, #5304; Review 916 #5359: `record_wal_capture` captures extents
+    /// across continued local segments, `peek_wal_captures_batch` is non-destructive until
+    /// `discard_wal_captures_through`, and replaying `WalCommitPayload::Version` with a capacity
+    /// change creates exactly one epoch.
+    #[tokio::test]
+    async fn wal_capture_includes_continued_segments_and_version_capacity_replays_one_epoch() {
+        let cell_id = CellId { tenant: 7, id: 8990 };
+        let dir = crate::MemDir::new();
+        let description = Description { block_size: 4096, capacity: 4 << 20, cell: cell_id };
+        // Small segment limit (`segment_size + max_extent = 64 KiB`, `large_extent = 64 KiB`) so
+        // one multi-extent commit fills segment 1 before closing and places earlier runs in
+        // `Contents::continued.extents`!
+        let opts = Options {
+            segment_size: 32 * 1024,
+            max_extent: 32 * 1024,
+            large_extent: 64 * 1024,
+            ..Options::default()
+        };
+        let cell = LocalCell::create(dir, description, opts).unwrap();
+        cell.enable_wal_capture();
+
+        let ext1 = ExtentId::new(cell_id.id, 1);
+        let ext2 = ExtentId::new(cell_id.id, 2);
+        let ext3 = ExtentId::new(cell_id.id, 3);
+        let ext4 = ExtentId::new(cell_id.id, 4);
+        // Four 24 KiB extents (96 KiB > 64 KiB segment_limit) in one commit span 2 local segments!
+        cell.write(ext1, 0, &vec![0x11; 24 * 1024]).await.unwrap();
+        cell.write(ext2, 0, &vec![0x22; 24 * 1024]).await.unwrap();
+        cell.write(ext3, 0, &vec![0x33; 24 * 1024]).await.unwrap();
+        cell.write(ext4, 0, &vec![0x44; 24 * 1024]).await.unwrap();
+        cell.commit(Some(b"multi-seg-root")).await.unwrap();
+
+        let peek1 = cell.peek_wal_captures_batch(0, 1, 2 << 20);
+        let peek2 = cell.peek_wal_captures_batch(0, 1, 2 << 20);
+        assert_eq!(peek1.len(), 1, "peek_wal_captures_batch must be non-destructive");
+        assert_eq!(peek2.len(), 1);
+        let WalCaptureKind::Data { ref extents, .. } = peek1[0].kind else {
+            panic!("expected Data capture, got {:?}", peek1[0].kind);
+        };
+        let captured_ids: Vec<ExtentId> = extents.iter().map(|&(id, _)| id).collect();
+        for ext in [ext1, ext2, ext3, ext4] {
+            assert!(
+                captured_ids.contains(&ext),
+                "continued/final segment extent {ext:?} missing: {captured_ids:?}"
+            );
+        }
+        cell.discard_wal_captures_through(1);
+        assert!(cell.peek_wal_captures_batch(0, 1, 2 << 20).is_empty());
+
+        // Replay a Version payload carrying a capacity resize: must advance by EXACTLY one epoch!
+        let before_epoch = cell.last_commit().unwrap();
+        let after_epoch = cell
+            .replay_wal_commit(&crate::posix_wal::WalCommitPayload::Version {
+                cut: NewVersion { id: 77, keep_last: Some(2) },
+                capacity: Some(8 << 20),
+                next_sequence: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_epoch,
+            before_epoch + 1,
+            "Version + capacity replay must commit in a single epoch"
+        );
+        assert_eq!(cell.description().capacity, 8 << 20);
+        cell.close().await.unwrap();
+    }
+
+    /// Review 916 #5347: replaying a commit that frees an extent and writes an equal-sized
+    /// replacement on a full cell at quota must apply frees before replacement writes.
+    #[tokio::test]
+    async fn wal_replay_applies_frees_before_replacement_writes_on_full_cell() {
+        let cell_id = CellId { tenant: 7, id: 5347 };
+        let dir = crate::MemDir::new();
+        let capacity = 16 * 1024;
+        let description = Description { block_size: 4096, capacity, cell: cell_id };
+        let cell = LocalCell::create(dir, description, Options::default()).unwrap();
+
+        let ext1 = ExtentId::new(cell_id.id, 1);
+        let ext2 = ExtentId::new(cell_id.id, 2);
+        // Fill the entire 16 KiB cell quota with ext1.
+        cell.write(ext1, 0, &vec![0xAA; capacity as usize]).await.unwrap();
+        cell.commit(Some(b"full-1")).await.unwrap();
+
+        // Replay a Data commit that frees ext1 and replaces it with full-capacity ext2.
+        let epoch = cell
+            .replay_wal_commit(&crate::posix_wal::WalCommitPayload::Data {
+                root: Some(b"full-2".to_vec()),
+                extents: vec![(ext2, vec![0xBB; capacity as usize])],
+                frees: vec![ext1],
+                capacity: None,
+                next_sequence: 3,
+            })
+            .await
+            .expect("frees must be applied before replacement writes on a full cell");
+        assert_eq!(epoch, 2);
+        let mut got = vec![0u8; capacity as usize];
+        cell.read(ext2, 0, &mut got).unwrap();
+        assert_eq!(got, vec![0xBB; capacity as usize]);
         cell.close().await.unwrap();
     }
 }

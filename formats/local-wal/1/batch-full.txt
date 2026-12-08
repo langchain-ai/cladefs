@@ -1,0 +1,77 @@
+BatchHeader {
+    version: 1,
+    flags: 0,
+    wal_id: [
+        1,
+        149,
+        163,
+        178,
+        196,
+        213,
+        122,
+        188,
+        145,
+        35,
+        69,
+        103,
+        137,
+        171,
+        205,
+        239,
+    ],
+    segment_seq: 2,
+    batch_seq: 1,
+    record_count: 1,
+    payload_len: 213,
+    payload_crc: 3776158066,
+    header_crc: 2384509446,
+}
+Data {
+    extents: [
+        (
+            ExtentId {
+                cell: 844424930131975,
+                sequence: 5,
+            },
+            [
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+                170,
+            ],
+        ),
+    ],
+    frees: [
+        ExtentId {
+            cell: 844424930131975,
+            sequence: 1,
+        },
+    ],
+    root: Some(
+        [
+            114,
+            111,
+            111,
+            116,
+            45,
+            118,
+            49,
+        ],
+    ),
+    capacity: Some(
+        1073741824,
+    ),
+    next_sequence: 6,
+}

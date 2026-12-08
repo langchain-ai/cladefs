@@ -3525,14 +3525,14 @@ impl Vm {
     }
 
     /// Commits extent device `device`'s disk (board 14870, board 15487, board 16673):
-    /// - For guest-tracked `Ordered` commits (`guest_runs: Some(_)`, `!sync`, `!waits_for_fast_wal`,
+    /// - For guest-tracked `Ordered` commits (`guest_runs: Some(_)`, `!sync`, `!waits_for_wal`,
     ///   and `private_budget_pages > 0`), snapshots dirty pages out of guest RAM via `CopyWorker`
     ///   (streaming >4 MiB commits in bounded 4 MiB chunks with atomic single-`flush()` grouping,
     ///   and carrying any `pending_discards` on chunk 0), appends to the bounded async coalescing
     ///   queue, and replies immediately without draining unrelated cold faults or waiting on
     ///   `BlockDevice::flush()`.
     /// - Otherwise (`guest_runs: None` snapshot/quiesce, `sync: true` for `COMMIT_UPLOADED`,
-    ///   `waits_for_fast_wal`, or `private_budget_pages == 0`), drains any queued async commits for
+    ///   `waits_for_wal`, or `private_budget_pages == 0`), drains any queued async commits for
     ///   this disk first and streams + flushes synchronously.
     /// `EINVAL` if the window is no disk, `EBUSY` if `cell` does not own it, `EIO` if the image
     /// fails to be written, which fails the disk.
@@ -3627,7 +3627,7 @@ impl Vm {
                 std::mem::take(&mut disk.dirty),
                 disk.pending_discards.clone(),
                 disk.private_budget_pages,
-                false,
+                disk.blocks.cell().waits_for_wal(),
             )
         };
         let described = self.regions[index].described.clone();
@@ -16299,7 +16299,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                     if let Some(s) = fp.active.as_ref() {
                                         let disk_id = s.disk_id;
                                         let halted = s.blocks.cell().halted();
-                                        let sync_flush = false;
+                                        let sync_flush = s.blocks.cell().waits_for_wal();
                                         let disk_size = s.disk_size;
                                         let fast_allowed = s.fast_allowed;
                                         vq_fast_commit_gen_counter =
