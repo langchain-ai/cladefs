@@ -1,6 +1,6 @@
 # GPL-2.0 Guest Kernel & Initramfs Corresponding Source
 
-This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build scripts used to produce the standalone `unkernel` guest artifacts (`vmlinux` and `base.cpio`) loaded at runtime by `cladefsd` exports (`Serve9p`, `ServeNfs`) and `libmachine`.
+This directory is the single home in this repository for the **GNU General Public License v2 (GPL-2.0)** source and build scripts used to produce the standalone `unkernel` guest artifacts (`vmlinux` and `base.cpio`) loaded at runtime by `cladefsd` exports (`Serve9p`, `ServeNfs`).
 
 > **License boundary:** Nothing under `gpl/` is compiled or linked into `cladefsd` or any other host binary. All host Rust and C++ crates (`crates/cladefsd`, `crates/unkernel_host`, `crates/v8_wasm`, patched V8 14.3, `crates/cladefs_9p_guest`, `crates/cladefs_nfs_guest`, etc.) are licensed under the root **BSD-3-Clause** [LICENSE](../LICENSE). The GPL-2.0 guest artifacts (`vmlinux`, `base.cpio`) are standalone VM images loaded from disk at runtime into an isolated Wasm64 sandbox.
 

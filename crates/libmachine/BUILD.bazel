@@ -8,12 +8,10 @@ package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
-# On Linux, `libmachine` exposes the cross-platform `unkernel` backend (`src/unkernel.rs`) so
-# Linux callers can boot `unkernel` sandboxes sharing `cladefsd.sock`'s host page cache with
-# KVM/Firecracker VMs. (The HVF VMM backend is macOS arm64 only and built via Cargo.)
+# `libmachine` is arm64 macOS only (Hypervisor.framework, built via Cargo); on Linux `src/lib.rs`
+# compiles as an empty crate (Firecracker is cladefs's KVM VMM on Linux).
 _LINUX_SRCS = [
     "src/lib.rs",
-    "src/unkernel.rs",
 ]
 
 _COMPAT = select({
@@ -21,18 +19,10 @@ _COMPAT = select({
     "//conditions:default": ["@platforms//:incompatible"],
 })
 
-_DEPS = [
-    "@crates//:libc",
-    "@crates//:serde",
-    "@crates//:serde_json",
-    "@crates//:thiserror",
-]
-
 cladefs_rust_library(
     name = "libmachine",
     srcs = _LINUX_SRCS,
     target_compatible_with = _COMPAT,
-    deps = _DEPS,
 )
 
 cladefs_rust_test(

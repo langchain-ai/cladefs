@@ -75,7 +75,7 @@ if part clippy; then
     fuchsia_crates=(-p fprint -p fprint-macros -p storage_device -p storage_xts)
     cladefs_crates=(
         -p base32_id -p block_device -p bucket_cell -p cladefs -p cladefs_9p_guest -p cladefs_config
-        -p cladefs_core -p cladefs_fs -p cladefs_nfs_guest -p cladefs_node_dax -p cladefs_proto
+        -p cladefs_core -p cladefs_fs -p cladefs_nfs_guest -p cladefs_proto
         -p cladefs_wasm -p cladefs_wire -p cladefsd -p cladefs-examples -p extent_frame -p extent_keys
         -p fault_injection -p formats -p gc_wasm -p gcs_proto -p host_fs -p libcladefs -p local_cell -p node_local
         -p sqlite_cladefs -p unkernel_host -p v8_wasm -p virtio_extent

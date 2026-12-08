@@ -59,7 +59,7 @@ struct VmSocketOwner {
 #[derive(Clone)]
 enum DaemonAt {
     /// In this process, optionally also exposing a serialized, lazily-bound VM-process Unix socket
-    /// for out-of-process sandboxes (such as `libmachine::unkernel`) sharing its exact page cache.
+    /// for out-of-process VM clients sharing its exact page cache.
     Embedded { daemon: libcladefs::Daemon, vm_socket: Arc<Mutex<Option<VmSocketOwner>>> },
     /// Listening at a socket.
     Socket(PathBuf),
@@ -94,9 +94,9 @@ impl ExtentDaemon {
         }
     }
 
-    /// Returns a VM-process Unix socket path backed by this daemon so out-of-process VM backends
-    /// (such as [`crate::unkernel::UnkernelMachine`]) share the exact same `cladefsd` host arena
-    /// page cache as in-process HVF [`crate::Machine`] VMs.
+    /// Returns a VM-process Unix socket path backed by this daemon so out-of-process VM clients
+    /// share the exact same `cladefsd` host arena page cache as in-process HVF [`crate::Machine`]
+    /// VMs.
     ///
     /// For [`ExtentDaemon::at_socket`], returns that socket path directly. For an embedded daemon,
     /// serializes binding a private 0700 temporary directory and Unix socket via

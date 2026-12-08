@@ -1159,23 +1159,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cladefs_node_dax"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "block_device",
- "cladefs_core",
- "cladefs_wire",
- "cladefsd",
- "futures",
- "libc",
- "libcladefs",
- "log",
- "storage_device",
- "tempfile",
-]
-
-[[package]]
 name = "cladefs_proto"
 version = "0.1.0"
 dependencies = [
@@ -2745,7 +2728,6 @@ dependencies = [
  "libcladefs",
  "libmachine-agent",
  "machine_net",
- "serde",
  "serde_json",
  "sha2 0.11.0",
  "smoltcp",

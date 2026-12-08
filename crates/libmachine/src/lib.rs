@@ -35,13 +35,6 @@
 //!
 //! A machine counts the vCPU exits it takes, by kind ([`Machine::exit_counts`]), so that tests
 //! can bound them.
-//!
-//! On all Unix platforms (macOS and Linux), [`unkernel`] provides an `unkernel` Wasm/Linux sandbox
-//! backend that connects its DAX disks to the same `cladefsd` Unix socket as HVF or KVM VMs,
-//! sharing the exact same host arena page cache.
-
-#[cfg(unix)]
-pub mod unkernel;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod agent;

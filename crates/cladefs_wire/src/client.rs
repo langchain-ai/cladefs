@@ -41,8 +41,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Custom cross-platform DAX second stage attached to a [`CellClient`]
-/// ([`CellClient::attach_custom_window`]), e.g. for `cladefs_node_dax` mapping `cladefsd`'s
-/// shared arena pages directly into a V8 `memory64` DAX window on both macOS and Linux.
+/// ([`CellClient::attach_custom_window`]), mapping `cladefsd`'s shared arena pages directly into
+/// a caller-managed DAX window on both macOS and Linux.
 pub trait CustomStage: Send + Sync {
     /// Total DAX window size in bytes.
     fn size(&self) -> u64;
@@ -1327,9 +1327,9 @@ impl CellClient {
             .map_err(Error::new)
     }
 
-    /// Attaches a custom cross-platform DAX second stage (e.g. `cladefs_node_dax`'s V8 `memory64`
-    /// stage) to this cell's `cladefsd` connection so `cladefsd` serves `STAGE_MAP`, `STAGE_REMAP`,
-    /// and `STAGE_UNMAP` directly out of its shared `ExtentCache` and arena FDs.
+    /// Attaches a custom cross-platform DAX second stage to this cell's `cladefsd` connection so
+    /// `cladefsd` serves `STAGE_MAP`, `STAGE_REMAP`, and `STAGE_UNMAP` directly out of its shared
+    /// `ExtentCache` and arena FDs.
     ///
     /// Rolls back cleanly if setup fails partway, and supports detaching
     /// ([`Self::detach_custom_window`]) and reattaching a same-sized custom stage.

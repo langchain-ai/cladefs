@@ -6,29 +6,24 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Cross-platform unkernel Wasm/Linux sandbox backend (shares host page cache with HVF or KVM VMs
-# through a single `cladefsd` Unix socket).
-[dependencies]
-libc.workspace = true
-serde.workspace = true
-serde_json = "1.0.154"
-thiserror.workspace = true
-
-# Hypervisor.framework VMM backend runs on arm64 macOS (src/lib.rs); Firecracker is cladefs's KVM
-# VMM on Linux.
+# libmachine runs on arm64 macOS, with Hypervisor.framework (src/lib.rs); elsewhere it is empty and
+# needs nothing (Firecracker is cladefs's KVM VMM on Linux).
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 # cladefs's extent store device (board 13067): the device, the daemon client it opens its cell
 # with, and the daemon itself, embedded in this process (libcladefs, board 13553).
 cladefs = { path = "../cladefs" }
 futures.workspace = true
+libc.workspace = true
 libcladefs = { path = "../libcladefs" }
 libmachine-agent.workspace = true
 sha2.workspace = true
 # The network's userspace stack and its host sockets (board 14131).
 machine_net.workspace = true
+serde_json = "1.0.154"
 smoltcp.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
 virtio-queue.workspace = true
 virtio_extent = { path = "../virtio_extent" }
 vm-fdt.workspace = true
