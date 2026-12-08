@@ -151,6 +151,7 @@ _MEMBER_MANIFESTS = [
     "//crates/machined:Cargo.toml",
     "//crates/node_local:Cargo.toml",
     "//crates/sqlite_cladefs:Cargo.toml",
+    "//crates/sqlite_cladefs_ext:Cargo.toml",
     "//crates/storage_device:Cargo.toml",
     "//crates/storage_xts:Cargo.toml",
     "//crates/unkernel_host:Cargo.toml",

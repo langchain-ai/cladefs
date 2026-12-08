@@ -16,7 +16,9 @@
 //! A database may map its file into a window of memory ([`Database::open_mapped`], block_device's
 //! `window`): reads copy from it, and SQLite's memory-mapped I/O reads pages there in place. On
 //! Linux, `daemon` opens a database on a cell the host's extent daemon serves, whose window holds
-//! the daemon's cache's pages themselves, one copy for every cell and VM on the host (TASK-300).
+//! the daemon's cache's pages themselves, one copy for every cell and VM on the host (TASK-300);
+//! and `extension` registers a VFS of those cells, by ID, in any program's SQLite that loads this
+//! crate as an extension (`sqlite_cladefs_ext`, board 16879).
 
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -24,9 +26,11 @@
 #[cfg(target_os = "linux")]
 pub mod daemon;
 mod database;
+#[cfg(target_os = "linux")]
+pub mod extension;
 mod locks;
 mod vfs;
 
 pub use block_device::{Contents, Failed, Options, Run, Window};
 pub use database::{Database, NotFound, OneDatabase};
-pub use vfs::{Registration, register};
+pub use vfs::{Databases, Registration, Sqlite, register, register_permanently};

@@ -10,6 +10,7 @@ load(
     "rust_binary",
     "rust_library",
     "rust_proc_macro",
+    "rust_shared_library",
     "rust_test",
 )
 
@@ -112,6 +113,28 @@ def cladefs_rust_binary(
     merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
     merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
     rust_binary(
+        name = name,
+        edition = edition,
+        rustc_env = merged_rustc_env,
+        rustc_flags = merged_rustc_flags,
+        compile_data = merged_compile_data,
+        **kwargs
+    )
+
+def cladefs_rust_shared_library(
+        name,
+        edition = "2024",
+        rustc_env = None,
+        rustc_flags = None,
+        compile_data = None,
+        **kwargs):
+    """A C shared library (`cdylib`), linked as cladefs's binaries are."""
+    merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
+    if rustc_env:
+        merged_rustc_env.update(rustc_env)
+    merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
+    merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
+    rust_shared_library(
         name = name,
         edition = edition,
         rustc_env = merged_rustc_env,

@@ -32,6 +32,8 @@ bucket_cell.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The spelling of a granted name's random bits (daemon::Cells, board 16904).
+base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs = { path = "../cladefs" }
 libc.workspace = true

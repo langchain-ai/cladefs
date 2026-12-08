@@ -4770,6 +4770,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base32_id",
  "block_device",
  "bucket_cell",
  "cladefs",
@@ -4784,6 +4785,18 @@ dependencies = [
  "storage_device",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "sqlite_cladefs_ext"
+version = "0.1.0"
+dependencies = [
+ "cladefs",
+ "libc",
+ "madsim-tokio",
+ "rusqlite",
+ "sqlite_cladefs",
+ "tempfile",
 ]
 
 [[package]]

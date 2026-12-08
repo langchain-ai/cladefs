@@ -41,12 +41,12 @@ import sys
 COMMON_PACKAGES = "clang elfutils sqlite3 libseccomp-dev"
 
 # Crate groups that disjointly partition `--workspace` for PR `unit` sharding:
-# `unit (core)` excludes the five top-level daemon/facade/adapter crates (so every newly added
+# `unit (core)` excludes the six top-level daemon/facade/adapter crates (so every newly added
 # crate is automatically covered by `unit (core)`), `unit (daemon)` builds and tests the daemon
 # and adapter crates, and `unit (cladefs)` builds and tests the `cladefs` integration suite alone
 # (splitting `cladefs`'s ~28 integration binaries from `cladefsd`'s unit test binary keeps every
 # shard well under 10 minutes).
-DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "virtio_extent")
+DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent")
 CLADEFS_UNIT_CRATES = ("cladefs",)
 UNIT_CORE_PACKAGES = "--workspace " + " ".join(
     f"--exclude {c}" for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)

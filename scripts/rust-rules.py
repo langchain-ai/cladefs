@@ -462,7 +462,7 @@ def async_host_fs(path, text):
 # built of, cladefs's own. Fuchsia's crates are upstream's; the simulations and examples are tests.
 FALLBACK_CRATES = (
     "block_device", "bucket_cell", "cladefs", "extent_frame", "extent_keys",
-    "host_fs", "local_cell", "node_local", "sqlite_cladefs", "virtio_extent",
+    "host_fs", "local_cell", "node_local", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent",
 )
 # An error dropped: a pattern of any `Err`, its error unnamed; a `Result` made an `Option`; a
 # closure given the error that ignores it; a `Result` awaited and made a value at once.

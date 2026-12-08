@@ -113,6 +113,9 @@ pub enum Request<'a> {
 pub enum Opening {
     /// To write, if it exists (no flags).
     Existing,
+    /// To write, if it exists and is a SQLite cell ([`OPEN_SQLITE`] alone, board 16904): `EINVAL`
+    /// if it is of another kind, which a SQLite VFS would read as a database.
+    ExistingSqlite,
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
@@ -318,6 +321,9 @@ impl<'a> Request<'a> {
                 payload.extend_from_slice(build.as_bytes());
                 let (flags, body) = match opening {
                     Opening::Existing => (0, OpenBody { version: VERSION, ..Default::default() }),
+                    Opening::ExistingSqlite => {
+                        (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
+                    }
                     Opening::Create(capacity, kind) => {
                         let flags = OPEN_CREATE
                             | flag(*kind == Kind::Sqlite, OPEN_SQLITE)
@@ -533,6 +539,10 @@ impl<'a> Request<'a> {
                     0 => {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::Existing
+                    }
+                    OPEN_SQLITE => {
+                        unused(&[capacity, cell, cell_version, tenant])?;
+                        Opening::ExistingSqlite
                     }
                     OPEN_CREATE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -1834,6 +1844,7 @@ mod tests {
         let open = |opening| Request::Open { path: path.clone(), opening, build: &fields.build };
         vec![
             open(Opening::Existing),
+            open(Opening::ExistingSqlite),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),
@@ -2249,7 +2260,8 @@ mod tests {
     fn requests_with_flags_their_kinds_dont_know_are_refused() {
         let known = |kind: u32| -> u32 {
             match kind {
-                OPEN => 0b10_0111,
+                // `OPEN_SQLITE` alone, an existing SQLite cell's opening (board 16904).
+                OPEN => 0b10_1111,
                 READ => 0b1,
                 WRITE => 0b11_1111,
                 COMMIT => 0b111,
@@ -3246,7 +3258,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (38, 0x436b_333c_616f_b9bb);
+        const WIRE: (u64, u64) = (39, 0x1cf4_2db1_a894_30b2);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

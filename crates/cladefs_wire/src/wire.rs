@@ -658,7 +658,9 @@ const _: () = {
 /// Version 37: [`LIVE_SINCE`] enumerates live own extent sequence numbers at or past `since` in
 /// bounded pages of at most [`MAX_LIVE_SINCE`] entries so `DaemonDevice` (`MemoryCell`) performs
 /// exact orphan recovery matching `OpenCellDevice` (review 550 #3555).
-pub const VERSION: u64 = 38;
+/// Version 39: [`OPEN_SQLITE`] alone opens an existing cell only if it is a SQLite cell
+/// (`codec::Opening::ExistingSqlite`, board 16904).
+pub const VERSION: u64 = 39;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -860,7 +862,8 @@ pub const OPEN_CREATE: u32 = 1 << 0;
 pub const OPEN_FORK: u32 = 1 << 1;
 // cladefs: 1 << 2, a follower's `OPEN_READ_ONLY`, is not reused (board 8237).
 /// cladefs: with [`OPEN_CREATE`], the cell made is a SQLite cell, which the
-/// sqlite_cladefs VFS alone opens, not an Fxfs one (TASK-364).
+/// sqlite_cladefs VFS alone opens, not an Fxfs one (TASK-364). Alone, opens an existing cell only
+/// if it is a SQLite cell (`EINVAL` otherwise, board 16904).
 pub const OPEN_SQLITE: u32 = 1 << 3;
 /// cladefs: with [`OPEN_CREATE`], the cell made is a memory cell, a VM's memory
 /// (TASK-456.2), not an Fxfs one. With [`OPEN_EPHEMERAL`] alone, opens an existing ephemeral

@@ -1,0 +1,46 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_shared_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "include/sqlite_cladefs.h",
+])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "include/**/*", "src/**/*", "tests/**/*"], allow_empty = True),
+)
+
+# libsqlite_cladefs_ext.so: the SQLite loadable extension (board 16879).
+cladefs_rust_shared_library(
+    name = "sqlite_cladefs_ext",
+    srcs = glob(["src/**/*.rs"]),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//crates/sqlite_cladefs"] + all_crate_deps(normal = True),
+)
+
+# Each its own process: each serves a daemon of the process's own, under the environment it sets.
+[
+    cladefs_rust_test(
+        name = test + "_test",
+        srcs = ["tests/" + test + ".rs"] + glob(["tests/common/**/*.rs"]),
+        aliases = MADSIM_TOKIO_ALIAS,
+        crate_root = "tests/" + test + ".rs",
+        data = [":sqlite_cladefs_ext"],
+        env = {"SQLITE_CLADEFS_EXT": "$(rootpath :sqlite_cladefs_ext)"},
+        proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+        target_compatible_with = ["@platforms//os:linux"],
+        deps = ["//crates/cladefs:cladefs_for_test"] + all_crate_deps(normal_dev = True),
+    )
+    for test in [
+        "extension",
+        "restart",
+    ]
+]

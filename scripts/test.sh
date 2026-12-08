@@ -79,7 +79,7 @@ if part clippy; then
         -p cladefs_proto -p cladefs_wasm -p cladefs_wire -p cladefsd -p cladefs-examples
         -p extent_frame -p extent_keys -p fault_injection -p formats -p gc_wasm -p gcs_proto
         -p host_fs -p libcladefs -p local_cell -p node_local
-        -p sqlite_cladefs -p unkernel_host -p v8_wasm -p virtio_extent
+        -p sqlite_cladefs -p sqlite_cladefs_ext -p unkernel_host -p v8_wasm -p virtio_extent
     )
     cladefs_lints=(
         -A clippy::all -D clippy::correctness -D clippy::suspicious

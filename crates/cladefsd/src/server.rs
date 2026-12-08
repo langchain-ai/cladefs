@@ -3389,6 +3389,7 @@ impl Connection {
                 let disk = pool.pick_disk()?;
                 match how {
                     codec::Opening::Existing
+                    | codec::Opening::ExistingSqlite
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
@@ -3749,6 +3750,21 @@ impl Connection {
             }
             (None, codec::Opening::Existing) => {
                 Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?)
+            }
+            // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would
+            // read as a database (board 16904).
+            (None, codec::Opening::ExistingSqlite) => {
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+                let kind = open_cell.kind();
+                if kind != Some(bucket_cell::cell::Kind::Sqlite) {
+                    log::warn!(
+                        "cladefsd: refusing a SQLite opening of {}: a cell of kind {kind:?}",
+                        path.display()
+                    );
+                    cladefs_core::open_cell::release(open_cell).await;
+                    return Err(Errno::EINVAL);
+                }
+                open_cell
             }
         };
         // A VM process opens no cell to write that its writer may not write

@@ -99,6 +99,11 @@ impl Database {
         self.blocks.extents()
     }
 
+    /// The name SQLite first opened the database by, which alone opens it, if it was opened.
+    pub fn name(&self) -> Option<String> {
+        self.held.lock().unwrap().name.clone()
+    }
+
     /// How many connections have the database open.
     pub fn opens(&self) -> usize {
         self.held.lock().unwrap().opens

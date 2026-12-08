@@ -296,6 +296,10 @@ _Avoid_: file set (retired 2026-11-21, board 5790), volume
 A read-only state of a cell in its past, kept inside the cell. Only the cell's writer makes or drops one. Making one is local: one commit in the cell's local log that closes its segment, nothing touching the bucket; uploading it and naming it in the head come later, in the background.
 _Avoid_: checkpoint (recovery's)
 
+**SQLite extension**:
+`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, the program their writer, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function and opens it by the name the grant gives (`file:NAME?vfs=cladefs`), a capability no SQL can make up (board 16904).
+_Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
+
 **Mounted disk**:
 A version of a `Kind::Disk` cell the daemon serves on its host as a read-only kernel block device (`/dev/ublkbN`, through Linux's ublk; MountDisk, board 15893), for the host to mount the filesystem on it read-only where it wants: a build worker's toolchain images, say. Its reads are the version's, fetched as they are first read.
 _Avoid_: FUSE mount (retired with Fxfs; a disk cell's file is a **FUSE disk file**), host mount alone (that is the filesystem the host mounts on it)

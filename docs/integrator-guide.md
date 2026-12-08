@@ -97,6 +97,80 @@ allow_other = true   # every user reaches the mount, the kernel holding each to 
 A daemon not running as root needs `user_allow_other` in `/etc/fuse.conf` for `allow_other`.
 Loop devices and `mount` need root whoever owns the file.
 
+### SQLite cells from any program (loadable extension)
+
+A program on the host keeps a SQLite database in a SQLite cell (`CELL_KIND_SQLITE`) through the
+**SQLite extension**, `libsqlite_cladefs_ext.so` (`bazel build //crates/sqlite_cladefs_ext`, board
+16879): its SQLite loads it, and it registers the VFS `cladefs`, whose databases are SQLite cells
+of the host's running daemon. The program connects to the daemon's socket as a VM process does, and
+maps the cell's DAX window in its own memory: SQLite reads the daemon's cache's pages there, one
+copy for the host's VMs and programs, under the daemon's memory budget; each transaction is one
+commit of the cell, made local on the host's disk within 50 ms, uploaded behind, as a VM's are
+(`FSYNC_LEVEL_WAL` cells' commits wait for the host's WAL instead).
+
+**A cell is granted, then opened by the name the grant gives** (board 16904). The program grants
+each cell through a C function, `sqlite_cladefs_grant(socket, cell, name, len)`
+(`crates/sqlite_cladefs_ext/include/sqlite_cladefs.h`): the cell as the VM socket writes it
+(`TENANT/CELL`, base 32), and the socket of its tenant's VM processes (`[daemon].vm_socket` for
+the default tenant, `Grant`'s for another). It writes a name, 128 random bits as 26 digits of base 32 (Crockford's, lower case), which
+the database opens by, and nothing else does:
+
+```text
+file:NAME?vfs=cladefs
+```
+
+Names are capabilities. SQL cannot call the grant, nor make up a name, so SQL run on a connection,
+hostile or not, reaches no cell but those whose names it is given: `ATTACH` or `VACUUM INTO` of
+another cell, by its ID or a name made up, opens nothing. Give a name to no SQL but the
+connections that are to reach its cell, and keep it out of what that SQL can read.
+`sqlite_cladefs_revoke(name)` takes a name back: it opens nothing from then on, while the
+connections that have it open keep it. The daemon opens only SQLite cells for the VFS: a VM's disk
+or memory cell granted by mistake is refused.
+
+- Make the cell with `CreateCell` (`kind: CELL_KIND_SQLITE`). A cell not on this host is taken
+  first (`PlaceCell`, then `CreateCell` with its `cell`).
+- The program is the cell's writer while it has the database open: another program, a VM, or
+  another host's opening is refused (`EBUSY`). Reads from elsewhere go to that program. Its
+  connections share one opening of the cell; the last to close lets the cell go, as a VM process
+  does as it goes. `SyncCell` waits for its commits to reach the bucket. After the daemon restarts,
+  new connections open the cell again; those of before fail.
+- The process needs read and write access to `/dev/userfaultfd`, as a VM process does (the window's
+  faults), and the library must be the build of the host's `cladefsd`: the wire between them is not
+  frozen, and a mismatch is refused (`EPROTONOSUPPORT`).
+- WAL journal mode is refused (its log would live in memory); SQLite keeps the rollback journal,
+  which is memory too, as a commit is whole. Linux only; SQLite 3.21 or newer.
+- What goes wrong is said on the program's standard error, beside SQLite's codes.
+
+From Go, with `github.com/mattn/go-sqlite3` (cgo): link the library, for its grant, and have SQLite
+load the same file, for its VFS. SQLite needs the VFS before a database is opened on it, and the
+driver loads extensions only after opening, so load it once on a database of its own. It stays
+registered for the process:
+
+```go
+// #cgo LDFLAGS: -L/usr/lib/cladefs -lsqlite_cladefs_ext
+// #include <stdlib.h>
+// #include "sqlite_cladefs.h"
+import "C"
+
+sql.Register("sqlite3_cladefs", &sqlite3.SQLiteDriver{
+	Extensions: []string{"/usr/lib/cladefs/libsqlite_cladefs_ext.so"},
+})
+loader, _ := sql.Open("sqlite3_cladefs", ":memory:")
+if err := loader.Ping(); err != nil { // registers the VFS `cladefs`
+	return err
+}
+
+socket, cell := C.CString("/run/cladefsd/vm.sock"), C.CString("0/1k")
+defer C.free(unsafe.Pointer(socket))
+defer C.free(unsafe.Pointer(cell))
+var name [C.SQLITE_CLADEFS_NAME_BYTES]C.char
+if errno := C.sqlite_cladefs_grant(socket, cell, &name[0], C.size_t(len(name))); errno != 0 {
+	return syscall.Errno(errno)
+}
+db, err := sql.Open("sqlite3", "file:"+C.GoString(&name[0])+"?vfs=cladefs&_txlock=immediate&_busy_timeout=5000")
+db.SetConnMaxIdleTime(0) // keep the cell open between queries: a reopening maps its window again
+```
+
 ## Upgrading the daemon
 
 Upgrade a host's daemon and Firecracker by draining the host: move its VMs off, then SIGTERM the

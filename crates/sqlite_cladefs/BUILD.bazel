@@ -19,6 +19,7 @@ _PROD_DEPS = [
     "//crates/storage_device",
 ] + select({
     "@platforms//os:linux": [
+        "//crates/base32_id",
         "//crates/bucket_cell",
         "//crates/cladefs",
     ],
@@ -29,7 +30,10 @@ _TEST_LIB_DEPS = [
     "//crates/block_device:block_device_testing",
     "//crates/storage_device",
 ] + select({
-    "@platforms//os:linux": ["//crates/cladefs:cladefs_for_test"],
+    "@platforms//os:linux": [
+        "//crates/base32_id",
+        "//crates/cladefs:cladefs_for_test",
+    ],
     "//conditions:default": [],
 })
 

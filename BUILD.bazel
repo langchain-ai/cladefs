@@ -76,6 +76,7 @@ filegroup(
         "//crates/machined:crate_files",
         "//crates/node_local:crate_files",
         "//crates/sqlite_cladefs:crate_files",
+        "//crates/sqlite_cladefs_ext:crate_files",
         "//crates/storage_device:crate_files",
         "//crates/storage_xts:crate_files",
         "//crates/unkernel_host:crate_files",

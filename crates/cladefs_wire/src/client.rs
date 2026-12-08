@@ -1623,6 +1623,13 @@ impl DaemonConnection {
         self.opening(Path::new(&cell.to_string()), Opening::Existing)
     }
 
+    /// cladefs: opens the existing managed cell `cell` by its ID, as [`DaemonConnection::open_cell`]
+    /// does, only if it is a SQLite cell (`EINVAL` otherwise, board 16904): what a SQLite VFS opens,
+    /// which would read a cell of another kind, a VM's disk or memory, as a database.
+    pub fn open_sqlite_cell(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
+        self.opening(Path::new(&cell.to_string()), Opening::ExistingSqlite)
+    }
+
     /// Creates and opens a new managed disk cell (`Kind::Disk`) for `tenant` with `capacity` bytes
     /// on a disk chosen automatically by the daemon (hotbed question 547).
     pub fn create_cell(self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {

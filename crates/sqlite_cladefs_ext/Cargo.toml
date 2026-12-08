@@ -1,0 +1,28 @@
+# cladefs's own: sqlite_cladefs as a SQLite loadable extension (board 16879), a shared library any
+# program's SQLite loads (a Go program's through cgo), registering the VFS `cladefs`, whose
+# databases are the cells of the host's running daemon, by ID.
+[package]
+name = "sqlite_cladefs_ext"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# The shared library; and the Rust library, which Cargo's build of the tests makes it beside.
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sqlite_cladefs = { path = "../sqlite_cladefs" }
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Its tests' daemon, its cells encrypted under the tests' KMS.
+cladefs = { path = "../cladefs", features = ["testing", "tests-kms"] }
+# A SQLite of the tests' own to load the extension into, as a program's.
+rusqlite = { version = "0.41.1", features = ["bundled", "load_extension"] }
+libc.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
