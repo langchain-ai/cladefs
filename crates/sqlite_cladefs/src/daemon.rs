@@ -111,9 +111,10 @@ fn open_cell(
 ///
 /// A cell is opened once in the process, however many connections open its database: the first
 /// opens it, the others find it; and opened again once it lost its daemon (a restart), whatever
-/// connections still hold it. The last to close it lets the cell go, as a VM process does as it
-/// goes: its commits durable on the host, uploaded behind (SyncCell waits for them in the bucket),
-/// and the cell free for a writer elsewhere.
+/// connections still hold it. The last to close it lets the cell go on this host, as a VM process
+/// does as it goes, waiting for no bucket: its commits durable on the host's disk, uploaded
+/// behind. Another host takes the cell only once `SyncCell` has returned, after that close: sooner,
+/// it reads the bucket without the commits not uploaded yet, which are lost.
 pub struct Cells {
     options: Options,
     /// The cells granted, by name, and their names.

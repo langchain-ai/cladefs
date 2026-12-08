@@ -127,13 +127,18 @@ connections that are to reach its cell, and keep it out of what that SQL can rea
 connections that have it open keep it. The daemon opens only SQLite cells for the VFS: a VM's disk
 or memory cell granted by mistake is refused.
 
-- Make the cell with `CreateCell` (`kind: CELL_KIND_SQLITE`). A cell not on this host is taken
-  first (`PlaceCell`, then `CreateCell` with its `cell`).
+- Make the cell with `CreateCell` (`kind: CELL_KIND_SQLITE`). A cell kept on another host is taken
+  here (`PlaceCell`, then `CreateCell` with its `cell`) only once that host has closed it and
+  `SyncCell` there has returned (below).
 - The program is the cell's writer while it has the database open: another program, a VM, or
   another host's opening is refused (`EBUSY`). Reads from elsewhere go to that program. Its
-  connections share one opening of the cell; the last to close lets the cell go, as a VM process
-  does as it goes. `SyncCell` waits for its commits to reach the bucket. After the daemon restarts,
-  new connections open the cell again; those of before fail.
+  connections share one opening of the cell; the last to close lets the cell go on this host, as a
+  VM process does as it goes, at once, waiting for no bucket: its commits are durable on the
+  host's disk, uploaded behind. **Closing is not enough to move the cell to another host:** call
+  `SyncCell` after the last close, and take the cell elsewhere once it returns. A host that takes
+  it sooner fences this one and reads the bucket as it is, without the commits not uploaded yet,
+  which are lost though they were acknowledged. After the daemon restarts, new connections open
+  the cell again; those of before fail.
 - The process needs read and write access to `/dev/userfaultfd`, as a VM process does (the window's
   faults), and the library must be the build of the host's `cladefsd`: the wire between them is not
   frozen, and a mismatch is refused (`EPROTONOSUPPORT`).
