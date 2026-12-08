@@ -2589,6 +2589,9 @@ async fn takes_open_lazily_only_on_hosts_holding_no_wal_of_the_cell() {
     let opening = (2, Options { token: 6, ..options.clone() });
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), opening, &host).await.unwrap();
+    let writer = uploader.shared.writer().unwrap();
+    assert!(writer.counted(), "opened eagerly: its first state already counted");
+    writer.settle().await.unwrap();
     assert_eq!(lazy.load(Ordering::SeqCst), 0, "opened eagerly: its WAL held some of the cell");
     let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
     assert_eq!(head.state.map(|(epoch, _)| epoch), Some(head.epoch), "its first state counted");
@@ -2606,9 +2609,11 @@ async fn takes_open_lazily_only_on_hosts_holding_no_wal_of_the_cell() {
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), opening, &host).await.unwrap();
     cell.made().unwrap();
-    assert_eq!(lazy.load(Ordering::SeqCst), 1, "opened lazily: its WAL holds nothing of it");
     let writer = uploader.shared.writer().unwrap();
+    // Drive the lazy first-state PUT (`First::put` is a `Shared` future) before asserting the
+    // failpoint fired; checking before `settle()` races the background settling task (board 16839).
     writer.settle().await.unwrap();
+    assert_eq!(lazy.load(Ordering::SeqCst), 1, "opened lazily: its WAL holds nothing of it");
     let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
     assert_eq!(head.state.map(|(epoch, _)| epoch), Some(head.epoch), "its first state counted");
     for sequence in 1..3 {

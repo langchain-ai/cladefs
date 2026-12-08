@@ -278,6 +278,9 @@ const _: () = {
             default_upload_interval,
             bucket,
             part_cache,
+            wal,
+            wal_dir,
+            wal_device_space,
             accepting,
             connected,
             default_tenant,
@@ -349,6 +352,9 @@ const _: () = {
         assert_send_sync(default_upload_interval);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
+        assert_send_sync(wal);
+        assert_send_sync(wal_dir);
+        assert_send_sync(wal_device_space);
         assert_send_sync(accepting);
         assert_send_sync(connected);
         assert_send_sync(default_tenant);

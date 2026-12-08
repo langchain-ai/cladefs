@@ -3559,6 +3559,10 @@ fn serves_hundreds_of_forks_of_a_base() {
     host();
     // As the daemon does.
     crate::raise_open_files_limit().unwrap();
+    // CI runners (RLIMIT_NOFILE = 65536) admit fewer than 300 connections under worst-case
+    // `cell_open_files()` (231 at 65536), though 300 forks of one base use <= 3,064 FDs total
+    // (board 16838; matches `hundreds_of_writers_flush_on_threads_they_share`, board 13823).
+    crate::server::CONNECTION_LIMITS_GIVEN.set((Some(FORKS + 16), 0)).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("base");
     let (client, served) = connect(&base, 1 << 30);
