@@ -36,6 +36,49 @@ pub struct Host {
     kms_vars: OnceLock<Arc<extent_keys::kms::Vars>>,
 }
 
+// SAFETY: Every field of `Host` is `Send + Sync`, verified exhaustively by
+// `_assert_host_fields_send_sync` below. Declaring `Send`/`Sync` explicitly stops rustc's trait
+// solver from recursively walking `Host`'s cyclic `Weak<Self>` and deep subsystem graph at every
+// downstream `Send`/`Sync` obligation.
+unsafe impl Send for Host {}
+// SAFETY: See `unsafe impl Send for Host`.
+unsafe impl Sync for Host {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    #[allow(dead_code)]
+    fn _assert_host_fields_send_sync(h: &Host) {
+        let Host {
+            weak,
+            local,
+            ephemeral,
+            bucket,
+            host_cells,
+            halts,
+            evidence,
+            hydrator,
+            slabs,
+            cache,
+            collectors,
+            token,
+            kms_vars,
+        } = h;
+        assert_send_sync(weak);
+        assert_send_sync(local);
+        assert_send_sync(ephemeral);
+        assert_send_sync(bucket);
+        assert_send_sync(host_cells);
+        assert_send_sync(halts);
+        assert_send_sync(evidence);
+        assert_send_sync(hydrator);
+        assert_send_sync(slabs);
+        assert_send_sync(cache);
+        assert_send_sync(collectors);
+        assert_send_sync(token);
+        assert_send_sync(kms_vars);
+    }
+};
+
 impl Host {
     /// Creates an isolated host context with fresh `local_cell::Host` and `bucket_cell::Host`.
     pub fn new() -> Arc<Self> {

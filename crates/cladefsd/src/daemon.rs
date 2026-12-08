@@ -244,6 +244,162 @@ pub struct Daemon {
     pub(super) kept_opens: AtomicU64,
 }
 
+// SAFETY: Every field of `Daemon` is `Send + Sync`, verified exhaustively by
+// `_assert_daemon_fields_send_sync` below. Declaring `Send`/`Sync` explicitly breaks the cyclic
+// `Daemon -> Tenant/Peer/Table/LiveBackends -> Daemon` auto-trait recursion during compilation.
+unsafe impl Send for Daemon {}
+// SAFETY: See `unsafe impl Send for Daemon`.
+unsafe impl Sync for Daemon {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    #[allow(dead_code)]
+    fn _assert_daemon_fields_send_sync(d: &Daemon) {
+        let Daemon {
+            host,
+            serving,
+            reported,
+            control_serving,
+            draining,
+            closing_connections,
+            control_shutdown,
+            accepting_work,
+            control_listener_work,
+            connections_work,
+            calls_work,
+            peers_work,
+            peer_transport,
+            cleanup_work,
+            embedded_work,
+            #[cfg(not(madsim))]
+            runtime,
+            table,
+            upload_intervals,
+            default_upload_interval,
+            bucket,
+            part_cache,
+            accepting,
+            connected,
+            default_tenant,
+            roots,
+            flush_turns,
+            vm_peers,
+            parking,
+            watching_vm_peers,
+            wedged,
+            pool,
+            read_traces,
+            stats_file,
+            memory,
+            governor,
+            disk_private_bytes,
+            disk,
+            disk_pool,
+            peer_tls_dir,
+            peer_insecure_disable_mtls,
+            peer_security,
+            peer_channels,
+            peers_generation,
+            peers_update,
+            peers_served,
+            peer_region,
+            peer_site,
+            cas,
+            migration_idle,
+            migrations,
+            promotions,
+            mounted,
+            exports,
+            #[cfg(not(madsim))]
+            fuse,
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            memory_backends,
+            stats_reports,
+            process,
+            stats_written,
+            stream_accept_retries,
+            einval_refusals,
+            enospc_refusals,
+            transfer_refusals,
+            malformed_messages,
+            pending_version_discards,
+            pending_unborn_deletes,
+            #[cfg(test)]
+            kept_opens,
+        } = d;
+        assert_send_sync(host);
+        assert_send_sync(serving);
+        assert_send_sync(reported);
+        assert_send_sync(control_serving);
+        assert_send_sync(draining);
+        assert_send_sync(closing_connections);
+        assert_send_sync(control_shutdown);
+        assert_send_sync(accepting_work);
+        assert_send_sync(control_listener_work);
+        assert_send_sync(connections_work);
+        assert_send_sync(calls_work);
+        assert_send_sync(peers_work);
+        assert_send_sync(peer_transport);
+        assert_send_sync(cleanup_work);
+        assert_send_sync(embedded_work);
+        #[cfg(not(madsim))]
+        assert_send_sync(runtime);
+        assert_send_sync(table);
+        assert_send_sync(upload_intervals);
+        assert_send_sync(default_upload_interval);
+        assert_send_sync(bucket);
+        assert_send_sync(part_cache);
+        assert_send_sync(accepting);
+        assert_send_sync(connected);
+        assert_send_sync(default_tenant);
+        assert_send_sync(roots);
+        assert_send_sync(flush_turns);
+        assert_send_sync(vm_peers);
+        assert_send_sync(parking);
+        assert_send_sync(watching_vm_peers);
+        assert_send_sync(wedged);
+        assert_send_sync(pool);
+        assert_send_sync(read_traces);
+        assert_send_sync(stats_file);
+        assert_send_sync(memory);
+        assert_send_sync(governor);
+        assert_send_sync(disk_private_bytes);
+        assert_send_sync(disk);
+        assert_send_sync(disk_pool);
+        assert_send_sync(peer_tls_dir);
+        assert_send_sync(peer_insecure_disable_mtls);
+        assert_send_sync(peer_security);
+        assert_send_sync(peer_channels);
+        assert_send_sync(peers_generation);
+        assert_send_sync(peers_update);
+        assert_send_sync(peers_served);
+        assert_send_sync(peer_region);
+        assert_send_sync(peer_site);
+        assert_send_sync(cas);
+        assert_send_sync(migration_idle);
+        assert_send_sync(migrations);
+        assert_send_sync(promotions);
+        assert_send_sync(mounted);
+        assert_send_sync(exports);
+        #[cfg(not(madsim))]
+        assert_send_sync(fuse);
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        assert_send_sync(memory_backends);
+        assert_send_sync(stats_reports);
+        assert_send_sync(process);
+        assert_send_sync(stats_written);
+        assert_send_sync(stream_accept_retries);
+        assert_send_sync(einval_refusals);
+        assert_send_sync(enospc_refusals);
+        assert_send_sync(transfer_refusals);
+        assert_send_sync(malformed_messages);
+        assert_send_sync(pending_version_discards);
+        assert_send_sync(pending_unborn_deletes);
+        #[cfg(test)]
+        assert_send_sync(kept_opens);
+    }
+};
+
 impl Daemon {
     /// Creates a fresh extent daemon instance with an isolated [`crate::Host`], empty registries,
     /// and its own consolidated runtime (created lazily on first async use outside `madsim`).

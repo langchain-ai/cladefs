@@ -2188,6 +2188,54 @@ pub struct CachedExtent {
     promoted_to: OnceLock<Weak<CachedExtent>>,
 }
 
+// SAFETY: Every field of `CachedExtent` is `Send + Sync`, verified exhaustively by
+// `_assert_cached_extent_fields_send_sync` below. Declaring `Send`/`Sync` explicitly breaks the
+// direct `CachedExtent -> OnceLock<Weak<CachedExtent>> -> CachedExtent` auto-trait cycle that
+// otherwise overflows rustc's recursion limit and causes huge compile-time slowdowns across all
+// downstream crates.
+unsafe impl Send for CachedExtent {}
+// SAFETY: See `unsafe impl Send for CachedExtent`.
+unsafe impl Sync for CachedExtent {}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>(_: &T) {}
+    #[allow(dead_code)]
+    fn _assert_cached_extent_fields_send_sync(c: &CachedExtent) {
+        let CachedExtent {
+            cache,
+            slabs,
+            eviction_id,
+            arena,
+            extent,
+            contents,
+            len,
+            parts,
+            present,
+            mapped,
+            used,
+            changed,
+            retired,
+            promoted_from,
+            promoted_to,
+        } = c;
+        assert_send_sync(cache);
+        assert_send_sync(slabs);
+        assert_send_sync(eviction_id);
+        assert_send_sync(arena);
+        assert_send_sync(extent);
+        assert_send_sync(contents);
+        assert_send_sync(len);
+        assert_send_sync(parts);
+        assert_send_sync(present);
+        assert_send_sync(mapped);
+        assert_send_sync(used);
+        assert_send_sync(changed);
+        assert_send_sync(retired);
+        assert_send_sync(promoted_from);
+        assert_send_sync(promoted_to);
+    }
+};
+
 impl Drop for CachedExtent {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.upgrade() {
