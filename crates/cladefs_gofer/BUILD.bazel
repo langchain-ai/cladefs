@@ -1,0 +1,62 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
+)
+
+_COMPAT = select({
+    "//tools/bazel:linux_or_madsim": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+_DEPS = [
+    "//crates/block_device",
+    "//crates/cladefs_core",
+    "//crates/cladefs_lisafs_guest",
+    "//crates/cladefs_wire",
+    "//crates/storage_device",
+    "//crates/unkernel_host",
+    "//crates/v8_wasm",
+] + all_crate_deps(normal = True)
+
+cladefs_rust_library(
+    name = "cladefs_gofer",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = _COMPAT,
+    deps = _DEPS,
+)
+
+cladefs_rust_binary(
+    name = "cladefs-gofer",
+    srcs = ["src/main.rs"],
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = _COMPAT,
+    deps = [":cladefs_gofer"] + _DEPS,
+)
+
+cladefs_rust_test(
+    name = "cladefs_gofer_test",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    crate = ":cladefs_gofer",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    target_compatible_with = _COMPAT,
+    deps = [
+        "//crates/libcladefs",
+    ] + all_crate_deps(normal_dev = True),
+)

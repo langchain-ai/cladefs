@@ -1151,6 +1151,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_gofer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block_device",
+ "cladefs_core",
+ "cladefs_lisafs_guest",
+ "cladefs_wire",
+ "futures",
+ "libc",
+ "libcladefs",
+ "log",
+ "storage_device",
+ "tempfile",
+ "unkernel_host",
+ "v8_wasm",
+]
+
+[[package]]
+name = "cladefs_lisafs_guest"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "cladefs_nfs_guest"
 version = "0.1.0"
 dependencies = [

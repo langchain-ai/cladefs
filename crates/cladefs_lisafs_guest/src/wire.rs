@@ -1,0 +1,858 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! gVisor LISAFS wire protocol types, constants, and checked encoder/decoder (board 16864).
+//!
+//! Matches upstream `gvisor.dev/gvisor/pkg/lisafs` (`message.go`, `statx.go`, `sock.go`,
+//! `channel.go`). All untrusted wire bytes are parsed through [`Cursor`] with checked arithmetic
+//! and checked slicing (`#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]`).
+
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
+/// LISAFS message ID (`uint16` on the wire).
+pub type Mid = u16;
+
+/// LISAFS file descriptor identifier (`uint64` on the wire; `0` is invalid).
+pub type Fdid = u64;
+
+/// Invalid `FDID` sentinel.
+pub const INVALID_FDID: Fdid = 0;
+
+/// Sentinel for an unset UID in `SetStatReq` / create requests (`math.MaxUint32`).
+pub const NO_UID: u32 = u32::MAX;
+
+/// Sentinel for an unset GID in `SetStatReq` / create requests (`math.MaxUint32`).
+pub const NO_GID: u32 = u32::MAX;
+
+/// Size of the LISAFS Unix-socket frame header (`payload_len: u32, mid: u16, _pad: u16`).
+pub const SOCK_HEADER_LEN: usize = 8;
+
+/// Size of the LISAFS `flipcall` channel header (`mid: u16, num_fds: u8, _pad: u8`).
+pub const CHANNEL_HEADER_LEN: usize = 4;
+
+/// Default maximum message payload size (1 MiB, well within a 2 MiB huge page).
+pub const DEFAULT_MAX_MESSAGE_SIZE: u32 = 1 << 20;
+
+/// Hard upper bound on any single LISAFS payload accepted on a socket frame (4 MiB).
+pub const MAX_ALLOWED_MESSAGE_SIZE: u32 = 4 << 20;
+
+/// Size of wire-encoded [`StatxTimestamp`] in bytes.
+pub const STATX_TIMESTAMP_WIRE_SIZE: usize = 16;
+
+/// Size of wire-encoded [`Statx`] in bytes.
+pub const STATX_WIRE_SIZE: usize = 144;
+
+/// Size of wire-encoded [`Inode`] in bytes (`FDID` + `Statx`).
+pub const INODE_WIRE_SIZE: usize = 8 + STATX_WIRE_SIZE;
+
+// LISAFS message IDs (`pkg/lisafs/message.go`).
+pub const MID_ERROR: Mid = 0;
+pub const MID_MOUNT: Mid = 1;
+pub const MID_CHANNEL: Mid = 2;
+pub const MID_FSTAT: Mid = 3;
+pub const MID_SET_STAT: Mid = 4;
+pub const MID_WALK: Mid = 5;
+pub const MID_WALK_STAT: Mid = 6;
+pub const MID_OPEN_AT: Mid = 7;
+pub const MID_OPEN_CREATE_AT: Mid = 8;
+pub const MID_CLOSE: Mid = 9;
+pub const MID_FSYNC: Mid = 10;
+pub const MID_PWRITE: Mid = 11;
+pub const MID_PREAD: Mid = 12;
+pub const MID_MKDIR_AT: Mid = 13;
+pub const MID_MKNOD_AT: Mid = 14;
+pub const MID_SYMLINK_AT: Mid = 15;
+pub const MID_LINK_AT: Mid = 16;
+pub const MID_FSTAT_FS: Mid = 17;
+pub const MID_FALLOCATE: Mid = 18;
+pub const MID_READ_LINK_AT: Mid = 19;
+pub const MID_FLUSH: Mid = 20;
+pub const MID_CONNECT: Mid = 21;
+pub const MID_UNLINK_AT: Mid = 22;
+pub const MID_RENAME_AT: Mid = 23;
+pub const MID_GETDENTS64: Mid = 24;
+pub const MID_FGET_XATTR: Mid = 25;
+pub const MID_FSET_XATTR: Mid = 26;
+pub const MID_FLIST_XATTR: Mid = 27;
+pub const MID_FREMOVE_XATTR: Mid = 28;
+pub const MID_BIND_AT: Mid = 29;
+pub const MID_LISTEN: Mid = 30;
+pub const MID_ACCEPT: Mid = 31;
+pub const MID_CONNECT_WITH_CREDS: Mid = 32;
+pub const MID_RENAME_AT2: Mid = 33;
+pub const MID_CONNECT_WITH_GROUPS: Mid = 34;
+
+// `WalkStatus` values (`pkg/lisafs/message.go`).
+pub const WALK_SUCCESS: u8 = 0;
+pub const WALK_COMPONENT_DOES_NOT_EXIST: u8 = 1;
+pub const WALK_COMPONENT_SYMLINK: u8 = 2;
+
+// Linux `STATX_*` mask bits used in `Statx.mask` and `SetStatReq.mask`.
+pub const STATX_TYPE: u32 = 0x0000_0001;
+pub const STATX_MODE: u32 = 0x0000_0002;
+pub const STATX_NLINK: u32 = 0x0000_0004;
+pub const STATX_UID: u32 = 0x0000_0008;
+pub const STATX_GID: u32 = 0x0000_0010;
+pub const STATX_ATIME: u32 = 0x0000_0020;
+pub const STATX_MTIME: u32 = 0x0000_0040;
+pub const STATX_CTIME: u32 = 0x0000_0080;
+pub const STATX_INO: u32 = 0x0000_0100;
+pub const STATX_SIZE: u32 = 0x0000_0200;
+pub const STATX_BLOCKS: u32 = 0x0000_0400;
+pub const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+
+/// Mask of `SetStatReq.mask` bits accepted by LISAFS.
+pub const SET_STAT_SUPPORTED_MASK: u32 =
+    STATX_MODE | STATX_UID | STATX_GID | STATX_SIZE | STATX_ATIME | STATX_MTIME;
+
+/// Special `tv_nsec` values for `SetStatReq` timestamps (matching Linux `UTIME_NOW`/`UTIME_OMIT`).
+pub const UTIME_NOW: i64 = (1 << 30) - 1;
+pub const UTIME_OMIT: i64 = (1 << 30) - 2;
+
+/// Maximum path components accepted in a single `Walk` or `WalkStat` request.
+pub const MAX_WALK_COMPONENTS: usize = 4096;
+
+/// Maximum FDs accepted in a single `Close` or `FSync` batch request.
+pub const MAX_BATCH_FDS: usize = 4096;
+
+/// Wire decoding error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireError {
+    Truncated,
+    Overflow,
+    TooLarge,
+    InvalidUtf8,
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated => write!(f, "truncated LISAFS message"),
+            Self::Overflow => write!(f, "integer overflow decoding LISAFS message"),
+            Self::TooLarge => write!(f, "LISAFS field exceeds protocol limit"),
+            Self::InvalidUtf8 => write!(f, "non-UTF-8 string in LISAFS message"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+/// Checked little-endian byte reader for untrusted LISAFS wire payloads.
+pub struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        let end = self.pos.checked_add(n).ok_or(WireError::Overflow)?;
+        let slice = self.buf.get(self.pos..end).ok_or(WireError::Truncated)?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, WireError> {
+        let b = self.take(1)?;
+        b.first().copied().ok_or(WireError::Truncated)
+    }
+
+    pub fn u16(&mut self) -> Result<u16, WireError> {
+        let b: [u8; 2] = self.take(2)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    pub fn u32(&mut self) -> Result<u32, WireError> {
+        let b: [u8; 4] = self.take(4)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    pub fn i32(&mut self) -> Result<i32, WireError> {
+        let b: [u8; 4] = self.take(4)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(i32::from_le_bytes(b))
+    }
+
+    pub fn u64(&mut self) -> Result<u64, WireError> {
+        let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    pub fn i64(&mut self) -> Result<i64, WireError> {
+        let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| WireError::Truncated)?;
+        Ok(i64::from_le_bytes(b))
+    }
+
+    /// Reads a LISAFS `SizedString` (`u16` byte length followed by raw bytes).
+    pub fn sized_bytes(&mut self) -> Result<&'a [u8], WireError> {
+        let len = usize::from(self.u16()?);
+        self.take(len)
+    }
+
+    /// Reads a LISAFS `SizedString` as UTF-8.
+    pub fn sized_str(&mut self) -> Result<&'a str, WireError> {
+        let bytes = self.sized_bytes()?;
+        std::str::from_utf8(bytes).map_err(|_| WireError::InvalidUtf8)
+    }
+
+    /// Reads a LISAFS `StringArray` (`u16` element count followed by `SizedString`s).
+    pub fn string_array(&mut self, max_items: usize) -> Result<Vec<&'a [u8]>, WireError> {
+        let count = usize::from(self.u16()?);
+        if count > max_items {
+            return Err(WireError::TooLarge);
+        }
+        // Each item occupies at least 2 bytes on the wire.
+        let min_bytes = count.checked_mul(2).ok_or(WireError::Overflow)?;
+        if min_bytes > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.sized_bytes()?);
+        }
+        Ok(out)
+    }
+
+    /// Reads a LISAFS `FdArray` (`u16` element count followed by `FDID`s).
+    pub fn fd_array(&mut self, max_items: usize) -> Result<Vec<Fdid>, WireError> {
+        let count = usize::from(self.u16()?);
+        if count > max_items {
+            return Err(WireError::TooLarge);
+        }
+        let need = count.checked_mul(8).ok_or(WireError::Overflow)?;
+        if need > self.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.u64()?);
+        }
+        Ok(out)
+    }
+}
+
+/// Little-endian wire encoder for LISAFS payloads.
+#[derive(Default)]
+pub struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { buf: Vec::with_capacity(cap) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn bytes(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+
+    pub fn sized_bytes(&mut self, b: &[u8]) -> Result<(), WireError> {
+        let len = u16::try_from(b.len()).map_err(|_| WireError::TooLarge)?;
+        self.u16(len);
+        self.bytes(b);
+        Ok(())
+    }
+
+    pub fn string_array(&mut self, items: &[&[u8]]) -> Result<(), WireError> {
+        let count = u16::try_from(items.len()).map_err(|_| WireError::TooLarge)?;
+        self.u16(count);
+        for item in items {
+            self.sized_bytes(item)?;
+        }
+        Ok(())
+    }
+
+    pub fn fd_array(&mut self, fds: &[Fdid]) -> Result<(), WireError> {
+        let count = u16::try_from(fds.len()).map_err(|_| WireError::TooLarge)?;
+        self.u16(count);
+        for &fd in fds {
+            self.u64(fd);
+        }
+        Ok(())
+    }
+}
+
+/// Decoded LISAFS Unix-socket frame header (`pkg/lisafs/sock.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockHeader {
+    pub payload_len: u32,
+    pub mid: Mid,
+}
+
+impl SockHeader {
+    pub fn decode(bytes: &[u8; SOCK_HEADER_LEN]) -> Self {
+        let mut c = Cursor::new(bytes);
+        // SAFETY-free: `bytes` has exact length `SOCK_HEADER_LEN` (8).
+        let payload_len = c.u32().unwrap_or(0);
+        let mid = c.u16().unwrap_or(0);
+        Self { payload_len, mid }
+    }
+
+    pub fn encode(self) -> [u8; SOCK_HEADER_LEN] {
+        let mut out = [0u8; SOCK_HEADER_LEN];
+        let p = self.payload_len.to_le_bytes();
+        let m = self.mid.to_le_bytes();
+        if let Some(dst) = out.get_mut(0..4) {
+            dst.copy_from_slice(&p);
+        }
+        if let Some(dst) = out.get_mut(4..6) {
+            dst.copy_from_slice(&m);
+        }
+        out
+    }
+}
+
+/// Decoded LISAFS `flipcall` channel header (`pkg/lisafs/channel.go`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelHeader {
+    pub mid: Mid,
+    pub num_fds: u8,
+}
+
+impl ChannelHeader {
+    pub fn decode(bytes: &[u8; CHANNEL_HEADER_LEN]) -> Self {
+        let mut c = Cursor::new(bytes);
+        let mid = c.u16().unwrap_or(0);
+        let num_fds = c.u8().unwrap_or(0);
+        Self { mid, num_fds }
+    }
+
+    pub fn encode(self) -> [u8; CHANNEL_HEADER_LEN] {
+        let mut out = [0u8; CHANNEL_HEADER_LEN];
+        let m = self.mid.to_le_bytes();
+        if let Some(dst) = out.get_mut(0..2) {
+            dst.copy_from_slice(&m);
+        }
+        if let Some(dst) = out.get_mut(2) {
+            *dst = self.num_fds;
+        }
+        out
+    }
+}
+
+/// Wire-stable `struct statx_timestamp` (`pkg/lisafs/statx.go`, 16 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatxTimestamp {
+    pub sec: i64,
+    pub nsec: u32,
+}
+
+impl StatxTimestamp {
+    pub fn encode(&self, w: &mut Writer) {
+        w.i64(self.sec);
+        w.u32(self.nsec);
+        w.i32(0);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let sec = c.i64()?;
+        let nsec = c.u32()?;
+        let _pad = c.i32()?;
+        Ok(Self { sec, nsec })
+    }
+}
+
+/// Wire-stable `lisafs.Statx` (`pkg/lisafs/statx.go`, 144 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Statx {
+    pub mask: u32,
+    pub blksize: u32,
+    pub attributes: u64,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+    pub ino: u64,
+    pub size: u64,
+    pub blocks: u64,
+    pub attributes_mask: u64,
+    pub atime: StatxTimestamp,
+    pub btime: StatxTimestamp,
+    pub ctime: StatxTimestamp,
+    pub mtime: StatxTimestamp,
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
+    pub dev_major: u32,
+    pub dev_minor: u32,
+}
+
+impl Statx {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u32(self.mask);
+        w.u32(self.blksize);
+        w.u64(self.attributes);
+        w.u32(self.nlink);
+        w.u32(self.uid);
+        w.u32(self.gid);
+        w.u16(self.mode);
+        w.u16(0);
+        w.u64(self.ino);
+        w.u64(self.size);
+        w.u64(self.blocks);
+        w.u64(self.attributes_mask);
+        self.atime.encode(w);
+        self.btime.encode(w);
+        self.ctime.encode(w);
+        self.mtime.encode(w);
+        w.u32(self.rdev_major);
+        w.u32(self.rdev_minor);
+        w.u32(self.dev_major);
+        w.u32(self.dev_minor);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let mask = c.u32()?;
+        let blksize = c.u32()?;
+        let attributes = c.u64()?;
+        let nlink = c.u32()?;
+        let uid = c.u32()?;
+        let gid = c.u32()?;
+        let mode = c.u16()?;
+        let _pad = c.u16()?;
+        let ino = c.u64()?;
+        let size = c.u64()?;
+        let blocks = c.u64()?;
+        let attributes_mask = c.u64()?;
+        let atime = StatxTimestamp::decode(c)?;
+        let btime = StatxTimestamp::decode(c)?;
+        let ctime = StatxTimestamp::decode(c)?;
+        let mtime = StatxTimestamp::decode(c)?;
+        let rdev_major = c.u32()?;
+        let rdev_minor = c.u32()?;
+        let dev_major = c.u32()?;
+        let dev_minor = c.u32()?;
+        Ok(Self {
+            mask,
+            blksize,
+            attributes,
+            nlink,
+            uid,
+            gid,
+            mode,
+            ino,
+            size,
+            blocks,
+            attributes_mask,
+            atime,
+            btime,
+            ctime,
+            mtime,
+            rdev_major,
+            rdev_minor,
+            dev_major,
+            dev_minor,
+        })
+    }
+}
+
+/// Wire-stable `lisafs.Inode` (`FDID` + `Statx`, 152 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Inode {
+    pub control_fd: Fdid,
+    pub stat: Statx,
+}
+
+impl Inode {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.control_fd);
+        self.stat.encode(w);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let control_fd = c.u64()?;
+        let stat = Statx::decode(c)?;
+        Ok(Self { control_fd, stat })
+    }
+}
+
+/// Wire-stable `lisafs.MountResp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountResp {
+    pub root: Inode,
+    pub max_message_size: u32,
+    pub supported_ms: Vec<Mid>,
+}
+
+impl MountResp {
+    pub fn encode(&self, w: &mut Writer) -> Result<(), WireError> {
+        self.root.encode(w);
+        w.u32(self.max_message_size);
+        let n = u16::try_from(self.supported_ms.len()).map_err(|_| WireError::TooLarge)?;
+        w.u16(n);
+        for &m in &self.supported_ms {
+            w.u16(m);
+        }
+        Ok(())
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let root = Inode::decode(c)?;
+        let max_message_size = c.u32()?;
+        let count = usize::from(c.u16()?);
+        let need = count.checked_mul(2).ok_or(WireError::Overflow)?;
+        if need > c.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut supported_ms = Vec::with_capacity(count);
+        for _ in 0..count {
+            supported_ms.push(c.u16()?);
+        }
+        Ok(Self { root, max_message_size, supported_ms })
+    }
+}
+
+/// Wire-stable `lisafs.ChannelResp` (16 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelResp {
+    pub data_offset: i64,
+    pub data_length: u64,
+}
+
+impl ChannelResp {
+    pub fn encode(&self, w: &mut Writer) {
+        w.i64(self.data_offset);
+        w.u64(self.data_length);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self { data_offset: c.i64()?, data_length: c.u64()? })
+    }
+}
+
+/// Wire-stable `lisafs.ErrorResp` (4 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorResp {
+    pub errno: u32,
+}
+
+impl ErrorResp {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u32(self.errno);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self { errno: c.u32()? })
+    }
+}
+
+/// Wire-stable `lisafs.SetStatReq` (64 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetStatReq {
+    pub fd: Fdid,
+    pub mask: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub atime_sec: i64,
+    pub atime_nsec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+impl SetStatReq {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.fd);
+        w.u32(self.mask);
+        w.u32(self.mode);
+        w.u32(self.uid);
+        w.u32(self.gid);
+        w.u64(self.size);
+        w.i64(self.atime_sec);
+        w.i64(self.atime_nsec);
+        w.i64(self.mtime_sec);
+        w.i64(self.mtime_nsec);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            fd: c.u64()?,
+            mask: c.u32()?,
+            mode: c.u32()?,
+            uid: c.u32()?,
+            gid: c.u32()?,
+            size: c.u64()?,
+            atime_sec: c.i64()?,
+            atime_nsec: c.i64()?,
+            mtime_sec: c.i64()?,
+            mtime_nsec: c.i64()?,
+        })
+    }
+}
+
+/// Wire-stable `lisafs.SetStatResp` (8 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetStatResp {
+    pub failure_mask: u32,
+    pub failure_errno: u32,
+}
+
+impl SetStatResp {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u32(self.failure_mask);
+        w.u32(self.failure_errno);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self { failure_mask: c.u32()?, failure_errno: c.u32()? })
+    }
+}
+
+/// Wire-stable `lisafs.createCommon` (24 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreateCommon {
+    pub dir_fd: Fdid,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+}
+
+impl CreateCommon {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.dir_fd);
+        w.u32(self.uid);
+        w.u32(self.gid);
+        w.u16(self.mode);
+        w.u16(0);
+        w.u32(0);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let dir_fd = c.u64()?;
+        let uid = c.u32()?;
+        let gid = c.u32()?;
+        let mode = c.u16()?;
+        let _pad1 = c.u16()?;
+        let _pad2 = c.u32()?;
+        Ok(Self { dir_fd, uid, gid, mode })
+    }
+}
+
+/// Wire-stable `lisafs.StatFS` (64 bytes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatFs {
+    pub fs_type: u64,
+    pub block_size: i64,
+    pub blocks: u64,
+    pub blocks_free: u64,
+    pub blocks_available: u64,
+    pub files: u64,
+    pub files_free: u64,
+    pub name_length: u64,
+}
+
+impl StatFs {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.fs_type);
+        w.i64(self.block_size);
+        w.u64(self.blocks);
+        w.u64(self.blocks_free);
+        w.u64(self.blocks_available);
+        w.u64(self.files);
+        w.u64(self.files_free);
+        w.u64(self.name_length);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            fs_type: c.u64()?,
+            block_size: c.i64()?,
+            blocks: c.u64()?,
+            blocks_free: c.u64()?,
+            blocks_available: c.u64()?,
+            files: c.u64()?,
+            files_free: c.u64()?,
+            name_length: c.u64()?,
+        })
+    }
+}
+
+/// Wire-stable `lisafs.Dirent64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dirent64 {
+    pub ino: u64,
+    pub dev_minor: u32,
+    pub dev_major: u32,
+    pub off: u64,
+    pub d_type: u8,
+    pub name: Vec<u8>,
+}
+
+impl Dirent64 {
+    pub fn encoded_len(&self) -> Result<usize, WireError> {
+        // 8 (ino) + 4 (dev_minor) + 4 (dev_major) + 8 (off) + 1 (type) + 2 (name len) + name.len()
+        if self.name.len() > usize::from(u16::MAX) {
+            return Err(WireError::TooLarge);
+        }
+        27usize.checked_add(self.name.len()).ok_or(WireError::Overflow)
+    }
+
+    pub fn encode(&self, w: &mut Writer) -> Result<(), WireError> {
+        w.u64(self.ino);
+        w.u32(self.dev_minor);
+        w.u32(self.dev_major);
+        w.u64(self.off);
+        w.u8(self.d_type);
+        w.sized_bytes(&self.name)
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let ino = c.u64()?;
+        let dev_minor = c.u32()?;
+        let dev_major = c.u32()?;
+        let off = c.u64()?;
+        let d_type = c.u8()?;
+        let name = c.sized_bytes()?.to_vec();
+        Ok(Self { ino, dev_minor, dev_major, off, d_type, name })
+    }
+}
+
+/// Validates a single LISAFS path component (`pkg/lisafs/handlers.go:checkSafeName`), rejecting
+/// empty names, `.`, `..`, `/`, and embedded NUL bytes.
+pub fn is_safe_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_sizes_match_gvisor_abi() {
+        let mut w = Writer::new();
+        StatxTimestamp::default().encode(&mut w);
+        assert_eq!(w.len(), STATX_TIMESTAMP_WIRE_SIZE);
+
+        let mut w = Writer::new();
+        Statx::default().encode(&mut w);
+        assert_eq!(w.len(), STATX_WIRE_SIZE);
+
+        let mut w = Writer::new();
+        Inode::default().encode(&mut w);
+        assert_eq!(w.len(), INODE_WIRE_SIZE);
+
+        let mut w = Writer::new();
+        SetStatReq {
+            fd: 1,
+            mask: SET_STAT_SUPPORTED_MASK,
+            mode: 0o644,
+            uid: 1000,
+            gid: 1000,
+            size: 4096,
+            atime_sec: 1,
+            atime_nsec: 2,
+            mtime_sec: 3,
+            mtime_nsec: 4,
+        }
+        .encode(&mut w);
+        assert_eq!(w.len(), 64);
+
+        let mut w = Writer::new();
+        CreateCommon { dir_fd: 1, uid: 0, gid: 0, mode: 0o755 }.encode(&mut w);
+        assert_eq!(w.len(), 24);
+
+        let mut w = Writer::new();
+        StatFs::default().encode(&mut w);
+        assert_eq!(w.len(), 64);
+    }
+
+    #[test]
+    fn truncated_and_oversized_inputs_rejected() {
+        let mut w = Writer::new();
+        let resp = MountResp {
+            root: Inode {
+                control_fd: 1,
+                stat: Statx {
+                    mask: STATX_BASIC_STATS,
+                    mode: 0o040755,
+                    ino: 42,
+                    size: 4096,
+                    ..Default::default()
+                },
+            },
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            supported_ms: vec![MID_MOUNT, MID_CHANNEL, MID_WALK, MID_PREAD, MID_PWRITE],
+        };
+        resp.encode(&mut w).unwrap();
+        let bytes = w.into_vec();
+        // Every strict prefix must fail cleanly with Truncated, never panic.
+        for cut in 0..bytes.len() {
+            let mut c = Cursor::new(bytes.get(..cut).unwrap_or(&[]));
+            assert_eq!(MountResp::decode(&mut c), Err(WireError::Truncated));
+        }
+        let mut c = Cursor::new(&bytes);
+        assert_eq!(MountResp::decode(&mut c).unwrap(), resp);
+        assert_eq!(c.remaining(), 0);
+
+        // Oversized StringArray / FdArray count must be rejected without allocating.
+        let oversized = u16::MAX.to_le_bytes();
+        assert_eq!(
+            Cursor::new(&oversized).string_array(MAX_WALK_COMPONENTS),
+            Err(WireError::TooLarge)
+        );
+        assert_eq!(Cursor::new(&oversized).fd_array(MAX_BATCH_FDS), Err(WireError::TooLarge));
+    }
+
+    #[test]
+    fn safe_name_rejects_escapes() {
+        assert!(!is_safe_name(b""));
+        assert!(!is_safe_name(b"."));
+        assert!(!is_safe_name(b".."));
+        assert!(!is_safe_name(b"a/b"));
+        assert!(!is_safe_name(b"/etc"));
+        assert!(!is_safe_name(b"foo\0bar"));
+        assert!(is_safe_name(b"hello.txt"));
+        assert!(is_safe_name(b"..hidden"));
+    }
+}

@@ -1,0 +1,35 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+[package]
+name = "cladefs_gofer"
+description = "Per-sandbox gVisor LISAFS/flipcall gofer hosting unkernel XFS over cladefsd VM sockets"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "cladefs-gofer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+block_device.workspace = true
+cladefs_core.workspace = true
+cladefs_lisafs_guest.workspace = true
+cladefs_wire.workspace = true
+libc.workspace = true
+log.workspace = true
+storage_device.workspace = true
+unkernel_host.workspace = true
+v8_wasm.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+libcladefs.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

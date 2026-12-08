@@ -125,6 +125,8 @@ _MEMBER_MANIFESTS = [
     "//crates/bucket_cell:Cargo.toml",
     "//crates/cladefs:Cargo.toml",
     "//crates/cladefs_9p_guest:Cargo.toml",
+    "//crates/cladefs_gofer:Cargo.toml",
+    "//crates/cladefs_lisafs_guest:Cargo.toml",
     "//crates/cladefs_nfs_guest:Cargo.toml",
     "//crates/cladefs_config:Cargo.toml",
     "//crates/cladefs_core:Cargo.toml",
