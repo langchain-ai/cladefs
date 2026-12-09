@@ -297,8 +297,12 @@ A read-only state of a cell in its past, kept inside the cell. Only the cell's w
 _Avoid_: checkpoint (recovery's)
 
 **SQLite extension**:
-`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, the program their writer, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function and opens it by the name the grant gives (`file:NAME?vfs=cladefs`), a capability no SQL can make up (board 16904).
+`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
+
+**Reader pin**:
+A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
+_Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
 **Mounted disk**:
 A version of a `Kind::Disk` cell the daemon serves on its host as a read-only kernel block device (`/dev/ublkbN`, through Linux's ublk; MountDisk, board 15893), for the host to mount the filesystem on it read-only where it wants: a build worker's toolchain images, say. Its reads are the version's, fetched as they are first read.

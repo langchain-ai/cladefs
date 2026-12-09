@@ -164,6 +164,9 @@ impl Device for DaemonDevice {
     /// Waits for what it committed to be in object storage, as a closed image's cell is whole
     /// in its bucket.
     async fn close(&self) -> Result<(), Error> {
+        if self.client.is_read_only() {
+            return Ok(());
+        }
         self.client.commit_async(None, Commit::Uploaded).await.map_err(Error::new)
     }
 
@@ -172,6 +175,6 @@ impl Device for DaemonDevice {
     }
 
     fn is_read_only(&self) -> bool {
-        false
+        self.client.is_read_only()
     }
 }

@@ -18,6 +18,7 @@ _SPECS = [
     "part-slabs",
     "placed-parts",
     "promote",
+    "reader-pins",
     "wal",
 ]
 

@@ -116,6 +116,10 @@ pub enum Opening {
     /// To write, if it exists and is a SQLite cell ([`OPEN_SQLITE`] alone, board 16904): `EINVAL`
     /// if it is of another kind, which a SQLite VFS would read as a database.
     ExistingSqlite,
+    /// Strictly read-only at the cell's latest uploaded bucket state ([`OPEN_SQLITE`] |
+    /// [`OPEN_READ_ONLY`], board 16957): requires no placement or fencing token, writes nothing to
+    /// the cell's head, and refuses non-SQLite cells (`EINVAL`).
+    ReadOnlySqlite,
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
@@ -222,7 +226,15 @@ impl<'a> Encoded<'a> {
 /// The flags requests of `kind` know: `EINVAL` for a kind no request is of.
 fn known_flags(kind: u32) -> Result<u32, Errno> {
     Ok(match kind {
-        OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_MEMORY | OPEN_EPHEMERAL | OPEN_DISK,
+        OPEN => {
+            OPEN_CREATE
+                | OPEN_FORK
+                | OPEN_SQLITE
+                | OPEN_MEMORY
+                | OPEN_EPHEMERAL
+                | OPEN_DISK
+                | OPEN_READ_ONLY
+        }
         READ => READ_TRANSFER,
         WRITE => cladefs_core::protocol::WRITE_SHARED_FLAGS | WRITE_TRANSFER,
         COMMIT => cladefs_core::protocol::COMMIT_SHARED_FLAGS,
@@ -324,6 +336,10 @@ impl<'a> Request<'a> {
                     Opening::ExistingSqlite => {
                         (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
                     }
+                    Opening::ReadOnlySqlite => (
+                        OPEN_SQLITE | OPEN_READ_ONLY,
+                        OpenBody { version: VERSION, ..Default::default() },
+                    ),
                     Opening::Create(capacity, kind) => {
                         let flags = OPEN_CREATE
                             | flag(*kind == Kind::Sqlite, OPEN_SQLITE)
@@ -543,6 +559,10 @@ impl<'a> Request<'a> {
                     OPEN_SQLITE => {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::ExistingSqlite
+                    }
+                    flags if flags == OPEN_SQLITE | OPEN_READ_ONLY => {
+                        unused(&[capacity, cell, cell_version, tenant])?;
+                        Opening::ReadOnlySqlite
                     }
                     OPEN_CREATE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -1845,6 +1865,7 @@ mod tests {
         vec![
             open(Opening::Existing),
             open(Opening::ExistingSqlite),
+            open(Opening::ReadOnlySqlite),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),
@@ -2312,6 +2333,10 @@ mod tests {
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
+        // `OPEN_READ_ONLY` is valid only with `OPEN_SQLITE` alone (board 16957).
+        refused(OPEN, OPEN_READ_ONLY, b"store\0abc");
+        refused(OPEN, OPEN_CREATE | OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
+        refused(OPEN, OPEN_DISK | OPEN_READ_ONLY, b"store\0abc");
         refused(WRITE, WRITE_UPLOADED, b"data");
         // Retired `WRITE_LOCAL` (wire version 31).
         refused(WRITE, 1 << 5, b"data");
@@ -3258,7 +3283,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (39, 0x1cf4_2db1_a894_30b2);
+        const WIRE: (u64, u64) = (40, 0xfbcf_84f1_0548_6b93);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

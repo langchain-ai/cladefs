@@ -482,7 +482,7 @@ impl World {
                 // cladefs: nor a mirror's pin, hold or marker, in a test of one bucket
                 // (TASK-633.8); nor an ephemeral cell's reference, index entry or host's
                 // tombstone, none forked here (doc-25).
-                Kind::Pin { .. } | Kind::Hold { .. } | Kind::Mirror { .. } => true,
+                Kind::Pin { .. } | Kind::ReaderPin { .. } | Kind::Hold { .. } | Kind::Mirror { .. } => true,
                 Kind::Ephemeral { .. }
                 | Kind::EphemeralIndex { .. }
                 | Kind::Decommissioned { .. }

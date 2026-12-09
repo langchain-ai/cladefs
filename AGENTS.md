@@ -190,6 +190,35 @@ alone, the test's exempt), and `bucket_cell::fault_proxy` stands between a daemo
 (black-holed, reset, 5xx/429, stalled). cladefsd's `tests::transient` is the oracle; a new path of
 the daemon's (a listener, a cell's I/O, a client of a service) gets a path in its `Rig`.
 
+## Testing and verification infrastructure
+
+Every tool below runs through Bazel (never raw `cargo`):
+
+- **MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test`):** Deterministic
+  multi-host simulator running real `cladefsd` daemons, collectors, and bucket faults under one
+  seed (`crates/cladefs/tests/madsim.rs`, `workloads/`). Inject rare interleavings in production
+  code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`),
+  and record protocol violations with `buggify::violated(...)`.
+- **TLA+ (`bazel test //specs:all_tla` or `//specs:<name>_tla_test`):** Model-checked protocol specs
+  under `specs/<name>/` (checked with `tlx`). Every rule/guard must ship with a failing mutation
+  (`mutations/No*.cfg`) and reachability witness (`mutations/Reaches*.cfg`).
+- **Shuttle (`bazel test --config=shuttle ...`):** Deterministic thread-interleaving explorer for
+  concurrent lock, lifecycle, and drain state machines without requiring special kernel devices.
+- **Loom (`//crates/...:*_loom_test`, `scripts/loom-mutants.sh --check`):** Exhaustive atomic memory
+  ordering verification for lock-free / atomic hot paths.
+- **Hand mutants (`crates/*/mutants.sh --check`):** Intentional bug patches pinned to specific
+  killer tests so regressions stay caught (`scripts/test.sh` validates patch syntax).
+- **Fault injection & crash testing (`host_fs::Fs`, `fault_injection`, `bucket_cell::fault_proxy`):**
+  Seccomp syscall faults/stalls (`cladefsd`'s `tests::transient`), S3 proxy outages/5xx/resets,
+  and `host_fs::crash` power-loss recovery.
+- **Proptest & hostile bounds:** Edge-heavy (`0`, `1`, `MAX`, `MAX+1`, corrupt) fuzzing of every
+  trust boundary, plus `cladefs_core::heap::Bounded` memory-budget checks.
+- **RewindVM (`--config=rewind-sancov`):** Full-VM deterministic record/replay exploration; place
+  `buggify::maybe_yield`, `buggify::probe`, and `buggify_fault!` at async/branch seams (zero-cost
+  no-ops in normal builds).
+- **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
+  guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
+
 ## New subsystems ship with the verification stack
 
 Any new daemon subsystem, storage path, or kernel interface ships with its verification layers in

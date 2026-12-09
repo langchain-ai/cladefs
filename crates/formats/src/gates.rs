@@ -54,7 +54,8 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// 6 (doc-33, board 16319): `bucket layout` v39, the taking record and per-epoch states, commits
 /// acknowledged by a GET of the record.
 /// 7 (board 16717): `bucket layout` v40 (`Fsync::Wal`, `Record::wal` UUIDv7) and `local wal` v1.
-pub const CURRENT_STORAGE: u32 = 7;
+/// 8 (board 16957): `bucket layout` v41 (`Kind::ReaderPin` expiring GC pins for read-only opens).
+pub const CURRENT_STORAGE: u32 = 8;
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).

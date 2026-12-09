@@ -1,0 +1,95 @@
+Record {
+    format: 41,
+    owner: 305419896,
+    made: Root,
+    kind: Some(
+        RemovedFxfs,
+    ),
+    keks: [
+        Kek {
+            generation: 1,
+            wrapped: Wrapped(
+                [
+                    1,
+                    2,
+                    3,
+                    4,
+                ],
+            ),
+        },
+    ],
+    shredded: false,
+    deks: [
+        Dek {
+            generation: 1,
+            kek: 1,
+            wrapped: Wrapped(
+                [
+                    5,
+                    6,
+                    7,
+                    8,
+                ],
+            ),
+        },
+    ],
+    inherited: [
+        InheritedDek {
+            cell: CellId {
+                tenant: 47,
+                id: 281474976710661,
+            },
+            dek: Dek {
+                generation: 2,
+                kek: 1,
+                wrapped: Wrapped(
+                    [
+                        9,
+                        10,
+                    ],
+                ),
+            },
+        },
+    ],
+    epoch: 5,
+    holder: 154,
+    token: 12,
+    swaps: 7,
+    promoting: None,
+    opened: None,
+    legacy: Some(
+        EpochState {
+            format: 41,
+            epoch: 4,
+            n: 0,
+            end: 5,
+            runs: [
+                (
+                    0,
+                    1,
+                ),
+            ],
+            closed_end: 3,
+            checkpoint: Some(
+                (
+                    3,
+                    4,
+                ),
+            ),
+            versions: [
+                Version {
+                    id: 171,
+                    at: 3,
+                    epoch: 4,
+                    shared: true,
+                },
+            ],
+            dropped: [],
+            fast_wal: None,
+        },
+    ),
+    paths_from: 5,
+    origin_paths_from: None,
+    level: None,
+    wal: None,
+}

@@ -514,6 +514,61 @@ fn v39_records_convert_and_wal_is_gated_until_storage_v7() {
     assert_eq!(decoded7.wal, Some(GOLDEN_WAL_UUID));
 }
 
+/// Checks format 40 records and states remain readable at format 41, storage v7 still writes
+/// format 40, and expiring GC `ReaderPin` creation is gated until storage v8 (board 16957).
+#[test]
+fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
+    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 40);
+    for (name, bytes) in cases {
+        if name.starts_with("head-") {
+            let decoded = Record::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.format, 40, "{name}");
+        } else if name.starts_with("state-") {
+            let raw: EpochState = layout::decode(&bytes).unwrap();
+            let decoded = EpochState::decode(CELL, raw.epoch, raw.n, &bytes).unwrap();
+            assert_eq!(decoded.format, 40, "{name}");
+        }
+    }
+
+    let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
+    let (fmt7, bytes7) = wal_rec.encode_for_storage(layout::STORAGE_WAL).unwrap();
+    assert_eq!(fmt7, layout::FORMAT_STORAGE_V7);
+    assert_eq!(Record::decode(CELL, &bytes7).unwrap().format, 40);
+    let (fmt8, bytes8) = wal_rec.encode_for_storage(layout::STORAGE_READER_PINS).unwrap();
+    assert_eq!(fmt8, 41);
+    assert_eq!(Record::decode(CELL, &bytes8).unwrap().format, 41);
+
+    futures::executor::block_on(async {
+        let base = crate::testing::SimBucket::new();
+        let v7 = crate::testing::Direct(
+            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_WAL)),
+        );
+        let err = crate::reader_pin::ReaderPin::acquire(&v7, CELL, 0)
+            .await
+            .expect_err("storage v7 must refuse ReaderPin::acquire");
+        assert!(
+            matches!(
+                err,
+                crate::Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_READER_PINS,
+                    gated: layout::STORAGE_WAL,
+                }
+            ),
+            "unexpected error for storage v7 ReaderPin::acquire: {err:?}"
+        );
+        let v8 = crate::testing::Direct(
+            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_READER_PINS)),
+        );
+        let pin = crate::reader_pin::ReaderPin::acquire(&v8, CELL, 0).await.unwrap();
+        assert!(matches!(
+            layout::kind(pin.key()),
+            Kind::ReaderPin { parent, at: 0 } if parent == CELL
+        ));
+        pin.release(&v8).await.unwrap();
+    });
+}
+
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.
 fn record(head: Head) -> Vec<u8> {
     Record::of(&Head { paths: Paths::NEW, origin_paths: Some(Paths::NEW), ..head }).encode()
@@ -675,6 +730,7 @@ fn grammar_keys() -> Vec<String> {
         layout::retired(PARENT, 7, CHILD),
         layout::legacy_pin(PARENT, 7),
         layout::pin(PARENT, 7, 0x2a),
+        layout::reader_pin(PARENT, 7, 0x2a),
         layout::legacy_hold(PARENT, 7, 0x1234),
         layout::hold(PARENT, 7, 0x1234, 0x2a),
         layout::mirror(PARENT, 7),
@@ -872,7 +928,7 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(39)),
             },
-            40 => Self::read_as(case, bytes, Some(40)),
+            40 | 41 => Self::read_as(case, bytes, Some(version)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -890,12 +946,12 @@ impl formats::golden::Family for BucketLayout {
             37 => layout::v37::Head::fingerprint(),
             38 => layout::v38::Head::fingerprint(),
             39 => layout::v39::Record::fingerprint(),
-            40 => Record::fingerprint(),
+            40 | 41 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=40 => Mirror::fingerprint(),
+            34..=41 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -1036,6 +1092,12 @@ impl BucketLayout {
                         if !seen.contains(&required) {
                             return Err(format!("missing key kind {required:?}"));
                         }
+                    }
+                }
+                if version.is_some_and(|v| v >= 41) {
+                    let reader_pin = Kind::ReaderPin { parent: CELL, at: 0 }.name();
+                    if !seen.contains(&reader_pin) {
+                        return Err(format!("missing key kind {reader_pin:?}"));
                     }
                 }
                 Ok(lines.join("\n") + "\n")

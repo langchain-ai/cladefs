@@ -211,6 +211,7 @@ pub fn classify_key(key: &str) -> KeyClassification {
         | layout::Kind::CollectorLease { .. }
         | layout::Kind::Retired { .. }
         | layout::Kind::Pin { .. }
+        | layout::Kind::ReaderPin { .. }
         | layout::Kind::Hold { .. }
         | layout::Kind::Mirror { .. }
         | layout::Kind::Ephemeral { .. }

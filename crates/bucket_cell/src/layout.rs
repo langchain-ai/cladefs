@@ -145,7 +145,10 @@ pub struct Child {
 /// NVMe or attached zonal block storage) and [`Record::wal`] (`Option<[u8; 16]>` RFC 9562 UUIDv7
 /// naming the WAL volume holding un-uploaded commits for this cell); version 39 records decode
 /// through frozen [`v39::Record`] (`wal: None`).
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 40);
+/// 41 (board 16957), ungated at `storage` v8 ([`STORAGE_READER_PINS`]): [`Kind::ReaderPin`]
+/// (`<C>refs/<at>/reader-pins/<run>`), expiring per-reader GC pins that keep a read-only open's
+/// snapshot alive in the bucket without modifying the cell's head.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 41);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
@@ -167,6 +170,10 @@ pub const STORAGE_EPOCH_STATES: u32 = 6;
 /// Bucket `storage` ratchet version that ungates `bucket layout` v40 ([`Fsync::Wal`] and
 /// [`Record::wal`] UUIDv7) and `local wal` v1 (board 16717).
 pub const STORAGE_WAL: u32 = 7;
+
+/// Bucket `storage` ratchet version that ungates `bucket layout` v41 ([`Kind::ReaderPin`]
+/// expiring GC pins for read-only opens, board 16957).
+pub const STORAGE_READER_PINS: u32 = 8;
 
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
@@ -205,10 +212,16 @@ pub const FORMAT_STORAGE_V5: u32 = 38;
 /// records of [`v39::Record`] and per-epoch [`v39::EpochState`]s without [`Record::wal`].
 pub const FORMAT_STORAGE_V6: u32 = 39;
 
+/// Bucket layout format written when a bucket's `storage` ratchet is at version 7 (doc-28):
+/// `Fsync::Wal` / `Record::wal`, without `Kind::ReaderPin`.
+pub const FORMAT_STORAGE_V7: u32 = 40;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_WAL {
+    if storage >= STORAGE_READER_PINS {
         FORMAT.current
+    } else if storage >= STORAGE_WAL {
+        FORMAT_STORAGE_V7
     } else if storage >= STORAGE_EPOCH_STATES {
         FORMAT_STORAGE_V6
     } else if storage >= STORAGE_SHARED_FAST_WAL {
@@ -324,6 +337,9 @@ const MIRRORS: &str = "mirrors/";
 const PIN: &str = "mirror";
 /// cladefs: v33 `/`-terminated prefix of per-run mirror pins under `refs/<at>/` ([`pins`]).
 const MIRROR_PINS: &str = "mirror-pins/";
+/// cladefs: v41 `/`-terminated prefix of per-reader expiring GC pins under `refs/<at>/`
+/// ([`reader_pins`], board 16957).
+const READER_PINS: &str = "reader-pins/";
 /// cladefs: v33 `/`-terminated prefix of per-run mirror holds under `refs/<at>/` ([`holds`]).
 const MIRROR_HOLDS: &str = "mirror-holds/";
 /// cladefs: where an ephemeral cell's reference names its host's incarnation, before its child
@@ -770,6 +786,20 @@ pub fn pin(parent: CellId, at: u64, run: u64) -> String {
     format!("{}{}", pins(parent, at), Padded(run))
 }
 
+/// cladefs: the `/`-terminated prefix of every v41 expiring per-reader GC pin of `parent` at the
+/// end of its segment `at` (`refs/<at>/reader-pins/`, board 16957).
+pub fn reader_pins(parent: CellId, at: u64) -> String {
+    format!("{}{READER_PINS}", origin(parent, at))
+}
+
+/// cladefs: the expiring GC pin of read-only open `run` for `parent` at the end of its segment
+/// `at` (board 16957): keeps `parent`'s state at `at` from being collected while refreshed within
+/// [`crate::reader_pin::PIN_STALE`], without modifying `parent`'s head. Disjoint per open so
+/// unconditional `DELETE` on close never removes another reader's pin.
+pub fn reader_pin(parent: CellId, at: u64, run: u64) -> String {
+    format!("{}{}", reader_pins(parent, at), Padded(run))
+}
+
 /// cladefs: the legacy v31/v32 single-key mirror hold of `parent`'s version at `at` for `bucket`
 /// in the parent's bucket (`refs/<at>/mirror.<B>`), retained for backwards-compatible decoding and
 /// GC cleanup.
@@ -950,6 +980,13 @@ pub enum Kind {
         parent: CellId,
         at: u64,
     },
+    /// cladefs: an expiring GC pin of a read-only open of `parent` at `at` ([`reader_pin`],
+    /// board 16957): keeps `parent`'s state at `at` while refreshed within
+    /// [`crate::reader_pin::PIN_STALE`], and is reaped by the collector once stale.
+    ReaderPin {
+        parent: CellId,
+        at: u64,
+    },
     /// cladefs: the hold of the mirror of `parent`'s version at `at` in the bucket numbered
     /// `bucket`, in the parent's bucket ([`hold`]): a reference of the mirror's own, never a
     /// candidate.
@@ -1038,6 +1075,7 @@ impl Kind {
             Self::Reference { .. } => "reference",
             Self::Retired { .. } => "retired",
             Self::Pin { .. } => "pin",
+            Self::ReaderPin { .. } => "reader-pin",
             Self::Hold { .. } => "hold",
             Self::Mirror { .. } => "mirror",
             Self::Ephemeral { .. } => "ephemeral",
@@ -1068,6 +1106,7 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::Reference { parent: cell, .. }
         | Kind::Retired { parent: cell, .. }
         | Kind::Pin { parent: cell, .. }
+        | Kind::ReaderPin { parent: cell, .. }
         | Kind::Hold { parent: cell, .. }
         | Kind::Ephemeral { parent: cell, .. }
         | Kind::Evidence { parent: cell, .. }
@@ -1150,6 +1189,10 @@ pub fn kind(key: &str) -> Kind {
                 if let Some(run) = name.strip_prefix(MIRROR_PINS) {
                     number(run)?;
                     return Some(Kind::Pin { parent: cell, at: number(at)? });
+                }
+                if let Some(run) = name.strip_prefix(READER_PINS) {
+                    number(run)?;
+                    return Some(Kind::ReaderPin { parent: cell, at: number(at)? });
                 }
                 if let Some(rest) = name.strip_prefix(MIRROR_HOLDS) {
                     let (bucket, run) = rest.split_once('/')?;
@@ -2554,7 +2597,7 @@ impl Record {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let record = match format {
             39 => Self::decode_v39_fields(bytes)?,
-            40 => decode::<Self>(bytes)?,
+            40 | 41 => decode::<Self>(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
@@ -2672,13 +2715,14 @@ impl Record {
         Ok(first.naming(level))
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717): writes format 40 when
-    /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when `storage ==
-    /// STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)` with
-    /// [`crate::Error::FormatGated`]).
+    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717, board 16957): writes
+    /// format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
+    /// `storage == STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)`
+    /// with [`crate::Error::FormatGated`]).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         if storage >= STORAGE_WAL {
-            return Ok((FORMAT.current, encode(&Self { format: FORMAT.current, ..self.clone() })));
+            let format = format_for_storage(storage);
+            return Ok((format, encode(&Self { format, ..self.clone() })));
         }
         if storage < STORAGE_EPOCH_STATES {
             return Err(crate::Error::FormatGated {
@@ -2746,7 +2790,7 @@ impl EpochState {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
-            40 => decode(bytes)?,
+            40 | 41 => decode(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -2761,12 +2805,13 @@ impl EpochState {
         Ok(state)
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40 when
+    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40/41 when
     /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::EpochState`]) when `storage ==
     /// STORAGE_EPOCH_STATES`.
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         if storage >= STORAGE_WAL {
-            return Ok((FORMAT.current, encode(&Self { format: FORMAT.current, ..self.clone() })));
+            let format = format_for_storage(storage);
+            return Ok((format, encode(&Self { format, ..self.clone() })));
         }
         if storage < STORAGE_EPOCH_STATES {
             return Err(crate::Error::FormatGated {

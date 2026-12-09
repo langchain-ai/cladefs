@@ -27,7 +27,7 @@
 //! a crash loses, and SQLite then keeps to the rollback journal; nor does the VFS give SQLite the
 //! shared memory WAL mode needs otherwise. Randomness, sleeping and the time are the default VFS's.
 
-use crate::database::{Database, MemoryFile, NotFound, OneDatabase};
+use crate::database::{Database, MemoryFile, NotFound, OneDatabase, ReadOnly};
 use crate::locks::Level;
 use anyhow::{Context as _, Error, bail, ensure};
 use block_device::Failed;
@@ -297,10 +297,11 @@ fn code_of(result: Result<(), Error>, code: c_int) -> c_int {
         Ok(()) => ffi::SQLITE_OK,
         Err(error) => {
             log::error!("sqlite_cladefs: {error:#}");
-            match error.is::<NotFound>() || error.is::<OneDatabase>() {
-                true => ffi::SQLITE_CANTOPEN,
-                false if error.is::<Failed>() => ffi::SQLITE_IOERR,
-                false => code,
+            match () {
+                () if error.is::<ReadOnly>() => ffi::SQLITE_READONLY,
+                () if error.is::<NotFound>() || error.is::<OneDatabase>() => ffi::SQLITE_CANTOPEN,
+                () if error.is::<Failed>() => ffi::SQLITE_IOERR,
+                () => code,
             }
         }
     }
@@ -342,6 +343,8 @@ unsafe extern "C" fn x_open(
     };
     match opened {
         Ok(opened) => {
+            let read_only =
+                matches!(&opened, Open::Database { database, .. } if database.is_read_only());
             // SAFETY: SQLite gives `szOsFile` bytes, a handle's.
             unsafe {
                 std::ptr::write(
@@ -349,7 +352,12 @@ unsafe extern "C" fn x_open(
                     Handle { base: ffi::sqlite3_file { pMethods: &METHODS }, open: opened },
                 );
                 if !out_flags.is_null() {
-                    *out_flags = flags;
+                    *out_flags = if read_only {
+                        (flags & !(ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE))
+                            | ffi::SQLITE_OPEN_READONLY
+                    } else {
+                        flags
+                    };
                 }
             }
             ffi::SQLITE_OK
@@ -376,14 +384,19 @@ unsafe extern "C" fn x_delete(
 unsafe extern "C" fn x_access(
     vfs: *mut ffi::sqlite3_vfs,
     name: *const c_char,
-    _flags: c_int,
+    flags: c_int,
     out: *mut c_int,
 ) -> c_int {
     // SAFETY: as SQLite calls it.
     let (app, name) = unsafe { (app(vfs), name_of(name).unwrap_or_default()) };
     // A file of no database open is not there: no database keeps any file but its own, and its
     // journals, in memory, while open.
-    let exists = app.databases.find(&name).map_or(Ok(false), |database| database.exists(&name));
+    let exists = app.databases.find(&name).map_or(Ok(false), |database| {
+        if flags == ffi::SQLITE_ACCESS_READWRITE && database.is_read_only() {
+            return Ok(false);
+        }
+        database.exists(&name)
+    });
     match exists {
         Ok(exists) => {
             // SAFETY: as SQLite calls it: `out` is its int.

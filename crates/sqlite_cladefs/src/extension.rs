@@ -203,6 +203,43 @@ pub unsafe fn grant(
     name: *mut c_char,
     len: usize,
 ) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { grant_with(socket, cell, name, len, false) }
+}
+
+/// Grants the SQLite cell `cell` (`TENANT/CELL`, base 32) on the daemon listening at `socket` for
+/// strictly read-only opens at its latest uploaded bucket state, requiring no placement or fencing
+/// token and writing nothing to the cell's head (board 16957).
+///
+/// Writes the capability name (`file:NAME?vfs=cladefs&mode=ro`) into `name` (`len` >=
+/// [`NAME_BYTES`]). Writes through the opened database fail with `SQLITE_READONLY` even if the
+/// caller omits `mode=ro`. Returns 0 or an errno (`EINVAL`, `ERANGE`, `EIO`).
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings, and `name` hold `len` writable bytes.
+pub unsafe fn grant_readonly(
+    socket: *const c_char,
+    cell: *const c_char,
+    name: *mut c_char,
+    len: usize,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { grant_with(socket, cell, name, len, true) }
+}
+
+/// Shared implementation of [`grant`] and [`grant_readonly`].
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings, and `name` hold `len` writable bytes.
+unsafe fn grant_with(
+    socket: *const c_char,
+    cell: *const c_char,
+    name: *mut c_char,
+    len: usize,
+    read_only: bool,
+) -> c_int {
     say_on_stderr();
     // SAFETY: as the caller promises.
     let (socket, cell) = unsafe { (text(socket), text(cell)) };
@@ -211,7 +248,11 @@ pub unsafe fn grant(
     if name.is_null() || len < NAME_BYTES {
         return libc::ERANGE;
     }
-    match CELLS.grant(std::path::Path::new(socket), cell) {
+    let granted = match read_only {
+        true => CELLS.grant_read_only(std::path::Path::new(socket), cell),
+        false => CELLS.grant(std::path::Path::new(socket), cell),
+    };
+    match granted {
         Ok(granted) => {
             // SAFETY: `name` holds `len` bytes, at least the name's and its NUL.
             unsafe {

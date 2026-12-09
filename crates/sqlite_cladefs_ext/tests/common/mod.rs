@@ -90,13 +90,13 @@ fn function(symbol: &CStr) -> *mut std::ffi::c_void {
     found
 }
 
-/// The name `sqlite_cladefs_grant` gives SQLite cell `cell` of the daemon at `socket`, or its errno.
-pub fn grant(socket: &Path, cell: &str) -> Result<String, i32> {
+/// Calls `symbol` (either `sqlite_cladefs_grant` or `sqlite_cladefs_grant_readonly`) and returns
+/// the granted capability name, or its errno.
+fn grant_by(symbol: &CStr, socket: &Path, cell: &str) -> Result<String, i32> {
     type Grant = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int;
-    // SAFETY: the library's `sqlite_cladefs_grant`, of this type (include/sqlite_cladefs.h).
-    let grant = unsafe {
-        std::mem::transmute::<*mut std::ffi::c_void, Grant>(function(c"sqlite_cladefs_grant"))
-    };
+    // SAFETY: `sqlite_cladefs_grant` / `sqlite_cladefs_grant_readonly` match this C signature
+    // (include/sqlite_cladefs.h).
+    let grant = unsafe { std::mem::transmute::<*mut std::ffi::c_void, Grant>(function(symbol)) };
     let socket = CString::new(socket.as_os_str().as_encoded_bytes()).unwrap();
     let cell = CString::new(cell).unwrap();
     let mut name = [0 as c_char; 27];
@@ -108,6 +108,17 @@ pub fn grant(socket: &Path, cell: &str) -> Result<String, i32> {
         }
         errno => Err(errno),
     }
+}
+
+/// The name `sqlite_cladefs_grant` gives SQLite cell `cell` of the daemon at `socket`, or its errno.
+pub fn grant(socket: &Path, cell: &str) -> Result<String, i32> {
+    grant_by(c"sqlite_cladefs_grant", socket, cell)
+}
+
+/// The read-only capability name `sqlite_cladefs_grant_readonly` gives SQLite cell `cell` of the
+/// daemon at `socket`, or its errno (board 16957).
+pub fn grant_readonly(socket: &Path, cell: &str) -> Result<String, i32> {
+    grant_by(c"sqlite_cladefs_grant_readonly", socket, cell)
 }
 
 /// Takes back `name` (`sqlite_cladefs_revoke`): 0, or its errno.
@@ -125,6 +136,15 @@ pub fn revoke(name: &str) -> i32 {
 /// The database `name` on the VFS `cladefs` (`file:NAME?vfs=cladefs`), reading in place.
 pub fn open(name: &str) -> rusqlite::Result<Connection> {
     open_uri(&format!("file:{name}?vfs=cladefs"))
+}
+
+/// The database `name` on the VFS `cladefs` opened read-only (`file:NAME?vfs=cladefs&mode=ro`).
+pub fn open_ro(name: &str) -> rusqlite::Result<Connection> {
+    let uri = format!("file:{name}?vfs=cladefs&mode=ro");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let connection = Connection::open_with_flags(&uri, flags)?;
+    connection.execute_batch("PRAGMA mmap_size = 1073741824")?;
+    Ok(connection)
 }
 
 /// The database at `uri`, reading in place.

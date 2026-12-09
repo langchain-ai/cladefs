@@ -543,6 +543,37 @@ impl BlockDevice {
         Ok(Self::made(device, options, false, inner, reclaim, Some((window, bytes))))
     }
 
+    /// Opens a read-only view of the last committed root on `device` mapped into `window` from
+    /// offset 0, without creating a root, running orphan/dying extent recovery, or flushing the
+    /// underlying device (board 16957). Failing, it drops `device` before `window`, as [`Window`]
+    /// promises.
+    pub fn open_mapped_read_only(
+        device: DeviceHolder,
+        window: Box<dyn Window>,
+        options: Options,
+    ) -> Result<Arc<Self>, Error> {
+        assert!(options.max_extent_blocks > 0, "extents of no blocks");
+        let block_size = device.block_size() as u64;
+        let (base, size) = window.memory();
+        let bytes = size / block_size * block_size;
+        let opened = match (base.as_ptr() as u64).is_multiple_of(block_size) && bytes > 0 {
+            true => block_on(Self::open_committed(&**device)),
+            false => {
+                Err(anyhow::anyhow!("a window of {size} bytes at {base:?} holds no aligned block"))
+            }
+        };
+        let mut inner = match opened {
+            Ok(inner) => inner,
+            Err(error) => {
+                drop(device);
+                drop(window);
+                return Err(error);
+            }
+        };
+        inner.pages.set_region(Some((base, bytes)));
+        Ok(Self::made(device, options, true, inner, ReclaimState::default(), Some((window, bytes))))
+    }
+
     /// Opens the last committed root on `device` for reading without mutating `device` or freeing
     /// any dying/orphan extents.
     async fn open_committed(device: &dyn Device) -> Result<Inner, Error> {
@@ -976,6 +1007,11 @@ impl BlockDevice {
     /// in place ([`BlockDevice::fetch`]) need.
     pub fn is_mapped(&self) -> bool {
         self.window.is_some()
+    }
+
+    /// Whether the block device was opened strictly read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// How many times pages were fetched to read in place ([`BlockDevice::fetch`]).

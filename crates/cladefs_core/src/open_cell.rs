@@ -226,9 +226,10 @@ impl Admitted<'_> {
     }
 }
 
-/// A copying DAX window prepared by [`OpenCell::prepare_copying_dax_window`] and not yet
-/// installed on the open cell; dropping it discards the window cleanly without mutating the cell.
-pub struct PreparedDax(Dax);
+/// A copying DAX window prepared by [`OpenCell::prepare_copying_dax_window`] (or a read-only
+/// window prepared by [`crate::ReadOnlyCell::prepare_dax_window`]) and not yet installed; dropping
+/// it discards the window cleanly without mutating the cell.
+pub struct PreparedDax(pub(crate) Dax);
 
 /// An open cell: the extent store a guest's filesystem lives on. See the module docs.
 pub struct OpenCell {

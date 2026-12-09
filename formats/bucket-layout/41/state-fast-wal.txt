@@ -1,0 +1,28 @@
+EpochState {
+    format: 41,
+    epoch: 3,
+    n: 0,
+    end: 2,
+    runs: [
+        (
+            0,
+            1,
+        ),
+    ],
+    closed_end: 1,
+    checkpoint: None,
+    versions: [],
+    dropped: [],
+    fast_wal: Some(
+        FastWal {
+            fsync: FastWal,
+            active: Some(
+                ActiveWal {
+                    epoch: 3,
+                    bucket: "s3://cladefs-wal--use1-az4--x-s3",
+                    shared: None,
+                },
+            ),
+        },
+    ),
+}

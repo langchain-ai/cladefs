@@ -72,23 +72,44 @@ pub fn over(cell: Arc<CellClient>, window: u64, options: Options) -> Result<Arc<
     // opened or not (block_device's `Window`): so that a failed opening unmaps the window too,
     // which the device's hold on the cell kept mapped for the process's life (board 8551).
     let window = DaemonWindow::new(cell, window)?;
+    let read_only = window.cell().is_read_only();
     let device = DeviceHolder::new(DaemonDevice::new(window.cell.clone().expect("a cell"))?);
     assert_eq!(device.block_size() as u64, block, "a daemon cell's blocks");
-    Database::open_mapped(device, Box::new(window), options)
+    match read_only {
+        true => Database::open_mapped_read_only(device, Box::new(window), options),
+        false => Database::open_mapped(device, Box::new(window), options),
+    }
+}
+
+/// Opens the existing SQLite cell `cell` strictly read-only at its latest uploaded bucket state on
+/// the daemon listening at `socket` (board 16957): requires no placement or fencing token and
+/// writes nothing to the cell's head.
+pub fn open_cell_read_only(
+    socket: &Path,
+    cell: CellId,
+    options: Options,
+) -> Result<Arc<Database>, Error> {
+    let (_, database) = open_cell(socket, cell, true, options)?;
+    Ok(database)
 }
 
 /// The database on the existing SQLite cell `cell` that the daemon listening at `socket` serves,
 /// mapped as [`open`] maps it, into a window as large as the cell's capacity; and its opening, told
-/// if the daemon goes. A cell of another kind is refused (`EINVAL`).
+/// if the daemon goes. A cell of another kind is refused (`EINVAL`). When `read_only`, opens the
+/// cell's latest uploaded bucket state without placing it or taking a fencing token (board 16957).
 fn open_cell(
     socket: &Path,
     cell: CellId,
+    read_only: bool,
     options: Options,
 ) -> Result<(Opened, Arc<Database>), Error> {
-    let opened =
-        cladefs::DaemonConnection::connect(socket).and_then(|daemon| daemon.open_sqlite_cell(cell));
+    let opened = cladefs::DaemonConnection::connect(socket).and_then(|daemon| match read_only {
+        true => daemon.open_sqlite_cell_read_only(cell),
+        false => daemon.open_sqlite_cell(cell),
+    });
     let client = opened.map_err(Error::new).with_context(|| {
-        format!("opening SQLite cell {cell} on the daemon at {}", socket.display())
+        let mode = if read_only { " read-only" } else { "" };
+        format!("opening SQLite cell {cell}{mode} on the daemon at {}", socket.display())
     })?;
     let lost = Arc::new(AtomicBool::new(false));
     let told = lost.clone();
@@ -123,11 +144,12 @@ pub struct Cells {
     cells: Mutex<HashMap<String, Arc<Slot>>>,
 }
 
-/// What [`Cells::grant`] granted.
+/// What [`Cells::grant`] / [`Cells::grant_read_only`] granted.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Grant {
     socket: PathBuf,
     cell: CellId,
+    read_only: bool,
 }
 
 /// The cells granted: each by its name, and each name by its cell, so that a cell granted again
@@ -196,7 +218,20 @@ impl Cells {
     /// was. The name is what lets SQL open the cell: give it to no SQL but the connections that are
     /// to reach the cell.
     pub fn grant(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
-        let grant = Grant { socket: socket.to_owned(), cell };
+        self.grant_with(socket, cell, false)
+    }
+
+    /// Grants SQLite cell `cell` on the daemon at `socket` for strictly read-only opens at its
+    /// latest uploaded bucket state, requiring no placement or fencing token (board 16957).
+    ///
+    /// Returns a distinct capability name from [`Cells::grant`]; granting the same `(socket, cell)`
+    /// read-only again returns the same read-only name.
+    pub fn grant_read_only(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
+        self.grant_with(socket, cell, true)
+    }
+
+    fn grant_with(&self, socket: &Path, cell: CellId, read_only: bool) -> Result<String, Error> {
+        let grant = Grant { socket: socket.to_owned(), cell, read_only };
         let mut grants = self.grants.lock().unwrap();
         if let Some(name) = grants.names.get(&grant) {
             return Ok(name.clone());
@@ -242,8 +277,8 @@ impl Cells {
             None => {
                 // Revoked since `open` looked: as if it had been before.
                 let granted = self.grants.lock().unwrap().by_name.get(name).cloned();
-                let Grant { socket, cell } = granted.ok_or(NotGranted)?;
-                let (opening, database) = open_cell(&socket, cell, self.options)?;
+                let Grant { socket, cell, read_only } = granted.ok_or(NotGranted)?;
+                let (opening, database) = open_cell(&socket, cell, read_only, self.options)?;
                 *opened = opening;
                 database
             }
@@ -379,14 +414,22 @@ impl DaemonWindow {
         );
         let memory = NonNull::new(memory.cast::<u8>()).expect("a mapping");
         let window = Self { cell: Some(cell), memory, size };
-        // A writer's window copies on write, of one private page at least; this process never
-        // writes it, so that none is ever made. In-process SQLite windows opt out of parking
-        // unresolved daemon-loss faults so loss fails promptly even when an embedder registers an
-        // `on_lost` notification callback (board 2610, review 483 #3047).
+        // A writer's window copies on write, of one private page at least; a read-only open takes
+        // a non-copying read-only window (private_max = 0, board 16957). In-process SQLite windows
+        // opt out of parking unresolved daemon-loss faults so loss fails promptly even when an
+        // embedder registers an `on_lost` notification callback (board 2610, review 483 #3047).
+        let private_max = if window.cell().is_read_only() { 0 } else { 1 };
         // SAFETY: the memory is this window's alone, and outlives the cell (`Drop`).
-        unsafe { window.cell().create_in_process_dax_window_in_host_memory(memory, size, None, 1) }
-            .map_err(Error::new)
-            .context("creating the window")?;
+        unsafe {
+            window.cell().create_in_process_dax_window_in_host_memory(
+                memory,
+                size,
+                None,
+                private_max,
+            )
+        }
+        .map_err(Error::new)
+        .context("creating the window")?;
         Ok(window)
     }
 

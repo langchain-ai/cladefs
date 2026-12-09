@@ -79,6 +79,25 @@ pub unsafe extern "C" fn sqlite_cladefs_grant(
     unsafe { sqlite_cladefs::extension::grant(socket, cell, name, len) }
 }
 
+/// Grants a SQLite cell of the host's daemon to the VFS for strictly read-only opens at its latest
+/// uploaded bucket state, requiring no placement or fencing token (`include/sqlite_cladefs.h`,
+/// `sqlite_cladefs::extension::grant_readonly`, board 16957).
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings, and `name` hold `len` writable bytes.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_grant_readonly(
+    socket: *const c_char,
+    cell: *const c_char,
+    name: *mut c_char,
+    len: usize,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::grant_readonly(socket, cell, name, len) }
+}
+
 /// Takes back a name [`sqlite_cladefs_grant`] gave (`include/sqlite_cladefs.h`).
 ///
 /// # Safety

@@ -511,12 +511,101 @@ impl Default for Holders {
 
 /// A cell a cached extent's pages are read from, and its object storage, which holds them if the
 /// cell holds them without their data.
+/// What holds an extent in [`ExtentCache`]: either an open local cell or a pure in-memory
+/// read-only bucket snapshot (board 16957).
+#[derive(Clone)]
+pub(crate) enum ExtentHolder {
+    Local(Arc<LocalCell<HostDir>>),
+    Snapshot(Arc<crate::read_only::BucketSnapshot>),
+}
+
+impl ExtentHolder {
+    fn cell_id(&self) -> crate::CellId {
+        match self {
+            Self::Local(local) => local.description().cell,
+            Self::Snapshot(snap) => snap.cell_id(),
+        }
+    }
+
+    fn downgrade(&self) -> WeakHolder {
+        match self {
+            Self::Local(local) => WeakHolder::Local(Arc::downgrade(local)),
+            Self::Snapshot(snap) => WeakHolder::Snapshot(Arc::downgrade(snap)),
+        }
+    }
+
+    fn ptr_key(&self) -> (u8, usize) {
+        match self {
+            Self::Local(local) => (1, Arc::as_ptr(local) as usize),
+            Self::Snapshot(snap) => (2, Arc::as_ptr(snap) as usize),
+        }
+    }
+
+    fn place(&self, extent: ExtentId) -> anyhow::Result<Option<local_cell::Place>> {
+        match self {
+            Self::Local(local) => local.place(extent),
+            Self::Snapshot(snap) => snap.place(extent),
+        }
+    }
+
+    fn has_extent(&self, extent: ExtentId) -> bool {
+        match self {
+            Self::Local(local) => local.extent(extent).is_ok_and(|held| held.is_some()),
+            Self::Snapshot(snap) => snap.has_extent(extent),
+        }
+    }
+
+    fn read_local(&self, id: ExtentId, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        match self {
+            Self::Local(local) => read_local(local, id, offset, buf),
+            Self::Snapshot(snap) => snap.read_local(id, offset, buf),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum WeakHolder {
+    None,
+    Local(Weak<LocalCell<HostDir>>),
+    Snapshot(Weak<crate::read_only::BucketSnapshot>),
+}
+
+impl WeakHolder {
+    fn strong_count(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Local(w) => w.strong_count(),
+            Self::Snapshot(w) => w.strong_count(),
+        }
+    }
+
+    fn upgrade(&self) -> Option<ExtentHolder> {
+        match self {
+            Self::None => None,
+            Self::Local(w) => w.upgrade().map(ExtentHolder::Local),
+            Self::Snapshot(w) => w.upgrade().map(ExtentHolder::Snapshot),
+        }
+    }
+
+    fn ptr_key(&self) -> (u8, usize) {
+        match self {
+            Self::None => (0, 0),
+            Self::Local(w) => (1, w.as_ptr() as usize),
+            Self::Snapshot(w) => (2, w.as_ptr() as usize),
+        }
+    }
+
+    fn matches_local(&self, local: &Arc<LocalCell<HostDir>>) -> bool {
+        matches!(self, Self::Local(w) if std::ptr::eq(w.as_ptr(), Arc::as_ptr(local)))
+    }
+}
+
 #[derive(Clone)]
 struct Holder {
     /// Its cell ID, kept so `Holders::forget` still identifies and evicts extents cached by a
     /// store that has since closed (TASK-601, board 2598, board 2704).
     cell: crate::CellId,
-    local: Weak<LocalCell<HostDir>>,
+    local: WeakHolder,
     fetcher: Option<Weak<crate::bucket::HostFetcher>>,
     /// Live hold registered while a handler temporarily closes its `LocalCell` during a live
     /// promotion swap so an unrelated cell's `forget` cannot revoke an extent still placed by this
@@ -551,19 +640,16 @@ impl Drop for SwapHold {
 }
 
 /// A [`Holder`] open still.
-type OpenHolder = (Arc<LocalCell<HostDir>>, Option<Arc<crate::bucket::HostFetcher>>);
+type OpenHolder = (ExtentHolder, Option<Arc<crate::bucket::HostFetcher>>);
 
 impl Holders {
-    /// Adds `local`, reading through `fetcher`, unless it is there, letting go of closed entries
+    /// Adds `source`, reading through `fetcher`, unless it is there, letting go of closed entries
     /// for the same cell while preserving up to [`MAX_CLOSED_HOLDERS`] closed holders of other
     /// cells so later shreds still find and revoke this cached extent (board 15155, review 288
     /// finding 1657).
-    fn add(
-        &self,
-        local: &Arc<LocalCell<HostDir>>,
-        fetcher: Option<&Arc<crate::bucket::HostFetcher>>,
-    ) {
-        let cell = local.description().cell;
+    fn add(&self, source: &ExtentHolder, fetcher: Option<&Arc<crate::bucket::HostFetcher>>) {
+        let cell = source.cell_id();
+        let source_key = source.ptr_key();
         let mut state = self.0.with(Mutex::lock);
         state.list.retain(|holder| {
             if holder.swap_hold.is_some() {
@@ -587,9 +673,8 @@ impl Holders {
             });
             state.closed_overflow = true;
         }
-        if !state.list.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local)))
-        {
-            let (local, fetcher) = (Arc::downgrade(local), fetcher.map(Arc::downgrade));
+        if !state.list.iter().any(|holder| holder.local.ptr_key() == source_key) {
+            let (local, fetcher) = (source.downgrade(), fetcher.map(Arc::downgrade));
             state.list.push(Holder { cell, local, fetcher, swap_hold: None });
         }
     }
@@ -599,7 +684,7 @@ impl Holders {
         state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
         state.list.push(Holder {
             cell,
-            local: Weak::new(),
+            local: WeakHolder::None,
             fetcher: None,
             swap_hold: Some(Arc::downgrade(token)),
         });
@@ -630,7 +715,7 @@ impl Holders {
         // Classify each holder once (single `strong_count()` read) so a cell closing mid-adoption
         // cannot be skipped from both `merged` and `closed_buf` (hotbed review 414 #2553).
         let mut retained_live_local_cells: HashSet<crate::CellId> = HashSet::new();
-        let mut seen_locals: HashSet<usize> = HashSet::new();
+        let mut seen_locals: HashSet<(u8, usize)> = HashSet::new();
         let mut seen_swaps: HashSet<(crate::CellId, usize)> = HashSet::new();
         let mut seen_closed_cells: HashSet<crate::CellId> = HashSet::new();
         let mut merged: Vec<Holder> = Vec::with_capacity(total);
@@ -646,7 +731,7 @@ impl Holders {
                 }
             } else if holder.local.strong_count() > 0 {
                 retained_live_local_cells.insert(holder.cell);
-                if seen_locals.insert(holder.local.as_ptr() as usize) {
+                if seen_locals.insert(holder.local.ptr_key()) {
                     merged.push(holder);
                 }
             } else if seen_closed_cells.insert(holder.cell) {
@@ -739,8 +824,8 @@ impl Holders {
                 return false;
             }
             if holder.local.strong_count() > 0 {
-                let is_closing = closing_local
-                    .is_some_and(|local| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local)));
+                let is_closing =
+                    closing_local.is_some_and(|local| holder.local.matches_local(local));
                 if !is_closing {
                     return false;
                 }
@@ -759,14 +844,15 @@ impl Holders {
     /// live promotion [`SwapHold`], review 303 finding 1774).
     fn another_holds(&self, local: &Arc<LocalCell<HostDir>>, extent: ExtentId) -> bool {
         let cell = local.description().cell;
+        let local_key = (1u8, Arc::as_ptr(local) as usize);
         let has_other_swap_hold = self.0.with(Mutex::lock).list.iter().any(|holder| {
             holder.cell != cell
                 && holder.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
         });
         has_other_swap_hold
             || (self.open().into_iter())
-                .filter(|(holder, _)| !Arc::ptr_eq(holder, local))
-                .any(|(holder, _)| holder.extent(extent).is_ok_and(|held| held.is_some()))
+                .filter(|(holder, _)| holder.ptr_key() != local_key)
+                .any(|(holder, _)| holder.has_extent(extent))
     }
 }
 
@@ -1151,7 +1237,39 @@ impl ExtentCache {
         extent: ExtentId,
         len: u64,
     ) -> Result<Arc<CachedExtent>> {
-        let (found, moved) = self.cache_now(local, cached_in, fetcher, extent, len);
+        self.cached_holder(&ExtentHolder::Local(Arc::clone(local)), cached_in, fetcher, extent, len)
+            .await
+    }
+
+    /// The sealed `extent`, of `len` bytes, in this cache, of `cached_in`'s arena, cached from a
+    /// pure in-memory read-only [`crate::read_only::BucketSnapshot`] (board 16957).
+    pub(crate) async fn cached_snapshot(
+        self: &Arc<Self>,
+        snapshot: &Arc<crate::read_only::BucketSnapshot>,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+        len: u64,
+    ) -> Result<Arc<CachedExtent>> {
+        self.cached_holder(
+            &ExtentHolder::Snapshot(Arc::clone(snapshot)),
+            cached_in,
+            fetcher,
+            extent,
+            len,
+        )
+        .await
+    }
+
+    async fn cached_holder(
+        self: &Arc<Self>,
+        source: &ExtentHolder,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+        len: u64,
+    ) -> Result<Arc<CachedExtent>> {
+        let (found, moved) = self.cache_now(source, cached_in, fetcher, extent, len);
         if !moved.is_empty() {
             // What of it any promoted tenant arena holds, moved before the caller maps it, so that
             // its MAP maps those pages: moved as asked for, each was a fault of the guest's, and
@@ -1193,13 +1311,13 @@ impl ExtentCache {
     /// cladefs: the cache's part of [`ExtentCache::cached`], under its lock, which holds no await.
     fn cache_now(
         self: &Arc<Self>,
-        local: &Arc<LocalCell<HostDir>>,
+        source: &ExtentHolder,
         cached_in: CachedIn,
         fetcher: Option<Arc<crate::bucket::HostFetcher>>,
         extent: ExtentId,
         len: u64,
     ) -> (Arc<CachedExtent>, Vec<Arc<CachedExtent>>) {
-        self.cache_now_inner(local, cached_in, fetcher, extent, len, true)
+        self.cache_now_inner(source, cached_in, fetcher, extent, len, true)
             .expect("cache_now_inner with allow_promote=true never returns None")
     }
 
@@ -1208,7 +1326,7 @@ impl ExtentCache {
     /// `CachedIn::Public` would need to promote an existing tenant copy (review 389 finding 2358).
     fn cache_now_inner(
         self: &Arc<Self>,
-        local: &Arc<LocalCell<HostDir>>,
+        source: &ExtentHolder,
         cached_in: CachedIn,
         fetcher: Option<Arc<crate::bucket::HostFetcher>>,
         extent: ExtentId,
@@ -1234,7 +1352,7 @@ impl ExtentCache {
         }
         if !extents.contains_key(&key) {
             let holders = Arc::new(Holders::default());
-            let stored = StoredExtent::new(holders.clone(), local, extent);
+            let stored = StoredExtent::new(holders.clone(), source, extent);
             let new = Arc::new(CachedExtent::new_on(self, key.0, extent, Box::new(stored), len));
             extents.insert(key, Cached { extent: new, holders });
         }
@@ -1250,7 +1368,7 @@ impl ExtentCache {
             cached.extent.attach_promoted(&moved);
         }
         cached.extent.used();
-        cached.holders.add(local, fetcher.as_ref());
+        cached.holders.add(source, fetcher.as_ref());
         let found = cached.extent.clone();
         let most = self.most_cached.load(Ordering::Relaxed);
         let gone = (extents.len() > most.max(self.trim_at.load(Ordering::Relaxed))).then(|| {
@@ -1318,7 +1436,7 @@ impl ExtentCache {
         let key = held_key(&extents, cached_in.arena(), extent);
         let cached = extents.get_mut(&key)?;
         cached.extent.used();
-        cached.holders.add(local, fetcher.as_ref());
+        cached.holders.add(&ExtentHolder::Local(Arc::clone(local)), fetcher.as_ref());
         Some(cached.extent.clone())
     }
 
@@ -1334,7 +1452,15 @@ impl ExtentCache {
         extent: ExtentId,
         len: u64,
     ) -> Option<Arc<CachedExtent>> {
-        self.cache_now_inner(local, cached_in, fetcher, extent, len, false).map(|(found, _)| found)
+        self.cache_now_inner(
+            &ExtentHolder::Local(Arc::clone(local)),
+            cached_in,
+            fetcher,
+            extent,
+            len,
+            false,
+        )
+        .map(|(found, _)| found)
     }
 
     /// Lets go of the cached `extent` of `arena`, which `local` frees, unless another cell that
@@ -1791,11 +1917,11 @@ struct StoredExtent {
 }
 
 impl StoredExtent {
-    /// `extent`, read through `holders`, laid out as `local` holds it.
-    fn new(holders: Arc<Holders>, local: &LocalCell<HostDir>, extent: ExtentId) -> Self {
+    /// `extent`, read through `holders`, laid out as `source` holds it.
+    fn new(holders: Arc<Holders>, source: &ExtentHolder, extent: ExtentId) -> Self {
         // Its offset in the data of the object it is in: a segment's, its own file's, or the one
         // object storage holds it in.
-        let offset = match local.place(extent) {
+        let offset = match source.place(extent) {
             Ok(Some(local_cell::Place::Run { offset, .. })) => offset,
             Ok(Some(local_cell::Place::Bucket(location))) => location.offset,
             _ => 0,
@@ -1822,8 +1948,8 @@ impl StoredExtent {
         stats::add(Counter::PageIns, 1);
         let id = self.extent;
         let mut failed = anyhow::Error::new(NoExtent(id));
-        for (local, fetcher) in self.holders.open() {
-            match local_cell::upload::blocking(|| read_local(&local, id, offset, buf)) {
+        for (source, fetcher) in self.holders.open() {
+            match local_cell::upload::blocking(|| source.read_local(id, offset, buf)) {
                 Ok(()) => {
                     stats::add(Counter::PageInBytes, buf.len() as u64);
                     return Ok(Found::Read);
@@ -1832,9 +1958,9 @@ impl StoredExtent {
                     if let Some(data) = error.downcast_ref::<local_cell::BucketData>()
                         && let Some(fetcher) = fetcher =>
                 {
-                    let (local, location) = (Arc::downgrade(&local), data.location.clone());
+                    let (source, location) = (source.downgrade(), data.location.clone());
                     let len = buf.len() as u64;
-                    let fetched = fetched(local, fetcher, id, location, offset, len);
+                    let fetched = fetched_holder(source, fetcher, id, location, offset, len);
                     return Ok(Found::Fetch(Box::pin(fetched)));
                 }
                 Err(error) => failed = error,
@@ -1980,12 +2106,23 @@ pub async fn fetched(
     offset: u64,
     len: u64,
 ) -> anyhow::Result<bucket_cell::fetch::ReadChunks> {
+    fetched_holder(WeakHolder::Local(local), fetcher, id, location, offset, len).await
+}
+
+async fn fetched_holder(
+    source: WeakHolder,
+    fetcher: Arc<crate::bucket::HostFetcher>,
+    id: ExtentId,
+    location: extent_frame::segment::Location,
+    offset: u64,
+    len: u64,
+) -> anyhow::Result<bucket_cell::fetch::ReadChunks> {
     let again = || {
-        let local = local.upgrade().ok_or_else(|| {
+        let source = source.upgrade().ok_or_else(|| {
             anyhow::Error::new(NoExtent(id)).context("its cell closed as it was fetched")
         })?;
         let mut here = vec![0; len as usize];
-        read_local(&local, id, offset, &mut here).map(|()| here)
+        source.read_local(id, offset, &mut here).map(|()| here)
     };
     match fetcher.read_following_chunks(id, location, (offset, len), again).await? {
         Followed::Fetched(data) => {
@@ -4918,7 +5055,7 @@ mod full_host {
         let entry = Cached { extent: cached.clone(), holders: Arc::default() };
         entry.holders.0.with(Mutex::lock).list.push(Holder {
             cell,
-            local: Weak::new(),
+            local: WeakHolder::None,
             fetcher: None,
             swap_hold: None,
         });
@@ -4993,7 +5130,7 @@ mod full_host {
         let entry = Cached { extent: cached.clone(), holders: Arc::default() };
         entry.holders.0.with(Mutex::lock).list.push(Holder {
             cell,
-            local: Weak::new(),
+            local: WeakHolder::None,
             fetcher: None,
             swap_hold: None,
         });
@@ -5347,7 +5484,7 @@ mod full_host {
         // Simulate closed holder for another cell (`cell_b`) plus an active SwapHold for `cell_a`.
         holders.0.with(Mutex::lock).list.push(Holder {
             cell: cell_b,
-            local: Weak::new(),
+            local: WeakHolder::None,
             fetcher: None,
             swap_hold: None,
         });
@@ -5416,7 +5553,7 @@ mod full_host {
         let extent_id = ExtentId { cell: cell_a.id, sequence: 77 };
 
         let holders = Arc::new(Holders::default());
-        holders.add(&local_b, None);
+        holders.add(&ExtentHolder::Local(local_b.clone()), None);
         let cached =
             Arc::new(CachedExtent::new_on(cache, ArenaId::DEFAULT, extent_id, Box::new(Zero), ps));
         cache

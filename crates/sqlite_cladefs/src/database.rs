@@ -41,6 +41,11 @@ pub struct OneDatabase {
     pub refused: String,
 }
 
+/// The error of writing to a database opened strictly read-only (board 16957).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("database is opened read-only")]
+pub struct ReadOnly;
+
 /// What SQLite holds of the database besides its file, under one lock.
 #[derive(Default)]
 struct Held {
@@ -77,6 +82,27 @@ impl Database {
         options: Options,
     ) -> Result<Arc<Self>, Error> {
         Ok(Self::new(BlockDevice::open_mapped(device, window, options)?))
+    }
+
+    /// Opens a read-only view of the last committed database on `device`, mutating nothing
+    /// (board 16957).
+    pub fn open_read_only(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
+        Ok(Self::new(BlockDevice::open_read_only(device, options)?))
+    }
+
+    /// Opens a read-only view of the last committed database on `device`, mapped into `window`
+    /// without mutating or flushing `device` (board 16957).
+    pub fn open_mapped_read_only(
+        device: DeviceHolder,
+        window: Box<dyn Window>,
+        options: Options,
+    ) -> Result<Arc<Self>, Error> {
+        Ok(Self::new(BlockDevice::open_mapped_read_only(device, window, options)?))
+    }
+
+    /// Whether the database was opened strictly read-only.
+    pub fn is_read_only(&self) -> bool {
+        self.blocks.is_read_only()
     }
 
     /// Closes the device: every commit is durable already.
@@ -158,10 +184,16 @@ impl Database {
     }
 
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        if self.is_read_only() {
+            bail!(ReadOnly);
+        }
         self.blocks.write(offset, data)
     }
 
     pub fn truncate(&self, size: u64) -> Result<(), Error> {
+        if self.is_read_only() {
+            bail!(ReadOnly);
+        }
         self.blocks.resize(size)
     }
 
@@ -171,12 +203,18 @@ impl Database {
 
     /// Commits what changed in the database's file since its last commit, durably.
     pub fn sync(&self) -> Result<(), Error> {
+        if self.is_read_only() {
+            bail!(ReadOnly);
+        }
         self.blocks.flush()
     }
 
     /// Raises a connection's lock of the database, `held`, to `want`: whether it got there.
     pub fn lock(&self, held: &mut Level, want: Level) -> Result<bool, Error> {
         self.blocks.check()?;
+        if self.is_read_only() && want > Level::Shared {
+            bail!(ReadOnly);
+        }
         Ok(self.held.lock().unwrap().locks.lock(held, want))
     }
 
@@ -185,10 +223,11 @@ impl Database {
     /// end unless told not to (`synchronous=OFF`), and the transaction is committed then.
     pub fn unlock(&self, held: &mut Level, want: Level) -> Result<(), Error> {
         let mut locks = self.held.lock().unwrap();
-        let committed = match *held > Level::Shared && self.blocks.check().is_ok() {
-            true => self.blocks.flush(),
-            false => Ok(()),
-        };
+        let committed =
+            match !self.is_read_only() && *held > Level::Shared && self.blocks.check().is_ok() {
+                true => self.blocks.flush(),
+                false => Ok(()),
+            };
         locks.locks.unlock(held, want);
         committed
     }

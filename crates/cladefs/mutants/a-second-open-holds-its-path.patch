@@ -5,7 +5,7 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefsd/src/server.rs
 +++ b/crates/cladefsd/src/server.rs
-@@ -1263,11 +1263,15 @@
+@@ -2286,11 +2286,15 @@
          }
          let key = cell_dir_key(path);
          drop(self.0.named.set(key.to_string_lossy().into()));
@@ -22,9 +22,9 @@
 -        assert!(matches!(was, Phase::Opening), "a connection opened a cell not opening one");
 +        let _ = was;
      }
- }
  
-@@ -1851,11 +1855,11 @@
+     /// The connection has `read_only_cell` from now on, reading it strictly read-only
+@@ -3478,11 +3482,11 @@
      fn opening(&self) -> Result<Opening<'_>, Errno> {
          let mut phase = self.phase.with(Mutex::lock);
          match *phase {
@@ -33,8 +33,8 @@
                  *phase = Phase::Opening;
                  Ok(Opening(self))
              }
--            Phase::Opening | Phase::Writing(_) => Err(Errno::EBUSY),
-+            Phase::Writing(_) => Err(Errno::EBUSY),
+-            Phase::Opening | Phase::Writing(_) | Phase::Reading => Err(Errno::EBUSY),
++            Phase::Writing(_) | Phase::Reading => Err(Errno::EBUSY),
          }
      }
  

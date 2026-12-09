@@ -176,6 +176,40 @@ db, err := sql.Open("sqlite3", "file:"+C.GoString(&name[0])+"?vfs=cladefs&_txloc
 db.SetConnMaxIdleTime(0) // keep the cell open between queries: a reopening maps its window again
 ```
 
+#### Read-only opens from any host
+
+A program on any host sharing the bucket can read a SQLite cell's latest uploaded state without
+placing it, holding a fencing token, or touching its head (board 16957):
+
+- Call `sqlite_cladefs_grant_readonly(socket, cell, name, len)` instead of `sqlite_cladefs_grant`
+  and open `file:NAME?vfs=cladefs&mode=ro`. Read-only and read-write grants for the same cell carry
+  distinct capability names and are revoked independently with `sqlite_cladefs_revoke`.
+- **No placement, no fencing, no head write.** The host never needs `CreateCell` or `PlaceCell`,
+  creates no local cell directory, and never writes the cell's bucket head. An active writer on the
+  same host or another host keeps writing undisturbed, and any number of hosts can read
+  concurrently; later writer takes at any token `>=` the last writer's continue to succeed.
+- **Writes are refused.** Any write statement (`INSERT`, `UPDATE`, `DELETE`, DDL) fails with
+  `SQLITE_READONLY` and leaves the cell unchanged — even if `mode=ro` is omitted from the URI.
+- **Consistency and freshness.** Each open captures an immutable point-in-time snapshot of the
+  cell's latest **uploaded** bucket state as of open time. Because every SQLite transaction commits
+  atomically as one extent-store flush and rollback journals live only in memory, every uploaded
+  state is a valid, consistent SQLite database. Beyond point-in-time snapshot consistency, no
+  cross-host linearizability or read-your-writes guarantee is provided:
+  - Commits still buffered only on a writer host are not visible until uploaded; call `SyncCell` on
+    the writer host if a reader must observe a particular commit.
+  - All SQLite connections in a process sharing the same read-only grant share one open snapshot.
+    Close the last connection for that grant and reopen to pick up newer uploaded commits.
+- **Expiring GC pin (storage ratchet v8 / bucket layout v41).** While open, the daemon maintains a
+  disjoint expiring GC pin (`<C>refs/<at>/reader-pins/<run>`) that prevents `cladefs-gc` from
+  reclaiming segments needed by the snapshot even as a writer overwrites and checkpoints ahead of
+  it. The daemon refreshes the pin automatically every ~3 min 20 s (10-minute bucket-clock TTL) and
+  deletes it on close. If a reader host crashes, `cladefs-gc` reaps the expired pin after 10
+  minutes. If a reader host cannot confirm a refresh within its 9-minute local lease deadline (a
+  1-minute safety margin before the 10-minute collector TTL) or observes its pin reaped, the daemon
+  halts that open (`ESTALE`) and stops refreshing rather than serving reclaimed data; close and
+  reopen once connectivity returns. Buckets not yet ratcheted to storage version 8 refuse read-only
+  opens with `ENOTSUP`.
+
 ## Upgrading the daemon
 
 Upgrade a host's daemon and Firecracker by draining the host: move its VMs off, then SIGTERM the

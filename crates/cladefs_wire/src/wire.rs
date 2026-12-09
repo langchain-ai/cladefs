@@ -660,7 +660,10 @@ const _: () = {
 /// exact orphan recovery matching `OpenCellDevice` (review 550 #3555).
 /// Version 39: [`OPEN_SQLITE`] alone opens an existing cell only if it is a SQLite cell
 /// (`codec::Opening::ExistingSqlite`, board 16904).
-pub const VERSION: u64 = 39;
+/// Version 40: [`OPEN_SQLITE`] | [`OPEN_READ_ONLY`] opens a SQLite cell strictly read-only at its
+/// latest uploaded bucket state without placing it or taking a fencing token
+/// (`codec::Opening::ReadOnlySqlite`, board 16957).
+pub const VERSION: u64 = 40;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -878,6 +881,10 @@ pub const OPEN_EPHEMERAL: u32 = 1 << 5;
 /// cladefs: with [`OPEN_CREATE`], the cell made is a block-device disk cell (`Kind::Disk`,
 /// `VIRTIO_EXTENT_F_DISK` / `/dev/vextN`), not an Fxfs one.
 pub const OPEN_DISK: u32 = 1 << 6;
+/// cladefs: with [`OPEN_SQLITE`], opens the named SQLite cell (`TENANT/CELL`) strictly read-only
+/// at its latest uploaded bucket state, taking no placement/fencing token and writing nothing to
+/// the cell's head (board 16957).
+pub const OPEN_READ_ONLY: u32 = 1 << 7;
 /// cladefs: [`OpenedBody::flags`] bit indicating the opened cell is host-local ephemeral.
 pub const OPENED_EPHEMERAL: u32 = 1 << 0;
 /// cladefs: [`ForkedBody::flags`] bit indicating a host-local quiesced ephemeral snapshot

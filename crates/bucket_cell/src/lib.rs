@@ -108,6 +108,7 @@ mod heap;
 pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
+pub mod reader_pin;
 pub mod states;
 #[cfg(target_arch = "wasm32")]
 use getrandom as _;

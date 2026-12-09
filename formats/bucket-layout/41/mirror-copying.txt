@@ -1,0 +1,6 @@
+Mirror {
+    format: 41,
+    state: Copying {
+        owner: 66,
+    },
+}

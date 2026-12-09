@@ -726,6 +726,9 @@ impl Collector {
         {
             return Ok(Looked::Changed(listed, epoch, EphemeralCheck::Retired(decommissioned)));
         }
+        if has_stale_reader_pins(bucket, &listed.objects) {
+            return Ok(Looked::Changed(listed, epoch, EphemeralCheck::Unchecked));
+        }
         let skipped = Report { skipped: 1, ..Report::default() };
         Ok(Looked::Unchanged(
             self.trim_evidence(bucket, cell, Some(lease.format), &listed, skipped).await?,
@@ -834,6 +837,7 @@ impl Collector {
             EphemeralCheck::Unchecked => {
                 if let Some(listed) = &listed
                     && recorded.as_ref().is_some_and(|passed| passed.holds_for(listed))
+                    && !has_stale_reader_pins(bucket, &listed.objects)
                 {
                     match self.check_retired_ephemeral(bucket, cell, &listed.objects).await? {
                         None => {
@@ -1218,15 +1222,21 @@ impl Remembered {
             head.wal = None;
         }
         let mut live = Live::default();
+        let mut reapable_reader_pins = BTreeSet::new();
+        let mut saw_new_ref = false;
         let read = self.read(bucket, &checkpoints, cell, &mut record, &mut live, writes);
         let read = match read.await {
             // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
             Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
             Ok(()) => {
-                let referenced = match listed_first {
+                let raw_referenced = match listed_first {
                     Some(listed) => listed,
                     None => referenced(bucket, cell).await?,
                 };
+                let (referenced, reapable, new_ref) =
+                    active_referenced(bucket, cell, objects, raw_referenced).await?;
+                reapable_reader_pins = reapable;
+                saw_new_ref = new_ref;
                 let by = KeptBy::Referred;
                 let view = record.as_ref().filter(|record| record.of_states());
                 keep_origins(bucket, (&checkpoints, view), &mut live, &referenced, by)
@@ -1258,9 +1268,10 @@ impl Remembered {
         // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
         // reflects the pre-reference state; recording it would let a later unmarked removal of
         // that reference match `Looked::Unchanged` and leak the kept objects (board 16736).
-        let new_reference = listed.as_ref().is_some_and(|listed| {
-            referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
-        });
+        let new_reference = saw_new_ref
+            || listed.as_ref().is_some_and(|listed| {
+                referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
+            });
         let settled = early && !live.unsettled && !forking_elsewhere && !new_reference;
         let listed = match listed {
             Some(listed) => listed,
@@ -1268,7 +1279,7 @@ impl Remembered {
         };
         let Listed { objects, digest, usage, stale, references, referenced_origins: _ } = listed;
         let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
-        let found = (objects, record, live, referenced, recording);
+        let found = (objects, record, live, referenced, recording, reapable_reader_pins);
         Ok(Some(Pass::new(cell, found)))
     }
 
@@ -1753,6 +1764,112 @@ async fn referenced(bucket: &impl Bucket, cell: CellId) -> Result<BTreeSet<(Cell
     Ok(ats.map(|at| (cell, at)).collect())
 }
 
+/// Maximum simulated hold injected under BUGGIFY to widen collector/reader-pin race windows
+/// between `first_listing`, `active_referenced`, and `fates()` (board 16957).
+#[cfg(feature = "full")]
+const READER_PIN_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns whether `objects` holds any expired [`Kind::ReaderPin`] (board 16957).
+fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>) -> bool {
+    objects.iter().any(|(key, meta)| {
+        matches!(layout::kind(key), Kind::ReaderPin { .. })
+            && crate::reader_pin::stale(bucket, meta)
+    })
+}
+
+/// Filters `raw_referenced` against expired [`Kind::ReaderPin`]s (board 16957):
+///
+/// Only for origins where `objects` (from `first_listing`) saw an expired `ReaderPin`, freshly
+/// lists `<C>refs/<at>/` after `self.read()` so a pin that was refreshed or a new pin/reference
+/// written after `first_listing` is never dropped or deleted. Returns:
+/// - the origins that are actively held (by any non-`ReaderPin` or any non-stale `ReaderPin`);
+/// - the stale `ReaderPin` keys from `objects` that remained stale and may be reaped in `fates()`;
+/// - whether any fresh listing observed a key absent from `objects` (invalidating `settled`).
+async fn active_referenced(
+    bucket: &impl Bucket,
+    cell: CellId,
+    objects: Option<&BTreeMap<String, Meta>>,
+    raw_referenced: BTreeSet<(CellId, u64)>,
+) -> Result<(BTreeSet<(CellId, u64)>, BTreeSet<String>, bool), Error> {
+    let Some(objects) = objects else {
+        return Ok((raw_referenced, BTreeSet::new(), false));
+    };
+    let mut stale_by_at: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    for (key, meta) in objects {
+        if let Kind::ReaderPin { parent, at } = layout::kind(key)
+            && parent == cell
+            && crate::reader_pin::stale(bucket, meta)
+        {
+            stale_by_at.entry(at).or_default().push(key.as_str());
+        }
+    }
+    if stale_by_at.is_empty() {
+        return Ok((raw_referenced, BTreeSet::new(), false));
+    }
+    let mut active = BTreeSet::new();
+    let mut reapable = BTreeSet::new();
+    let mut saw_new = false;
+    for (parent, at) in raw_referenced {
+        if parent == cell
+            && let Some(listed_stale) = stale_by_at.remove(&at)
+        {
+            // Widen the window between `first_listing` and the fresh `refs/<at>/` relist so
+            // mid-pass pin refreshes and new pins exercise `relistStalePins` under simulation.
+            #[cfg(feature = "full")]
+            {
+                crate::buggify::maybe_yield("collector::before_relist_reader_pins").await;
+                if crate::buggify!(0.3) {
+                    crate::buggify::hold(READER_PIN_HOLD).await;
+                }
+            }
+            let fresh = bucket::list(bucket, &layout::origin(cell, at)).await?;
+            let mut origin_active = false;
+            let mut fresh_keys = BTreeSet::new();
+            for meta in fresh {
+                if !objects.contains_key(&meta.key) {
+                    saw_new = true;
+                }
+                match layout::kind(&meta.key) {
+                    Kind::ReaderPin { .. } if crate::reader_pin::stale(bucket, &meta) => {
+                        if objects.contains_key(&meta.key) {
+                            reapable.insert(meta.key.clone());
+                        }
+                    }
+                    _ => origin_active = true,
+                }
+                fresh_keys.insert(meta.key);
+            }
+            for key in listed_stale {
+                if !fresh_keys.contains(key) {
+                    reapable.insert(key.to_owned());
+                }
+            }
+            if origin_active {
+                active.insert((parent, at));
+            }
+        } else {
+            active.insert((parent, at));
+        }
+    }
+    #[cfg(feature = "full")]
+    if !reapable.is_empty() {
+        crate::buggify::probe("collector_reaping_reader_pins");
+        // Widen the `GcRelistRefs -> GcApply` window so simulations test that readers obey their
+        // local `PIN_LIVE` lease deadline instead of resurrecting a pin scheduled for deletion.
+        crate::buggify::maybe_yield("collector::before_reap_reader_pins").await;
+        if crate::buggify!(0.3) {
+            crate::buggify::hold(READER_PIN_HOLD).await;
+        }
+    }
+    // Any stale pin whose origin prefix disappeared since `first_listing` is already gone.
+    for (_, keys) in stale_by_at {
+        for key in keys {
+            reapable.insert(key.to_owned());
+        }
+    }
+    Ok((active, reapable, saw_new))
+}
+
 /// cladefs: what keeps an origin a pass keeps ([`keep_origins`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeptBy {
@@ -2076,6 +2193,9 @@ struct Pass {
     recording: Recording,
     /// cladefs: whether its cell's take is mid-way ([`Live::mid_take`]).
     mid_take: bool,
+    /// cladefs: expired [`Kind::ReaderPin`] keys from `objects` confirmed stale after `self.read()`
+    /// and eligible for deletion in [`Pass::fates`] (board 16957).
+    reapable_reader_pins: BTreeSet<String>,
 }
 
 /// cladefs: what a pass records of its listing of its cell, as it ends ([`Passed`]).
@@ -2096,11 +2216,29 @@ impl Pass {
     /// the origins need (`live`), the origins `referenced`, and what it records as it ends.
     fn new(
         cell: CellId,
-        found: (BTreeMap<String, Meta>, Option<Head>, Live, BTreeSet<(CellId, u64)>, Recording),
+        found: (
+            BTreeMap<String, Meta>,
+            Option<Head>,
+            Live,
+            BTreeSet<(CellId, u64)>,
+            Recording,
+            BTreeSet<String>,
+        ),
     ) -> Self {
-        let (objects, record, live, referenced, recording) = found;
+        let (objects, record, live, referenced, recording, reapable_reader_pins) = found;
         let Live { cells, touched, named, mid_take, .. } = live;
-        Self { cell, objects, record, cells, touched, named, referenced, recording, mid_take }
+        Self {
+            cell,
+            objects,
+            record,
+            cells,
+            touched,
+            named,
+            referenced,
+            recording,
+            mid_take,
+            reapable_reader_pins,
+        }
     }
 
     /// cladefs: whether it leaves its cell whole, a take of it mid-way (doc-33, rule
@@ -2245,6 +2383,7 @@ impl Pass {
                 | Kind::Made { .. }
                 | Kind::Unknown => Fate::Stays,
                 Kind::Evidence { .. } => goes(evidence.contains(key)),
+                Kind::ReaderPin { .. } => goes(self.reapable_reader_pins.contains(key)),
             };
             if fate == Fate::Goes {
                 doomed.push(meta);
@@ -5985,6 +6124,136 @@ mod tests {
             assert!(
                 bucket::get(&*bucket, &seg0_key).await.unwrap().is_none(),
                 "unreferenced segment must be deleted on pass 2"
+            );
+        });
+    }
+
+    /// Board 16957: expiring `ReaderPin`s keep a read-only open's snapshot segment (and a deleted
+    /// cell's head/state) alive across GC sweeps while refreshed, protect against races where a
+    /// stale pin is refreshed mid-pass, break the unchanged-listing skip digest once expired past
+    /// `PIN_STALE`, and release objects cleanly once reaped or explicitly deleted on close.
+    #[test]
+    fn reader_pins_keep_snapshot_alive_until_released_or_expired() {
+        use crate::layout::Keys as _;
+        use crate::reader_pin::{PIN_STALE, ReaderPin};
+        block_on(async {
+            let bucket = Arc::new(Direct(SimBucket::new()));
+            let cell = test_cell(1);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), cell, 10, 0).await.unwrap();
+            let extent = ExtentId::new(cell.id, 1);
+            commit(
+                &writer,
+                Commit { tag: 1, extents: vec![(extent, b"snap".to_vec())], ..Commit::default() },
+            )
+            .await;
+            let at = writer.state().through.expect("first segment acknowledged");
+            let seg0_key = writer.paths().segment(cell, at, writer.epoch());
+
+            // Acquire a reader pin at `at`, then overwrite and checkpoint so `seg0_key` would be
+            // garbage without the pin.
+            let mut pin = ReaderPin::acquire(&*bucket, cell, at).await.unwrap();
+            let pin_key = pin.key().to_owned();
+            commit(
+                &writer,
+                Commit { tag: 2, extents: vec![(extent, b"newer".to_vec())], ..Commit::default() },
+            )
+            .await;
+            writer.checkpoint().await.unwrap();
+
+            // Fresh pin keeps `seg0_key` and the pin itself alive across GC passes.
+            let mut collector = Collector::new();
+            let pass1 = collector.collect(&*bucket, 1).await.unwrap();
+            assert_eq!(pass1.deleted, 0, "fresh reader pin must keep seg0 alive");
+            assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
+            assert!(bucket::get(&*bucket, &pin_key).await.unwrap().is_some());
+
+            // Refresh before PIN_STALE, then advance past the original expiry: still fresh, AND
+            // refreshing the pin must not defeat the `Looked::Unchanged` skip (review 1004 #5603).
+            bucket.0.advance(PIN_STALE / 2);
+            assert!(pin.refresh(&*bucket).await.unwrap(), "refresh before expiry must succeed");
+            bucket.0.advance(PIN_STALE * 3 / 4);
+            let pass2 = collector.collect(&*bucket, 2).await.unwrap();
+            assert_eq!(pass2.deleted, 0, "refreshed reader pin must still keep seg0 alive");
+            assert_eq!(pass2.skipped, 1, "live reader pin refresh must keep unchanged skip");
+            assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
+
+            // Race check: pin appears stale at `first_listing`, then refreshes right before
+            // `referenced()` / `active_referenced` re-lists `refs/<at>/`. The collector must keep
+            // both the pin and `seg0_key` alive.
+            bucket.0.advance(PIN_STALE + 1);
+            let hooked =
+                Hooked::new(bucket.clone(), Hook::ListingDelimited(layout::references(cell), 1));
+            let refresh_bucket = bucket.clone();
+            let mut race_pin = pin.clone();
+            let refreshed = Arc::new(std::sync::Mutex::new(None));
+            let refreshed_out = refreshed.clone();
+            *hooked.then.lock().unwrap() = Some(Box::new(move || {
+                let ok = race_pin
+                    .refresh(&*refresh_bucket)
+                    .now_or_never()
+                    .expect("direct refresh completes immediately")
+                    .unwrap();
+                *refreshed_out.lock().unwrap() = Some((ok, race_pin));
+            }));
+            let pass_race = collector.collect(&hooked, 3).await.unwrap();
+            let (ok, updated_pin) = refreshed.lock().unwrap().take().expect("hook fired");
+            assert!(ok, "mid-pass refresh must succeed");
+            pin = updated_pin;
+            assert_eq!(pass_race.deleted, 0, "mid-pass refreshed pin must not be reaped");
+            assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
+            assert!(bucket::get(&*bucket, &pin_key).await.unwrap().is_some());
+
+            // Record a clean unchanged pass while fresh, then advance clock past PIN_STALE with NO
+            // bucket mutations. `has_stale_reader_pins` must prevent `Looked::Unchanged` from
+            // skipping the cell, reaping the expired pin and collecting `seg0_key`.
+            let _ = collector.collect(&*bucket, 4).await.unwrap();
+            bucket.0.advance(PIN_STALE + 1);
+            let pass_expire = collector.collect(&*bucket, 5).await.unwrap();
+            assert_eq!(pass_expire.skipped, 0, "stale reader pin must break unchanged skip");
+            assert!(pass_expire.deleted >= 2, "must delete expired pin and seg0");
+            assert!(bucket::get(&*bucket, &pin_key).await.unwrap().is_none(), "stale pin reaped");
+            assert!(
+                bucket::get(&*bucket, &seg0_key).await.unwrap().is_none(),
+                "seg0 collected after pin expiry"
+            );
+            assert!(
+                !pin.refresh(&*bucket).await.unwrap(),
+                "refresh after reap must return Ok(false)"
+            );
+
+            // Pin on a deleted cell keeps its objects alive until released, then GC removes whole.
+            let latest = writer.state().through.expect("latest segment");
+            let deleted_pin = ReaderPin::acquire(&*bucket, cell, latest).await.unwrap();
+            let deleted_pin_key = deleted_pin.key().to_owned();
+            drop(writer);
+            lifecycle::delete(&*bucket, cell, 11, 0).await.unwrap();
+            let _ = collector.collect(&*bucket, 6).await.unwrap();
+            assert!(
+                bucket::get(&*bucket, &layout::head(cell)).await.unwrap().is_some(),
+                "fresh reader pin must keep deleted cell head alive"
+            );
+            assert!(
+                bucket::get(&*bucket, &deleted_pin_key).await.unwrap().is_some(),
+                "fresh reader pin on deleted cell must stay"
+            );
+
+            // Releasing the pin on close lets the next GC pass remove the deleted cell completely.
+            deleted_pin.release(&*bucket).await.unwrap();
+            let pass_gone = collector.collect(&*bucket, 7).await.unwrap();
+            assert!(pass_gone.deleted > 0);
+            let remaining: Vec<_> = bucket
+                .list(&cell.prefix())
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| !matches!(layout::kind(&m.key), Kind::CollectorLease { .. }))
+                .map(|m| m.key)
+                .collect();
+            assert!(
+                remaining.is_empty()
+                    || remaining.iter().all(|k| matches!(layout::kind(k), Kind::Head { .. })),
+                "deleted cell data must be collected after reader pin release; left: {remaining:?}"
             );
         });
     }

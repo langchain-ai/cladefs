@@ -1268,6 +1268,7 @@ async fn run_connection(
         #[cfg(not(madsim))]
         wire_opening: Mutex::new(wire_opening),
         open_cell: OnceLock::new(),
+        read_only_cell: OnceLock::new(),
         reads: OnceLock::new(),
         phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
         window: SharedLock::new("connection window", Mutex::new(None)),
@@ -2132,6 +2133,9 @@ pub(super) struct Connection {
     /// Its cell, once open: set once, as its `OPEN` is, before its phase says how it has it;
     /// read by its every request, without a lock.
     open_cell: OnceLock<Arc<OpenCell>>,
+    /// Pure in-memory read-only bucket snapshot, once open via `Opening::ReadOnlySqlite`
+    /// (board 16957): holds no local directory, no write hold, and no head taking.
+    read_only_cell: OnceLock<Arc<cladefs_core::ReadOnlyCell>>,
     /// Where it is in its life: whether it has its cell, and how (TASK-160.8). Its locks are
     /// its requests', its teardown's and its window's, beyond what halts its cell: a panic
     /// holding one aborts the daemon (`local_cell::shared`, TASK-149.24).
@@ -2262,6 +2266,9 @@ enum Phase {
     /// the cell's last commits durable as the connection goes ([`finish_connection`]), which holds
     /// the connection.
     Writing(Arc<cells::Hold>),
+    /// It reads a pure in-memory bucket snapshot (`read_only_cell`, board 16957), holding no local
+    /// directory or write hold.
+    Reading,
 }
 
 /// cladefs: an [`OPEN`] in progress on a connection ([`Connection::opening`]), the only one, until
@@ -2283,6 +2290,22 @@ impl Opening<'_> {
         assert!(self.0.open_cell.set(open_cell).is_ok(), "a connection opened a second cell");
         let opened = Phase::Writing(Arc::new(hold));
         let was = std::mem::replace(&mut *self.0.phase.with(Mutex::lock), opened);
+        assert!(matches!(was, Phase::Opening), "a connection opened a cell not opening one");
+    }
+
+    /// The connection has `read_only_cell` from now on, reading it strictly read-only
+    /// ([`Phase::Reading`], board 16957).
+    fn opened_read_only(self, read_only_cell: Arc<cladefs_core::ReadOnlyCell>) {
+        let cell = read_only_cell.cell();
+        let label = format!("ro:{cell}");
+        drop(self.0.named.set(label.as_str().into()));
+        self.0.report.opened(PathBuf::from(label), cell);
+        self.0.read_only.store(true, Ordering::Release);
+        assert!(
+            self.0.read_only_cell.set(read_only_cell).is_ok(),
+            "a connection opened a second read-only cell"
+        );
+        let was = std::mem::replace(&mut *self.0.phase.with(Mutex::lock), Phase::Reading);
         assert!(matches!(was, Phase::Opening), "a connection opened a cell not opening one");
     }
 }
@@ -2314,6 +2337,7 @@ impl Drop for Connection {
         #[cfg(all(target_os = "macos", not(madsim)))]
         drop(self.dax_disk.get_mut().take());
         let open_cell = self.open_cell.take();
+        let read_only_cell = self.read_only_cell.take();
         let window = self.window.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
         let phase = std::mem::replace(phase, Phase::Unopened);
@@ -2325,8 +2349,12 @@ impl Drop for Connection {
             cell.mark_closing();
             Some(cell)
         });
+        let closing_ro = read_only_cell.and_then(Arc::into_inner);
         drop(self.tenant.daemon.spawn(async move {
             if let Some(cell) = closing {
+                cell.close().await;
+            }
+            if let Some(cell) = closing_ro {
                 cell.close().await;
             }
             drop(window);
@@ -2379,7 +2407,7 @@ impl Connection {
     fn hold(&self) -> Option<Arc<cells::Hold>> {
         match &*self.phase.with(Mutex::lock) {
             Phase::Writing(hold) => Some(hold.clone()),
-            Phase::Unopened | Phase::Opening => None,
+            Phase::Unopened | Phase::Opening | Phase::Reading => None,
         }
     }
 
@@ -2709,11 +2737,22 @@ impl Connection {
         // cladefs: a cell a panic went through serves nothing more, of whatever the panic left half
         // done (`crate::halt`, TASK-153.16): `EIO`; nor one whose tenant's or cell's keys the
         // daemon forgot, `EACCES` (TASK-411.7).
-        if let Some(errno) = self.cell().and_then(|open_cell| open_cell.halted()) {
+        if let Some(errno) = self
+            .cell()
+            .and_then(|open_cell| open_cell.halted())
+            .or_else(|| self.read_only_cell.get().and_then(|ro| ro.halted()))
+        {
             return refuse(answer, errno);
         }
         let request = Request::decode(&message).and_then(|request| {
-            request.paths().try_for_each(|path| self.authorize(path))?;
+            match &request {
+                Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
+                    self.named(path).map(drop)?;
+                }
+                _ => {
+                    request.paths().try_for_each(|path| self.authorize(path))?;
+                }
+            }
             Ok(request)
         });
         if let Ok(request) = &request {
@@ -2866,6 +2905,9 @@ impl Connection {
         reply: &mut Header,
         payload: &mut Vec<u8>,
     ) -> Result<(), Errno> {
+        if let Some(ro) = self.read_only_cell.get() {
+            return self.handle_read_only(ro, request, reply, payload).await;
+        }
         let open_cell = self.cell().ok_or(Errno::EBADF)?;
         // cladefs: a request failing, with the errno given (EIO by default), or waiting, as
         // FAILPOINTS says, in a daemon built with the failpoints feature (TASK-44.10):
@@ -3244,6 +3286,133 @@ impl Connection {
         }
     }
 
+    /// Serves `request` against a pure in-memory [`cladefs_core::ReadOnlyCell`] snapshot
+    /// (`Opening::ReadOnlySqlite`, board 16957). Every mutating operation returns `EROFS`.
+    async fn handle_read_only(
+        &self,
+        ro: &Arc<cladefs_core::ReadOnlyCell>,
+        request: &Request<'_>,
+        reply: &mut Header,
+        payload: &mut Vec<u8>,
+    ) -> Result<(), Errno> {
+        #[cfg(feature = "failpoints")]
+        if let Some(version) = failpoint(request.kind()) {
+            fail::fail_point!(version, |errno: Option<String>| {
+                let errno = errno.and_then(|errno| errno.parse().ok());
+                Err(Errno::from_raw(errno.unwrap_or(Errno::EIO.raw())))
+            });
+        }
+        match request {
+            Request::Transfer { len, area } => {
+                let area = TransferArea::map(area.0, *len, &self.tenant.daemon.transfer_refusals)?;
+                self.transfer.set(area).map_err(|_| Errno::EEXIST)
+            }
+            Request::Read { extent, offset, len, into: ReadInto::Transfer { at } } => {
+                let area = self.transfer.get().ok_or(Errno::EINVAL)?;
+                let _turn = self.page_ins.acquire().await.map_err(|_| Errno::EIO)?;
+                ro.read(*extent, *offset, &mut [area.slice_mut(*at, *len)?]).await
+            }
+            Request::Read { extent, offset, len, into: ReadInto::Reply } => {
+                payload.resize(*len as usize, 0);
+                let _turn = self.page_ins.acquire().await.map_err(|_| Errno::EIO)?;
+                let mut into = [VolatileSliceMut::from(&mut payload[..])];
+                ro.read(*extent, *offset, &mut into).await
+            }
+            Request::Map { mappings, warm } => {
+                if *warm {
+                    ro.map_many_warm(mappings).await
+                } else if let [mapping] = mappings.as_ref() {
+                    match mapping.contents {
+                        MappingContents::Zeros => {
+                            ro.map_zeros_at(mapping.window_offset, mapping.len)
+                        }
+                        MappingContents::Extent { extent, offset } => {
+                            ro.map(extent, offset, mapping.len, mapping.window_offset).await
+                        }
+                    }
+                } else {
+                    ro.map_many(mappings).await
+                }
+            }
+            Request::Unmap { window_offset, len } => ro.unmap(*window_offset, *len),
+            Request::Mappings { .. } => {
+                *payload = codec::mappings_payload(&ro.window_mappings()?);
+                Ok(())
+            }
+            Request::Root => ro.root().map(|root| *payload = root),
+            Request::Info => ro.info().map(|info| reply.set_body(&Info(info).to_body())),
+            Request::LiveSince { since, limit } => {
+                ro.live_extents_since_page(*since, *limit as usize).map(|seqs| {
+                    let mut buf = Vec::with_capacity(seqs.len().saturating_mul(8));
+                    for seq in seqs {
+                        buf.extend_from_slice(&seq.to_le_bytes());
+                    }
+                    *payload = buf;
+                })
+            }
+            Request::Window { size, copying, .. } => {
+                if *copying {
+                    return Err(Errno::EROFS);
+                }
+                if self.window.with(Mutex::lock).is_some() {
+                    return Err(Errno::EEXIST);
+                }
+                let (sender, acks) = (self.peer.sender.clone(), self.peer.acks.clone());
+                let stage = Arc::new(VmProcessStage {
+                    sender,
+                    acks,
+                    vm: self.peer.id,
+                    change: SharedLock::new("stage change", Mutex::default()),
+                });
+                let (prepared, window) = ro.prepare_dax_window(*size, stage).map_err(|err| {
+                    log::warn!("cladefsd: creating a read-only window: {err:#}");
+                    match err.errno() {
+                        Some(
+                            errno @ (Errno::ENOMEM
+                            | Errno::EROFS
+                            | Errno::EPERM
+                            | Errno::EACCES
+                            | Errno::ESTALE),
+                        ) => errno,
+                        _ => Errno::EINVAL,
+                    }
+                })?;
+                ro.install_prepared_dax(prepared).map_err(|err| {
+                    log::warn!("cladefsd: installing a read-only window: {err:#}");
+                    match err.errno() {
+                        Some(
+                            errno @ (Errno::EEXIST
+                            | Errno::ENOMEM
+                            | Errno::EROFS
+                            | Errno::EPERM
+                            | Errno::EACCES
+                            | Errno::ESTALE
+                            | Errno::EIO),
+                        ) => errno,
+                        _ => Errno::EINVAL,
+                    }
+                })?;
+                self.peer.set_window(window.size());
+                self.report.windowed(window.gauges(), 0);
+                *self.window.with(Mutex::lock) = Some(window);
+                Ok(())
+            }
+            Request::Write { .. }
+            | Request::Free { .. }
+            | Request::Commit { .. }
+            | Request::Version { .. }
+            | Request::DropVersion { .. } => Err(Errno::EROFS),
+            Request::Resized { capacity, took } => {
+                self.shrinking.answered(*capacity, *took);
+                Ok(())
+            }
+            Request::Stats { ask, guest } => self.report.answered(*ask, *guest),
+            Request::Open { .. } | Request::Fault(_) | Request::GuestStream { .. } => {
+                Err(Errno::EINVAL)
+            }
+        }
+    }
+
     /// cladefs: resolves the guest's `fault` ([`FAULT`]), and replies: a future, which holds no
     /// thread while it waits for the pager (TASK-92.20), served so ([`serve_future`]).
     async fn fault(self: Arc<Self>, fault: Fault, answer: Answer) {
@@ -3276,13 +3445,19 @@ impl Connection {
             // The process's count of refusals, which spaces their warnings: every host's together.
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if (count <= 1000 || count.is_power_of_two())
-                && let Some(open_cell) = self.cell()
-            {
-                log::warn!(
-                    "cladefsd: {what} at DAX window offset {offset:#x} refused ({count} so far): {}",
-                    open_cell.refused(offset - offset % cladefs_core::pages::page_size(), what)
-                );
+            if count <= 1000 || count.is_power_of_two() {
+                let page = offset - offset % cladefs_core::pages::page_size();
+                if let Some(open_cell) = self.cell() {
+                    log::warn!(
+                        "cladefsd: {what} at DAX window offset {offset:#x} refused ({count} so far): {}",
+                        open_cell.refused(page, what)
+                    );
+                } else if let Some(ro) = self.read_only_cell.get() {
+                    log::warn!(
+                        "cladefsd: {what} at DAX window offset {offset:#x} refused ({count} so far): {}",
+                        ro.refused(page, what)
+                    );
+                }
             }
         }
         let reply = answer.reply_header();
@@ -3307,7 +3482,7 @@ impl Connection {
                 *phase = Phase::Opening;
                 Ok(Opening(self))
             }
-            Phase::Opening | Phase::Writing(_) => Err(Errno::EBUSY),
+            Phase::Opening | Phase::Writing(_) | Phase::Reading => Err(Errno::EBUSY),
         }
     }
 
@@ -3424,6 +3599,36 @@ impl Connection {
             return Err(Errno::ENOTSUP);
         }
         let opening = self.opening()?;
+        if matches!(how, codec::Opening::ReadOnlySqlite) {
+            let cell = self.named(path)?;
+            if cell.id == 0 {
+                return Err(Errno::EINVAL);
+            }
+            let bucket = crate::storage::daemon_bucket_on(self.daemon())?;
+            let ro = Box::pin(cladefs_core::ReadOnlyCell::open(
+                Arc::clone(&self.daemon().host),
+                bucket,
+                cell,
+                bucket_cell::cell::Kind::Sqlite,
+                Some(self.arena().clone()),
+                crate::storage::opened_cache(self.daemon()),
+            ))
+            .await
+            .map_err(|err| {
+                cells::errno_of(format_args!("opening SQLite cell {cell} read-only"), err)
+            })?;
+            let capacity = match ro.info() {
+                Ok(info) => info.capacity,
+                Err(errno) => {
+                    ro.close().await;
+                    return Err(errno);
+                }
+            };
+            let cell = ro.cell();
+            opening.opened_read_only(Arc::new(ro));
+            let _ = self.report.said_build(build);
+            return Ok((cell, false, capacity));
+        }
         let (resolved, effective_how, named_cell, read_only) = if let Some(pool) =
             self.daemon().disk_pool()
         {
@@ -3460,6 +3665,7 @@ impl Connection {
                 match how {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
+                    | codec::Opening::ReadOnlySqlite
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
@@ -3820,6 +4026,9 @@ impl Connection {
             }
             (None, codec::Opening::Existing) => {
                 Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?)
+            }
+            (None, codec::Opening::ReadOnlySqlite) => {
+                return Err(Errno::EINVAL);
             }
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would
             // read as a database (board 16904).
@@ -5905,6 +6114,7 @@ mod malformed_ack_tests {
             peer: Arc::clone(&peer),
             wire_opening: Mutex::new(None),
             open_cell: OnceLock::new(),
+            read_only_cell: OnceLock::new(),
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
             window: SharedLock::new("connection window", Mutex::new(None)),

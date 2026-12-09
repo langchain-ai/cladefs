@@ -46,6 +46,7 @@ pub mod memory;
 pub mod open_cell;
 pub mod pages;
 pub mod protocol;
+pub mod read_only;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod request;
 #[cfg(all(test, feature = "shuttle"))]
@@ -83,6 +84,7 @@ pub use open_cell::{
     InspectedCell, MappingContents, OpenCell, Opening, PreparedDax, VersionInfo, Whose,
     WindowMapping, WriteBarriers,
 };
+pub use read_only::ReadOnlyCell;
 pub use storage_device::ExtentId;
 
 /// The git commit this build is of (`scripts/build-commit.sh`, TASK-111.7).

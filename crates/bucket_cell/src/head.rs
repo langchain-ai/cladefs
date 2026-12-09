@@ -1092,7 +1092,7 @@ mod tests {
         let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
         let held = bucket.served(take(&*bucket, CELL, found, &taking(1))).0.unwrap();
         assert_eq!(held.head.wal, None);
-        assert_eq!(held.head.format, 40);
+        assert_eq!(held.head.format, layout::FORMAT.current);
 
         // Attach WAL A via conditional swap.
         let with_wal = Head { wal: Some(wal_a), ..held.head.clone() };
@@ -1159,10 +1159,10 @@ mod tests {
             })
         ));
 
-        // After ratcheting to storage v7, attaching the WAL upgrades the record to format 40.
+        // After ratcheting to current storage, attaching the WAL upgrades the record to current format.
         ratchet.advance(formats::Gates::current()).unwrap();
         let held = bucket.served(swap(&*bucket, CELL, &held, with_wal)).0.unwrap();
-        assert_eq!(held.head.format, 40);
+        assert_eq!(held.head.format, layout::FORMAT.current);
         assert_eq!(held.head.wal, Some(wal_a));
     }
 
@@ -1193,7 +1193,7 @@ mod tests {
             ..Taking::default()
         };
         let held = bucket.served(take(&*bucket, CELL, found, &wal_take)).0.unwrap();
-        assert_eq!(held.head.format, 40);
+        assert_eq!(held.head.format, layout::FORMAT.current);
         assert_eq!(held.head.level, Some(layout::Fsync::Wal));
         assert!(held.head.legacy.is_some());
         let reread = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();

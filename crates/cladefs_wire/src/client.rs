@@ -321,6 +321,9 @@ pub struct CellClient {
     cell: u64,
     tenant: u64,
     ephemeral: bool,
+    /// Whether this connection opened the cell strictly read-only (`Opening::ReadOnlySqlite`,
+    /// board 16957).
+    read_only: bool,
     /// The daemon's physical memory, which the window maps pages of, by arena: its
     /// tenant's, the default tenant's if of none, and the default arena, read-only (TASK-43,
     /// TASK-79.17).
@@ -420,6 +423,7 @@ impl CellClient {
     /// first non-DAX read or write (board 11707, hotbed question 575).
     fn open(client: Arc<Client>, cell_dir: &Path, opening: Opening) -> Result<Self, Error> {
         let shape = TransferShape::of(&opening);
+        let read_only = matches!(opening, Opening::ReadOnlySqlite);
         let open =
             Request::Open { path: cell_dir.to_owned(), opening, build: cladefs_core::BUILD_COMMIT };
         let reply = client.request_blocking(&open).map_err(|errno| match errno {
@@ -457,6 +461,7 @@ impl CellClient {
             cell,
             tenant,
             ephemeral,
+            read_only,
             memories,
             faults,
             make_private_thread,
@@ -607,6 +612,11 @@ impl CellClient {
     /// Whether the opened cell is a host-local ephemeral cell (doc-25).
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral
+    }
+
+    /// Whether the cell was opened strictly read-only (`Opening::ReadOnlySqlite`, board 16957).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// The cell's current capacity in bytes, as reported in `OPEN`'s reply and updated by
@@ -1217,7 +1227,11 @@ impl CellClient {
         unmapped: Option<Arc<dyn Unmapped>>,
         wait_on_lost: bool,
     ) -> Result<(), Error> {
-        if private_max == 0 {
+        let copying = !self.read_only;
+        if copying && private_max == 0 {
+            return Err(Error::new(Errno::EINVAL));
+        }
+        if !copying && private_max != 0 {
             return Err(Error::new(Errno::EINVAL));
         }
         let mut faults = self.faults.lock().unwrap();
@@ -1233,27 +1247,30 @@ impl CellClient {
         let stage = unsafe {
             PlatformStage::new(base.as_ptr() as usize, size, phys, prefault, self.max_map_count)
         }?;
-        stage.copy_on_write(private_max)?;
-        // cladefs: a VM's memory's window, every write a guest's (TASK-456.3).
-        if unmapped.is_some() {
-            stage.writes_are_guests();
-        }
-        // cladefs: one of an attempt that failed before holds it: refused, never served stale.
-        let budget = stage.budget() as u64;
-        let client_weak = Arc::downgrade(&self.client);
-        stage.on_shared(move || {
-            if let Some(client) = client_weak.upgrade() {
-                client.tell_budget();
+        let budget = if copying {
+            stage.copy_on_write(private_max)?;
+            // cladefs: a VM's memory's window, every write a guest's (TASK-456.3).
+            if unmapped.is_some() {
+                stage.writes_are_guests();
             }
-        });
+            // cladefs: one of an attempt that failed before holds it: refused, never served stale.
+            let budget = stage.budget() as u64;
+            let client_weak = Arc::downgrade(&self.client);
+            stage.on_shared(move || {
+                if let Some(client) = client_weak.upgrade() {
+                    client.tell_budget();
+                }
+            });
+            budget
+        } else {
+            0
+        };
         let faults_of =
             Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped, wait_on_lost });
         let fault_thread = stage.serve(faults_of.clone())?;
         let wrapped = Arc::new(WindowStage::Platform(stage));
         self.client.set_stage(wrapped.clone()).map_err(Error::new)?;
-        if let Err(err) =
-            self.client.request_blocking(&Request::Window { size, copying: true, budget })
-        {
+        if let Err(err) = self.client.request_blocking(&Request::Window { size, copying, budget }) {
             self.client.clear_stage();
             wrapped.release();
             return Err(Error::from(err));
@@ -1261,8 +1278,10 @@ impl CellClient {
         if !wait_on_lost {
             self.in_process_window.store(size, Ordering::Release);
         }
-        self.client.tell_budget();
-        self.copying.store(true, Ordering::Release);
+        if copying {
+            self.client.tell_budget();
+            self.copying.store(true, Ordering::Release);
+        }
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
         self.start_window_worker(wrapped, faults_of)?;
         *faults = Some(FaultHandle::Thread(fault_thread));
@@ -1663,6 +1682,16 @@ impl DaemonConnection {
     /// which would read a cell of another kind, a VM's disk or memory, as a database.
     pub fn open_sqlite_cell(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
         self.opening(Path::new(&cell.to_string()), Opening::ExistingSqlite)
+    }
+
+    /// cladefs: opens the SQLite cell `cell` strictly read-only at its latest uploaded bucket
+    /// state, requiring no local placement or fencing token and writing nothing to the cell's head
+    /// (board 16957). Refuses non-SQLite cells (`EINVAL`).
+    pub fn open_sqlite_cell_read_only(
+        self,
+        cell: cladefs_core::CellId,
+    ) -> Result<CellClient, Error> {
+        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlySqlite)
     }
 
     /// Creates and opens a new managed disk cell (`Kind::Disk`) for `tenant` with `capacity` bytes
@@ -2774,7 +2803,9 @@ impl TransferShape {
     /// The area a cell opened so needs.
     fn of(opening: &Opening) -> Self {
         match opening {
-            Opening::ExistingSqlite | Opening::Create(_, Kind::Sqlite) => Self::SQLITE,
+            Opening::ExistingSqlite
+            | Opening::ReadOnlySqlite
+            | Opening::Create(_, Kind::Sqlite) => Self::SQLITE,
             _ => Self::VM,
         }
     }

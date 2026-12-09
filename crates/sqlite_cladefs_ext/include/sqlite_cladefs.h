@@ -30,8 +30,28 @@ extern "C" {
  * 0, or an errno: EINVAL (an argument no C string, `cell` no cell), ERANGE (room too small), EIO. */
 int sqlite_cladefs_grant(const char *socket, const char *cell, char *name, size_t len);
 
-/* Takes back `name`: no database opens by it from then on; those open keep it.
- * 0, or ENOENT (no such name), EINVAL. */
+/* Grants the SQLite cell `cell` ("TENANT/CELL", base 32) on `socket` for strictly read-only opens
+ * at its latest uploaded bucket state, writing a capability name distinct from
+ * `sqlite_cladefs_grant` into `name` (`len` >= SQLITE_CLADEFS_NAME_BYTES).
+ *
+ * Semantics (board 16957):
+ * - Requires no CreateCell / PlaceCell and no fencing token, writes nothing to the cell's head,
+ *   and does not fence or signal an active writer on this host or another.
+ * - Opens a consistent point-in-time snapshot of the cell's latest uploaded state in the bucket
+ *   (may lag commits the writer has not uploaded yet; call SyncCell on the writer to bound lag).
+ * - Holds an expiring per-reader GC pin (10 min bucket-clock TTL, refreshed in the background
+ *   while open, deleted on close) so GC keeps the snapshot's segments alive; if a prolonged outage
+ *   causes the pin to be reaped, reads fail and the caller should close and reopen.
+ * - Within one process, concurrent connections on the same read-only name share that snapshot
+ *   until the last connection closes; reopening opens a fresh snapshot of the latest uploaded
+ *   state. Multiple hosts and processes may hold read-only opens concurrently.
+ * - Open with `file:NAME?vfs=cladefs&mode=ro`. Writes fail with SQLITE_READONLY even if `mode=ro`
+ *   is omitted.
+ * 0, or an errno: EINVAL, ERANGE, EIO. */
+int sqlite_cladefs_grant_readonly(const char *socket, const char *cell, char *name, size_t len);
+
+/* Takes back `name` (from `sqlite_cladefs_grant` or `sqlite_cladefs_grant_readonly`): no database
+ * opens by it from then on; those open keep it. 0, or ENOENT (no such name), EINVAL. */
 int sqlite_cladefs_revoke(const char *name);
 
 #ifdef __cplusplus

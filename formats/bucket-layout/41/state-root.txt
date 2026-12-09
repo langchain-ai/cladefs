@@ -1,0 +1,29 @@
+EpochState {
+    format: 41,
+    epoch: 4,
+    n: 2,
+    end: 5,
+    runs: [
+        (
+            0,
+            1,
+        ),
+    ],
+    closed_end: 3,
+    checkpoint: Some(
+        (
+            3,
+            4,
+        ),
+    ),
+    versions: [
+        Version {
+            id: 171,
+            at: 3,
+            epoch: 4,
+            shared: true,
+        },
+    ],
+    dropped: [],
+    fast_wal: None,
+}

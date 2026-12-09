@@ -269,6 +269,13 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
     };
     text(digest, Some(&meta.key));
     digest.update(meta.size.to_le_bytes());
+    if matches!(layout::kind(&meta.key), layout::Kind::ReaderPin { .. }) {
+        // Expiring reader pins rewrite the same key periodically to renew their TTL; omitting
+        // `modified` and `version` lets idle cells with live readers still skip via
+        // `Looked::Unchanged`, while `has_stale_reader_pins` checks `meta.modified` directly to
+        // break the skip as soon as any pin expires (board 16957, review 1004 #5603).
+        return;
+    }
     digest.update(meta.modified.to_le_bytes());
     text(digest, meta.version.e_tag.as_deref());
     text(digest, meta.version.version.as_deref());
