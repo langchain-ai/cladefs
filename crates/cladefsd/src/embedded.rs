@@ -450,7 +450,7 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
-            embed_adopting(&daemon, &path, cell.tenant, false).await
+            embed_adopting(&daemon, &path, cell.tenant, false, true).await
         })
         .await
     }
@@ -459,9 +459,12 @@ impl Daemon {
     /// opens it, for a writer of its disk image that sizes the image itself (a FUSE disk file,
     /// `crate::fuse`): the control API's resizes of it refused (`EBUSY`) from before it is the
     /// cell's writer, so that none slips in between and leaves the image's size behind its cell's.
+    /// Read around the extent cache if `around_cache`, a device's this process mounts a filesystem
+    /// on, as a FUSE disk file's; through it if not, an in-process DAX guest's (board 16958).
     pub(crate) async fn open_embedded_image(
         self: &Arc<Self>,
         cell: CellId,
+        around_cache: bool,
     ) -> Result<Arc<EmbeddedCell>, Errno> {
         let daemon = Arc::clone(self);
         self.run(async move {
@@ -469,7 +472,7 @@ impl Daemon {
             let _fd_guard = admit_embedded_fds(&daemon)?;
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
-            embed_adopting(&daemon, &path, cell.tenant, true).await
+            embed_adopting(&daemon, &path, cell.tenant, true, around_cache).await
         })
         .await
     }
@@ -645,13 +648,16 @@ pub(crate) async fn embed_with_hold(
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
     hold.to_writer(writer)?;
-    embed_into(daemon, path, None, arena, embedded, hold).await
+    // Read by its device, around the extent cache, as a FUSE disk file's (board 16958).
+    embed_into(daemon, path, None, arena, embedded, hold, true).await
 }
 
 /// The cell at `path` on `daemon`, made as `new` says if given, its pages in `arena`, open in this
 /// process: held to write, as a connection's opening holds it (`server::Connection::open`),
 /// opened, and the hold given it, or let go of, with the cell closed, if anything fails. Its
 /// resizes are refused from the start if `capacity_held`.
+/// Read around the extent cache, by its device ([`EmbeddedCell::device`]), as a process embedding the
+/// daemon reads it (board 16958).
 async fn embed(
     daemon: &Arc<Daemon>,
     path: &std::path::Path,
@@ -672,7 +678,7 @@ async fn embed(
     });
     let writer: std::sync::Weak<dyn CellWriter> = Arc::downgrade(&embedded) as _;
     let hold = cells::hold_to_write(daemon, &cells::cell_dir_key(path), writer).await?;
-    embed_into(daemon, path, new, arena, embedded, hold).await
+    embed_into(daemon, path, new, arena, embedded, hold, true).await
 }
 
 /// Like [`embed`] for an existing managed cell of `tenant`, adopting a freshly taken parked
@@ -683,6 +689,7 @@ async fn embed_adopting(
     path: &std::path::Path,
     tenant: u64,
     capacity_held: bool,
+    around_cache: bool,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     let doing = daemon.embedded_work.begin(daemon).ok_or(Errno::EBUSY)?;
     let shared_arena = shared_arena_of(daemon, tenant)?;
@@ -711,9 +718,11 @@ async fn embed_adopting(
             Errno::EIO
         })?,
     };
-    embed_into(daemon, path, None, arena, embedded, hold).await
+    embed_into(daemon, path, None, arena, embedded, hold, around_cache).await
 }
 
+/// Opens the cell at `path` into `embedded`, read around the extent cache if `around_cache`
+/// (`Opening::reading_around_cache`, board 16958).
 async fn embed_into(
     daemon: &Arc<Daemon>,
     path: &std::path::Path,
@@ -721,9 +730,14 @@ async fn embed_into(
     arena: Arc<Arena>,
     embedded: Arc<EmbeddedCell>,
     hold: Hold,
+    around_cache: bool,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
     // Closed before its hold lets its path go, if it fails here.
-    let open_cell = Arc::new(cells::open_cell_at(daemon, path, new, Some(&arena)).await?);
+    let opening = match around_cache {
+        true => cells::open_cell_around_cache_at(daemon, path, new, Some(&arena)),
+        false => cells::open_cell_at(daemon, path, new, Some(&arena)),
+    };
+    let open_cell = Arc::new(opening.await?);
     embed_with_open_cell(daemon, embedded, hold, open_cell).await
 }
 

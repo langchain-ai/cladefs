@@ -288,6 +288,9 @@ impl RunningDaemon {
         if ephemeral {
             cfg.disk.ephemeral_journal = Some(host_dir.join("ephemeral"));
         }
+        if std::env::var_os("CLADEFS_BENCH_REQUESTS").is_some() {
+            cfg.telemetry.log_level = Some("info,bucket_cell::object_bucket=debug".to_owned());
+        }
         cfg.disks.push(DiskEntryConfig {
             id: None,
             path: disk_dir,
@@ -306,8 +309,19 @@ impl RunningDaemon {
             .env_remove("CLADEFS_KMS")
             .env_remove("CLADEFSD_BUCKET")
             .env_remove("CLADEFSD_TOKEN")
-            .stderr(Stdio::piped())
             .stdout(Stdio::null());
+        // Each request of object storage logged, if `CLADEFS_BENCH_REQUESTS` names a directory, to
+        // a file there named for its host's: what a boot's steps wait on, in order (board 16958).
+        match std::env::var_os("CLADEFS_BENCH_REQUESTS") {
+            Some(logs) => {
+                let host = host_dir.file_name().unwrap().to_str().unwrap();
+                let log = File::create(Path::new(&logs).join(format!("{host}.log"))).unwrap();
+                cmd.stderr(Stdio::from(log));
+            }
+            None => {
+                cmd.stderr(Stdio::piped());
+            }
+        }
         for (k, v) in s3_env {
             cmd.env(k, v);
         }
@@ -1004,10 +1018,22 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
         }
         let read_dur = read_t0.elapsed();
         let delta = bench.snapshot().delta_since(&s0);
-        let prefetches = counter(&daemon, "prefetches");
         // Destroyed a few seconds after it served, as a container is: its daemon killed first,
-        // nothing closed, then the mounts over it let go of.
+        // nothing closed, then the mounts over it let go of. Its counters read just before, its
+        // boot's measure among them, counted as it goes (board 16958).
         std::thread::sleep(Duration::from_secs(2));
+        let prefetches = counter(&daemon, "prefetches");
+        let counted = [
+            "predicted_read",
+            "read_unpredicted",
+            "prefetch_page_ins",
+            "fetched_bytes",
+            "read_bytes",
+        ]
+        .map(|name| format!("{name} {}", counter(&daemon, name)));
+        let downloaded = daemon.cladefsctl(&["counters"]);
+        let downloaded =
+            downloaded.lines().find(|l| l.starts_with("object_storage.downloaded_bytes"));
         drop(daemon);
         drop(mnt);
         drop(fd);
@@ -1019,6 +1045,7 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
             prefetches,
             delta.summary(),
         );
+        println!("|          | {} | {} |", counted.join(", "), downloaded.unwrap_or("-"));
         (read_dur, prefetches)
     };
 

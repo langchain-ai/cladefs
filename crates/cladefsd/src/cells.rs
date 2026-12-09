@@ -1528,18 +1528,38 @@ pub(super) fn open_cell_at<'a>(
     arena: Option<&Arc<Arena>>,
 ) -> futures::future::BoxFuture<'a, Result<OpenCell, Errno>> {
     let arena = arena.cloned();
-    Box::pin(opened_at(daemon, path, new, arena))
+    Box::pin(opened_at(daemon, path, new, arena, false))
 }
 
-/// [`open_cell_at`]'s opening, unboxed.
+/// [`open_cell_at`], for reads that go around the extent cache: an embedded cell's, whose device
+/// this process mounts a filesystem on (`crate::embedded`, a FUSE disk file's), its version's
+/// prediction fetched into the part cache alone (`Opening::reading_around_cache`, board 16958).
+/// Under madsim, which opens no embedded cell, unused.
+#[cfg_attr(madsim, allow(dead_code))]
+pub(super) fn open_cell_around_cache_at<'a>(
+    daemon: &'a Arc<Daemon>,
+    path: &'a Path,
+    new: Option<New>,
+    arena: Option<&Arc<Arena>>,
+) -> futures::future::BoxFuture<'a, Result<OpenCell, Errno>> {
+    let arena = arena.cloned();
+    Box::pin(opened_at(daemon, path, new, arena, true))
+}
+
+/// [`open_cell_at`]'s opening, unboxed: around the extent cache if `around_cache`.
 async fn opened_at(
     daemon: &Arc<Daemon>,
     path: &Path,
     new: Option<New>,
     arena: Option<Arc<Arena>>,
+    around_cache: bool,
 ) -> Result<OpenCell, Errno> {
     attached(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(arena);
+        let opening = match around_cache {
+            true => opening.reading_around_cache(),
+            false => opening,
+        };
         // A stat that fails is no answer: nothing made over what may be there (board 14795).
         let there = match new {
             Some(_) => host_fs::blocking_async(|| host_fs::exists(path))

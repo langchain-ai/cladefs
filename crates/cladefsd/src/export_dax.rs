@@ -568,7 +568,9 @@ impl InProcessDaxDisk {
     pub(crate) fn open(daemon: &Arc<Daemon>, cell: CellId, read_only: bool) -> Result<Self, Errno> {
         let host_ps = slabs::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
         // Real host in-process unkernel export runs on a blocking worker, outside the simulation.
-        let embedded = daemon.block_on(daemon.open_embedded_image(cell))?;
+        // Its guest's DAX faults read through the extent cache: its prediction read into memory
+        // ahead of them (board 16958, review 1007).
+        let embedded = daemon.block_on(daemon.open_embedded_image(cell, false))?;
         if embedded.id() != cell {
             log::error!("cladefsd: {cell}'s directory keeps cell {}: refused", embedded.id());
             return Err(Errno::EACCES);

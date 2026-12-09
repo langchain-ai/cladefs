@@ -4759,19 +4759,33 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     drop(one);
     control(daemon.embedded_work.done());
 
-    // A fresh host's fork: it predicts both units, reads them ahead, and its reads were predicted.
+    // A fresh host's fork: it predicts both units and has them ahead in the part cache, which its
+    // device's reads read, never in memory, which they read around (board 16958). Its reads
+    // were predicted, as the host's counters say while its boot goes on, a container's host gone
+    // before its window ends.
     cladefs_core::evidence::forget();
     let before = cladefs_core::stats::stats();
     let two = fork("second");
     control(two.open_cell().evidence().unwrap().prefetched());
-    assert_eq!(cladefs_core::stats::stats().since(&before).prefetch_page_ins, 2);
     assert_eq!(read_through(&two, UNIT + BLOCK as u64), block(UNIT + BLOCK as u64));
     assert_eq!(read_through(&two, 2 * BLOCK as u64), block(2 * BLOCK as u64));
+    let measured = |counted: &cladefs_core::stats::Stats| {
+        (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted)
+    };
+    let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
+    let counted = loop {
+        let counted = cladefs_core::stats::stats().since(&before);
+        if counted.predicted_read >= 2 || std::time::Instant::now() > deadline {
+            break counted;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(measured(&counted), (2, 0, 0));
+    assert_eq!(counted.prefetch_page_ins, 0, "nothing read into memory for a device");
+    assert!(two.open_cell().records_reads(), "counted before its boot's window ended");
     drop(two);
     control(daemon.embedded_work.done());
-    let counted = cladefs_core::stats::stats().since(&before);
-    let measured = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
-    assert_eq!(measured, (2, 0, 0));
+    assert_eq!(measured(&cladefs_core::stats::stats().since(&before)), (2, 0, 0));
 }
 
 /// Board 7420: a restore's fork, made and opened syncing nothing, is unmade on the disk, as a host

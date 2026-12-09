@@ -29,6 +29,12 @@ pub struct Opening {
     /// predicts its guest reads is fetched ahead, and what it reads measured and recorded
     /// (`crate::evidence`, TASK-702.3).
     pub guest: bool,
+    /// Whether what reads it goes around the extent cache: a device this process mounts a
+    /// filesystem on, whose kernel caches what it reads (`OpenCell::read_uncached`, board 8260), so
+    /// that what its version's evidence predicts is fetched into the host's part cache alone, which
+    /// those reads read, never read into memory none of them reads (`crate::evidence::Ahead`, board
+    /// 16958).
+    pub around_cache: bool,
     /// How its uploader keeps its cell in its bucket, taking its head.
     pub keeping: local_cell::upload::Options,
 }
@@ -56,7 +62,7 @@ impl Opening {
     /// As `host` opens open cells where no host's daemon serves them.
     pub fn here_on(host: Arc<crate::Host>) -> Result<Self, Error> {
         let keeping = host_cell::keeping_on(&host)?;
-        Ok(Self { host, arena: None, guest: true, keeping })
+        Ok(Self { host, arena: None, guest: true, around_cache: false, keeping })
     }
 
     /// As this process opens open cells where no host's daemon serves them, as [`crate::Storage`]
@@ -70,7 +76,7 @@ impl Opening {
 
     /// Opens on `host` with uploader options `keeping`: the default arena, a guest booting from it.
     pub fn keeping_on(host: Arc<crate::Host>, keeping: local_cell::upload::Options) -> Self {
-        Self { host, arena: None, guest: true, keeping }
+        Self { host, arena: None, guest: true, around_cache: false, keeping }
     }
 
     /// Opens with uploader options `keeping`: the default arena, a guest booting from it.
@@ -95,6 +101,13 @@ impl Opening {
     /// taken for its version's evidence ([`Opening::guest`], TASK-79.17).
     pub fn for_host(self) -> Self {
         self.guest(false)
+    }
+
+    /// Opens for reads that go around the extent cache, a device's this process mounts a
+    /// filesystem on ([`Opening::around_cache`]).
+    pub fn reading_around_cache(mut self) -> Self {
+        self.around_cache = true;
+        self
     }
 
     /// Sets how the open cell's uploader keeps its cell in its bucket ([`Opening::keeping`]).
@@ -560,7 +573,7 @@ impl OpenCell {
                 return Err(err);
             }
         };
-        let Opening { host, arena, guest, keeping: _ } = opening;
+        let Opening { host, arena, guest, around_cache, keeping: _ } = opening;
         let arenas = Arenas { host: host.clone(), own: arena, public: Arc::new(public) };
         let cell = local.description().cell;
         // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).
@@ -572,7 +585,11 @@ impl OpenCell {
         let evidence = (forked.filter(|_| guest)).map(|forked| {
             let (local, bucket, fetcher) = (local.clone(), bucket.clone(), fetcher.clone());
             let reading = crate::evidence::Reading { local, arenas: arenas.clone(), fetcher };
-            crate::evidence::Evidence::opened_on(&host, forked, cell, bucket, reading)
+            let how = match around_cache {
+                true => crate::evidence::Ahead::Fetched,
+                false => crate::evidence::Ahead::PagedIn,
+            };
+            crate::evidence::Evidence::opened_on(&host, forked, cell, bucket, reading, how)
         });
         let halt = if uploader.is_none() {
             Halt::new_ephemeral_on(&host, path, cell)

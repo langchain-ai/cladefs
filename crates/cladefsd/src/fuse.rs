@@ -946,7 +946,9 @@ fn open_volume(daemon: &Arc<Daemon>, cell: CellId, access: Access) -> Result<u64
 fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
     // Its image's size its own while it is open here (see the module docs).
     // cladefs: outside the simulation: FUSE, never built under madsim.
-    let embedded = daemon.block_on(daemon.open_embedded_image(cell))?;
+    // Read by its device, around the extent cache: its prediction fetched into the part cache
+    // alone (board 16958).
+    let embedded = daemon.block_on(daemon.open_embedded_image(cell, true))?;
     // The cell its directory keeps, not another misplaced there, its writer now (review 634
     // #3999).
     if embedded.id() != cell {
