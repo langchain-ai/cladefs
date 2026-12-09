@@ -4678,6 +4678,102 @@ fn forks_read_their_prediction_into_memory_from_the_part_cache() {
     drop((two, client));
 }
 
+/// Board 16943: an ephemeral fork of a version whose image this process mounts, as a FUSE disk
+/// file's, records what its device reads of the version as the version's evidence of its tenant's,
+/// not its own cell's, which no later fork is: written as its boot goes on, while its cell is still
+/// open, as a container destroyed seconds after it served leaves it. The next ephemeral fork of the
+/// version, on a host that kept nothing of it, predicts those reads and reads them ahead.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
+    use bucket_cell::evidence::UNIT;
+    use storage_device::Device as _;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let parts = root.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    daemon.configure_part_cache(&[parts], crate::storage::DEFAULT_PART_CACHE_BYTES).unwrap();
+    control(cladefs_core::ephemeral_host::open_on(&daemon.host, &root.join("ephemeral"))).unwrap();
+    let base = root.join("base");
+    let (client, served) = connect(&base, 1 << 24);
+    let base_cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: base_cell.id, sequence: 1 };
+    let data = pattern(5, 2 * UNIT as usize);
+    for (at, chunk) in data.chunks(64 << 10).enumerate() {
+        write(&client, extent, at as u64 * (64 << 10), chunk).unwrap();
+    }
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
+    control(crate::cells::sync(daemon, base)).unwrap();
+    // An ephemeral fork of the version, open in this process as a FUSE disk file's cell is.
+    let fork = |name: &str| {
+        let path = root.join(name);
+        let to = path.clone();
+        let forking = crate::cells::fork_ephemeral_of_version(daemon, base_cell, version, to, None);
+        control(forking).unwrap();
+        let arena = default_tenant().unwrap().memory_arena().clone();
+        control(crate::embedded::embed_at(daemon, &path, arena)).unwrap()
+    };
+    // Reads the block at `offset` of the version's extent through `embedded`'s device.
+    let read_through = |embedded: &std::sync::Arc<crate::embedded::EmbeddedCell>, offset: u64| {
+        let device = embedded.device().unwrap();
+        control(async {
+            let mut buffer = device.allocate_buffer(BLOCK).await;
+            device.read(extent, offset, buffer.as_mut()).await.unwrap();
+            buffer.as_slice().to_vec()
+        })
+    };
+    let block = |offset: u64| &data[offset as usize..][..BLOCK];
+    let units = |read: &bucket_cell::evidence::Read| {
+        let mut units: Vec<(ExtentId, u64)> =
+            read.recordings.concat().iter().map(|unit| (unit.extent, unit.mib)).collect();
+        units.sort();
+        units
+    };
+
+    let one = fork("first");
+    assert_eq!(read_through(&one, 0), block(0));
+    assert_eq!(read_through(&one, UNIT), block(UNIT));
+    let forked = one.open_cell().evidence().unwrap().forked().clone();
+    let of = bucket_cell::evidence::Of { origin: forked.origin, tenant: base_cell.tenant };
+    let bucket = crate::cells::daemon_bucket().unwrap();
+    let keys = forked.ring.of(of.cell().id);
+    // Written within its window, its cell still open: never by its closing.
+    let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
+    let recorded = loop {
+        let read = control(bucket_cell::evidence::read(&*bucket, of, &keys)).unwrap();
+        if !read.recordings.is_empty() || std::time::Instant::now() > deadline {
+            break read;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!((units(&recorded), recorded.refused), (vec![(extent, 0), (extent, 1)], 0));
+    assert!(one.open_cell().records_reads(), "written before its boot's window ended");
+    // Nothing of its own cell's, as a FUSE disk file's cell records of a persistent cell: no
+    // later opening is of it.
+    assert!(one.open_cell().open_disk_evidence().is_none());
+    drop(one);
+    control(daemon.embedded_work.done());
+
+    // A fresh host's fork: it predicts both units, reads them ahead, and its reads were predicted.
+    cladefs_core::evidence::forget();
+    let before = cladefs_core::stats::stats();
+    let two = fork("second");
+    control(two.open_cell().evidence().unwrap().prefetched());
+    assert_eq!(cladefs_core::stats::stats().since(&before).prefetch_page_ins, 2);
+    assert_eq!(read_through(&two, UNIT + BLOCK as u64), block(UNIT + BLOCK as u64));
+    assert_eq!(read_through(&two, 2 * BLOCK as u64), block(2 * BLOCK as u64));
+    drop(two);
+    control(daemon.embedded_work.done());
+    let counted = cladefs_core::stats::stats().since(&before);
+    let measured = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
+    assert_eq!(measured, (2, 0, 0));
+}
+
 /// Board 7420: a restore's fork, made and opened syncing nothing, is unmade on the disk, as a host
 /// crashing then would leave it for deleting, and whole here, as any cell, until its first flush
 /// makes it durable; or, its VM committing nothing, its close does.

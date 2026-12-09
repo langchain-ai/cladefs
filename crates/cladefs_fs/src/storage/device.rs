@@ -151,21 +151,30 @@ impl Device for OpenCellDevice {
         self.block_count
     }
 
-    /// Blocks within the extent never written, and past its end, read as zeros.
+    /// Blocks within the extent never written, and past its end, read as zeros. cladefs: a read of
+    /// its image's, its tree's or its data's, which its cell's boot takes, if within it: of a fork
+    /// of a version, what its version's read evidence records, as of a VM's guest (board 16943).
     async fn read(
         &self,
         extent: ExtentId,
         offset: u64,
         mut buffer: MutableBufferRef<'_>,
     ) -> Result<(), Error> {
+        let began = self.cell.records_reads().then(std::time::Instant::now);
         let bytes = buffer.as_mut_slice();
+        let len = bytes.len() as u64;
         let res = if self.cached {
             self.cell.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
         } else {
             self.cell.read_uncached(extent, offset, bytes).await
         };
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(began) = began {
+                    self.cell.guest_read(extent, offset, len, began);
+                }
+                Ok(())
+            }
             Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
             Err(errno) => Err(Error::new(errno).context(format!("reading {extent:?} at {offset}"))),
         }

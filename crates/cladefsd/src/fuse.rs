@@ -208,7 +208,9 @@ pub(crate) struct Disk {
     /// (board 16874).
     warm_task: Mutex<Option<tokio::task::AbortHandle>>,
     /// Persistent boot read-evidence recorder and prediction handle for cold mount + startup
-    /// prefetching across container wakes.
+    /// prefetching across container wakes: none of an ephemeral cell. A fork of a version, ephemeral
+    /// or not, also records and predicts its version's evidence through its image's device reads
+    /// (`cladefs_core::evidence::Evidence`, its open cell's, board 16943).
     evidence: Option<Arc<cladefs_core::evidence::DiskEvidence>>,
 }
 

@@ -354,7 +354,7 @@ _Avoid_: template, golden image
 A base whose pages every tenant's forks share, in the default arena.
 
 **Read evidence**:
-What forks of a version read of it as they opened, each tenant's apart: a **recording** is one fork's, every MiB of the version's extents its guest read in its first 10 s and when it first did, an object written once beside the version (TASK-702.2). The collector deletes it with the version, and past its tenant's newest 8.
+What forks of a version read of it as they opened, each tenant's apart: a **recording** is one fork's, every MiB of the version's extents its guest read in its first 15 s and when it first did, an object beside the version, written again as it grows, every second, so that a fork whose host is gone seconds after it opened leaves what it read (TASK-702.2, board 16943). A VM's guest's reads count, and a host-mounted image's device reads (a FUSE disk file's), ephemeral forks' alike: every fork predicts from the forks of its version before it. The collector deletes it with the version, and past its tenant's newest 8. A persistent disk cell records its own boot beside it, in its image's 64 KiB chunks, as its extents change under them.
 _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 
 **Prediction**:

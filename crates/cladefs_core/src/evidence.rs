@@ -14,16 +14,24 @@
 //! otherwise wait on a part at a time (board 6225). Its guest's boot is what the guest reads of the version in
 //! its first [`RECORDED_FOR`]: every `READ`, `MAP` and fault of the version's extents the daemon
 //! serves it ([`Evidence::read`]), as TASK-702.1 found a warm host's guest faults on none of what
-//! its `MAP`s install. At the window's end, or as the cell closes or drops, if that comes first,
-//! which a close waits for, the boot is measured against the prediction (`stats`), and, the first
-//! fork the host opens of the version in an interval, written as a recording: by a task of its own
-//! on the host's bucket runtime, never in the guest's way.
+//! its `MAP`s install; and, of an image this process mounts (a FUSE disk file's), every read of its
+//! device (`cladefs_fs::OpenCellDevice`), its tree's nodes among them (board 16943). So every fork
+//! of a version, ephemeral or not, a VM's or a container's, predicts from the boots of the forks of
+//! the version before it, never from its own cell's, which no later fork is. Of the first fork the
+//! host opens of the version in an interval, the boot is written as a recording as it grows, every
+//! [`WRITTEN_EVERY`]: a container's host may be gone seconds after it served. At the window's end,
+//! or as the cell closes or drops, if that comes first, which a close waits for, the boot is
+//! measured against the prediction (`stats`), and written once more: by a task of its own on the
+//! host's bucket runtime, never in the guest's way.
+//!
+//! A persistent disk cell's own boot, of its image's logical chunks, as its extents change under
+//! them, is [`DiskEvidence`]'s, which records and predicts it the same way.
 
 use crate::ExtentId;
 use crate::bucket::HostFetcher;
 use crate::open_cell::Arenas;
 use crate::stats::{self, Counter};
-use bucket_cell::evidence::{Of, Prediction, UNIT, Unit};
+use bucket_cell::evidence::{MOST_UNITS, Of, Prediction, Recording, UNIT, Unit};
 use bucket_cell::keys::Ring;
 use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::RoutedBucket;
@@ -36,16 +44,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long after a fork's cell opens what its guest reads is its boot: what a boot reads, as
-/// TASK-702.1 measured it.
-pub const RECORDED_FOR: Duration = Duration::from_secs(10);
+/// How long after a cell opens what is read of it is its boot: what a VM's boot reads, as
+/// TASK-702.1 measured it, and a host-mounted image's mount and its application's start, which
+/// read for longer on a cold host (board 16943: Chrome on XFS, 7.5–15.5 s over R2).
+pub const RECORDED_FOR: Duration = Duration::from_secs(15);
 
-/// How long after a FUSE/BlockDevice disk cell opens its logical reads are recorded as its boot
-/// profile (covering both filesystem mount and initial application startup).
-pub const DISK_RECORDED_FOR: Duration = Duration::from_secs(15);
+/// How often a boot written as a recording writes what it read so far, within its window: so that
+/// a host gone a few seconds after the cell opened, a container destroyed once it served, leaves
+/// what its boot read until then (board 16943).
+pub const WRITTEN_EVERY: Duration = Duration::from_secs(1);
 
-/// Maximum number of 64 KiB logical chunks recorded for a single disk cell boot.
-const DISK_MAX_UNITS: usize = 4096;
+/// The most units of a persistent disk cell's own boot ([`DiskEvidence`]): 256 MiB of 64 KiB
+/// logical chunks.
+const DISK_MOST_UNITS: usize = 4096;
 
 /// Maximum bytes of predicted disk-cell extents prefetched per cold open.
 const DISK_PREFETCH_MAX_BYTES: u64 = 64 << 20;
@@ -82,6 +93,45 @@ pub struct HostEvidence(Mutex<HashMap<Of, Kept>>);
 impl HostEvidence {
     pub fn new() -> Self {
         Self(Mutex::new(HashMap::new()))
+    }
+
+    /// `of`'s prediction as the host keeps it: read again by `predict` if it keeps none of the
+    /// interval, or one that failed or found no recordings, as a host that boots a version first
+    /// does, whose first boot's recording lands seconds later (board 5337); shared while it is
+    /// read, and once read of recordings. And, if `record`, whether a boot opened now is written as
+    /// a recording of it: if no boot here began one in the interval, which this one then begins.
+    /// What it keeps of other evidence an interval old it forgets.
+    fn kept(&self, of: Of, predict: impl FnOnce() -> Predicted, record: bool) -> (Predicted, bool) {
+        let now = Instant::now();
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < EVERY;
+        let mut host = self.0.lock().unwrap();
+        host.retain(|kept, Kept { recorded, predicted }| {
+            *kept == of
+                || recorded.as_ref().is_some_and(fresh)
+                || predicted.as_ref().is_some_and(|(at, _)| fresh(at))
+        });
+        let kept = host.entry(of).or_default();
+        let of_recordings = |read: &Option<Arc<Prediction>>| {
+            read.as_ref().is_some_and(|prediction| prediction.recordings > 0)
+        };
+        let reusable = |predicted: &Predicted| predicted.peek().is_none_or(of_recordings);
+        let predicted = match &kept.predicted {
+            Some((at, predicted)) if fresh(at) && reusable(predicted) => predicted.clone(),
+            _ => {
+                let predicted = predict();
+                kept.predicted = Some((now, predicted.clone()));
+                predicted
+            }
+        };
+        let recorded = record
+            && match kept.recorded {
+                Some(at) if fresh(&at) => false,
+                _ => {
+                    kept.recorded = Some(now);
+                    true
+                }
+            };
+        (predicted, recorded)
     }
 }
 
@@ -122,13 +172,20 @@ pub struct Reading {
     pub fetcher: Arc<HostFetcher>,
 }
 
-/// What a cell opened for a guest, a fork of a version, has of its version's evidence.
+/// What a cell opened for a guest, a fork of a version, has of its version's evidence: a VM's,
+/// whose daemon serves its guest's reads, and a host-mounted image's, whose device reads it
+/// (`cladefs_fs::OpenCellDevice`, a FUSE disk file's), alike (board 16943).
 pub struct Evidence {
     #[cfg(test)]
     predicted: Predicted,
+    #[cfg(test)]
+    recorded: bool,
+    /// The version its cell is a fork of, and its keys: for tests of its recordings.
+    #[cfg(any(test, feature = "testing"))]
+    forked: Forked,
     boot: Arc<Boot>,
-    /// What ends the boot, at the window's end or once told, by the sender's going.
-    ending: Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>,
+    /// What ends the boot, measures it and writes it.
+    ending: Ending,
     /// What fetches the prediction ahead of the guest, done, and what stops it as the cell goes.
     prefetching: (Shared<BoxFuture<'static, ()>>, futures::future::AbortHandle),
 }
@@ -145,62 +202,29 @@ impl Evidence {
         bucket: Arc<RoutedBucket>,
         reading: Reading,
     ) -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        let kept = forked.clone();
         let Forked { origin, ring } = forked;
         let of = Of { origin, tenant: own.tenant };
-        let now = Instant::now();
-        let fresh = |at: &Instant| now.saturating_duration_since(*at) < EVERY;
         let runtime = reading.fetcher.runtime().clone();
-        let mut host = host_ctx.evidence.0.lock().unwrap();
-        // What it read or recorded an interval ago or more it keeps no more, but for `of`.
-        host.retain(|kept, Kept { recorded, predicted }| {
-            *kept == of
-                || recorded.as_ref().is_some_and(fresh)
-                || predicted.as_ref().is_some_and(|(at, _)| fresh(at))
-        });
-        let kept = host.entry(of).or_default();
-        // Shared while it is read, and once read of recordings; read again if it failed, or found
-        // none, as a host that boots a version first does, whose first boot's recording lands
-        // seconds later (board 5337).
-        let of_recordings = |read: &Option<Arc<Prediction>>| {
-            read.as_ref().is_some_and(|prediction| prediction.recordings > 0)
-        };
-        let read = |predicted: &Predicted| predicted.peek().is_none_or(of_recordings);
-        let predicted = match &kept.predicted {
-            Some((at, predicted)) if fresh(at) && read(predicted) => predicted.clone(),
-            _ => {
-                let predicted = predict(&runtime, bucket.clone(), of, ring.clone());
-                kept.predicted = Some((now, predicted.clone()));
-                predicted
-            }
-        };
-        let recorded = match kept.recorded {
-            Some(at) if fresh(&at) => false,
-            _ => {
-                kept.recorded = Some(now);
-                true
-            }
-        };
-        drop(host);
+        let predict = || predict(&runtime, bucket.clone(), of, ring.clone());
+        let (predicted, recorded) = host_ctx.evidence.kept(of, predict, true);
         let (prefetch, stop_prefetching) =
             futures::future::abortable(prefetch(predicted.clone(), reading));
         let prefetched = runtime.spawn(prefetch).map(drop).boxed().shared();
-        let recorded = recorded.then_some(Recorded { bucket, ring });
-        let boot = Arc::new(Boot::new(of, own.id, recorded));
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let (ended, predicting) = (boot.clone(), predicted.clone());
-        let ending = runtime.spawn(async move {
-            // The window's end, or the cell's close or drop, which lets `stop` go.
-            drop(tokio::time::timeout(RECORDED_FOR, stopped).await);
-            ended.end(predicting.peek().cloned().flatten().as_deref()).await;
-        });
-        let prefetching = (prefetched, stop_prefetching);
-        let ending = Some((stop, ending));
+        let boot = Arc::new(Boot::new(of, own.id, MOST_UNITS));
+        let writing = recorded.then(|| Writing::new(bucket, ring, of));
+        let ending = Ending::spawn(&runtime, boot.clone(), predicted.clone(), writing);
         Self {
             #[cfg(test)]
             predicted,
+            #[cfg(test)]
+            recorded,
+            #[cfg(any(test, feature = "testing"))]
+            forked: kept,
             boot,
             ending,
-            prefetching,
+            prefetching: (prefetched, stop_prefetching),
         }
     }
 
@@ -213,7 +237,14 @@ impl Evidence {
     /// Whether its boot is written as a recording of its version's.
     #[cfg(test)]
     pub fn recorded(&self) -> bool {
-        self.boot.recorded.is_some()
+        self.recorded
+    }
+
+    /// The version its cell is a fork of, and its keys, an ephemeral cell's too, which has no
+    /// uploader to say them: for the daemon's tests of its recordings.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn forked(&self) -> &Forked {
+        &self.forked
     }
 
     /// Its prefetch, done: all it predicted read ahead, or stopped: for the daemon's tests.
@@ -236,13 +267,8 @@ impl Evidence {
 
     /// Ends its boot, if it is not over yet, and waits for it to be measured and written: as its
     /// cell closes. Dropped, it has it ended behind it, waiting for nothing.
-    pub async fn close(mut self) {
-        if let Some((stop, ending)) = self.ending.take() {
-            drop(stop);
-            if let Err(err) = ending.await {
-                log::warn!("cladefs: ending a boot: {err}");
-            }
-        }
+    pub async fn close(self) {
+        self.ending.close().await;
     }
 }
 
@@ -272,7 +298,9 @@ fn predict(
 /// is read, as `reading` says, in its order, [`PREFETCHED_AT_ONCE`] units at once: of the extents
 /// the fork's cell holds whose data is in the bucket, the parts fetched into the host's cache
 /// behind the guests' reads, then read from there into memory ([`ahead`]). Nothing without a
-/// host's cache, which would have it read into memory at the guest's priority.
+/// host's cache, which would have it read into memory at the guest's priority. Bounded by the
+/// prediction, which is what the tenant's newest boots read of the version in their windows, and
+/// by the host's fetch budget, under which it goes behind the reads waiting.
 async fn prefetch(predicted: Predicted, reading: Reading) {
     let Some(prediction) = predicted.await else { return };
     if !reading.fetcher.keeps_parts() {
@@ -292,7 +320,9 @@ async fn prefetch(predicted: Predicted, reading: Reading) {
 
 /// Reads `unit` ahead of the guest as `reading` says, if the fork's cell holds its extent sealed,
 /// its data in the bucket: its parts fetched into the host's cache, then read into memory from
-/// there, as a page-in of the guest's would. How many parts it fetched itself, and read in.
+/// there, as a page-in of the guest's would; which also leaves them unpacked in the host's part
+/// memory, which a host-mounted image's reads, bypassing the extent cache, read them from. How
+/// many parts it fetched itself, and read in.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn ahead(reading: &Reading, unit: Unit) -> [u64; 2] {
     let Reading { local, arenas, fetcher } = reading;
@@ -325,31 +355,108 @@ async fn ahead(reading: &Reading, unit: Unit) -> [u64; 2] {
     [fetched, paged_in]
 }
 
-/// What writes a boot as a recording of its version's.
-struct Recorded {
+/// Where a boot is written as a recording of its evidence's, and what of it was written.
+struct Writing {
     bucket: Arc<RoutedBucket>,
     ring: Arc<Ring>,
+    recording: Recording,
+    /// How many units it wrote last.
+    written: usize,
 }
 
-/// What a fork's guest read of its version in its first [`RECORDED_FOR`]: measured against the
-/// prediction once, and written, if it is recorded.
+impl Writing {
+    fn new(bucket: Arc<RoutedBucket>, ring: Arc<Ring>, of: Of) -> Self {
+        let recording = Recording::new(&*bucket, of);
+        Self { bucket, ring, recording, written: 0 }
+    }
+
+    /// Writes `units`, all its boot read so far, unless it wrote as many already (the first read
+    /// of a unit it wrote may only move earlier): under the evidence's cell's newest DEK the cell
+    /// holds. Whether it writes again: not once a write failed, as a recording is never retried.
+    async fn write(&mut self, of: Of, units: &[Unit]) -> bool {
+        if units.len() <= self.written {
+            return true;
+        }
+        let cell = of.cell();
+        let Some(encrypting) = self.ring.encrypting_as(cell.id) else {
+            log::warn!("cladefs: writing the read evidence of {cell}: its cell holds no key of it");
+            return false;
+        };
+        match self.recording.write(&*self.bucket, units, encrypting).await {
+            Ok(()) => {
+                let key = self.recording.key();
+                log::debug!("cladefs: read evidence written at {key}: {} units", units.len());
+                self.written = units.len();
+                true
+            }
+            Err(err) => {
+                log::warn!("cladefs: writing the read evidence of {cell}: {err}");
+                false
+            }
+        }
+    }
+}
+
+/// What ends a boot at its window's end, or once told to, measures it and writes it, if it is
+/// written: as it grows, every [`WRITTEN_EVERY`], and once more as it ends. By a task of its own on
+/// the host's bucket runtime, never in the reader's way.
+struct Ending {
+    /// What tells it to end the boot now, by going.
+    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Ending {
+    /// Ends `boot` on `runtime`: measured against `predicted`, the prediction it has then, if
+    /// any; and written as `writing` says, if given.
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        boot: Arc<Boot>,
+        predicted: Predicted,
+        writing: Option<Writing>,
+    ) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(boot.run(stopped, predicted, writing));
+        Self { stop: Mutex::new(Some(stop)), task: Mutex::new(Some(task)) }
+    }
+
+    /// Has its boot ended now, if it is not over, waiting for nothing.
+    fn finish(&self) {
+        drop(self.stop.lock().unwrap().take());
+    }
+
+    /// Ends its boot, if it is not over, and waits for it to be measured and written.
+    async fn close(&self) {
+        self.finish();
+        let task = self.task.lock().unwrap().take();
+        if let Some(task) = task
+            && let Err(err) = task.await
+        {
+            log::warn!("cladefs: ending a boot: {err}");
+        }
+    }
+}
+
+/// What was read of a cell in its first [`RECORDED_FOR`], of what its evidence is of, in units:
+/// of a fork, its version's extents' MiBs ([`Boot::read`]); of a persistent disk cell, its image's
+/// 64 KiB chunks ([`Boot::read_logical`]), as its own extents change under them.
 struct Boot {
     of: Of,
     /// The fork's own cell, whose extents are none of its version's.
     own: u64,
+    /// The most units it takes.
+    most: usize,
     opened: Instant,
     /// Each unit read, and when first, in milliseconds after the opening.
     units: Mutex<HashMap<(ExtentId, u64), u32>>,
-    /// Where it is written, if it is.
-    recorded: Option<Recorded>,
     /// Whether it is over, and takes no more reads.
     ended: AtomicBool,
 }
 
 impl Boot {
-    fn new(of: Of, own: u64, recorded: Option<Recorded>) -> Self {
+    fn new(of: Of, own: u64, most: usize) -> Self {
         let (opened, units, ended) = (Instant::now(), Mutex::default(), AtomicBool::new(false));
-        Self { of, own, opened, units, recorded, ended }
+        Self { of, own, most, opened, units, ended }
     }
 
     /// Whether it takes what was read at `at`: within its window, and not over.
@@ -359,49 +466,86 @@ impl Boot {
     }
 
     /// Takes a read of `len` bytes at `offset` in `extent`, begun at `began`: each unit of the
-    /// version's it covers, first read then, if not before, within the window, and
-    /// [`bucket_cell::evidence::MOST_UNITS`].
+    /// version's it covers, first read then, if not before, within the window.
     fn read(&self, extent: ExtentId, offset: u64, len: u64, began: Instant) {
-        if extent.cell == self.own || len == 0 || !self.within(began) {
+        if extent.cell == self.own || len == 0 {
+            return;
+        }
+        let mibs = offset / UNIT..=offset.saturating_add(len - 1) / UNIT;
+        self.take(mibs.map(|mib| (extent, mib)), began);
+    }
+
+    /// Takes a read of `len` bytes at `offset` of a disk cell's image, begun at `began`: each
+    /// 64 KiB chunk it covers ([`bucket_cell::evidence::DISK_CHUNK`]), as the unit of extent
+    /// `(0, chunk)`, MiB 0, which no cell's extent is.
+    fn read_logical(&self, offset: u64, len: u64, began: Instant) {
+        if len == 0 {
+            return;
+        }
+        let chunk = bucket_cell::evidence::DISK_CHUNK;
+        let chunks = offset / chunk..=offset.saturating_add(len - 1) / chunk;
+        self.take(chunks.map(|sequence| (ExtentId { cell: 0, sequence }, 0)), began);
+    }
+
+    /// Takes `units`, read at `began`: each first read then, if not before, within the window and
+    /// its most units.
+    fn take(&self, units: impl Iterator<Item = (ExtentId, u64)>, began: Instant) {
+        if !self.within(began) {
             return;
         }
         let at = began.saturating_duration_since(self.opened).as_millis();
         let at = u32::try_from(at).unwrap_or(u32::MAX);
-        let mut units = self.units.lock().unwrap();
-        for mib in offset / UNIT..=(offset + len - 1) / UNIT {
-            let room = units.len() < bucket_cell::evidence::MOST_UNITS;
-            match units.get_mut(&(extent, mib)) {
+        let mut taken = self.units.lock().unwrap();
+        for unit in units {
+            let room = taken.len() < self.most;
+            match taken.get_mut(&unit) {
                 Some(first) => *first = (*first).min(at),
-                None if room => drop(units.insert((extent, mib), at)),
+                None if room => drop(taken.insert(unit, at)),
                 None => {}
             }
         }
     }
 
-    /// Ends it, by its ending task alone, letting go of its units: measured against `predicted`,
-    /// the prediction its fork had then, if any; and written, if it is recorded and holds any
-    /// unit, under the version's cell's newest DEK its fork holds.
-    async fn end(&self, predicted: Option<&Prediction>) {
-        self.ended.store(true, Ordering::Relaxed);
-        let mut units: Vec<Unit> = (std::mem::take(&mut *self.units.lock().unwrap()).into_iter())
-            .map(|((extent, mib), first)| Unit { extent, mib, first })
-            .collect();
-        measure(predicted, &units);
-        let Some(Recorded { bucket, ring }) = &self.recorded else { return };
-        if units.is_empty() {
-            return;
-        }
+    /// The units it took, in the order they were first read.
+    fn units(&self) -> Vec<Unit> {
+        let taken = self.units.lock().unwrap();
+        let mut units: Vec<Unit> =
+            taken.iter().map(|(&(extent, mib), &first)| Unit { extent, mib, first }).collect();
+        drop(taken);
         units.sort_by_key(|unit| (unit.first, unit.extent, unit.mib));
-        let cell = self.of.cell();
-        let Some(encrypting) = ring.encrypting_as(cell.id) else {
-            log::warn!("cladefs: writing the read evidence of {cell}: its fork holds no key of it");
-            return;
-        };
-        match bucket_cell::evidence::write(&**bucket, self.of, &units, encrypting).await {
-            Ok(key) => {
-                log::debug!("cladefs: read evidence written at {key}: {} units", units.len())
+        units
+    }
+
+    /// Ends it at the window's end, or once `stopped` goes, by its ending task alone: written as
+    /// `writing` says, if given, every [`WRITTEN_EVERY`] it took more; then measured against
+    /// `predicted`, the prediction its cell has then, if any, and written once more.
+    async fn run(
+        self: Arc<Self>,
+        mut stopped: tokio::sync::oneshot::Receiver<()>,
+        predicted: Predicted,
+        mut writing: Option<Writing>,
+    ) {
+        let ends = tokio::time::Instant::now() + RECORDED_FOR;
+        loop {
+            let now = tokio::time::Instant::now();
+            let next = (now + WRITTEN_EVERY).min(ends);
+            // Told to end, by its sender's going. A timeout, not `timeout_at`, which madsim lacks.
+            let waited = tokio::time::timeout(next.saturating_duration_since(now), &mut stopped);
+            if waited.await.is_ok() || next >= ends {
+                break;
             }
-            Err(err) => log::warn!("cladefs: writing the read evidence of {cell}: {err}"),
+            if let Some(written) = writing.as_mut()
+                && !written.write(self.of, &self.units()).await
+            {
+                writing = None;
+            }
+        }
+        self.ended.store(true, Ordering::Relaxed);
+        let units = self.units();
+        self.units.lock().unwrap().clear();
+        measure(predicted.peek().cloned().flatten().as_deref(), &units);
+        if let Some(mut writing) = writing {
+            writing.write(self.of, &units).await;
         }
     }
 }
@@ -437,43 +581,24 @@ pub fn start_cell_prediction(
     runtime: &tokio::runtime::Handle,
 ) -> Predicted {
     let of = Of::for_cell(cell);
-    let now = Instant::now();
-    let fresh = |at: &Instant| now.saturating_duration_since(*at) < EVERY;
-    let of_recordings = |read: &Option<Arc<Prediction>>| {
-        read.as_ref().is_some_and(|prediction| prediction.recordings > 0)
-    };
-    let reusable = |predicted: &Predicted| predicted.peek().is_none_or(of_recordings);
-    let mut host = host_ctx.evidence.0.lock().unwrap();
-    host.retain(|kept, Kept { recorded, predicted }| {
-        *kept == of
-            || recorded.as_ref().is_some_and(fresh)
-            || predicted.as_ref().is_some_and(|(at, _)| fresh(at))
-    });
-    let kept = host.entry(of).or_default();
-    match &kept.predicted {
-        Some((at, predicted)) if fresh(at) && reusable(predicted) => predicted.clone(),
-        _ => {
-            let predicted = predict(runtime, bucket, of, ring);
-            kept.predicted = Some((now, predicted.clone()));
-            predicted
-        }
-    }
+    host_ctx.evidence.kept(of, || predict(runtime, bucket, of, ring), false).0
 }
 
 /// Boot read-evidence recorder and prediction handle for a persistent `Kind::Disk` cell (whose
 /// backing `ExtentId`s rotate on copy-on-write overwrites while logical `BlockDevice` offsets stay
-/// stable across cold wakes).
+/// stable across cold wakes). A fork of a version reads and records its version's evidence besides
+/// ([`Evidence`]), which every later fork of the version predicts from.
 pub struct DiskEvidence {
     predicted: Predicted,
-    boot: Arc<DiskBoot>,
-    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    ending: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    boot: Arc<Boot>,
+    ending: Ending,
 }
 
 impl DiskEvidence {
     /// Starts or reuses the cell's boot prediction and, if `may_write` and no recording ran on
-    /// this host within [`EVERY`], records logical reads over the first [`DISK_RECORDED_FOR`] (or
-    /// until [`Self::finish`] / drop) and writes one encrypted recording under `Of::for_cell(cell)`.
+    /// this host within [`EVERY`], records logical reads over the first [`RECORDED_FOR`] (or
+    /// until [`Self::finish`] / drop) and writes them as one encrypted recording under
+    /// `Of::for_cell(cell)`, as it grows.
     pub fn opened_on(
         host_ctx: &Arc<crate::Host>,
         cell: CellId,
@@ -483,33 +608,12 @@ impl DiskEvidence {
         may_write: bool,
     ) -> Self {
         let of = Of::for_cell(cell);
-        let predicted =
-            start_cell_prediction(host_ctx, cell, bucket.clone(), ring.clone(), runtime);
-        let now = Instant::now();
-        let fresh = |at: &Instant| now.saturating_duration_since(*at) < EVERY;
-        let should_record = if may_write {
-            let mut host = host_ctx.evidence.0.lock().unwrap();
-            let kept = host.entry(of).or_default();
-            match kept.recorded {
-                Some(at) if fresh(&at) => false,
-                _ => {
-                    kept.recorded = Some(now);
-                    true
-                }
-            }
-        } else {
-            false
-        };
-        let recorded = should_record.then_some(Recorded { bucket, ring });
-        let boot = Arc::new(DiskBoot::new(of, recorded));
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let ended = boot.clone();
-        let predicting = predicted.clone();
-        let ending = runtime.spawn(async move {
-            drop(tokio::time::timeout(DISK_RECORDED_FOR, stopped).await);
-            ended.end(predicting.peek().cloned().flatten().as_deref()).await;
-        });
-        Self { predicted, boot, stop: Mutex::new(Some(stop)), ending: Mutex::new(Some(ending)) }
+        let predict = || predict(runtime, bucket.clone(), of, ring.clone());
+        let (predicted, recorded) = host_ctx.evidence.kept(of, predict, may_write);
+        let boot = Arc::new(Boot::new(of, cell.id, DISK_MOST_UNITS));
+        let writing = recorded.then(|| Writing::new(bucket, ring, of));
+        let ending = Ending::spawn(runtime, boot.clone(), predicted.clone(), writing);
+        Self { predicted, boot, ending }
     }
 
     /// Future resolving to the cell's boot prediction (logical 64 KiB chunk units in boot order).
@@ -520,104 +624,18 @@ impl DiskEvidence {
     /// Records a logical disk read of `len` bytes at `offset` if still inside the boot window.
     /// Zero-allocation single atomic check once the boot window ends.
     pub fn record_read(&self, offset: u64, len: u64) {
-        self.boot.read(offset, len, Instant::now());
+        self.boot.read_logical(offset, len, Instant::now());
     }
 
     /// Signals the recording window to end early (non-blocking) so the background task persists
     /// any captured boot reads before the daemon shuts down.
     pub fn finish(&self) {
-        self.boot.ended.store(true, Ordering::Relaxed);
-        if let Some(stop) = self.stop.lock().unwrap().take() {
-            // Best-effort wake: the recording task may already have finished its window.
-            let _ = stop.send(());
-        }
+        self.ending.finish();
     }
 
     /// Ends the recording window and awaits persistence of the recording.
     pub async fn close(&self) {
-        self.finish();
-        let handle = self.ending.lock().unwrap().take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
-        }
-    }
-}
-
-impl Drop for DiskEvidence {
-    fn drop(&mut self) {
-        self.finish();
-    }
-}
-
-struct DiskBoot {
-    of: Of,
-    opened: Instant,
-    chunks: Mutex<HashMap<u64, u32>>,
-    recorded: Option<Recorded>,
-    ended: AtomicBool,
-}
-
-impl DiskBoot {
-    fn new(of: Of, recorded: Option<Recorded>) -> Self {
-        Self {
-            of,
-            opened: Instant::now(),
-            chunks: Mutex::default(),
-            recorded,
-            ended: AtomicBool::new(false),
-        }
-    }
-
-    fn read(&self, offset: u64, len: u64, began: Instant) {
-        if len == 0 || self.ended.load(Ordering::Relaxed) {
-            return;
-        }
-        let elapsed = began.saturating_duration_since(self.opened);
-        if elapsed > DISK_RECORDED_FOR {
-            self.ended.store(true, Ordering::Relaxed);
-            return;
-        }
-        let at = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
-        let chunk = bucket_cell::evidence::DISK_CHUNK;
-        let first_chunk = offset / chunk;
-        let last_chunk = offset.saturating_add(len - 1) / chunk;
-        let mut chunks = self.chunks.lock().unwrap();
-        for idx in first_chunk..=last_chunk {
-            let room = chunks.len() < DISK_MAX_UNITS;
-            match chunks.get_mut(&idx) {
-                Some(first) => *first = (*first).min(at),
-                None if room => drop(chunks.insert(idx, at)),
-                None => break,
-            }
-        }
-    }
-
-    async fn end(&self, predicted: Option<&Prediction>) {
-        self.ended.store(true, Ordering::Relaxed);
-        let mut units: Vec<Unit> = (std::mem::take(&mut *self.chunks.lock().unwrap()).into_iter())
-            .map(|(chunk_idx, first)| Unit {
-                extent: ExtentId { cell: 0, sequence: chunk_idx },
-                mib: 0,
-                first,
-            })
-            .collect();
-        measure(predicted, &units);
-        let Some(Recorded { bucket, ring }) = &self.recorded else { return };
-        if units.is_empty() {
-            return;
-        }
-        units.sort_by_key(|unit| (unit.first, unit.extent, unit.mib));
-        let cell = self.of.cell();
-        let Some(encrypting) = ring.encrypting_as(cell.id) else {
-            log::warn!("cladefs: writing the disk boot read evidence of {cell}: cell holds no key");
-            return;
-        };
-        match bucket_cell::evidence::write(&**bucket, self.of, &units, encrypting).await {
-            Ok(key) => {
-                log::debug!("cladefs: disk boot evidence written at {key}: {} chunks", units.len())
-            }
-            Err(err) => log::warn!("cladefs: writing disk boot evidence of {cell}: {err}"),
-        }
+        self.ending.close().await;
     }
 }
 
@@ -734,7 +752,7 @@ mod tests {
     #[test]
     fn boots_take_the_versions_units_first_read() {
         let of = Of { origin: Origin { parent: test_cell(3), at: 7, epoch: 1 }, tenant: 1 };
-        let boot = Boot::new(of, 9, None);
+        let boot = Boot::new(of, 9, MOST_UNITS);
         let opened = boot.opened;
         let extent = ExtentId { cell: 3, sequence: 1 };
         boot.read(extent, UNIT - 4096, 8192, opened + Duration::from_millis(5));

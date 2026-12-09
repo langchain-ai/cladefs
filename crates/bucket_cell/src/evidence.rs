@@ -26,8 +26,9 @@
 //! ([`FORMAT`]), refused if it is another.
 //!
 //! Evidence is advice: losing it costs a fork's opening speed alone, and a reader skips what it
-//! cannot read. So a recording is written once, with no retries, and the collector deletes
-//! evidence without fencing anyone ([`doomed`]).
+//! cannot read. So a recording is never retried, and the collector deletes evidence without
+//! fencing anyone ([`doomed`]). A recording may be written again as it grows ([`Recording`]),
+//! each write the whole of it, on condition that what is there is its last.
 
 #[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::Error;
@@ -190,16 +191,72 @@ pub async fn write(
     units: &[Unit],
     encrypting: impl layout::KeyArg,
 ) -> Result<String, Error> {
-    let key = layout::evidence(of.origin.parent, of.origin.at, of.tenant, bucket.random_u64());
-    let format = layout::format_for_storage(bucket.storage_for_once(of.origin.parent).await?);
-    let bytes = encode_as(&key, &units[..units.len().min(MOST_UNITS)], encrypting.as_key(), format);
-    bucket.put(&key, bytes.into(), PutMode::Create).await.map_err(|err| match err {
-        bucket::Error::Refused(refusal) => {
-            Error::from(bucket::Refused { key: key.clone(), refusal })
-        }
-        other => Error::Read(format!("{key}: {other}")),
-    })?;
-    Ok(key)
+    let mut recording = Recording::new(bucket, of);
+    recording.write(bucket, units, encrypting).await?;
+    Ok(recording.key)
+}
+
+/// A recording being written: of `of`, at a key drawn once, created by its first write and
+/// replaced by each next, as long as what is there is what it wrote last (board 16943). A boot's
+/// recording is written so as it grows, so that a fork whose host goes a few seconds after it
+/// opened, as a container's does, leaves what its guest read until then. Every write is the whole
+/// recording, so a reader reads one write or the next, never part of one.
+#[cfg(any(feature = "full", feature = "wasm-client"))]
+pub struct Recording {
+    of: Of,
+    key: String,
+    /// The bucket layout version it is written in, read from the version's cell's bucket at its
+    /// first write.
+    format: Option<u32>,
+    /// What it wrote last, if anything: what its next write replaces.
+    written: Option<bucket::Version>,
+}
+
+#[cfg(any(feature = "full", feature = "wasm-client"))]
+impl Recording {
+    /// A new recording of `of` in `bucket`, at a key of its own, written nothing yet.
+    pub fn new(bucket: &impl Bucket, of: Of) -> Self {
+        let key = layout::evidence(of.origin.parent, of.origin.at, of.tenant, bucket.random_u64());
+        Self { of, key, format: None, written: None }
+    }
+
+    /// Its key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Writes `units` as it, encrypted as `encrypting` says: created by a conditional create the
+    /// first time, then replacing what it wrote last, on condition that it is still there, which
+    /// refuses a write after the collector deleted it. Retries nothing.
+    pub async fn write(
+        &mut self,
+        bucket: &impl Bucket,
+        units: &[Unit],
+        encrypting: impl layout::KeyArg,
+    ) -> Result<(), Error> {
+        let format = match self.format {
+            Some(format) => format,
+            None => {
+                let storage = bucket.storage_for_once(self.of.origin.parent).await?;
+                *self.format.insert(layout::format_for_storage(storage))
+            }
+        };
+        let units = &units[..units.len().min(MOST_UNITS)];
+        let bytes = encode_as(&self.key, units, encrypting.as_key(), format);
+        let mode = match &self.written {
+            None => PutMode::Create,
+            Some(version) => PutMode::Update(version.clone()),
+        };
+        let key = &self.key;
+        let written = bucket.put(key, bytes.into(), mode).await.map_err(|err| match err {
+            bucket::Error::Refused(refusal) => {
+                Error::from(bucket::Refused { key: key.clone(), refusal })
+            }
+            other => Error::Read(format!("{key}: {other}")),
+        })?;
+        self.written = Some(written);
+        Ok(())
+    }
 }
 
 /// What a read of a version's evidence found.
@@ -362,6 +419,25 @@ mod tests {
             decode(&key, &newer, &ring.of(cell.id)),
             Err(Error::EvidenceFormat(layout::FORMAT.current + 1))
         );
+    }
+
+    /// Board 16943: a recording written again as it grows is one recording, as its last write has
+    /// it; once the collector deleted it, it is written no more.
+    #[test]
+    fn recordings_grow_in_place_until_deleted() {
+        let bucket = Direct(SimBucket::new());
+        let cell = VERSION.cell();
+        let ring = testing::ring([cell]);
+        let mut recording = Recording::new(&bucket, VERSION);
+        let (first, all) = (&units(1)[..1], units(1));
+        block_on(recording.write(&bucket, first, testing::encrypting(cell))).unwrap();
+        block_on(recording.write(&bucket, &all, testing::encrypting(cell))).unwrap();
+        let read = block_on(read(&bucket, VERSION, &ring.of(cell.id)));
+        assert_eq!(read, Some(Read { recordings: vec![all], refused: 0 }));
+        block_on(bucket.delete(recording.key())).unwrap();
+        assert!(block_on(recording.write(&bucket, &units(2), testing::encrypting(cell))).is_err());
+        let read = block_on(super::read(&bucket, VERSION, &ring.of(cell.id)));
+        assert_eq!(read, Some(Read::default()));
     }
 
     /// A tenant reads its own evidence of a version alone, the newest [`KEPT`] of it, newest first.

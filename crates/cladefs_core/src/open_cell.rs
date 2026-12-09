@@ -1239,15 +1239,14 @@ impl OpenCell {
 
     /// cladefs: whether what its guest reads now is its boot's, which its version's read evidence
     /// measures, and may record ([`OpenCell::guest_read`], TASK-702.2, TASK-702.3).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn records_reads(&self) -> bool {
         self.evidence.as_ref().is_some_and(crate::evidence::Evidence::records)
     }
 
     /// cladefs: says its guest read `len` bytes at `offset` in `extent`, begun at `began`, by a
-    /// `READ`, a `MAP` or a fault, which its boot takes, if it is within it
+    /// `READ`, a `MAP` or a fault, or through a device of its image this process mounts
+    /// (`cladefs_fs::OpenCellDevice`, board 16943), which its boot takes, if it is within it
     /// ([`OpenCell::records_reads`], TASK-702.2).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn guest_read(&self, extent: ExtentId, offset: u64, len: u64, began: std::time::Instant) {
         if let Some(evidence) = &self.evidence {
             evidence.read(extent, offset, len, began);
@@ -1412,9 +1411,12 @@ impl OpenCell {
     }
 
     /// Opens a persistent boot read-evidence handle for this disk cell (recording logical reads
-    /// during the boot window and exposing the prediction future for parallel prefetch).
+    /// during the boot window and exposing the prediction future for parallel prefetch). None of
+    /// an ephemeral cell, which no later opening of a cell in the bucket reads as its own: a fork
+    /// of a version, ephemeral or not, records and predicts its version's evidence as it reads
+    /// (`crate::evidence::Evidence`, board 16943).
     pub fn open_disk_evidence(&self) -> Option<crate::evidence::DiskEvidence> {
-        if self.local.keys().is_revoked() || self.is_public() {
+        if self.local.keys().is_revoked() || self.is_public() || self.is_ephemeral() {
             return None;
         }
         Some(crate::evidence::DiskEvidence::opened_on(

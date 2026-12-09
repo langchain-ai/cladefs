@@ -58,6 +58,88 @@ fn master_key_hex() -> String {
     (0..32u8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// A bucket served by a local S3 server behind a latency proxy, formatted as production's are
+/// (`cladefsctl format-bucket`, which writes `identity` and `buckets`), and the environment its
+/// daemons and `cladefsctl` reach it with.
+struct Bench {
+    runtime: tokio::runtime::Runtime,
+    server: S3Server,
+    proxy: FaultProxy,
+    bucket_url: String,
+    master_key: String,
+    s3_env: Vec<(String, String)>,
+}
+
+impl Bench {
+    /// Prefix of the bucket's objects in the S3 server's bucket.
+    const PREFIX: &str = "bench/";
+
+    /// A new bucket at 0 ms RTT, its `formats` gates seeded at `storage` first if given (an older
+    /// storage ratchet's, as `browsish`'s buckets formatted at `e3415b68` are).
+    fn start(storage: Option<u32>) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let server = runtime.block_on(async { S3Server::start(None) });
+        let proxy = FaultProxy::start(server.address()).unwrap();
+        let bucket_url = format!("s3://{BUCKET}/bench");
+        let master_key = master_key_hex();
+        let mut s3_env: Vec<(String, String)> =
+            server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
+        s3_env.retain(|(k, _)| k != "AWS_ENDPOINT");
+        s3_env.push(("AWS_ENDPOINT".to_owned(), proxy.endpoint()));
+        if let Some(storage) = storage {
+            runtime.block_on(async {
+                let bucket = server.bucket(Self::PREFIX);
+                let gates =
+                    formats::Gates { storage, removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS };
+                bucket
+                    .put(bucket_cell::layout::FORMATS, gates.encode().into(), PutMode::Create)
+                    .await
+                    .unwrap();
+            });
+        }
+        let mut fmt = Command::new(resolve_bin(env!("CARGO_BIN_EXE_cladefsctl")));
+        for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
+            fmt.env_remove(name);
+        }
+        fmt.args(["format-bucket", &bucket_url])
+            .env("CLADEFS_MASTER_KEY", &master_key)
+            .env_remove("CLADEFS_KMS");
+        for (k, v) in &s3_env {
+            fmt.env(k, v);
+        }
+        let out = fmt.output().expect("running cladefsctl format-bucket");
+        assert!(
+            out.status.success(),
+            "format-bucket failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Self { runtime, server, proxy, bucket_url, master_key, s3_env }
+    }
+
+    /// A daemon of its bucket's on `host_dir`, at placement `token`, run as `options` say.
+    fn daemon(&self, host_dir: &Path, token: u64, options: Options) -> (RunningDaemon, Duration) {
+        let Self { bucket_url, s3_env, master_key, .. } = self;
+        RunningDaemon::start_with(host_dir, bucket_url, s3_env, master_key, token, options)
+    }
+
+    fn snapshot(&self) -> S3Snapshot {
+        S3Snapshot::capture(&self.server, &self.proxy)
+    }
+
+    /// The keys of its bucket's objects that are read evidence.
+    fn evidence(&self) -> Vec<String> {
+        let bucket = self.server.bucket(Self::PREFIX);
+        let listed = self.runtime.block_on(async { bucket.list("").await.unwrap() });
+        let evidence = listed.into_iter().filter(|meta| {
+            matches!(
+                bucket_cell::layout::kind(&meta.key),
+                bucket_cell::layout::Kind::Evidence { .. }
+            )
+        });
+        evidence.map(|meta| meta.key).collect()
+    }
+}
+
 /// Counts of S3 requests by HTTP operation kind plus total proxy-observed requests.
 #[derive(Clone, Debug, Default)]
 struct S3Snapshot {
@@ -140,6 +222,22 @@ impl Drop for MountGuard {
     }
 }
 
+/// How a benchmark's daemon runs.
+#[derive(Clone, Copy)]
+struct Options {
+    fsync: FuseSync,
+    /// `bucket.defer_warm`.
+    defer_warm: bool,
+    /// Whether it keeps ephemeral cells (`disk.ephemeral_journal`), as a host forking them does.
+    ephemeral: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { fsync: FuseSync::Uploaded, defer_warm: false, ephemeral: false }
+    }
+}
+
 /// Running `cladefsd` child process with graceful SIGTERM shutdown and kill-on-drop fallback.
 struct RunningDaemon {
     child: Option<Child>,
@@ -156,7 +254,8 @@ impl RunningDaemon {
         token: u64,
         fsync: FuseSync,
     ) -> (Self, Duration) {
-        Self::start_with(host_dir, bucket_url, s3_env, master_key, token, fsync, false)
+        let options = Options { fsync, ..Options::default() };
+        Self::start_with(host_dir, bucket_url, s3_env, master_key, token, options)
     }
 
     fn start_with(
@@ -165,8 +264,7 @@ impl RunningDaemon {
         s3_env: &[(String, String)],
         master_key: &str,
         token: u64,
-        fsync: FuseSync,
-        defer_warm: bool,
+        Options { fsync, defer_warm, ephemeral }: Options,
     ) -> (Self, Duration) {
         let disk_dir = host_dir.join("disk0");
         let fuse_mount = host_dir.join("fuse");
@@ -187,6 +285,9 @@ impl RunningDaemon {
         cfg.kms.allow_local = Some(true);
         cfg.fuse.mountpoint = Some(fuse_mount.clone());
         cfg.fuse.fsync = fsync;
+        if ephemeral {
+            cfg.disk.ephemeral_journal = Some(host_dir.join("ephemeral"));
+        }
         cfg.disks.push(DiskEntryConfig {
             id: None,
             path: disk_dir,
@@ -422,53 +523,9 @@ struct Scenario {
 
 fn run_scenario(scenario: Scenario) -> (AttachReport, AttachReport, SegmentStats) {
     check_prerequisites();
-
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let server = runtime.block_on(async { S3Server::start(None) });
-    let proxy = FaultProxy::start(server.address()).unwrap();
-    let prefix = "bench/";
-    let bucket_url = format!("s3://{BUCKET}/bench");
-    let master_key = master_key_hex();
-
-    let mut s3_env: Vec<(String, String)> =
-        server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
-    s3_env.retain(|(k, _)| k != "AWS_ENDPOINT");
-    s3_env.push(("AWS_ENDPOINT".to_owned(), proxy.endpoint()));
-
-    // Pre-seed `formats` when testing an older storage ratchet (e.g. storage = 5 / layout 38,
-    // matching `browsish`'s existing buckets formatted at `e3415b68`).
-    runtime.block_on(async {
-        let bucket = server.bucket(prefix);
-        let gates = formats::Gates {
-            storage: scenario.storage_version,
-            removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
-        };
-        bucket
-            .put(bucket_cell::layout::FORMATS, gates.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
-    });
-
-    // Format the root bucket with `cladefsctl format-bucket` at 0 ms RTT so `identity` + `buckets`
-    // exist just like in production (enabling `boot.rs` warm-up / probe / objectid).
-    {
-        let mut fmt = Command::new(resolve_bin(env!("CARGO_BIN_EXE_cladefsctl")));
-        for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
-            fmt.env_remove(name);
-        }
-        fmt.args(["format-bucket", &bucket_url])
-            .env("CLADEFS_MASTER_KEY", &master_key)
-            .env_remove("CLADEFS_KMS");
-        for (k, v) in &s3_env {
-            fmt.env(k, v);
-        }
-        let out = fmt.output().expect("running cladefsctl format-bucket");
-        assert!(
-            out.status.success(),
-            "format-bucket failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let bench = Bench::start(Some(scenario.storage_version));
+    let Bench { runtime, server, proxy, bucket_url, master_key, s3_env } = &bench;
+    let prefix = Bench::PREFIX;
 
     let workdir = tempfile::tempdir().unwrap();
 
@@ -715,35 +772,8 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
     check_prerequisites();
 
     let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let server = runtime.block_on(async { S3Server::start(None) });
-    let proxy = FaultProxy::start(server.address()).unwrap();
-    let bucket_url = format!("s3://{BUCKET}/bench");
-    let master_key = master_key_hex();
-
-    let mut s3_env: Vec<(String, String)> =
-        server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
-    s3_env.retain(|(k, _)| k != "AWS_ENDPOINT");
-    s3_env.push(("AWS_ENDPOINT".to_owned(), proxy.endpoint()));
-
-    {
-        let mut fmt = Command::new(resolve_bin(env!("CARGO_BIN_EXE_cladefsctl")));
-        for name in ["CLADEFSD_GRPC", "CLADEFSD_BUCKET", "CLADEFSD_TOKEN", "CLADEFS_CONFIG"] {
-            fmt.env_remove(name);
-        }
-        fmt.args(["format-bucket", &bucket_url])
-            .env("CLADEFS_MASTER_KEY", &master_key)
-            .env_remove("CLADEFS_KMS");
-        for (k, v) in &s3_env {
-            fmt.env(k, v);
-        }
-        let out = fmt.output().expect("running cladefsctl format-bucket");
-        assert!(
-            out.status.success(),
-            "format-bucket failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let bench = Bench::start(None);
+    let Bench { server, proxy, bucket_url, master_key, s3_env, .. } = &bench;
 
     let workdir = tempfile::tempdir().unwrap();
 
@@ -791,15 +821,8 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
     let run_wake = |dir_name: &str, label: &str, token: u64, defer_warm: bool| {
         let host_dir = workdir.path().join(dir_name);
         let s0 = S3Snapshot::capture(&server, &proxy);
-        let (daemon, daemon_dur) = RunningDaemon::start_with(
-            &host_dir,
-            &bucket_url,
-            &s3_env,
-            &master_key,
-            token,
-            FuseSync::Uploaded,
-            defer_warm,
-        );
+        let options = Options { defer_warm, ..Options::default() };
+        let (daemon, daemon_dur) = bench.daemon(&host_dir, token, options);
         let s1 = S3Snapshot::capture(&server, &proxy);
         let take_t0 = Instant::now();
         let token_str = token.to_string();
@@ -874,10 +897,7 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
     let (d1, t1, _, r1) = run_wake("wake1", "wake1 (defer, no evidence)", 2, true);
-    let evidence_objs = runtime.block_on(async {
-        let bucket = server.bucket("bench/");
-        bucket.list("").await.unwrap().into_iter().filter(|o| o.key.contains("/reads/")).count()
-    });
+    let evidence_objs = bench.evidence().len();
     assert!(evidence_objs > 0, "wake1 must persist at least one disk boot evidence recording");
     let (d2, t2, _, r2) = run_wake("wake2", "wake2 (defer, with evidence)", 3, true);
     let (d3, t3, _, _) = run_wake("wake3", "wake3 (sync, with evidence)", 4, false);
@@ -899,4 +919,126 @@ fn cold_xfs_mount_defer_warm_and_boot_evidence() {
         r2.as_millis()
     );
     let _ = (d1, t1);
+}
+
+/// `count` files of 1.125 MiB of incompressible bytes, each over a part (`extent_frame::PART`),
+/// seeded by `seed`: what a runtime's bundle holds.
+fn incompressible_files(seed: u64, count: u64) -> Vec<(String, Vec<u8>)> {
+    (0..count)
+        .map(|i| {
+            let mut data = Vec::with_capacity(1152 << 10);
+            let mut s = (seed + i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            while data.len() < (1152 << 10) {
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                data.extend_from_slice(&z.to_le_bytes());
+            }
+            (format!("runtime_{i:03}.bin"), data)
+        })
+        .collect()
+}
+
+/// The daemon's counter `name`, as `cladefsctl stats` prints it.
+fn counter(daemon: &RunningDaemon, name: &str) -> u64 {
+    let stats = daemon.cladefsctl(&["stats", "--leave-out", "vms"]);
+    let line = format!("cladefsd.counters.{name} ");
+    let value = stats.lines().find_map(|l| l.strip_prefix(&line));
+    value.unwrap_or_else(|| panic!("no {name} in {stats}")).trim().parse().unwrap()
+}
+
+/// Board 16943: `browsish`'s runtime boot. Its runtime (Chrome and its rootfs) is a version of a
+/// 32 GiB XFS image; each container is a fresh host with an empty disk and part cache, over a
+/// bucket at `CLADEFS_BENCH_RTT_MS`, which forks the version ephemerally, loop-mounts the fork's
+/// `volume.img`, reads its runtime's files as Chrome's start reads its bundle, and is destroyed a
+/// few seconds after: its daemon killed, nothing closed. The first boot's recording, written as it
+/// went, survives its host; the second boot predicts its reads, fetches them ahead, and reads
+/// the runtime more than twice as fast.
+#[test]
+#[ignore = "root's: mounts FUSE and XFS on a loop device under 100 ms S3 RTT (board 16943)"]
+fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
+    check_prerequisites();
+    let rtt_ms = env_u64("CLADEFS_BENCH_RTT_MS", DEFAULT_RTT_MS);
+    let files = env_u64("CLADEFS_BENCH_FILES", 32);
+    let bench = Bench::start(None);
+    let workdir = tempfile::tempdir().unwrap();
+    let runtime_files = incompressible_files(0, files);
+
+    // The runtime's version, made at 0 ms RTT.
+    let (setup, _) = bench.daemon(&workdir.path().join("setup"), 1, Options::default());
+    let cap_str = VOLUME_CAPACITY.to_string();
+    let cell = setup.cladefsctl(&["create", "--kind", "disk", &cap_str]).trim().to_owned();
+    let setup_volume = setup.volume_path(&cell);
+    run_cmd("mkfs.xfs", &["-q", setup_volume.to_str().unwrap()]);
+    let setup_xfs = workdir.path().join("setup_xfs");
+    let mnt = MountGuard::mount_xfs(&setup_volume, &setup_xfs);
+    for (rel, data) in &runtime_files {
+        std::fs::write(setup_xfs.join(rel), data).unwrap();
+        run_cmd("sync", &["-f", setup_xfs.to_str().unwrap()]);
+    }
+    mnt.unmount();
+    let version = setup.cladefsctl(&["version", &cell]).trim().to_owned();
+    setup.stop_gracefully();
+
+    bench.proxy.set_latency(Duration::from_millis(rtt_ms));
+    let options = Options { ephemeral: true, ..Options::default() };
+    let boot = |name: &str, token: u64| {
+        let (daemon, _) = bench.daemon(&workdir.path().join(name), token, options);
+        let s0 = bench.snapshot();
+        let fork_t0 = Instant::now();
+        let fork = daemon.cladefsctl(&["fork-version", "--ephemeral", &cell, &version]);
+        let fork = fork.trim().to_owned();
+        let fork_dur = fork_t0.elapsed();
+        let volume = daemon.volume_path(&fork);
+        let fd = File::open(&volume).unwrap();
+        let mount_t0 = Instant::now();
+        let xfs = workdir.path().join(format!("{name}_xfs"));
+        let mnt = MountGuard::mount_xfs(&volume, &xfs);
+        let mount_dur = mount_t0.elapsed();
+        let read_t0 = Instant::now();
+        for (rel, expected) in &runtime_files {
+            let got = std::fs::read(xfs.join(rel)).unwrap();
+            assert!(&got == expected, "{name}: {rel} differs");
+        }
+        let read_dur = read_t0.elapsed();
+        let delta = bench.snapshot().delta_since(&s0);
+        let prefetches = counter(&daemon, "prefetches");
+        // Destroyed a few seconds after it served, as a container is: its daemon killed first,
+        // nothing closed, then the mounts over it let go of.
+        std::thread::sleep(Duration::from_secs(2));
+        drop(daemon);
+        drop(mnt);
+        drop(fd);
+        println!(
+            "| {name:<8} | fork {:>5} ms | mount {:>5} ms | runtime {:>6} ms | {:>5} parts ahead | {} |",
+            fork_dur.as_millis(),
+            mount_dur.as_millis(),
+            read_dur.as_millis(),
+            prefetches,
+            delta.summary(),
+        );
+        (read_dur, prefetches)
+    };
+
+    println!("\n=== Ephemeral forks of a version booting (RTT = {rtt_ms} ms, {files} files) ===");
+    let (first, first_ahead) = boot("first", 2);
+    let recorded = bench.evidence();
+    assert!(!recorded.is_empty(), "the first boot's recording must survive its host's kill");
+    let (second, second_ahead) = boot("second", 3);
+    println!(
+        "runtime read: {} ms -> {} ms; parts fetched ahead: {first_ahead} -> {second_ahead}; recordings: {}",
+        first.as_millis(),
+        second.as_millis(),
+        recorded.len(),
+    );
+    assert_eq!(first_ahead, 0, "the first boot has no prediction");
+    assert!(second_ahead > files, "the second boot fetches its runtime's parts ahead");
+    assert!(
+        second < first / 2,
+        "expected the version's boot evidence to cut the runtime's reads by >2x ({} ms -> {} ms)",
+        first.as_millis(),
+        second.as_millis(),
+    );
 }
