@@ -419,6 +419,7 @@ impl CellClient {
     /// `OPEN` (including the VM process's build). Its transfer area is registered lazily on the
     /// first non-DAX read or write (board 11707, hotbed question 575).
     fn open(client: Arc<Client>, cell_dir: &Path, opening: Opening) -> Result<Self, Error> {
+        let shape = TransferShape::of(&opening);
         let open =
             Request::Open { path: cell_dir.to_owned(), opening, build: cladefs_core::BUILD_COMMIT };
         let reply = client.request_blocking(&open).map_err(|errno| match errno {
@@ -446,7 +447,7 @@ impl CellClient {
         };
         // Its tenant's arena, and the default one, read-only.
         let memories = vec![(arena, own), (cladefs_core::pages::ArenaId::DEFAULT, public)];
-        let transfer = LazyTransfer::new();
+        let transfer = LazyTransfer::new(shape);
         let copying = std::sync::atomic::AtomicBool::new(false);
         let in_process_window = std::sync::atomic::AtomicU64::new(0);
         let (faults, window_faults) = (Mutex::new(None), std::sync::OnceLock::new());
@@ -657,7 +658,7 @@ impl CellClient {
     ) -> Result<()> {
         let len: usize = buffers.iter().map(VolatileSliceMut::len).sum();
         let read = |into| Request::Read { extent, offset, len: len as u64, into };
-        if (1..=Transfer::SLOT).contains(&len) {
+        if (1..=self.transfer.shape.slot).contains(&len) {
             let transfer = self.transfer.get_or_init(&self.client).await?;
             if let Some(slot) = Transfer::take(&transfer, len) {
                 let into = ReadInto::Transfer { at: slot.offset() };
@@ -707,7 +708,7 @@ impl CellClient {
         barriers: WriteBarriers<'_>,
     ) -> Result<()> {
         let len: usize = buffers.iter().map(VolatileSlice::len).sum();
-        if (1..=Transfer::SLOT).contains(&len) {
+        if (1..=self.transfer.shape.slot).contains(&len) {
             let transfer = self.transfer.get_or_init(&self.client).await?;
             if let Some(mut slot) = Transfer::take(&transfer, len) {
                 cladefs_core::memory::gather(buffers, 0, slot.bytes_mut(len));
@@ -2591,6 +2592,8 @@ impl StageCosts {
 /// waking waiters, and an in-flight `TRANSFER` stays alive so a later caller awaits the same reply
 /// instead of sending a duplicate `TRANSFER` (`EEXIST`).
 struct LazyTransfer {
+    /// The area it registers.
+    shape: TransferShape,
     ready: OnceLock<Arc<Transfer>>,
     init: Mutex<Option<Arc<TransferInFlight>>>,
 }
@@ -2624,8 +2627,8 @@ impl std::task::Wake for TransferInFlight {
 }
 
 impl LazyTransfer {
-    fn new() -> Self {
-        Self { ready: OnceLock::new(), init: Mutex::new(None) }
+    fn new(shape: TransferShape) -> Self {
+        Self { shape, ready: OnceLock::new(), init: Mutex::new(None) }
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -2646,8 +2649,9 @@ impl LazyTransfer {
                 existing.clone()
             } else {
                 let client = client.clone();
+                let shape = self.shape;
                 let reply: BoxFuture<'static, Result<Arc<Transfer>>> = Box::pin(async move {
-                    let (transfer, file) = Transfer::make()
+                    let (transfer, file) = Transfer::make(shape)
                         .map_err(|err| err.raw_os_error().map_or(Errno::EIO, Errno::from_raw))?;
                     let reply = {
                         let area = Request::Transfer {
@@ -2732,6 +2736,8 @@ impl LazyTransfer {
 /// socket.
 struct Transfer {
     addr: NonNull<u8>,
+    /// Its slots' size and number.
+    shape: TransferShape,
     /// The slots no read or write has.
     free: Mutex<Vec<usize>>,
     /// How many reads and writes took a slot.
@@ -2744,20 +2750,51 @@ unsafe impl Send for Transfer {}
 // own slot's memory until they give it back.
 unsafe impl Sync for Transfer {}
 
-impl Transfer {
-    /// The bytes of a slot: a request's data, as large as most of the guest's.
-    const SLOT: usize = 256 << 10;
-    /// The slots: as many as the daemon serves a connection's requests at once.
-    const SLOTS: usize = 8;
+/// The size and number of a transfer area's slots, as its cell's requests need them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TransferShape {
+    /// The bytes of a slot: the most one read or write moves through it.
+    slot: usize,
+    /// The slots: how many reads and writes move their data through it at once.
+    slots: usize,
+}
 
-    /// The bytes of the area.
-    fn len(&self) -> usize {
-        Self::SLOT * Self::SLOTS
+impl TransferShape {
+    /// A VM's cell: a slot as large as most of the guest's requests, as many as the daemon serves
+    /// a connection's at once.
+    const VM: Self = Self { slot: 256 << 10, slots: 8 };
+
+    /// A SQLite cell's (board 16889): one connection's one writer, whose reads are its window's
+    /// rather than requests, and whose writes are pages, a commit's in a few runs. Two slots of 16
+    /// pages, an eighth of [`VM`](Self::VM)'s area, which every cell that wrote holds resident (its
+    /// pages written once, [`Transfer::make`]): a database a process holds thousands of costs that
+    /// many times over. A larger write goes through the socket, as one that finds no slot free.
+    const SQLITE: Self = Self { slot: 64 << 10, slots: 2 };
+
+    /// The area a cell opened so needs.
+    fn of(opening: &Opening) -> Self {
+        match opening {
+            Opening::ExistingSqlite | Opening::Create(_, Kind::Sqlite) => Self::SQLITE,
+            _ => Self::VM,
+        }
     }
 
-    /// A transfer area, mapped, pre-populated once, and fixed at its size ([`fixed_shared_memory`]).
-    fn make() -> std::io::Result<(Self, std::fs::File)> {
-        let len = Self::SLOT * Self::SLOTS;
+    /// The bytes of its area.
+    fn len(self) -> usize {
+        self.slot * self.slots
+    }
+}
+
+impl Transfer {
+    /// The bytes of the area.
+    fn len(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// A transfer area of `shape`, mapped, pre-populated once, and fixed at its size
+    /// ([`fixed_shared_memory`]).
+    fn make(shape: TransferShape) -> std::io::Result<(Self, std::fs::File)> {
+        let len = shape.len();
         let file = fixed_shared_memory(len as u64)?;
         // SAFETY: Maps the shared memory, of its size.
         let addr = unsafe {
@@ -2785,7 +2822,8 @@ impl Transfer {
         }
         let transfer = Self {
             addr: NonNull::new(addr.cast()).unwrap(),
-            free: Mutex::new((0..Self::SLOTS).rev().collect()),
+            shape,
+            free: Mutex::new((0..shape.slots).rev().collect()),
             used: AtomicU64::new(0),
         };
         Ok((transfer, file))
@@ -2793,7 +2831,7 @@ impl Transfer {
 
     /// A free slot of `transfer` for `len` bytes, if one is free and holds them.
     fn take(transfer: &Arc<Self>, len: usize) -> Option<Slot> {
-        if len == 0 || len > Self::SLOT {
+        if len == 0 || len > transfer.shape.slot {
             return None;
         }
         let index = transfer.free.lock().unwrap().pop()?;
@@ -2881,13 +2919,13 @@ impl Drop for Transfer {
     }
 }
 
-/// The bytes of a transfer area's slot, for tests.
+/// The bytes of a VM cell's transfer area's slot, for tests.
 #[cfg(any(test, feature = "testing"))]
-pub const TRANSFER_SLOT: usize = Transfer::SLOT;
+pub const TRANSFER_SLOT: usize = TransferShape::VM.slot;
 
-/// The slots of a transfer area, for tests.
+/// The slots of a VM cell's transfer area, for tests.
 #[cfg(any(test, feature = "testing"))]
-pub const TRANSFER_SLOTS: usize = Transfer::SLOTS;
+pub const TRANSFER_SLOTS: usize = TransferShape::VM.slots;
 
 /// A slot of the transfer area, a request's: taken from the area's free slots while the request's
 /// caller has it, and while the daemon may access it, until it answers the request
@@ -2907,13 +2945,13 @@ struct TakenSlot {
 impl Slot {
     /// Where it is in the area.
     fn offset(&self) -> u64 {
-        (self.0.index * Transfer::SLOT) as u64
+        (self.0.index * self.0.transfer.shape.slot) as u64
     }
 
     /// Its first `len` bytes, which the daemon has left as they are: before the request, or once
     /// it replied.
     fn bytes(&self, len: usize) -> &[u8] {
-        assert!(len <= Transfer::SLOT);
+        assert!(len <= self.0.transfer.shape.slot);
         // SAFETY: within the area, mapped while `self.0.transfer` is held, `len` bytes from the
         // slot's start, at most a slot's; no other request has the slot until it is given back,
         // when neither this nor the request's waiting holds it (`TakenSlot`'s drop), and the
@@ -2929,7 +2967,7 @@ impl Slot {
 
     /// Its first `len` bytes, to write, before the request is made.
     fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
-        assert!(len <= Transfer::SLOT);
+        assert!(len <= self.0.transfer.shape.slot);
         // SAFETY: as `bytes`'s, and before the request is made, the daemon has no access to it.
         unsafe {
             std::slice::from_raw_parts_mut(

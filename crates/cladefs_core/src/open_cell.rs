@@ -1866,6 +1866,13 @@ impl OpenCell {
         self.local.flush_pending()
     }
 
+    /// cladefs: a listener told once a commit is ordered after it was made
+    /// ([`LocalCell::listen_ordered`](local_cell::LocalCell::listen_ordered)): what its daemon's
+    /// flusher sleeps on while nothing is pending.
+    pub fn listen_ordered(&self) -> event_listener::EventListener {
+        self.local.listen_ordered()
+    }
+
     /// cladefs: counts a turn its daemon took at making its commits local, whether or not it
     /// flushed: a commit made before a turn began is local once the turn ends (TASK-110).
     pub fn flush_turned(&self) {

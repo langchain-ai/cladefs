@@ -11470,6 +11470,22 @@ fn flush_behind_must_survive_transient_flush_error() {
             }
             self.go.recv().await.unwrap_or(false)
         }
+
+        /// Asked as a wait of none, `Duration::ZERO`: asleep until a commit is ordered, or the
+        /// test says to stop.
+        async fn ordered(
+            &mut self,
+            ordered: event_listener::EventListener,
+            _stopped: &mut tokio::sync::oneshot::Receiver<()>,
+        ) -> bool {
+            if self.asked.send(std::time::Duration::ZERO).is_err() {
+                return false;
+            }
+            tokio::select! {
+                () = ordered => true,
+                go = self.go.recv() => go.unwrap_or(false),
+            }
+        }
     }
 
     host();
@@ -11513,20 +11529,15 @@ fn flush_behind_must_survive_transient_flush_error() {
             StepWait { asked: asked_tx, go: go_rx },
         ));
 
-        // Confirm `flush_behind` starts at `FLUSH_EVERY` and completes an initial idle turn.
+        // Idle, nothing pending: `flush_behind` sleeps until a commit is ordered, with no timer,
+        // taking no turn (board 16889: a host holds thousands of cells, most of them idle).
         let turns_initial = open_cell.flush_turns();
         assert_eq!(
             asked_rx.recv().await,
-            Some(crate::server::FLUSH_EVERY),
-            "flush_behind must wait FLUSH_EVERY before its first turn"
+            Some(std::time::Duration::ZERO),
+            "an idle flush_behind must sleep until a commit is ordered, asking for no timer"
         );
-        go_tx.send(true).unwrap();
-        assert_eq!(
-            asked_rx.recv().await,
-            Some(crate::server::FLUSH_EVERY),
-            "flush_behind must remain at FLUSH_EVERY after an idle turn"
-        );
-        assert_eq!(open_cell.flush_turns(), turns_initial + 1);
+        assert_eq!(open_cell.flush_turns(), turns_initial, "an idle flush_behind takes no turn");
 
         // Write the extent before exhausting FDs so the raw segment file is already open; then
         // exhaust FDs transiently before ordering the commit so `commit_ordered` succeeds in memory
@@ -11547,6 +11558,12 @@ fn flush_behind_must_survive_transient_flush_error() {
             let _hog = FdHog::exhaust();
             open_cell.commit_ordered(Some(b"ordered-1")).await.unwrap();
             assert!(open_cell.flush_pending(), "ordered commit should be pending flush");
+            // The commit wakes it for a turn's wait, gathering commits ordered meanwhile.
+            assert_eq!(
+                asked_rx.recv().await,
+                Some(crate::server::FLUSH_EVERY),
+                "a commit ordered must wake an idle flush_behind for a FLUSH_EVERY wait"
+            );
 
             // Drive 3 explicit turns under EMFILE, checking each individual outcome and backoff
             // step. If `flush_behind` exits or stops retrying, `asked_rx.recv()` returns `None`
@@ -11587,8 +11604,9 @@ fn flush_behind_must_survive_transient_flush_error() {
             .expect("flush_behind exited permanently after transient EMFILE instead of continuing");
         assert_eq!(
             wait_after_recovery,
-            crate::server::FLUSH_EVERY,
-            "recovery turn must succeed without further transient errors and reset backoff"
+            std::time::Duration::ZERO,
+            "recovery turn must succeed without further transient errors, and the flusher, \
+             nothing pending, sleep until the next commit"
         );
         assert!(!open_cell.flush_pending(), "recovery turn must flush the pending ordered commit");
         assert_eq!(
@@ -12838,10 +12856,104 @@ fn refused_connection_reports_cell_and_reason_even_after_early_close() {
     );
 }
 
+/// Board 16889: open embedded cells are charged what they hold (`EMBEDDED_CELL_OPEN_FDS`), not an
+/// opening's headroom (`EMBEDDED_CELL_FDS`, 16), which refused a process of a million files past
+/// 49,152 cells holding 98,000 between them: under a soft limit of 2048 (a budget of 1536), 120
+/// open cells, 1920 at 16 each, are admitted, holding what they hold.
+#[cfg(target_os = "linux")]
+#[test]
+fn embedded_cells_are_charged_the_files_they_hold() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk")]).unwrap();
+    struct RestoreNofile(libc::rlimit);
+    impl Drop for RestoreNofile {
+        fn drop(&mut self) {
+            // SAFETY: Restores the process's original RLIMIT_NOFILE on normal exit or panic.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
+        }
+    }
+    let mut orig = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: Reads the process's open-file limits into `orig`.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
+    assert!(orig.rlim_max >= 2048, "test requires a hard limit >= 2048, got {}", orig.rlim_max);
+    let _restore = RestoreNofile(orig);
+    let soft_2048 = libc::rlimit { rlim_cur: 2048, ..orig };
+    // SAFETY: Temporarily sets this test process's soft FD limit to 2048; `_restore` restores it.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_2048) }, 0);
+    const CELLS: usize = 120;
+    assert!(CELLS * crate::embedded::EMBEDDED_CELL_FDS > 1536, "past what 16 a cell admits");
+    let cells: Vec<_> = (0..CELLS)
+        .map(|i| {
+            futures::executor::block_on(daemon.create_embedded(
+                0,
+                1 << 20,
+                bucket_cell::cell::Kind::Sqlite,
+            ))
+            .unwrap_or_else(|errno| panic!("embedded cell {i} of {CELLS} refused: {errno}"))
+        })
+        .collect();
+    let open = crate::embedded::count_open_fds().unwrap();
+    assert!(open < 1536, "{CELLS} open cells hold {open} files, past the budget");
+    drop(cells);
+}
+
+/// Review 1002 finding 5597: embedded and wire openings that were still in flight during a
+/// `/proc/self/fd` recount must hand their reserved FD charge off to `recent_open_fds` when their
+/// guards drop, while refused (unadmitted) guards charge nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn recent_open_fds_charges_openings_finishing_after_recount() {
+    let (mut embedded_guard, _) = crate::embedded::OpeningGuard::begin();
+    embedded_guard.admitted();
+    let (mut wire_guard, _) = crate::embedded::WireOpeningGuard::begin();
+    wire_guard.admitted();
+    let (refused_embedded, _) = crate::embedded::OpeningGuard::begin();
+    let (refused_wire, _) = crate::embedded::WireOpeningGuard::begin();
+
+    // Force a fresh recount while all four guards are still in flight (their files are not in
+    // `/proc/self/fd` yet, and `FDS_ADDED_SINCE_COUNT` is reset to 0).
+    let baseline = crate::embedded::recent_open_fds(0).unwrap();
+
+    // Refused guards drop without adding any FD charge.
+    drop(refused_embedded);
+    drop(refused_wire);
+    let after_refused = crate::embedded::recent_open_fds(usize::MAX).unwrap();
+    assert_eq!(
+        after_refused, baseline,
+        "refused openings must not add to recent_open_fds after a recount"
+    );
+
+    // Admitted guards finishing inside the cache window must keep their FDs charged until the
+    // next recount so the cached live count never under-counts past the 25% headroom.
+    drop(embedded_guard);
+    drop(wire_guard);
+    let expected = crate::embedded::EMBEDDED_CELL_FDS
+        + usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
+    let after_admitted = crate::embedded::recent_open_fds(usize::MAX).unwrap();
+    assert!(
+        after_admitted >= baseline + expected,
+        "admitted openings finishing after a recount must add at least {expected} to \
+         recent_open_fds (baseline={baseline}, got={after_admitted})"
+    );
+
+    // A would-be refusal against the conservative burst estimate recounts once against
+    // `/proc/self/fd`, dropping the unbacked charge immediately (review 1002 #5598).
+    let recounted = crate::embedded::recent_open_fds(baseline).unwrap();
+    assert_eq!(
+        recounted, baseline,
+        "would-be refusal must recount `/proc/self/fd` instead of refusing on stale estimate"
+    );
+}
+
 /// Board 13871 (review 487 #3068, #3070; review 488 #3084): embedded cell openings enforce live
 /// process open-file headroom under `RLIMIT_NOFILE` (even when the old daemon-only static estimate
 /// of `OWN_OPEN_FILES + 16` would have admitted), refuse cleanly with `EMFILE` before allocating
 /// any managed child directory for `create_embedded` or `fork_embedded`, and bound gRPC reasons.
+/// The live count is at most `FDS_RECOUNT` old (board 16889: a walk of every open file at each
+/// opening made 50,000 cells' openings quadratic), so the embedder's own files are seen once it
+/// has passed: the test waits it out after opening them.
 #[cfg(target_os = "linux")]
 #[test]
 fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
@@ -12889,6 +13001,7 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
         while base_open + extras.len() < 1540 {
             extras.push(std::fs::File::open("/dev/null").unwrap());
         }
+        std::thread::sleep(crate::embedded::FDS_RECOUNT);
         futures::executor::block_on(daemon.create_embedded(
             0,
             1 << 20,
@@ -12908,7 +13021,8 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
     );
 
     // 2. Create one cell, cut a version, then verify a refused `fork_embedded` returns EMFILE
-    //    without publishing any orphan child directory under tenant 0.
+    //    without publishing any orphan child directory under tenant 0. Closing the fillers must
+    //    allow openings again immediately without waiting out `FDS_RECOUNT` (review 1002 #5598).
     let first = futures::executor::block_on(daemon.create_embedded(
         0,
         1 << 20,
@@ -12926,6 +13040,7 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
         while open_now + fork_extras.len() < 1540 {
             fork_extras.push(std::fs::File::open("/dev/null").unwrap());
         }
+        std::thread::sleep(crate::embedded::FDS_RECOUNT);
         futures::executor::block_on(daemon.fork_embedded(0, version, 1 << 20))
     };
 

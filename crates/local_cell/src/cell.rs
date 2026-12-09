@@ -302,6 +302,9 @@ pub struct LocalCell<D: Dir> {
     /// Ordered queue of commits pending write to the host-shared POSIX WAL (drained on
     /// `Uploader::make_wal_durable` and discarded as cold uploads acknowledge them).
     wal_captures: std::sync::Mutex<std::collections::VecDeque<WalCapture>>,
+    /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
+    /// flusher of an idle cell sleeps on, with no timer (board 16889).
+    ordered: event_listener::Event,
 }
 
 /// Metadata captured by [`LocalCell`] for one commit when POSIX WAL capture is enabled
@@ -2017,6 +2020,7 @@ impl<D: Dir> LocalCell<D> {
             incarnation: node_local::Incarnation::now(),
             wal_capture: std::sync::atomic::AtomicBool::new(false),
             wal_captures: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            ordered: event_listener::Event::new(),
         }
     }
 }
@@ -4371,6 +4375,7 @@ impl<D: Dir> LocalCell<D> {
         // Queued while the state is locked, so that commits queue in their order.
         let pending = Pending { syncs, records, doomed, leaving, entries };
         self.durability.with(Mutex::lock).push(epoch, pending);
+        self.ordered.notify(usize::MAX);
     }
 
     /// Seals the extents open, as a commit does, each in one run, or a file of its own if large
@@ -6219,6 +6224,12 @@ impl<D: Dir> LocalCell<D> {
     /// weren't, a flush of the uploader's in flight (TASK-165.9).
     pub fn flush_pending(&self) -> bool {
         self.durability.with(Mutex::lock).pending()
+    }
+
+    /// cladefs: a listener told once a commit is ordered after it was made: listened for before
+    /// looking at [`LocalCell::flush_pending`], it misses none ordered after the look.
+    pub fn listen_ordered(&self) -> event_listener::EventListener {
+        self.ordered.listen()
     }
 
     /// cladefs: whether this local cell has entered a permanent failed state (`state.fail()`,
