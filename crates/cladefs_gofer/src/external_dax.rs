@@ -22,7 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use storage_device::DeviceHolder;
 use unkernel_host::{
     DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
@@ -122,6 +122,36 @@ fn force_cow_break(dest: *mut u8, host_ps: u64, read_only: bool) -> std::io::Res
     Ok(())
 }
 
+/// Safe concurrent host-side reader over a guest DAX block device's linear memory window.
+///
+/// Allows `cladefs-gofer` to satisfy verified `FIEMAP`-mapped `PRead` requests directly from the
+/// host DAX mapping across all host CPUs, bypassing `AF_VSOCK` and single-vCPU Wasm64 execution.
+pub trait DaxHostReader: Send + Sync + 'static {
+    /// Copies `out.len()` bytes starting at block-device offset `disk_off` into `out`,
+    /// demand-faulting cold pages on demand.
+    fn read_disk_bytes(&self, disk_off: u64, out: &mut [u8]) -> std::io::Result<()>;
+}
+
+/// Cloneable handle providing safe host-side reads into an attached [`ExternalDaxDisk`].
+#[derive(Clone)]
+pub struct ExternalDaxReader {
+    slot: Arc<RwLock<Option<Weak<ExternalDaxState>>>>,
+}
+
+impl DaxHostReader for ExternalDaxReader {
+    fn read_disk_bytes(&self, disk_off: u64, out: &mut [u8]) -> std::io::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let state = {
+            let guard = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(Weak::upgrade)
+        }
+        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EIO))?;
+        state.read_disk_bytes(disk_off, out)
+    }
+}
+
 struct ExternalDaxState {
     client: Arc<CellClient>,
     blocks: Arc<BlockDevice>,
@@ -141,6 +171,14 @@ struct ExternalDaxState {
     /// unwritten pages after `begin_dax_commit` has already rearmed V8's dirty list.
     fault_lock: Mutex<BTreeSet<u64>>,
     fatal_err: Mutex<Option<String>>,
+    /// Innermost leaf lock synchronizing concurrent host-side reads (`read_disk_bytes`) against
+    /// `map_prot_none` during discard (`unmap_range`) and teardown (`revoke_all_mappings_locked`,
+    /// `detach_and_close`, `Drop`). Holds `true` while `base_ptr` mappings are live; set to
+    /// `false` before revoking or detaching `WasmMemory`.
+    ///
+    /// Lock ordering: `read_guard` is strictly the innermost leaf lock — no code holding
+    /// `read_guard` may ever acquire `fault_lock`, `stage.state`, or perform blocking IPC.
+    read_guard: RwLock<bool>,
 }
 
 // SAFETY: `ExternalDaxState` synchronizes faults/commits with `fault_lock`, uses atomics for
@@ -206,6 +244,11 @@ impl GoferCustomStage {
     }
 
     fn revoke_all_mappings_locked(&self, dax: &ExternalDaxState, st: &mut StageState) {
+        // Hold the leaf `read_guard` write lock while marking mappings dead and transitioning
+        // arena-backed pages to `PROT_NONE` so no concurrent host `read_disk_bytes` can touch
+        // a page as it is unmapped.
+        let mut alive = dax.read_guard.write().unwrap_or_else(|e| e.into_inner());
+        *alive = false;
         for slot in &dax.state_table {
             slot.store(0, Ordering::Release);
         }
@@ -236,6 +279,7 @@ impl GoferCustomStage {
                 std::process::abort();
             }
         }
+        drop(alive);
         st.mapped_hps.clear();
         st.private_hps.clear();
     }
@@ -249,6 +293,10 @@ impl GoferCustomStage {
         len: u64,
     ) -> std::io::Result<()> {
         if st.released || len == 0 {
+            return Ok(());
+        }
+        let alive = dax.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
             return Ok(());
         }
         let host_ps = self.host_ps;
@@ -406,6 +454,59 @@ impl CustomStage for GoferCustomStage {
 }
 
 impl ExternalDaxState {
+    fn read_disk_bytes(&self, disk_off: u64, out: &mut [u8]) -> std::io::Result<()> {
+        let len = out.len() as u64;
+        let end = disk_off
+            .checked_add(len)
+            .filter(|&e| e <= self.disk_size)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let host_ps = self.host_ps;
+        let mut cur = disk_off;
+        let mut out_pos = 0usize;
+
+        while cur < end {
+            let hp = (cur / host_ps) * host_ps;
+            let chunk = ((hp + host_ps).min(end) - cur) as usize;
+
+            {
+                let alive = self.read_guard.read().unwrap_or_else(|e| e.into_inner());
+                if !*alive {
+                    return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                }
+                if self.is_host_page_mapped(hp) {
+                    let src_off = (self.phys_base + cur) as usize;
+                    // SAFETY: Under `read_guard.read()` with `*alive == true` and
+                    // `is_host_page_mapped(hp) == true`, `[src_off..src_off+chunk]` lies inside a
+                    // live, readable host page of our `memory64` DAX window. `STAGE_UNMAP` breaks
+                    // COW in place without unmapping, and `map_prot_none` requires `read_guard.write()`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            self.base_ptr.add(src_off),
+                            out.as_mut_ptr().add(out_pos),
+                            chunk,
+                        );
+                    }
+                    cur += chunk as u64;
+                    out_pos += chunk;
+                    continue;
+                }
+            }
+
+            // Cold page: drop `read_guard` before calling `handle_fault` (preserves strict leaf
+            // lock ordering: `fault_lock -> stage.state -> read_guard`).
+            let lin_off = self
+                .phys_base
+                .checked_add(hp)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            let dax_offset = lin_off
+                .checked_sub(self.ram_limit)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            self.handle_fault(dax_offset)
+                .map_err(|err| std::io::Error::other(format!("DAX host read fault: {err:#}")))?;
+        }
+        Ok(())
+    }
+
     fn dax_pfn_for_disk_off(&self, disk_off: u64) -> Option<usize> {
         let lin = self.phys_base.checked_add(disk_off)?;
         let rel = lin.checked_sub(self.ram_limit)?;
@@ -456,10 +557,15 @@ impl ExternalDaxState {
     }
 
     fn map_anon_zero(&self, disk_at: u64, len: u64) -> Result<()> {
+        let alive = self.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            bail!("external DAX window detached or revoked");
+        }
         let prot =
             if self.read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
         let dst = (self.phys_base + disk_at) as usize;
-        // SAFETY: `[dst..dst+len]` is host-page-aligned inside our exclusive `memory64` window.
+        // SAFETY: Under `read_guard.read()` with `*alive == true`, `[dst..dst+len]` is
+        // host-page-aligned inside our live exclusive `memory64` window.
         let rc = unsafe {
             libc::mmap(
                 self.base_ptr.add(dst).cast::<c_void>(),
@@ -486,8 +592,13 @@ impl ExternalDaxState {
                 .read(hp, &mut buf[..read_len])
                 .with_context(|| format!("blocks.read({hp:#x}, {read_len})"))?;
         }
+        let alive = self.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            bail!("external DAX window detached or revoked");
+        }
         let dst = (self.phys_base + hp) as usize;
-        // SAFETY: Map RW anonymous page, copy bytes, then restore RO protection if read-only.
+        // SAFETY: Under `read_guard.read()` with `*alive == true`, map RW anonymous page inside
+        // our live exclusive `memory64` window, copy bytes, then restore RO if read-only.
         unsafe {
             let rc = libc::mmap(
                 self.base_ptr.add(dst).cast::<c_void>(),
@@ -519,6 +630,9 @@ impl ExternalDaxState {
 
     fn handle_fault(&self, dax_offset: u64) -> Result<()> {
         let _guard = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*self.read_guard.read().unwrap_or_else(|e| e.into_inner()) {
+            bail!("external DAX window detached or revoked");
+        }
         let lin_off =
             self.ram_limit.checked_add(dax_offset).context("DAX fault linear offset overflow")?;
         if lin_off < self.phys_base {
@@ -745,6 +859,15 @@ impl ExternalDaxState {
                     full_end - full_start
                 )
             })?;
+            // Acquire leaf `read_guard` write lock AFTER `client.unmap` IPC completes, re-clearing
+            // `state_table` before `map_prot_none` so no concurrent host `read_disk_bytes` can
+            // read across the `PROT_NONE` transition.
+            let _rguard = self.read_guard.write().unwrap_or_else(|e| e.into_inner());
+            for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
+                    self.state_table[pfn].store(0, Ordering::Release);
+                }
+            }
             self.map_prot_none(full_start, full_end - full_start)?;
         }
 
@@ -847,6 +970,8 @@ pub struct ExternalDaxDisk {
     read_only: bool,
     host_ps: u64,
     state: Option<Arc<ExternalDaxState>>,
+    reader_slot: Arc<RwLock<Option<Weak<ExternalDaxState>>>>,
+    commit_pfns: Vec<u32>,
 }
 
 impl ExternalDaxDisk {
@@ -891,7 +1016,17 @@ impl ExternalDaxDisk {
             read_only,
             host_ps,
             state: None,
+            reader_slot: Arc::new(RwLock::new(None)),
+            commit_pfns: Vec::new(),
         })
+    }
+
+    /// Returns a cloneable [`ExternalDaxReader`] backed by this disk's live DAX window.
+    ///
+    /// May be obtained before [`UnkernelVm::boot`](unkernel_host::UnkernelVm::boot) consumes this
+    /// disk; reads become active once `attach_memory` completes and return `EIO` after teardown.
+    pub fn host_reader(&self) -> ExternalDaxReader {
+        ExternalDaxReader { slot: Arc::clone(&self.reader_slot) }
     }
 }
 
@@ -1006,6 +1141,7 @@ impl DaxDevice for ExternalDaxDisk {
             stage: OnceLock::new(),
             fault_lock: Mutex::new(BTreeSet::new()),
             fatal_err: Mutex::new(None),
+            read_guard: RwLock::new(true),
         });
 
         let arenas: HashMap<ArenaId, OwnedFd> =
@@ -1043,6 +1179,7 @@ impl DaxDevice for ExternalDaxDisk {
             let _ = client.detach_custom_window();
             return Err(anyhow::anyhow!("WasmMemory::attach_dax: {err}"));
         }
+        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&state));
         self.state = Some(state);
         Ok(())
     }
@@ -1061,25 +1198,23 @@ impl DaxDevice for ExternalDaxDisk {
         let mut pending_dirty = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
         let cap = (state.dirty_cap as usize).max(max_unique_dirty);
-        let mut pfns = vec![0u32; cap];
-        let total = mem.begin_dax_commit(&mut pfns);
-        if total > pfns.len() {
+        if self.commit_pfns.len() < cap {
+            self.commit_pfns.resize(cap, 0);
+        }
+        let total = mem.begin_dax_commit(&mut self.commit_pfns[..cap]);
+        if total > cap {
             mem.end_dax_commit();
-            let msg = format!(
-                "DAX commit dirty count ({total}) exceeded buffer capacity ({})",
-                pfns.len()
-            );
+            let msg = format!("DAX commit dirty count ({total}) exceeded buffer capacity ({cap})");
             let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
             if fatal.is_none() {
                 *fatal = Some(msg.clone());
             }
             bail!("{msg}");
         }
-        pfns.truncate(total);
 
         let write_res = state.commit_dirty_pages_with(
             &mut pending_dirty,
-            &pfns,
+            &self.commit_pfns[..total],
             disk_size,
             |start_off, slice| {
                 state
@@ -1111,6 +1246,14 @@ impl DaxDevice for ExternalDaxDisk {
         {
             first_err = Some(err);
         }
+        // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
+        // detaching V8/cladefsd DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)`
+        // can race `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> read_guard`).
+        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(state) = &self.state {
+            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
+        }
         mem.detach_dax();
         if let Some(client) = &self.client
             && let Err(err) = client.detach_custom_window()
@@ -1136,6 +1279,11 @@ impl DaxDevice for ExternalDaxDisk {
 
 impl Drop for ExternalDaxDisk {
     fn drop(&mut self) {
+        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(state) = &self.state {
+            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
+        }
         if let Some(client) = &self.client
             && self.state.is_some()
         {
@@ -1284,6 +1432,7 @@ mod tests {
             stage: OnceLock::new(),
             fault_lock: Mutex::new(BTreeSet::new()),
             fatal_err: Mutex::new(None),
+            read_guard: RwLock::new(true),
         });
         let arenas: HashMap<ArenaId, OwnedFd> =
             client.arena_memories().unwrap().into_iter().collect();
@@ -1360,12 +1509,18 @@ mod tests {
             assert!(pending.is_empty());
         }
 
-        // 6. Verify `detach_custom_window` -> `release()` revokes arena VMAs while memory is alive
-        //    (#5508): re-fault offset 16 KiB from arena, detach, and verify its VMA is `---p`.
+        // 6. Verify `ExternalDaxState::read_disk_bytes` demand-faults cold pages, reads COW pages,
+        //    and returns `EIO` (never touching `PROT_NONE`) after `detach_custom_window` ->
+        //    `release()` revokes arena VMAs while memory is alive (#5508).
         stage.clear_private_ranges([(16 * 1024, host_ps)]);
         state.state_table[state.dax_pfn_for_disk_off(16 * 1024).unwrap()]
             .store(0, Ordering::Release);
-        state.handle_fault(16 * 1024).unwrap();
+        let mut cow_read = [0u8; 4096];
+        state.read_disk_bytes(0, &mut cow_read).unwrap();
+        assert!(cow_read.iter().all(|&b| b == 0xB1));
+        let mut cold_read = [0u8; 4096];
+        state.read_disk_bytes(16 * 1024, &mut cold_read).unwrap();
+        assert!(cold_read.iter().all(|&b| b == 0xA5));
         assert!(stage.installed() > 0);
         let mapped_addr = base_ptr as usize + phys_base as usize + 16 * 1024;
         let before = vma_line_for(mapped_addr);
@@ -1379,6 +1534,17 @@ mod tests {
         assert!(
             after.contains("---p"),
             "expected arena VMA revoked to PROT_NONE on release() while memory is alive, got: {after}"
+        );
+        let revoked_err = state.read_disk_bytes(16 * 1024, &mut cold_read).unwrap_err();
+        assert_eq!(revoked_err.raw_os_error(), Some(libc::EIO));
+        // A late `handle_fault` (e.g. a host reader that released `read_guard` and blocked on
+        // `fault_lock` while teardown ran) must fail without remapping `PROT_NONE`.
+        let late_dax_off = phys_base - ram_bytes + 16 * 1024;
+        assert!(state.handle_fault(late_dax_off).is_err());
+        let still_revoked = vma_line_for(mapped_addr);
+        assert!(
+            still_revoked.contains("---p"),
+            "expected late handle_fault not to remap revoked VMA, got: {still_revoked}"
         );
 
         drop(state);
@@ -1463,6 +1629,7 @@ mod tests {
             stage: OnceLock::new(),
             fault_lock: Mutex::new(BTreeSet::new()),
             fatal_err: Mutex::new(None),
+            read_guard: RwLock::new(true),
         });
         state.set_host_page_clean(0);
         state.set_host_page_clean(sim_host_ps);

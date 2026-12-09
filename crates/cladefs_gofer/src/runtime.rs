@@ -7,7 +7,8 @@
 //! `/mnt/cell`, uploads and starts `cladefs-lisafsd --shared-session` over `AF_VSOCK`, and
 //! provides a [`VsockRpcBackend`] for [`crate::transport`].
 
-use crate::external_dax::ExternalDaxDisk;
+use crate::external_dax::{DaxHostReader, ExternalDaxDisk};
+use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats};
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail, ensure};
 use cladefs_core::CellId;
@@ -15,8 +16,8 @@ use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{MAX_ALLOWED_MESSAGE_SIZE, Mid, SOCK_HEADER_LEN, SockHeader};
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_host::{DaxDevice, UnkernelVm, VmConfig, VsockStream};
 
@@ -41,7 +42,7 @@ impl GoferVmConfig {
             kernel,
             initrd: None,
             lisafsd_bin,
-            memory_mib: 512,
+            memory_mib: 256,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
         }
@@ -54,6 +55,7 @@ pub struct GoferVm {
     guest_pid: u32,
     vsock_port: u32,
     read_only: bool,
+    dax_reader: Option<Arc<dyn DaxHostReader>>,
 }
 
 impl GoferVm {
@@ -65,13 +67,24 @@ impl GoferVm {
         cfg: &GoferVmConfig,
     ) -> Result<Self> {
         let disk = ExternalDaxDisk::open(vm_socket, cell, cfg.read_only)?;
-        Self::start_with_disk(Box::new(disk), cfg)
+        let reader: Arc<dyn DaxHostReader> = Arc::new(disk.host_reader());
+        Self::start_with_disk_and_reader(Box::new(disk), Some(reader), cfg)
     }
 
     /// Boots `unkernel` with any [`DaxDevice`] (e.g. [`ExternalDaxDisk`] in production or a
     /// [`unkernel_host::MemoryDaxDisk`] XFS image in tests), mounts XFS, and starts
     /// `cladefs-lisafsd --shared-session`.
     pub fn start_with_disk(disk: Box<dyn DaxDevice>, cfg: &GoferVmConfig) -> Result<Self> {
+        Self::start_with_disk_and_reader(disk, None, cfg)
+    }
+
+    /// Boots `unkernel` with `disk` and an optional host-side [`DaxHostReader`] enabling the
+    /// `FIEMAP` direct-read bypass in [`VsockRpcBackend`].
+    pub fn start_with_disk_and_reader(
+        disk: Box<dyn DaxDevice>,
+        dax_reader: Option<Arc<dyn DaxHostReader>>,
+        cfg: &GoferVmConfig,
+    ) -> Result<Self> {
         ensure!(v8_wasm::is_available(), "in-process V8 is not linked in this build");
 
         let kernel_bytes = std::fs::read(&cfg.kernel)
@@ -94,9 +107,13 @@ impl GoferVm {
 
         let vm = Arc::new(UnkernelVm::boot(vm_cfg).context("booting unkernel VM")?);
         match setup_guest(&vm, cfg.read_only, &bin_bytes, cfg.vsock_port) {
-            Ok(guest_pid) => {
-                Ok(Self { vm, guest_pid, vsock_port: cfg.vsock_port, read_only: cfg.read_only })
-            }
+            Ok(guest_pid) => Ok(Self {
+                vm,
+                guest_pid,
+                vsock_port: cfg.vsock_port,
+                read_only: cfg.read_only,
+                dax_reader,
+            }),
             Err(err) => {
                 // Returning the primary `setup_guest` error; best-effort VM teardown without commit.
                 let _ = vm.stop(false);
@@ -112,6 +129,8 @@ impl GoferVm {
             port: self.vsock_port,
             active_client: Arc::new(AtomicBool::new(false)),
             next_generation: AtomicU64::new(1),
+            dax_reader: self.dax_reader.clone(),
+            last_fiemap: Mutex::new(None),
         })
     }
 
@@ -163,6 +182,16 @@ pub struct VsockRpcBackend {
     port: u32,
     active_client: Arc<AtomicBool>,
     next_generation: AtomicU64,
+    dax_reader: Option<Arc<dyn DaxHostReader>>,
+    last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
+}
+
+impl VsockRpcBackend {
+    /// Returns the FIEMAP direct-read bypass counters from the most recent client connection.
+    pub fn last_fiemap_stats(&self) -> Option<FiemapStats> {
+        let guard = self.last_fiemap.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|s| s.stats())
+    }
 }
 
 pub struct VsockRpcConnection {
@@ -170,6 +199,7 @@ pub struct VsockRpcConnection {
     port: u32,
     generation: u64,
     active_client: Arc<AtomicBool>,
+    fiemap: Option<Arc<FiemapSessionState>>,
 }
 
 impl Drop for VsockRpcConnection {
@@ -178,52 +208,23 @@ impl Drop for VsockRpcConnection {
     }
 }
 
-pub struct VsockRpcChannel {
+struct RawVsockRpcChannel {
     stream: VsockStream,
+    tx_buf: Vec<u8>,
 }
 
-impl RpcBackend for VsockRpcBackend {
-    type Connection = VsockRpcConnection;
-
-    fn open_connection(&self) -> io::Result<Self::Connection> {
-        if self
-            .active_client
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(io::Error::from_raw_os_error(libc::EBUSY));
-        }
-        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        Ok(VsockRpcConnection {
-            vm: Arc::clone(&self.vm),
-            port: self.port,
-            generation,
-            active_client: Arc::clone(&self.active_client),
-        })
-    }
-}
-
-impl RpcConnection for VsockRpcConnection {
-    type Channel = VsockRpcChannel;
-
-    fn open_channel(&self) -> io::Result<Self::Channel> {
-        let mut stream = self.vm.connect_vsock(self.port, CONNECT_TIMEOUT).map_err(|err| {
-            io::Error::other(format!("vsock connect port {}: {err:#}", self.port))
-        })?;
-        stream.write_all(&self.generation.to_le_bytes())?;
-        Ok(VsockRpcChannel { stream })
-    }
-}
-
-impl RpcChannel for VsockRpcChannel {
+impl RpcChannel for RawVsockRpcChannel {
     fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::from_raw_os_error(libc::EMSGSIZE))?;
         let hdr = SockHeader { payload_len: len, mid }.encode();
-        self.stream.write_all(&hdr)?;
-        if !payload.is_empty() {
-            self.stream.write_all(payload)?;
-        }
+        // Coalesce header + payload into one `write_all` so `unkernel_host::vsock` emits a
+        // single vsock packet and a single `IRQ_VSOCK` interrupt per RPC.
+        self.tx_buf.clear();
+        self.tx_buf.reserve(SOCK_HEADER_LEN + payload.len());
+        self.tx_buf.extend_from_slice(&hdr);
+        self.tx_buf.extend_from_slice(payload);
+        self.stream.write_all(&self.tx_buf)?;
         let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
         self.stream.read_exact(&mut resp_hdr)?;
         let decoded = SockHeader::decode(&resp_hdr);
@@ -238,11 +239,71 @@ impl RpcChannel for VsockRpcChannel {
     }
 }
 
+enum VsockRpcChannelInner {
+    Raw(RawVsockRpcChannel),
+    Fiemap(FiemapInterceptChannel<RawVsockRpcChannel>),
+}
+
+pub struct VsockRpcChannel(VsockRpcChannelInner);
+
+impl RpcBackend for VsockRpcBackend {
+    type Connection = VsockRpcConnection;
+
+    fn open_connection(&self) -> io::Result<Self::Connection> {
+        if self
+            .active_client
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let fiemap = self.dax_reader.as_ref().map(|r| FiemapSessionState::new(Arc::clone(r)));
+        if let Some(session) = &fiemap {
+            *self.last_fiemap.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(session));
+        }
+        Ok(VsockRpcConnection {
+            vm: Arc::clone(&self.vm),
+            port: self.port,
+            generation,
+            active_client: Arc::clone(&self.active_client),
+            fiemap,
+        })
+    }
+}
+
+impl RpcConnection for VsockRpcConnection {
+    type Channel = VsockRpcChannel;
+
+    fn open_channel(&self) -> io::Result<Self::Channel> {
+        let mut stream = self.vm.connect_vsock(self.port, CONNECT_TIMEOUT).map_err(|err| {
+            io::Error::other(format!("vsock connect port {}: {err:#}", self.port))
+        })?;
+        stream.write_all(&self.generation.to_le_bytes())?;
+        let raw = RawVsockRpcChannel { stream, tx_buf: Vec::with_capacity(4096) };
+        match &self.fiemap {
+            Some(session) => Ok(VsockRpcChannel(VsockRpcChannelInner::Fiemap(
+                FiemapInterceptChannel::new(raw, Arc::clone(session)),
+            ))),
+            None => Ok(VsockRpcChannel(VsockRpcChannelInner::Raw(raw))),
+        }
+    }
+}
+
+impl RpcChannel for VsockRpcChannel {
+    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+        match &mut self.0 {
+            VsockRpcChannelInner::Raw(ch) => ch.call(mid, payload),
+            VsockRpcChannelInner::Fiemap(ch) => ch.call(mid, payload),
+        }
+    }
+}
+
 fn setup_guest(vm: &UnkernelVm, read_only: bool, bin_bytes: &[u8], vsock_port: u32) -> Result<u32> {
     let mount_opts = if read_only {
-        "ro,norecovery,dax=always,nodev,nosuid"
+        "ro,norecovery,dax=always,noatime,nodev,nosuid"
     } else {
-        "dax=always,discard,nodev,nosuid"
+        "dax=always,noatime,nodev,nosuid"
     };
     exec_checked(
         vm,
@@ -448,18 +509,23 @@ mod tests {
             );
             return;
         };
-        if Command::new("mkfs.xfs").arg("-V").output().is_err() {
+        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
+            .into_iter()
+            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
+        let Some(mkfs_xfs) = mkfs_xfs else {
             eprintln!("skipping GoferVm XFS E2E test: mkfs.xfs not installed");
             return;
-        }
+        };
 
         let dir = tempfile::tempdir().unwrap();
-        let disk_size: u64 = 64 * 1024 * 1024;
+        // xfsprogs 6.x rejects filesystems smaller than 300 MB; the image is sparse so only
+        // non-zero metadata chunks are written to the cell below.
+        let disk_size: u64 = 320 * 1024 * 1024;
         let xfs_img = dir.path().join("cell.xfs");
         let f = std::fs::File::create(&xfs_img).unwrap();
         f.set_len(disk_size).unwrap();
         drop(f);
-        let status = Command::new("mkfs.xfs")
+        let status = Command::new(mkfs_xfs)
             .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
             .arg(&xfs_img)
             .status()
@@ -546,6 +612,7 @@ mod tests {
         {
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
             let backend = gofer_vm.rpc_backend();
+            let backend_stats = Arc::clone(&backend);
             let sock_path = dir.path().join("gofer-ro.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -591,6 +658,11 @@ mod tests {
             drop(client);
             stop.store(true, Ordering::Release);
             srv.join().unwrap();
+            let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+            assert!(
+                stats.pread_bypass_hits >= 1,
+                "expected host FIEMAP direct-read bypass hit on real XFS cell, got {stats:?}"
+            );
             gofer_vm.stop().unwrap();
         }
     }

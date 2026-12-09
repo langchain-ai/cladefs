@@ -47,7 +47,7 @@ fn main() {
     let mut kernel: Option<PathBuf> = None;
     let mut initrd: Option<PathBuf> = None;
     let mut lisafsd_bin: Option<PathBuf> = None;
-    let mut memory_mib: u64 = 512;
+    let mut memory_mib: u64 = 256;
     let mut vsock_port: u32 = DEFAULT_VSOCK_PORT;
     let mut read_only = false;
     let mut listen_sock: Option<PathBuf> = None;
@@ -142,7 +142,13 @@ fn main() {
         }
     };
     let backend = gofer_vm.rpc_backend();
+    let backend_stats = Arc::clone(&backend);
     let serve_res = serve_endpoint(listen_sock, io_fd, backend, stop);
+    if std::env::var_os("CLADEFS_GOFER_STATS").is_some()
+        && let Some(stats) = backend_stats.last_fiemap_stats()
+    {
+        eprintln!("cladefs-gofer: fiemap {stats:?}");
+    }
     let stop_res = gofer_vm.stop();
     if let Err(err) = serve_res {
         eprintln!("cladefs-gofer: serve failed: {err}");

@@ -12,16 +12,18 @@
 //! `cladefs-gofer` share one `FDID` table over parallel `AF_VSOCK` streams).
 
 use crate::wire::{
-    self, CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, Fdid, INVALID_FDID,
-    Inode, MAX_ALLOWED_MESSAGE_SIZE, MAX_BATCH_FDS, MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR,
-    MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR, MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR,
-    MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT,
-    MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT,
-    MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK,
-    MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID, SET_STAT_SUPPORTED_MASK, SOCK_HEADER_LEN,
-    STATX_ATIME, STATX_BASIC_STATS, STATX_GID, STATX_MODE, STATX_MTIME, STATX_SIZE, STATX_UID,
-    SetStatReq, SetStatResp, SockHeader, StatFs, Statx, StatxTimestamp, UTIME_OMIT,
-    WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer, is_safe_name,
+    self, CreateCommon, Cursor, DEFAULT_MAX_MESSAGE_SIZE, Dirent64, ErrorResp, FIEMAP_EXTENT_LAST,
+    Fdid, FiemapExtentWire, FiemapReq, FiemapResp, INVALID_FDID, Inode, MAX_ALLOWED_MESSAGE_SIZE,
+    MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR, MID_FALLOCATE,
+    MID_FGET_XATTR, MID_FLIST_XATTR, MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT,
+    MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_LINK_AT, MID_MKDIR_AT,
+    MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE,
+    MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT,
+    MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID, SET_STAT_SUPPORTED_MASK,
+    SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID, STATX_MODE, STATX_MTIME,
+    STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, SockHeader, StatFs, Statx, StatxTimestamp,
+    UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
+    is_safe_name,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -394,6 +396,7 @@ impl Session {
             MID_FSET_XATTR => self.handle_fset_xattr(payload),
             MID_FLIST_XATTR => self.handle_flist_xattr(payload),
             MID_FREMOVE_XATTR => self.handle_fremove_xattr(payload),
+            MID_INTERNAL_FIEMAP => self.handle_internal_fiemap(payload),
             MID_ERROR => Err(libc::EINVAL),
             _ => Err(libc::EOPNOTSUPP),
         };
@@ -963,6 +966,157 @@ impl Session {
         out.truncate(8 + read_total);
         out[..8].copy_from_slice(&(read_total as u64).to_le_bytes());
         Ok(out)
+    }
+
+    fn handle_internal_fiemap(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+        const STATX_ATTR_DAX: u64 = 0x0020_0000;
+        const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+
+        /// Linux UAPI `struct statx` (256 bytes, identical across x86_64 and aarch64).
+        #[repr(C)]
+        struct LinuxStatx {
+            stx_mask: u32,
+            stx_blksize: u32,
+            stx_attributes: u64,
+            stx_nlink: u32,
+            stx_uid: u32,
+            stx_gid: u32,
+            stx_mode: u16,
+            _spare0: u16,
+            stx_ino: u64,
+            stx_size: u64,
+            stx_blocks: u64,
+            stx_attributes_mask: u64,
+            _rest: [u8; 192],
+        }
+        const _: () = {
+            assert!(std::mem::size_of::<LinuxStatx>() == 256);
+            assert!(std::mem::offset_of!(LinuxStatx, stx_attributes) == 0x08);
+            assert!(std::mem::offset_of!(LinuxStatx, stx_attributes_mask) == 0x38);
+        };
+
+        #[repr(C)]
+        struct LinuxFiemap {
+            fm_start: u64,
+            fm_length: u64,
+            fm_flags: u32,
+            fm_mapped_extents: u32,
+            fm_extent_count: u32,
+            fm_reserved: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct LinuxFiemapExtent {
+            fe_logical: u64,
+            fe_physical: u64,
+            fe_length: u64,
+            fe_reserved64: [u64; 2],
+            fe_flags: u32,
+            fe_reserved: [u32; 3],
+        }
+
+        let mut c = Cursor::new(payload);
+        let req = FiemapReq::decode(&mut c).map_err(|_| libc::EIO)?;
+        let max_extents = req.max_extents.clamp(1, MAX_FIEMAP_EXTENTS);
+
+        let entry = self.lookup_open(req.fd)?;
+        let FdEntry::Open(ofd) = &*entry else {
+            return Err(libc::EBADF);
+        };
+        if !ofd.readable {
+            return Err(libc::EBADF);
+        }
+
+        let raw_fd = ofd.fd.as_raw_fd();
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `raw_fd` is a valid open file descriptor.
+        if unsafe { libc::fstat(raw_fd, st.as_mut_ptr()) } != 0 {
+            return Err(last_errno());
+        }
+        // SAFETY: `fstat` succeeded.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(libc::EINVAL);
+        }
+
+        // Fail closed unless the kernel explicitly reports `STATX_ATTR_DAX` on this inode:
+        // XFS with `dax=always` can silently disable DAX and fall back to the guest page cache
+        // on non-DAX devices, in which case host-side DAX bypass reads would observe stale bytes.
+        let mut stx = std::mem::MaybeUninit::<LinuxStatx>::zeroed();
+        // SAFETY: `raw_fd` is valid, `""` is NUL-terminated, and `stx` is a 256-byte `struct statx`.
+        let stx_rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                raw_fd as libc::c_int,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH as libc::c_int,
+                STATX_BASIC_STATS as libc::c_uint,
+                stx.as_mut_ptr(),
+            )
+        };
+        if stx_rc != 0 {
+            return Err(libc::EOPNOTSUPP);
+        }
+        // SAFETY: `statx` succeeded and initialized `stx`.
+        let stx = unsafe { stx.assume_init() };
+        let dax_active = (stx.stx_attributes_mask & STATX_ATTR_DAX) != 0
+            && (stx.stx_attributes & STATX_ATTR_DAX) != 0;
+        if !dax_active {
+            return Err(libc::EOPNOTSUPP);
+        }
+
+        let hdr_size = std::mem::size_of::<LinuxFiemap>();
+        let ext_size = std::mem::size_of::<LinuxFiemapExtent>();
+        let total_bytes = hdr_size
+            .checked_add((max_extents as usize).checked_mul(ext_size).ok_or(libc::ENOMEM)?)
+            .ok_or(libc::ENOMEM)?;
+        // Align to `u64` (8 bytes) matching both `LinuxFiemap` and `LinuxFiemapExtent`.
+        let mut buf = vec![0u64; total_bytes.div_ceil(8)];
+        let hdr_ptr = buf.as_mut_ptr().cast::<LinuxFiemap>();
+        // SAFETY: `buf` is 8-byte aligned and sized for `LinuxFiemap` + `max_extents` entries.
+        unsafe {
+            hdr_ptr.write(LinuxFiemap {
+                fm_start: req.start,
+                fm_length: u64::MAX.saturating_sub(req.start),
+                fm_flags: 0,
+                fm_mapped_extents: 0,
+                fm_extent_count: max_extents,
+                fm_reserved: 0,
+            });
+            if libc::ioctl(raw_fd, FS_IOC_FIEMAP as _, hdr_ptr) != 0 {
+                return Err(last_errno());
+            }
+        }
+        // SAFETY: `ioctl(FS_IOC_FIEMAP)` succeeded and populated `hdr_ptr` and `fm_mapped_extents`.
+        let mapped = unsafe { (*hdr_ptr).fm_mapped_extents }.min(max_extents) as usize;
+        let ext_base =
+            // SAFETY: `hdr_size` bytes past `hdr_ptr` is the start of `fm_extents[0]`, within `buf`.
+            unsafe { buf.as_ptr().cast::<u8>().add(hdr_size).cast::<LinuxFiemapExtent>() };
+        let mut extents = Vec::with_capacity(mapped);
+        for i in 0..mapped {
+            // SAFETY: `i < mapped <= max_extents`, within `buf`.
+            let ext = unsafe { *ext_base.add(i) };
+            extents.push(FiemapExtentWire {
+                logical: ext.fe_logical,
+                physical: ext.fe_physical,
+                length: ext.fe_length,
+                flags: ext.fe_flags,
+            });
+        }
+        let complete = extents.last().is_none_or(|e| (e.flags & FIEMAP_EXTENT_LAST) != 0);
+        let resp = FiemapResp {
+            dev_major: libc::major(st.st_dev),
+            dev_minor: libc::minor(st.st_dev),
+            ino: st.st_ino,
+            file_size: st.st_size.max(0) as u64,
+            complete,
+            extents,
+        };
+        let mut w = Writer::with_capacity(32 + mapped * FiemapExtentWire::WIRE_SIZE);
+        resp.encode(&mut w).map_err(|_| libc::EIO)?;
+        Ok(w.into_vec())
     }
 
     fn handle_mkdir_at(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
@@ -1864,11 +2018,13 @@ fn serve_stream_fd(
 ) -> std::io::Result<()> {
     let raw_fd = stream.as_raw_fd();
     let max_msg = session.export.config.max_message_size as usize;
+    let mut reader = StreamReader::new(raw_fd);
     let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
     let mut payload_buf = Vec::new();
+    let mut tx_frame = Vec::with_capacity(4096);
 
     while !stop.load(Ordering::Acquire) {
-        if !read_exact_fd_or_eof(raw_fd, &mut hdr_buf, &stop)? {
+        if !reader.read_exact_or_eof(&mut hdr_buf, &stop)? {
             return Ok(());
         }
         let hdr = SockHeader::decode(&hdr_buf);
@@ -1876,11 +2032,11 @@ fn serve_stream_fd(
         if payload_len > max_msg {
             let (err_mid, err_body) = encode_error(libc::EIO);
             // Best-effort error reply before closing oversized framing connection.
-            let _ = write_sock_frame_fd(raw_fd, err_mid, &err_body, &stop);
+            let _ = write_sock_frame_fd(raw_fd, err_mid, &err_body, &mut tx_frame, &stop);
             return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
         }
         payload_buf.resize(payload_len, 0);
-        if payload_len > 0 && !read_exact_fd_or_eof(raw_fd, &mut payload_buf, &stop)? {
+        if payload_len > 0 && !reader.read_exact_or_eof(&mut payload_buf, &stop)? {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -1890,21 +2046,117 @@ fn serve_stream_fd(
             ));
         }
         let (resp_mid, resp_body) = session.dispatch(hdr.mid, &payload_buf);
-        write_sock_frame_fd(raw_fd, resp_mid, &resp_body, &stop)?;
+        write_sock_frame_fd(raw_fd, resp_mid, &resp_body, &mut tx_frame, &stop)?;
     }
     Ok(())
+}
+
+/// Buffered non-blocking reader for sock-framed LISAFS streams.
+///
+/// Reads up to 64 KiB per `recv(MSG_DONTWAIT)` so a coalesced header+payload frame is consumed in
+/// a single syscall, falling back to `poll(POLLIN)` only on `EAGAIN`.
+struct StreamReader {
+    fd: RawFd,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+}
+
+impl StreamReader {
+    fn new(fd: RawFd) -> Self {
+        Self { fd, buf: vec![0u8; 64 * 1024], pos: 0, len: 0 }
+    }
+
+    fn read_exact_or_eof(&mut self, out: &mut [u8], stop: &AtomicBool) -> std::io::Result<bool> {
+        let mut got = 0usize;
+        while got < out.len() {
+            if self.pos < self.len {
+                let avail = self.len - self.pos;
+                let take = avail.min(out.len() - got);
+                out[got..got + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                got += take;
+                continue;
+            }
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let remaining = out.len() - got;
+            // For large payloads, receive directly into `out` to avoid an extra copy.
+            let n = if remaining >= self.buf.len() {
+                // SAFETY: `self.fd` is a valid stream socket and `out[got..]` is writable.
+                unsafe {
+                    libc::recv(
+                        self.fd,
+                        out[got..].as_mut_ptr().cast(),
+                        remaining,
+                        libc::MSG_DONTWAIT,
+                    )
+                }
+            } else {
+                self.pos = 0;
+                self.len = 0;
+                // SAFETY: `self.fd` is a valid stream socket and `self.buf` is writable.
+                let r = unsafe {
+                    libc::recv(
+                        self.fd,
+                        self.buf.as_mut_ptr().cast(),
+                        self.buf.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if r > 0 {
+                    self.len = r as usize;
+                    continue;
+                }
+                r
+            };
+            if n > 0 {
+                got += n as usize;
+                continue;
+            }
+            if n == 0 {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                return if got == 0 {
+                    Ok(false)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated LISAFS stream",
+                    ))
+                };
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                let _ = poll_events(self.fd, libc::POLLIN, 200)?;
+                continue;
+            }
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
 }
 
 fn write_sock_frame_fd(
     fd: RawFd,
     mid: Mid,
     payload: &[u8],
+    frame: &mut Vec<u8>,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EMSGSIZE))?;
     let hdr = SockHeader { payload_len: len, mid }.encode();
-    let mut frame = Vec::with_capacity(SOCK_HEADER_LEN + payload.len());
+    frame.clear();
+    frame.reserve(SOCK_HEADER_LEN + payload.len());
     frame.extend_from_slice(&hdr);
     frame.extend_from_slice(payload);
 
@@ -1912,9 +2164,6 @@ fn write_sock_frame_fd(
     while sent < frame.len() {
         if stop.load(Ordering::Acquire) {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "server stopping"));
-        }
-        if !poll_events(fd, libc::POLLOUT, 200)? {
-            continue;
         }
         let chunk = &frame[sent..];
         // SAFETY: `fd` is a valid stream socket and `chunk` is readable for `chunk.len()` bytes.
@@ -1928,8 +2177,11 @@ fn write_sock_frame_fd(
         };
         if n < 0 {
             let e = std::io::Error::last_os_error();
-            if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
-            {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                let _ = poll_events(fd, libc::POLLOUT, 200)?;
                 continue;
             }
             return Err(e);
@@ -1951,17 +2203,17 @@ fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> std::io
         if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if !poll_events(fd, libc::POLLIN, 200)? {
-            continue;
-        }
         // SAFETY: `fd` is a valid stream socket and `buf[got..]` is writable.
         let n = unsafe {
             libc::recv(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got, libc::MSG_DONTWAIT)
         };
         if n < 0 {
             let e = std::io::Error::last_os_error();
-            if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
-            {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                let _ = poll_events(fd, libc::POLLIN, 200)?;
                 continue;
             }
             if stop.load(Ordering::Acquire) {
@@ -2581,7 +2833,8 @@ mod tests {
         let never_stop = AtomicBool::new(false);
 
         let send_recv = |sock: &UnixStream, mid: Mid, payload: &[u8]| -> (Mid, Vec<u8>) {
-            write_sock_frame_fd(sock.as_raw_fd(), mid, payload, &never_stop).unwrap();
+            let mut frame = Vec::new();
+            write_sock_frame_fd(sock.as_raw_fd(), mid, payload, &mut frame, &never_stop).unwrap();
             let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
             assert!(read_exact_fd_or_eof(sock.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
             let hdr = SockHeader::decode(&hdr_buf);
@@ -2710,8 +2963,7 @@ mod tests {
                 // Close only the OpenFD while keeping the ControlFD live, matching gVisor's
                 // Sentry dentry cache.
                 let mut cw = Writer::new();
-                cw.u32(1);
-                cw.u64(open_fd);
+                cw.fd_array(&[open_fd]).unwrap();
                 let (cmid, _) = session.dispatch(MID_CLOSE, cw.as_slice());
                 assert_eq!(cmid, MID_CLOSE);
             }
@@ -2752,5 +3004,99 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn internal_fiemap_maps_regular_file_and_rejects_invalid_fds() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let session = Session::new(export);
+
+        let (mid, body) = session.dispatch(MID_MOUNT, &[]);
+        assert_eq!(mid, MID_MOUNT);
+        let mount = MountResp::decode(&mut Cursor::new(&body)).unwrap();
+        assert!(!mount.supported_ms.contains(&MID_INTERNAL_FIEMAP));
+        let root = mount.root.control_fd;
+
+        // Create and write a regular file.
+        let mut w = Writer::new();
+        CreateCommon { dir_fd: root, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+        w.u32(libc::O_RDWR as u32);
+        w.sized_bytes(b"mapped.bin").unwrap();
+        let (mid, body) = session.dispatch(MID_OPEN_CREATE_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_CREATE_AT);
+        let mut c = Cursor::new(&body);
+        let file_inode = Inode::decode(&mut c).unwrap();
+        let rw_fd = c.u64().unwrap();
+
+        let data = vec![0x5Au8; 8192];
+        let mut pw = Writer::new();
+        pw.u64(0);
+        pw.u64(rw_fd);
+        pw.u32(data.len() as u32);
+        pw.bytes(&data);
+        let (mid, _) = session.dispatch(MID_PWRITE, pw.as_slice());
+        assert_eq!(mid, MID_PWRITE);
+
+        // Flush so ext4/xfs materialize extents if not tmpfs.
+        let mut fw = Writer::new();
+        fw.fd_array(&[rw_fd]).unwrap();
+        let (mid, _) = session.dispatch(MID_FSYNC, fw.as_slice());
+        assert_eq!(mid, MID_FSYNC);
+
+        // ControlFD must be rejected with EBADF.
+        let mut req = Writer::new();
+        FiemapReq { fd: file_inode.control_fd, start: 0, max_extents: 16 }.encode(&mut req);
+        assert_eq!(
+            decode_errno(session.dispatch(MID_INTERNAL_FIEMAP, req.as_slice())),
+            libc::EBADF
+        );
+
+        // O_WRONLY OpenFD must be rejected with EBADF.
+        let mut ow = Writer::new();
+        ow.u64(file_inode.control_fd);
+        ow.u32(libc::O_WRONLY as u32);
+        ow.u32(0);
+        let (mid, body) = session.dispatch(MID_OPEN_AT, ow.as_slice());
+        assert_eq!(mid, MID_OPEN_AT);
+        let wo_fd = Cursor::new(&body).u64().unwrap();
+        let mut req = Writer::new();
+        FiemapReq { fd: wo_fd, start: 0, max_extents: 16 }.encode(&mut req);
+        assert_eq!(
+            decode_errno(session.dispatch(MID_INTERNAL_FIEMAP, req.as_slice())),
+            libc::EBADF
+        );
+
+        // Directory OpenFD must be rejected with EINVAL.
+        let mut dow = Writer::new();
+        dow.u64(root);
+        dow.u32(libc::O_RDONLY as u32);
+        dow.u32(0);
+        let (mid, body) = session.dispatch(MID_OPEN_AT, dow.as_slice());
+        assert_eq!(mid, MID_OPEN_AT);
+        let dir_open = Cursor::new(&body).u64().unwrap();
+        let mut req = Writer::new();
+        FiemapReq { fd: dir_open, start: 0, max_extents: 16 }.encode(&mut req);
+        assert_eq!(
+            decode_errno(session.dispatch(MID_INTERNAL_FIEMAP, req.as_slice())),
+            libc::EINVAL
+        );
+
+        // Readable regular file must fail closed with EOPNOTSUPP on non-DAX filesystems
+        // (STATX_ATTR_DAX absent) or return valid FIEMAP extents if running on a DAX filesystem.
+        let mut req = Writer::new();
+        FiemapReq { fd: rw_fd, start: 0, max_extents: 16 }.encode(&mut req);
+        let (mid, body) = session.dispatch(MID_INTERNAL_FIEMAP, req.as_slice());
+        if mid == MID_INTERNAL_FIEMAP {
+            let resp = FiemapResp::decode(&mut Cursor::new(&body)).unwrap();
+            assert_eq!(resp.ino, file_inode.stat.ino);
+            assert_eq!(resp.file_size, 8192);
+            assert!(resp.complete);
+            assert!(!resp.extents.is_empty());
+            assert!(resp.extents.iter().map(|e| e.length).sum::<u64>() >= 8192);
+        } else {
+            let err = decode_errno((mid, body));
+            assert_eq!(err, libc::EOPNOTSUPP, "expected fail-closed EOPNOTSUPP on non-DAX file");
+        }
     }
 }

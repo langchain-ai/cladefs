@@ -114,8 +114,17 @@ impl RxState {
             eof: false,
             err: None,
             #[cfg(target_os = "linux")]
-            eventfd: new_eventfd(0),
+            eventfd: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_eventfd(&mut self) -> Option<RawFd> {
+        if self.eventfd.is_none() {
+            let init = u32::from(self.is_ready());
+            self.eventfd = new_eventfd(init);
+        }
+        self.eventfd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn is_ready(&self) -> bool {
@@ -151,8 +160,17 @@ impl TxState {
             shut_write: false,
             err: None,
             #[cfg(target_os = "linux")]
-            eventfd: new_eventfd(1),
+            eventfd: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_eventfd(&mut self) -> Option<RawFd> {
+        if self.eventfd.is_none() {
+            let init = u32::from(self.is_writable());
+            self.eventfd = new_eventfd(init);
+        }
+        self.eventfd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn is_writable(&self) -> bool {
@@ -169,6 +187,22 @@ impl TxState {
             }
         }
     }
+}
+
+fn deque_drain_into(buf: &mut VecDeque<u8>, out: &mut [u8]) -> usize {
+    let n = out.len().min(buf.len());
+    if n == 0 {
+        return 0;
+    }
+    let (front, back) = buf.as_slices();
+    let first = n.min(front.len());
+    out[..first].copy_from_slice(&front[..first]);
+    if first < n {
+        let rest = n - first;
+        out[first..n].copy_from_slice(&back[..rest]);
+    }
+    buf.drain(..n);
+    n
 }
 
 pub(crate) struct StreamShared {
@@ -231,13 +265,17 @@ impl StreamShared {
     }
 
     fn take_tx(&self, max: usize) -> Vec<u8> {
+        let mut tx = self.shared_take_tx_locked(max);
+        tx.shrink_to_fit();
+        tx
+    }
+
+    fn shared_take_tx_locked(&self, max: usize) -> Vec<u8> {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let n = max.min(tx.buf.len());
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            if let Some(b) = tx.buf.pop_front() {
-                out.push(b);
-            }
+        let mut out = vec![0u8; n];
+        if n > 0 {
+            deque_drain_into(&mut tx.buf, &mut out);
         }
         tx.sync_eventfd();
         if n > 0 {
@@ -278,26 +316,14 @@ impl VsockStream {
     /// will not return `WouldBlock` (data buffered, EOF, or error).
     #[cfg(target_os = "linux")]
     pub fn rx_poll_fd(&self) -> Option<RawFd> {
-        self.shared
-            .rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .eventfd
-            .as_ref()
-            .map(AsRawFd::as_raw_fd)
+        self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).ensure_eventfd()
     }
 
     /// Returns a Linux `eventfd` that is readable (`POLLIN`) whenever `try_write`
     /// has room (or the connection has closed/errored).
     #[cfg(target_os = "linux")]
     pub fn tx_poll_fd(&self) -> Option<RawFd> {
-        self.shared
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .eventfd
-            .as_ref()
-            .map(AsRawFd::as_raw_fd)
+        self.shared.tx.lock().unwrap_or_else(|e| e.into_inner()).ensure_eventfd()
     }
 
     /// Pushes bytes back onto the front of the RX queue (used by `kwtty`
@@ -321,10 +347,7 @@ impl VsockStream {
         }
         let mut rx = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner());
         if !rx.buf.is_empty() {
-            let n = out.len().min(rx.buf.len());
-            for byte in out.iter_mut().take(n) {
-                *byte = rx.buf.pop_front().unwrap_or(0);
-            }
+            let n = deque_drain_into(&mut rx.buf, out);
             rx.sync_eventfd();
             drop(rx);
             (self.notify)(VsockAction::Consumed {
@@ -351,10 +374,7 @@ impl VsockStream {
         let mut rx = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if !rx.buf.is_empty() {
-                let n = out.len().min(rx.buf.len());
-                for byte in out.iter_mut().take(n) {
-                    *byte = rx.buf.pop_front().unwrap_or(0);
-                }
+                let n = deque_drain_into(&mut rx.buf, out);
                 rx.sync_eventfd();
                 drop(rx);
                 (self.notify)(VsockAction::Consumed {

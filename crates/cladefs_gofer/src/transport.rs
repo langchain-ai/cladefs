@@ -14,8 +14,8 @@ use crate::flipcall::{
 };
 use cladefs_lisafs_guest::wire::{
     CHANNEL_HEADER_LEN, ChannelHeader, ChannelResp, Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp,
-    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_MOUNT, Mid, MountResp, SOCK_HEADER_LEN,
-    SockHeader, Writer,
+    MAX_ALLOWED_MESSAGE_SIZE, MID_CHANNEL, MID_ERROR, MID_INTERNAL_FIEMAP, MID_MOUNT, Mid,
+    MountResp, SOCK_HEADER_LEN, SockHeader, Writer,
 };
 use std::io;
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
@@ -193,6 +193,11 @@ fn dispatch_rpc<C: RpcConnection>(
     mgr: &Arc<ChannelManager<C>>,
 ) -> (Mid, Vec<u8>, Vec<OwnedFd>) {
     match mid {
+        // Private host↔guest FIEMAP opcode is never accepted from untrusted Sentry clients.
+        MID_INTERNAL_FIEMAP => {
+            let (m, b) = encode_error(libc::EOPNOTSUPP);
+            (m, b, Vec::new())
+        }
         MID_CHANNEL => match mgr.create_channel() {
             Ok((resp, memfd, fd_sock)) => {
                 let mut w = Writer::with_capacity(16);
@@ -856,6 +861,15 @@ mod tests {
         write_sock_msg(c2.as_raw_fd(), MID_MOUNT, &[], &[], &never_stop).unwrap();
         let (mid, _, _) = recv_sock_msg(c2.as_raw_fd(), 0);
         assert_eq!(mid, MID_MOUNT);
+
+        // Untrusted Sentry clients must never be able to invoke private MID_INTERNAL_FIEMAP.
+        write_sock_msg(c2.as_raw_fd(), MID_INTERNAL_FIEMAP, &[0u8; 20], &[], &never_stop).unwrap();
+        let (mid, body, _) = recv_sock_msg(c2.as_raw_fd(), 0);
+        assert_eq!(mid, MID_ERROR);
+        assert_eq!(
+            ErrorResp::decode(&mut Cursor::new(&body)).unwrap().errno,
+            libc::EOPNOTSUPP as u32
+        );
 
         // Client 2 sends a partial 3-byte frame header and stalls; setting `stop` (SIGTERM)
         // must wake and drain the listener promptly without hanging (#5512).

@@ -16,6 +16,7 @@
 #![cfg(all(target_os = "linux", not(madsim)))]
 
 pub mod external_dax;
+pub mod fiemap_cache;
 pub mod flipcall;
 pub mod runtime;
 pub mod transport;

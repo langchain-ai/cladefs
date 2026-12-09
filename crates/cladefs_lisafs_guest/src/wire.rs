@@ -83,6 +83,29 @@ pub const MID_CONNECT_WITH_CREDS: Mid = 32;
 pub const MID_RENAME_AT2: Mid = 33;
 pub const MID_CONNECT_WITH_GROUPS: Mid = 34;
 
+/// Private host↔guest opcode (`cladefs-gofer` ↔ `cladefs-lisafsd`) querying an open regular
+/// file's physical block-device extent map (`FS_IOC_FIEMAP`).
+///
+/// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
+/// untrusted Sentry-facing transport boundary (`transport.rs`).
+pub const MID_INTERNAL_FIEMAP: Mid = 0xFF01;
+
+/// Maximum extents returned in a single `MID_INTERNAL_FIEMAP` response.
+pub const MAX_FIEMAP_EXTENTS: u32 = 256;
+
+// Linux `FIEMAP_EXTENT_*` flags (`include/uapi/linux/fiemap.h`).
+pub const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
+pub const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0000_0002;
+pub const FIEMAP_EXTENT_DELALLOC: u32 = 0x0000_0004;
+pub const FIEMAP_EXTENT_ENCODED: u32 = 0x0000_0008;
+pub const FIEMAP_EXTENT_DATA_ENCRYPTED: u32 = 0x0000_0080;
+pub const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x0000_0100;
+pub const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0000_0200;
+pub const FIEMAP_EXTENT_DATA_TAIL: u32 = 0x0000_0400;
+pub const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0000_0800;
+pub const FIEMAP_EXTENT_MERGED: u32 = 0x0000_1000;
+pub const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
+
 // `WalkStatus` values (`pkg/lisafs/message.go`).
 pub const WALK_SUCCESS: u8 = 0;
 pub const WALK_COMPONENT_DOES_NOT_EXIST: u8 = 1;
@@ -646,6 +669,107 @@ impl SetStatResp {
 
     pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
         Ok(Self { failure_mask: c.u32()?, failure_errno: c.u32()? })
+    }
+}
+
+/// Request payload for [`MID_INTERNAL_FIEMAP`] (20 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FiemapReq {
+    pub fd: Fdid,
+    pub start: u64,
+    pub max_extents: u32,
+}
+
+impl FiemapReq {
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.fd);
+        w.u64(self.start);
+        w.u32(self.max_extents);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self { fd: c.u64()?, start: c.u64()?, max_extents: c.u32()? })
+    }
+}
+
+/// Single physical extent entry in [`FiemapResp`] (28 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FiemapExtentWire {
+    pub logical: u64,
+    pub physical: u64,
+    pub length: u64,
+    pub flags: u32,
+}
+
+impl FiemapExtentWire {
+    pub const WIRE_SIZE: usize = 28;
+
+    pub fn encode(&self, w: &mut Writer) {
+        w.u64(self.logical);
+        w.u64(self.physical);
+        w.u64(self.length);
+        w.u32(self.flags);
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        Ok(Self { logical: c.u64()?, physical: c.u64()?, length: c.u64()?, flags: c.u32()? })
+    }
+}
+
+/// Response payload for [`MID_INTERNAL_FIEMAP`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiemapResp {
+    pub dev_major: u32,
+    pub dev_minor: u32,
+    pub ino: u64,
+    pub file_size: u64,
+    pub complete: bool,
+    pub extents: Vec<FiemapExtentWire>,
+}
+
+impl FiemapResp {
+    pub fn encode(&self, w: &mut Writer) -> Result<(), WireError> {
+        let count = u32::try_from(self.extents.len()).map_err(|_| WireError::Overflow)?;
+        if count > MAX_FIEMAP_EXTENTS {
+            return Err(WireError::TooLarge);
+        }
+        w.u32(self.dev_major);
+        w.u32(self.dev_minor);
+        w.u64(self.ino);
+        w.u64(self.file_size);
+        w.u8(u8::from(self.complete));
+        w.u8(0);
+        w.u16(0);
+        w.u32(count);
+        for ext in &self.extents {
+            ext.encode(w);
+        }
+        Ok(())
+    }
+
+    pub fn decode(c: &mut Cursor<'_>) -> Result<Self, WireError> {
+        let dev_major = c.u32()?;
+        let dev_minor = c.u32()?;
+        let ino = c.u64()?;
+        let file_size = c.u64()?;
+        let complete = c.u8()? != 0;
+        let _pad1 = c.u8()?;
+        let _pad2 = c.u16()?;
+        let count = c.u32()?;
+        if count > MAX_FIEMAP_EXTENTS {
+            return Err(WireError::TooLarge);
+        }
+        let count_usize = count as usize;
+        let need =
+            count_usize.checked_mul(FiemapExtentWire::WIRE_SIZE).ok_or(WireError::Overflow)?;
+        if need > c.remaining() {
+            return Err(WireError::Truncated);
+        }
+        let mut extents = Vec::with_capacity(count_usize);
+        for _ in 0..count_usize {
+            extents.push(FiemapExtentWire::decode(c)?);
+        }
+        Ok(Self { dev_major, dev_minor, ino, file_size, complete, extents })
     }
 }
 
