@@ -4709,15 +4709,20 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     served.join().unwrap();
     let version = control(crate::cells::make_version(daemon, base.clone(), None)).unwrap();
     control(crate::cells::sync(daemon, base)).unwrap();
-    // An ephemeral fork of the version, open in this process as a FUSE disk file's cell is.
-    let fork = |name: &str| {
+    // An ephemeral fork of the version, made; then open in this process as a FUSE disk file's
+    // cell is.
+    let make_fork = |name: &str| {
         let path = root.join(name);
         let to = path.clone();
         let forking = crate::cells::fork_ephemeral_of_version(daemon, base_cell, version, to, None);
         control(forking).unwrap();
-        let arena = default_tenant().unwrap().memory_arena().clone();
-        control(crate::embedded::embed_at(daemon, &path, arena)).unwrap()
+        path
     };
+    let embedded = |path: &Path| {
+        let arena = default_tenant().unwrap().memory_arena().clone();
+        control(crate::embedded::embed_at(daemon, path, arena)).unwrap()
+    };
+    let fork = |name: &str| embedded(&make_fork(name));
     // Reads the block at `offset` of the version's extent through `embedded`'s device.
     let read_through = |embedded: &std::sync::Arc<crate::embedded::EmbeddedCell>, offset: u64| {
         let device = embedded.device().unwrap();
@@ -4765,7 +4770,13 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     // before its window ends.
     cladefs_core::evidence::forget();
     let before = cladefs_core::stats::stats();
-    let two = fork("second");
+    let second = make_fork("second");
+    // Its prediction read as the fork was made, before its child opened, its parts fetched behind
+    // it (board 16958).
+    let predicted = cladefs_core::evidence::predicted_on(&daemon.host, of).expect("read at fork");
+    let predicted = control(predicted).expect("a prediction of the first boot's recording");
+    assert_eq!(predicted.units.len(), 2);
+    let two = embedded(&second);
     control(two.open_cell().evidence().unwrap().prefetched());
     assert_eq!(read_through(&two, UNIT + BLOCK as u64), block(UNIT + BLOCK as u64));
     assert_eq!(read_through(&two, 2 * BLOCK as u64), block(2 * BLOCK as u64));

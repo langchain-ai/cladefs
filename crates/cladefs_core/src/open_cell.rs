@@ -1430,6 +1430,27 @@ impl OpenCell {
         ))
     }
 
+    /// cladefs: of an open cell at a version, about to fork it into a cell of `tenant`'s for a
+    /// guest, begins fetching what its version's evidence of `tenant`'s predicts into the host's
+    /// part cache, as the fork is made, seconds before its child opens and its guest reads: the
+    /// child's extents are the version's (`crate::evidence::prefetch_fork_on`, board 16958).
+    /// Nothing of a cell at no version, revoked, or without a host's part cache.
+    pub fn prefetch_forks_prediction(&self, tenant: u64) {
+        let origin = self.uploader.as_ref().and_then(|up| up.at_version_origin());
+        let Some(origin) = origin else { return };
+        if self.local.keys().is_revoked() || !self.fetcher.keeps_parts() {
+            return;
+        }
+        let reading = crate::evidence::Reading {
+            local: self.local.clone(),
+            arenas: self.arenas.clone(),
+            fetcher: self.fetcher.clone(),
+        };
+        let of = bucket_cell::evidence::Of { origin, tenant };
+        let (bucket, ring) = (self.bucket.clone(), self.local.keys().clone());
+        crate::evidence::prefetch_fork_on(&self.host, of, bucket, ring, reading);
+    }
+
     /// Prefetches resolved disk-cell `(ExtentId, offset, len)` runs in boot order into both
     /// `PartCache` and `ExtentCache` RAM (bounded by `DISK_PREFETCH_MAX_BYTES`).
     pub async fn prefetch_disk_extents(

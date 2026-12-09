@@ -2766,6 +2766,9 @@ pub(super) async fn fork_local_with_fsync(
                 return Err(Errno::EINVAL.into());
             }
         }
+        // What its child's guest will read, fetched as the fork is made, once its asking is found
+        // sound (board 16958, review 1012).
+        kept.open_cell.prefetch_forks_prediction(child_tenant);
         // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         let opened = attached_detailed(daemon, &path, async |keeping| {
@@ -3016,6 +3019,8 @@ pub(super) async fn fork_ephemeral_of_version_in(
         log::warn!("cladefsd: version {version:x} of {cell} for an ephemeral fork: {:?}", err.errno)
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
+    // What its child's guest will read, fetched as the fork is made (board 16958).
+    kept.open_cell.prefetch_forks_prediction(tenant);
     let forked = kept.open_cell.fork_ephemeral_in(&parent_dir, tenant).await.map_err(|err| {
         error_of(
             format_args!("forking {} ephemerally in {}", from.display(), parent_dir.display()),
@@ -3043,6 +3048,8 @@ pub(super) async fn fork_ephemeral_of_version(
         log::warn!("cladefsd: version {version:x} of {cell} for an ephemeral fork: {errno:?}")
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
+    // What its child's guest will read, fetched as the fork is made (board 16958).
+    kept.open_cell.prefetch_forks_prediction(tenant);
     let forked = kept.open_cell.fork_ephemeral(&to, tenant).await.map_err(|err| {
         errno_of(format_args!("forking {} ephemerally to {}", from.display(), to.display()), err)
     });

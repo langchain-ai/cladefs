@@ -297,6 +297,35 @@ fn predict(
     reading.map(|read| read.ok().flatten()).boxed().shared()
 }
 
+/// Begins fetching what `of`'s prediction predicts into the host's part cache, as `reading`, a
+/// cell at `of`'s version, reads its extents, before any fork of it opens: as `cladefsctl
+/// fork-version` makes one, its child opened seconds later for its guest, whose own prefetch then
+/// finds the prediction read, kept by `host_ctx` for the interval ([`EVERY`]), and its parts
+/// fetched or under way, which it joins (board 16958: the transfer behind fork-version and the
+/// mount, not after them). `ring`, the version's cell's keys, reads the evidence. Recorded by none:
+/// the child's opening may still begin the interval's recording. Bounded by the prediction and the
+/// host's fetch budget, as a fork's own; its cell let go of as it ends.
+pub fn prefetch_fork_on(
+    host_ctx: &Arc<crate::Host>,
+    of: Of,
+    bucket: Arc<RoutedBucket>,
+    ring: Arc<Ring>,
+    reading: Reading,
+) {
+    let runtime = reading.fetcher.runtime().clone();
+    let predict = || predict(&runtime, bucket, of, ring);
+    let (predicted, _) = host_ctx.evidence.kept(of, predict, false);
+    // Its own task, which nothing waits for: what it fetches the child's prefetch joins or finds.
+    drop(runtime.spawn(prefetch(predicted, reading, Ahead::Fetched)));
+}
+
+/// What `host_ctx` keeps of `of`'s prediction, if anything: for tests of what reads it, and when.
+#[cfg(any(test, feature = "testing"))]
+pub fn predicted_on(host_ctx: &crate::Host, of: Of) -> Option<Predicted> {
+    let host = host_ctx.evidence.0.lock().unwrap();
+    host.get(&of).and_then(|kept| kept.predicted.as_ref()).map(|(_, predicted)| predicted.clone())
+}
+
 /// How far what a fork's prediction predicts is read ahead of its guest ([`ahead`]), as what reads
 /// the cell says as it opens it (`crate::open_cell::Opening::reading_around_cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
