@@ -102,8 +102,10 @@ fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
     }
     drop((writer, reader));
 
-    // The last connection's close let the cell go: a VM process opens it at once.
+    // The last connection's close let the cell go cleanly (no mapped pages left at EOF): a VM
+    // process opens it at once and the daemon records no reaching-pages disconnects (board 16949).
     drop(cladefs::CellClient::connect_cell(&socket, cell).unwrap());
+    assert_eq!(cladefs::cladefsd::Daemon::process().closed_reaching_pages(), 0);
 
     // Opened again by connections at once, the cell opened once among them, the rows there.
     let threads: Vec<_> = (0..4)
@@ -133,6 +135,8 @@ fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
     connections[0].execute("INSERT INTO log VALUES (2000, 'after', x'02')", []).unwrap();
     assert_eq!(rows(&connections[1]).unwrap(), 806);
     drop(connections);
+    drop(cladefs::CellClient::connect_cell(&socket, cell).unwrap());
+    assert_eq!(cladefs::cladefsd::Daemon::process().closed_reaching_pages(), 0);
 
     // Refused: a cell by its ID, as the VFS once opened cells; a name made up; a journal's name; a
     // granted cell the daemon has not; a granted cell of another kind, a VM's disk, which the

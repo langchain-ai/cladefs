@@ -78,6 +78,35 @@ fn request_window_prepare_install_and_stream_conflict() {
     served.join().unwrap();
 }
 
+/// Board 16949: dropping a `CellClient` with an attached `CustomStage` window automatically
+/// detaches and unmaps the window on `cladefsd` before closing the socket, so `Peer::gone` sees
+/// no mapped pages (`closed_reaching_pages() == 0`) even without an explicit
+/// `detach_custom_window()` call.
+#[test]
+fn custom_stage_drop_unmaps_window_cleanly() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("custom.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let daemon = crate::Daemon::new();
+    let serving = Arc::clone(&daemon);
+    let server = std::thread::spawn(move || serving.serve(listener));
+
+    let unit = cladefs_core::dax::map_unit();
+    let cell =
+        crate::client::CellClient::connect(&socket, dir.path().join("store"), 64 << 20).unwrap();
+    cell.attach_custom_window(Arc::new(NoopCustomStage { size: 4 * unit })).unwrap();
+    futures::executor::block_on(cell.map_zeros_async(0, unit)).unwrap();
+    cell.fault_in(0).unwrap();
+    // Drop without calling `detach_custom_window()` explicitly.
+    drop(cell);
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(daemon.drain(std::time::Duration::from_secs(5))).unwrap();
+    server.join().unwrap();
+    assert_eq!(daemon.closed_reaching_pages(), 0);
+}
+
 #[cfg(target_os = "macos")]
 struct NoopGuestMemory;
 

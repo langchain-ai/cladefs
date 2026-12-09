@@ -146,6 +146,10 @@ pub struct Daemon {
     pub(super) watching_vm_peers: Once,
     /// Count of wedged VM processes (killed but not yet exited past `KILLED_EXITING`).
     pub(super) wedged: AtomicU64,
+    /// Count of peers that closed their connection while still reaching pages (`Peer::gone` with
+    /// `reaching && !let_go`), including same-PID test peers where `Peer::gone` does not signal
+    /// (board 16949).
+    pub(super) closed_reaching_pages: AtomicU64,
     /// Thread pool serving blocking VM requests.
     pool: OnceLock<pool::Pool>,
     /// Read trace output directory (`[telemetry].read_traces_dir`).
@@ -290,6 +294,7 @@ const _: () = {
             parking,
             watching_vm_peers,
             wedged,
+            closed_reaching_pages,
             pool,
             read_traces,
             stats_file,
@@ -364,6 +369,7 @@ const _: () = {
         assert_send_sync(parking);
         assert_send_sync(watching_vm_peers);
         assert_send_sync(wedged);
+        assert_send_sync(closed_reaching_pages);
         assert_send_sync(pool);
         assert_send_sync(read_traces);
         assert_send_sync(stats_file);
@@ -450,6 +456,7 @@ impl Daemon {
             parking: Mutex::new(Vec::new()),
             watching_vm_peers: Once::new(),
             wedged: AtomicU64::new(0),
+            closed_reaching_pages: AtomicU64::new(0),
             pool: OnceLock::new(),
             read_traces: OnceLock::new(),
             stats_file: OnceLock::new(),
@@ -651,6 +658,12 @@ impl Daemon {
     /// Whether this daemon serves VM processes: booted, and not draining.
     pub fn serving(&self) -> bool {
         *self.serving.borrow()
+    }
+
+    /// Number of peers that disconnected while still reaching mapped pages (`Peer::gone` with
+    /// `reaching && !let_go`), including same-PID peers where no `SIGKILL` is sent (board 16949).
+    pub fn closed_reaching_pages(&self) -> u64 {
+        self.closed_reaching_pages.load(Ordering::Relaxed)
     }
 
     /// Says this daemon stops serving, waiting for its health service (if running) to report

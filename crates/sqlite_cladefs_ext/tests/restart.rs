@@ -64,12 +64,14 @@ fn new_connections_open_a_cell_again_once_its_daemon_went() {
         stale.execute("INSERT INTO log VALUES (?1, 'true')", [id]).unwrap();
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    // Drained, whatever the program still holds: as a daemon stopping does.
-    drop(runtime.block_on(first.drain(std::time::Duration::from_secs(10))));
+    // Drained, whatever the program still holds: as a daemon stopping does. Drain unmaps live
+    // windows before closing sockets so no peer is caught reaching pages still (board 16949).
+    runtime.block_on(first.drain(std::time::Duration::from_secs(10))).unwrap();
+    assert_eq!(first.closed_reaching_pages(), 0);
 
     // The next daemon, at the same socket, takes the cell from the bucket: a new connection by the
     // same name, which the grant ties to the socket, opens it there, with what was committed.
-    let (_second, control) = host(dir.path(), "disk2", &socket);
+    let (second, control) = host(dir.path(), "disk2", &socket);
     assert_eq!(sqlite_cell(&control, Some(cell)), cell);
     let fresh = open(&name).unwrap();
     assert_eq!(rows(&fresh).unwrap(), 10);
@@ -83,4 +85,6 @@ fn new_connections_open_a_cell_again_once_its_daemon_went() {
     assert_eq!(rows(&fresh).unwrap(), 11);
     drop((fresh, other));
     assert_eq!(rows(&open(&name).unwrap()).unwrap(), 11);
+    runtime.block_on(second.drain(std::time::Duration::from_secs(10))).unwrap();
+    assert_eq!(second.closed_reaching_pages(), 0);
 }

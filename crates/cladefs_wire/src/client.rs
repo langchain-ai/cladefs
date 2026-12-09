@@ -339,6 +339,12 @@ pub struct CellClient {
     transfer: LazyTransfer,
     /// cladefs: whether its window copies on write (backlog doc-13), once created so.
     copying: std::sync::atomic::AtomicBool,
+    /// Size in bytes of an in-process DAX window created via
+    /// [`Self::create_in_process_dax_window_in_host_memory`] (`0` if none). On drop, `CellClient`
+    /// unmaps this window on `cladefsd` and synchronizes its `Made::Ack` before closing the socket
+    /// so `cladefsd`'s `Peer::gone` never SIGKILLs a long-lived host process that closes a cell
+    /// and keeps running (board 16949).
+    in_process_window: std::sync::atomic::AtomicU64,
     /// cladefs: how many mappings the host lets a process make, if it limits them, as the daemon
     /// says ([`Opened`]), which its window budgets its own by, sharing them with this process's
     /// other windows, its other cells' (`dax::uffd::Mappings`, board 8493): this process, in a jail
@@ -442,6 +448,7 @@ impl CellClient {
         let memories = vec![(arena, own), (cladefs_core::pages::ArenaId::DEFAULT, public)];
         let transfer = LazyTransfer::new();
         let copying = std::sync::atomic::AtomicBool::new(false);
+        let in_process_window = std::sync::atomic::AtomicU64::new(0);
         let (faults, window_faults) = (Mutex::new(None), std::sync::OnceLock::new());
         let make_private_thread = Mutex::new(None);
         Ok(Self {
@@ -455,6 +462,7 @@ impl CellClient {
             window_faults,
             transfer,
             copying,
+            in_process_window,
             max_map_count,
         })
     }
@@ -1249,6 +1257,9 @@ impl CellClient {
             wrapped.release();
             return Err(Error::from(err));
         }
+        if !wait_on_lost {
+            self.in_process_window.store(size, Ordering::Release);
+        }
         self.client.tell_budget();
         self.copying.store(true, Ordering::Release);
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
@@ -1536,6 +1547,29 @@ impl CellClient {
 
 impl Drop for CellClient {
     fn drop(&mut self) {
+        // Long-lived host processes (e.g. `sqlite_cladefs` / `libsqlite_cladefs_ext.so` and
+        // `CustomStage` embedders such as `cladefs_gofer`) keep running after closing a cell:
+        // unmap the window on `cladefsd` and flush its `Made::Ack` before releasing the stage and
+        // closing the socket, so `Peer::gone` sees no mapped pages and does not SIGKILL the
+        // process after `EXITING` (board 16949).
+        let in_process = *self.in_process_window.get_mut();
+        if in_process != 0
+            && !self.daemon_lost()
+            && let Err(err) = self.unmap_window_for_release(in_process)
+            && !self.daemon_lost()
+        {
+            log::warn!(
+                "cladefs: unmapping in-process DAX window ({in_process} bytes) on drop: {err:?}"
+            );
+        }
+        let has_custom = matches!(*self.faults.get_mut().unwrap(), Some(FaultHandle::External));
+        if has_custom
+            && !self.daemon_lost()
+            && let Err(err) = self.detach_custom_window()
+            && !self.daemon_lost()
+        {
+            log::warn!("cladefs: detaching custom DAX window on drop: {err:?}");
+        }
         // cladefs: the window lets go of the daemon's pages first, which the daemon frees once the
         // connection goes, for other VMs' extents, and makes none of the changes the daemon sent
         // before (TASK-79.8): the guest reaches nothing there until another connection's window

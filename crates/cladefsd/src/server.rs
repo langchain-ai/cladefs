@@ -1338,11 +1338,72 @@ async fn run_connection(
                     went.await
                 }
                 () = crate::drain::closing_connections(&daemon) => {
-                    peer.sender.shutdown();
+                    // Stop admitting new requests so no new mappings race with unmapping the
+                    // window, then give a responsive peer (such as a long-lived host program using
+                    // `libsqlite_cladefs_ext.so`) a moment to unmap and ACK before shutting down
+                    // the socket so `Peer::gone` does not SIGKILL it (board 16949).
+                    connection.closing.store(true, Ordering::Release);
                     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                     connection.stop_guest_stream();
+                    let mut went_result = None;
+                    let has_window_or_pages = connection.window.with(Mutex::lock).is_some()
+                        || connection.reaches_pages();
+                    if !peer.let_go.load(Ordering::Acquire) && has_window_or_pages {
+                        let unmap_peer = async {
+                            loop {
+                                let drained = connection.drained.listen();
+                                if connection.requests.with(Mutex::lock).is_done() {
+                                    break;
+                                }
+                                drained.await;
+                            }
+                            if let Some(open_cell) = connection.cell()
+                                && !open_cell.is_halted()
+                                && connection.reaches_pages()
+                            {
+                                let mapped_size = connection
+                                    .window
+                                    .with(Mutex::lock)
+                                    .as_ref()
+                                    .filter(|window| window.maps_pages())
+                                    .map(DaxWindow::size);
+                                if let Some(size) = mapped_size
+                                    && let Err(err) = open_cell.unmap(0, size)
+                                {
+                                    log::warn!(
+                                        "cladefsd: draining: unmapping a connection's window: \
+                                         {err:?}"
+                                    );
+                                }
+                                peer.acks.made_taking().await;
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            ended = &mut went => {
+                                went_result = Some(ended);
+                            }
+                            exited = peer.exited() => {
+                                if let Err(err) = exited {
+                                    log::error!("cladefsd: waiting for a VM process to exit: {err}");
+                                }
+                            }
+                            timed = tokio::time::timeout(DRAIN_UNMAP, unmap_peer) => {
+                                if timed.is_err() {
+                                    log::warn!(
+                                        "cladefsd: draining: peer did not acknowledge window unmap \
+                                         within {DRAIN_UNMAP:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    peer.sender.shutdown();
                     connection.end_receiving();
-                    went.await
+                    match went_result {
+                        Some(ended) => ended,
+                        None => went.await,
+                    }
                 }
             };
             // cladefs: its guest's streams shut down first, so that none of their requests cut short
@@ -2571,6 +2632,11 @@ impl Connection {
     /// it then ([`Connection::serve_in_turn`]).
     fn admit(&self, work: Work) -> Option<Work> {
         let mut requests = self.requests.with(Mutex::lock);
+        if self.closing.load(Ordering::Acquire) {
+            drop(requests);
+            drop(work);
+            return None;
+        }
         // cladefs: a stream's request read as its streams stopped, answered with nothing written
         // as it drops, outside the lock (board 14663).
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -4274,7 +4340,6 @@ impl Acks {
     /// before its answer (`F_STREAM_WINDOW`), which, on another socket than the VM process's, may
     /// reach the guest before it made them, the guest then reading what was there before (cladefs
     /// hotbed review 225). On its queues, its answer comes after them on the VM process's socket.
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(super) async fn made_taking(&self) {
         let target = self.state.lock().unwrap().last_taking;
         loop {
@@ -4474,6 +4539,11 @@ const CATCHING_UP: std::time::Duration = std::time::Duration::from_secs(600);
 /// ([`Peer::gone`], TASK-79.100): long past what the rest of an exit takes.
 const EXITING: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// cladefs: how long draining a connection waits for a responsive peer to acknowledge unmapping
+/// its DAX window before shutting the socket down and falling back to [`Peer::gone`] (board
+/// 16949): a healthy process answers in under a millisecond; a wedged one falls through promptly.
+const DRAIN_UNMAP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// cladefs: how often the watchdog looks for VM processes that stopped answering ([`watch`]).
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -4629,8 +4699,12 @@ impl Peer {
     /// for it, and counted ([`wedged`]) until it exits; what is held for it, waited for still, is no
     /// room on its way from then on, which shrinks and relief wait for (board 8535).
     async fn gone(&self, reaching: bool) {
+        let reaching_unlet = reaching && !self.let_go.load(Ordering::Acquire);
+        if reaching_unlet {
+            self.daemon.closed_reaching_pages.fetch_add(1, Ordering::Relaxed);
+        }
         let Some(process) = &self.process else { return };
-        if reaching && !self.let_go.load(Ordering::Acquire) {
+        if reaching_unlet {
             if let Ok(exited) = tokio::time::timeout(EXITING, self.exited()).await {
                 if let Err(err) = exited {
                     log::error!("cladefsd: waiting for a VM process to exit: {err}");
