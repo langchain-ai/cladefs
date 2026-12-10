@@ -604,10 +604,12 @@ impl Boot {
 
 /// What of a boot's measure the host's counters hold so far ([`measured`]): counted as the boot
 /// grows, every [`WRITTEN_EVERY`], once its prediction is read, as a container's host may be gone
-/// before its window ends (board 16958); what was predicted and not read only as it ends, when it
-/// is known.
+/// before its window ends (board 16958), its prediction's units among it (board 16968); what was
+/// predicted and not read only as it ends, when it is known.
 #[derive(Default)]
 struct Counted {
+    /// Whether its prediction's units are counted.
+    predicted: bool,
     hits: u64,
     unpredicted: u64,
 }
@@ -617,6 +619,7 @@ impl Counted {
     /// prediction is read: of no recordings, or unread, none was predicted.
     fn grown(&mut self, predicted: Option<&Option<Arc<Prediction>>>, read: &[Unit]) {
         if let Some(predicted) = predicted {
+            self.predicts(predicted.as_deref());
             let [hits, _, unpredicted] = measured(predicted.as_deref(), read);
             self.add(hits, unpredicted);
         }
@@ -625,9 +628,19 @@ impl Counted {
     /// Counts the rest of the measure of the boot that read `read`, against `predicted`, the
     /// prediction it has as it ends, if any.
     fn end(&mut self, predicted: Option<&Prediction>, read: &[Unit]) {
+        self.predicts(predicted);
         let [hits, unread, unpredicted] = measured(predicted, read);
         self.add(hits, unpredicted);
         stats::add(Counter::PredictedUnread, unread);
+    }
+
+    /// Counts the units of `predicted`, its prediction once read, if not counted yet.
+    fn predicts(&mut self, predicted: Option<&Prediction>) {
+        if let Some(prediction) = predicted
+            && !std::mem::replace(&mut self.predicted, true)
+        {
+            stats::add(Counter::PredictedUnits, prediction.units.len() as u64);
+        }
     }
 
     /// Counts up to `hits` and `unpredicted`, which only grow as a boot reads more of its units.

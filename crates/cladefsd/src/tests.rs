@@ -4780,8 +4780,10 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     control(two.open_cell().evidence().unwrap().prefetched());
     assert_eq!(read_through(&two, UNIT + BLOCK as u64), block(UNIT + BLOCK as u64));
     assert_eq!(read_through(&two, 2 * BLOCK as u64), block(2 * BLOCK as u64));
+    // Its prediction's units counted as it goes, as what it read of them is (board 16968).
     let measured = |counted: &cladefs_core::stats::Stats| {
-        (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted)
+        let read = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
+        (counted.predicted_units, read)
     };
     let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
     let counted = loop {
@@ -4791,12 +4793,12 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(measured(&counted), (2, 0, 0));
+    assert_eq!(measured(&counted), (2, (2, 0, 0)));
     assert_eq!(counted.prefetch_page_ins, 0, "nothing read into memory for a device");
     assert!(two.open_cell().records_reads(), "counted before its boot's window ended");
     drop(two);
     control(daemon.embedded_work.done());
-    assert_eq!(measured(&cladefs_core::stats::stats().since(&before)), (2, 0, 0));
+    assert_eq!(measured(&cladefs_core::stats::stats().since(&before)), (2, (2, 0, 0)));
 }
 
 /// Board 7420: a restore's fork, made and opened syncing nothing, is unmade on the disk, as a host

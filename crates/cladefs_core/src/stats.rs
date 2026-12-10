@@ -103,6 +103,11 @@ pub struct Stats {
     pub vm_private_requests: u64,
     /// The nanoseconds they waited for those replies.
     pub vm_private_request_ns: u64,
+    /// cladefs: the units of their versions forks' boots' predictions held, each boot's counted as
+    /// its prediction is read: less `predicted_read`, what they predicted their guests have not
+    /// read yet, while their windows go on, as `predicted_unread` says only as they end (board
+    /// 16968: a container's host gone before).
+    pub predicted_units: u64,
     /// cladefs: of the units of their versions forks' guests read in their boots' first seconds
     /// (`evidence::RECORDED_FOR`), those their versions' evidence predicted (TASK-702.3).
     pub predicted_read: u64,
@@ -149,6 +154,7 @@ pub enum Counter {
     StagePrivateNs,
     VmPrivateRequests,
     VmPrivateRequestNs,
+    PredictedUnits,
     PredictedRead,
     PredictedUnread,
     ReadUnpredicted,
@@ -156,7 +162,7 @@ pub enum Counter {
 }
 
 /// The counters [`Counter`] names, which this module keeps.
-const COUNTED: usize = 35;
+const COUNTED: usize = 36;
 
 /// The counters a reading holds: those it keeps, and the extent store's.
 const COUNTERS: usize = COUNTED + 3;
@@ -218,6 +224,7 @@ pub fn stats() -> Stats {
         stage_private_ns: count(Counter::StagePrivateNs),
         vm_private_requests: count(Counter::VmPrivateRequests),
         vm_private_request_ns: count(Counter::VmPrivateRequestNs),
+        predicted_units: count(Counter::PredictedUnits),
         predicted_read: count(Counter::PredictedRead),
         predicted_unread: count(Counter::PredictedUnread),
         read_unpredicted: count(Counter::ReadUnpredicted),
@@ -263,6 +270,7 @@ impl Stats {
             self.stage_private_ns,
             self.vm_private_requests,
             self.vm_private_request_ns,
+            self.predicted_units,
             self.predicted_read,
             self.predicted_unread,
             self.read_unpredicted,
@@ -308,10 +316,11 @@ impl Stats {
             stage_private_ns: word(31),
             vm_private_requests: word(32),
             vm_private_request_ns: word(33),
-            predicted_read: word(34),
-            predicted_unread: word(35),
-            read_unpredicted: word(36),
-            prefetch_page_ins: word(37),
+            predicted_units: word(34),
+            predicted_read: word(35),
+            predicted_unread: word(36),
+            read_unpredicted: word(37),
+            prefetch_page_ins: word(38),
         }
     }
 
@@ -360,6 +369,7 @@ impl Stats {
             "stage-private-ns",
             "vm-private-requests",
             "vm-private-request-ns",
+            "predicted-units",
             "predicted-read",
             "predicted-unread",
             "read-unpredicted",

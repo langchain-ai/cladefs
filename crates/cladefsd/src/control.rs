@@ -2550,6 +2550,7 @@ impl Cladefsd for Control {
             vm_private_request_ns: _,
             // How well forks' boots were predicted, and what of it was read into memory ahead of
             // them, which its stats file and metrics report.
+            predicted_units: _,
             predicted_read: _,
             predicted_unread: _,
             read_unpredicted: _,

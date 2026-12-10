@@ -96,6 +96,9 @@ struct Objects {
     bytes: BTreeMap<&'static str, u64>,
     /// What it answers every request, if it is told to answer them all so (board 5861).
     answer: Option<StatusCode>,
+    /// The bytes of objects its GETs served, each GET's object and range, whole or bounded (a
+    /// suffix, an object's tail, left out), in order, if it is told to keep them (board 16968).
+    reads: Option<Vec<(String, std::ops::Range<u64>)>>,
 }
 
 impl Objects {
@@ -224,6 +227,14 @@ impl S3Server {
     pub fn requests(&self) -> BTreeMap<&'static str, u64> {
         let objects = self.objects.as_ref().expect("a server of its own");
         objects.lock().unwrap().requests.clone()
+    }
+
+    /// cladefs: has it keep, from now on, the bytes of objects its GETs serve, whole or bounded,
+    /// and gives back those it kept so far, each GET's object and range, in order: what says
+    /// whether a part was fetched twice (board 16968).
+    pub fn reads(&self) -> Vec<(String, std::ops::Range<u64>)> {
+        let objects = self.objects.as_ref().expect("a server of its own");
+        objects.lock().unwrap().reads.get_or_insert_default().clone()
     }
 
     /// Total request body bytes served so far, by kind (`put`).
@@ -620,10 +631,12 @@ async fn serve(
         (&Method::GET | &Method::HEAD, key) => {
             let is_head = parts.method == Method::HEAD;
             objects.count(if is_head { "head" } else { "get" });
-            let Some(stored) = objects.objects.get(key) else {
+            let Some(stored) = objects.objects.get(key).cloned() else {
                 return status(StatusCode::NOT_FOUND);
             };
             let size = stored.bytes.len();
+            // Whether it reads an object's last so many bytes: its tail, which `reads` leaves out.
+            let mut tail = false;
             let range = match header("range") {
                 Err(code) => return status(code),
                 Ok(None) => None,
@@ -637,7 +650,10 @@ async fn serve(
                     let parsed = match (start, end) {
                         ("", suffix) => match suffix.parse::<usize>() {
                             Ok(0) => return status(StatusCode::RANGE_NOT_SATISFIABLE),
-                            Ok(n) => size.saturating_sub(n)..size,
+                            Ok(n) => {
+                                tail = true;
+                                size.saturating_sub(n)..size
+                            }
                             Err(_) => return status(StatusCode::BAD_REQUEST),
                         },
                         (start, "") => match start.parse::<usize>() {
@@ -659,6 +675,15 @@ async fn serve(
             let answer = Response::builder()
                 .header("etag", &stored.e_tag)
                 .header("last-modified", http_date(stored.modified));
+            let served = range.clone().unwrap_or(0..size);
+            if let Some(reads) = objects.reads.as_mut()
+                && !is_head
+                && !tail
+                && served.start < served.end.min(size)
+            {
+                let served = served.start as u64..served.end.min(size) as u64;
+                reads.push((key.to_owned(), served));
+            }
             let (answer, content_len, bytes) = match range {
                 None => (
                     answer.status(StatusCode::OK),

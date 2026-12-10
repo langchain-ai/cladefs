@@ -1870,8 +1870,14 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     two.guest_read(extent, 2 * UNIT, 1, at(2));
     two.close().await;
     let counted = stats::stats().since(&before);
-    let measured = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
-    assert_eq!(measured, (1, 2, 1));
+    let measured = (
+        counted.predicted_units,
+        counted.predicted_read,
+        counted.predicted_unread,
+        counted.read_unpredicted,
+    );
+    // Its prediction's units are those it read, and those it did not (board 16968).
+    assert_eq!(measured, (3, 1, 2, 1));
     version.close().await;
 }
 
