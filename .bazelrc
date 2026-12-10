@@ -22,8 +22,23 @@ common --http_timeout_scaling=2.0
 build --workspace_status_command=scripts/bazel-status.sh
 
 # Keep frame pointers in every build so perf and /z/pprof unwind cleanly (TASK-92.39, .cargo/config.toml).
-build --@rules_rust//rust/settings:extra_rustc_flags=-Cforce-frame-pointers=yes
+# Keep debug-assertions and overflow-checks explicitly enabled on default (fastbuild/test) builds
+# because passing -Copt-level=2 via per_crate_rustc_flag below would otherwise turn them off
+# (matching Cargo [profile.test] + [profile.test.package."*"] opt-level = 2).
+# Release configs (--config=release, --config=musl-*) replace extra_rustc_flags without debug-assertions.
+build --@rules_rust//rust/settings:extra_rustc_flags=-Cforce-frame-pointers=yes,-Cdebug-assertions=yes,-Coverflow-checks=yes
 build --copt=-fno-omit-frame-pointer
+
+# Match Cargo.toml [profile.test.package."*"] and [profile.test.package.extent_{keys,frame,device}]
+# (opt-level = 2): keeps workspace crates at opt-level=0 for fast incremental dev/test compiles
+# while optimizing third-party dependencies and byte-at-a-time crypto/CRC extent crates so
+# crash_test, latency_budget_test, control_test, and shuttle suites run at full speed.
+# Opt-mode configs (--config=release, --config=sim, --config=madsim) override back to -Copt-level=3.
+build --@rules_rust//rust/settings:per_crate_rustc_flag=external/@-Copt-level=2
+build --@rules_rust//rust/settings:per_crate_rustc_flag=crates/extent_keys/@-Copt-level=2
+build --@rules_rust//rust/settings:per_crate_rustc_flag=crates/extent_frame/@-Copt-level=2
+build --@rules_rust//rust/settings:per_crate_rustc_flag=crates/extent_device/@-Copt-level=2
+build --@rules_rust//rust/settings:per_crate_rustc_flag=tools/bazel/@-Copt-level=2
 
 # Linker policy (Linux: lld everywhere; macOS: Apple ld):
 # - Every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, rewind, rewind-sancov)
@@ -69,12 +84,14 @@ build:release -c opt
 build:release --stamp
 build:release --strip=never
 build:release --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:release --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 
 # Simulation profile: matches Cargo.toml [profile.sim] (TASK-188).
 # Optimized with debug assertions, overflow checks, and failpoints kept on.
 build:sim -c opt
 build:sim --//tools/bazel:failpoints=true
 build:sim --@rules_rust//rust/settings:extra_rustc_flags=-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:sim --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 
 # Deterministic full-stack simulation under madsim (doc-24, TASK-685.12).
 # Uses host glibc + hermetic lld on Linux (native dlsym(RTLD_NEXT) interposition for madsim)
@@ -86,6 +103,7 @@ build:madsim --strip=never
 build:madsim --//tools/bazel:failpoints=true
 build:madsim --//tools/bazel:madsim=true
 build:madsim --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+build:madsim --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 
 # Alias kept for compatibility with existing scripts/docs.
 build:sim-madsim --config=madsim
@@ -165,7 +183,7 @@ build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallo
 # --cfg=madsim and failpoints enabled).
 build:madsim-clippy --//tools/bazel:failpoints=true
 build:madsim-clippy --//tools/bazel:madsim=true
-build:madsim-clippy --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cforce-frame-pointers=yes
+build:madsim-clippy --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cforce-frame-pointers=yes,-Cdebug-assertions=yes,-Coverflow-checks=yes
 build:madsim-clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:madsim-clippy --output_groups=clippy_checks
 
