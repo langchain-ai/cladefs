@@ -538,22 +538,64 @@ impl EntryWire {
 
     /// Appends the wire encoding of `self` to `out`.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        let len = self.encoded_len()?;
+        let start = out.len();
+        out.resize(start + len, 0);
+        let written = self.encode_into_slice(&mut out[start..])?;
+        debug_assert_eq!(written, len);
+        Ok(())
+    }
+
+    /// Writes the wire encoding of `self` directly into `dst`, returning bytes written.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn encode_into_slice(&self, dst: &mut [u8]) -> Result<usize, FormatError> {
         let cipher_len = u32::try_from(self.ciphertext.len())
             .map_err(|_| FormatError::Corrupt("entry ciphertext exceeds u32".into()))?;
-        out.extend_from_slice(&self.cell.tenant.to_le_bytes());
-        out.extend_from_slice(&self.cell.id.to_le_bytes());
-        out.extend_from_slice(&self.head_epoch.to_le_bytes());
-        out.extend_from_slice(&self.commit_seq.to_le_bytes());
-        out.extend_from_slice(&self.key_id.cell.to_le_bytes());
-        out.extend_from_slice(&self.key_id.generation.to_le_bytes());
-        out.push(self.kind as u8);
-        out.extend_from_slice(&[0u8; 3]);
-        out.extend_from_slice(&self.part_idx.to_le_bytes());
-        out.extend_from_slice(&cipher_len.to_le_bytes());
-        out.extend_from_slice(&self.salt.0);
-        out.extend_from_slice(&self.tag);
-        out.extend_from_slice(&self.ciphertext);
-        Ok(())
+        let total = self.encoded_len()?;
+        let out = dst
+            .get_mut(..total)
+            .ok_or_else(|| FormatError::Corrupt("entry destination buffer too short".into()))?;
+        let (hdr, body) = out
+            .split_at_mut_checked(ENTRY_HEADER_LEN)
+            .ok_or_else(|| FormatError::Corrupt("entry header slice too short".into()))?;
+        if let Some(s) = hdr.get_mut(0..8) {
+            s.copy_from_slice(&self.cell.tenant.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(8..16) {
+            s.copy_from_slice(&self.cell.id.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(16..24) {
+            s.copy_from_slice(&self.head_epoch.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(24..32) {
+            s.copy_from_slice(&self.commit_seq.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(32..40) {
+            s.copy_from_slice(&self.key_id.cell.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(40..44) {
+            s.copy_from_slice(&self.key_id.generation.to_le_bytes());
+        }
+        if let Some(b) = hdr.get_mut(44) {
+            *b = self.kind as u8;
+        }
+        if let Some(s) = hdr.get_mut(45..48) {
+            s.fill(0);
+        }
+        if let Some(s) = hdr.get_mut(48..52) {
+            s.copy_from_slice(&self.part_idx.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(52..56) {
+            s.copy_from_slice(&cipher_len.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(56..56 + SALT_LEN) {
+            s.copy_from_slice(&self.salt.0);
+        }
+        if let Some(s) = hdr.get_mut(56 + SALT_LEN..ENTRY_HEADER_LEN) {
+            s.copy_from_slice(&self.tag);
+        }
+        body.copy_from_slice(&self.ciphertext);
+        Ok(total)
     }
 
     /// Decodes one [`EntryWire`] from `cur` with strict bounds and invariant checks.
@@ -641,14 +683,15 @@ impl EntryWire {
     }
 }
 
-/// Encodes a batch frame into a 4 KiB-aligned buffer and returns `(frame_bytes, header_crc)`.
+/// Encodes a batch frame directly into a 4 KiB-aligned thread-local pooled `direct::Buffer`
+/// without cloning `EntryWire`s or needing an `O_DIRECT` bounce copy.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn encode_batch_frame(
+pub fn encode_batch_frame_aligned(
     wal_id: [u8; 16],
     segment_seq: u64,
     batch_seq: u64,
-    entries: &[EntryWire],
-) -> Result<(Vec<u8>, u32), FormatError> {
+    entries: &[&EntryWire],
+) -> Result<(bucket_cell::direct::Buffer, u32), FormatError> {
     if entries.is_empty() {
         return Err(FormatError::Corrupt("empty batch frame".into()));
     }
@@ -673,10 +716,20 @@ pub fn encode_batch_frame(
             "batch frame {aligned_len} bytes exceeds MAX_BATCH_FRAME_BYTES ({MAX_BATCH_FRAME_BYTES})"
         )));
     }
-    let mut out = Vec::with_capacity(aligned_len);
-    out.resize(BATCH_HEADER_LEN, 0);
+    let mut buf = bucket_cell::direct::Buffer::new(aligned_len);
+    let out = buf.bytes_mut();
+    let mut pos = BATCH_HEADER_LEN;
     for entry in entries {
-        entry.encode_into(&mut out)?;
+        let rest = out
+            .get_mut(pos..total_raw)
+            .ok_or_else(|| FormatError::Corrupt("batch payload cursor out of bounds".into()))?;
+        let n = entry.encode_into_slice(rest)?;
+        pos = pos
+            .checked_add(n)
+            .ok_or_else(|| FormatError::Corrupt("batch payload cursor overflow".into()))?;
+    }
+    if let Some(pad) = out.get_mut(total_raw..aligned_len) {
+        pad.fill(0);
     }
     let payload_crc = out
         .get(BATCH_HEADER_LEN..total_raw)
@@ -718,8 +771,20 @@ pub fn encode_batch_frame(
     if let Some(s) = out.get_mut(60..64) {
         s.copy_from_slice(&header_crc.to_le_bytes());
     }
-    out.resize(aligned_len, 0);
-    Ok((out, header_crc))
+    Ok((buf, header_crc))
+}
+
+/// Encodes a batch frame into a 4 KiB-aligned buffer and returns `(frame_bytes, header_crc)`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn encode_batch_frame(
+    wal_id: [u8; 16],
+    segment_seq: u64,
+    batch_seq: u64,
+    entries: &[EntryWire],
+) -> Result<(Vec<u8>, u32), FormatError> {
+    let refs: Vec<&EntryWire> = entries.iter().collect();
+    let (buf, crc) = encode_batch_frame_aligned(wal_id, segment_seq, batch_seq, &refs)?;
+    Ok((buf.bytes().to_vec(), crc))
 }
 
 /// Decodes and validates a full 4 KiB-aligned batch frame starting at `bytes[0..]`, returning
@@ -1000,6 +1065,367 @@ impl WalCommitPayload {
     }
 }
 
+/// Error returned by [`encode_data_payload_direct`], separating format limit errors from caller
+/// extent-read failures.
+pub enum DirectEncodeError<E> {
+    Format(FormatError),
+    Read(E),
+}
+
+/// Computes the exact fixint `bincode` encoded byte length of a [`WalCommitPayload::Data`] commit.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn data_payload_encoded_len(
+    extents: &[(ExtentId, u64)],
+    frees: &[ExtentId],
+    root: Option<&[u8]>,
+    capacity: Option<u64>,
+) -> Result<usize, FormatError> {
+    let mut total: usize = 4 + 8 + 8 + 1 + 1 + 8;
+    for &(_, len) in extents {
+        let len_usize = usize::try_from(len)
+            .map_err(|_| FormatError::Corrupt(format!("extent length {len} exceeds usize")))?;
+        total = total
+            .checked_add(24)
+            .and_then(|v| v.checked_add(len_usize))
+            .ok_or_else(|| FormatError::Corrupt("payload overflow".into()))?;
+    }
+    let frees_bytes =
+        frees.len().checked_mul(16).ok_or_else(|| FormatError::Corrupt("frees overflow".into()))?;
+    total = total
+        .checked_add(frees_bytes)
+        .ok_or_else(|| FormatError::Corrupt("payload overflow".into()))?;
+    if let Some(r) = root {
+        total = total
+            .checked_add(8)
+            .and_then(|v| v.checked_add(r.len()))
+            .ok_or_else(|| FormatError::Corrupt("payload overflow".into()))?;
+    }
+    if capacity.is_some() {
+        total =
+            total.checked_add(8).ok_or_else(|| FormatError::Corrupt("payload overflow".into()))?;
+    }
+    if total > MAX_COMMIT_PAYLOAD_BYTES {
+        return Err(FormatError::Corrupt(format!(
+            "commit payload {total} bytes exceeds limit {MAX_COMMIT_PAYLOAD_BYTES}"
+        )));
+    }
+    Ok(total)
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn write_data_payload_into<E>(
+    out: &mut [u8],
+    extents: &[(ExtentId, u64)],
+    frees: &[ExtentId],
+    root: Option<&[u8]>,
+    capacity: Option<u64>,
+    next_sequence: u64,
+    mut read_extent: impl FnMut(ExtentId, &mut [u8]) -> Result<(), E>,
+) -> Result<(), DirectEncodeError<E>> {
+    let mut pos: usize = 0;
+    let put = |out: &mut [u8], pos: &mut usize, src: &[u8]| -> Result<(), DirectEncodeError<E>> {
+        let end = pos.checked_add(src.len()).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt("cursor overflow".into()))
+        })?;
+        let dst = out.get_mut(*pos..end).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt("buffer overrun".into()))
+        })?;
+        dst.copy_from_slice(src);
+        *pos = end;
+        Ok(())
+    };
+
+    put(out, &mut pos, &0u32.to_le_bytes())?; // WalCommitPayload::Data variant 0
+    put(out, &mut pos, &(extents.len() as u64).to_le_bytes())?;
+    for &(extent, len) in extents {
+        put(out, &mut pos, &extent.cell.to_le_bytes())?;
+        put(out, &mut pos, &extent.sequence.to_le_bytes())?;
+        put(out, &mut pos, &len.to_le_bytes())?;
+        let len_usize = usize::try_from(len).map_err(|_| {
+            DirectEncodeError::Format(FormatError::Corrupt("extent len exceeds usize".into()))
+        })?;
+        let end = pos.checked_add(len_usize).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt("cursor overflow".into()))
+        })?;
+        let dst = out.get_mut(pos..end).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt("buffer overrun".into()))
+        })?;
+        read_extent(extent, dst).map_err(DirectEncodeError::Read)?;
+        pos = end;
+    }
+    put(out, &mut pos, &(frees.len() as u64).to_le_bytes())?;
+    for &free in frees {
+        put(out, &mut pos, &free.cell.to_le_bytes())?;
+        put(out, &mut pos, &free.sequence.to_le_bytes())?;
+    }
+    match root {
+        None => put(out, &mut pos, &[0u8])?,
+        Some(r) => {
+            put(out, &mut pos, &[1u8])?;
+            put(out, &mut pos, &(r.len() as u64).to_le_bytes())?;
+            put(out, &mut pos, r)?;
+        }
+    }
+    match capacity {
+        None => put(out, &mut pos, &[0u8])?,
+        Some(cap) => {
+            put(out, &mut pos, &[1u8])?;
+            put(out, &mut pos, &cap.to_le_bytes())?;
+        }
+    }
+    put(out, &mut pos, &next_sequence.to_le_bytes())?;
+    debug_assert_eq!(pos, out.len());
+    Ok(())
+}
+
+/// Directly encodes a [`WalCommitPayload::Data`] commit in exact deterministic fixint `bincode`
+/// wire format into a single pre-sized `Vec<u8>`, letting `read_extent` fill each extent's slice
+/// in place without intermediate per-extent `Vec<u8>` allocations or a second serialization copy.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn encode_data_payload_direct<E>(
+    extents: &[(ExtentId, u64)],
+    frees: &[ExtentId],
+    root: Option<&[u8]>,
+    capacity: Option<u64>,
+    next_sequence: u64,
+    read_extent: impl FnMut(ExtentId, &mut [u8]) -> Result<(), E>,
+) -> Result<Vec<u8>, DirectEncodeError<E>> {
+    let total = data_payload_encoded_len(extents, frees, root, capacity)
+        .map_err(DirectEncodeError::Format)?;
+    let mut out = vec![0u8; total];
+    write_data_payload_into(&mut out, extents, frees, root, capacity, next_sequence, read_extent)?;
+    Ok(out)
+}
+
+/// One single-entry [`ChunkKind::Full`] batch frame encoded, AES-256-GCM sealed in place, and
+/// CRC32C-summed directly inside a single pooled 4 KiB-aligned [`bucket_cell::direct::Buffer`].
+///
+/// Eliminates the intermediate plaintext `Vec<u8>` zero-fill/allocation and the `EntryWire` ->
+/// `direct::Buffer` copy on the uncontended single-commit hot path while remaining byte-for-byte
+/// identical to [`encode_batch_frame_aligned`] on wire format v1.
+pub struct PrebuiltFullFrame {
+    pub buf: bucket_cell::direct::Buffer,
+    pub cell: CellId,
+    pub head_epoch: u64,
+    pub commit_seq: u64,
+    pub key_id: KeyId,
+    pub salt: Salt,
+    pub tag: [u8; TAG_LEN],
+    pub entry_len: usize,
+    pub payload_crc: u32,
+}
+
+impl PrebuiltFullFrame {
+    /// Encodes `WalCommitPayload::Data`, encrypts it in place under `(dek, salt)`, writes the
+    /// [`EntryWire`] header, pads the trailing sector bytes, and computes `payload_crc` all inside
+    /// one pooled `direct::Buffer`. Returns `Ok(None)` if the payload exceeds `max_chunk_bytes` or
+    /// `max_frame_bytes` (so the caller falls back to multi-chunk sealing).
+    #[allow(clippy::too_many_arguments)]
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn build_data<E>(
+        wal_id: [u8; 16],
+        cell: CellId,
+        head_epoch: u64,
+        commit_seq: u64,
+        (dek, key_id): (&Secret, KeyId),
+        salt: Salt,
+        max_chunk_bytes: usize,
+        max_frame_bytes: usize,
+        extents: &[(ExtentId, u64)],
+        frees: &[ExtentId],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        next_sequence: u64,
+        read_extent: impl FnMut(ExtentId, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Option<Self>, DirectEncodeError<E>> {
+        if head_epoch == 0 || commit_seq == 0 {
+            return Err(DirectEncodeError::Format(FormatError::Corrupt(
+                "head_epoch and commit_seq must be >= 1".into(),
+            )));
+        }
+        let plain_len = data_payload_encoded_len(extents, frees, root, capacity)
+            .map_err(DirectEncodeError::Format)?;
+        if plain_len > max_chunk_bytes {
+            return Ok(None);
+        }
+        let cipher_len_u32 = u32::try_from(plain_len).map_err(|_| {
+            DirectEncodeError::Format(FormatError::Corrupt("entry ciphertext exceeds u32".into()))
+        })?;
+        let entry_len = ENTRY_HEADER_LEN.checked_add(plain_len).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt("entry length overflow".into()))
+        })?;
+        let total_raw = BATCH_HEADER_LEN.checked_add(entry_len).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt(
+                "batch frame raw length overflow".into(),
+            ))
+        })?;
+        let aligned_len = align_up_sector(total_raw).map_err(DirectEncodeError::Format)?;
+        if aligned_len > max_frame_bytes || aligned_len > MAX_BATCH_FRAME_BYTES {
+            return Ok(None);
+        }
+        let payload_start = BATCH_HEADER_LEN.checked_add(ENTRY_HEADER_LEN).ok_or_else(|| {
+            DirectEncodeError::Format(FormatError::Corrupt("payload offset overflow".into()))
+        })?;
+        let mut buf = bucket_cell::direct::Buffer::new(aligned_len);
+        let out = buf.bytes_mut();
+        {
+            let payload = out.get_mut(payload_start..total_raw).ok_or_else(|| {
+                DirectEncodeError::Format(FormatError::Corrupt("prebuilt payload slice".into()))
+            })?;
+            write_data_payload_into(
+                payload,
+                extents,
+                frees,
+                root,
+                capacity,
+                next_sequence,
+                read_extent,
+            )?;
+            let aead = derive_entry_key(dek, &salt);
+            let aad = entry_aad(wal_id, cell, head_epoch, commit_seq, ChunkKind::Full, 0);
+            let tag = aead.seal(0, &aad, payload);
+            if let Some(hdr) = out.get_mut(BATCH_HEADER_LEN..payload_start) {
+                if let Some(s) = hdr.get_mut(0..8) {
+                    s.copy_from_slice(&cell.tenant.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(8..16) {
+                    s.copy_from_slice(&cell.id.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(16..24) {
+                    s.copy_from_slice(&head_epoch.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(24..32) {
+                    s.copy_from_slice(&commit_seq.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(32..40) {
+                    s.copy_from_slice(&key_id.cell.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(40..44) {
+                    s.copy_from_slice(&key_id.generation.to_le_bytes());
+                }
+                if let Some(b) = hdr.get_mut(44) {
+                    *b = ChunkKind::Full as u8;
+                }
+                if let Some(s) = hdr.get_mut(45..48) {
+                    s.fill(0);
+                }
+                if let Some(s) = hdr.get_mut(48..52) {
+                    s.copy_from_slice(&0u32.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(52..56) {
+                    s.copy_from_slice(&cipher_len_u32.to_le_bytes());
+                }
+                if let Some(s) = hdr.get_mut(56..56 + SALT_LEN) {
+                    s.copy_from_slice(&salt.0);
+                }
+                if let Some(s) = hdr.get_mut(56 + SALT_LEN..ENTRY_HEADER_LEN) {
+                    s.copy_from_slice(&tag);
+                }
+            }
+            if let Some(pad) = out.get_mut(total_raw..aligned_len) {
+                pad.fill(0);
+            }
+            let payload_crc =
+                out.get(BATCH_HEADER_LEN..total_raw).map(extent_frame::crc).ok_or_else(|| {
+                    DirectEncodeError::Format(FormatError::Corrupt(
+                        "prebuilt payload crc slice".into(),
+                    ))
+                })?;
+            return Ok(Some(Self {
+                buf,
+                cell,
+                head_epoch,
+                commit_seq,
+                key_id,
+                salt,
+                tag,
+                entry_len,
+                payload_crc,
+            }));
+        }
+    }
+
+    /// Stamps the 64-byte batch header for `(wal_id, segment_seq, batch_seq)` and returns
+    /// `header_crc`.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn stamp_batch_header(
+        &mut self,
+        wal_id: [u8; 16],
+        segment_seq: u64,
+        batch_seq: u64,
+    ) -> Result<u32, FormatError> {
+        let payload_len_u32 = u32::try_from(self.entry_len)
+            .map_err(|_| FormatError::Corrupt("batch payload exceeds u32".into()))?;
+        let out = self.buf.bytes_mut();
+        if let Some(hdr) = out.get_mut(0..BATCH_HEADER_LEN) {
+            if let Some(s) = hdr.get_mut(0..8) {
+                s.copy_from_slice(&BATCH_MAGIC);
+            }
+            if let Some(s) = hdr.get_mut(8..12) {
+                s.copy_from_slice(&FORMAT.current.to_le_bytes());
+            }
+            if let Some(s) = hdr.get_mut(12..16) {
+                s.copy_from_slice(&0u32.to_le_bytes());
+            }
+            if let Some(s) = hdr.get_mut(16..32) {
+                s.copy_from_slice(&wal_id);
+            }
+            if let Some(s) = hdr.get_mut(32..40) {
+                s.copy_from_slice(&segment_seq.to_le_bytes());
+            }
+            if let Some(s) = hdr.get_mut(40..48) {
+                s.copy_from_slice(&batch_seq.to_le_bytes());
+            }
+            if let Some(s) = hdr.get_mut(48..52) {
+                s.copy_from_slice(&1u32.to_le_bytes());
+            }
+            if let Some(s) = hdr.get_mut(52..56) {
+                s.copy_from_slice(&payload_len_u32.to_le_bytes());
+            }
+            if let Some(s) = hdr.get_mut(56..60) {
+                s.copy_from_slice(&self.payload_crc.to_le_bytes());
+            }
+        }
+        let header_crc = out
+            .get(0..60)
+            .map(extent_frame::crc)
+            .ok_or_else(|| FormatError::Corrupt("batch header crc slice invalid".into()))?;
+        if let Some(s) = out.get_mut(60..64) {
+            s.copy_from_slice(&header_crc.to_le_bytes());
+        }
+        Ok(header_crc)
+    }
+
+    /// Extracts the sealed [`EntryWire`] when group-commit contention requires enqueueing into a
+    /// shared multi-entry batch.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn into_entry_wire(self) -> Result<EntryWire, FormatError> {
+        let payload_start = BATCH_HEADER_LEN
+            .checked_add(ENTRY_HEADER_LEN)
+            .ok_or_else(|| FormatError::Corrupt("payload offset overflow".into()))?;
+        let total_raw = BATCH_HEADER_LEN
+            .checked_add(self.entry_len)
+            .ok_or_else(|| FormatError::Corrupt("batch raw length overflow".into()))?;
+        let ciphertext = self
+            .buf
+            .bytes()
+            .get(payload_start..total_raw)
+            .ok_or_else(|| FormatError::Corrupt("prebuilt ciphertext slice invalid".into()))?
+            .to_vec();
+        Ok(EntryWire {
+            cell: self.cell,
+            head_epoch: self.head_epoch,
+            commit_seq: self.commit_seq,
+            key_id: self.key_id,
+            kind: ChunkKind::Full,
+            part_idx: 0,
+            salt: self.salt,
+            tag: self.tag,
+            ciphertext,
+        })
+    }
+}
+
 /// Builds the 61-byte AAD authenticating one encrypted [`EntryWire`] chunk.
 pub fn entry_aad(
     wal_id: [u8; 16],
@@ -1025,6 +1451,59 @@ pub fn entry_aad(
 fn derive_entry_key(dek: &Secret, salt: &Salt) -> Aead {
     let subkey = dek.derive(salt, &[WAL_KEY_INFO]);
     Aead::new(&subkey)
+}
+
+/// Encrypts owned `plaintext` into one (`Full`, encrypted in place with zero copy) or more
+/// (`First`, `Middle*`, `Last`) [`EntryWire`] chunks, each with ciphertext length `<= max_chunk_bytes`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn seal_entry_chunks_owned(
+    wal_id: [u8; 16],
+    cell: CellId,
+    head_epoch: u64,
+    commit_seq: u64,
+    (dek, key_id): (&Secret, KeyId),
+    salt: Salt,
+    mut plaintext: Vec<u8>,
+    max_chunk_bytes: usize,
+) -> Result<Vec<EntryWire>, FormatError> {
+    if head_epoch == 0 || commit_seq == 0 {
+        return Err(FormatError::Corrupt("head_epoch and commit_seq must be >= 1".into()));
+    }
+    if max_chunk_bytes == 0 {
+        return Err(FormatError::Corrupt("max_chunk_bytes must be >= 1".into()));
+    }
+    if plaintext.len() > MAX_COMMIT_PAYLOAD_BYTES {
+        return Err(FormatError::Corrupt(format!(
+            "plaintext {} bytes exceeds limit {MAX_COMMIT_PAYLOAD_BYTES}",
+            plaintext.len()
+        )));
+    }
+    if plaintext.len() <= max_chunk_bytes {
+        let aead = derive_entry_key(dek, &salt);
+        let aad = entry_aad(wal_id, cell, head_epoch, commit_seq, ChunkKind::Full, 0);
+        let tag = aead.seal(0, &aad, &mut plaintext);
+        return Ok(vec![EntryWire {
+            cell,
+            head_epoch,
+            commit_seq,
+            key_id,
+            kind: ChunkKind::Full,
+            part_idx: 0,
+            salt,
+            tag,
+            ciphertext: plaintext,
+        }]);
+    }
+    seal_entry_chunks(
+        wal_id,
+        cell,
+        head_epoch,
+        commit_seq,
+        (dek, key_id),
+        salt,
+        &plaintext,
+        max_chunk_bytes,
+    )
 }
 
 /// Encrypts `plaintext` into one (`Full`) or more (`First`, `Middle*`, `Last`) [`EntryWire`]
@@ -1132,10 +1611,56 @@ pub fn seal_reset_entry(
     })
 }
 
-/// Seals one bounded [`ChunkKind::StreamPart`] or [`ChunkKind::StreamEnd`] record of a large
-/// streamed commit (review 899 #5299).
+/// Directly writes the fixint `bincode` wire encoding of `WalCommitPayload::ExtentSlice` into a
+/// single pre-sized `Vec<u8>` via `read_slice`, avoiding `serde`'s byte-by-byte `Vec<u8>`
+/// `collect_seq` loop and intermediate buffer allocations.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn seal_stream_entry(
+pub fn encode_extent_slice_direct<E>(
+    extent: ExtentId,
+    offset: u64,
+    len: usize,
+    read_slice: impl FnOnce(&mut [u8]) -> Result<(), E>,
+) -> Result<Vec<u8>, DirectEncodeError<E>> {
+    const HEADER_LEN: usize = 4 + 8 + 8 + 8 + 8;
+    let total = HEADER_LEN.checked_add(len).ok_or_else(|| {
+        DirectEncodeError::Format(FormatError::Corrupt("extent slice payload overflow".into()))
+    })?;
+    if total > MAX_COMMIT_PAYLOAD_BYTES {
+        return Err(DirectEncodeError::Format(FormatError::Corrupt(format!(
+            "commit payload {total} bytes exceeds limit {MAX_COMMIT_PAYLOAD_BYTES}"
+        ))));
+    }
+    let mut out = vec![0u8; total];
+    if let Some(hdr) = out.get_mut(..HEADER_LEN) {
+        // Variant index 2 = `WalCommitPayload::ExtentSlice`.
+        if let Some(s) = hdr.get_mut(0..4) {
+            s.copy_from_slice(&2u32.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(4..12) {
+            s.copy_from_slice(&extent.cell.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(12..20) {
+            s.copy_from_slice(&extent.sequence.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(20..28) {
+            s.copy_from_slice(&offset.to_le_bytes());
+        }
+        if let Some(s) = hdr.get_mut(28..36) {
+            s.copy_from_slice(&(len as u64).to_le_bytes());
+        }
+    }
+    let data_dst = out.get_mut(HEADER_LEN..).ok_or_else(|| {
+        DirectEncodeError::Format(FormatError::Corrupt("extent slice body out of bounds".into()))
+    })?;
+    read_slice(data_dst).map_err(DirectEncodeError::Read)?;
+    Ok(out)
+}
+
+/// Seals one owned [`ChunkKind::StreamPart`] or [`ChunkKind::StreamEnd`] record in place without
+/// copying the plaintext buffer (review 899 #5299).
+#[allow(clippy::too_many_arguments)]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn seal_stream_entry_owned(
     wal_id: [u8; 16],
     cell: CellId,
     head_epoch: u64,
@@ -1144,7 +1669,7 @@ pub fn seal_stream_entry(
     salt: Salt,
     kind: ChunkKind,
     part_idx: u32,
-    plaintext: &[u8],
+    mut plaintext: Vec<u8>,
     max_chunk_bytes: usize,
 ) -> Result<EntryWire, FormatError> {
     if head_epoch == 0 || commit_seq == 0 {
@@ -1161,8 +1686,7 @@ pub fn seal_stream_entry(
     }
     let aead = derive_entry_key(dek, &salt);
     let aad = entry_aad(wal_id, cell, head_epoch, commit_seq, kind, part_idx);
-    let mut buf = plaintext.to_vec();
-    let tag = aead.seal(u64::from(part_idx), &aad, &mut buf);
+    let tag = aead.seal(u64::from(part_idx), &aad, &mut plaintext);
     Ok(EntryWire {
         cell,
         head_epoch,
@@ -1172,8 +1696,38 @@ pub fn seal_stream_entry(
         part_idx,
         salt,
         tag,
-        ciphertext: buf,
+        ciphertext: plaintext,
     })
+}
+
+/// Seals one bounded [`ChunkKind::StreamPart`] or [`ChunkKind::StreamEnd`] record of a large
+/// streamed commit (review 899 #5299).
+#[allow(clippy::too_many_arguments)]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn seal_stream_entry(
+    wal_id: [u8; 16],
+    cell: CellId,
+    head_epoch: u64,
+    commit_seq: u64,
+    (dek, key_id): (&Secret, KeyId),
+    salt: Salt,
+    kind: ChunkKind,
+    part_idx: u32,
+    plaintext: &[u8],
+    max_chunk_bytes: usize,
+) -> Result<EntryWire, FormatError> {
+    seal_stream_entry_owned(
+        wal_id,
+        cell,
+        head_epoch,
+        commit_seq,
+        (dek, key_id),
+        salt,
+        kind,
+        part_idx,
+        plaintext.to_vec(),
+        max_chunk_bytes,
+    )
 }
 
 /// Decrypts and authenticates a single [`EntryWire`] chunk under `dek` and `wal_id`.
@@ -1544,5 +2098,197 @@ mod tests {
         {
             assert_eq!(parse_segment_filename(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn direct_data_payload_encoding_matches_bincode_exactly() {
+        let cases: Vec<(
+            Vec<(ExtentId, Vec<u8>)>,
+            Vec<ExtentId>,
+            Option<Vec<u8>>,
+            Option<u64>,
+            u64,
+        )> = vec![
+            (vec![], vec![], None, None, 1),
+            (
+                vec![(ExtentId::new(7, 1), vec![0xAB; 4096])],
+                vec![ExtentId::new(7, 0)],
+                Some(b"root-bytes".to_vec()),
+                Some(64 << 20),
+                42,
+            ),
+            (
+                vec![
+                    (ExtentId::new(3, 10), vec![1, 2, 3]),
+                    (ExtentId::new(3, 11), vec![4, 5, 6, 7]),
+                ],
+                vec![],
+                None,
+                Some(1 << 30),
+                99,
+            ),
+        ];
+        for (extents, frees, root, capacity, next_sequence) in cases {
+            let expected = WalCommitPayload::Data {
+                extents: extents.clone(),
+                frees: frees.clone(),
+                root: root.clone(),
+                capacity,
+                next_sequence,
+            }
+            .encode()
+            .unwrap();
+            let meta: Vec<(ExtentId, u64)> =
+                extents.iter().map(|(e, d)| (*e, d.len() as u64)).collect();
+            let direct = encode_data_payload_direct::<()>(
+                &meta,
+                &frees,
+                root.as_deref(),
+                capacity,
+                next_sequence,
+                |ext, dst| {
+                    let src = extents.iter().find(|(e, _)| *e == ext).unwrap();
+                    dst.copy_from_slice(&src.1);
+                    Ok(())
+                },
+            )
+            .ok()
+            .unwrap();
+            assert_eq!(direct, expected);
+        }
+    }
+
+    #[test]
+    fn prebuilt_full_frame_and_direct_extent_slice_match_reference_encoders() {
+        let dek = Secret::random();
+        let key_id = KeyId { cell: 123, generation: 1 };
+        let salt = Salt::random();
+        let cell = CellId { tenant: 9, id: 123 };
+        let extents = vec![(ExtentId::new(123, 7), vec![0xCD; 8192])];
+        let frees = vec![ExtentId::new(123, 3), ExtentId::new(123, 4)];
+        let root = Some(b"root-v3".to_vec());
+        let meta: Vec<(ExtentId, u64)> =
+            extents.iter().map(|(e, d)| (*e, d.len() as u64)).collect();
+
+        // PrebuiltFullFrame matches `seal_entry_chunks` + `encode_batch_frame` byte-for-byte.
+        let mut prebuilt = PrebuiltFullFrame::build_data::<()>(
+            GOLDEN_UUID,
+            cell,
+            5,
+            11,
+            (&dek, key_id),
+            salt,
+            MAX_CHUNK_PLAINTEXT_BYTES,
+            MAX_BATCH_FRAME_BYTES,
+            &meta,
+            &frees,
+            root.as_deref(),
+            Some(1 << 20),
+            99,
+            |_ext, dst| {
+                dst.copy_from_slice(&extents[0].1);
+                Ok(())
+            },
+        )
+        .ok()
+        .unwrap()
+        .expect("fits single frame");
+        let prebuilt_crc = prebuilt.stamp_batch_header(GOLDEN_UUID, 3, 17).unwrap();
+
+        let ref_payload = WalCommitPayload::Data {
+            extents: extents.clone(),
+            frees: frees.clone(),
+            root: root.clone(),
+            capacity: Some(1 << 20),
+            next_sequence: 99,
+        }
+        .encode()
+        .unwrap();
+        let ref_entries = seal_entry_chunks(
+            GOLDEN_UUID,
+            cell,
+            5,
+            11,
+            (&dek, key_id),
+            salt,
+            &ref_payload,
+            MAX_CHUNK_PLAINTEXT_BYTES,
+        )
+        .unwrap();
+        let (ref_frame, ref_crc) = encode_batch_frame(GOLDEN_UUID, 3, 17, &ref_entries).unwrap();
+        assert_eq!(prebuilt_crc, ref_crc);
+        assert_eq!(prebuilt.buf.bytes(), &ref_frame[..]);
+
+        // `into_entry_wire` extracts the exact EntryWire decodable by `open_entry_chunk`.
+        let wire = prebuilt.into_entry_wire().unwrap();
+        assert_eq!(wire, ref_entries[0]);
+        let opened = open_entry_chunk(GOLDEN_UUID, &wire, &dek).unwrap();
+        assert_eq!(opened, ref_payload);
+
+        // Returns `Ok(None)` when payload exceeds `max_chunk` or `max_frame`.
+        let too_small_chunk = PrebuiltFullFrame::build_data::<()>(
+            GOLDEN_UUID,
+            cell,
+            5,
+            11,
+            (&dek, key_id),
+            salt,
+            1024,
+            MAX_BATCH_FRAME_BYTES,
+            &meta,
+            &frees,
+            root.as_deref(),
+            None,
+            99,
+            |_, dst| {
+                dst.copy_from_slice(&extents[0].1);
+                Ok(())
+            },
+        )
+        .ok()
+        .unwrap();
+        assert!(too_small_chunk.is_none());
+
+        let too_small_frame = PrebuiltFullFrame::build_data::<()>(
+            GOLDEN_UUID,
+            cell,
+            5,
+            11,
+            (&dek, key_id),
+            salt,
+            MAX_CHUNK_PLAINTEXT_BYTES,
+            SECTOR_SIZE,
+            &meta,
+            &frees,
+            root.as_deref(),
+            None,
+            99,
+            |_, dst| {
+                dst.copy_from_slice(&extents[0].1);
+                Ok(())
+            },
+        )
+        .ok()
+        .unwrap();
+        assert!(too_small_frame.is_none());
+
+        // `encode_extent_slice_direct` matches `WalCommitPayload::ExtentSlice::encode()`.
+        for data in [vec![], vec![0x5A; 4096], vec![0x11; 12_288]] {
+            let ext = ExtentId::new(123, 55);
+            let expected =
+                WalCommitPayload::ExtentSlice { extent: ext, offset: 4096, data: data.clone() }
+                    .encode()
+                    .unwrap();
+            let got = encode_extent_slice_direct::<()>(ext, 4096, data.len(), |dst| {
+                dst.copy_from_slice(&data);
+                Ok(())
+            })
+            .ok()
+            .unwrap();
+            assert_eq!(got, expected);
+        }
+        let read_err =
+            encode_extent_slice_direct::<&str>(ExtentId::new(1, 2), 0, 16, |_| Err("boom"));
+        assert!(matches!(read_err, Err(DirectEncodeError::Read("boom"))));
     }
 }

@@ -1173,7 +1173,19 @@ async fn compared_on(
         })
         .await
         .map_err(|err| format!("the shadow's openings: {err}"))?;
-    let reopened = daemon.held();
+    let mut reopened = daemon.held();
+    // Wait briefly on the shadow daemon if any reopened cell's lazy open is still settling so
+    // `compare_cells` always has a settled shadow snapshot instead of skipping a `(false, false)`
+    // unsettled pair (review 1036 #5673).
+    if reopened.cells.values().any(|cell| matches!(cell.versions, Some((_, false)))) {
+        let settle_deadline = madsim::time::Instant::now() + Duration::from_secs(1);
+        while reopened.cells.values().any(|cell| matches!(cell.versions, Some((_, false))))
+            && madsim::time::Instant::now() < settle_deadline
+        {
+            madsim::time::sleep(Duration::from_millis(5)).await;
+            reopened = daemon.held();
+        }
+    }
     // A cell the shadow opened that failed there, refusing all: as a cell it can't open.
     for (cell, why) in &reopened.failed {
         found.push(format!("cell {cell}, opened on a fresh daemon, failed there: {why}"));
@@ -1271,8 +1283,25 @@ fn compare_cells(live: &Held, shadow: &Held, decided: &BTreeMap<CellId, Decided>
         differ("own bytes", held.own.to_string(), again.own.to_string());
         differ("inherited bytes", held.inherited.to_string(), again.inherited.to_string());
         differ("extents", extents(held), extents(again));
-        if let (Some(live), Some(fresh)) = (&held.versions, &again.versions) {
-            differ("versions", format!("{live:?}"), format!("{fresh:?}"));
+        if let (Some((live, live_settled)), Some((fresh, fresh_settled))) =
+            (&held.versions, &again.versions)
+        {
+            match (*live_settled, *fresh_settled) {
+                (true, true) => differ("versions", format!("{live:?}"), format!("{fresh:?}")),
+                (false, true) if !live.is_subset(fresh) => {
+                    differ("versions", format!("{live:?} (unsettled)"), format!("{fresh:?}"));
+                }
+                (true, false) if !fresh.is_subset(live) => {
+                    differ("versions", format!("{live:?}"), format!("{fresh:?} (unsettled)"));
+                }
+                (false, false) => {
+                    found.push(format!(
+                        "cell {cell}'s versions: {live:?} (unsettled) here, \
+                         {fresh:?} (unsettled) on a fresh daemon"
+                    ));
+                }
+                _ => {}
+            }
         }
     }
     found

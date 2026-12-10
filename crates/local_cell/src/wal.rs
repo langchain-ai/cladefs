@@ -1629,6 +1629,46 @@ impl Queue {
         taken
     }
 
+    /// Whether any untaken closed segment contains commits past `durable` and therefore needs a
+    /// local flush before it can be handed to the uploader.
+    pub fn has_unflushed(&self, durable: u64) -> bool {
+        self.segments.iter().any(|queued| !queued.taken && footer_last(&queued.footer) > durable)
+    }
+
+    /// Highest complete-commit epoch of the contiguous prefix of queued segments past `durable`
+    /// that are already durable on the POSIX WAL (`<= wal_durable`) and framed durably on disk
+    /// (`is_framed_durable`), backing off past any trailing `continued` segment, together with the
+    /// segment numbers covered by that prefix.
+    pub fn framed_durable_prefix(
+        &self,
+        durable: u64,
+        wal_durable: u64,
+        is_framed_durable: impl Fn(u64) -> bool,
+    ) -> (u64, Vec<u64>) {
+        let mut complete = durable;
+        let mut numbers = Vec::new();
+        let mut complete_len = 0usize;
+        for queued in &self.segments {
+            let seg_last = footer_last(&queued.footer);
+            if seg_last <= durable {
+                if is_framed_durable(queued.number) {
+                    numbers.push(queued.number);
+                }
+                continue;
+            }
+            if seg_last > wal_durable || !is_framed_durable(queued.number) {
+                break;
+            }
+            numbers.push(queued.number);
+            if queued.footer.contents.continued.is_none() {
+                complete = seg_last;
+                complete_len = numbers.len();
+            }
+        }
+        numbers.truncate(complete_len);
+        (complete, numbers)
+    }
+
     /// Marks segments in `numbers` untaken again when taking or gathering them fails transiently
     /// before they are handed to the bucket writer (board 15015, review 245).
     pub fn untake(&mut self, numbers: &[u64]) {
@@ -1639,22 +1679,29 @@ impl Queue {
         }
     }
 
-    /// Numbers of untaken durable segments (up to `limit`) whose framed files are still being
-    /// written (`writing`), in order.
-    pub fn pending_writing(
+    /// Numbers of untaken durable (or POSIX-WAL-durable) segments (up to `limit`) whose framed
+    /// files are still being written (`writing` for locally durable segments, `framing` for
+    /// WAL-durable segments waiting for `segments::make_durable`), in order.
+    pub fn pending_writing_with(
         &self,
         durable: u64,
+        wal_durable: u64,
         limit: usize,
         writing: impl Fn(u64) -> bool,
+        framing: impl Fn(u64) -> bool,
     ) -> Vec<u64> {
+        let cap = durable.max(wal_durable);
         let mut pending = Vec::new();
         let mut seen = 0;
         for queued in self.segments.iter().filter(|queued| !queued.taken) {
-            if seen == limit || footer_last(&queued.footer) > durable {
+            let seg_last = footer_last(&queued.footer);
+            if seen == limit || seg_last > cap {
                 break;
             }
             seen += 1;
-            if writing(queued.number) {
+            let waiting =
+                if seg_last <= durable { writing(queued.number) } else { framing(queued.number) };
+            if waiting {
                 pending.push(queued.number);
             }
         }

@@ -26,6 +26,7 @@ py_library(
 _COMMON_DATA = [
     "//:Cargo.lock",
     "//:Cargo.toml",
+    "//profiles:all_profiles",
     "//scripts:all_scripts",
 ]
 

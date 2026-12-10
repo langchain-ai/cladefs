@@ -72,8 +72,9 @@ pub(crate) const MAX_JOURNAL_RUNS_PER_ENTRY: usize = 16;
 pub(crate) const MAX_JOURNAL_BLOCKS_PER_ENTRY: u32 = 16;
 
 /// The most total blocks retained across all entries in the delta journal before checkpointing
-/// (256 KiB at 4 KiB blocks, bounding checkpoint work and in-memory journal cache).
-pub(crate) const MAX_JOURNAL_TOTAL_BLOCKS: u32 = 64;
+/// (2 MiB at 4 KiB blocks, keeping device space within `3x` of small databases while delta-journal
+/// extents are still promoted zero-copy into the radix tree at checkpoint).
+pub(crate) const MAX_JOURNAL_TOTAL_BLOCKS: u32 = 512;
 
 /// Hard decode cap on total blocks across all journal entries in an untrusted v3 root, bounding
 /// recovery memory while permitting future writer-side tuning of `MAX_JOURNAL_TOTAL_BLOCKS`.
@@ -187,6 +188,27 @@ pub(crate) fn encode_owners_as(owners: &[Owner], block_size: usize, version: u32
     out.extend(owners.iter().flat_map(|owner| owner.0.to_le_bytes()));
     out.resize(owner_blocks(count, block_size) as usize * block_size, 0);
     out
+}
+
+/// Appends level-0 chunk owners for `chunks`, padded to whole blocks of `block_size` and stamped
+/// with `version`, directly into `out` without an intermediate allocation.
+pub(crate) fn encode_chunk_owners_into(
+    chunks: impl ExactSizeIterator<Item = u64>,
+    block_size: usize,
+    version: u32,
+    out: &mut Vec<u8>,
+) {
+    assert!(FORMAT.check(version).is_ok(), "unsupported block device owners version {version}");
+    let count = u32::try_from(chunks.len()).expect("an extent's blocks number a u32");
+    let trailer_bytes = owner_blocks(count, block_size) as usize * block_size;
+    let start = out.len();
+    out.reserve(trailer_bytes);
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for chunk in chunks {
+        out.extend_from_slice(&Owner::new(0, chunk).0.to_le_bytes());
+    }
+    out.resize(start + trailer_bytes, 0);
 }
 
 #[cfg(test)]
@@ -487,38 +509,98 @@ impl Root {
     /// Fails hard if `version < 3` and `self.journal` is non-empty, or if `self.journal` violates
     /// the v3 size/entry/run bounds.
     pub fn encode_as(&self, version: u32) -> Result<Vec<u8>, Error> {
+        Self::encode_parts_as(
+            self.minted,
+            &self.dying,
+            self.dying_list,
+            &self.tree,
+            &self.journal,
+            0,
+            None,
+            version,
+        )
+    }
+
+    /// Encodes a root directly from borrowed parts (plus an optional newly appended delta-journal
+    /// entry and `journal_skip_mask` bitmask of cancelled entries in `journal`) without cloning
+    /// `TreeRoot`, `dying`, or `journal` on every flush.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_parts_as(
+        minted: u64,
+        dying: &[ExtentId],
+        dying_list: Option<(ExtentId, u64)>,
+        tree: &TreeRoot,
+        journal: &[JournalEntry],
+        journal_skip_mask: u64,
+        extra_journal: Option<&JournalEntry>,
+        version: u32,
+    ) -> Result<Vec<u8>, Error> {
         FORMAT.check(version)?;
-        ensure!(self.minted < u64::MAX, "a root with exhausted minted sequence {}", self.minted);
-        ensure!(self.dying.len() <= DYING_KEPT, "{} dying extents in a root", self.dying.len());
-        let tree = &self.tree;
+        ensure!(minted < u64::MAX, "a root with exhausted minted sequence {minted}");
+        ensure!(dying.len() <= DYING_KEPT, "{} dying extents in a root", dying.len());
         ensure!(tree.sparse.len() <= SPARSE_KEPT, "{} extents to compact", tree.sparse.len());
-        if version < 3 {
+        let kept_journal_len = if journal_skip_mask == 0 {
+            journal.len()
+        } else {
+            journal
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| idx >= 64 || (journal_skip_mask & (1u64 << idx)) == 0)
+                .count()
+        };
+        let journal_len = kept_journal_len + usize::from(extra_journal.is_some());
+        let jbytes = if version < 3 {
             ensure!(
-                self.journal.is_empty(),
+                journal_len == 0,
                 "block device v{version} root cannot encode a non-empty delta journal"
             );
+            0
         } else {
             ensure!(
-                self.journal.len() <= MAX_JOURNAL_ENTRIES,
-                "{} delta-journal entries in a root, past {MAX_JOURNAL_ENTRIES}",
-                self.journal.len()
+                journal_len <= MAX_JOURNAL_ENTRIES,
+                "{journal_len} delta-journal entries in a root, past {MAX_JOURNAL_ENTRIES}"
             );
-            let jbytes = journal_section_bytes(&self.journal);
+            let extra_bytes = extra_journal
+                .map_or(0, |e| JournalEntry::HEADER_BYTES + e.runs.len() * JournalEntry::RUN_BYTES);
+            let kept_bytes = if journal_skip_mask == 0 {
+                journal_section_bytes(journal)
+            } else {
+                4 + journal
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| idx >= 64 || (journal_skip_mask & (1u64 << idx)) == 0)
+                    .map(|(_, e)| e.encoded_bytes())
+                    .sum::<usize>()
+            };
+            let jbytes = kept_bytes + extra_bytes;
             ensure!(
                 jbytes <= MAX_JOURNAL_BYTES,
                 "delta-journal section of {jbytes} bytes exceeds {MAX_JOURNAL_BYTES}"
             );
-        }
-        let mut out = Vec::new();
+            jbytes
+        };
+        let cap = ROOT_MAGIC.len()
+            + 4
+            + 8
+            + 8
+            + dying.len() * 16
+            + 24
+            + 8
+            + 4
+            + REF_BYTES
+            + 8
+            + tree.sparse.len() * 20
+            + jbytes;
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(ROOT_MAGIC);
         out.extend_from_slice(&version.to_le_bytes());
-        out.extend_from_slice(&self.minted.to_le_bytes());
-        out.extend_from_slice(&(self.dying.len() as u64).to_le_bytes());
-        for extent in &self.dying {
+        out.extend_from_slice(&minted.to_le_bytes());
+        out.extend_from_slice(&(dying.len() as u64).to_le_bytes());
+        for extent in dying {
             out.extend_from_slice(&extent.cell.to_le_bytes());
             out.extend_from_slice(&extent.sequence.to_le_bytes());
         }
-        let (list, count) = self.dying_list.unwrap_or((ExtentId::new(0, 0), 0));
+        let (list, count) = dying_list.unwrap_or((ExtentId::new(0, 0), 0));
         for word in [list.cell, list.sequence, count] {
             out.extend_from_slice(&word.to_le_bytes());
         }
@@ -534,9 +616,16 @@ impl Root {
             out.extend_from_slice(&blocks.to_le_bytes());
         }
         if version >= 3 {
-            let entry_count = u32::try_from(self.journal.len()).context("journal entry count")?;
+            let entry_count = u32::try_from(journal_len).context("journal entry count")?;
             out.extend_from_slice(&entry_count.to_le_bytes());
-            for entry in &self.journal {
+            let kept_iter = journal
+                .iter()
+                .enumerate()
+                .filter(|&(idx, _)| {
+                    journal_skip_mask == 0 || idx >= 64 || (journal_skip_mask & (1u64 << idx)) == 0
+                })
+                .map(|(_, e)| e);
+            for entry in kept_iter.chain(extra_journal) {
                 ensure!(
                     !entry.runs.is_empty() && entry.runs.len() <= MAX_JOURNAL_RUNS_PER_ENTRY,
                     "journal entry with {} runs",

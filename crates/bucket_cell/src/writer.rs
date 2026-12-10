@@ -1955,11 +1955,15 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// cladefs: [`Writer::versions`], unless what it holds is busy this instant: what a test reads
-    /// of it without awaiting, its daemon's state taken at one instant (board 15001).
+    /// of it without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take
+    /// step 5). Returns `(versions, settled)` where `settled` is `false` while lazy open's first
+    /// state is still settling (`uncounted`) and `versions` holds the already-counted subset
+    /// (review 1031 #5659).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<Vec<layout::Version>> {
+    pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
         let versions = self.held.try_lock()?.head.versions.clone();
-        Some(self.counted_of(versions))
+        let settled = self.uncounted().is_none();
+        Some((self.counted_of(versions), settled))
     }
 
     /// cladefs: drops the versions `ids` names, those the cell's head names of them, and those of

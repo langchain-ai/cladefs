@@ -3664,10 +3664,18 @@ pub(super) async fn share_version(
     .await
 }
 
+async fn uploaded_and_detach<S>(open_cell: &Arc<S>) -> Result<(), Errno>
+where
+    S: Borrow<OpenCell> + Send + Sync + 'static,
+{
+    uploaded(open_cell).await?;
+    (**open_cell).borrow().detach_wal_if_caught_up().await
+}
+
 /// Waits until every commit of the cell at `path` on `daemon` is in the daemon's bucket.
 pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
     if let Some(open_cell) = open_by_connection(daemon, &path) {
-        let synced = cladefs_core::caller::until_gone(uploaded(&open_cell))
+        let synced = cladefs_core::caller::until_gone(uploaded_and_detach(&open_cell))
             .await
             .unwrap_or(Err(Errno::ECONNABORTED));
         if let Err(err) = release_or_behind(daemon, open_cell).await {
@@ -3689,7 +3697,7 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
             match daemon_bg.table.writer_or_hold_async(&cell_dir_key(&path), CLOSE_WAIT).await? {
                 cladefs_core::cell_table::Holding::Writer(writer) => {
                     let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-                    let synced = uploaded(&open_cell).await;
+                    let synced = uploaded_and_detach(&open_cell).await;
                     if let Err(err) = release_or_behind(&daemon_bg, open_cell).await {
                         return Err(err);
                     }

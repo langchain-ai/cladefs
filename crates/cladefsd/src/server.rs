@@ -4339,16 +4339,21 @@ enum FlushOutcome {
 /// Upper bound on [`flush_behind`] backoff after consecutive transient flush errors (board 15249).
 pub(crate) const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Grace window before periodic `flush_turn` flushes an open raw segment for a WAL-backed cell:
+/// long enough that transient checkpoints or upload-lag waits never trigger redundant open-segment
+/// `fdatasync`s while still catching genuinely un-WAL-synced `Ordered` commits.
+const WAL_BACKGROUND_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// One turn of [`flush_behind`]: distinguishes transient flush errors on a still-healthy cell from
 /// fatal/halted states or panics (board 15249).
 async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
-    if !open_cell.flush_pending() {
+    if !open_cell.background_flush_pending(WAL_BACKGROUND_FLUSH_GRACE) {
         open_cell.flush_turned();
         return FlushOutcome::Ok;
     }
     let flushed = async {
         let _turn = daemon.flush_turns.acquire().await.expect("never closed");
-        match open_cell.flush_pending() {
+        match open_cell.background_flush_pending(WAL_BACKGROUND_FLUSH_GRACE) {
             true => open_cell.flush().await,
             false => Ok(()),
         }

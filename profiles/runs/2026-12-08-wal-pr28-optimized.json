@@ -1,0 +1,370 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-08-wal-pr28-optimized",
+  "recorded_at": "2026-12-09T04:03:56Z",
+  "kind": "benchmark",
+  "title": "PR #28 mandatory POSIX WAL after write-path optimizations",
+  "tags": ["wal", "fsync", "pr-28", "optimized", "sqlite", "mapbench"],
+  "source": {
+    "commit": "fab67433d97244bf7a3897d1444a7e8bd43735a1",
+    "branch": "t3/require-local-wal",
+    "dirty": true,
+    "pr": 28,
+    "board_task": 16921,
+    "baseline_id": "2026-12-08-wal-pr28-initial"
+  },
+  "environment": {
+    "host": "vultr-cdg-c174",
+    "arch": "amd64",
+    "os": "linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "xfs (/dev/vext0)",
+    "isolated_bench": false,
+    "build_config": "bazel --config=release"
+  },
+  "command": "bazel build --config=release //crates/cladefs-examples:wal-bench //crates/cladefs-examples:cladefsd-mapbench //crates/sqlite_cladefs:sqlite-bench //crates/sqlite_cladefs:sqlite-commit-profile && wal-bench && cladefsd-mapbench 1000 32 8 all && sqlite-bench 1 && sqlite-commit-profile 1000",
+  "cases": [
+    {
+      "suite": "wal-bench",
+      "name": "local-ordered/4k",
+      "parameters": { "ops": 1000, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "throughput", "value": 123044.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 8.1, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 4.9, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 41.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 16.3, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 19.4, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 12139.7, "unit": "B/op", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "write", "mean_us": 5.8, "share_pct": 72.1 },
+        { "phase": "local_commit", "mean_us": 2.3, "share_pct": 27.9 }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "local-ordered/64k",
+      "parameters": { "ops": 400, "extent_bytes": 65536 },
+      "metrics": [
+        { "name": "throughput", "value": 19.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 52903.2, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 39.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 377.2, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 40157.4, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 23.3, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 150927.2, "unit": "B/op", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "write", "mean_us": 52899.8, "share_pct": 100.0 },
+        { "phase": "local_commit", "mean_us": 3.4, "share_pct": 0.0 }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "raw-wal/4k",
+      "parameters": { "ops": 500, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "throughput", "value": 15061.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 66.1, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 62.2, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 108.7, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 33.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 15.2, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 9307.5, "unit": "B/op", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "raw-wal/64k",
+      "parameters": { "ops": 250, "extent_bytes": 65536 },
+      "metrics": [
+        { "name": "throughput", "value": 5018.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 196.3, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 194.4, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 251.5, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 150.7, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 15.0, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 132022.0, "unit": "B/op", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "cell-wal/4k",
+      "parameters": { "ops": 500, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "throughput", "value": 396.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 2527.9, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 71.5, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 2414.8, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 2347.9, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 42.6, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 19125.8, "unit": "B/op", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "write", "mean_us": 7.4, "share_pct": 0.3 },
+        { "phase": "local_commit", "mean_us": 5.0, "share_pct": 0.2 },
+        { "phase": "make_wal_durable", "mean_us": 2515.5, "share_pct": 99.5 }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "cell-wal/64k",
+      "parameters": { "ops": 250, "extent_bytes": 65536 },
+      "metrics": [
+        { "name": "throughput", "value": 22.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 45470.3, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 213.6, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 993837.7, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 45181.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 47.2, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 160709.8, "unit": "B/op", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "write", "mean_us": 50.6, "share_pct": 0.1 },
+        { "phase": "local_commit", "mean_us": 7.0, "share_pct": 0.0 },
+        { "phase": "make_wal_durable", "mean_us": 45412.7, "share_pct": 99.9 }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "cell-wal/256k",
+      "parameters": { "ops": 100, "extent_bytes": 262144 },
+      "metrics": [
+        { "name": "throughput", "value": 7.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 133960.6, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 1274.4, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 1393853.7, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 144277.1, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 65.8, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 896074.8, "unit": "B/op", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "write", "mean_us": 199.2, "share_pct": 0.1 },
+        { "phase": "local_commit", "mean_us": 14.6, "share_pct": 0.0 },
+        { "phase": "make_wal_durable", "mean_us": 133746.7, "share_pct": 99.8 }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "cell-wal/4k-8cells",
+      "parameters": { "cells": 8, "ops_per_cell": 200, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "throughput", "value": 30189.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 259.9, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 237.1, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 790.7, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 134.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "allocs_per_op", "value": 43.7, "unit": "allocs/op", "direction": "lower_is_better" },
+        { "name": "bytes_per_op", "value": 18609.0, "unit": "B/op", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "wal-bench",
+      "name": "burst-after-idle/20ms-rtt",
+      "parameters": { "bursts": 8, "bucket_rtt_ms": 20, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "throughput", "value": 3440.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_mean", "value": 290.7, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p50", "value": 286.8, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 303.2, "unit": "us", "direction": "lower_is_better" },
+        { "name": "cpu_per_op", "value": 2810.8, "unit": "us", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "make_wal_durable", "mean_us": 215.8, "share_pct": 100.0 }
+      ]
+    },
+    {
+      "suite": "cladefsd-mapbench",
+      "name": "commit-ordered-4k",
+      "parameters": { "requests": 1000, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "latency_mean", "value": 146.4, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_max", "value": 984.0, "unit": "us", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "store", "mean_us": 10.1, "share_pct": 6.9 },
+        { "phase": "wait", "mean_us": 90.2, "share_pct": 61.6 },
+        { "phase": "ipc_and_daemon", "mean_us": 46.1, "share_pct": 31.5 }
+      ]
+    },
+    {
+      "suite": "cladefsd-mapbench",
+      "name": "commit-ordered-128k",
+      "parameters": { "requests": 1000, "extent_bytes": 131072 },
+      "metrics": [
+        { "name": "latency_mean", "value": 11152.1, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_max", "value": 1366540.1, "unit": "us", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "store", "mean_us": 13.0, "share_pct": 0.1 },
+        { "phase": "wait", "mean_us": 11066.0, "share_pct": 99.2 },
+        { "phase": "ipc_and_daemon", "mean_us": 73.1, "share_pct": 0.7 }
+      ]
+    },
+    {
+      "suite": "cladefsd-mapbench",
+      "name": "fsync-commit-1",
+      "parameters": { "requests": 1000, "pages": 1 },
+      "metrics": [
+        { "name": "latency_mean", "value": 251.1, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_max", "value": 28865.0, "unit": "us", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "store", "mean_us": 8.8, "share_pct": 3.5 },
+        { "phase": "wait", "mean_us": 165.7, "share_pct": 66.0 },
+        { "phase": "ipc_and_daemon", "mean_us": 76.6, "share_pct": 30.5 }
+      ]
+    },
+    {
+      "suite": "cladefsd-mapbench",
+      "name": "write-4k",
+      "parameters": { "requests": 1000, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "latency_mean", "value": 54.1, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "cladefsd-mapbench",
+      "name": "read-4k",
+      "parameters": { "requests": 1000, "extent_bytes": 4096 },
+      "metrics": [
+        { "name": "latency_mean", "value": 50.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "extents/commit",
+      "parameters": { "scale": 1, "ops": 2000 },
+      "metrics": [
+        { "name": "throughput", "value": 339.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 175.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 3166.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "extents/update",
+      "parameters": { "scale": 1, "ops": 2000 },
+      "metrics": [
+        { "name": "throughput", "value": 755.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 202.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 6259.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "extents/batch",
+      "parameters": { "scale": 1, "ops": 100 },
+      "metrics": [
+        { "name": "throughput", "value": 13.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 26513.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 1304693.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "daemon/commit",
+      "parameters": { "scale": 1, "ops": 2000 },
+      "metrics": [
+        { "name": "throughput", "value": 1294.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 409.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 4758.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "daemon/update",
+      "parameters": { "scale": 1, "ops": 2000 },
+      "metrics": [
+        { "name": "throughput", "value": 580.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 492.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 6123.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "daemon/batch",
+      "parameters": { "scale": 1, "ops": 100 },
+      "metrics": [
+        { "name": "throughput", "value": 10.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 72753.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 800793.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "daemon-mmap/commit",
+      "parameters": { "scale": 1, "ops": 2000 },
+      "metrics": [
+        { "name": "throughput", "value": 690.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 475.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 3596.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "daemon-mmap/update",
+      "parameters": { "scale": 1, "ops": 2000 },
+      "metrics": [
+        { "name": "throughput", "value": 685.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 521.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 5320.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-bench",
+      "name": "daemon-mmap/batch",
+      "parameters": { "scale": 1, "ops": 100 },
+      "metrics": [
+        { "name": "throughput", "value": 14.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 71092.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 119579.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-commit-profile",
+      "name": "overwrite-fdatasync-1blk",
+      "parameters": { "commits": 1000, "blocks": 1 },
+      "metrics": [
+        { "name": "throughput", "value": 20670.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 48.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 63.0, "unit": "us", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "sqlite-commit-profile",
+      "name": "image",
+      "parameters": { "commits": 1000 },
+      "metrics": [
+        { "name": "throughput", "value": 2833.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 270.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 1298.0, "unit": "us", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "read", "mean_us": 6.4 },
+        { "phase": "write", "mean_us": 301.6 },
+        { "phase": "free", "mean_us": 2.3 }
+      ]
+    },
+    {
+      "suite": "sqlite-commit-profile",
+      "name": "daemon",
+      "parameters": { "commits": 1000 },
+      "metrics": [
+        { "name": "throughput", "value": 2160.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_p50", "value": 357.0, "unit": "us", "direction": "lower_is_better" },
+        { "name": "latency_p99", "value": 2372.0, "unit": "us", "direction": "lower_is_better" }
+      ],
+      "breakdown": [
+        { "phase": "read", "mean_us": 209.3 },
+        { "phase": "write", "mean_us": 393.6 },
+        { "phase": "free", "mean_us": 6.0 },
+        { "phase": "map", "mean_us": 3.8 }
+      ]
+    }
+  ],
+  "notes": "PR #28 mandatory POSIX WAL after 6 write-path optimizations (zero format changes) on vultr-cdg-c174 (hotbed run iwrqx5oal3, load average 0.89 -> 2.02). Optimizations: (1) one-time O_DIRECT pre-zeroing of fresh Linux segments in preextend_file (skipped on recycled segments) + no io_fence held in replenish_spares, (2) fused Linux O_DIRECT pwritev2(RWF_DSYNC) with zero bounce copy, (3) direct fixint payload encoding in one blocking call + in-place AEAD sealing + aligned batch frame encoding without EntryWire clones + no parts Vec clone on live WAL index, (4) thread-local READ_SCRATCH in LocalCell::read_parts, (5) unified inline uncontended local group commit in PosixWal::append_sealed_entries, (6) 5s wal_detach_idle grace window before background head.wal detach. Note: on the shared /dev/vext0 VM disk, a few transient 1-8s host-side virtio-extent stalls inflated mean/p99 on local-ordered/64k, cell-wal/64k, cell-wal/256k, and commit-ordered-128k while p50, raw-wal/4k (15061 ops/s, 62.2 us p50, 108.7 us p99, 33 us CPU), cell-wal/4k-8cells (30189 ops/s, 237 us p50), burst-after-idle (286.8 us p50, 75.8x faster), mapbench commit-ordered-4k (146.4 us mean, 90.2 us wait, 984 us max), and sqlite-commit-profile (image 2833/s 270 us p50; daemon 2160/s 357 us p50) ran clean."
+}

@@ -56,6 +56,24 @@ impl Aligned {
         self.len = self.bytes.len() - self.start;
     }
 
+    /// Like [`Self::ensure_capacity`], but allocates exact capacity (`reserve_exact`) so a
+    /// thread-local scratch buffer never grows geometrically past its configured ceiling
+    /// (review 1036 #5675).
+    pub(crate) fn ensure_capacity_exact(&mut self, len: usize) {
+        if self.len >= len {
+            return;
+        }
+        let need = len + ALIGNMENT;
+        if self.bytes.len() < need {
+            if self.bytes.capacity() < need {
+                self.bytes.reserve_exact(need - self.bytes.len());
+            }
+            self.bytes.resize(need, 0);
+        }
+        self.start = self.bytes.as_ptr().align_offset(ALIGNMENT);
+        self.len = self.bytes.len() - self.start;
+    }
+
     /// Zeroes the entire backing buffer, including any alignment prefix/suffix outside the current
     /// aligned slice, so switching owners cannot leak stale bytes across future reallocations
     /// (review 302).

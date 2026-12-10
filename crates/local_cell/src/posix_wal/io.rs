@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 const LOCK_FILE: &str = "wal.lock";
 const SUPERBLOCK_FILE: &str = "wal.sb";
 const SUPERBLOCK_TMP_FILE: &str = "wal.sb.tmp";
+#[cfg(all(target_os = "linux", not(madsim)))]
+const RWF_PROBE_TMP_FILE: &str = "wal.rwf_probe.tmp";
 const PREALLOC_PREFIX: &str = "prealloc-";
 const SEG_TMP_SUFFIX: &str = ".tmp";
 
@@ -32,6 +34,26 @@ pub trait WalSegmentFile: Send + Sync {
     /// Persists all previously written sectors of this segment (`fdatasync` on Linux,
     /// `F_FULLFSYNC` on macOS).
     fn sync_data(&self) -> BoxFuture<'_, io::Result<()>>;
+
+    /// Writes a 4 KiB-aligned pooled [`direct::Buffer`] at `offset` and persists it durably.
+    ///
+    /// On production Linux (`cfg(all(target_os = "linux", not(madsim)))`), [`OsWalSegmentFile`]
+    /// overrides this to issue a single `O_DIRECT` `pwritev2(..., RWF_DSYNC)` syscall under one
+    /// `io_fence` acquisition and one `blocking_async` scope with zero bounce copy. The default
+    /// implementation (used by `MemWalStore` and `madsim`) keeps `write_aligned` and `sync_data`
+    /// as separate `.await` steps so crash tests can interleave power loss between them.
+    fn write_aligned_and_sync(
+        &self,
+        offset: u64,
+        data: direct::Buffer,
+    ) -> BoxFuture<'_, io::Result<()>> {
+        let bytes = data.bytes().to_vec();
+        drop(data);
+        Box::pin(async move {
+            self.write_aligned(offset, bytes).await?;
+            self.sync_data().await
+        })
+    }
 
     /// Reads `len` bytes starting at `offset` within this segment file (bounded read for
     /// startup/reattach scanning and on-demand replay; review 899 #5294).
@@ -107,12 +129,18 @@ pub struct OsWalStore {
     /// [`OsWalSegmentFile`] handle so no new owner can acquire `wal.lock` while any handle is
     /// still in use (review 934 #5404).
     lock: Arc<host_fs::aio::Flock>,
-    /// Serializes spare-pool file accounting (`prealloc-*.wal`).
+    /// Serializes spare-pool file accounting (`prealloc-*.wal`). Every spare is already pre-extended
+    /// and materialized (written extents on Linux) before entering this pool.
     spares: Arc<Mutex<Vec<PathBuf>>>,
     /// Counter for fresh spare filenames.
     next_spare_id: std::sync::atomic::AtomicU64,
-    /// Serializes mutating WAL disk operations (`write_aligned`, `sync_data`, segment creation,
-    /// and segment removal/recycling) across concurrent tasks (review 932 #5397).
+    /// Deduplicates concurrent background `replenish_spares` tasks so rapid segment rolls never
+    /// zero multiple 64 MiB spare files in parallel against foreground `RWF_DSYNC` commits.
+    replenishing: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes mutating WAL disk operations on active/creating segments (`write_aligned`,
+    /// `sync_data`, and segment creation) across concurrent tasks (review 932 #5397). Closed
+    /// segment removal/recycling operates on disjoint older files under `PosixWal::reclaim_lock`
+    /// and does not take this fence so foreground `fsync` never stalls behind `sync_dir`.
     io_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -192,12 +220,15 @@ impl OsWalStore {
         if removed_any_tmp {
             host_fs::aio::sync_dir(&dir).await?;
         }
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        Self::probe_rwf_dsync_linux(&dir, has_published_segments).await?;
         spares.sort();
         Ok(Self {
             dir,
             lock: Arc::new(lock),
             spares: Arc::new(Mutex::new(spares)),
             next_spare_id: std::sync::atomic::AtomicU64::new(max_spare.saturating_add(1)),
+            replenishing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             io_fence: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -211,7 +242,93 @@ impl OsWalStore {
         self.spares.lock().unwrap().len()
     }
 
-    async fn preextend_file(file: &host_fs::aio::File, segment_bytes: u64) -> io::Result<()> {
+    /// Probes `O_DIRECT` + `pwritev2(RWF_DSYNC)` support once at store open so an unsupported
+    /// kernel or filesystem fails hard up front instead of falling back silently on the write path
+    /// (review 992 #5568). When `has_published_segments` is true and the volume is already full
+    /// (`ENOSPC`), skips the 4 KiB probe write so deferred-active recovery can still drain it.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    async fn probe_rwf_dsync_linux(dir: &Path, has_published_segments: bool) -> io::Result<()> {
+        let probe_path = dir.join(RWF_PROBE_TMP_FILE);
+        match host_fs::aio::remove_file(&probe_path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let file = match Self::open_direct(&probe_path, true).await {
+            Ok(file) => file,
+            Err(err) if has_published_segments && super::is_space_error(&err) => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let mut buf = direct::Buffer::new(SECTOR_SIZE);
+        buf.bytes_mut().fill(0);
+        let probe_res = host_fs::blocking_async(move || {
+            Self::write_aligned_dsync_linux(file.as_inner(), SECTOR_SIZE as u64, 0, buf.bytes())
+        })
+        .await;
+        let remove_res = match host_fs::aio::remove_file(&probe_path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+        match probe_res {
+            Ok(()) => remove_res,
+            Err(err) if has_published_segments && super::is_space_error(&err) => remove_res,
+            Err(err) => Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "POSIX WAL directory {} does not support O_DIRECT pwritev2(RWF_DSYNC): {err}",
+                    dir.display()
+                ),
+            )),
+        }
+    }
+
+    /// Writes `segment_bytes` aligned zero bytes to `file` using `O_DIRECT` (bypassing the host
+    /// page cache) in 1 MiB chunks so XFS/ext4 convert `fallocate` unwritten extents to written
+    /// extents once at segment creation rather than on every foreground `RWF_DSYNC` append.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    // sync host_fs: called only inside `blocking_async` on non-madsim Linux.
+    fn prezero_file_sync(file: &host_fs::File, segment_bytes: u64) -> io::Result<()> {
+        const BUF_MAX: usize = 1 << 20;
+        let mut buf = direct::Buffer::new(segment_bytes.min(BUF_MAX as u64) as usize);
+        buf.bytes_mut().fill(0);
+        let mut off = 0u64;
+        while off < segment_bytes {
+            let len = usize::try_from((segment_bytes - off).min(BUF_MAX as u64)).unwrap_or(BUF_MAX);
+            let slice = &buf.bytes()[..len];
+            let mut written = 0usize;
+            while written < len {
+                // sync host_fs: executed inside `blocking_async` on non-madsim Linux.
+                use host_fs::FileExt as _;
+                match file.write_at(&slice[written..], off + written as u64) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short zero write during WAL pre-zeroing",
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            off += len as u64;
+        }
+        Ok(())
+    }
+
+    /// Pre-extends `file` to `segment_bytes` via `fallocate` (falling back to `set_len`). When
+    /// `materialize` is true on Linux (boot-time `seq == 1` and background `replenish_spares`),
+    /// also writes aligned zeros via `O_DIRECT` once so XFS/ext4 convert unwritten extents ahead
+    /// of foreground commits; foreground roll fallback (`materialize = false`) pays only
+    /// `fallocate` so guest `fsync`s never stall on 64 MiB of zero writes (review 992 #5567).
+    async fn preextend_file(
+        file: &host_fs::aio::File,
+        segment_bytes: u64,
+        materialize: bool,
+    ) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(madsim)))]
         {
             use std::os::fd::AsRawFd as _;
@@ -237,11 +354,20 @@ impl OsWalStore {
                 Err(err)
             })
             .await?;
-            if fallocated {
-                return Ok(());
+            if !fallocated {
+                file.set_len(segment_bytes).await?;
             }
+            if materialize {
+                host_fs::blocking_async(|| Self::prezero_file_sync(file.as_inner(), segment_bytes))
+                    .await?;
+            }
+            Ok(())
         }
-        file.set_len(segment_bytes).await
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        {
+            let _ = materialize;
+            file.set_len(segment_bytes).await
+        }
     }
 
     async fn sync_file_data(file: &host_fs::aio::File) -> io::Result<()> {
@@ -318,6 +444,76 @@ impl OsWalStore {
         })
         .await
     }
+    /// Single-syscall `O_DIRECT` `pwritev2(..., RWF_DSYNC)` on Linux for an already 4 KiB-aligned
+    /// buffer. Fails hard on any kernel error (support is verified once in `OsWalStore::open`; no
+    /// silent fallback to two-syscall `pwrite` + `fdatasync`, review 992 #5568).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    // sync host_fs: called only inside `blocking_async` on non-madsim Linux.
+    fn write_aligned_dsync_linux(
+        file: &host_fs::File,
+        segment_bytes: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        if !offset.is_multiple_of(SECTOR_SIZE as u64) || !data.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unaligned WAL write: offset={offset} len={} (sector={SECTOR_SIZE})",
+                    data.len()
+                ),
+            ));
+        }
+        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "WAL write offset overflow")
+        })?;
+        if end > segment_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("WAL write end {end} exceeds segment_bytes {segment_bytes}"),
+            ));
+        }
+        if !(data.as_ptr() as usize).is_multiple_of(SECTOR_SIZE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unaligned WAL direct buffer pointer {:p} (sector={SECTOR_SIZE})",
+                    data.as_ptr()
+                ),
+            ));
+        }
+        let fd = file.as_raw_fd();
+        let mut written = 0usize;
+        while written < data.len() {
+            let slice = &data[written..];
+            let iov =
+                libc::iovec { iov_base: slice.as_ptr().cast_mut().cast(), iov_len: slice.len() };
+            let pos = libc::off_t::try_from(offset + written as u64).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "WAL write offset exceeds off_t")
+            })?;
+            // SAFETY: `fd` is an open file descriptor, `iov` points to a valid 4 KiB-aligned
+            // read-only slice for the duration of the syscall, and `RWF_DSYNC` requests per-write
+            // data durability semantics equivalent to `O_DSYNC`.
+            let rc = unsafe { libc::pwritev2(fd, &iov, 1, pos, libc::RWF_DSYNC) };
+            if rc > 0 {
+                written += rc as usize;
+                continue;
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short zero write on WAL pwritev2(RWF_DSYNC)",
+                ));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// RAII guard for a popped spare segment path in [`OsWalStore::create_segment`]: returns the
@@ -372,6 +568,43 @@ impl WalSegmentFile for OsWalSegmentFile {
         Box::pin(async move {
             let _guard = self.io_fence.lock().await;
             OsWalStore::sync_file_data(&self.file).await
+        })
+    }
+
+    #[cfg(not(madsim))]
+    fn write_aligned_and_sync(
+        &self,
+        offset: u64,
+        data: direct::Buffer,
+    ) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async move {
+            #[cfg(target_os = "linux")]
+            {
+                let _guard = self.io_fence.lock().await;
+                let file = Arc::clone(&self.file);
+                let segment_bytes = self.segment_bytes;
+                host_fs::blocking_async(move || {
+                    OsWalStore::write_aligned_dsync_linux(
+                        file.as_inner(),
+                        segment_bytes,
+                        offset,
+                        data.bytes(),
+                    )
+                })
+                .await
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _guard = self.io_fence.lock().await;
+                OsWalStore::write_aligned_async(
+                    &self.file,
+                    self.segment_bytes,
+                    offset,
+                    data.bytes(),
+                )
+                .await?;
+                OsWalStore::sync_file_data(&self.file).await
+            }
         })
     }
 
@@ -577,9 +810,13 @@ impl WalStore for OsWalStore {
             };
 
             // Step 1: open/create stage file, ensure pre-extended size, write sector 0 header.
+            // Materialize extents here only for the boot-time `seq == 1` segment (spares are
+            // never reused for `seq == 1`); foreground rolls (`seq > 1`) that outpace background
+            // spare replenishment pay only `fallocate` so guest `fsync`s never stall on 64 MiB of
+            // synchronous zero writes (review 992 #5567).
             let staged_file = Self::open_direct(&stage_path, true).await?;
             if staged_file.metadata().await?.len() != segment_bytes {
-                Self::preextend_file(&staged_file, segment_bytes).await?;
+                Self::preextend_file(&staged_file, segment_bytes, seq == 1).await?;
             }
             Self::write_aligned_async(&staged_file, segment_bytes, 0, &hdr_bytes).await?;
 
@@ -626,7 +863,6 @@ impl WalStore for OsWalStore {
     fn remove_segment(&self, seq: u64) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             let path = self.dir.join(segment_filename(seq));
-            let _guard = self.io_fence.lock().await;
             match host_fs::aio::remove_file(&path).await {
                 Ok(()) => host_fs::aio::sync_dir(&self.dir).await,
                 // Finish the directory sync barrier even when retrying after a previous unlink
@@ -653,17 +889,14 @@ impl WalStore for OsWalStore {
         let src = self.dir.join(segment_filename(seq));
         let dest = self.dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
         Box::pin(async move {
-            let recycled = {
-                let _guard = self.io_fence.lock().await;
-                if host_fs::aio::exists(&src).await?
-                    && host_fs::aio::metadata(&src).await?.len() == segment_bytes
-                {
-                    host_fs::aio::rename(&src, &dest).await?;
-                    host_fs::aio::sync_dir(&self.dir).await?;
-                    true
-                } else {
-                    false
-                }
+            let recycled = if host_fs::aio::exists(&src).await?
+                && host_fs::aio::metadata(&src).await?.len() == segment_bytes
+            {
+                host_fs::aio::rename(&src, &dest).await?;
+                host_fs::aio::sync_dir(&self.dir).await?;
+                true
+            } else {
+                false
             };
             if recycled {
                 self.spares.lock().unwrap().push(dest);
@@ -680,6 +913,16 @@ impl WalStore for OsWalStore {
         target_spares: usize,
     ) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
+            if self.replenishing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(());
+            }
+            struct Reset(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _reset = Reset(Arc::clone(&self.replenishing));
             loop {
                 let current = self.spares.lock().unwrap().len();
                 if current >= target_spares {
@@ -687,11 +930,22 @@ impl WalStore for OsWalStore {
                 }
                 let id = self.next_spare_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let path = self.dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
+                // Pre-allocate and materialize the private unpublished spare file WITHOUT holding
+                // `self.io_fence` so background spare replenishment never stalls foreground `fsync`.
                 {
-                    let _guard = self.io_fence.lock().await;
                     let file = Self::open_direct(&path, true).await?;
-                    Self::preextend_file(&file, segment_bytes).await?;
-                    Self::sync_file_data(&file).await?;
+                    if let Err(err) = Self::preextend_file(&file, segment_bytes, true).await {
+                        drop(file);
+                        // Best-effort cleanup of a partial spare on allocation/ENOSPC error.
+                        let _ = host_fs::aio::remove_file(&path).await;
+                        return Err(err);
+                    }
+                    if let Err(err) = Self::sync_file_data(&file).await {
+                        drop(file);
+                        // Best-effort cleanup of a partial spare on sync error.
+                        let _ = host_fs::aio::remove_file(&path).await;
+                        return Err(err);
+                    }
                     drop(file);
                     host_fs::aio::sync_dir(&self.dir).await?;
                 }

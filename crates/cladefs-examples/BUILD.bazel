@@ -62,6 +62,19 @@ cladefs_rust_binary(
     deps = _EXAMPLE_DEPS,
 )
 
+# Mandatory POSIX WAL write-path microbenchmark and phase profiler.
+cladefs_rust_binary(
+    name = "wal-bench",
+    srcs = ["examples/wal-bench.rs"],
+    aliases = MADSIM_TOKIO_ALIAS,
+    proc_macro_deps = _EXAMPLE_PROC_MACRO_DEPS,
+    target_compatible_with = select({
+        "//tools/bazel:madsim_enabled": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = _EXAMPLE_DEPS,
+)
+
 [
     cladefs_rust_binary(
         name = ex,

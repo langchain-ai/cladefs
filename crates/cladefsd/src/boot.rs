@@ -185,7 +185,7 @@ pub(super) async fn boot_embedded(
         if let Some(max_bytes) = config.wal.max_bytes {
             opts.max_bytes = Some(max_bytes.bytes());
         }
-        let wal = local_cell::posix_wal::PosixWal::open(dir, opts)
+        let wal = local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), dir, opts)
             .await
             .with_context(|| format!("opening POSIX WAL at {}", dir.display()))?;
         let recovered = wal.recovered_cells().len();

@@ -19,14 +19,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A cell's commits, as they become durable: each `T`, what a flush needs of it, from the time
 /// it is ordered until a flush takes it.
 pub(crate) struct Durability<T> {
-    /// The epochs of the last commit ordered, and of the last durable.
+    /// The epochs of the last commit ordered, of the last locally flushed, and of the last
+    /// host-shared POSIX WAL durable commit.
     ordered: u64,
     durable: u64,
+    wal_durable: u64,
     /// The commits no flush has taken yet, oldest first: the last of those ordered. Those between
     /// them and the last durable, a flush has taken, and is making durable.
     queue: VecDeque<T>,
-    /// cladefs: when each commit not yet durable was ordered, oldest first: how long each waits to
-    /// be made durable, [`Lags`], is measured from then.
+    /// cladefs: when each commit not yet durable (on local segment or POSIX WAL) was ordered,
+    /// oldest first: how long each waits to be made durable, [`Lags`], is measured from then.
     ordered_at: VecDeque<std::time::Instant>,
     /// Whether commits were put back after a transient flush failure and still await a retry
     /// (board 15015, review 245): callers flush that backlog before admitting new epochs.
@@ -115,6 +117,7 @@ impl<T> Durability<T> {
         Self {
             ordered: epoch,
             durable: epoch,
+            wal_durable: epoch,
             queue: VecDeque::new(),
             ordered_at: VecDeque::new(),
             requeued: false,
@@ -135,6 +138,38 @@ impl<T> Durability<T> {
             return None;
         }
         Some(Due { last: self.ordered, commits: self.queue.drain(..).collect() })
+    }
+
+    /// Takes only the prefix of queued commits whose epoch is `<= max_epoch`, leaving later
+    /// open-segment commits queued until their segment closes and finishes framing.
+    pub fn take_through(&mut self, max_epoch: u64) -> Option<Due<T>> {
+        let len = self.queue.len() as u64;
+        if len == 0 {
+            return None;
+        }
+        let first = self.ordered - len + 1;
+        if max_epoch < first {
+            return None;
+        }
+        let last = max_epoch.min(self.ordered);
+        let count = (last - first + 1) as usize;
+        let commits = self.queue.drain(..count).collect();
+        Some(Due { last, commits })
+    }
+
+    /// Puts `commits` back at the front of the queue without setting `requeued`, used when a
+    /// speculative prefix drain falls back to a full flush.
+    pub fn put_back_unrequeued(&mut self, commits: Vec<T>) {
+        if commits.is_empty() {
+            return;
+        }
+        if self.queue.is_empty() {
+            self.queue = commits.into();
+        } else {
+            for commit in commits.into_iter().rev() {
+                self.queue.push_front(commit);
+            }
+        }
     }
 
     /// Puts `commits`, taken by a flush that failed transiently, back at the front of the queue
@@ -173,18 +208,41 @@ impl<T> Durability<T> {
         self.requeued = false;
     }
 
+    /// Notes that commits up through `last` are already durable on the host-shared POSIX WAL,
+    /// recording their durability lag once so background local flushes do not double-count or
+    /// re-sync commits already protected by the WAL.
+    pub fn note_wal_durable(&mut self, last: u64, host: Option<&crate::Host>) {
+        let target = last.min(self.ordered);
+        let prev = self.durable.max(self.wal_durable);
+        if target > prev {
+            let now = std::time::Instant::now();
+            let mut lags = host.map(|host| host.durability_lags.lock().unwrap());
+            for _ in prev..target {
+                let ordered = self.ordered_at.pop_front().expect("a commit ordered is timed");
+                if let Some(lags) = lags.as_deref_mut() {
+                    lags.record(now - ordered);
+                }
+            }
+            self.wal_durable = self.wal_durable.max(target);
+        }
+    }
+
     /// The commits up to `last`, a flush's, are durable.
     pub fn finish(&mut self, last: u64, host: Option<&crate::Host>) {
         debug_assert!(last > self.durable && last <= self.ordered, "flushes finish in order");
-        let now = std::time::Instant::now();
-        let mut lags = host.map(|host| host.durability_lags.lock().unwrap());
-        for _ in self.durable..last {
-            let ordered = self.ordered_at.pop_front().expect("a commit ordered is timed");
-            if let Some(lags) = lags.as_deref_mut() {
-                lags.record(now - ordered);
+        let prev = self.durable.max(self.wal_durable);
+        if last > prev {
+            let now = std::time::Instant::now();
+            let mut lags = host.map(|host| host.durability_lags.lock().unwrap());
+            for _ in prev..last {
+                let ordered = self.ordered_at.pop_front().expect("a commit ordered is timed");
+                if let Some(lags) = lags.as_deref_mut() {
+                    lags.record(now - ordered);
+                }
             }
         }
         self.durable = last;
+        self.wal_durable = self.wal_durable.max(last);
         self.requeued = false;
     }
 
@@ -199,9 +257,31 @@ impl<T> Durability<T> {
         self.ordered > self.durable
     }
 
+    /// Whether commits ordered are not yet durable on either local disk or the host-shared POSIX
+    /// WAL.
+    pub fn durable_pending(&self) -> bool {
+        self.ordered > self.durable.max(self.wal_durable)
+    }
+
+    /// Whether background periodic flushing (`flush_behind`) still has work for a WAL-backed cell:
+    /// either a prior flush failed transiently (`requeued`) or an un-WAL-synced ordered commit has
+    /// waited at least `grace` (avoiding competing local `fdatasync`s while a foreground POSIX WAL
+    /// append is briefly in flight).
+    pub fn background_pending_wal(&self, grace: std::time::Duration) -> bool {
+        if self.requeued {
+            return true;
+        }
+        self.ordered_at.front().is_some_and(|at| at.elapsed() >= grace)
+    }
+
     /// The number of the last commit local: synced to the host's disk.
     pub fn local(&self) -> u64 {
         self.durable
+    }
+
+    /// The number of the last commit durable on the host-shared POSIX WAL (or local disk).
+    pub fn wal_durable(&self) -> u64 {
+        self.wal_durable.max(self.durable)
     }
 }
 
@@ -354,6 +434,22 @@ impl<F: File> Syncs<F> {
     /// cladefs: whether it syncs extents stored on their own, whose data no commit's record checks.
     pub fn holds_own(&self) -> bool {
         !self.files.is_empty() || !self.paths.is_empty()
+    }
+
+    /// Extracts only standalone own-extent file/directory syncs, leaving raw-segment cached handles
+    /// untouched so they can be dropped after the retired raw files are unlinked.
+    pub fn take_own(&mut self) -> Self {
+        if !self.holds_own() {
+            return Self::default();
+        }
+        Self {
+            files: std::mem::take(&mut self.files),
+            paths: std::mem::take(&mut self.paths),
+            cached: Vec::new(),
+            cached_paths: Vec::new(),
+            carried: Vec::new(),
+            dirs: std::mem::take(&mut self.dirs),
+        }
     }
 
     /// cladefs: whether it syncs any file, or any directory, beside a flush's records.

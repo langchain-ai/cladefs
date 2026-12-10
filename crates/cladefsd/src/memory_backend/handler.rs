@@ -13005,6 +13005,13 @@ enum TryEnqueue<B = CellBlocks> {
 }
 
 #[cfg(target_os = "linux")]
+enum TryInlineFlush {
+    Done(Result<(), ()>),
+    DiskFailed,
+    Busy(QueuedCommit<CellBlocks>),
+}
+
+#[cfg(target_os = "linux")]
 impl<B> FlushShared<B> {
     fn notify_pool(&self) {
         if let Some(wake) = self.wake_pool.get() {
@@ -13164,6 +13171,186 @@ impl<B> FlushShared<B> {
             self.notify_pool();
         }
         Ok(TryEnqueue::Enqueued(seq))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FlushShared<CellBlocks> {
+    /// Executes a single synchronous `F_DISK` commit inline on `CommitVqWorker` when this VM's
+    /// flush queue is completely idle, avoiding `DiskFlushPool` wakeup, `vq_bell` pipe round-trip,
+    /// and cross-core L1 cache migration while keeping guest dirty bytes hot on the same core.
+    ///
+    /// Falls back cleanly (`TryInlineFlush::Busy`) whenever any flush is already active, queued,
+    /// or has an unflushed staged group (or when a test batch gate is installed).
+    fn try_flush_inline(
+        &self,
+        commit: QueuedCommit<CellBlocks>,
+        on_durable: impl FnOnce() + Send,
+    ) -> Result<TryInlineFlush, String> {
+        #[cfg(test)]
+        if test_hooks::has_disk_flush_batch_gate(Arc::as_ptr(commit.blocks.cell()) as usize) {
+            return Ok(TryInlineFlush::Busy(commit));
+        }
+        let disk_id = commit.disk_id;
+        let len = commit.bytes.len();
+        let seq = {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if s.panicked || s.closed {
+                let mut pool_cap = s.buf_pool_cap;
+                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+                s.buf_pool_cap = pool_cap;
+                return Err("disk commit worker closed or panicked".into());
+            }
+            if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
+                let mut pool_cap = s.buf_pool_cap;
+                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+                s.buf_pool_cap = pool_cap;
+                return Ok(TryInlineFlush::DiskFailed);
+            }
+            if s.worker_active
+                || s.in_flight.is_some()
+                || !s.queue.is_empty()
+                || s.unflushed_group.contains_key(&disk_id)
+            {
+                return Ok(TryInlineFlush::Busy(commit));
+            }
+            let seq = s.next_seq;
+            s.next_seq = s.next_seq.saturating_add(1);
+            s.enqueued_seq.insert(disk_id, seq);
+            s.worker_active = true;
+            s.in_flight = Some(disk_id);
+            s.in_flight_flushes = true;
+            s.in_flight_bytes = len;
+            s.in_flight_ranges.clear();
+            s.in_flight_discard_ops.clear();
+            for &(at, slen) in &commit.slices {
+                if slen > 0 {
+                    s.in_flight_ranges.push(at..at.saturating_add(slen as u64));
+                }
+            }
+            seq
+        };
+
+        let flush_started = Instant::now();
+        let mut empty_coalesce = Vec::new();
+        let mut on_durable = Some(on_durable);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flush_queued_batch_with(
+                std::slice::from_ref(&commit),
+                &mut empty_coalesce,
+                on_durable.take(),
+            )
+        }));
+        let flush_elapsed = flush_started.elapsed();
+        let QueuedCommit { bytes, blocks, .. } = commit;
+        drop(blocks);
+
+        match res {
+            Ok(Ok(stats)) => {
+                let (need_ring, need_pool) = {
+                    let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.worker_active = false;
+                    s.in_flight = None;
+                    s.in_flight_flushes = false;
+                    s.in_flight_bytes = 0;
+                    s.in_flight_ranges.clear();
+                    s.in_flight_discard_ops.clear();
+                    let mut pool_cap = s.buf_pool_cap;
+                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
+                    s.buf_pool_cap = pool_cap;
+                    if s.buf_pool_cap > 0 {
+                        s.idle_shrink_at = Some(Instant::now() + COMMIT_IDLE_SHRINK_DELAY);
+                    }
+                    s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                    let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
+                    s.flushed_seq.insert(disk_id, prev.max(seq));
+                    let has_more = s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
+                    s.urgent_batchers.entry(disk_id).or_default().observe(
+                        1,
+                        has_more,
+                        flush_elapsed,
+                    );
+                    let need_ring = s.urgent_flush > 0 || s.closed;
+                    let need_pool =
+                        !s.queue.is_empty() || (s.closed && !s.unflushed_group.is_empty());
+                    self.condvar.notify_all();
+                    (need_ring, need_pool)
+                };
+                if need_ring {
+                    self.ring_all();
+                }
+                if need_pool {
+                    self.notify_pool();
+                }
+                Ok(TryInlineFlush::Done(Ok(())))
+            }
+            Ok(Err(err)) => {
+                let need_pool = {
+                    let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.worker_active = false;
+                    s.in_flight = None;
+                    s.in_flight_flushes = false;
+                    s.in_flight_bytes = 0;
+                    s.in_flight_ranges.clear();
+                    s.in_flight_discard_ops.clear();
+                    let mut pool_cap = s.buf_pool_cap;
+                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
+                    s.failed_disks.insert(disk_id);
+                    s.reject_new_enqueues.insert(disk_id);
+                    s.unflushed_group.remove(&disk_id);
+                    s.cached_pending_discards.remove(&disk_id);
+                    let entry = s.outcomes.entry(disk_id).or_default();
+                    if entry.error.is_none() {
+                        entry.error = Some(err);
+                    }
+                    let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
+                    while let Some((item, enqueued_at, qseq, urgent)) = s.queue.pop_front() {
+                        if item.disk_id == disk_id {
+                            s.queued_bytes = s.queued_bytes.saturating_sub(item.bytes.len());
+                            if urgent {
+                                s.urgent_queued = s.urgent_queued.saturating_sub(1);
+                            }
+                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                        } else {
+                            kept.push_back((item, enqueued_at, qseq, urgent));
+                        }
+                    }
+                    s.buf_pool_cap = pool_cap;
+                    s.queue = kept;
+                    let need_pool =
+                        !s.queue.is_empty() || (s.closed && !s.unflushed_group.is_empty());
+                    self.condvar.notify_all();
+                    need_pool
+                };
+                self.ring_all();
+                if need_pool {
+                    self.notify_pool();
+                }
+                Ok(TryInlineFlush::Done(Err(())))
+            }
+            Err(_) => {
+                {
+                    let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    s.panicked = true;
+                    s.worker_active = false;
+                    s.in_flight = None;
+                    s.in_flight_flushes = false;
+                    s.in_flight_bytes = 0;
+                    s.in_flight_ranges.clear();
+                    s.in_flight_discard_ops.clear();
+                    s.queued_bytes = 0;
+                    s.urgent_queued = 0;
+                    s.queue.clear();
+                    s.unflushed_group.clear();
+                    s.cached_pending_discards.clear();
+                    s.buf_pool.clear();
+                    s.buf_pool_cap = 0;
+                    self.condvar.notify_all();
+                }
+                self.ring_all();
+                Err("disk commit worker panicked".into())
+            }
+        }
     }
 }
 
@@ -15301,7 +15488,7 @@ fn write_coalesced_commits(
         let commit = &commits[0];
         let mut off = 0usize;
         for &(at, len) in &commit.slices {
-            write_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
+            write_disk_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
             off += len;
         }
         return Ok(());
@@ -15323,7 +15510,7 @@ fn write_coalesced_commits(
         if !coalesce_buf.is_empty()
             && (disk_off != run_end || coalesce_buf.len() + ps_usize > PERSIST_CHUNK)
         {
-            write_pages(blocks, run_start, coalesce_buf, ps)?;
+            write_disk_pages(blocks, run_start, coalesce_buf, ps)?;
             coalesce_buf.clear();
         }
         if coalesce_buf.is_empty() {
@@ -15340,7 +15527,7 @@ fn write_coalesced_commits(
         run_end += ps;
     }
     if !coalesce_buf.is_empty() {
-        write_pages(blocks, run_start, coalesce_buf, ps)?;
+        write_disk_pages(blocks, run_start, coalesce_buf, ps)?;
         coalesce_buf.clear();
     }
     Ok(())
@@ -15355,6 +15542,15 @@ fn write_coalesced_commits(
 fn flush_queued_batch(
     batch: &[QueuedCommit<CellBlocks>],
     coalesce_buf: &mut Vec<u8>,
+) -> Result<DiskStats, String> {
+    flush_queued_batch_with(batch, coalesce_buf, Option::<fn()>::None)
+}
+
+#[cfg(target_os = "linux")]
+fn flush_queued_batch_with(
+    batch: &[QueuedCommit<CellBlocks>],
+    coalesce_buf: &mut Vec<u8>,
+    on_durable: Option<impl FnOnce() + Send>,
 ) -> Result<DiskStats, String> {
     if batch.is_empty() {
         return Ok(DiskStats::default());
@@ -15383,7 +15579,7 @@ fn flush_queued_batch(
             }
             let mut off = 0usize;
             for &(at, len) in &commit.slices {
-                write_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
+                write_disk_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
                 off += len;
             }
             seg_start = i + 1;
@@ -15405,7 +15601,16 @@ fn flush_queued_batch(
     let write_ns = t_write.elapsed().as_nanos() as u64;
     let flush_before = blocks.flush_stats();
     let t_flush = Instant::now();
-    blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
+    match on_durable {
+        Some(cb) => {
+            blocks
+                .flush_with_post_commit(cb)
+                .map_err(|err| format!("committing its image: {err:#}"))?;
+        }
+        None => {
+            blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
+        }
+    }
     let flush_ns = t_flush.elapsed().as_nanos() as u64;
     let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
     crate::metrics::record_disk_flush_phases(write_ns, flush_ns, flush_delta);
@@ -15464,7 +15669,7 @@ fn commit_runs(
         let t = Instant::now();
         let mut off = 0usize;
         for &(at, len) in slices.iter() {
-            write_pages(blocks, at, &bytes[off..off + len], ps)?;
+            write_disk_pages(blocks, at, &bytes[off..off + len], ps)?;
             off += len;
         }
         *write_ns += t.elapsed().as_nanos() as u64;
@@ -16228,6 +16433,8 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
 
             enum VqStep {
                 Immediate(Result<(), Errno>),
+                AlreadyCompleted,
+                Broken(VqDetachError),
                 Defer { disk_id: u64, target_seq: u64, flush: Arc<FlushShared> },
                 Slow(Receiver<Result<(), Errno>>),
             }
@@ -16260,6 +16467,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                 resp_hva.map(|hva| (chain.resp_gpa, hva)),
                             )
                         } else {
+                            let resp_info = resp_hva.map(|hva| (chain.resp_gpa, hva));
                             req_buf.resize(chain.out_total, 0);
                             cfg.peer.read_vectored(&out_hvas, &mut req_buf).map_err(|err| {
                                 peer_io_err(&cfg.peer, "reading commit queue payload", err)
@@ -16494,18 +16702,116 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             cfg.vm_bell.ring();
                                             return VqStep::Slow(ans_rx);
                                         }
-                                        match flush.try_enqueue_bounded(
-                                            QueuedCommit {
-                                                disk_id,
-                                                blocks,
-                                                discards: Vec::new(),
-                                                slices,
-                                                bytes,
-                                                flush: true,
-                                                abort_staged: false,
-                                            },
-                                            sync_flush,
-                                        ) {
+                                        let queued = QueuedCommit {
+                                            disk_id,
+                                            blocks,
+                                            discards: Vec::new(),
+                                            slices,
+                                            bytes,
+                                            flush: true,
+                                            abort_staged: false,
+                                        };
+                                        let queued = if sync_flush
+                                            && pending == 1
+                                            && pending_durable.is_empty()
+                                        {
+                                            let mut replied_early = false;
+                                            let mut early_err: Option<VqDetachError> = None;
+                                            let inline_res = {
+                                                let gen_ref = &vq_fast_commit_gen_counter;
+                                                let on_durable = || {
+                                                    if let Some(gen_counter) = gen_ref {
+                                                        gen_counter.fetch_add(1, Ordering::AcqRel);
+                                                    }
+                                                    match write_vq_completion(
+                                                        cfg,
+                                                        dirty_resp_pages,
+                                                        dirty_all,
+                                                        last_resp_page,
+                                                        head,
+                                                        0,
+                                                        resp_info,
+                                                    )
+                                                    .and_then(|()| {
+                                                        signal_eventfd_nonblocking(
+                                                            cfg.call_fd.as_raw_fd(),
+                                                        )
+                                                        .map_err(|err| {
+                                                            VqDetachError::Broken(format!(
+                                                                "signaling commit queue call_fd: \
+                                                                 {err}"
+                                                            ))
+                                                        })
+                                                    }) {
+                                                        Ok(()) => replied_early = true,
+                                                        Err(err) => early_err = Some(err),
+                                                    }
+                                                };
+                                                flush.try_flush_inline(queued, on_durable)
+                                            };
+                                            match inline_res {
+                                                Ok(TryInlineFlush::Done(res)) => {
+                                                    if !replied_early
+                                                        && let Some(gen_counter) =
+                                                            &vq_fast_commit_gen_counter
+                                                    {
+                                                        gen_counter.fetch_add(1, Ordering::AcqRel);
+                                                    }
+                                                    if let Some(counter) = &vq_fast_bytes_counter {
+                                                        let prev = counter.fetch_add(
+                                                            total_bytes,
+                                                            Ordering::AcqRel,
+                                                        );
+                                                        if prev.saturating_add(total_bytes)
+                                                            >= RSS_RECLAIM_FAST_BYTES
+                                                            && last_reclaim_bell.is_none_or(|t| {
+                                                                t.elapsed()
+                                                                    >= RSS_SCAN_BACKLOG_INTERVAL
+                                                            })
+                                                        {
+                                                            last_reclaim_bell =
+                                                                Some(Instant::now());
+                                                            cfg.vm_bell.ring();
+                                                        }
+                                                    }
+                                                    crate::metrics::record_disk_commit(
+                                                        total_bytes,
+                                                        0,
+                                                        read_ns,
+                                                        0,
+                                                        0,
+                                                    );
+                                                    if let Some(err) = early_err {
+                                                        return VqStep::Broken(err);
+                                                    }
+                                                    if replied_early {
+                                                        return VqStep::AlreadyCompleted;
+                                                    }
+                                                    return VqStep::Immediate(
+                                                        res.map_err(|()| Errno::EIO),
+                                                    );
+                                                }
+                                                Ok(TryInlineFlush::DiskFailed) => {
+                                                    return VqStep::Immediate(Err(Errno::EIO));
+                                                }
+                                                Ok(TryInlineFlush::Busy(queued)) => queued,
+                                                Err(err) => {
+                                                    log::error!(
+                                                        "cladefsd: VQ inline flush failed: {err}"
+                                                    );
+                                                    if let Some(err) = early_err {
+                                                        return VqStep::Broken(err);
+                                                    }
+                                                    if replied_early {
+                                                        return VqStep::AlreadyCompleted;
+                                                    }
+                                                    return VqStep::Immediate(Err(Errno::EIO));
+                                                }
+                                            }
+                                        } else {
+                                            queued
+                                        };
+                                        match flush.try_enqueue_bounded(queued, sync_flush) {
                                             Ok(TryEnqueue::Enqueued(target_seq)) => {
                                                 if let Some(gen_counter) =
                                                     &vq_fast_commit_gen_counter
@@ -16584,7 +16890,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                     }
                                 }
                             })();
-                            (step, resp_hva.map(|hva| (chain.resp_gpa, hva)))
+                            (step, resp_info)
                         }
                     }
                     Err(errno) => (VqStep::Immediate(Err(errno)), None),
@@ -16610,6 +16916,8 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         )?;
                         completed_any = true;
                     }
+                    VqStep::AlreadyCompleted => {}
+                    VqStep::Broken(err) => return Err(err),
                     VqStep::Defer { disk_id, target_seq, flush } => {
                         pending_durable.push_back(PendingVqCompletion {
                             head,
@@ -17203,6 +17511,50 @@ fn is_all_zero(page: &[u8]) -> bool {
 
 /// Writes `bytes`, whole pages of `ps` bytes, at `offset` in `blocks`: runs of all-zero pages
 /// discarded, holes, the rest written.
+/// Minimum contiguous all-zero page run (64 KiB at 4 KiB pages) converted to `BlockDevice::discard`
+/// during incremental `F_DISK` `COMMIT_DIRTY` flushes. Smaller zero runs (such as trailing zeroed
+/// 4 KiB blocks in database WAL or XFS log commits) stay as regular writes so they stay on the v3
+/// delta journal instead of forcing a full radix-tree checkpoint.
+#[cfg(target_os = "linux")]
+const DISK_WRITE_DISCARD_MIN_PAGES: usize = 16;
+
+#[cfg(target_os = "linux")]
+fn write_disk_pages(
+    blocks: &BlockDevice,
+    offset: u64,
+    bytes: &[u8],
+    ps: u64,
+) -> Result<(), String> {
+    let ps_usize = ps as usize;
+    let zero = |page: usize| is_all_zero(&bytes[page * ps_usize..(page + 1) * ps_usize]);
+    let pages = bytes.len() / ps_usize;
+    let mut page = 0;
+    while page < pages {
+        let zeros = zero(page);
+        let mut end = page + 1;
+        while end < pages && zero(end) == zeros {
+            end += 1;
+        }
+        let at = offset + (page * ps_usize) as u64;
+        let len = ((end - page) * ps_usize) as u64;
+        let written = if zeros {
+            if end - page >= DISK_WRITE_DISCARD_MIN_PAGES {
+                blocks.discard(at, len)
+            } else {
+                // Keep already-sparse holes unallocated (including on full `Fsync::Ordered` cells)
+                // while letting small zero overwrites of existing data stay on the v3 delta
+                // journal instead of forcing a radix-tree checkpoint (review 1031 #5658).
+                blocks.write_zeros_preserving_holes(at, len)
+            }
+        } else {
+            blocks.write(at, &bytes[page * ps_usize..end * ps_usize])
+        };
+        written.map_err(|err| format!("writing its image at {at:#x}: {err:#}"))?;
+        page = end;
+    }
+    Ok(())
+}
+
 fn write_pages(blocks: &BlockDevice, offset: u64, bytes: &[u8], ps: u64) -> Result<(), String> {
     let ps = ps as usize;
     let zero = |page: usize| is_all_zero(&bytes[page * ps..(page + 1) * ps]);
@@ -17237,6 +17589,9 @@ pub(super) mod test_hooks {
 
     pub(super) fn notify_discard_barrier_entered(_window_base: u64) {}
     pub(super) fn wait_reclaim_verify_gate(_window_base: u64) {}
+    pub(super) fn has_disk_flush_batch_gate(_cell_key: usize) -> bool {
+        false
+    }
     pub(super) fn wait_disk_flush_batch_gate(_cell_key: usize) {}
     pub(super) fn notify_reclaim_op_parked(_window_base: u64) {}
     pub(super) fn notify_disk_unflushed_group_staged(_cell_key: usize) {}

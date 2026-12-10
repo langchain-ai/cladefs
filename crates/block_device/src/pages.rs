@@ -61,7 +61,7 @@ pub(crate) const MAX_CACHED_NODES: usize = 4096;
 /// Maximum number of committed extents whose owner trailers stay cached in [`Pages::owners`]:
 /// populated on commit (`Pages::apply`) and on demand (`Pages::load_owners`), pruned as extents
 /// die. Avoids re-reading recently written extents' owner blocks from the cell on every commit.
-const MAX_CACHED_OWNERS: usize = 32768;
+const MAX_CACHED_OWNERS: usize = 131_072;
 
 /// Maximum pooled recycled node blocks kept on [`Tree`] to avoid per-flush heap alloc/free.
 const MAX_NODE_POOL: usize = 128;
@@ -131,6 +131,8 @@ impl Node {
 #[derive(Clone, Copy)]
 enum ChunkSource {
     Dirty(usize),
+    JournalCache,
+    Recent,
     Rewritten(usize),
 }
 
@@ -685,14 +687,20 @@ pub(crate) struct Pages {
     journal_live: Vec<u32>,
     /// Total blocks across all entries in `journal`.
     journal_blocks: u32,
+    /// Serialized byte length of the `journal` section (`format::journal_section_bytes(&journal)`).
+    journal_bytes: usize,
     /// Immutable overlay mapping `chunk_idx -> Ref` (newest journal entry wins), `Arc`-shared with
     /// unlocked [`TreeSnapshot`]s.
     journal_overlay: Arc<BTreeMap<u64, Ref>>,
     /// Index in `journal` that currently owns each chunk in `journal_overlay`.
     journal_owner: HashMap<u64, usize>,
     /// Cached raw chunk bytes for live journaled chunks (bounded by `MAX_JOURNAL_TOTAL_BLOCKS`)
-    /// so checkpoints fold them into the radix tree with zero device reads.
+    /// so partially shadowed journal extents fold into the radix tree with zero device reads.
     journal_cache: HashMap<u64, Box<[u8]>>,
+    /// Delta-journal extents minted by this writer with a trailing `format::encode_owners_as`
+    /// owners block appended after their data blocks, eligible for zero-copy promotion directly
+    /// into the radix tree at checkpoint without rewriting their data blocks.
+    journal_owned: std::collections::HashSet<ExtentId>,
     /// Extents decoded from an untrusted on-disk `Root::journal` when `tree.top.is_some()`, not
     /// minted by this writer: never cancelled-and-freed blindly without disjointness verification
     /// against the radix tree and trailing EOF probe in [`Pages::plan`] (review 453 #2897).
@@ -1012,9 +1020,11 @@ impl Pages {
             journal: journal.to_vec(),
             journal_live,
             journal_blocks,
+            journal_bytes: format::journal_section_bytes(journal),
             journal_overlay: Arc::new(overlay),
             journal_owner,
             journal_cache: HashMap::new(),
+            journal_owned: std::collections::HashSet::new(),
             unverified_journal: if root.top.is_some() {
                 journal.iter().map(|entry| entry.extent).collect()
             } else {
@@ -1279,6 +1289,18 @@ impl Pages {
         self.journal.clone()
     }
 
+    pub(crate) fn journal_entries(&self) -> &[JournalEntry] {
+        &self.journal
+    }
+
+    pub(crate) fn committed_root(&self) -> &TreeRoot {
+        &self.committed
+    }
+
+    pub(crate) fn dirty_buf(&self) -> &[u8] {
+        &self.dirty_buf
+    }
+
     /// A plan writing no new extents that commits the current tree root as-is: used by
     /// `BlockDevice::flush` when all changes were already written via `BlockDevice::stage`.
     pub fn empty_plan(&self, format_version: u32) -> Plan {
@@ -1293,6 +1315,7 @@ impl Pages {
             overflow_sparse: self.pending_sparse.clone(),
             dead: Vec::new(),
             live_updates: Vec::new(),
+            promoted_owners: Vec::new(),
             plan_sparse_ns: 0,
             sparse_chunks: 0,
             format_version,
@@ -2032,6 +2055,59 @@ impl Pages {
         Ok(())
     }
 
+    /// Zeroes whole aligned `chunks` without allocating space for blocks that are already sparse
+    /// holes (either past `self.cut`, unmapped in the committed tree/journal, or already marked
+    /// discarded), while writing zero pages into `self.dirty` for blocks that currently hold
+    /// committed data so small zero overwrites stay on the v3 delta journal instead of forcing a
+    /// radix-tree checkpoint (review 1031 #5658).
+    pub async fn write_zeros_preserving_holes(
+        &mut self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+    ) -> Result<(), Error> {
+        let block_size = self.block_size();
+        let end = chunks.end.min(self::chunks(self.size, block_size));
+        let chunks = chunks.start..end.max(chunks.start);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let held = chunks.start..chunks.end.min(self.cut);
+        // Complete fallible tree lookups BEFORE mutating `self.dirty`.
+        self.load_chunks(device, held).await?;
+        let mut to_clear: Vec<u64> = Vec::new();
+        let mut to_zero: Vec<u64> = Vec::new();
+        for index in chunks {
+            if index < self.cut && self.committed_chunk(index).is_some() && !self.discarded(index) {
+                to_zero.push(index);
+            } else {
+                to_clear.push(index);
+            }
+        }
+        self.tree.trim();
+        if !to_clear.is_empty() {
+            let mut removed = BTreeMap::new();
+            for index in to_clear {
+                if let Some(off) = self.dirty.remove(&index) {
+                    removed.insert(index, off);
+                }
+            }
+            if !removed.is_empty() {
+                self.free_dirty_slots(removed);
+            }
+        }
+        let bs = block_size as usize;
+        for index in to_zero {
+            if let Some(&off) = self.dirty.get(&index) {
+                self.dirty_buf[off..off + bs].fill(0);
+            } else {
+                let off = self.alloc_dirty_slot(bs, false);
+                self.dirty_buf[off..off + bs].fill(0);
+                self.dirty.insert(index, off);
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `data` at `offset`.
     pub async fn write(
         &mut self,
@@ -2112,10 +2188,23 @@ impl Pages {
         if n > MAX_JOURNAL_BLOCKS_PER_ENTRY as usize || n > max_blocks as usize {
             return Ok(None);
         }
-        // Coalesce sorted dirty chunk indices into canonical ascending disjoint runs.
-        let mut runs: Vec<JournalRun> = Vec::new();
-        for &chunk in self.dirty.keys() {
+        // Single pass over `self.dirty`: coalesce ascending disjoint runs, count overwritten
+        // blocks per existing journal entry on the stack (`MAX_JOURNAL_ENTRIES = 64`), and detect
+        // whether `self.dirty_buf[..n * bs]` already holds the blocks in exact ascending chunk
+        // order so we can send `&self.dirty_buf[..n * bs]` zero-copy without copying into
+        // `plan_data`.
+        let bs = self.block_size();
+        let mut runs: Vec<JournalRun> = Vec::with_capacity(4);
+        let mut decrements = [0u32; MAX_JOURNAL_ENTRIES];
+        let mut any_cancelled = false;
+        let mut contiguous_dirty_buf = true;
+        let mut expected_off = 0usize;
+        for (&chunk, &off) in &self.dirty {
             debug_assert!(chunk < self.tree.counts[0]);
+            if off != expected_off {
+                contiguous_dirty_buf = false;
+            }
+            expected_off += bs;
             match runs.last_mut() {
                 Some(last)
                     if last.chunk_start + u64::from(last.blocks) == chunk
@@ -2125,87 +2214,241 @@ impl Pages {
                 }
                 _ => runs.push(JournalRun { chunk_start: chunk, blocks: 1 }),
             }
+            if let Some(&old_idx) = self.journal_owner.get(&chunk) {
+                decrements[old_idx] += 1;
+                if decrements[old_idx] == self.journal_live[old_idx] {
+                    any_cancelled = true;
+                }
+            }
         }
         if runs.len() > MAX_JOURNAL_RUNS_PER_ENTRY {
             return Ok(None);
         }
-        // Overwrite cancellation: drop any existing journal entry whose blocks are all shadowed by
-        // this flush so hot WAL ring buffers do not force unnecessary checkpoints.
-        let mut live = self.journal_live.clone();
-        for &chunk in self.dirty.keys() {
-            if let Some(&old_idx) = self.journal_owner.get(&chunk) {
-                live[old_idx] -= 1;
-            }
-        }
-        let mut next_journal = Vec::with_capacity(self.journal.len() + 1);
-        let mut dead = Vec::new();
-        let mut next_blocks: u32 = n as u32;
-        for (idx, entry) in self.journal.iter().enumerate() {
-            if live[idx] == 0 {
-                // Never retire an unverified decoded journal extent without checking disjointness
-                // in `Pages::plan` (review 453 #2897).
-                if self.unverified_journal.contains(&entry.extent) {
-                    return Ok(None);
-                }
-                dead.push(entry.extent);
-            } else {
-                next_blocks += entry.total_blocks();
-                next_journal.push(entry.clone());
-            }
-        }
         let candidate_entry_bytes =
             JournalEntry::HEADER_BYTES + runs.len() * JournalEntry::RUN_BYTES;
-        let next_bytes = format::journal_section_bytes(&next_journal) + candidate_entry_bytes;
-        if next_journal.len() + 1 > MAX_JOURNAL_ENTRIES
-            || next_blocks > MAX_JOURNAL_TOTAL_BLOCKS
-            || next_bytes > MAX_JOURNAL_BYTES
-        {
-            return Ok(None);
-        }
+        let (cancelled_mask, dead) = if !any_cancelled {
+            let next_blocks = self.journal_blocks + n as u32;
+            let next_bytes = self.journal_bytes + candidate_entry_bytes;
+            if self.journal.len() + 1 > MAX_JOURNAL_ENTRIES
+                || next_blocks > MAX_JOURNAL_TOTAL_BLOCKS
+                || next_bytes > MAX_JOURNAL_BYTES
+            {
+                return Ok(None);
+            }
+            (0u64, Vec::new())
+        } else {
+            let mut cancelled_mask = 0u64;
+            let mut kept_entries = 0usize;
+            let mut dead = Vec::new();
+            let mut next_blocks: u32 = n as u32;
+            let mut next_bytes: usize = 4 + candidate_entry_bytes;
+            for (idx, entry) in self.journal.iter().enumerate() {
+                let dec = decrements[idx];
+                if self.journal_live[idx] == dec {
+                    // Never retire an unverified decoded journal extent without checking
+                    // disjointness in `Pages::plan` (review 453 #2897).
+                    if self.unverified_journal.contains(&entry.extent) {
+                        return Ok(None);
+                    }
+                    cancelled_mask |= 1u64 << idx;
+                    dead.push(entry.extent);
+                } else {
+                    kept_entries += 1;
+                    next_blocks += entry.total_blocks();
+                    next_bytes += entry.encoded_bytes();
+                }
+            }
+            if kept_entries + 1 > MAX_JOURNAL_ENTRIES
+                || next_blocks > MAX_JOURNAL_TOTAL_BLOCKS
+                || next_bytes > MAX_JOURNAL_BYTES
+            {
+                return Ok(None);
+            }
+            (cancelled_mask, dead)
+        };
+        /// Minimum data blocks in a delta-journal extent before attaching a trailing 1-block
+        /// owners table for zero-copy radix-tree promotion: smaller 1-3 block commits (such as
+        /// single-page SQLite updates) would otherwise suffer 33-100% trailer space overhead and
+        /// fragment into tiny permanent extents instead of coalescing tightly at checkpoint.
+        const MIN_PROMOTE_JOURNAL_BLOCKS: usize = 4;
+
         let extent = mint()?;
         let entry = JournalEntry { extent, runs };
-        next_journal.push(entry);
-        let bs = self.block_size();
+        let owner_len = (n >= MIN_PROMOTE_JOURNAL_BLOCKS)
+            .then(|| format::owner_bytes(n as u32, bs))
+            .flatten()
+            .filter(|&ob| n + ob / bs <= max_blocks as usize);
+        let has_owners = owner_len.is_some();
+        let data_bytes = n * bs;
+        let total_bytes = data_bytes + owner_len.unwrap_or(0);
+        let data_in_dirty_buf = contiguous_dirty_buf
+            && total_bytes <= TRANSFER_PIECE
+            && self.dirty_buf.len() >= data_bytes;
         let mut data = std::mem::take(&mut self.plan_data);
         data.clear();
-        data.reserve(n * bs);
-        let mut changed = Vec::with_capacity(n);
-        for (&chunk, &off) in &self.dirty {
-            changed.push(chunk);
-            data.extend_from_slice(&self.dirty_buf[off..off + bs]);
+        let mut changed = if self.region.is_some() { Vec::with_capacity(n) } else { Vec::new() };
+        if data_in_dirty_buf {
+            if self.region.is_some() {
+                changed.extend(self.dirty.keys().copied());
+            }
+            if let Some(ob) = owner_len {
+                data.reserve(ob);
+                format::encode_chunk_owners_into(
+                    self.dirty.keys().copied(),
+                    bs,
+                    format_version,
+                    &mut data,
+                );
+            }
+        } else {
+            data.reserve(total_bytes);
+            for (&chunk, &off) in &self.dirty {
+                if self.region.is_some() {
+                    changed.push(chunk);
+                }
+                data.extend_from_slice(&self.dirty_buf[off..off + bs]);
+            }
+            if has_owners {
+                format::encode_chunk_owners_into(
+                    self.dirty.keys().copied(),
+                    bs,
+                    format_version,
+                    &mut data,
+                );
+            }
         }
         Ok(Some(JournalPlan {
             data,
+            dirty_buf_len: if data_in_dirty_buf { data_bytes } else { 0 },
             extent,
-            next_journal,
+            entry,
+            cancelled_mask,
             changed,
             dead,
-            root: self.committed.clone(),
+            has_owners,
         }))
     }
 
     /// Commits a written [`JournalPlan`] into in-memory state, refreshing the delta-journal
     /// overlay, hot chunk cache, and mapped window staleness.
     pub fn apply_journal(&mut self, plan: JournalPlan) {
-        let JournalPlan { mut data, next_journal, changed: placed_chunks, .. } = plan;
+        let JournalPlan {
+            mut data,
+            extent,
+            entry,
+            cancelled_mask,
+            changed: placed_chunks,
+            dead,
+            has_owners,
+            ..
+        } = plan;
         data.clear();
         if data.capacity() > 16 << 20 {
             data.shrink_to(16 << 20);
         }
         self.plan_data = data;
-        let (overlay, owner, live, blocks) = build_journal_index(&next_journal);
-        self.journal = next_journal;
-        self.journal_live = live;
-        self.journal_blocks = blocks;
-        self.journal_owner = owner;
-        self.journal_overlay = Arc::new(overlay);
+        for dead_ext in &dead {
+            self.journal_owned.remove(dead_ext);
+            self.owners.remove(dead_ext);
+        }
+        if has_owners {
+            self.journal_owned.insert(extent);
+        }
+        let blocks = entry.total_blocks();
+        let entry_bytes = entry.encoded_bytes();
+        if cancelled_mask != 0 {
+            // Incrementally compact `self.journal` and `self.journal_live` in place and remap
+            // `self.journal_owner` without cloning remaining `JournalEntry`s or rebuilding
+            // `self.journal_overlay`.
+            let mut remap = [usize::MAX; MAX_JOURNAL_ENTRIES];
+            let mut new_blocks = 0u32;
+            let mut new_bytes = 4usize;
+            let mut write_i = 0usize;
+            let old_len = self.journal.len();
+            for old_i in 0..old_len {
+                if (cancelled_mask & (1u64 << old_i)) == 0 {
+                    remap[old_i] = write_i;
+                    if write_i != old_i {
+                        self.journal.swap(write_i, old_i);
+                        self.journal_live[write_i] = self.journal_live[old_i];
+                    }
+                    new_blocks += self.journal[write_i].total_blocks();
+                    new_bytes += self.journal[write_i].encoded_bytes();
+                    write_i += 1;
+                }
+            }
+            self.journal.truncate(write_i);
+            self.journal_live.truncate(write_i);
+            for owner_idx in self.journal_owner.values_mut() {
+                *owner_idx = remap[*owner_idx];
+            }
+            let idx = self.journal.len();
+            self.journal_live.push(0);
+            new_blocks += blocks;
+            new_bytes += entry_bytes;
+            let overlay = Arc::make_mut(&mut self.journal_overlay);
+            let mut block_off = 0u32;
+            for run in &entry.runs {
+                for i in 0..u32::from(run.blocks) {
+                    let chunk = run.chunk_start + u64::from(i);
+                    if let Some(prev_idx) = self.journal_owner.insert(chunk, idx)
+                        && prev_idx != usize::MAX
+                    {
+                        self.journal_live[prev_idx] -= 1;
+                    }
+                    self.journal_live[idx] += 1;
+                    overlay.insert(chunk, Ref { extent: entry.extent, block: block_off, blocks });
+                    block_off += 1;
+                }
+            }
+            self.journal.push(entry);
+            self.journal_blocks = new_blocks;
+            self.journal_bytes = new_bytes;
+            debug_assert!(self.journal_owner.values().all(|&i| i < self.journal.len()));
+        } else {
+            let idx = self.journal.len();
+            self.journal_blocks += blocks;
+            self.journal_bytes += entry_bytes;
+            self.journal_live.push(0);
+            let overlay = Arc::make_mut(&mut self.journal_overlay);
+            let mut block_off = 0u32;
+            for run in &entry.runs {
+                for i in 0..u32::from(run.blocks) {
+                    let chunk = run.chunk_start + u64::from(i);
+                    if let Some(prev_idx) = self.journal_owner.insert(chunk, idx) {
+                        self.journal_live[prev_idx] -= 1;
+                    }
+                    self.journal_live[idx] += 1;
+                    overlay.insert(chunk, Ref { extent: entry.extent, block: block_off, blocks });
+                    block_off += 1;
+                }
+            }
+            self.journal.push(entry);
+        }
 
         let bs = self.tree.block_size;
         let dirty = std::mem::take(&mut self.dirty);
-        self.journal_cache.retain(|k, _| self.journal_overlay.contains_key(k));
-        for (&index, &off) in &dirty {
-            let chunk = self.dirty_buf[off..off + bs].to_vec().into_boxed_slice();
-            self.journal_cache.insert(index, chunk);
+        if !self.journal_cache.is_empty() && !dead.is_empty() {
+            self.journal_cache.retain(|k, _| self.journal_overlay.contains_key(k));
+        }
+        if has_owners {
+            // Self-owned delta-journal extents are promoted zero-copy into the radix tree at
+            // checkpoint without reading `journal_cache`; skip per-flush 4 KiB heap copies, while
+            // invalidating any stale cached entry from an earlier unowned journal extent.
+            if !self.journal_cache.is_empty() {
+                for &index in dirty.keys() {
+                    self.journal_cache.remove(&index);
+                }
+            }
+        } else {
+            for (&index, &off) in &dirty {
+                let src = &self.dirty_buf[off..off + bs];
+                if let Some(existing) = self.journal_cache.get_mut(&index) {
+                    existing.copy_from_slice(src);
+                } else {
+                    self.journal_cache.insert(index, src.to_vec().into_boxed_slice());
+                }
+            }
         }
 
         if self.region.is_some() {
@@ -2222,8 +2465,12 @@ impl Pages {
                 let kept =
                     self.recent.len() < REMAP_BATCH as usize || self.recent.contains_key(&index);
                 if index < n && self.is_stale(index) && kept {
-                    let chunk = self.dirty_buf[off..off + bs].to_vec().into_boxed_slice();
-                    self.recent.insert(index, chunk);
+                    let src = &self.dirty_buf[off..off + bs];
+                    if let Some(existing) = self.recent.get_mut(&index) {
+                        existing.copy_from_slice(src);
+                    } else {
+                        self.recent.insert(index, src.to_vec().into_boxed_slice());
+                    }
                 }
             }
         }
@@ -2257,19 +2504,106 @@ impl Pages {
             level <= height && index < counts.get(level as usize).copied().unwrap_or(0)
         };
 
-        // Fold any live delta-journal chunks into `rewritten` before sparse compaction so newer
-        // journal bytes take precedence over stale blocks in sparse radix-tree extents.
-        let mut rewritten: BTreeMap<u64, Box<[u8]>> = BTreeMap::new();
+        // Promote self-owned delta-journal extents (`journal_owned`, carrying valid owners
+        // trailers and still >= 1/sparse_denom live) directly into the radix tree without
+        // rewriting their data blocks; fold any remaining (older unowned or sparse) journal chunks
+        // into `rewritten` before sparse compaction so newer journal bytes take precedence over
+        // stale blocks in sparse radix-tree extents.
+        enum RewrittenEntry {
+            JournalCache,
+            Recent,
+            Owned(Box<[u8]>),
+        }
+        let mut promoted_extents: HashMap<ExtentId, u32> = HashMap::new();
+        let mut promoted_owners: Vec<(ExtentId, Box<[Owner]>)> = Vec::new();
+        let mut promoted_chunks: Vec<(u64, Ref)> = Vec::new();
+        let mut rewritten: BTreeMap<u64, RewrittenEntry> = BTreeMap::new();
         if !self.journal.is_empty() {
+            if !self.journal_owned.is_empty() {
+                if self.cut == self.tree.counts[0] && self.holes.is_empty() {
+                    // Common case: start from exact `self.journal_live` and subtract chunks
+                    // overwritten by `self.dirty` without scanning `journal_overlay` or
+                    // allocating a `HashMap`.
+                    let mut live_by_idx = [0u32; MAX_JOURNAL_ENTRIES];
+                    for (i, &l) in self.journal_live.iter().enumerate() {
+                        live_by_idx[i] = l;
+                    }
+                    for &chunk in self.dirty.keys() {
+                        if let Some(&idx) = self.journal_owner.get(&chunk) {
+                            live_by_idx[idx] -= 1;
+                        }
+                    }
+                    for (idx, entry) in self.journal.iter().enumerate() {
+                        if self.journal_owned.contains(&entry.extent)
+                            && !self.unverified_journal.contains(&entry.extent)
+                        {
+                            let live = live_by_idx[idx];
+                            if live > 0
+                                && (live as u64) * self.sparse_denom
+                                    >= u64::from(entry.total_blocks()) + 1
+                            {
+                                promoted_extents.insert(entry.extent, live);
+                                let mut ext_owners =
+                                    Vec::with_capacity(entry.total_blocks() as usize);
+                                for run in &entry.runs {
+                                    for i in 0..u64::from(run.blocks) {
+                                        ext_owners.push(Owner::new(0, run.chunk_start + i));
+                                    }
+                                }
+                                promoted_owners.push((entry.extent, ext_owners.into_boxed_slice()));
+                            }
+                        }
+                    }
+                } else {
+                    let mut live_per_ext: HashMap<ExtentId, u32> =
+                        HashMap::with_capacity(self.journal.len());
+                    for (&index, &at) in self.journal_overlay.iter() {
+                        if index >= self.cut
+                            || self.dirty.contains_key(&index)
+                            || self.discarded(index)
+                        {
+                            continue;
+                        }
+                        if self.journal_owned.contains(&at.extent) {
+                            *live_per_ext.entry(at.extent).or_insert(0) += 1;
+                        }
+                    }
+                    for entry in &self.journal {
+                        if self.journal_owned.contains(&entry.extent)
+                            && !self.unverified_journal.contains(&entry.extent)
+                        {
+                            let live = live_per_ext.get(&entry.extent).copied().unwrap_or(0);
+                            if live > 0
+                                && (live as u64) * self.sparse_denom
+                                    >= u64::from(entry.total_blocks()) + 1
+                            {
+                                promoted_extents.insert(entry.extent, live);
+                                let mut ext_owners =
+                                    Vec::with_capacity(entry.total_blocks() as usize);
+                                for run in &entry.runs {
+                                    for i in 0..u64::from(run.blocks) {
+                                        ext_owners.push(Owner::new(0, run.chunk_start + i));
+                                    }
+                                }
+                                promoted_owners.push((entry.extent, ext_owners.into_boxed_slice()));
+                            }
+                        }
+                    }
+                }
+            }
             let mut journal_reads: Vec<(ExtentId, u32, u64)> = Vec::new();
             for (&index, &at) in self.journal_overlay.iter() {
                 if index >= self.cut || self.dirty.contains_key(&index) || self.discarded(index) {
                     continue;
                 }
-                if let Some(chunk) = self.journal_cache.get(&index) {
-                    rewritten.insert(index, chunk.clone());
-                } else if let Some(chunk) = self.recent.get(&index) {
-                    rewritten.insert(index, chunk.clone());
+                if promoted_extents.contains_key(&at.extent) {
+                    promoted_chunks.push((index, at));
+                    continue;
+                }
+                if self.journal_cache.contains_key(&index) {
+                    rewritten.insert(index, RewrittenEntry::JournalCache);
+                } else if self.recent.contains_key(&index) {
+                    rewritten.insert(index, RewrittenEntry::Recent);
                 } else if let Some(mapped) =
                     self.mapped(index * block_size as u64, block_size as u64)
                 {
@@ -2278,7 +2612,7 @@ impl Pages {
                     // until `mark_stale` (which requires `&mut self`).
                     chunk
                         .copy_from_slice(unsafe { std::slice::from_raw_parts(mapped, block_size) });
-                    rewritten.insert(index, chunk);
+                    rewritten.insert(index, RewrittenEntry::Owned(chunk));
                 } else {
                     journal_reads.push((at.extent, at.block, index));
                 }
@@ -2316,7 +2650,7 @@ impl Pages {
                     for (i, index) in indices.into_iter().enumerate() {
                         let chunk =
                             bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
-                        rewritten.insert(index, chunk);
+                        rewritten.insert(index, RewrittenEntry::Owned(chunk));
                     }
                 }
             }
@@ -2360,10 +2694,11 @@ impl Pages {
                     if index < self.cut
                         && !self.dirty.contains_key(&index)
                         && !self.discarded(index)
+                        && promoted_chunks.binary_search_by_key(&index, |&(c, _)| c).is_err()
                         && !rewritten.contains_key(&index)
                     {
-                        if let Some(chunk) = self.recent.get(&index) {
-                            rewritten.insert(index, chunk.clone());
+                        if self.recent.contains_key(&index) {
+                            rewritten.insert(index, RewrittenEntry::Recent);
                         } else if let Some(mapped) =
                             self.mapped(index * block_size as u64, block_size as u64)
                         {
@@ -2373,7 +2708,7 @@ impl Pages {
                             chunk.copy_from_slice(unsafe {
                                 std::slice::from_raw_parts(mapped, block_size)
                             });
-                            rewritten.insert(index, chunk);
+                            rewritten.insert(index, RewrittenEntry::Owned(chunk));
                         } else {
                             sparse_reads.push((extent, block, index));
                         }
@@ -2415,7 +2750,7 @@ impl Pages {
                     for (i, index) in indices.into_iter().enumerate() {
                         let chunk =
                             bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
-                        rewritten.insert(index, chunk);
+                        rewritten.insert(index, RewrittenEntry::Owned(chunk));
                     }
                 }
             }
@@ -2424,7 +2759,7 @@ impl Pages {
         let plan_sparse_ns = sparse_t0.elapsed_ns();
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.written.clear();
-        scratch.written.reserve(self.dirty.len());
+        scratch.written.reserve(self.dirty.len() + rewritten.len());
         for (&index, &off) in &self.dirty {
             scratch.written.push((index, ChunkSource::Dirty(off)));
         }
@@ -2432,11 +2767,17 @@ impl Pages {
         let mut needs_sort = false;
         if !rewritten.is_empty() {
             needs_sort = true;
-            rewritten_chunks.reserve(rewritten.len());
-            for (index, chunk) in rewritten {
-                let idx = rewritten_chunks.len();
-                rewritten_chunks.push(chunk);
-                scratch.written.push((index, ChunkSource::Rewritten(idx)));
+            for (index, entry) in rewritten {
+                let src = match entry {
+                    RewrittenEntry::JournalCache => ChunkSource::JournalCache,
+                    RewrittenEntry::Recent => ChunkSource::Recent,
+                    RewrittenEntry::Owned(chunk) => {
+                        let idx = rewritten_chunks.len();
+                        rewritten_chunks.push(chunk);
+                        ChunkSource::Rewritten(idx)
+                    }
+                };
+                scratch.written.push((index, src));
             }
         }
         if needs_sort {
@@ -2451,6 +2792,12 @@ impl Pages {
         scratch.rebuilt.clear();
         scratch.level_cur.clear();
         for &(index, _) in &scratch.written {
+            let parent = index / fanout;
+            if scratch.level_cur.last().copied() != Some(parent) {
+                scratch.level_cur.push(parent);
+            }
+        }
+        for &(index, _) in &promoted_chunks {
             let parent = index / fanout;
             if scratch.level_cur.last().copied() != Some(parent) {
                 scratch.level_cur.push(parent);
@@ -2505,6 +2852,7 @@ impl Pages {
         // rewritten (punched hole ranges are accounted directly from their level-1 nodes below so
         // `left`, `parents`, and `touched` stay O(tree nodes + extents), board 2564 / TASK-584).
         scratch.left.extend(scratch.written.iter().map(|&(index, _)| (0, index)));
+        scratch.left.extend(promoted_chunks.iter().map(|&(index, _)| (0, index)));
         scratch.left.extend(scratch.rebuilt.iter().copied());
         scratch.left.sort_unstable();
         scratch.left.dedup();
@@ -2867,6 +3215,10 @@ impl Pages {
         if !self.journal.is_empty() {
             self.verify_unverified_journal_disjoint(device).await?;
             for entry in &self.journal {
+                if let Some(&live) = promoted_extents.get(&entry.extent) {
+                    live_updates.push((entry.extent, live));
+                    continue;
+                }
                 if let Ok(idx) = scratch.touched.binary_search_by_key(&entry.extent, |&(e, _, _)| e)
                 {
                     let rem = scratch.live_rem[idx];
@@ -2918,7 +3270,7 @@ impl Pages {
         owners.clear();
         owners.reserve(chunks_written + est_nodes);
         scratch.chunk_refs.clear();
-        scratch.chunk_refs.reserve(chunks_written);
+        scratch.chunk_refs.reserve(chunks_written + promoted_chunks.len());
         let mut changed_ranges: Vec<Range<u64>> = Vec::with_capacity(self.holes.len());
         for (next, &(index, src)) in scratch.written.iter().enumerate() {
             match changed_ranges.last_mut() {
@@ -2927,6 +3279,8 @@ impl Pages {
             }
             let slice: &[u8] = match src {
                 ChunkSource::Dirty(off) => &self.dirty_buf[off..off + block_size],
+                ChunkSource::JournalCache => &self.journal_cache[&index],
+                ChunkSource::Recent => &self.recent[&index],
                 ChunkSource::Rewritten(idx) => &rewritten_chunks[idx],
             };
             data.extend_from_slice(slice);
@@ -2935,6 +3289,13 @@ impl Pages {
                 .chunk_refs
                 .push((index, Ref { extent, block: (next % max_blocks) as u32, blocks }));
             owners.push(Owner::new(0, index));
+        }
+        if !promoted_chunks.is_empty() {
+            let had_written = !scratch.chunk_refs.is_empty();
+            scratch.chunk_refs.extend(promoted_chunks);
+            if had_written {
+                scratch.chunk_refs.sort_unstable_by_key(|&(index, _)| index);
+            }
         }
         if !self.holes.is_empty() {
             changed_ranges.extend(self.holes.iter().cloned());
@@ -3113,6 +3474,7 @@ impl Pages {
             overflow_sparse,
             dead,
             live_updates,
+            promoted_owners,
             plan_sparse_ns,
             sparse_chunks,
             format_version,
@@ -3133,6 +3495,7 @@ impl Pages {
             overflow_sparse,
             dead,
             live_updates,
+            promoted_owners,
             ..
         } = plan;
         for extent in &dead {
@@ -3147,6 +3510,9 @@ impl Pages {
         }
         for &(extent, blocks) in &extents {
             self.live_counts.insert(extent, blocks);
+        }
+        for (extent, ext_owners) in promoted_owners {
+            self.owners.insert_untrimmed(extent, ext_owners);
         }
         self.owners.insert_many(&extents, &owners);
         data.clear();
@@ -3193,8 +3559,10 @@ impl Pages {
             self.journal.clear();
             self.journal_live.clear();
             self.journal_blocks = 0;
+            self.journal_bytes = 4;
             self.journal_owner.clear();
             self.journal_cache.clear();
+            self.journal_owned.clear();
             self.journal_overlay = Arc::new(BTreeMap::new());
             self.unverified_journal.clear();
         }
@@ -3903,21 +4271,86 @@ impl TreeSnapshot {
     }
 }
 
-/// A small in-place commit planned as a single raw delta-journal extent ([`Pages::plan_journal`]).
+/// A small in-place commit planned as a single delta-journal extent ([`Pages::plan_journal`]),
+/// carrying an optional owners trailer so checkpoints can promote it directly into the radix tree.
 pub(crate) struct JournalPlan {
+    /// When `dirty_buf_len > 0`, holds only the optional owners trailer (block data is read
+    /// zero-copy from `Pages::dirty_buf[..dirty_buf_len]`); otherwise holds blocks + owners.
     data: Vec<u8>,
+    dirty_buf_len: usize,
     pub extent: ExtentId,
-    pub next_journal: Vec<JournalEntry>,
+    pub entry: JournalEntry,
+    /// Bitmask of cancelled entries in `Pages::journal` (`MAX_JOURNAL_ENTRIES = 64`), avoiding
+    /// cloning remaining `JournalEntry`s on every overwrite cancellation.
+    pub cancelled_mask: u64,
     changed: Vec<u64>,
     pub dead: Vec<ExtentId>,
-    pub root: TreeRoot,
+    has_owners: bool,
 }
 
 impl JournalPlan {
-    /// Writes the single raw data extent (no radix nodes, no owners trailer) and commits `root`
-    /// with `POST_BARRIER` on the final piece.
-    pub async fn write(&self, device: &dyn Device, root: &[u8]) -> Result<(), Failure> {
+    /// Writes the single delta-journal extent (carrying its optional owners trailer) and commits
+    /// `root` with `POST_BARRIER` on the final piece, invoking `on_durable` as soon as the barrier
+    /// is durable on disk.
+    pub async fn write(
+        &self,
+        device: &dyn Device,
+        dirty_buf: &[u8],
+        root: &[u8],
+        mut on_durable: Option<extent_device::DurableCallback<'_>>,
+    ) -> Result<(), Failure> {
+        if self.dirty_buf_len > 0 {
+            let options = WriteOptions {
+                flags: WriteFlags::POST_BARRIER,
+                root: Some(root),
+                ..Default::default()
+            };
+            let blocks = &dirty_buf[..self.dirty_buf_len];
+            let written = if self.data.is_empty() {
+                device
+                    .write_slices_with_post_durable(
+                        self.extent,
+                        0,
+                        &[blocks],
+                        options,
+                        on_durable.take(),
+                    )
+                    .await
+            } else {
+                device
+                    .write_slices_with_post_durable(
+                        self.extent,
+                        0,
+                        &[blocks, &self.data],
+                        options,
+                        on_durable.take(),
+                    )
+                    .await
+            };
+            return written
+                .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
+                .map_err(Failure::Committing);
+        }
         let len = self.data.len();
+        if len <= TRANSFER_PIECE {
+            let options = WriteOptions {
+                flags: WriteFlags::POST_BARRIER,
+                root: Some(root),
+                ..Default::default()
+            };
+            let written = device
+                .write_slices_with_post_durable(
+                    self.extent,
+                    0,
+                    &[&self.data],
+                    options,
+                    on_durable.take(),
+                )
+                .await;
+            return written
+                .with_context(|| format!("writing delta-journal extent {:?}", self.extent))
+                .map_err(Failure::Committing);
+        }
         let pieces: Vec<Range<usize>> = (0..len)
             .step_by(TRANSFER_PIECE)
             .map(|from| from..len.min(from + TRANSFER_PIECE))
@@ -3948,6 +4381,9 @@ impl JournalPlan {
         if last.is_none() {
             device.commit_root(root).await.map_err(Failure::Committing)?;
         }
+        if let Some(cb) = on_durable {
+            cb();
+        }
         Ok(())
     }
 }
@@ -3975,6 +4411,8 @@ pub(crate) struct Plan {
     pub dead: Vec<ExtentId>,
     /// Updated post-commit live block counts for every extent touched by this commit.
     live_updates: Vec<(ExtentId, u32)>,
+    /// Owner trailers for zero-copy promoted delta-journal extents, cached on `apply`.
+    promoted_owners: Vec<(ExtentId, Box<[Owner]>)>,
     /// Nanoseconds spent reading sparse live chunks during planning.
     pub plan_sparse_ns: u64,
     /// Number of live chunks rewritten from sparse extents during planning.
@@ -4003,6 +4441,18 @@ impl Plan {
         device: &dyn Device,
         root: Option<&[u8]>,
         capacity: Option<u64>,
+    ) -> Result<(), Failure> {
+        self.write_with_capacity_and_cb(device, root, capacity, None).await
+    }
+
+    /// Like [`Plan::write_with_capacity`], forwarding `on_durable` to the final `POST_BARRIER`
+    /// write so single-extent checkpoints can reply as soon as the POSIX WAL syncs.
+    pub async fn write_with_capacity_and_cb(
+        &self,
+        device: &dyn Device,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        mut on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Failure> {
         let block_size = device.block_size() as usize;
         // Each extent's blocks, from the plan's data, and then their owners, in pieces: gathered
@@ -4046,21 +4496,44 @@ impl Plan {
                 root: commits,
                 capacity: commits.and(capacity),
             };
-            let written =
-                device.write_slices_with_opts(extent, offset, &slices[..n], options).await;
+            let written = if commits.is_some() {
+                device
+                    .write_slices_with_post_durable(
+                        extent,
+                        offset,
+                        &slices[..n],
+                        options,
+                        on_durable.take(),
+                    )
+                    .await
+            } else {
+                device.write_slices_with_opts(extent, offset, &slices[..n], options).await
+            };
             written.map_err(|error| match commits {
                 Some(_) => Failure::Committing(error),
                 None => Failure::Writing(error.context(format!("writing {extent:?} at {offset}"))),
             })?;
         }
         match (root, last) {
-            (Some(root), None) => match capacity {
-                Some(cap) => {
-                    device.commit_root_with_capacity(root, cap).await.map_err(Failure::Committing)
+            (Some(root), None) => {
+                match capacity {
+                    Some(cap) => device
+                        .commit_root_with_capacity(root, cap)
+                        .await
+                        .map_err(Failure::Committing)?,
+                    None => device.commit_root(root).await.map_err(Failure::Committing)?,
                 }
-                None => device.commit_root(root).await.map_err(Failure::Committing),
-            },
-            _ => Ok(()),
+                if let Some(cb) = on_durable.take() {
+                    cb();
+                }
+                Ok(())
+            }
+            _ => {
+                if let Some(cb) = on_durable.take() {
+                    cb();
+                }
+                Ok(())
+            }
         }
     }
 }

@@ -58,8 +58,10 @@ pub struct Cell {
     /// The bytes of its own extents, and of those it inherits.
     pub own: u64,
     pub inherited: u64,
-    /// The IDs of its versions, uploaded or not; none if its writer's head was busy.
-    pub versions: Option<BTreeSet<u64>>,
+    /// The IDs of its versions, uploaded or not, together with whether lazy open has finished
+    /// settling (`true` = exact set, `false` = already-counted subset); none if its writer's head
+    /// was busy (review 1031 #5659).
+    pub versions: Option<(BTreeSet<u64>, bool)>,
     /// If the open cell's uploader has stopped permanently, the errno it refuses further mutations
     /// with (e.g. `EROFS` for a fenced or given-up local fork, board 16816).
     pub upload_failed: Option<Errno>,

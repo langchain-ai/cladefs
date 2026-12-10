@@ -1866,6 +1866,21 @@ impl OpenCell {
         }
     }
 
+    /// Synchronously clears `<C>head.wal = None` if cold object storage has already acknowledged
+    /// every WAL-durable commit, used by `SyncCell` so another host can immediately take the cell
+    /// without waiting for `Options::wal_detach_idle` (board 16921).
+    pub fn detach_wal_if_caught_up(
+        &self,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
+        let detaching = self.uploader.as_ref().map(|uploader| uploader.detach_wal_if_caught_up());
+        async move {
+            match detaching {
+                Some(detaching) => detaching.await.map_err(upload_errno),
+                None => Ok(()),
+            }
+        }
+    }
+
     /// cladefs: what the open cell's uploader has done, and has left to do, if it has one
     /// (TASK-50.5).
     pub fn upload_status(&self) -> Result<Option<local_cell::upload::UploadStatus>> {
@@ -1882,10 +1897,132 @@ impl OpenCell {
         self.make_uploaded().await
     }
 
-    /// Whether commits ordered are not local yet: waiting for [`OpenCell::flush`], or taken
-    /// by a flush in flight, which it waits for.
+    /// Writes `slices` at offset 0 of `extent` and immediately commits `root` (and optional
+    /// `capacity`) at `Commit::Ordered` durability (POSIX WAL when `waits_for_wal()`).
+    ///
+    /// Holding `LocalCell`'s commit lock and write gate across both steps guarantees `slices` are
+    /// the exact plaintext of `extent`, allowing the WAL encoder to copy them directly without
+    /// reading and AES-XTS decrypting `extent` back from `LocalCell`.
+    pub async fn write_and_commit_ordered(
+        &self,
+        extent: ExtentId,
+        slices: &[&[u8]],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+        self.write_and_commit_ordered_with_cb(extent, slices, root, capacity, None).await
+    }
+
+    pub async fn write_and_commit_ordered_with_cb(
+        &self,
+        extent: ExtentId,
+        slices: &[&[u8]],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        mut on_durable: Option<&mut (dyn FnMut() + Send)>,
+    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+        let span = trace::Span::start("store.commit");
+        span.set_cell(self.cell());
+        let level = if self.waits_for_wal() { "wal" } else { "ordered" };
+        span.set(trace::LEVEL, level);
+        let mut phase = local_cell::WriteCommitPhase::Write;
+        let res = span
+            .run_async(async {
+                let admitted = self.admit(Changing::Contents)?;
+                if capacity.is_some() {
+                    phase = local_cell::WriteCommitPhase::Commit;
+                    let _ = self.admit(Changing::Capacity)?;
+                    phase = local_cell::WriteCommitPhase::Write;
+                }
+                let started = std::time::Instant::now();
+                if capacity.is_none()
+                    && let Some(uploader) = self.uploader.as_ref()
+                    && uploader.waits_for_wal()
+                {
+                    // Wait for upload lag BEFORE taking `opening.read` so a stalled bucket upload
+                    // never blocks `make_version` / fork writers on the fair `opening` rwlock
+                    // (review 1019 #5627).
+                    phase = local_cell::WriteCommitPhase::Commit;
+                    self.within_lag().await?;
+                    phase = local_cell::WriteCommitPhase::Write;
+                    let opening = self.opening.read(&self.halt).await?;
+                    let overlapped = std::time::Instant::now();
+                    let cb_opt = on_durable.as_deref_mut();
+                    let overlapped_res =
+                        uploader.write_and_commit_wal_durable(extent, slices, root, cb_opt).await;
+                    drop(opening);
+                    match overlapped_res {
+                        Ok(Some(_epoch)) => {
+                            stats::add_since(Counter::CommitWaitNs, overlapped);
+                            stats::count_since(Counter::Commits, Counter::CommitNs, started);
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err((err_phase, err)) => {
+                            phase = err_phase;
+                            return Err(upload_errno(err));
+                        }
+                    }
+                }
+                // Hold `opening.read` ONLY across the local write+commit, releasing it before
+                // waiting for WAL head attach or upload lag (review 1019 #5627).
+                let res = {
+                    let _opening = self.opening.read(&self.halt).await?;
+                    let committing = std::time::Instant::now();
+                    let res = admitted
+                        .local()
+                        .write_and_commit_ordered(extent, slices, root, capacity)
+                        .await
+                        .map_err(|(err_phase, err)| {
+                            phase = err_phase;
+                            errno(err)
+                        })?;
+                    stats::add_since(Counter::CommitStoreNs, committing);
+                    res
+                };
+                phase = local_cell::WriteCommitPhase::Commit;
+                let waiting = std::time::Instant::now();
+                let waited = async {
+                    if let Some(uploader) = self.uploader.as_ref()
+                        && uploader.waits_for_wal()
+                    {
+                        let hint = res.exact_plaintext.then_some((extent, slices));
+                        upload_wait(res.epoch)
+                            .run_async(uploader.make_wal_durable_with_hint(res.epoch, hint))
+                            .await
+                            .map_err(upload_errno)?;
+                    }
+                    self.within_lag().await
+                }
+                .await;
+                stats::add_since(Counter::CommitWaitNs, waiting);
+                stats::count_since(Counter::Commits, Counter::CommitNs, started);
+                if waited.is_ok()
+                    && let Some(cb) = on_durable
+                {
+                    cb();
+                }
+                waited
+            })
+            .await;
+        res.map_err(|e| (phase, e))
+    }
+
+    /// Whether commits ordered are not yet durable on the host (local disk or POSIX WAL): waiting
+    /// for [`OpenCell::flush`], or taken by a flush in flight, which it waits for.
     pub fn flush_pending(&self) -> bool {
-        self.local.flush_pending()
+        if self.waits_for_wal() { self.local.durable_pending() } else { self.local.flush_pending() }
+    }
+
+    /// Whether periodic background local flushing (`flush_behind`) still has work for this cell.
+    /// Commits already durable (or currently mid-append within `grace`) on the host-shared POSIX
+    /// WAL do not need periodic open-segment `fdatasync`s while the open segment is still filling.
+    pub fn background_flush_pending(&self, grace: std::time::Duration) -> bool {
+        if self.waits_for_wal() {
+            self.local.background_flush_pending_wal(grace)
+        } else {
+            self.local.flush_pending()
+        }
     }
 
     /// cladefs: a listener told once a commit is ordered after it was made
@@ -2728,13 +2865,17 @@ impl OpenCell {
 
     /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its
     /// writer's head is busy this instant: what a test reads without awaiting, its daemon's state
-    /// taken at one instant (board 15001).
+    /// taken at one instant (board 15001). Returns `(ids, settled)` where `settled` is `false`
+    /// while lazy open is still settling (review 1031 #5659).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<BTreeSet<u64>> {
-        let Some(uploader) = self.uploader.as_ref() else { return Some(BTreeSet::new()) };
-        let versions = uploader.try_versions()?;
+    pub fn try_versions(&self) -> Option<(BTreeSet<u64>, bool)> {
+        let Some(uploader) = self.uploader.as_ref() else { return Some((BTreeSet::new(), true)) };
+        let (versions, settled) = uploader.try_versions()?;
         let uploaded = versions.uploaded.into_iter().map(|version| version.id);
-        Some(uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect())
+        Some((
+            uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect(),
+            settled,
+        ))
     }
 
     /// cladefs: drops the versions `ids` names: the head names them no more, those not uploaded yet

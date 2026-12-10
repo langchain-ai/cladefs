@@ -216,11 +216,59 @@ impl Device for OpenCellDevice {
         slices: &[&[u8]],
         write_opts: WriteOptions<'_>,
     ) -> Result<(), Error> {
+        self.write_slices_with_post_durable(extent, offset, slices, write_opts, None).await
+    }
+
+    async fn write_slices_with_post_durable(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &[&[u8]],
+        write_opts: WriteOptions<'_>,
+        mut on_durable: Option<extent_device::DurableCallback<'_>>,
+    ) -> Result<(), Error> {
         let flags = write_opts.flags;
         ensure!(
             (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
             "write flags {flags:?}"
         );
+        if self.cached && flags == WriteFlags::POST_BARRIER && offset == 0 {
+            let fut = self.cell.write_and_commit_ordered_with_cb(
+                extent,
+                slices,
+                write_opts.root,
+                write_opts.capacity,
+                on_durable.take(),
+            );
+            #[cfg(not(madsim))]
+            let res = if tokio::runtime::Handle::try_current().is_ok() {
+                fut.await
+            } else {
+                let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
+                runtime.block_on(fut)
+            };
+            #[cfg(madsim)]
+            let res = fut.await;
+            match res {
+                Ok(()) => {
+                    if let Some(collecting) = &self.collecting {
+                        collecting.after_commit();
+                    }
+                    return Ok(());
+                }
+                Err((local_cell::WriteCommitPhase::Write, Errno::EPERM)) => {
+                    return Err(Error::new(SealedExtent(extent)).context(Errno::EPERM))
+                        .with_context(|| format!("writing {extent:?} at {offset}"));
+                }
+                Err((local_cell::WriteCommitPhase::Write, errno)) => {
+                    return Err(Error::new(errno))
+                        .with_context(|| format!("writing {extent:?} at {offset}"));
+                }
+                Err((local_cell::WriteCommitPhase::Commit, errno)) => {
+                    return Err(Error::new(errno));
+                }
+            }
+        }
         if flags.contains(WriteFlags::PRE_BARRIER) {
             self.commit(None, None, Commit::Ordered).await?;
         }
@@ -245,6 +293,9 @@ impl Device for OpenCellDevice {
         written.with_context(|| format!("writing {extent:?} at {offset}"))?;
         if flags.contains(WriteFlags::POST_BARRIER) {
             self.commit(write_opts.root, write_opts.capacity, Commit::Ordered).await?;
+        }
+        if let Some(cb) = on_durable {
+            cb();
         }
         Ok(())
     }
