@@ -6,7 +6,7 @@
 //!
 //! Two operating modes:
 //! 1. **Cladefs XFS cell via `unkernel` + `cladefsd` VM socket:**
-//!    `cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel UNKERNEL.WASM --lisafsd-bin PATH [--initrd PATH] [--memory-mib N] [--read-only] (--listen UNIX_SOCK | --io-fd FD)`
+//!    `cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel UNKERNEL.WASM --lisafsd-bin PATH [--wasm-cache PATH] [--initrd PATH] [--memory-mib N] [--read-only] (--listen UNIX_SOCK | --io-fd FD)`
 //! 2. **Direct host directory (for testing gVisor LISAFS/flipcall interop without `unkernel`):**
 //!    `cladefs-gofer --root DIR [--read-only] (--listen UNIX_SOCK | --io-fd FD)`
 
@@ -47,6 +47,7 @@ fn main() {
     let mut kernel: Option<PathBuf> = None;
     let mut initrd: Option<PathBuf> = None;
     let mut lisafsd_bin: Option<PathBuf> = None;
+    let mut wasm_cache: Option<PathBuf> = None;
     let mut memory_mib: u64 = 256;
     let mut vsock_port: u32 = DEFAULT_VSOCK_PORT;
     let mut read_only = false;
@@ -68,6 +69,7 @@ fn main() {
             "--kernel" => kernel = args.next().map(PathBuf::from),
             "--initrd" => initrd = args.next().map(PathBuf::from),
             "--lisafsd-bin" => lisafsd_bin = args.next().map(PathBuf::from),
+            "--wasm-cache" => wasm_cache = args.next().map(PathBuf::from),
             "--memory-mib" => {
                 memory_mib = args
                     .next()
@@ -92,7 +94,7 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "usage:\n  \
-                     cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH --lisafsd-bin PATH [--initrd PATH] [--memory-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
+                     cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH --lisafsd-bin PATH [--wasm-cache PATH] [--initrd PATH] [--memory-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
                      cladefs-gofer --root DIR [--read-only] (--listen PATH | --io-fd FD)"
                 );
                 std::process::exit(0);
@@ -130,6 +132,7 @@ fn main() {
 
     let mut cfg = GoferVmConfig::new(kernel, lisafsd_bin);
     cfg.initrd = initrd;
+    cfg.wasm_cache = wasm_cache;
     cfg.memory_mib = memory_mib;
     cfg.read_only = read_only;
     cfg.vsock_port = vsock_port;
@@ -141,6 +144,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let boot_stats = gofer_vm.boot_stats();
+    if std::env::var_os("CLADEFS_GOFER_STATS").is_some() {
+        eprintln!("cladefs-gofer: boot {boot_stats:?}");
+    }
     let backend = gofer_vm.rpc_backend();
     let backend_stats = Arc::clone(&backend);
     let serve_res = serve_endpoint(listen_sock, io_fd, backend, stop);

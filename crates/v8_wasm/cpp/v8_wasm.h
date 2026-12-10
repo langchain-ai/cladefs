@@ -138,6 +138,9 @@ typedef void (*V8wSectionVisitorCb)(void* ctx, const uint8_t* data, size_t len);
 // flags are applied only on the first call.
 void v8w_init(const char* flags);
 
+// Returns V8's static version string (`v8::V8::GetVersion()`).
+const char* v8w_version(void);
+
 // Create and destroy an isolated V8 execution environment (no JS parser used).
 V8wIsolate* v8w_isolate_new(void);
 void v8w_isolate_drop(V8wIsolate* iso);
@@ -193,12 +196,25 @@ size_t v8w_memory_rearm_dax_dirty(V8wIsolate* iso,
                                   size_t out_cap);
 uint32_t v8w_memory_dax_dirty_count(V8wIsolate* iso, const V8wMemory* mem);
 
-// Wasm Module compilation and introspection.
+// Wasm Module compilation, serialization, and introspection.
 V8wModule* v8w_module_compile(V8wIsolate* iso,
                               const uint8_t* bytes,
                               size_t len,
                               char* err_buf,
                               size_t err_cap);
+V8wModule* v8w_module_deserialize_or_compile(V8wIsolate* iso,
+                                             const uint8_t* wire_bytes,
+                                             size_t wire_len,
+                                             const uint8_t* cached_bytes,
+                                             size_t cached_len,
+                                             bool* out_used_cache,
+                                             char* err_buf,
+                                             size_t err_cap);
+bool v8w_module_serialize(V8wIsolate* iso,
+                          const V8wModule* mod,
+                          uint8_t** out_buf,
+                          size_t* out_len);
+void v8w_free_buffer(uint8_t* buf);
 void v8w_module_drop(V8wModule* mod);
 bool v8w_module_validate(V8wIsolate* iso, const uint8_t* bytes, size_t len);
 bool v8w_module_imports(V8wIsolate* iso,

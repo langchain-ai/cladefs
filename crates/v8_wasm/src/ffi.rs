@@ -159,6 +159,7 @@ pub type V8wSectionVisitorCb = unsafe extern "C" fn(ctx: *mut c_void, data: *con
 #[cfg(feature = "v8")]
 unsafe extern "C" {
     pub fn v8w_init(flags: *const c_char);
+    pub fn v8w_version() -> *const c_char;
 
     pub fn v8w_isolate_new() -> *mut V8wIsolate;
     pub fn v8w_isolate_drop(iso: *mut V8wIsolate);
@@ -227,6 +228,23 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut V8wModule;
+    pub fn v8w_module_deserialize_or_compile(
+        iso: *mut V8wIsolate,
+        wire_bytes: *const u8,
+        wire_len: usize,
+        cached_bytes: *const u8,
+        cached_len: usize,
+        out_used_cache: *mut bool,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut V8wModule;
+    pub fn v8w_module_serialize(
+        iso: *mut V8wIsolate,
+        mod_: *const V8wModule,
+        out_buf: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> bool;
+    pub fn v8w_free_buffer(buf: *mut u8);
     pub fn v8w_module_drop(mod_: *mut V8wModule);
     pub fn v8w_module_validate(iso: *mut V8wIsolate, bytes: *const u8, len: usize) -> bool;
     pub fn v8w_module_imports(

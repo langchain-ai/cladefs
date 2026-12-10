@@ -11,16 +11,19 @@
 //! - `kwvsock` (`AF_VSOCK`) streams with Linux `eventfd` poll descriptors
 //! - `kwtty` guest command execution (`exec`) and guest loopback TCP connect (`connect_guest_tcp`)
 
+pub mod cpio;
 pub mod dax;
 pub mod jit;
 pub mod kernel;
 pub mod tty;
 pub mod vsock;
 pub mod wasi;
+pub mod wasm_cache;
 
 #[cfg(test)]
 mod tests;
 
+pub use cpio::{CpioBuilder, concat_initrd};
 pub use dax::{
     DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
     DaxMemoryLayout, MemoryDaxDisk,

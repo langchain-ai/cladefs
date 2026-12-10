@@ -16,14 +16,14 @@ use crate::wire::{
     Fdid, FiemapExtentWire, FiemapReq, FiemapResp, INVALID_FDID, Inode, MAX_ALLOWED_MESSAGE_SIZE,
     MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR, MID_FALLOCATE,
     MID_FGET_XATTR, MID_FLIST_XATTR, MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT,
-    MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_LINK_AT, MID_MKDIR_AT,
-    MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE,
-    MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT,
-    MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID, SET_STAT_SUPPORTED_MASK,
-    SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID, STATX_MODE, STATX_MTIME,
-    STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, SockHeader, StatFs, Statx, StatxTimestamp,
-    UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK, WALK_SUCCESS, Writer,
-    is_safe_name,
+    MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_INTERNAL_SHUTDOWN,
+    MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD,
+    MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT,
+    MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID,
+    SET_STAT_SUPPORTED_MASK, SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID,
+    STATX_MODE, STATX_MTIME, STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, SockHeader, StatFs,
+    Statx, StatxTimestamp, UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK,
+    WALK_SUCCESS, Writer, is_safe_name,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -124,11 +124,20 @@ pub struct Config {
     /// concurrent `AF_VSOCK` streams from `cladefs-gofer`'s `flipcall` channels operate on the
     /// same mounted LISAFS connection.
     pub shared_session: bool,
+    /// When `true`, accepts the private internal `MID_INTERNAL_SHUTDOWN` (`0xFF02`) RPC to cleanly
+    /// drain active sessions and exit [`serve_listener_with_shutdown`] so the caller can unmount
+    /// the exported filesystem before replying to the host.
+    pub allow_internal_shutdown: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { read_only: false, max_message_size: DEFAULT_MAX_MESSAGE_SIZE, shared_session: false }
+        Self {
+            read_only: false,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            shared_session: false,
+            allow_internal_shutdown: false,
+        }
     }
 }
 
@@ -2001,6 +2010,62 @@ pub fn bind_vsock(port: u32) -> std::io::Result<OwnedFd> {
     Ok(owned)
 }
 
+/// Handle to send the final reply to a `MID_INTERNAL_SHUTDOWN` request after the caller has
+/// dropped [`ExportRoot`] and unmounted the exported filesystem.
+pub struct ShutdownResponder {
+    sock: Arc<OwnedFd>,
+}
+
+impl ShutdownResponder {
+    /// Sends `MID_INTERNAL_SHUTDOWN` (empty OK payload) if `res` is `Ok(())`, or
+    /// `MID_ERROR(errno)` if `res` is `Err(errno)`, then closes the stream.
+    pub fn finish(self, res: Result<(), i32>) {
+        let never_stop = AtomicBool::new(false);
+        let mut frame = Vec::with_capacity(16);
+        let (mid, body) = match res {
+            Ok(()) => (MID_INTERNAL_SHUTDOWN, Vec::new()),
+            Err(errno) => encode_error(errno),
+        };
+        // Best-effort final shutdown reply; peer may have closed on timeout.
+        let _ = write_sock_frame_fd(self.sock.as_raw_fd(), mid, &body, &mut frame, &never_stop);
+    }
+}
+
+struct ShutdownHook {
+    slot: Mutex<Option<Arc<OwnedFd>>>,
+    wake_efd: OwnedFd,
+}
+
+impl ShutdownHook {
+    fn new() -> std::io::Result<Self> {
+        // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` creates a fresh eventfd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly created valid file descriptor.
+        let wake_efd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(Self { slot: Mutex::new(None), wake_efd })
+    }
+
+    fn claim(&self, sock: Arc<OwnedFd>) -> bool {
+        let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some() {
+            return false;
+        }
+        *guard = Some(sock);
+        drop(guard);
+        let one: u64 = 1;
+        // SAFETY: `self.wake_efd` is a valid non-blocking eventfd; `one` is an 8-byte counter.
+        let _ = unsafe { libc::write(self.wake_efd.as_raw_fd(), (&raw const one).cast(), 8) };
+        true
+    }
+
+    fn take(&self) -> Option<Arc<OwnedFd>> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// Serves a single sock-framed LISAFS stream (`[payload_len: u32][mid: u16][pad: u16][payload]`)
 /// until EOF or `stop` is signaled.
 pub fn serve_stream(
@@ -2008,13 +2073,14 @@ pub fn serve_stream(
     session: Arc<Session>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    serve_stream_fd(Arc::new(OwnedFd::from(stream)), session, stop)
+    serve_stream_fd(Arc::new(OwnedFd::from(stream)), session, stop, None)
 }
 
 fn serve_stream_fd(
     stream: Arc<OwnedFd>,
     session: Arc<Session>,
     stop: Arc<AtomicBool>,
+    shutdown_hook: Option<&Arc<ShutdownHook>>,
 ) -> std::io::Result<()> {
     let raw_fd = stream.as_raw_fd();
     let max_msg = session.export.config.max_message_size as usize;
@@ -2044,6 +2110,26 @@ fn serve_stream_fd(
                 std::io::ErrorKind::UnexpectedEof,
                 "truncated LISAFS payload",
             ));
+        }
+        if hdr.mid == MID_INTERNAL_SHUTDOWN {
+            if !session.export.config.allow_internal_shutdown {
+                let (err_mid, err_body) = encode_error(libc::EOPNOTSUPP);
+                write_sock_frame_fd(raw_fd, err_mid, &err_body, &mut tx_frame, &stop)?;
+                continue;
+            }
+            if let Some(hook) = shutdown_hook {
+                if hook.claim(Arc::clone(&stream)) {
+                    stop.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                let (err_mid, err_body) = encode_error(libc::EBUSY);
+                write_sock_frame_fd(raw_fd, err_mid, &err_body, &mut tx_frame, &stop)?;
+                return Ok(());
+            }
+            stop.store(true, Ordering::Release);
+            let never_stop = AtomicBool::new(false);
+            write_sock_frame_fd(raw_fd, MID_INTERNAL_SHUTDOWN, &[], &mut tx_frame, &never_stop)?;
+            return Ok(());
         }
         let (resp_mid, resp_body) = session.dispatch(hdr.mid, &payload_buf);
         write_sock_frame_fd(raw_fd, resp_mid, &resp_body, &mut tx_frame, &stop)?;
@@ -2352,6 +2438,27 @@ impl Drop for SharedSessionLease {
     }
 }
 
+fn poll_listener_or_wake(
+    listener_fd: RawFd,
+    wake_fd: RawFd,
+    timeout_ms: i32,
+) -> std::io::Result<bool> {
+    let mut pfds = [
+        libc::pollfd { fd: listener_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+    ];
+    // SAFETY: `pfds` points to 2 valid `pollfd` structs.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    Ok(rc > 0 && (pfds[0].revents & libc::POLLIN) != 0)
+}
+
 /// Accepts connections on `listener_fd` (any `AF_VSOCK`, `AF_UNIX`, or `AF_INET` stream socket)
 /// and serves LISAFS until `stop` becomes `true`.
 pub fn serve_listener(
@@ -2359,6 +2466,24 @@ pub fn serve_listener(
     export: Arc<ExportRoot>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    if let Some(responder) = serve_listener_with_shutdown(listener_fd, export, stop)? {
+        responder.finish(Ok(()));
+    }
+    Ok(())
+}
+
+/// Accepts connections on `listener_fd` until `stop` becomes `true` or an internal
+/// `MID_INTERNAL_SHUTDOWN` RPC arrives (when [`Config::allow_internal_shutdown`] is enabled).
+///
+/// Joins every worker thread and drops all sessions (and its own `Arc<ExportRoot>`) before
+/// returning, so a caller that moves its sole `Arc<ExportRoot>` into this function can safely
+/// `sync()` + `umount2()` the exported filesystem and then call [`ShutdownResponder::finish`].
+pub fn serve_listener_with_shutdown(
+    listener_fd: OwnedFd,
+    export: Arc<ExportRoot>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<Option<ShutdownResponder>> {
+    let shutdown_hook = Arc::new(ShutdownHook::new()?);
     let shared_pool =
         export.config.shared_session.then(|| Arc::new(SharedSessionPool::new(Arc::clone(&export))));
     let mut workers: Vec<(Arc<AtomicBool>, Arc<OwnedFd>, std::thread::JoinHandle<()>)> = Vec::new();
@@ -2376,8 +2501,12 @@ pub fn serve_listener(
             }
         }
 
-        if !poll_events(listener_fd.as_raw_fd(), libc::POLLIN, 200)? {
+        if !poll_listener_or_wake(listener_fd.as_raw_fd(), shutdown_hook.wake_efd.as_raw_fd(), 200)?
+        {
             continue;
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
         }
         // SAFETY: `listener_fd` is a valid listening stream socket.
         let client_fd = unsafe {
@@ -2403,6 +2532,7 @@ pub fn serve_listener(
         let pool_w = shared_pool.clone();
         let export_w = Arc::clone(&export);
         let stop_clone = Arc::clone(&stop);
+        let hook_w = Arc::clone(&shutdown_hook);
         let done = Arc::new(AtomicBool::new(false));
         let done_worker = Arc::clone(&done);
         let handle = std::thread::spawn(move || {
@@ -2415,22 +2545,32 @@ pub fn serve_listener(
                     if let Ok(lease) = pool.acquire(generation, Arc::clone(&stream_w)) {
                         // Stream-level peer disconnect errors are expected; keep lease alive for
                         // the stream's lifetime.
-                        let _ = serve_stream_fd(stream_w, Arc::clone(&lease.session), stop_clone);
+                        let _ = serve_stream_fd(
+                            stream_w,
+                            Arc::clone(&lease.session),
+                            stop_clone,
+                            Some(&hook_w),
+                        );
                         drop(lease);
                     }
                 }
             } else {
                 let session = Arc::new(Session::new(export_w));
                 // Stream-level peer disconnect errors are expected on standalone connections.
-                let _ = serve_stream_fd(stream_w, session, stop_clone);
+                let _ = serve_stream_fd(stream_w, session, stop_clone, Some(&hook_w));
             }
             done_worker.store(true, Ordering::Release);
         });
         workers.push((done, stream, handle));
     }
 
-    // Wake any worker blocked in stream I/O immediately on shutdown before joining.
+    let shutdown_sock = shutdown_hook.take();
+    // Wake any worker blocked in stream I/O immediately on shutdown before joining, while keeping
+    // the socket that requested `MID_INTERNAL_SHUTDOWN` open for its post-unmount reply.
     for (_, stream, _) in &workers {
+        if shutdown_sock.as_ref().is_some_and(|s| Arc::ptr_eq(s, stream)) {
+            continue;
+        }
         // SAFETY: `stream` is kept open by `Arc<OwnedFd>` until after join.
         unsafe {
             libc::shutdown(stream.as_raw_fd(), libc::SHUT_RDWR);
@@ -2440,7 +2580,9 @@ pub fn serve_listener(
         // Ignore worker panic during shutdown drain.
         let _ = handle.join();
     }
-    Ok(())
+    drop(shared_pool);
+    drop(export);
+    Ok(shutdown_sock.map(|sock| ShutdownResponder { sock }))
 }
 
 #[cfg(test)]
@@ -3098,5 +3240,110 @@ mod tests {
             let err = decode_errno((mid, body));
             assert_eq!(err, libc::EOPNOTSUPP, "expected fail-closed EOPNOTSUPP on non-DAX file");
         }
+    }
+
+    #[test]
+    fn internal_shutdown_drains_and_replies_after_export_drop() {
+        use std::io::Write as _;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("shutdown.sock");
+        let export = Arc::new(
+            ExportRoot::open(
+                dir.path(),
+                Config {
+                    shared_session: true,
+                    allow_internal_shutdown: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let export_weak = Arc::downgrade(&export);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let responder = serve_listener_with_shutdown(OwnedFd::from(listener), export, stop_s)
+                .unwrap()
+                .expect("expected ShutdownResponder");
+            // Every session and ExportRoot must already be dropped so umount2 sees zero open FDs.
+            assert!(export_weak.upgrade().is_none(), "ExportRoot still held on shutdown");
+            responder.finish(Ok(()));
+        });
+
+        let never_stop = AtomicBool::new(false);
+        let send_recv = |sock: &UnixStream, mid: Mid, payload: &[u8]| -> (Mid, Vec<u8>) {
+            let mut frame = Vec::new();
+            write_sock_frame_fd(sock.as_raw_fd(), mid, payload, &mut frame, &never_stop).unwrap();
+            let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
+            assert!(read_exact_fd_or_eof(sock.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
+            let hdr = SockHeader::decode(&hdr_buf);
+            let mut body = vec![0u8; hdr.payload_len as usize];
+            if !body.is_empty() {
+                assert!(read_exact_fd_or_eof(sock.as_raw_fd(), &mut body, &never_stop).unwrap());
+            }
+            (hdr.mid, body)
+        };
+
+        // Open a client (gen=1) and keep it connected while gen=2 requests internal shutdown.
+        let mut c1 = UnixStream::connect(&sock_path).unwrap();
+        c1.write_all(&1u64.to_le_bytes()).unwrap();
+        let (mid, body) = send_recv(&c1, MID_MOUNT, &[]);
+        assert_eq!(mid, MID_MOUNT);
+        let mount = MountResp::decode(&mut Cursor::new(&body)).unwrap();
+        assert!(!mount.supported_ms.contains(&MID_INTERNAL_SHUTDOWN));
+
+        let mut shut = UnixStream::connect(&sock_path).unwrap();
+        shut.write_all(&2u64.to_le_bytes()).unwrap();
+        let start = std::time::Instant::now();
+        let (mid, body) = send_recv(&shut, MID_INTERNAL_SHUTDOWN, &[]);
+        assert_eq!(mid, MID_INTERNAL_SHUTDOWN);
+        assert!(body.is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        server.join().unwrap();
+        drop((c1, shut));
+    }
+
+    #[test]
+    fn internal_shutdown_rejected_when_disabled() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("no_shutdown.sock");
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            assert!(
+                serve_listener_with_shutdown(OwnedFd::from(listener), export, stop_s)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+
+        let client = UnixStream::connect(&sock_path).unwrap();
+        let never_stop = AtomicBool::new(false);
+        let mut frame = Vec::new();
+        write_sock_frame_fd(
+            client.as_raw_fd(),
+            MID_INTERNAL_SHUTDOWN,
+            &[],
+            &mut frame,
+            &never_stop,
+        )
+        .unwrap();
+        let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
+        assert!(read_exact_fd_or_eof(client.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
+        let hdr = SockHeader::decode(&hdr_buf);
+        let mut body = vec![0u8; hdr.payload_len as usize];
+        assert!(read_exact_fd_or_eof(client.as_raw_fd(), &mut body, &never_stop).unwrap());
+        assert_eq!(decode_errno((hdr.mid, body)), libc::EOPNOTSUPP);
+
+        stop.store(true, Ordering::Release);
+        drop(client);
+        server.join().unwrap();
     }
 }

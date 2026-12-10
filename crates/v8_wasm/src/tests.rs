@@ -790,4 +790,43 @@ mod v8_tests {
 
         mem.detach_dax();
     }
+
+    #[test]
+    fn module_serialize_and_deserialize_with_corrupt_fallback() {
+        assert!(!v8_version().is_empty());
+        assert_ne!(v8_version(), "stub");
+
+        let wire = build_sync_test_module();
+        let iso1 = Isolate::new().expect("isolate 1");
+        let mod1 = iso1.compile_module(&wire).expect("compile");
+        let mut imp1 = iso1.new_imports().expect("imports");
+        imp1.add_sync_fn("env", "bias", |args| Ok(WasmVal::I32(args[0].as_i32() + 1)))
+            .expect("add_sync_fn");
+        let inst1 = iso1.instantiate(&mod1, &imp1).expect("instantiate 1");
+        // Exercise `compute` so V8 compiles the function before serializing.
+        for i in 0..256 {
+            let r = inst1.call_sync("compute", &[WasmVal::I32(i)]).expect("call 1");
+            assert_eq!(r.as_i32(), i + 8);
+        }
+        let serialized = mod1.serialize().expect("serialize");
+
+        // Fresh isolate: deserialize_or_compile must succeed whether V8 serialized TurboFan code
+        // or returned an empty buffer for a tiny Liftoff-only module.
+        let iso2 = Isolate::new().expect("isolate 2");
+        let (mod2, _used_cache) =
+            iso2.deserialize_or_compile_module(&wire, &serialized).expect("deserialize_or_compile");
+        let mut imp2 = iso2.new_imports().expect("imports 2");
+        imp2.add_sync_fn("env", "bias", |args| Ok(WasmVal::I32(args[0].as_i32() + 2)))
+            .expect("add_sync_fn 2");
+        let inst2 = iso2.instantiate(&mod2, &imp2).expect("instantiate 2");
+        assert_eq!(inst2.call_sync("compute", &[WasmVal::I32(10)]).expect("call 2").as_i32(), 19);
+
+        // Corrupt cached bytes must fall back cleanly to compiling `wire` (`used_cache == false`).
+        let (mod3, used_corrupt) = iso2
+            .deserialize_or_compile_module(&wire, b"corrupt-v8-wasm-cache-bytes")
+            .expect("corrupt fallback");
+        assert!(!used_corrupt);
+        let inst3 = iso2.instantiate(&mod3, &imp2).expect("instantiate 3");
+        assert_eq!(inst3.call_sync("compute", &[WasmVal::I32(5)]).expect("call 3").as_i32(), 14);
+    }
 }

@@ -13,24 +13,34 @@ use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail, ensure};
 use cladefs_core::CellId;
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
-use cladefs_lisafs_guest::wire::{MAX_ALLOWED_MESSAGE_SIZE, Mid, SOCK_HEADER_LEN, SockHeader};
+use cladefs_lisafs_guest::wire::{
+    Cursor, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR, MID_INTERNAL_SHUTDOWN, Mid,
+    SOCK_HEADER_LEN, SockHeader,
+};
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::{DaxDevice, UnkernelVm, VmConfig, VsockStream};
+use unkernel_host::{CpioBuilder, DaxDevice, UnkernelVm, VmConfig, VsockStream, concat_initrd};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONSOLE_TAIL: usize = 8192;
 
 /// Configuration for booting an XFS cell inside `unkernel` and running `cladefs-lisafsd`.
 #[derive(Clone, Debug)]
 pub struct GoferVmConfig {
     pub kernel: PathBuf,
+    /// Optional custom initramfs (`base.cpio`). When `None` (the default), `cladefs-gofer`
+    /// synthesizes a minimal `newc` CPIO initramfs in memory containing only `/init`
+    /// (`cladefs-lisafsd`), eliminating `base.cpio`, busybox `/init`, `kwtty`, and binary upload.
     pub initrd: Option<PathBuf>,
     pub lisafsd_bin: PathBuf,
+    /// Optional on-disk path for caching V8's compiled native Wasm module across boots.
+    pub wasm_cache: Option<PathBuf>,
     pub memory_mib: u64,
     pub read_only: bool,
     pub vsock_port: u32,
@@ -42,6 +52,7 @@ impl GoferVmConfig {
             kernel,
             initrd: None,
             lisafsd_bin,
+            wasm_cache: None,
             memory_mib: 256,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
@@ -49,13 +60,32 @@ impl GoferVmConfig {
     }
 }
 
+/// Boot timing telemetry for `CLADEFS_GOFER_STATS=1` diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub struct GoferBootStats {
+    pub total_ms: f64,
+    pub vm_init_ms: f64,
+    pub guest_ready_ms: f64,
+    pub wasm_cache_hit: bool,
+    pub pid1_initrd: bool,
+}
+
+enum ShutdownMode {
+    /// Minimal PID 1 `cladefs-lisafsd --init-xfs`: shut down via `MID_INTERNAL_SHUTDOWN` over vsock.
+    InternalRpc,
+    /// Legacy custom `--initrd` (`base.cpio`): shut down via `kwtty` `kill -TERM` + `umount`.
+    LegacyKwtty { guest_pid: u32 },
+}
+
 /// Running `unkernel` instance mounting an XFS cell and serving `cladefs-lisafsd` over `AF_VSOCK`.
 pub struct GoferVm {
     vm: Arc<UnkernelVm>,
-    guest_pid: u32,
+    shutdown_mode: ShutdownMode,
     vsock_port: u32,
     read_only: bool,
+    next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
+    boot_stats: GoferBootStats,
 }
 
 impl GoferVm {
@@ -87,39 +117,84 @@ impl GoferVm {
     ) -> Result<Self> {
         ensure!(v8_wasm::is_available(), "in-process V8 is not linked in this build");
 
+        let boot_t0 = Instant::now();
         let kernel_bytes = std::fs::read(&cfg.kernel)
             .with_context(|| format!("reading unkernel wasm {}", cfg.kernel.display()))?;
-        let initrd_bytes = match &cfg.initrd {
-            Some(p) => Some(
-                std::fs::read(p)
-                    .with_context(|| format!("reading unkernel initrd {}", p.display()))?,
-            ),
-            None => None,
-        };
         let bin_bytes = std::fs::read(&cfg.lisafsd_bin)
             .with_context(|| format!("reading cladefs-lisafsd {}", cfg.lisafsd_bin.display()))?;
+        validate_aarch64_elf(&bin_bytes, &cfg.lisafsd_bin)?;
 
         let mut vm_cfg = VmConfig::new(kernel_bytes);
-        vm_cfg.initrd = initrd_bytes;
-        vm_cfg.cmdline = Some("console=hvc0 rdinit=/init".to_owned());
         vm_cfg.memory_mib = cfg.memory_mib;
+        vm_cfg.wasm_cache = cfg.wasm_cache.clone();
         vm_cfg.dax.push(disk);
 
+        let pid1_initrd = cfg.initrd.is_none();
+        let ready_signal = Arc::new(ConsoleReadySignal::new(format!(
+            "cladefs-lisafsd: ready vsock:{}",
+            cfg.vsock_port
+        )));
+
+        if let Some(initrd_path) = &cfg.initrd {
+            let base_initrd = std::fs::read(initrd_path)
+                .with_context(|| format!("reading unkernel initrd {}", initrd_path.display()))?;
+            let overlay = build_legacy_overlay_cpio(&bin_bytes)?;
+            vm_cfg.initrd = Some(concat_initrd(&base_initrd, &overlay));
+            vm_cfg.cmdline = Some("console=hvc0 rdinit=/init".to_owned());
+        } else {
+            vm_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);
+            let ro_flag = if cfg.read_only { " --read-only" } else { "" };
+            vm_cfg.cmdline = Some(format!(
+                "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
+                cfg.vsock_port
+            ));
+            let sig = Arc::clone(&ready_signal);
+            vm_cfg.console_sink = Some(Arc::new(move |chunk| sig.push(chunk)));
+        }
+
         let vm = Arc::new(UnkernelVm::boot(vm_cfg).context("booting unkernel VM")?);
-        match setup_guest(&vm, cfg.read_only, &bin_bytes, cfg.vsock_port) {
-            Ok(guest_pid) => Ok(Self {
-                vm,
-                guest_pid,
-                vsock_port: cfg.vsock_port,
-                read_only: cfg.read_only,
-                dax_reader,
-            }),
+        let vm_init_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
+        let ready_t0 = Instant::now();
+
+        let setup_res = if pid1_initrd {
+            ready_signal.wait(&vm, READY_TIMEOUT).map(|()| ShutdownMode::InternalRpc)
+        } else {
+            setup_guest_legacy(&vm, cfg.read_only, cfg.vsock_port)
+                .map(|guest_pid| ShutdownMode::LegacyKwtty { guest_pid })
+        };
+
+        match setup_res {
+            Ok(shutdown_mode) => {
+                let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
+                let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
+                let boot_stats = GoferBootStats {
+                    total_ms,
+                    vm_init_ms,
+                    guest_ready_ms,
+                    wasm_cache_hit: vm.used_wasm_cache(),
+                    pid1_initrd,
+                };
+                Ok(Self {
+                    vm,
+                    shutdown_mode,
+                    vsock_port: cfg.vsock_port,
+                    read_only: cfg.read_only,
+                    next_generation: Arc::new(AtomicU64::new(1)),
+                    dax_reader,
+                    boot_stats,
+                })
+            }
             Err(err) => {
-                // Returning the primary `setup_guest` error; best-effort VM teardown without commit.
+                // Returning the primary setup error; best-effort VM teardown without commit.
                 let _ = vm.stop(false);
                 Err(err)
             }
         }
+    }
+
+    /// Returns cold-boot stage timing and cache telemetry for this VM instance.
+    pub fn boot_stats(&self) -> GoferBootStats {
+        self.boot_stats
     }
 
     /// Returns an [`RpcBackend`] that opens `AF_VSOCK` streams to `cladefs-lisafsd` inside this VM.
@@ -128,7 +203,7 @@ impl GoferVm {
             vm: Arc::clone(&self.vm),
             port: self.vsock_port,
             active_client: Arc::new(AtomicBool::new(false)),
-            next_generation: AtomicU64::new(1),
+            next_generation: Arc::clone(&self.next_generation),
             dax_reader: self.dax_reader.clone(),
             last_fiemap: Mutex::new(None),
         })
@@ -137,36 +212,45 @@ impl GoferVm {
     /// Cleanly stops `cladefs-lisafsd`, syncs and unmounts `/mnt/cell`, and commits dirty DAX pages.
     /// Always tears down the VM and returns the first failure from drain/unmount or VM stop.
     pub fn stop(self) -> Result<()> {
-        let script = format!(
-            "if kill -0 {pid} 2>/dev/null; then \
-                 kill -TERM {pid}; \
-                 i=0; \
-                 while [ $i -lt 100 ]; do \
-                     kill -0 {pid} 2>/dev/null || break; \
-                     sleep 0.05; \
-                     i=$((i + 1)); \
-                 done; \
-                 if kill -0 {pid} 2>/dev/null; then \
-                     echo 'cladefs-lisafsd did not exit after SIGTERM' >&2; \
-                     exit 1; \
-                 fi; \
-             fi; \
-             sync && umount /mnt/cell",
-            pid = self.guest_pid
-        );
-        let guest_res = exec_checked(
-            &self.vm,
-            "drain cladefs-lisafsd and umount /mnt/cell",
-            "sh",
-            &["-c", &script],
-            None,
-            Duration::from_secs(15),
-        );
+        let guest_res = match self.shutdown_mode {
+            ShutdownMode::InternalRpc => {
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                shutdown_guest_rpc(&self.vm, self.vsock_port, generation)
+            }
+            ShutdownMode::LegacyKwtty { guest_pid } => {
+                let script = format!(
+                    "if kill -0 {pid} 2>/dev/null; then \
+                         kill -TERM {pid}; \
+                         i=0; \
+                         while [ $i -lt 100 ]; do \
+                             kill -0 {pid} 2>/dev/null || break; \
+                             sleep 0.05; \
+                             i=$((i + 1)); \
+                         done; \
+                         if kill -0 {pid} 2>/dev/null; then \
+                             echo 'cladefs-lisafsd did not exit after SIGTERM' >&2; \
+                             exit 1; \
+                         fi; \
+                     fi; \
+                     sync && umount /mnt/cell",
+                    pid = guest_pid
+                );
+                exec_checked(
+                    &self.vm,
+                    "drain cladefs-lisafsd and umount /mnt/cell",
+                    "sh",
+                    &["-c", &script],
+                    None,
+                    STOP_TIMEOUT,
+                )
+                .map(|_| ())
+            }
+        };
         let vm_res = self.vm.stop(!self.read_only).context("stopping unkernel VM");
         match (guest_res, vm_res) {
             (Err(err), _) => Err(err),
-            (Ok(_), Err(err)) => Err(err),
-            (Ok(_), Ok(_)) => Ok(()),
+            (Ok(()), Err(err)) => Err(err),
+            (Ok(()), Ok(_)) => Ok(()),
         }
     }
 }
@@ -181,7 +265,7 @@ pub struct VsockRpcBackend {
     vm: Arc<UnkernelVm>,
     port: u32,
     active_client: Arc<AtomicBool>,
-    next_generation: AtomicU64,
+    next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
     last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
 }
@@ -299,51 +383,191 @@ impl RpcChannel for VsockRpcChannel {
     }
 }
 
-fn setup_guest(vm: &UnkernelVm, read_only: bool, bin_bytes: &[u8], vsock_port: u32) -> Result<u32> {
+fn validate_aarch64_elf(bin: &[u8], path: &std::path::Path) -> Result<()> {
+    const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const EM_AARCH64: u16 = 183;
+
+    if bin.len() < 20 || bin[..4] != ELF_MAGIC {
+        bail!(
+            "{} is not an ELF executable; build with `bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd`",
+            path.display()
+        );
+    }
+    let class = bin[4];
+    let data = bin[5];
+    let machine = u16::from_le_bytes([bin[18], bin[19]]);
+    if class != ELFCLASS64 || data != ELFDATA2LSB || machine != EM_AARCH64 {
+        bail!(
+            "{} is ELF class={class} data={data} machine={machine}, but unkernel requires 64-bit little-endian aarch64 (EM_AARCH64=183); build with `bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd`",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn build_pid1_initrd_cpio(lisafsd_bin: &[u8]) -> Result<Vec<u8>> {
+    let mut cpio = CpioBuilder::with_capacity(lisafsd_bin.len() + 1024);
+    cpio.add_dir("dev", 0o755)?;
+    cpio.add_dir("proc", 0o555)?;
+    cpio.add_dir("mnt", 0o755)?;
+    cpio.add_dir("mnt/cell", 0o755)?;
+    cpio.add_file("init", 0o755, lisafsd_bin)?;
+    Ok(cpio.finish())
+}
+
+fn build_legacy_overlay_cpio(lisafsd_bin: &[u8]) -> Result<Vec<u8>> {
+    let mut cpio = CpioBuilder::with_capacity(lisafsd_bin.len() + 1024);
+    cpio.add_dir("opt", 0o755)?;
+    cpio.add_dir("opt/cladefs-gofer", 0o755)?;
+    cpio.add_file("opt/cladefs-gofer/cladefs-lisafsd", 0o755, lisafsd_bin)?;
+    Ok(cpio.finish())
+}
+
+struct ConsoleReadyState {
+    ready: bool,
+    tail: String,
+}
+
+struct ConsoleReadySignal {
+    needle: String,
+    state: Mutex<ConsoleReadyState>,
+    cv: Condvar,
+}
+
+impl ConsoleReadySignal {
+    fn new(needle: String) -> Self {
+        Self {
+            needle,
+            state: Mutex::new(ConsoleReadyState { ready: false, tail: String::new() }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        let text = String::from_utf8_lossy(chunk);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tail.push_str(&text);
+        if st.tail.len() > MAX_CONSOLE_TAIL {
+            let mut cut = st.tail.len() - MAX_CONSOLE_TAIL;
+            while !st.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            st.tail.drain(..cut);
+        }
+        if !st.ready && st.tail.contains(&self.needle) {
+            st.ready = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self, vm: &UnkernelVm, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.ready {
+                return Ok(());
+            }
+            if let Some(ex) = vm.exit_result() {
+                let tail = st.tail.clone();
+                drop(st);
+                bail!(
+                    "guest kernel exited before cladefs-lisafsd ready ({:?}: {}): {}",
+                    ex.kind,
+                    ex.reason,
+                    tail.trim()
+                );
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let tail = st.tail.clone();
+                drop(st);
+                bail!("cladefs-lisafsd did not report ready within {timeout:?}: {}", tail.trim());
+            }
+            let slice = deadline.saturating_duration_since(now).min(Duration::from_millis(10));
+            let (guard, _) = self.cv.wait_timeout(st, slice).unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+}
+
+fn read_exact_vsock_timeout(
+    stream: &VsockStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = stream.read_timeout(buf, Some(deadline))?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "vsock stream closed before completing read",
+            ));
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn shutdown_guest_rpc(vm: &UnkernelVm, port: u32, generation: u64) -> Result<()> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    let stream = vm
+        .connect_vsock(port, CONNECT_TIMEOUT.min(STOP_TIMEOUT))
+        .with_context(|| format!("connecting to cladefs-lisafsd vsock:{port} for shutdown"))?;
+    stream
+        .write_all_timeout(&generation.to_le_bytes(), Some(deadline))
+        .context("writing shutdown generation")?;
+    let hdr = SockHeader { payload_len: 0, mid: MID_INTERNAL_SHUTDOWN }.encode();
+    stream.write_all_timeout(&hdr, Some(deadline)).context("sending MID_INTERNAL_SHUTDOWN")?;
+
+    let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
+    read_exact_vsock_timeout(&stream, &mut resp_hdr, deadline)
+        .context("reading MID_INTERNAL_SHUTDOWN reply header")?;
+    let decoded = SockHeader::decode(&resp_hdr);
+    if decoded.payload_len > MAX_ALLOWED_MESSAGE_SIZE {
+        bail!("oversized MID_INTERNAL_SHUTDOWN reply ({} bytes)", decoded.payload_len);
+    }
+    let mut body = vec![0u8; decoded.payload_len as usize];
+    if !body.is_empty() {
+        read_exact_vsock_timeout(&stream, &mut body, deadline)
+            .context("reading MID_INTERNAL_SHUTDOWN reply body")?;
+    }
+    match decoded.mid {
+        MID_INTERNAL_SHUTDOWN => Ok(()),
+        MID_ERROR => {
+            let errno = ErrorResp::decode(&mut Cursor::new(&body))
+                .map(|e| e.errno as i32)
+                .unwrap_or(libc::EIO);
+            bail!(
+                "cladefs-lisafsd clean shutdown/umount failed: {}",
+                io::Error::from_raw_os_error(errno)
+            );
+        }
+        other => bail!("unexpected reply mid {other:#x} to MID_INTERNAL_SHUTDOWN"),
+    }
+}
+
+fn setup_guest_legacy(vm: &UnkernelVm, read_only: bool, vsock_port: u32) -> Result<u32> {
     let mount_opts = if read_only {
         "ro,norecovery,dax=always,noatime,nodev,nosuid"
     } else {
         "dax=always,noatime,nodev,nosuid"
     };
-    exec_checked(
+    let guest_bin = "/opt/cladefs-gofer/cladefs-lisafsd";
+    let ro_flag = if read_only { " --read-only" } else { "" };
+    let cmd = format!(
+        "mkdir -p /mnt/cell && mount -t xfs -o {mount_opts} /dev/kwdax0 /mnt/cell && \
+         (trap '' HUP; exec {guest_bin} --root /mnt/cell --vsock {vsock_port} --shared-session{ro_flag} </dev/null >/tmp/cladefs-lisafsd.log 2>&1) & echo $!"
+    );
+    let out = exec_checked(
         vm,
-        "mount cell xfs",
+        "mount xfs and start cladefs-lisafsd",
         "sh",
-        &[
-            "-c",
-            &format!("mkdir -p /mnt/cell && mount -t xfs -o {mount_opts} /dev/kwdax0 /mnt/cell"),
-        ],
+        &["-c", &cmd],
         None,
         START_TIMEOUT,
     )?;
-
-    let guest_bin = "/opt/cladefs-gofer/cladefs-lisafsd";
-    let expected_len = bin_bytes.len();
-    let out = exec_checked(
-        vm,
-        "install cladefs-lisafsd",
-        "sh",
-        &[
-            "-c",
-            &format!(
-                "mkdir -p /opt/cladefs-gofer && cat > {guest_bin} && chmod 0755 {guest_bin} && wc -c < {guest_bin}"
-            ),
-        ],
-        Some(bin_bytes),
-        START_TIMEOUT,
-    )?;
-    let written: usize = out
-        .stdout_lossy()
-        .trim()
-        .parse()
-        .with_context(|| format!("invalid uploaded size {:?}", out.stdout_lossy()))?;
-    ensure!(written == expected_len, "truncated upload: wrote {written}, expected {expected_len}");
-
-    let ro_flag = if read_only { " --read-only" } else { "" };
-    let cmd = format!(
-        "(trap '' HUP; exec {guest_bin} --root /mnt/cell --vsock {vsock_port} --shared-session{ro_flag} </dev/null >/tmp/cladefs-lisafsd.log 2>&1) & echo $!"
-    );
-    let out = exec_checked(vm, "start cladefs-lisafsd", "sh", &["-c", &cmd], None, START_TIMEOUT)?;
     let pid: u32 = out
         .stdout_lossy()
         .trim()
@@ -357,6 +581,8 @@ fn setup_guest(vm: &UnkernelVm, read_only: bool, bin_bytes: &[u8], vsock_port: u
 fn wait_for_vsock_ready(vm: &UnkernelVm, port: u32, pid: u32, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let mut last_err = None;
+    let mut backoff_ms = 2u64;
+    let mut attempts = 0u32;
     while Instant::now() < deadline {
         if let Some(ex) = vm.exit_result() {
             bail!(
@@ -372,17 +598,21 @@ fn wait_for_vsock_ready(vm: &UnkernelVm, port: u32, pid: u32, timeout: Duration)
             }
             Err(err) => {
                 last_err = Some(err);
-                if let Ok(out) = vm.exec(
-                    "sh",
-                    &["-c", &format!("kill -0 {pid} 2>/dev/null && echo alive || echo dead")],
-                    None,
-                    Duration::from_secs(2),
-                ) && out.stdout_lossy().trim() == "dead"
+                attempts = attempts.saturating_add(1);
+                if attempts.is_multiple_of(5)
+                    && let Ok(out) = vm.exec(
+                        "sh",
+                        &["-c", &format!("kill -0 {pid} 2>/dev/null && echo alive || echo dead")],
+                        None,
+                        Duration::from_secs(2),
+                    )
+                    && out.stdout_lossy().trim() == "dead"
                 {
                     let log = read_guest_log(vm, "/tmp/cladefs-lisafsd.log");
                     bail!("cladefs-lisafsd exited prematurely: {log}");
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(50);
             }
         }
     }
@@ -558,12 +788,20 @@ mod tests {
         }
         drop(seed_client);
 
-        // 1. Boot RW GoferVm, write + fsync a file via LISAFS, and cleanly stop/unmount/commit.
+        // 1. Boot RW GoferVm via minimal PID 1 initramfs (unless `UNKERNEL_INITRD` was explicitly
+        //    overridden), write + fsync a file via LISAFS, cleanly unmount via
+        //    `MID_INTERNAL_SHUTDOWN`, and populate the V8 Wasm module cache.
+        let cache_path = dir.path().join("unkernel.v8cache");
         let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
         vm_cfg.initrd = initrd;
+        vm_cfg.wasm_cache = Some(cache_path.clone());
         vm_cfg.memory_mib = 256;
         {
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+            let boot1 = gofer_vm.boot_stats();
+            eprintln!("gofer_vm E2E boot1 (cold): {boot1:?}");
+            assert!(!boot1.wasm_cache_hit);
+            assert!(boot1.pid1_initrd);
             let backend = gofer_vm.rpc_backend();
             let sock_path = dir.path().join("gofer-rw.sock");
             let listener = UnixListener::bind(&sock_path).unwrap();
@@ -607,10 +845,18 @@ mod tests {
             gofer_vm.stop().unwrap();
         }
 
-        // 2. Reopen read-only and confirm `persisted.txt` survived unmount + commit + close.
+        // 2. Reopen read-only (reusing the V8 Wasm cache) and confirm `persisted.txt` survived
+        //    unmount + commit + close and hits host FIEMAP direct-read bypass.
         vm_cfg.read_only = true;
         {
             let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+            let boot2 = gofer_vm.boot_stats();
+            eprintln!("gofer_vm E2E boot2 (cached): {boot2:?}");
+            assert!(
+                boot2.wasm_cache_hit,
+                "expected V8 compiled Wasm cache hit on reopen, got {boot2:?}"
+            );
+            assert!(boot2.pid1_initrd);
             let backend = gofer_vm.rpc_backend();
             let backend_stats = Arc::clone(&backend);
             let sock_path = dir.path().join("gofer-ro.sock");
@@ -665,5 +911,35 @@ mod tests {
             );
             gofer_vm.stop().unwrap();
         }
+    }
+
+    #[test]
+    fn validate_aarch64_elf_rejects_wrong_arch_and_accepts_aarch64() {
+        let p = std::path::Path::new("cladefs-lisafsd");
+        assert!(validate_aarch64_elf(b"not an elf", p).is_err());
+
+        let mut x86_64 = [0u8; 20];
+        x86_64[..4].copy_from_slice(b"\x7fELF");
+        x86_64[4] = 2; // 64-bit
+        x86_64[5] = 1; // LE
+        x86_64[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        let err = validate_aarch64_elf(&x86_64, p).unwrap_err();
+        assert!(err.to_string().contains("EM_AARCH64"), "unexpected err: {err:#}");
+
+        let mut aarch64 = x86_64;
+        aarch64[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        validate_aarch64_elf(&aarch64, p).unwrap();
+    }
+
+    #[test]
+    fn console_ready_signal_matches_across_split_chunks_and_caps_tail() {
+        let sig = ConsoleReadySignal::new("cladefs-lisafsd: ready vsock:9000".to_owned());
+        sig.push(&vec![b'x'; MAX_CONSOLE_TAIL + 512]);
+        sig.push(b"cladefs-lisafsd: ready ");
+        assert!(!sig.state.lock().unwrap().ready);
+        sig.push(b"vsock:9000\n");
+        let st = sig.state.lock().unwrap();
+        assert!(st.ready);
+        assert!(st.tail.len() <= MAX_CONSOLE_TAIL);
     }
 }

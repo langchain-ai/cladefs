@@ -18,7 +18,7 @@ fn main() {
     use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
     use cladefs_lisafs_guest::server::{
         Config, ExportRoot, RECOMMENDED_NOFILE_LIMIT, bind_vsock, raise_nofile_limit,
-        serve_listener,
+        serve_listener_with_shutdown,
     };
     use std::net::TcpListener;
     use std::os::fd::OwnedFd;
@@ -45,6 +45,7 @@ fn main() {
     }
 
     let mut root: Option<PathBuf> = None;
+    let mut init_xfs: Option<PathBuf> = None;
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
     let mut shared_session = false;
@@ -54,6 +55,13 @@ fn main() {
         match arg.as_str() {
             "--root" => {
                 root = args.next().map(PathBuf::from);
+            }
+            "--init-xfs" => {
+                init_xfs = Some(
+                    args.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("missing --init-xfs DEV")),
+                );
             }
             "--vsock" => {
                 let port: u32 = args
@@ -79,7 +87,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-lisafsd --root DIR [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
                 );
                 std::process::exit(0);
             }
@@ -90,12 +98,24 @@ fn main() {
     let root_path = root.unwrap_or_else(|| usage("missing --root DIR"));
     let listen = listen.unwrap_or(Listen::Vsock(DEFAULT_VSOCK_PORT));
 
+    if let Some(dev) = &init_xfs {
+        if let Err(err) = mount_init_xfs(dev, &root_path, read_only) {
+            eprintln!(
+                "cladefs-lisafsd: init-xfs {} -> {}: {err}",
+                dev.display(),
+                root_path.display()
+            );
+            std::process::exit(1);
+        }
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     install_signal_handlers(Arc::clone(&stop));
 
+    let allow_internal_shutdown = init_xfs.is_some();
     let export = match ExportRoot::open(
         &root_path,
-        Config { read_only, shared_session, ..Default::default() },
+        Config { read_only, shared_session, allow_internal_shutdown, ..Default::default() },
     ) {
         Ok(e) => Arc::new(e),
         Err(err) => {
@@ -142,9 +162,43 @@ fn main() {
         },
     };
 
-    if let Err(err) = serve_listener(listener_fd, export, Arc::clone(&stop)) {
-        eprintln!("cladefs-lisafsd: serve failed: {err}");
-        std::process::exit(1);
+    // Move our sole `Arc<ExportRoot>` into `serve_listener_with_shutdown` so every open FD under
+    // `root_path` is closed before `unmount_init_xfs` runs below.
+    let responder = match serve_listener_with_shutdown(listener_fd, export, Arc::clone(&stop)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("cladefs-lisafsd: serve failed: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    if init_xfs.is_some() {
+        let umount_res = unmount_init_xfs(&root_path);
+        if let Err(errno) = umount_res {
+            eprintln!(
+                "cladefs-lisafsd: umount {} failed: {}",
+                root_path.display(),
+                std::io::Error::from_raw_os_error(errno)
+            );
+        }
+        if let Some(r) = responder {
+            r.finish(umount_res);
+        }
+        // As PID 1 inside `unkernel`, stay parked after replying so the kernel does not panic on
+        // PID-1 exit before the host's `UnkernelVm::stop(commit_dax)` commits final dirty pages.
+        // SAFETY: `getpid` and `pause` have no safety preconditions.
+        if unsafe { libc::getpid() } == 1 {
+            loop {
+                unsafe {
+                    libc::pause();
+                }
+            }
+        }
+        if umount_res.is_err() {
+            std::process::exit(1);
+        }
+    } else if let Some(r) = responder {
+        r.finish(Ok(()));
     }
 
     if stop.load(Ordering::Acquire) {
@@ -153,10 +207,118 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+fn mount_init_xfs(
+    dev: &std::path::Path,
+    target: &std::path::Path,
+    read_only: bool,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Ensure devtmpfs is mounted on `/dev` so `/dev/kwdax0` and `/dev/console` exist on a
+    // minimal PID 1 initramfs.
+    std::fs::create_dir_all("/dev")?;
+    let dev_src = CString::new("devtmpfs").unwrap();
+    let dev_dst = CString::new("/dev").unwrap();
+    let dev_fs = CString::new("devtmpfs").unwrap();
+    // SAFETY: Static NUL-terminated strings; ignore EBUSY if kernel already mounted devtmpfs.
+    if unsafe {
+        libc::mount(dev_src.as_ptr(), dev_dst.as_ptr(), dev_fs.as_ptr(), 0, std::ptr::null())
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EBUSY) {
+            return Err(err);
+        }
+    }
+
+    // If PID 1 booted without `/dev/console` attached yet, wire fd 0/1/2 so readiness/errors reach
+    // the host's `console_sink`.
+    // SAFETY: `fcntl(2, F_GETFD)` safely probes whether stderr is open.
+    if unsafe { libc::fcntl(2, libc::F_GETFD) } < 0 {
+        let console = CString::new("/dev/console").unwrap();
+        // SAFETY: Valid NUL-terminated path; dup2 to stdio only when fd 2 was closed.
+        let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
+        if cfd >= 0 {
+            unsafe {
+                let _ = libc::dup2(cfd, 0);
+                let _ = libc::dup2(cfd, 1);
+                let _ = libc::dup2(cfd, 2);
+                if cfd > 2 {
+                    libc::close(cfd);
+                }
+            }
+        }
+    }
+
+    // Ensure `/proc` is mounted so `cladefs-lisafsd` can reopen `O_PATH` control fds and apply
+    // `chmod`/`utimensat`/xattr operations via `/proc/self/fd/<N>` on a minimal PID 1 initramfs.
+    std::fs::create_dir_all("/proc")?;
+    let proc_src = CString::new("proc").unwrap();
+    let proc_dst = CString::new("/proc").unwrap();
+    let proc_fs = CString::new("proc").unwrap();
+    let proc_flags = libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID;
+    // SAFETY: Static NUL-terminated strings; ignore EBUSY if `/proc` is already mounted.
+    if unsafe {
+        libc::mount(
+            proc_src.as_ptr(),
+            proc_dst.as_ptr(),
+            proc_fs.as_ptr(),
+            proc_flags,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EBUSY) {
+            return Err(err);
+        }
+    }
+
+    std::fs::create_dir_all(target)?;
+    let src = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dst = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let fstype = CString::new("xfs").unwrap();
+    let mut flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
+    let opts = if read_only {
+        flags |= libc::MS_RDONLY;
+        CString::new("dax=always,norecovery").unwrap()
+    } else {
+        CString::new("dax=always").unwrap()
+    };
+    // SAFETY: All CStrings remain alive for the duration of `mount`.
+    if unsafe {
+        libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast())
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dst = CString::new(target.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+    // SAFETY: `sync` and `umount2` with a valid NUL-terminated path are safe.
+    unsafe {
+        libc::sync();
+        if libc::umount2(dst.as_ptr(), 0) != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-lisafsd: {msg}");
     eprintln!(
-        "usage: cladefs-lisafsd --root DIR [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
     );
     std::process::exit(2);
 }

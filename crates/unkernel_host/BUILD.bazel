@@ -26,6 +26,7 @@ rust_library(
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
+        "@crates//:sha2",
         "@crates//:thiserror",
     ],
 )
@@ -40,6 +41,7 @@ rust_test(
         "@crates//:anyhow",
         "@crates//:libc",
         "@crates//:log",
+        "@crates//:sha2",
         "@crates//:thiserror",
     ],
 )

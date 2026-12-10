@@ -4537,6 +4537,7 @@ dependencies = [
  "anyhow",
  "libc",
  "log",
+ "sha2 0.11.0",
  "thiserror",
  "v8_wasm",
 ]

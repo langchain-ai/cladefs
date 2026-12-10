@@ -12,17 +12,19 @@ use crate::jit::JitHost;
 use crate::tty::{self, ExecOutput, TTY_PORT};
 use crate::vsock::{IRQ_VSOCK, VsockAction, VsockHost, VsockNotifyFn, VsockStream};
 use crate::wasi::{ConsoleSink, ERRNO_SUCCESS, EXIT_PANIC, RamSlice, WasiHost};
+use crate::wasm_cache::{self, WasmCacheKey};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use v8_wasm::{
     ImportKind, Isolate, PromiseId, PromiseOutcome, TerminateHandle, WasmInstance, WasmMemory,
-    WasmVal,
+    WasmModule, WasmVal,
 };
 
 const ENODEV: i32 = 19;
@@ -63,6 +65,8 @@ pub struct VmConfig {
     pub dax: Vec<Box<dyn DaxDevice>>,
     /// Optional callback receiving guest console stdout bytes.
     pub console_sink: Option<ConsoleSink>,
+    /// Optional on-disk path for caching V8's compiled native Wasm module across boots.
+    pub wasm_cache: Option<PathBuf>,
 }
 
 impl VmConfig {
@@ -76,6 +80,7 @@ impl VmConfig {
             vsock: true,
             dax: Vec::new(),
             console_sink: None,
+            wasm_cache: None,
         }
     }
 }
@@ -251,6 +256,7 @@ pub struct UnkernelVm {
     exit_shared: Arc<Mutex<Option<ExitResult>>>,
     terminate: TerminateHandle,
     fingerprint: String,
+    used_wasm_cache: bool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -259,7 +265,7 @@ impl UnkernelVm {
     pub fn boot(config: VmConfig) -> Result<Self> {
         let wake = WakeQueue::new();
         let exit_shared = Arc::new(Mutex::new(None));
-        let (boot_tx, boot_rx) = mpsc::channel::<Result<(String, TerminateHandle)>>();
+        let (boot_tx, boot_rx) = mpsc::channel::<Result<(String, TerminateHandle, bool)>>();
 
         let wake_thread = Arc::clone(&wake);
         let exit_thread = Arc::clone(&exit_shared);
@@ -270,7 +276,7 @@ impl UnkernelVm {
             })
             .context("spawning cladefs-unkernel thread")?;
 
-        let (fingerprint, terminate) = match boot_rx.recv() {
+        let (fingerprint, terminate, used_wasm_cache) = match boot_rx.recv() {
             Ok(Ok(info)) => info,
             Ok(Err(err)) => {
                 let _ = thread.join();
@@ -282,12 +288,24 @@ impl UnkernelVm {
             }
         };
 
-        Ok(Self { wake, exit_shared, terminate, fingerprint, thread: Mutex::new(Some(thread)) })
+        Ok(Self {
+            wake,
+            exit_shared,
+            terminate,
+            fingerprint,
+            used_wasm_cache,
+            thread: Mutex::new(Some(thread)),
+        })
     }
 
     /// Returns the guest kernel's `linux_banner` string read at instantiation.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Returns `true` if this boot deserialized compiled native code from `VmConfig::wasm_cache`.
+    pub fn used_wasm_cache(&self) -> bool {
+        self.used_wasm_cache
     }
 
     /// Returns `Some(ExitResult)` if the guest kernel has exited (clean halt, panic, or trap).
@@ -412,22 +430,39 @@ impl Drop for UnkernelVm {
     }
 }
 
+struct WasmCacheTarget {
+    path: PathBuf,
+    key: WasmCacheKey,
+    used_cache: bool,
+}
+
+struct InitVmOutput {
+    state_rc: Rc<RefCell<VmState>>,
+    module: WasmModule,
+    inst: WasmInstance,
+    fingerprint: String,
+    terminate: TerminateHandle,
+    wasm_cache: Option<WasmCacheTarget>,
+}
+
 fn run_vm_thread(
     config: VmConfig,
     wake: Arc<WakeQueue>,
     exit_shared: Arc<Mutex<Option<ExitResult>>>,
-    boot_tx: mpsc::Sender<Result<(String, TerminateHandle)>>,
+    boot_tx: mpsc::Sender<Result<(String, TerminateHandle, bool)>>,
 ) {
     let init_res = init_vm(config, Arc::clone(&wake), Arc::clone(&exit_shared));
-    let (state_rc, inst, fingerprint, terminate) = match init_res {
+    let InitVmOutput { state_rc, module, inst, fingerprint, terminate, wasm_cache } = match init_res
+    {
         Ok(v) => v,
         Err(err) => {
             let _ = boot_tx.send(Err(err));
             return;
         }
     };
+    let used_wasm_cache = wasm_cache.as_ref().is_some_and(|c| c.used_cache);
 
-    if boot_tx.send(Ok((fingerprint, terminate))).is_err() {
+    if boot_tx.send(Ok((fingerprint, terminate, used_wasm_cache))).is_err() {
         // Caller dropped before receiving boot confirmation.
         let mut guard = state_rc.borrow_mut();
         let st = &mut *guard;
@@ -654,7 +689,29 @@ fn run_vm_thread(
         st.dax.close_all(&st.mem, commit_on_close)
     };
     let final_exit = state_rc.borrow().exit_result.clone();
+    if let Some(cache) = wasm_cache
+        && !cache.used_cache
+        && final_exit.as_ref().is_some_and(|ex| ex.kind == ExitKind::Stopped)
+    {
+        match module.serialize() {
+            Ok(serialized) if !serialized.is_empty() => {
+                if let Err(err) =
+                    wasm_cache::save(&cache.path, cache.key, v8_wasm::v8_version(), &serialized)
+                {
+                    log::warn!(
+                        "unkernel_host: failed to write wasm cache {}: {err}",
+                        cache.path.display()
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!("unkernel_host: failed to serialize wasm module: {err}");
+            }
+        }
+    }
     drop(inst);
+    drop(module);
     drop(state_rc);
 
     if let Some((_, reply)) = stop_reply {
@@ -671,10 +728,29 @@ fn init_vm(
     config: VmConfig,
     wake: Arc<WakeQueue>,
     exit_shared: Arc<Mutex<Option<ExitResult>>>,
-) -> Result<(Rc<RefCell<VmState>>, WasmInstance, String, TerminateHandle)> {
+) -> Result<InitVmOutput> {
     let iso = Isolate::new().context("creating V8 isolate")?;
     let terminate = iso.terminate_handle();
-    let module = iso.compile_module(&config.kernel_wasm).context("compiling unkernel.wasm")?;
+    let (module, wasm_cache) = match config.wasm_cache {
+        Some(cache_path) => {
+            let key = WasmCacheKey::from_wire_bytes(&config.kernel_wasm);
+            let v8_ver = v8_wasm::v8_version();
+            if let Some(cached_bytes) = wasm_cache::load(&cache_path, key, v8_ver) {
+                let (m, used_cache) = iso
+                    .deserialize_or_compile_module(&config.kernel_wasm, &cached_bytes)
+                    .context("deserializing or compiling unkernel.wasm")?;
+                (m, Some(WasmCacheTarget { path: cache_path, key, used_cache }))
+            } else {
+                let m =
+                    iso.compile_module(&config.kernel_wasm).context("compiling unkernel.wasm")?;
+                (m, Some(WasmCacheTarget { path: cache_path, key, used_cache: false }))
+            }
+        }
+        None => {
+            let m = iso.compile_module(&config.kernel_wasm).context("compiling unkernel.wasm")?;
+            (m, None)
+        }
+    };
 
     let imports_list = module.imports().context("inspecting kernel imports")?;
     ensure!(
@@ -858,7 +934,7 @@ fn init_vm(
         fp
     };
 
-    Ok((state_rc, inst, fingerprint, terminate))
+    Ok(InitVmOutput { state_rc, module, inst, fingerprint, terminate, wasm_cache })
 }
 
 fn detect_memory_features(

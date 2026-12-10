@@ -75,3 +75,14 @@ test_suite(
     ],
     visibility = ["//visibility:public"],
 )
+
+# gVisor LISAFS gofer host + guest binaries (Linux only; build cladefs-gofer with --config=v8 and
+# cladefs-lisafsd with --config=musl-aarch64 for unkernel).
+filegroup(
+    name = "gvisor_bins",
+    srcs = [
+        "//crates/cladefs_gofer:cladefs-gofer",
+        "//crates/cladefs_lisafs_guest:cladefs-lisafsd",
+    ],
+    visibility = ["//visibility:public"],
+)

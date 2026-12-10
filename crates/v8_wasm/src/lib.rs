@@ -278,6 +278,25 @@ pub const fn is_available() -> bool {
     cfg!(feature = "v8")
 }
 
+/// Returns the linked V8 version string (or `"stub"` when built without `feature = "v8"`).
+pub fn v8_version() -> &'static str {
+    #[cfg(feature = "v8")]
+    {
+        // SAFETY: `v8::V8::GetVersion()` returns a static NUL-terminated ASCII version string.
+        let ptr = unsafe { ffi::v8w_version() };
+        if ptr.is_null() {
+            "unknown"
+        } else {
+            // SAFETY: Static NUL-terminated C string from V8.
+            unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("unknown")
+        }
+    }
+    #[cfg(not(feature = "v8"))]
+    {
+        "stub"
+    }
+}
+
 struct IsolateInner {
     #[cfg(feature = "v8")]
     raw: *mut ffi::V8wIsolate,
@@ -544,6 +563,43 @@ impl Isolate {
         }
     }
 
+    /// Deserializes a previously serialized V8 [`WasmModule`] against `wire_bytes`, transparently
+    /// falling back to compiling `wire_bytes` if V8 rejects `cached_bytes` (e.g. version or CPU
+    /// feature mismatch). Returns `(module, used_cache)`.
+    pub fn deserialize_or_compile_module(
+        &self,
+        wire_bytes: &[u8],
+        cached_bytes: &[u8],
+    ) -> Result<(WasmModule, bool)> {
+        #[cfg(feature = "v8")]
+        {
+            let mut used_cache = false;
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `wire_bytes`, `cached_bytes`, `used_cache`, and `err_buf` are valid for the call.
+            let raw = unsafe {
+                ffi::v8w_module_deserialize_or_compile(
+                    self.inner.raw,
+                    wire_bytes.as_ptr(),
+                    wire_bytes.len(),
+                    cached_bytes.as_ptr(),
+                    cached_bytes.len(),
+                    &raw mut used_cache,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                return Err(Error::V8(err_buf_to_string(&err_buf)));
+            }
+            Ok((WasmModule { inner: Rc::clone(&self.inner), raw }, used_cache))
+        }
+        #[cfg(not(feature = "v8"))]
+        {
+            let _ = (wire_bytes, cached_bytes);
+            Err(Error::V8NotLinked)
+        }
+    }
+
     /// Validates WebAssembly bytes via `WebAssembly.validate`.
     pub fn validate_module(&self, bytes: &[u8]) -> bool {
         #[cfg(feature = "v8")]
@@ -778,6 +834,45 @@ pub struct WasmModule {
 }
 
 impl WasmModule {
+    /// Serializes compiled native code for this Wasm module (`CompiledWasmModule::Serialize`).
+    ///
+    /// Returns an empty `Vec` if V8 has not yet tiered up any serializable functions for this module.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        #[cfg(feature = "v8")]
+        {
+            let mut buf: *mut u8 = std::ptr::null_mut();
+            let mut len: usize = 0;
+            // SAFETY: `self.inner.raw`, `self.raw`, `&mut buf`, and `&mut len` are valid.
+            let ok = unsafe {
+                ffi::v8w_module_serialize(self.inner.raw, self.raw, &raw mut buf, &raw mut len)
+            };
+            if !ok {
+                return Err(Error::V8("CompiledWasmModule::Serialize failed".into()));
+            }
+            if buf.is_null() || len == 0 {
+                if !buf.is_null() {
+                    // SAFETY: `buf` was allocated by `v8w_module_serialize`.
+                    unsafe {
+                        ffi::v8w_free_buffer(buf);
+                    }
+                }
+                return Ok(Vec::new());
+            }
+            // SAFETY: `buf` is valid for `len` bytes and owned by us until `v8w_free_buffer`.
+            let out = unsafe { std::slice::from_raw_parts(buf, len) }.to_vec();
+            // SAFETY: `buf` was allocated by `v8w_module_serialize`.
+            unsafe {
+                ffi::v8w_free_buffer(buf);
+            }
+            Ok(out)
+        }
+        #[cfg(not(feature = "v8"))]
+        {
+            let _ = &self.inner;
+            Err(Error::V8NotLinked)
+        }
+    }
+
     /// Returns every import declared by this Wasm module.
     pub fn imports(&self) -> Result<Vec<WasmImport>> {
         #[cfg(feature = "v8")]

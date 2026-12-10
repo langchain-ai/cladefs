@@ -90,6 +90,13 @@ pub const MID_CONNECT_WITH_GROUPS: Mid = 34;
 /// untrusted Sentry-facing transport boundary (`transport.rs`).
 pub const MID_INTERNAL_FIEMAP: Mid = 0xFF01;
 
+/// Private host↔guest opcode (`cladefs-gofer` ↔ `cladefs-lisafsd`) requesting clean session drain,
+/// filesystem sync + unmount (when booted with `--init-xfs`), and server exit.
+///
+/// NEVER advertised in `SUPPORTED_GUEST_MIDS` and explicitly rejected by `cladefs-gofer`'s
+/// untrusted Sentry-facing transport boundary (`transport.rs`).
+pub const MID_INTERNAL_SHUTDOWN: Mid = 0xFF02;
+
 /// Maximum extents returned in a single `MID_INTERNAL_FIEMAP` response.
 pub const MAX_FIEMAP_EXTENTS: u32 = 256;
 

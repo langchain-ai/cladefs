@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -375,6 +376,51 @@ bool GetOrCreateSubObject(v8::Isolate* isolate, v8::Local<v8::Context> ctx,
   return true;
 }
 
+struct PendingWasmStreamState {
+  std::vector<uint8_t> cached;
+  std::atomic<bool> used_cache{false};
+};
+
+struct PendingWasmStream {
+  const uint8_t* wire_bytes = nullptr;
+  size_t wire_len = 0;
+  std::shared_ptr<PendingWasmStreamState> state;
+};
+
+void WasmStreamingHandler(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  auto streaming = v8::WasmStreaming::Unpack(isolate, info.Data());
+  if (!streaming) return;
+  if (info.Length() < 1 || !info[0]->IsExternal()) {
+    streaming->Abort(v8::Exception::Error(
+        StrFromUtf8(isolate, "missing streaming payload", 25)));
+    return;
+  }
+  auto* req = static_cast<PendingWasmStream*>(
+      info[0].As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+  if (!req || !req->state) {
+    streaming->Abort(v8::Exception::Error(
+        StrFromUtf8(isolate, "null streaming payload", 22)));
+    return;
+  }
+  if (!req->state->cached.empty()) {
+    streaming->SetHasCompiledModuleBytes();
+  }
+  if (req->wire_bytes && req->wire_len > 0) {
+    streaming->OnBytesReceived(req->wire_bytes, req->wire_len);
+  }
+  if (!req->state->cached.empty()) {
+    std::shared_ptr<PendingWasmStreamState> st = req->state;
+    streaming->Finish([st](v8::WasmStreaming::ModuleCachingInterface& ci) {
+      bool ok = ci.SetCachedCompiledModuleBytes(
+          v8::MemorySpan<const uint8_t>(st->cached.data(), st->cached.size()));
+      st->used_cache.store(ok, std::memory_order_release);
+    });
+  } else {
+    streaming->Finish(v8::WasmStreaming::ModuleCachingCallback{});
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -390,6 +436,10 @@ void v8w_init(const char* flags) {
   });
 }
 
+const char* v8w_version(void) {
+  return v8::V8::GetVersion();
+}
+
 V8wIsolate* v8w_isolate_new(void) {
   v8w_init(nullptr);
   auto iso = std::make_unique<V8wIsolate>();
@@ -401,6 +451,7 @@ V8wIsolate* v8w_isolate_new(void) {
   if (!iso->isolate) return nullptr;
 
   iso->isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
+  iso->isolate->SetWasmStreamingCallback(WasmStreamingHandler);
   {
     v8::Isolate::Scope iso_scope(iso->isolate);
     v8::HandleScope handle_scope(iso->isolate);
@@ -725,6 +776,136 @@ V8wModule* v8w_module_compile(V8wIsolate* iso,
   auto out = std::make_unique<V8wModule>();
   out->mod.Reset(iso->isolate, mod);
   return out.release();
+}
+
+V8wModule* v8w_module_deserialize_or_compile(V8wIsolate* iso,
+                                             const uint8_t* wire_bytes,
+                                             size_t wire_len,
+                                             const uint8_t* cached_bytes,
+                                             size_t cached_len,
+                                             bool* out_used_cache,
+                                             char* err_buf,
+                                             size_t err_cap) {
+  if (out_used_cache) *out_used_cache = false;
+  if (!iso || !iso->isolate || (!wire_bytes && wire_len > 0) ||
+      (!cached_bytes && cached_len > 0)) {
+    WriteErr(err_buf, err_cap,
+             "invalid arguments to v8w_module_deserialize_or_compile", 54);
+    return nullptr;
+  }
+  if (!cached_bytes || cached_len == 0) {
+    return v8w_module_compile(iso, wire_bytes, wire_len, err_buf, err_cap);
+  }
+  v8::Isolate::Scope iso_scope(iso->isolate);
+  v8::HandleScope hs(iso->isolate);
+  v8::Local<v8::Context> ctx = iso->context.Get(iso->isolate);
+  v8::Context::Scope ctx_scope(ctx);
+  v8::TryCatch tc(iso->isolate);
+
+  v8::Local<v8::Object> wasm_ns;
+  if (!GetWebAssemblyNamespace(iso->isolate, ctx, &wasm_ns)) {
+    WriteErr(err_buf, err_cap, "WebAssembly namespace missing", 27);
+    return nullptr;
+  }
+  v8::Local<v8::Value> compile_streaming_val;
+  if (!wasm_ns->Get(ctx, StrFromUtf8(iso->isolate, "compileStreaming", 16))
+           .ToLocal(&compile_streaming_val) ||
+      !compile_streaming_val->IsFunction()) {
+    WriteErr(err_buf, err_cap, "WebAssembly.compileStreaming missing", 36);
+    return nullptr;
+  }
+
+  auto state = std::make_shared<PendingWasmStreamState>();
+  state->cached.assign(cached_bytes, cached_bytes + cached_len);
+
+  PendingWasmStream req{};
+  req.wire_bytes = wire_bytes;
+  req.wire_len = wire_len;
+  req.state = state;
+
+  v8::Local<v8::Value> argv[1] = {
+      v8::External::New(iso->isolate, &req, v8::kExternalPointerTypeTagDefault)};
+  v8::Local<v8::Value> res;
+  if (!compile_streaming_val.As<v8::Function>()
+           ->Call(ctx, wasm_ns, 1, argv)
+           .ToLocal(&res) ||
+      !res->IsPromise()) {
+    WriteErrStr(err_buf, err_cap, FormatException(iso->isolate, ctx, tc));
+    return nullptr;
+  }
+
+  v8::Local<v8::Promise> promise = res.As<v8::Promise>();
+  while (promise->State() == v8::Promise::kPending) {
+    if (iso->isolate->IsExecutionTerminating()) {
+      WriteErr(err_buf, err_cap, "execution terminated during compileStreaming",
+               44);
+      return nullptr;
+    }
+    while (v8::platform::PumpMessageLoop(
+        g_platform, iso->isolate,
+        v8::platform::MessageLoopBehavior::kDoNotWait)) {
+    }
+    iso->isolate->PerformMicrotaskCheckpoint();
+    if (promise->State() == v8::Promise::kPending) {
+      std::this_thread::yield();
+    }
+  }
+
+  if (promise->State() == v8::Promise::kRejected) {
+    v8::Local<v8::Value> reason = promise->Result();
+    std::string msg = "WebAssembly.compileStreaming rejected";
+    v8::Local<v8::String> s;
+    if (!reason.IsEmpty() && reason->ToString(ctx).ToLocal(&s)) {
+      v8::String::Utf8Value u(iso->isolate, s);
+      if (*u) msg.assign(*u, u.length());
+    }
+    WriteErrStr(err_buf, err_cap, msg);
+    return nullptr;
+  }
+
+  v8::Local<v8::Value> mod_val = promise->Result();
+  if (mod_val.IsEmpty() || !mod_val->IsWasmModuleObject()) {
+    WriteErr(err_buf, err_cap,
+             "WebAssembly.compileStreaming did not return WasmModuleObject",
+             60);
+    return nullptr;
+  }
+  if (out_used_cache) {
+    *out_used_cache = state->used_cache.load(std::memory_order_acquire);
+  }
+  auto out = std::make_unique<V8wModule>();
+  out->mod.Reset(iso->isolate, mod_val.As<v8::WasmModuleObject>());
+  return out.release();
+}
+
+bool v8w_module_serialize(V8wIsolate* iso,
+                          const V8wModule* mod,
+                          uint8_t** out_buf,
+                          size_t* out_len) {
+  if (!iso || !iso->isolate || !mod || mod->mod.IsEmpty() || !out_buf ||
+      !out_len) {
+    return false;
+  }
+  *out_buf = nullptr;
+  *out_len = 0;
+  v8::Isolate::Scope iso_scope(iso->isolate);
+  v8::HandleScope hs(iso->isolate);
+  v8::Local<v8::WasmModuleObject> m = mod->mod.Get(iso->isolate);
+  v8::CompiledWasmModule compiled = m->GetCompiledModule();
+  v8::OwnedBuffer serialized = compiled.Serialize();
+  if (serialized.size == 0 || !serialized.buffer) {
+    return true;
+  }
+  uint8_t* copy = static_cast<uint8_t*>(std::malloc(serialized.size));
+  if (!copy) return false;
+  std::memcpy(copy, serialized.buffer.get(), serialized.size);
+  *out_buf = copy;
+  *out_len = serialized.size;
+  return true;
+}
+
+void v8w_free_buffer(uint8_t* buf) {
+  std::free(buf);
 }
 
 void v8w_module_drop(V8wModule* mod) {
