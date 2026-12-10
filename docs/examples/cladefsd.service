@@ -2,10 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# A host's extent daemon under systemd: a reference unit (docs/operating-a-host.md, "Running under
+# A host's extent daemon under systemd: a reference unit (docs/operating.md, "Running under
 # systemd", board 8609). The paths, the memory and the bucket are this example's: adapt them to the
 # host. Install it as /etc/systemd/system/cladefsd.service; the daemon's user is `cladefsd`, in the
-# group `kvm`, which the udev rule of "Access to userfaultfd" gives /dev/userfaultfd.
+# group `kvm`, which the udev rule of "Access to /dev/userfaultfd" gives /dev/userfaultfd.
 
 [Unit]
 Description=cladefs extent daemon (cladefsd)
@@ -17,7 +17,7 @@ Type=exec
 User=cladefsd
 Group=cladefsd
 SupplementaryGroups=kvm
-# Jails run as other users than the daemon's (docs/integrator-guide.md): a grant gives a tenant's
+# Jails run as other users than the daemon's (docs/operating.md): a grant gives a tenant's
 # socket to its jails' user, then its mode, then links it in place (cladefsd::bind_given: CAP_CHOWN,
 # and CAP_FOWNER for a file no longer its own); a VM process is served only if the daemon may kill
 # it (Peer::connected's signal 0: CAP_KILL for another user's); and unified memory governance writes
@@ -30,7 +30,7 @@ CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
 # finds the VM socket, the control socket and the tenants' there.
 RuntimeDirectory=cladefsd
 RuntimeDirectoryMode=0750
-# Its cell directories, part cache and replica directory, which outlive it.
+# Its cell directories, part cache, and ephemeral journal, which outlive it.
 StateDirectory=cladefsd
 StateDirectoryMode=0700
 
@@ -50,7 +50,7 @@ Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
 # sibling VM cgroups grow anonymous RAM. Note: Linux cgroup v2 caps effective memory.low by every
 # ancestor cgroup's memory.low, so MemoryLow= only takes effect if system.slice (or a dedicated
 # top-level Slice=cladefs.slice) also sets MemoryLow= at least as high. The cgroup is charged for
-# every VM's cached file pages (docs/operating-a-host.md, "The daemon's memory").
+# every VM's cached file pages (docs/operating.md, "The daemon's memory").
 # Provision host prerequisites (MGLRU, min_ttl_ms, and zram swap if below floor) as root (`+`)
 # before dropping to User=cladefsd; governed cladefsd fails hard at startup if any prerequisite is
 # missing. Hosts that delegate VM cgroups to User=cladefsd may drop CAP_DAC_OVERRIDE and set
@@ -74,7 +74,7 @@ LimitNOFILE=1048576
 
 # SIGTERM drains it: no new VM processes or control calls, every connection closed (its VM exits
 # 158), every cell closed and uploaded, within [daemon].drain_secs seconds, then exit 0, or 1 past them
-# saying what was left (docs/upgrading-a-host.md). systemd's stop waits longer than the drain, so
+# saying what was left (docs/operating.md, "Upgrading and rolling back a host"). systemd's stop waits longer than the drain, so
 # that it never SIGKILLs one under way.
 KillSignal=SIGTERM
 TimeoutStopSec=90
@@ -84,7 +84,7 @@ Restart=always
 RestartSec=2
 
 # Sandboxing systemd gives for nothing; no system call filter, whose call missed would kill the
-# daemon and every VM with it (hotbed question 510). FUSE mounts ([mount].path) by a user other than root need
+# daemon and every VM with it (hotbed question 510). FUSE disk files ([fuse].mountpoint) by a user other than root need
 # fusermount3's setuid, which NoNewPrivileges takes away: drop it on such a host.
 NoNewPrivileges=yes
 ProtectSystem=strict

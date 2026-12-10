@@ -172,7 +172,7 @@ opt-level = 2
 opt-level = 2
 
 # cladefs: what a release cladefsd is built with, each choice made, not Cargo's default (board
-# 8597). docs/operating-a-host.md says how a host's daemon is built.
+# 8597). docs/operating.md says how a host's daemon is built.
 [profile.release]
 # Line tables, not full debug info: enough for /z/pprof's stacks, which walk frame
 # pointers (.cargo/config.toml) and resolve them in the process (pprof, the backtrace crate), to

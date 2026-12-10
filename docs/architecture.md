@@ -4,7 +4,7 @@ How cladefs's parts work together: what the guest asks of its extent store devic
 window is kept, and what the extent daemon owns and whom it trusts. `README.md` is the overview;
 `CONTEXT.md` defines the words used here; the designs are the design docs (`docs/design`:
 doc-2 the split between guest and host, doc-4 the device, doc-13 copy-on-write DAX, doc-7 and
-doc-14 the bucket and local disk). Running a daemon is `operating-a-host.md`.
+doc-14 the bucket and local disk). Running and integrating a daemon is [`operating.md`](operating.md).
 
 ## How it fits together
 
@@ -88,7 +88,7 @@ virtualization makes slow. Mapping an extent maps the pages it has in memory, an
 tells the VMM of the pages it maps (`Prefault`), which the VMM has KVM map
 ahead of the guest (`KVM_PRE_FAULT_MEMORY`).
 
-Handling KVM's faults needs `/dev/userfaultfd` access (`operating-a-host.md`, Access to userfaultfd). The host's
+Handling KVM's faults needs `/dev/userfaultfd` access (`operating.md`, Access to `/dev/userfaultfd`). The host's
 kernel must be Linux 6.5 or later: `SO_PEERPIDFD` (6.5, below), `/dev/userfaultfd` (6.1), userfaultfd's
 write protection of shared memory (`UFFD_FEATURE_WP_HUGETLBFS_SHMEM`, 5.19) and
 `MADV_POPULATE_WRITE` (5.14). In a jail, whose VMM has no privileges left,

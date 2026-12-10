@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""The reference files of docs/operating-a-host.md (board 8609) against the daemon they are for:
+"""The reference files of docs/operating.md (board 8609) against the daemon they are for:
 each metric the alerting rules name is one cladefsd serves, as a rule on a metric renamed or gone
 never fires and says nothing (promtool, scripts/check-alerts.sh, checks only that the rules load
 and fire on series their tests make up); and the unit's stop waits past the drain it configures,
@@ -81,7 +81,7 @@ class Examples(unittest.TestCase):
             return (files - files // 4) // per_cell
 
         said = {
-            "docs/operating-a-host.md": [per_cell, floor, connections(limit), connections(floor)],
+            "docs/operating.md": [per_cell, floor, connections(limit), connections(floor)],
             "docs/architecture.md": [per_cell, floor],
             "docs/examples/cladefsd.service": [per_cell, floor, connections(limit)],
         }

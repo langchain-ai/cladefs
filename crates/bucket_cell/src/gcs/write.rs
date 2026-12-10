@@ -262,7 +262,7 @@ pub(crate) const STAGING: &str = ".cladefs-staging";
 /// ([`STAGING`]), finished, then moved to `path` on `mode`'s condition (`MoveObject`, "an atomic
 /// transaction"): `path` holds the whole object or none of it. A staging object a failed move
 /// leaves is deleted; one a host's death leaves, a bucket's lifecycle rule deletes
-/// (operating-a-host.md).
+/// (docs/operating.md).
 pub(super) async fn put(
     gcs: &Gcs,
     path: &Path,
@@ -592,7 +592,7 @@ fn staging_nonce() -> u64 {
 }
 
 /// Deletes the staging object at `staged`, if it is still there; a failure to, the bucket's
-/// lifecycle rule's to mend (operating-a-host.md).
+/// lifecycle rule's to mend (docs/operating.md).
 async fn abandon(gcs: &Gcs, staged: &Path) {
     if let Err(error) = gcs.delete_one(staged.clone()).await {
         log::debug!("cladefs: deleting the staged {staged}: {error}");

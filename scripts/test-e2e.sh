@@ -48,7 +48,7 @@
 # cell of the run is encrypted, under a local KMS of the run's (CLADEFS_KMS), and checked so,
 # holding no key, case by case and at the end (TASK-411.15, below). LIBCLANG_PATH names libclang's
 # directory where llvm-config cannot, and DAX needs access to /dev/userfaultfd
-# (docs/operating-a-host.md).
+# (docs/operating.md).
 #
 # cladefs: on an arm64 Mac (board 14336), the guests boot on libmachine's Firecracker-compatible VMM
 # on Hypervisor.framework (crates/libmachine-firecracker, which this builds, unless

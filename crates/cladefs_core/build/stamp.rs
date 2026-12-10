@@ -77,7 +77,7 @@ pub fn require_frame_pointers() -> Result<(), Box<dyn std::error::Error>> {
     }
     Err("a release build without frame pointers, which perf and /z/pprof unwind by: a RUSTFLAGS \
          in the environment replaces .cargo/config.toml's -Cforce-frame-pointers=yes. Add it to \
-         RUSTFLAGS, or unset RUSTFLAGS (docs/operating-a-host.md, Building a release daemon)"
+         RUSTFLAGS, or unset RUSTFLAGS (docs/operating.md, Building and installing release binaries)"
         .into())
 }
 

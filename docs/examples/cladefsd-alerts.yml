@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 # Prometheus alerting rules for hosts' extent daemons, scraped as the job `cladefsd` at
-# CLADEFSD_METRICS's /metrics (docs/operating-a-host.md, "Alerts", board 8609). Severities:
+# `[telemetry].metrics`'s /metrics (docs/operating.md, "Prometheus alerts", board 8609). Severities:
 # `critical`, guests are failing or about to; `warning`, an operator should look within the day.
 # scripts/check-alerts.sh checks them with promtool, against cladefsd-alerts.test.yml, and
 # scripts/tests/test_ops_examples.py that each metric they name is one the daemon serves.
@@ -138,7 +138,7 @@ groups:
           severity: warning
         annotations:
           summary: "cladefsd on {{ $labels.instance }} runs build {{ $labels.commit }}"
-      # Hosts of two builds for a day: an upgrade left part way (docs/upgrading-a-host.md).
+      # Hosts of two builds for a day: an upgrade left part way (docs/operating.md).
       - alert: CladefsdBuildsDiffer
         expr: count(count by (commit) (cladefsd_build_info{job="cladefsd"})) > 1
         for: 24h

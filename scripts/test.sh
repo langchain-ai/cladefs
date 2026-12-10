@@ -20,7 +20,7 @@
 # runs its checks and tests (workers/cladefs-gc).
 #
 # The workspace part's ext4 disk imports need e2fsprogs 1.47.1 or later on PATH, with libarchive,
-# whose mke2fs reads the tar they stream it (`mke2fs -d -`; docs/operating-a-host.md, board 16112):
+# whose mke2fs reads the tar they stream it (`mke2fs -d -`; docs/operating.md, board 16112):
 # on an older one they fail, refused with ENOTSUP. CI's runner builds one
 # (.github/actions/e2fsprogs).
 #

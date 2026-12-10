@@ -27,7 +27,7 @@ drain_secs = 60
 url = "s3://my-cladefs-bucket/prod"
 upload_memory = "512MiB"
 # upload_interval_secs = 1
-# zstd_level = 3
+# zstd_level = 1
 # Optional bucket Tokio worker thread count (1..=64; default scales with CPU count).
 # threads = 8
 
@@ -94,6 +94,8 @@ placement = "read_write"
 
 [peers]
 address = "10.0.0.1:9185"
+# Optional intra-site locality label (direct TCP peering stays within the same site).
+# site = "us-east-1a"
 peers = ["10.0.0.2:9185", "10.0.0.3:9185"]
 tls_dir = "/etc/cladefs/peer-tls"
 # Instead of tls_dir, on a network every host of which is trusted: peer calls in the clear,
@@ -106,7 +108,7 @@ metrics = "127.0.0.1:9184"
 zpages = "127.0.0.1:9184"
 log_level = "info"
 log_format = "json"
-# traces = "otlp"
+# otlp = true
 # stats_file = "/var/log/cladefsd/stats.txt"
 # read_traces_dir = "/var/log/cladefsd/read-traces"
 

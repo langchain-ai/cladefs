@@ -4,7 +4,7 @@
 
 //! cladefs: the daemon's drain, what SIGTERM has it do before it exits (TASK-141.4): its cells
 //! closed, so durable, and their commits uploaded, as a host upgrading its daemon needs before it
-//! starts the new one (backlog doc-11, `docs/upgrading-a-host.md`). Before, SIGTERM had the health
+//! starts the new one (backlog doc-11, `docs/operating.md`). Before, SIGTERM had the health
 //! service say NOT_SERVING and the daemon exit, its cells as a crash leaves them: their last
 //! ordered commits not durable, and none of what was durable since the last upload uploaded.
 //!

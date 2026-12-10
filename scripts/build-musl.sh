@@ -52,7 +52,7 @@ done
 musl_setup "$target"
 
 # Build only the release packages (never --workspace, which unifies dev-dependencies' testing and
-# tests-kms features that release builds refuse: docs/operating-a-host.md).
+# tests-kms features that release builds refuse: docs/operating.md).
 env "${MUSL_ENV[@]}" cargo build --release --locked \
     --manifest-path "$root/Cargo.toml" \
     --target "$MUSL_TARGET" \

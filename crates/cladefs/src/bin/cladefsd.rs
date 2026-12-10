@@ -59,7 +59,7 @@
 //! closes every VM process's connection, whose VM goes as at the daemon's exit, and closes their
 //! cells, durable, and the rest it has open, and waits for their uploads: within `CLADEFSD_DRAIN`
 //! seconds (60 by default), exiting 0; past them, it logs what is left and exits 1. A host is
-//! upgraded so, its VMs moved off or stopped first (`docs/upgrading-a-host.md`).
+//! upgraded so, its VMs moved off or stopped first (`docs/operating.md`).
 //!
 //! With `CLADEFSD_METRICS` naming an address (`HOST:PORT`), the daemon serves its metrics
 //! there, over HTTP, at `/metrics`, in Prometheus' text format (`cladefs::cladefsd::metrics`,
@@ -87,7 +87,7 @@
 //! than `CLADEFSD_DISK_BYTES` on all of them together, if set. The cells come first, the part cache
 //! taking what they leave and giving it back at once; near the allowance, the cells' uploaders are
 //! urged and each tenant held to its share by weight; past it, guests' writes are refused with
-//! ENOSPC, while every cell goes on committing (`docs/operating-a-host.md`).
+//! ENOSPC, while every cell goes on committing (`docs/operating.md`).
 //!
 //! With `CLADEFSD_PEER_ADDRESS` naming this host's `HOST:PORT` among the hosts sharing its
 //! bucket, and `CLADEFSD_PART_CACHE` a cache, the daemon serves them parts of the bucket's objects

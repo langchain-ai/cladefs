@@ -139,7 +139,7 @@ impl MemoryCell {
 
     /// The memory cell at `cell_dir`, forked from the version `from` of a memory cell if it doesn't
     /// exist: a VM's memory restored from a snapshot, on any host, as its disks are
-    /// (docs/integrator-guide.md). `EINVAL` for a memory of another size.
+    /// (docs/operating.md). `EINVAL` for a memory of another size.
     pub fn open_forked(
         socket: &Path,
         cell_dir: &Path,
