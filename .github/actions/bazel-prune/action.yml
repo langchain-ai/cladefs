@@ -1,0 +1,38 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Post-job hook registered immediately after `actions/cache` inside `.github/actions/bazel` so its
+# `post` script runs in LIFO order AFTER Bazel finishes and BEFORE `actions/cache` tars and uploads
+# the disk and repository caches. Keeps every saved cache strictly within GitHub's 10 GiB quota.
+name: bazel-prune
+description: Prune Bazel disk and repository caches before actions/cache saves them
+inputs:
+  disk_cache:
+    description: Path to the Bazel --disk_cache directory (defaults to ~/.cache/cladefs-bazel/disk)
+    required: false
+  repo_cache:
+    description: Path to the Bazel --repository_cache directory (defaults to ~/.cache/cladefs-bazel/repo)
+    required: false
+  disk_max_bytes:
+    description: Maximum uncompressed bytes before pruning disk cache
+    required: false
+    default: '939524096'
+  disk_target_bytes:
+    description: Target uncompressed bytes after pruning disk cache
+    required: false
+    default: '805306368'
+  repo_max_bytes:
+    description: Maximum bytes before pruning repository cache
+    required: false
+    default: '671088640'
+  repo_target_bytes:
+    description: Target bytes after pruning repository cache
+    required: false
+    default: '536870912'
+
+runs:
+  using: node24
+  main: main.js
+  post: post.js
+  post-if: success()

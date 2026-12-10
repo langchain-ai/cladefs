@@ -8,6 +8,16 @@ common --noenable_workspace
 common --incompatible_strict_action_env
 common --enable_platform_specific_config
 
+# Resilient external repository downloads: try Cloudflare's public BCR mirror before falling back
+# to upstream GitHub (every archive remains SHA-256 verified against BCR), and extend HTTP
+# connector retry/timeout windows to survive transient 502/503/504/429 gateway blips (PR #26 504
+# flake on bazel-lib-v3.1.0.tar.gz).
+common --module_mirrors=https://bcr.cloudflaremirrors.com
+common --http_connector_attempts=10
+common --http_connector_retry_max_timeout=15s
+common --experimental_repository_downloader_retries=8
+common --http_timeout_scaling=2.0
+
 # Stamp git commit into STABLE_CLADEFS_BUILD_COMMIT when --stamp is enabled.
 build --workspace_status_command=scripts/bazel-status.sh
 

@@ -12,8 +12,10 @@ version=v1.30.0
 if [ ! -x "$HOTBED_BIN/bazelisk" ] || ! "$HOTBED_BIN/bazelisk" version >/dev/null 2>&1; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/${version}/bazelisk-linux-${arch}" -o "$tmp/bazelisk"
-  curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/${version}/bazelisk-linux-${arch}.sha256" -o "$tmp/bazelisk.sha256"
+  curl -fsSL --retry 7 --retry-all-errors --retry-max-time 180 --connect-timeout 15 --max-time 120 \
+    "https://github.com/bazelbuild/bazelisk/releases/download/${version}/bazelisk-linux-${arch}" -o "$tmp/bazelisk"
+  curl -fsSL --retry 7 --retry-all-errors --retry-max-time 180 --connect-timeout 15 --max-time 120 \
+    "https://github.com/bazelbuild/bazelisk/releases/download/${version}/bazelisk-linux-${arch}.sha256" -o "$tmp/bazelisk.sha256"
   expected="$(awk '{print $1}' "$tmp/bazelisk.sha256")"
   echo "${expected}  $tmp/bazelisk" | sha256sum -c -
   install -m 0755 "$tmp/bazelisk" "$HOTBED_BIN/bazelisk"

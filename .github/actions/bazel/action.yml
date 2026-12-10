@@ -4,65 +4,105 @@
 
 # Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and configures persistent Bazel
 # repository + disk caches via ~/.bazelrc for CI jobs.
+#
+# Cache layout (v2):
+# - Repository + Bazelisk cache (`bazel-repo-v2-*`) is shared per (OS, arch, repo-group) and
+#   excludes `.bazelrc` from its key so flag tweaks stay warm. Separate groups (`workspace`,
+#   `musl`, `firecracker`, `go`, `guest`) isolate distinct dependency universes while falling back
+#   to `workspace` on cold start. On Linux, only `clippy-extra` saves the shared `workspace` repo
+#   cache (it builds shuttle, loom, libmachine*, machined, and `--config=madsim-clippy //:madsim_tests`,
+#   covering the complete workspace + madsim + shuttle + bazel_lib superset on every Rust/Bazel PR
+#   and main push); other Linux `workspace` jobs restore read-only so faster subsets (`clippy-core`,
+#   `unit-*`) cannot lock out madsim/shuttle crates. `--repo_contents_cache=` disables Bazel 9's
+#   multi-GiB unpacked `contents/` directory so only compact compressed archives are cached.
+# - Disk cache (`bazel-disk-v2-*`) is scoped strictly to `inputs.cache-key` (no cross-job fallback
+#   that would restore 3 GiB of musl outputs into a glibc madsim job and snowball cache size).
+# - `.github/actions/bazel-prune` is registered immediately after the `actions/cache` steps so its
+#   `post` hook prunes `disk` (896 -> 768 MiB uncompressed, ~250-380 MiB compressed) and `repo`
+#   (640 -> 512 MiB) in LIFO order AFTER Bazel finishes and BEFORE `actions/cache` saves. Compared
+#   to `bazel-v1`'s 3-4.6 GiB per-job entries, this cuts per-job footprint ~8-10x so the active
+#   working set and shared repo caches stay hot under GitHub's 10 GiB repository LRU cap.
 name: bazel
 description: Install pinned Bazelisk and restore Bazel repository/disk caches
 inputs:
   cache-key:
-    description: Key prefix for the Bazel disk/repository cache
+    description: Key prefix for the Bazel disk cache
     required: false
     default: bazel
 
 runs:
   using: composite
   steps:
-    - name: Install pinned Bazelisk v1.30.0
+    - name: Classify Bazel repository cache group
+      id: cache-meta
       shell: bash
+      env:
+        CACHE_KEY: ${{ inputs.cache-key }}
+        RUNNER_OS: ${{ runner.os }}
       run: |
         set -euo pipefail
-        os=$(uname -s | tr '[:upper:]' '[:lower:]')
-        case "$(uname -m)" in
-          x86_64|amd64) arch=amd64 ;;
-          aarch64|arm64) arch=arm64 ;;
-          *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+        save_repo=true
+        case "$CACHE_KEY" in
+          go) repo_group=go ;;
+          guest) repo_group=guest ;;
+          firecracker) repo_group=firecracker ;;
+          musl-release-*|release-*) repo_group=musl ;;
+          *)
+            repo_group=workspace
+            # On Linux, clippy-extra fetches the full workspace+madsim+shuttle+loom superset;
+            # keep other workspace-group jobs read-only so they never save a partial exact key.
+            if [[ $RUNNER_OS == Linux && $CACHE_KEY != clippy-extra ]]; then
+              save_repo=false
+            fi
+            ;;
         esac
-        case "${os}-${arch}" in
-          linux-amd64)  expected=a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8 ;;
-          linux-arm64)  expected=b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f ;;
-          darwin-arm64) expected=555d2ff912ccd336d0060bdb5251ef2f62629c6f8fbadb59005a45d5625793ec ;;
-          darwin-amd64) expected=a0e6468b0c6b812f782d8cbfb05824121f6980c0bd70aaa1774fb8272bb7b2ad ;;
-          *) echo "unsupported platform: ${os}-${arch}" >&2; exit 1 ;;
-        esac
-        bin_dir="$HOME/.local/bin"
-        mkdir -p "$bin_dir"
-        if [[ ! -x "$bin_dir/bazel" ]]; then
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          url="https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-${os}-${arch}"
-          curl -fsSL "$url" -o "$tmp/bazelisk"
-          if command -v sha256sum >/dev/null 2>&1; then
-            echo "${expected}  $tmp/bazelisk" | sha256sum -c -
-          else
-            echo "${expected}  $tmp/bazelisk" | shasum -a 256 -c -
-          fi
-          install -m 0755 "$tmp/bazelisk" "$bin_dir/bazel"
-        fi
-        echo "$bin_dir" >> "$GITHUB_PATH"
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        echo "repo-group=$repo_group" >> "$GITHUB_OUTPUT"
+        echo "save-repo=$save_repo" >> "$GITHUB_OUTPUT"
+    - name: Restore and save Bazel repository and Bazelisk cache
+      if: steps.cache-meta.outputs.save-repo == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cache/cladefs-bazel/repo
-          ~/.cache/cladefs-bazel/disk
           ~/.cache/bazelisk
-        key: bazel-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}
+        key: bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
         restore-keys: |
-          bazel-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
-          bazel-v1-${{ runner.os }}-${{ runner.arch }}-
+          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
+          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-workspace-
+          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore Bazel repository and Bazelisk cache (read-only)
+      if: steps.cache-meta.outputs.save-repo != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/cladefs-bazel/repo
+          ~/.cache/bazelisk
+        key: bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
+        restore-keys: |
+          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
+          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-workspace-
+          bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-
+    - name: Restore and save Bazel disk cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/cladefs-bazel/disk
+        key: bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}
+        restore-keys: |
+          bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
+    - name: Register post-job Bazel cache pruner
+      uses: ./.github/actions/bazel-prune
+    - name: Install pinned Bazelisk v1.30.0
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/install-bazelisk.sh"'
     - name: Configure Bazel repository and disk cache
       shell: bash
       run: |
         set -euo pipefail
         mkdir -p "$HOME/.cache/cladefs-bazel/repo" "$HOME/.cache/cladefs-bazel/disk"
+        python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" "$HOME/.cache/cladefs-bazel/disk"
+        python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" --repo-cache "$HOME/.cache/cladefs-bazel/repo"
         cat >> "$HOME/.bazelrc" <<EOF
         common --repository_cache=$HOME/.cache/cladefs-bazel/repo
+        common --repo_contents_cache=
         build --disk_cache=$HOME/.cache/cladefs-bazel/disk
         EOF
