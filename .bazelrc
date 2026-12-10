@@ -15,6 +15,22 @@ build --workspace_status_command=scripts/bazel-status.sh
 build --@rules_rust//rust/settings:extra_rustc_flags=-Cforce-frame-pointers=yes
 build --copt=-fno-omit-frame-pointer
 
+# Linker policy (Linux: lld everywhere; macOS: Apple ld):
+# - Every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, rewind, rewind-sancov)
+#   links with the hermetic lld bundled inside @rules_rust (//tools/bazel:rust_lld via
+#   LINUX_LLD_LINK_DEPS in tools/bazel/rust.bzl).
+# - Linux exec-platform links (proc-macros, Cargo build scripts, host tools) link with system lld
+#   (installed by scripts/host-packages.txt and CI).
+# - Why lld everywhere on Linux instead of GNU ld.bfd or mold:
+#   * GNU ld.bfd is single-threaded and takes >60s and 2-3 GiB private RSS on large Rust links
+#     (board 16820), OOM-killing constrained hosts.
+#   * mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
+#     (tools/rewind/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
+#   * lld is fast, uniform across glibc/musl/rewind, supports rewind-cov.ld and SHF_COMPRESSED
+#     zlib debug sections, and ships hermetically with rustc.
+# - macOS builds stay on Apple ld (and macOS -> Linux musl cross-builds use rustc's bundled lld).
+build:linux --host_linkopt=-fuse-ld=lld
+
 # Overlap Rust metadata emission (.rmeta) with LLVM codegen so downstream crates start
 # typechecking immediately instead of serializing on full codegen of every upstream crate
 # (board 16820).
@@ -51,14 +67,18 @@ build:sim --//tools/bazel:failpoints=true
 build:sim --@rules_rust//rust/settings:extra_rustc_flags=-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
 # Deterministic full-stack simulation under madsim (doc-24, TASK-685.12).
+# Uses host glibc + hermetic lld on Linux (native dlsym(RTLD_NEXT) interposition for madsim)
+# and native toolchain on macOS; optimized with line-tables debuginfo, failpoints, debug assertions,
+# and overflow checks enabled. Intentionally omits --stamp so CLADEFS_BUILD_COMMIT stays constant
+# across commits and CI/hotbed disk caches reuse cladefs_core and the simulated stack.
+build:madsim -c opt
+build:madsim --strip=never
+build:madsim --//tools/bazel:failpoints=true
 build:madsim --//tools/bazel:madsim=true
-build:madsim --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cforce-frame-pointers=yes
+build:madsim --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
-# Optimized madsim simulation (combines sim + madsim into a single extra_rustc_flags list).
-build:sim-madsim -c opt
-build:sim-madsim --//tools/bazel:failpoints=true
-build:sim-madsim --//tools/bazel:madsim=true
-build:sim-madsim --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+# Alias kept for compatibility with existing scripts/docs.
+build:sim-madsim --config=madsim
 
 # Guest Linux kernel build (uses host rustup nightly-2026-10-12 + rust-src + kbuild toolchain).
 build:guest-kernel --action_env=CARGO_HOME

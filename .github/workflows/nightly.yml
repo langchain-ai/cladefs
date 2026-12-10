@@ -172,20 +172,14 @@ jobs:
         shard: [0, 1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
+      - name: Install lld for Bazel madsim links
         uses: ./.github/actions/apt-install
         with:
-          packages: clang elfutils sqlite3 fuse3 libseccomp-dev
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+          packages: lld
+      - name: Bazel, for madsim (glibc + lld)
+        uses: ./.github/actions/bazel
         with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: . -> target/madsim
-          shared-key: linux-madsim
-          cache-on-failure: true
+          cache-key: madsim
       - name: Soak 1,000 seeds, this shard's of the night's 2,000
         run: |
           base=$(( ${{ needs.madsim-soak-base.outputs.base }} + ${{ matrix.shard }} * 1000 ))
@@ -208,14 +202,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+      - name: Bazel, for madsim
+        if: matrix.parts == 'madsim'
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: madsim
       - name: Rust, as rust-toolchain.toml pins it
+        if: matrix.parts != 'madsim'
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        if: matrix.parts != 'madsim'
         with:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.parts != 'madsim'
         with:
-          workspaces: ${{ matrix.parts == 'madsim' && '. -> target/madsim' || '.' }}
+          workspaces: .
           shared-key: macos-${{ matrix.parts }}
           cache-on-failure: true
       - name: The open files a process may keep, as a host's

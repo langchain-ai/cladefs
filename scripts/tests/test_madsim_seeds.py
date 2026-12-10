@@ -2,23 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests of scripts/madsim-seeds.py (board 2912): every seed runs; failures madsim-known lists pass
-the run, said as known, and any other fails it; against fake_nextest.py's runs."""
+"""Tests of scripts/madsim-seeds.py (board 2912): builds madsim_test binaries via Bazel (glibc +
+lld on Linux, native on macOS), runs every seed with per-test process-group isolation, passes known
+failures from madsim-known, and fails on any other failure."""
 
 import io
 import json
 import os
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from fake_nextest import report
 from script import load
 
 seeds = load("madsim-seeds")
-FAKE_NEXTEST = Path(__file__).resolve().with_name("fake_nextest.py")
 
 KNOWN = r"""
 # BOARD TEST PANIC
@@ -26,6 +26,21 @@ KNOWN = r"""
 5721 ephemeral_cells_survive_disk_faults   the cell noted on hosts \[\d+(, \d+)+\], held on \d+
 5469 ephemeral_cells_survive_crashes_and_migrations  called `Result::unwrap\(\)` on an `Err` value: Errno\(EBUSY\)
 """
+
+FAKE_BIN_TESTS = {
+    "node_local::madsim": ["nodes_read_the_environments_they_are_given"],
+    "host_fs::madsim": ["crash_keeps_synced_files"],
+    "bucket_cell::madsim": ["head_takeover_is_deterministic"],
+    "local_cell::madsim": ["blocking_on_the_bucket_runtime_fails_in_the_simulation"],
+    "cladefs::madsim": [
+        "uploaded_commits_survive_attrition",
+        "ephemeral_cells_survive_disk_faults",
+        "ephemeral_cells_survive_crashes_and_migrations",
+        "cold_base::cold_base_hydration",
+        "workloads::zombies::takes_needs_x",
+        "workloads::zombies::takes_needs_y",
+    ],
+}
 
 
 def panic(message, seed=6):
@@ -74,96 +89,221 @@ class ParseTest(unittest.TestCase):
                                         "\x1b[31;1mtwo\nlines\x1b[0m\nnote: run"), "two\nlines")
         self.assertIsNone(seeds.panic_of("test timed out"))
 
+    def test_default_bazel_config_uses_madsim_with_env_override(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLADEFS_MADSIM_BAZEL_CONFIG", None)
+            self.assertEqual(seeds.default_bazel_config(), "madsim")
+        with mock.patch.dict(os.environ, {"CLADEFS_MADSIM_BAZEL_CONFIG": "custom-cfg"}):
+            self.assertEqual(seeds.default_bazel_config(), "custom-cfg")
+
 
 class FailuresTest(unittest.TestCase):
-    def failures(self, *cases):
-        return seeds.failures(report(cases), 6, seeds.known(KNOWN))
+    def classify(self, binary, test, output="", rc=101, timed_out=False):
+        return seeds.classify_failure(
+            6, binary, test, output, rc, timed_out, 300, seeds.known(KNOWN),
+        )
 
     def test_a_listed_panic_of_its_test_is_known(self):
-        [failure] = self.failures(
-            ("cladefs::madsim", "uploaded_commits_survive_attrition", None),
-            ("cladefs::madsim", "ephemeral_cells_survive_disk_faults",
-             panic("the cell noted on hosts [0, 2], held on 2")))
+        failure = self.classify(
+            "cladefs::madsim",
+            "ephemeral_cells_survive_disk_faults",
+            panic("the cell noted on hosts [0, 2], held on 2"),
+        )
         self.assertEqual(failure.known.board, 5721)
         self.assertEqual(str(failure), "seed 6: cladefs::madsim ephemeral_cells_survive_disk_faults:"
                                        " the cell noted on hosts [0, 2], held on 2: known, board 5721")
 
     def test_a_listed_panic_matches_however_many_hosts_it_names(self):
-        [failure] = self.failures(("cladefs::madsim", "ephemeral_cells_survive_disk_faults",
-                                   panic("the cell noted on hosts [0, 1, 2], held on 1")))
+        failure = self.classify(
+            "cladefs::madsim",
+            "ephemeral_cells_survive_disk_faults",
+            panic("the cell noted on hosts [0, 1, 2], held on 1"),
+        )
         self.assertEqual(failure.known.board, 5721)
 
     def test_another_panic_of_a_listed_test_is_new(self):
-        [failure] = self.failures(("cladefs::madsim", "ephemeral_cells_survive_disk_faults",
-                                   panic("blocks told committed, lost or other: [3] of [1, 2, 3]")))
+        failure = self.classify(
+            "cladefs::madsim",
+            "ephemeral_cells_survive_disk_faults",
+            panic("blocks told committed, lost or other: [3] of [1, 2, 3]"),
+        )
         self.assertIsNone(failure.known)
         self.assertEqual(str(failure), "seed 6: cladefs::madsim ephemeral_cells_survive_disk_faults:"
                                        " blocks told committed, lost or other: [3] of [1, 2, 3]:"
                                        " MADSIM_TEST_SEED=6 replays it")
 
     def test_a_listed_panic_of_another_test_is_new(self):
-        [failure] = self.failures(("cladefs::madsim", "ephemeral_cells_survive_crashes_and_migrations",
-                                   panic("the cell noted on hosts [0, 1], held on 1")))
+        failure = self.classify(
+            "cladefs::madsim",
+            "ephemeral_cells_survive_crashes_and_migrations",
+            panic("the cell noted on hosts [0, 1], held on 1"),
+        )
         self.assertIsNone(failure.known)
 
     def test_a_listed_panic_of_another_binary_is_new(self):
-        [failure] = self.failures(("local_cell::madsim", "ephemeral_cells_survive_disk_faults",
-                                   panic("the cell noted on hosts [0, 1], held on 1")))
+        failure = self.classify(
+            "local_cell::madsim",
+            "ephemeral_cells_survive_disk_faults",
+            panic("the cell noted on hosts [0, 1], held on 1"),
+        )
         self.assertIsNone(failure.known)
 
-    def test_a_failure_without_a_panic_is_new_said_as_nextest_says_it(self):
-        [failure] = self.failures(("cladefs::madsim", "ephemeral_cells_survive_disk_faults",
-                                   "test timed out after 300s"))
+    def test_a_failure_without_a_panic_is_new_with_timeout_message(self):
+        failure = self.classify(
+            "cladefs::madsim",
+            "ephemeral_cells_survive_disk_faults",
+            output="",
+            rc=-1,
+            timed_out=True,
+        )
         self.assertIsNone(failure.known)
         self.assertEqual(failure.message, "test timed out after 300s")
 
 
+FAKE_TEST_SCRIPT = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+bin_name = os.environ["FAKE_BIN_NAME"]
+state_dir = Path(os.environ["FAKE_MADSIM"])
+tests = json.loads((state_dir / "tests.json").read_text())[bin_name]
+
+if "--list" in sys.argv:
+    for name in tests:
+        print(f"{name}: test")
+    sys.exit(0)
+
+test_name = sys.argv[-1]
+seed = os.environ.get("MADSIM_TEST_SEED", "searches")
+checked = bool(os.environ.get("MADSIM_TEST_CHECK_DETERMINISM"))
+with (state_dir / "calls").open("a") as log:
+    log.write(json.dumps({
+        "binary": bin_name,
+        "test": test_name,
+        "seed": seed,
+        "checked": checked,
+        "headroom": os.environ.get("CLADEFSD_HEADROOM"),
+        "peer_tls": os.environ.get("CLADEFSD_PEER_TLS"),
+    }) + "\n")
+
+runs = json.loads((state_dir / "runs.json").read_text())
+entries = runs.get(seed, [])
+if isinstance(entries, int):
+    sys.exit(entries)
+for entry_bin, entry_test, text in entries:
+    if entry_bin == bin_name and entry_test == test_name and text is not None:
+        sys.stderr.write(text + "\n")
+        sys.exit(101)
+sys.exit(0)
+"""
+
+
 class RunTest(unittest.TestCase):
-    """main over fake_nextest.py's runs: each seed's outcome as $FAKE_NEXTEST/runs.json says."""
+    """main over fake bazel + fake test executables: each seed's outcome as runs.json says."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.dir = Path(temporary.name)
-        bin_dir = self.dir / "bin"
-        bin_dir.mkdir()
-        cargo = bin_dir / "cargo"
-        cargo.write_text(f"#!/bin/sh\nexec python3 {FAKE_NEXTEST} \"$@\"\n")
-        cargo.chmod(0o755)
+        self.bin_dir = self.dir / "bin"
+        self.bin_dir.mkdir()
+        (self.dir / "tests.json").write_text(json.dumps(FAKE_BIN_TESTS))
+
+        self.fake_binaries = {}
+        for binary_name, label in seeds.TARGETS:
+            crate = binary_name.split("::", 1)[0]
+            exe = self.bin_dir / f"{crate}_madsim_test"
+            exe.write_text(
+                f"#!/bin/sh\n"
+                f"export FAKE_BIN_NAME={binary_name!r}\n"
+                f"export FAKE_MADSIM={str(self.dir)!r}\n"
+                f"exec python3 {str(self.dir / 'fake_test.py')!r} \"$@\"\n"
+            )
+            exe.chmod(stat.S_IRWXU)
+            self.fake_binaries[label] = exe
+        (self.dir / "fake_test.py").write_text(FAKE_TEST_SCRIPT)
+
+        bazel = self.bin_dir / "bazel"
+        mapping = "\n".join(f"{label}\t{exe}" for label, exe in self.fake_binaries.items())
+        bazel.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"state = Path({str(self.dir)!r})\n"
+            "with (state / 'bazel_calls').open('a') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "build_rc = int((state / 'build_rc').read_text()) if (state / 'build_rc').exists() else 0\n"
+            "if sys.argv[1] == 'build':\n"
+            "    sys.exit(build_rc)\n"
+            "if sys.argv[1] == 'cquery':\n"
+            f"    print({mapping!r})\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n"
+        )
+        bazel.chmod(stat.S_IRWXU)
+
+        # Fake readelf that reports a clean static ELF (no INTERP, no NEEDED).
+        readelf = self.bin_dir / "readelf"
+        readelf.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"-l\" ]; then echo '  LOAD 0x0 0x0'; exit 0; fi\n"
+            "echo 'There is no dynamic section in this file.'\n"
+            "exit 0\n"
+        )
+        readelf.chmod(stat.S_IRWXU)
+
         (self.dir / "known").write_text(KNOWN)
         (self.dir / "seeds").write_text("# SEED\n71 board 2934\n")
-        self.junit = self.dir / "junit.xml"
-        env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_NEXTEST": str(self.dir),
-               "FAKE_NEXTEST_JUNIT": str(self.junit), "GITHUB_ACTIONS": "true"}
-        for patch in (mock.patch.dict(os.environ, env),
-                      mock.patch.object(seeds, "JUNIT", self.junit),
-                      mock.patch.object(seeds, "KNOWN", self.dir / "known"),
-                      mock.patch.object(seeds, "REGRESSIONS", self.dir / "seeds")):
+        env = {
+            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "GITHUB_ACTIONS": "true",
+        }
+        for patch in (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(seeds, "KNOWN", self.dir / "known"),
+            mock.patch.object(seeds, "REGRESSIONS", self.dir / "seeds"),
+        ):
             patch.start()
             self.addCleanup(patch.stop)
 
     def run_seeds(self, runs, *args):
         """main, each seed's run as `runs` says ({seed: [(binary, test, text)], or a status}):
-        its status, what it printed, and the seeds nextest ran."""
+        its status, what it printed, the per-test calls, and bazel calls."""
         (self.dir / "runs.json").write_text(json.dumps(runs))
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                status = seeds.main(["--first", "1", "--count", "3", *args])
-            except SystemExit as exit:
-                status = exit.code
-        calls = [json.loads(line) for line in (self.dir / "calls").read_text().splitlines()]
-        return status, out.getvalue() + err.getvalue(), calls
+                status = seeds.main(["--first", "1", "--count", "3", "--jobs", "1", *args])
+            except SystemExit as exc:
+                status = exc.code
+        calls_file = self.dir / "calls"
+        calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
+        bazel_file = self.dir / "bazel_calls"
+        bazel_calls = [json.loads(line) for line in bazel_file.read_text().splitlines()] if bazel_file.exists() else []
+        return status, out.getvalue() + err.getvalue(), calls, bazel_calls
+
+    def phase_sequence(self, calls):
+        """Collapses consecutive per-test calls of the same phase into (seed, checked, test_set)."""
+        phases = []
+        for call in calls:
+            key = (call["seed"], call["checked"])
+            if not phases or phases[-1][0] != key:
+                phases.append((key, set()))
+            phases[-1][1].add(call["test"])
+        return phases
 
     def test_every_seed_runs_and_only_known_failures_pass(self):
         known = ("cladefs::madsim", "ephemeral_cells_survive_disk_faults",
                  panic("round 3: handing over: Errno(ENOENT)", 71))
-        status, said, calls = self.run_seeds({"71": [known], "2": [known]}, "--no-fail-fast")
+        status, said, calls, bazel_calls = self.run_seeds({"71": [known], "2": [known]}, "--no-fail-fast")
         self.assertEqual(status, 0, said)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1", "searches"])
-        self.assertIn("test(/^cold_base::/)", calls[-2]["args"])
-        self.assertIn("--no-fail-fast", calls[0]["args"])
-        self.assertEqual(calls[0]["args"][calls[0]["args"].index("--profile") + 1], "madsim")
+        phases = self.phase_sequence(calls)
+        self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1", "searches"])
+        self.assertEqual(phases[-2][1], {"cold_base::cold_base_hydration"})
+        self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
+        self.assertEqual(bazel_calls[0][0], "build")
+        self.assertEqual(calls[0]["headroom"], "0")
+        self.assertEqual(calls[0]["peer_tls"], "crates/cladefs/tests/peer-tls")
         self.assertIn("madsim: 4 seeds, 0 new failures, 2 known\n"
                       "madsim: known, board 5721: seeds 2, 71\n", said)
         self.assertIn("::warning title=madsim: known, board 5721::seed 71: cladefs::madsim "
@@ -173,9 +313,10 @@ class RunTest(unittest.TestCase):
     def test_a_new_failure_fails_the_run_after_every_seed(self):
         new = ("cladefs::madsim", "uploaded_commits_survive_attrition",
                panic("blocks told uploaded, lost or other: [7] of [7]", 2))
-        status, said, calls = self.run_seeds({"2": [new]})
+        status, said, calls, _ = self.run_seeds({"2": [new]})
         self.assertEqual(status, 1)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1", "searches"])
+        phases = self.phase_sequence(calls)
+        self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1", "searches"])
         self.assertIn("madsim: new: seed 2: cladefs::madsim uploaded_commits_survive_attrition: "
                       "blocks told uploaded, lost or other: [7] of [7]: "
                       "MADSIM_TEST_SEED=2 replays it\n", said)
@@ -186,9 +327,10 @@ class RunTest(unittest.TestCase):
         failure says how to replay it so."""
         diverged = ("cladefs::madsim", "uploaded_commits_survive_attrition",
                     panic("non-determinism detected at 0x2a", 1))
-        status, said, calls = self.run_seeds({"1": [diverged]})
+        status, said, calls, _ = self.run_seeds({"1": [diverged]})
         self.assertEqual(status, 1)
-        self.assertEqual([(call["seed"], call["checked"]) for call in calls],
+        phases = self.phase_sequence(calls)
+        self.assertEqual([key for key, _ in phases],
                          [("71", False), ("1", True), ("2", False), ("3", False),
                           ("1", False), ("searches", False)])
         self.assertIn("madsim: new: seed 1: cladefs::madsim uploaded_commits_survive_attrition: "
@@ -201,41 +343,45 @@ class RunTest(unittest.TestCase):
                                         "no seed of 2000 of .* lost what it was told\n")
         lost = ("cladefs::madsim", "workloads::zombies::takes_needs_x",
                 panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))
-        status, said, calls = self.run_seeds({"searches": [lost]})
+        status, said, calls, _ = self.run_seeds({"searches": [lost]})
         self.assertEqual(status, 0, said)
-        searched = calls[-1]
-        self.assertEqual(searched["seed"], "searches")
-        self.assertIn("test(/_needs_/)", searched["args"])
-        self.assertIn("test(/^cold_base::/)", calls[-2]["args"])
-        self.assertTrue(all("not test(/_needs_/) & not test(/^cold_base::/)" in call["args"]
-                            for call in calls[:-2]))
+        phases = self.phase_sequence(calls)
+        self.assertEqual(phases[-1][0][0], "searches")
+        self.assertEqual(phases[-1][1], {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
+        self.assertEqual(phases[-2][1], {"cold_base::cold_base_hydration"})
+        for _, test_set in phases[:-2]:
+            self.assertFalse(any("_needs_" in t or t.startswith("cold_base::") for t in test_set))
         self.assertIn("madsim: known, board 16476: its rule searches\n", said)
 
     def test_regression_seeds_overlapping_fresh_range_run_once(self):
         """Seeds in madsim-seeds that also fall in first..first+count are not run twice."""
         (self.dir / "seeds").write_text("# SEED\n2 overlap\n71 board 2934\n")
-        status, said, calls = self.run_seeds({})
+        status, said, calls, _ = self.run_seeds({})
         self.assertEqual(status, 0, said)
-        self.assertEqual([call["seed"] for call in calls], ["2", "71", "1", "3", "1", "searches"])
-        self.assertEqual([(call["seed"], call["checked"]) for call in calls[:4]],
+        phases = self.phase_sequence(calls)
+        self.assertEqual([key[0] for key, _ in phases], ["2", "71", "1", "3", "1", "searches"])
+        self.assertEqual([key for key, _ in phases[:4]],
                          [("2", False), ("71", False), ("1", True), ("3", False)])
 
     def test_no_searches_skips_rule_searches(self):
-        status, said, calls = self.run_seeds({}, "--no-searches")
+        status, said, calls, _ = self.run_seeds({}, "--no-searches")
         self.assertEqual(status, 0, said)
-        self.assertEqual([call["seed"] for call in calls], ["71", "1", "2", "3", "1"])
-        self.assertIn("test(/^cold_base::/)", calls[-1]["args"])
+        phases = self.phase_sequence(calls)
+        self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1"])
+        self.assertEqual(phases[-1][1], {"cold_base::cold_base_hydration"})
 
     def test_shard_splits_phases_disjointly_and_completely(self):
-        s1, said1, calls1 = self.run_seeds({}, "--no-searches", "--shard", "1/2")
+        s1, said1, calls1, _ = self.run_seeds({}, "--no-searches", "--shard", "1/2")
         (self.dir / "calls").unlink()
-        s2, said2, calls2 = self.run_seeds({}, "--no-searches", "--shard", "2/2")
+        s2, said2, calls2, _ = self.run_seeds({}, "--no-searches", "--shard", "2/2")
         self.assertEqual((s1, s2), (0, 0), said1 + said2)
-        self.assertEqual([(c["seed"], c["checked"]) for c in calls1],
+        phases1 = self.phase_sequence(calls1)
+        phases2 = self.phase_sequence(calls2)
+        self.assertEqual([key for key, _ in phases1],
                          [("71", False), ("2", False), ("1", False)])
-        self.assertEqual([(c["seed"], c["checked"]) for c in calls2],
+        self.assertEqual([key for key, _ in phases2],
                          [("1", True), ("3", False)])
-        self.assertIn("test(/^cold_base::/)", calls1[-1]["args"])
+        self.assertEqual(phases1[-1][1], {"cold_base::cold_base_hydration"})
         self.assertIn("madsim: 2 seeds, 0 new failures, 0 known", said1)
         self.assertIn("madsim: 2 seeds, 0 new failures, 0 known", said2)
 
@@ -249,7 +395,7 @@ class RunTest(unittest.TestCase):
     def test_a_rule_search_failing_unlisted_fails_the_run(self):
         lost = ("cladefs::madsim", "workloads::zombies::takes_needs_y",
                 panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))
-        status, said, _ = self.run_seeds({"searches": [lost]})
+        status, said, _, _ = self.run_seeds({"searches": [lost]})
         self.assertEqual(status, 1)
         self.assertIn("madsim: new: its rule search: cladefs::madsim "
                       "workloads::zombies::takes_needs_y: no seed of 2000 of Profile { kept: .. } "
@@ -260,16 +406,17 @@ class RunTest(unittest.TestCase):
         lost = ("cladefs::madsim", "workloads::zombies::takes_needs_y",
                 panic("no seed of 2000 of Profile { kept: .. } lost what it was told"))
         with mock.patch.dict(os.environ, {"MADSIM_TEST_SEED": "42"}):
-            status, _, calls = self.run_seeds({"searches": [lost]})
+            status, _, calls, _ = self.run_seeds({"searches": [lost]})
         self.assertEqual(status, 1)
-        self.assertEqual(calls[-1]["seed"], "searches")
+        self.assertEqual(self.phase_sequence(calls)[-1][0][0], "searches")
 
     def test_a_seed_runs_determinism_opt_in_stays_and_no_search_gets_it(self):
         """Review 749: MADSIM_TEST_CHECK_DETERMINISM exported checks every seed, as before."""
         with mock.patch.dict(os.environ, {"MADSIM_TEST_CHECK_DETERMINISM": "1"}):
-            _, _, calls = self.run_seeds({})
-        self.assertTrue(all(call["checked"] for call in calls[:-1]), calls)
-        self.assertFalse(calls[-1]["checked"])
+            _, _, calls, _ = self.run_seeds({})
+        phases = self.phase_sequence(calls)
+        self.assertTrue(all(key[1] for key, _ in phases[:-1]), phases)
+        self.assertFalse(phases[-1][0][1])
 
     def test_what_selects_tests_or_stops_a_run_early_is_refused(self):
         """Reviews 747, 749: a run whose failures are all known passes, so every test each phase
@@ -284,10 +431,69 @@ class RunTest(unittest.TestCase):
             self.assertIn("each phase selects its own tests", str(refused.exception.code), given)
         self.assertFalse((self.dir / "calls").exists())
 
-    def test_a_run_failing_but_for_its_tests_ends_it(self):
-        status, said, calls = self.run_seeds({"1": 101})
-        self.assertEqual(status, "madsim: seed 1: cargo nextest failed (101), not a test")
-        self.assertEqual([call["seed"] for call in calls], ["71", "1"])
+    def test_unrecognized_flag_reports_unrecognized_option(self):
+        (self.dir / "runs.json").write_text("{}")
+        with self.assertRaises(SystemExit) as rejected:
+            seeds.main(["--first", "1", "--count", "1", "--retries=2"])
+        self.assertIn("unrecognized option", str(rejected.exception.code))
+        self.assertFalse((self.dir / "calls").exists())
+
+    def test_rule_searches_use_search_timeout_not_seed_timeout(self):
+        seen_timeouts = []
+        real_run_phase = seeds.run_phase
+
+        def spy_run_phase(tests, seed, listed, **kwargs):
+            seen_timeouts.append((seed, kwargs["timeout_secs"]))
+            return real_run_phase(tests, seed, listed, **kwargs)
+
+        with mock.patch.object(seeds, "run_phase", side_effect=spy_run_phase):
+            status, said, _, _ = self.run_seeds({})
+        self.assertEqual(status, 0, said)
+        self.assertEqual(seen_timeouts[-1], (None, seeds.SEARCH_TIMEOUT_SECS))
+        for seed, timeout_secs in seen_timeouts[:-1]:
+            self.assertIsNotNone(seed)
+            self.assertEqual(timeout_secs, seeds.TEST_TIMEOUT_SECS)
+
+    def test_timeout_kills_test_process_group_including_grandchildren(self):
+        import time
+
+        pid_file = self.dir / "grandchild.pid"
+        sleeper = self.dir / "spawn_and_hang.sh"
+        sleeper.write_text(
+            "#!/usr/bin/env bash\n"
+            "sleep 60 &\n"
+            f"echo $! > {pid_file}\n"
+            "wait\n"
+        )
+        sleeper.chmod(stat.S_IRWXU)
+
+        failed = seeds.run_phase(
+            [("cladefs::madsim", sleeper, "hang_with_child")],
+            seed=1,
+            listed=[],
+            jobs=1,
+            timeout_secs=1,
+        )
+        self.assertEqual(len(failed), 1)
+        self.assertIn("timed out", failed[0].message)
+        grandchild_pid = int(pid_file.read_text().strip())
+        # Give the kernel a brief window to reap the killed process group member.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"grandchild pid {grandchild_pid} survived timeout")
+
+    def test_bazel_build_failure_ends_the_run(self):
+        (self.dir / "build_rc").write_text("1")
+        status, _, calls, _ = self.run_seeds({}, "--config", "madsim")
+        self.assertEqual(status, "madsim: bazel build --config=madsim failed (1)")
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

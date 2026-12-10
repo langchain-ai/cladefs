@@ -11,23 +11,24 @@
 #
 #   scripts/madsim-rule-searches.sh [BUDGET] [JOBS]
 #
-# Under hotbed, as every compile: it builds the madsim target first.
+# Builds //crates/cladefs:madsim_test with Bazel (--config=madsim: glibc + lld on Linux,
+# native on macOS).
 set -euo pipefail
 
 budget=${1:-2000} jobs=${2:-8}
 root=$(cd "$(dirname "$0")/.." && pwd)
-export RUSTFLAGS="--cfg madsim${CLADEFS_MADSIM_LLD:+ -Clink-arg=-fuse-ld=lld}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim"
 cd "$root"
-binary=$(cargo test --locked --profile madsim -p cladefs --test madsim --no-run \
-    --message-format=json 2> /dev/null |
-    python3 -c 'import json, sys
-for line in sys.stdin:
-    message = json.loads(line)
-    if message.get("reason") == "compiler-artifact" and message.get("executable") and \
-            message["target"]["name"] == "madsim":
-        print(message["executable"])')
-[[ -x $binary ]] || { echo "madsim-rule-searches.sh: no madsim test binary built" >&2; exit 1; }
+
+config=${CLADEFS_MADSIM_BAZEL_CONFIG:-madsim}
+
+bazel build "--config=$config" //crates/cladefs:madsim_test
+binary=$(bazel cquery "--config=$config" --output=starlark \
+    --starlark:expr='target.files_to_run.executable.path' //crates/cladefs:madsim_test)
+[[ $binary == /* ]] || binary="$root/$binary"
+[[ -x $binary ]] || { echo "madsim-rule-searches.sh: no madsim test binary built at $binary" >&2; exit 1; }
+
+export CLADEFSD_HEADROOM=${CLADEFSD_HEADROOM:-0}
+export CLADEFSD_PEER_TLS=${CLADEFSD_PEER_TLS:-crates/cladefs/tests/peer-tls}
 
 # A seed of the other tests, three times: what a seed costs.
 for seed in 1 2 3; do

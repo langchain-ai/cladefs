@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,6 +34,7 @@ rust_test(
     name = "unkernel_host_test",
     srcs = glob(["src/**/*.rs"]),
     edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
     deps = [
         "//crates/v8_wasm:v8_wasm",
         "@crates//:anyhow",

@@ -114,7 +114,11 @@ toolchains_musl.config(
     extra_target_compatible_with = ["//tools/platforms:musl"],
 )
 use_repo(toolchains_musl, "musl_toolchains_hub")
-register_toolchains("@musl_toolchains_hub//:all")
+register_toolchains(
+    "@musl_toolchains_hub//:all",
+    "//tools/platforms:linux_x86_64_musl_test_toolchain",
+    "//tools/platforms:linux_aarch64_musl_test_toolchain",
+)
 
 # -----------------------------------------------------------------------------
 # Rust Crate Universe — Main Workspace (@crates)
@@ -170,7 +174,11 @@ cargo_manifests.firecracker(
     name = "firecracker_cargo_manifests",
     firecracker_base = "//vendor:firecracker.base",
 )
-use_repo(cargo_manifests, "cladefs_cargo_manifests", "firecracker_cargo_manifests")
+cargo_manifests.tlx(
+    name = "tlx_cargo_manifests",
+    vendor_build = "//vendor:BUILD.bazel",
+)
+use_repo(cargo_manifests, "cladefs_cargo_manifests", "firecracker_cargo_manifests", "tlx_cargo_manifests")
 
 _SUPPORTED_TRIPLES = [
     "x86_64-unknown-linux-gnu",
@@ -293,7 +301,20 @@ crate.annotation(
     repositories = ["firecracker_crates"],
 )
 
-use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates")
+# tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).
+crate.from_cargo(
+    name = "tlx_crates",
+    cargo_lockfile = "@tlx_cargo_manifests//:Cargo.lock",
+    manifests = ["@tlx_cargo_manifests//:Cargo.toml"],
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ],
+)
+
+use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "tlx_crates")
 
 # -----------------------------------------------------------------------------
 # Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.26.0)

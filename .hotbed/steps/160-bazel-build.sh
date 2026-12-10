@@ -38,4 +38,5 @@ bazel "--host_jvm_args=-Xmx${jvm_xmx}" build --jobs="$jobs" \
   //crates/virtio_extent:virtio_extent \
   //crates/sqlite_cladefs:sqlite_cladefs \
   //go/...
+bazel "--host_jvm_args=-Xmx${jvm_xmx}" build --jobs="$jobs" --config=madsim //:madsim_tests
 bazel "--host_jvm_args=-Xmx${jvm_xmx}" shutdown

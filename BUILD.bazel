@@ -38,6 +38,20 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# All madsim deterministic simulation test binaries (build/test with --config=madsim).
+test_suite(
+    name = "madsim_tests",
+    tags = ["madsim"],
+    tests = [
+        "//crates/node_local:madsim_test",
+        "//crates/host_fs:madsim_test",
+        "//crates/bucket_cell:madsim_test",
+        "//crates/local_cell:madsim_test",
+        "//crates/cladefs:madsim_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # Repository files indexed and verified by //guide (Flight School).
 filegroup(
     name = "guide_repo_inputs",

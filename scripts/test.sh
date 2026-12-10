@@ -209,16 +209,13 @@ if part worker; then
     (cd "$root/workers/cladefs-gc" && pnpm install --frozen-lockfile && pnpm run check &&
         pnpm test --run && pnpm run build)
 fi
-# The build under madsim, the daemon's deterministic simulation (doc-24, TASK-685.12): the crates
-# the simulation runs, built with `--cfg madsim`, its target a directory of its own, as every crate
-# beneath them builds otherwise; and their tests under madsim, each crate's tests/madsim.rs. Their
-# other tests are tokio's and std's, which madsim has no stand-ins for: they run in the workspace
-# part.
+# The build under madsim, the daemon's deterministic simulation (doc-24, TASK-685.12): built via
+# Bazel (--config=madsim: host glibc + lld on Linux, native on macOS) and run across seeds by
+# scripts/madsim-seeds.py.
 if part madsim; then
-    madsim=(env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim")
     # Each test over CLADEFS_MADSIM_SEEDS seeds, 20 unless said, from MADSIM_TEST_SEED's, 1 unless
     # said, after the regression seeds, those that once failed (crates/cladefs/tests/madsim-seeds,
-    # TASK-685.8): each seed a process of its own, as what a simulation's hosts held in memory,
+    # TASK-685.8): each test in a process of its own, as what a simulation's hosts held in memory,
     # leaked as their node-local values are, stays in its process (their physical memory's mappings
     # and descriptors let go as each ends, board 2890). Every seed runs; failures of open bugs
     # (crates/cladefs/tests/madsim-known) are said as known, and any other fails the part
@@ -232,7 +229,7 @@ if part madsim; then
     if [[ -n ${CLADEFS_MADSIM_SHARD:-} ]]; then
         madsim_flags+=(--shard "$CLADEFS_MADSIM_SHARD")
     fi
-    "${madsim[@]}" "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
+    "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
         --count "${CLADEFS_MADSIM_SEEDS:-20}" ${madsim_flags[@]+"${madsim_flags[@]}"} "$@"
 fi
 # The concurrency tests under Shuttle, built with each crate's `shuttle` feature, which only they

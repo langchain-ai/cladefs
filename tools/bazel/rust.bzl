@@ -50,17 +50,26 @@ _REWIND_SANCOV_FLAGS = select({
     "//conditions:default": [],
 })
 
-# Link Linux glibc binaries and tests with system lld (installed by scripts/host-packages.txt)
-# instead of GNU ld.bfd (2-3 GiB private RSS and >60s per large test link; board 16820).
-# Scoped to linux_gnu so toolchains_musl cross-GCC (which lacks ld.lld) and macOS stay unaffected.
-_LINUX_GNU_LINK_FLAGS = select({
-    "//tools/bazel:linux_gnu": ["-Clink-arg=-fuse-ld=lld"],
+# Link every Linux Rust target (glibc, static musl x86_64/aarch64, madsim, rewind, rewind-sancov)
+# with the hermetic lld bundled inside Bazel's rules_rust toolchain (gcc-ld/ld.lld).
+# Why lld everywhere on Linux (instead of GNU ld.bfd or mold):
+#   - GNU ld.bfd is single-threaded and takes >60s and 2-3 GiB private RSS on large Rust links
+#     (board 16820), OOM-killing constrained hosts.
+#   - mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
+#     (tools/rewind/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
+#   - lld is fast, supports both glibc and static musl cross-links (x86_64 and aarch64), supports
+#     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build/release_link.rs),
+#     and ships hermetically inside @rules_rust (works on Linux x86_64/aarch64, REAPI workers,
+#     and macOS -> Linux musl cross-builds without host lld).
+# macOS targets stay on Apple ld.
+LINUX_LLD_LINK_DEPS = select({
+    "//tools/bazel:is_linux": ["//tools/bazel:rust_lld"],
     "//conditions:default": [],
 })
 
 _REWIND_COV_LIB_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS
 
-_REWIND_COV_BIN_FLAGS = _LINUX_GNU_LINK_FLAGS + _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
+_REWIND_COV_BIN_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
     "//tools/bazel:rewind_sancov_enabled": [
         "-Clink-arg=-Wl,-T,$(location //tools/rewind:rewind-cov.ld)",
     ],
@@ -106,18 +115,21 @@ def cladefs_rust_binary(
         rustc_env = None,
         rustc_flags = None,
         compile_data = None,
+        link_deps = None,
         **kwargs):
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
     if rustc_env:
         merged_rustc_env.update(rustc_env)
     merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
     merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
+    merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
     rust_binary(
         name = name,
         edition = edition,
         rustc_env = merged_rustc_env,
         rustc_flags = merged_rustc_flags,
         compile_data = merged_compile_data,
+        link_deps = merged_link_deps,
         **kwargs
     )
 
@@ -127,6 +139,7 @@ def cladefs_rust_shared_library(
         rustc_env = None,
         rustc_flags = None,
         compile_data = None,
+        link_deps = None,
         **kwargs):
     """A C shared library (`cdylib`), linked as cladefs's binaries are."""
     merged_rustc_env = {"CARGO_MANIFEST_DIR": native.package_name()}
@@ -134,12 +147,14 @@ def cladefs_rust_shared_library(
         merged_rustc_env.update(rustc_env)
     merged_rustc_flags = (rustc_flags + _REWIND_COV_BIN_FLAGS) if rustc_flags != None else _REWIND_COV_BIN_FLAGS
     merged_compile_data = (compile_data + _REWIND_COV_BIN_DATA) if compile_data != None else _REWIND_COV_BIN_DATA
+    merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
     rust_shared_library(
         name = name,
         edition = edition,
         rustc_env = merged_rustc_env,
         rustc_flags = merged_rustc_flags,
         compile_data = merged_compile_data,
+        link_deps = merged_link_deps,
         **kwargs
     )
 
@@ -150,6 +165,7 @@ def cladefs_rust_test(
         data = None,
         rustc_env = None,
         rustc_flags = None,
+        link_deps = None,
         isolated = False,
         args = None,
         shard_count = None,
@@ -172,7 +188,7 @@ def cladefs_rust_test(
     }
     if rustc_env:
         merged_rustc_env.update(rustc_env)
-    merged_rustc_flags = (rustc_flags + _LINUX_GNU_LINK_FLAGS) if rustc_flags != None else _LINUX_GNU_LINK_FLAGS
+    merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
 
     if isolated:
         bin_name = name + "_bin"
@@ -185,7 +201,8 @@ def cladefs_rust_test(
             env = merged_env,
             data = merged_data,
             rustc_env = merged_rustc_env,
-            rustc_flags = merged_rustc_flags,
+            rustc_flags = rustc_flags,
+            link_deps = merged_link_deps,
             tags = bin_tags,
             target_compatible_with = target_compatible_with,
             **kwargs
@@ -227,6 +244,7 @@ def cladefs_rust_test(
         env = merged_env,
         data = merged_data,
         rustc_env = merged_rustc_env,
-        rustc_flags = merged_rustc_flags,
+        rustc_flags = rustc_flags,
+        link_deps = merged_link_deps,
         **dict(kwargs, **extra)
     )

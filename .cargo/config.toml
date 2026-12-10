@@ -4,12 +4,17 @@
 [build]
 rustflags = ["-Cforce-frame-pointers=yes"]
 
-# cladefs: rustc 1.100.0 already defaults to its bundled rust-lld on x86_64-unknown-linux-gnu, but
-# aarch64-unknown-linux-gnu still falls back to GNU ld.bfd (2.0-3.0 GiB private RssAnon and >60 s
-# per debug link on 16 KiB pages, OOM-killing 10 GiB slices under concurrent cargo jobs;
-# -Clinker-features=+lld is still unstable). Use system lld (installed by scripts/host-packages.txt)
+# cladefs: Linux uses lld everywhere (never GNU ld.bfd, which is single-threaded and uses
+# 2.0-3.0 GiB private RssAnon / >60 s per large Rust link, and not mold, which rejects the
+# SECTIONS linker script in tools/rewind/rewind-cov.ld); macOS stays on Apple ld via
+# scripts/macos-link.sh below.
+# rustc 1.100.0 already defaults to its bundled rust-lld on x86_64-unknown-linux-gnu and native
+# *-unknown-linux-musl, while aarch64-unknown-linux-gnu still falls back to GNU ld.bfd
+# (-Clinker-features=+lld is still unstable). Use system lld (installed by scripts/host-packages.txt)
 # on Linux arm64 gnu, repeating -Cforce-frame-pointers=yes because [target.<triple>].rustflags
 # overrides [build].rustflags rather than appending to it.
+# (Bazel links every Linux target — glibc, static musl x86_64/aarch64, madsim, and rewind — with
+# rustc's hermetic bundled lld via //tools/bazel:rust_lld; see .bazelrc.)
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-Cforce-frame-pointers=yes", "-Clink-arg=-fuse-ld=lld"]
 

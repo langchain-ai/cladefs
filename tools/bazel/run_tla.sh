@@ -3,11 +3,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Bazel runner for scripts/check-tla.sh using tlx (built from vendor/tlx, or $TLX).
+# Bazel runner for scripts/check-tla.sh using Bazel-built //vendor:tlx_bin (or explicit $TLX).
 set -euo pipefail
 
-# Locate vendor/tlx in the real workspace (scripts/check-tla.sh in Bazel runfiles is a symlink to
-# the source checkout) when TLX and TLX_SRC are not explicitly set.
+# Prefer the Bazel-built //vendor:tlx_bin binary passed via TLX_BIN unless the caller pinned TLX.
+if [[ -z ${TLX:-} && -n ${TLX_BIN:-} && -x $TLX_BIN ]]; then
+    export TLX=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$TLX_BIN")
+fi
+
+# Fallback: locate vendor/tlx in the real workspace when neither TLX nor TLX_BIN is set.
 if [[ -z ${TLX:-} && -z ${TLX_SRC:-} ]]; then
     real_script=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' scripts/check-tla.sh)
     ws_root=$(cd "$(dirname "$real_script")/.." && pwd)

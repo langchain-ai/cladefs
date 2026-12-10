@@ -8,10 +8,14 @@ Jailer, seccompiler, acpi_tables, utils) without modifying the git submodule."""
 load("@firecracker_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@tlx_cargo_manifests//:version.bzl", "TLX_VERSION")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+load("//tools/bazel:tla.bzl", "opt_binary")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "BUILD.bazel",
     "firecracker.base",
     "firecracker.lock",
     "firecracker.rewrites",
@@ -70,6 +74,7 @@ rust_binary(
     srcs = ["firecracker/src/seccompiler/src/bin.rs"],
     crate_root = "firecracker/src/seccompiler/src/bin.rs",
     edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
     rustc_env = {
         "CARGO_PKG_VERSION": "1.18.0",
     },
@@ -197,6 +202,7 @@ rust_test(
     crate_root = "firecracker/src/vmm/src/lib.rs",
     data = glob(["firecracker/src/vmm/src/test_utils/**/*"]),
     edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
     proc_macro_deps = _VMM_PROC_MACRO_DEPS,
     rustc_env = {
         "CARGO_MANIFEST_DIR": "vendor/firecracker/src/vmm",
@@ -270,6 +276,7 @@ rust_binary(
     crate_features = ["cladefs"],
     crate_root = "firecracker/src/firecracker/src/main.rs",
     edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
     proc_macro_deps = _FIRECRACKER_PROC_MACRO_DEPS,
     rustc_env = {
         "CARGO_PKG_VERSION": "1.18.0",
@@ -286,6 +293,7 @@ rust_binary(
     srcs = glob(["firecracker/src/jailer/src/**/*.rs"]),
     crate_root = "firecracker/src/jailer/src/main.rs",
     edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
     rustc_env = {
         "CARGO_PKG_VERSION": "1.18.0",
     },
@@ -297,4 +305,216 @@ rust_binary(
         "@firecracker_crates//:thiserror",
         "@firecracker_crates//:vmm-sys-util",
     ],
+)
+
+# -----------------------------------------------------------------------------
+# tlx TLA+ model checker (vendor/tlx submodule, built natively in Bazel)
+# Exposed via //vendor:tlx_opt (which transitions compilation_mode=opt so both
+# tlx and all of @tlx_crates — cranelift, tree-sitter, mimalloc — compile
+# optimized even in default fastbuild `bazel test //specs/...` runs). Links
+# dynamically so tlx-native can dlopen generated C shared libraries.
+# -----------------------------------------------------------------------------
+_TLX_RUSTC_FLAGS = [
+    "--cap-lints=allow",
+]
+
+_TLX_VERSION_ENV = {
+    "CARGO_PKG_VERSION": TLX_VERSION,
+}
+
+rust_library(
+    name = "tlx_base",
+    srcs = glob(["tlx/crates/tlx-base/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_base",
+    crate_root = "tlx/crates/tlx-base/src/lib.rs",
+    edition = "2021",
+    rustc_env = _TLX_VERSION_ENV,
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        "@tlx_crates//:libc",
+        "@tlx_crates//:parking_lot",
+        "@tlx_crates//:rustc-hash",
+    ],
+)
+
+rust_library(
+    name = "tlx_front",
+    srcs = glob(["tlx/crates/tlx-front/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_front",
+    crate_root = "tlx/crates/tlx-front/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        "@tlx_crates//:tree-sitter",
+        "@tlx_crates//:tree-sitter-tlaplus",
+    ],
+)
+
+rust_library(
+    name = "tlx_sema",
+    srcs = glob(["tlx/crates/tlx-sema/src/**/*.rs"], allow_empty = True),
+    compile_data = glob([
+        "tlx/crates/tlx-sema/src/**/*.lean",
+        "tlx/crates/tlx-sema/modules/**/*.tla",
+    ], allow_empty = True),
+    crate_name = "tlx_sema",
+    crate_root = "tlx/crates/tlx-sema/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_front",
+    ],
+)
+
+rust_library(
+    name = "tlx_value",
+    srcs = glob(["tlx/crates/tlx-value/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_value",
+    crate_root = "tlx/crates/tlx-value/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+    ],
+)
+
+rust_library(
+    name = "tlx_layout",
+    srcs = glob(["tlx/crates/tlx-layout/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_layout",
+    crate_root = "tlx/crates/tlx-layout/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+        ":tlx_value",
+    ],
+)
+
+rust_library(
+    name = "tlx_live",
+    srcs = glob(["tlx/crates/tlx-live/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_live",
+    crate_root = "tlx/crates/tlx-live/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+    ],
+)
+
+rust_library(
+    name = "tlx_runtime",
+    srcs = glob(["tlx/crates/tlx-runtime/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_runtime",
+    crate_root = "tlx/crates/tlx-runtime/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+        ":tlx_live",
+        ":tlx_value",
+        "@tlx_crates//:libc",
+        "@tlx_crates//:parking_lot",
+    ],
+)
+
+rust_library(
+    name = "tlx_eval",
+    srcs = glob(["tlx/crates/tlx-eval/src/**/*.rs"], allow_empty = True),
+    crate_name = "tlx_eval",
+    crate_root = "tlx/crates/tlx-eval/src/lib.rs",
+    edition = "2021",
+    rustc_env = _TLX_VERSION_ENV,
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+        ":tlx_front",
+        ":tlx_live",
+        ":tlx_runtime",
+        ":tlx_sema",
+        ":tlx_value",
+    ],
+)
+
+rust_library(
+    name = "tlx_native",
+    srcs = glob(["tlx/crates/tlx-native/src/**/*.rs"], allow_empty = True),
+    compile_data = glob(["tlx/crates/tlx-native/src/tlx_abi.h"], allow_empty = True),
+    crate_name = "tlx_native",
+    crate_root = "tlx/crates/tlx-native/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+        ":tlx_value",
+        "@tlx_crates//:libc",
+        "@tlx_crates//:libloading",
+    ],
+)
+
+rust_library(
+    name = "tlx_compile",
+    srcs = glob(["tlx/crates/tlx-compile/src/**/*.rs"], allow_empty = True),
+    compile_data = glob(["tlx/crates/tlx-compile/src/**/*.h"], allow_empty = True),
+    crate_features = ["jit"],
+    crate_name = "tlx_compile",
+    crate_root = "tlx/crates/tlx-compile/src/lib.rs",
+    edition = "2021",
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+        ":tlx_eval",
+        ":tlx_front",
+        ":tlx_layout",
+        ":tlx_native",
+        ":tlx_runtime",
+        ":tlx_sema",
+        ":tlx_value",
+        "@tlx_crates//:cranelift-codegen",
+        "@tlx_crates//:cranelift-frontend",
+        "@tlx_crates//:cranelift-jit",
+        "@tlx_crates//:cranelift-module",
+        "@tlx_crates//:cranelift-native",
+    ],
+)
+
+rust_binary(
+    name = "tlx_bin",
+    srcs = glob(["tlx/crates/tlx-cli/src/**/*.rs"], allow_empty = True),
+    crate_features = ["jit"],
+    crate_name = "tlx",
+    crate_root = "tlx/crates/tlx-cli/src/main.rs",
+    edition = "2021",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    rustc_env = _TLX_VERSION_ENV,
+    rustc_flags = _TLX_RUSTC_FLAGS,
+    tags = ["noclippy"],
+    deps = [
+        ":tlx_base",
+        ":tlx_compile",
+        ":tlx_eval",
+        ":tlx_front",
+        ":tlx_live",
+        ":tlx_runtime",
+        ":tlx_sema",
+        ":tlx_value",
+        "@tlx_crates//:libc",
+        "@tlx_crates//:mimalloc",
+    ],
+)
+
+opt_binary(
+    name = "tlx_opt",
+    src = ":tlx_bin",
 )

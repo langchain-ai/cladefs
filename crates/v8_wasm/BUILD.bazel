@@ -4,6 +4,7 @@
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -89,7 +90,7 @@ rust_test(
     link_deps = select({
         "//tools/bazel:linux_native_v8": [":v8_wasm_cc"],
         "//conditions:default": [],
-    }),
+    }) + LINUX_LLD_LINK_DEPS,
     deps = [
         "@crates//:libc",
         "@crates//:thiserror",

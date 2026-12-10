@@ -32,7 +32,8 @@ TEST_SH = ROOT / "scripts" / "test.sh"
 # tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; musl-tools, which the
 # go part's static musl cladefsd build needs; libclang, which the VMM's build needs
 # (userfaultfd-sys's bindgen).
-OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "musl-tools": {"go"}, "libclang-dev": {"firecracker"}}
+OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "musl-tools": {"go"},
+       "libclang-dev": {"firecracker"}, "lld": {"madsim"}}
 
 
 def job():
@@ -59,7 +60,7 @@ def packages():
     for entry in CI_MATRIX.compute("push", [])["linux"]:
         part = entry["parts"]
         own = set(entry["packages"].split())
-        result[part] = own if part == "scripts" else (common | own)
+        result[part] = own if part in ("scripts", "madsim") else (common | own)
     return result
 
 
@@ -75,16 +76,16 @@ class Ci(unittest.TestCase):
 
     def test_every_part_installs_what_the_builds_need(self):
         for part, has in packages().items():
-            if part == "scripts":
+            if part in ("scripts", "madsim"):
                 continue
             self.assertLessEqual({"clang", "elfutils", "sqlite3", "libseccomp-dev"}, has, part)
 
     def test_pr_matrix_is_fast_and_path_filtered(self):
-        # Pure docs PR and Bazel/doc-only edits under crates/ spawn no Linux or macOS runners.
+        # Pure docs PR and non-madsim Bazel/doc-only edits spawn no Linux or macOS runners.
         for non_rust_files in (
             ["docs/README.md"],
-            [".bazelrc", "AGENTS.md", "crates/v8_wasm/BUILD.bazel", "tools/bazel/BUILD.bazel"],
-            ["crates/BUILD.bazel", "crates/cladefs/README.md", "crates/cladefs/rules.bzl"],
+            ["AGENTS.md", "crates/v8_wasm/BUILD.bazel", "crates/cladefs/README.md"],
+            ["crates/BUILD.bazel", "crates/cladefs/README.md", "crates/v8_wasm/rules.bzl"],
         ):
             res = CI_MATRIX.compute("pull_request", non_rust_files)
             self.assertEqual(res["linux"], [], non_rust_files)
@@ -92,6 +93,12 @@ class Ci(unittest.TestCase):
             self.assertFalse(res["run_soak"])
             self.assertFalse(res["run_object_stores"])
             self.assertFalse(res["run_musl_release"])
+
+        # Bazel core or madsim-crate BUILD edits trigger Bazel-built madsim shards on PRs.
+        for bazel_files in ([".bazelrc"], ["crates/cladefs/BUILD.bazel"]):
+            bazel_pr = CI_MATRIX.compute("pull_request", bazel_files)
+            self.assertEqual([e["name"] for e in bazel_pr["linux"]], ["madsim (1/2)", "madsim (2/2)"], bazel_files)
+            self.assertEqual(bazel_pr["linux"][0]["workspaces"], "")
 
         # Mutant-only edits under crates/ run scripts alone (not heavy Rust/madsim jobs).
         mutant_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/mutants/foo.patch"])
@@ -170,7 +177,8 @@ class Ci(unittest.TestCase):
         self.assertNotIn("fuse3", CI_MATRIX.COMMON_PACKAGES.split())
         test_job = job()
         self.assertNotIn("fuse3", test_job)
-        self.assertIn("if: matrix.parts != 'scripts'\n        run: rustup toolchain install", test_job)
+        self.assertIn("if: matrix.parts != 'scripts' && matrix.parts != 'madsim'\n        run: rustup toolchain install", test_job)
+        self.assertIn("if: matrix.parts == 'madsim'\n        uses: ./.github/actions/bazel", test_job)
         self.assertIn("if (( avail_gb >= 50 )); then", test_job)
 
     def test_unit_skip_fuse_intersects_caller_filtersets(self):

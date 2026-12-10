@@ -59,11 +59,17 @@ UNIT_CLADEFS_PACKAGES = " ".join(f"-p {c}" for c in CLADEFS_UNIT_CRATES)
 NON_CARGO_IN_CRATES = re.compile(
     r"^crates/(?:.*/)?(?:BUILD\.bazel$|[^/]+\.bzl$|[^/]+\.md$|mutants(?:\.sh|/.*)$)"
 )
+# Files under crates/ that do not affect Bazel madsim builds (docs and hand-mutants only;
+# BUILD.bazel and *.bzl DO affect madsim).
+NON_MADSIM_IN_CRATES = re.compile(
+    r"^crates/(?:.*/)?(?:[^/]+\.md$|mutants(?:\.sh|/.*)$)"
+)
 
 # Path patterns that trigger each subsystem on pull_request.
 # Always include .github/workflows/ci.yml and scripts/ci-matrix.py so CI changes self-test.
 CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$)"
 RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|scripts/test\.sh$)"
+BAZEL_CORE = r"(\.bazelrc$|\.bazelversion$|MODULE\.bazel(\.lock)?$|^BUILD\.bazel$|tools/(bazel|platforms)/|\.github/actions/bazel/)"
 
 PATTERNS = {
     "rust": re.compile(
@@ -73,7 +79,7 @@ PATTERNS = {
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
         r"cladefs_wire|cladefsd|cladefs|libcladefs|extent_frame|extent_keys|formats|"
         r"base32_id|storage_xts|storage_device|block_device|cladefs_config|cladefs_proto|"
-        rf"gcs_proto|fault_injection)/|scripts/madsim-seeds\.py$|{RUST_CORE}|{CI_SELF})"
+        rf"gcs_proto|fault_injection)/|scripts/madsim-seeds\.py$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "shuttle": re.compile(
         r"^(crates/(local_cell|cladefs_core|virtio_extent|host_fs|bucket_cell|"
@@ -106,6 +112,8 @@ def matches_any(files, key):
     pat = PATTERNS[key]
     if key == "scripts":
         candidates = files
+    elif key == "madsim":
+        candidates = [path for path in files if not NON_MADSIM_IN_CRATES.search(path)]
     else:
         candidates = [path for path in files if not NON_CARGO_IN_CRATES.search(path)]
     return any(pat.search(path) for path in candidates)
@@ -198,7 +206,8 @@ def compute(event, files):
             linux.append(linux_entry(
                 "madsim",
                 "madsim",
-                workspaces=". -> target/madsim",
+                packages="lld",
+                workspaces="",
                 madsim_seeds=200,
                 madsim_searches=1,
             ))
@@ -207,7 +216,8 @@ def compute(event, files):
                 linux.append(linux_entry(
                     f"madsim ({shard}/2)",
                     "madsim",
-                    workspaces=". -> target/madsim",
+                    packages="lld",
+                    workspaces="",
                     madsim_seeds=20,
                     madsim_searches=0,
                     madsim_shard=f"{shard}/2",

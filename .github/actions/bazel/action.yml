@@ -1,0 +1,68 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Installs pinned Bazelisk v1.30.0 (verified by SHA-256) and configures persistent Bazel
+# repository + disk caches via ~/.bazelrc for CI jobs.
+name: bazel
+description: Install pinned Bazelisk and restore Bazel repository/disk caches
+inputs:
+  cache-key:
+    description: Key prefix for the Bazel disk/repository cache
+    required: false
+    default: bazel
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Bazelisk v1.30.0
+      shell: bash
+      run: |
+        set -euo pipefail
+        os=$(uname -s | tr '[:upper:]' '[:lower:]')
+        case "$(uname -m)" in
+          x86_64|amd64) arch=amd64 ;;
+          aarch64|arm64) arch=arm64 ;;
+          *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+        esac
+        case "${os}-${arch}" in
+          linux-amd64)  expected=a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8 ;;
+          linux-arm64)  expected=b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f ;;
+          darwin-arm64) expected=555d2ff912ccd336d0060bdb5251ef2f62629c6f8fbadb59005a45d5625793ec ;;
+          darwin-amd64) expected=a0e6468b0c6b812f782d8cbfb05824121f6980c0bd70aaa1774fb8272bb7b2ad ;;
+          *) echo "unsupported platform: ${os}-${arch}" >&2; exit 1 ;;
+        esac
+        bin_dir="$HOME/.local/bin"
+        mkdir -p "$bin_dir"
+        if [[ ! -x "$bin_dir/bazel" ]]; then
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-${os}-${arch}"
+          curl -fsSL "$url" -o "$tmp/bazelisk"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${expected}  $tmp/bazelisk" | sha256sum -c -
+          else
+            echo "${expected}  $tmp/bazelisk" | shasum -a 256 -c -
+          fi
+          install -m 0755 "$tmp/bazelisk" "$bin_dir/bazel"
+        fi
+        echo "$bin_dir" >> "$GITHUB_PATH"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/cladefs-bazel/repo
+          ~/.cache/cladefs-bazel/disk
+          ~/.cache/bazelisk
+        key: bazel-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}
+        restore-keys: |
+          bazel-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
+          bazel-v1-${{ runner.os }}-${{ runner.arch }}-
+    - name: Configure Bazel repository and disk cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.cache/cladefs-bazel/repo" "$HOME/.cache/cladefs-bazel/disk"
+        cat >> "$HOME/.bazelrc" <<EOF
+        common --repository_cache=$HOME/.cache/cladefs-bazel/repo
+        build --disk_cache=$HOME/.cache/cladefs-bazel/disk
+        EOF

@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(":test_toolchain.bzl", "musl_test_toolchain")
+
 package(default_visibility = ["//visibility:public"])
 
 # C library ABI constraint separating default glibc Linux from static musl Linux.
@@ -59,6 +61,45 @@ platform(
         "@platforms//cpu:aarch64",
         ":musl",
     ],
+)
+
+# -----------------------------------------------------------------------------
+# Test Execution Toolchains for Static Linux Musl Targets
+# Static musl binaries run natively on any Linux kernel of the same CPU arch,
+# without making musl an execution platform for host build scripts/proc-macros.
+# -----------------------------------------------------------------------------
+musl_test_toolchain(
+    name = "musl_test_toolchain_impl",
+)
+
+toolchain(
+    name = "linux_x86_64_musl_test_toolchain",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+        ":musl",
+    ],
+    toolchain = ":musl_test_toolchain_impl",
+    toolchain_type = "@bazel_tools//tools/test:default_test_toolchain_type",
+)
+
+toolchain(
+    name = "linux_aarch64_musl_test_toolchain",
+    exec_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+        ":musl",
+    ],
+    toolchain = ":musl_test_toolchain_impl",
+    toolchain_type = "@bazel_tools//tools/test:default_test_toolchain_type",
 )
 
 # -----------------------------------------------------------------------------

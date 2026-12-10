@@ -127,8 +127,64 @@ _cargo_manifests_repo = repository_rule(
 def _firecracker_manifests_repo_impl(rctx):
     base_file = rctx.path(rctx.attr.firecracker_base)
     fc_dir = base_file.dirname.get_child("firecracker")
+    fc_toml = fc_dir.get_child("Cargo.toml")
 
-    rctx.file("Cargo.toml", rctx.read(fc_dir.get_child("Cargo.toml")))
+    if not fc_toml.exists:
+        # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid local-only
+        # stub containing zero-dep path crates for `serde` and `serde_core` so MODULE.bazel's
+        # `crate.annotation(..., repositories = ["firecracker_crates"])` entries match without
+        # touching crates.io, letting @crates and other crate_universe repos evaluate cleanly.
+        rctx.file(
+            "stubs/serde/Cargo.toml",
+            '[package]\nname = "serde"\nversion = "0.0.0"\nedition = "2024"\n',
+        )
+        rctx.file("stubs/serde/src/lib.rs", "")
+        rctx.file(
+            "stubs/serde_core/Cargo.toml",
+            '[package]\nname = "serde_core"\nversion = "0.0.0"\nedition = "2024"\n',
+        )
+        rctx.file("stubs/serde_core/src/lib.rs", "")
+        rctx.file(
+            "Cargo.toml",
+            """[package]
+name = "firecracker-uninitialized"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+serde = { path = "stubs/serde" }
+serde_core = { path = "stubs/serde_core" }
+""",
+        )
+        rctx.file(
+            "Cargo.lock",
+            """version = 3
+
+[[package]]
+name = "firecracker-uninitialized"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde"
+version = "0.0.0"
+
+[[package]]
+name = "serde_core"
+version = "0.0.0"
+""",
+        )
+        rctx.file("src/lib.rs", "")
+        rctx.file(
+            "BUILD.bazel",
+            'exports_files(["Cargo.toml", "Cargo.lock"], visibility = ["//visibility:public"])\n',
+        )
+        return
+
+    rctx.file("Cargo.toml", rctx.read(fc_toml))
     rctx.file("Cargo.lock", rctx.read(fc_dir.get_child("Cargo.lock")))
 
     exported = ['"Cargo.toml"', '"Cargo.lock"']
@@ -171,6 +227,81 @@ _firecracker_manifests_repo = repository_rule(
     doc = "Mirrors vendor/firecracker's Cargo manifests into an external repo so crate_universe never writes inside the git submodule.",
 )
 
+def _parse_workspace_package_version(cargo_toml_text):
+    in_ws_pkg = False
+    for line in cargo_toml_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_ws_pkg = stripped == "[workspace.package]"
+            continue
+        if in_ws_pkg and stripped.startswith("version"):
+            _, _, rhs = stripped.partition("=")
+            val = rhs.strip().strip('"')
+            if val:
+                return val
+    return "0.0.0"
+
+def _tlx_manifests_repo_impl(rctx):
+    vendor_build = rctx.path(rctx.attr.vendor_build)
+    tlx_dir = vendor_build.dirname.get_child("tlx")
+    root_toml = tlx_dir.get_child("Cargo.toml")
+
+    if not root_toml.exists:
+        # Submodule not initialized (e.g. CI jobs with submodules: false): emit a valid empty
+        # workspace stub so @crates and other crate_universe repos still evaluate cleanly.
+        rctx.file(
+            "Cargo.toml",
+            '[package]\nname = "tlx-uninitialized"\nversion = "0.0.0"\nedition = "2021"\n',
+        )
+        rctx.file(
+            "Cargo.lock",
+            'version = 3\n\n[[package]]\nname = "tlx-uninitialized"\nversion = "0.0.0"\n',
+        )
+        rctx.file("src/lib.rs", "")
+        rctx.file("version.bzl", 'TLX_VERSION = "0.0.0"\n')
+        rctx.file(
+            "BUILD.bazel",
+            'exports_files(["Cargo.toml", "Cargo.lock", "version.bzl"], visibility = ["//visibility:public"])\n',
+        )
+        return
+
+    root_text = rctx.read(root_toml)
+    tlx_version = _parse_workspace_package_version(root_text)
+    rctx.file("Cargo.toml", root_text)
+    rctx.file("Cargo.lock", rctx.read(tlx_dir.get_child("Cargo.lock")))
+    rctx.file("version.bzl", 'TLX_VERSION = "{}"\n'.format(tlx_version))
+
+    exported = ['"Cargo.toml"', '"Cargo.lock"', '"version.bzl"']
+    crates_root = tlx_dir.get_child("crates")
+    for member_dir in crates_root.readdir():
+        if not member_dir.is_dir:
+            continue
+        manifest = member_dir.get_child("Cargo.toml")
+        if not manifest.exists:
+            continue
+        rel_dir = "crates/" + member_dir.basename
+        rctx.file(rel_dir + "/Cargo.toml", rctx.read(manifest))
+        for entry in member_dir.readdir():
+            if entry.basename in ("Cargo.toml", "BUILD", "BUILD.bazel"):
+                continue
+            rctx.symlink(entry, rel_dir + "/" + entry.basename)
+        exported.append('"{}/Cargo.toml"'.format(rel_dir))
+
+    rctx.file(
+        "BUILD.bazel",
+        'exports_files([{}], visibility = ["//visibility:public"])\n'.format(
+            ", ".join(exported),
+        ),
+    )
+
+_tlx_manifests_repo = repository_rule(
+    implementation = _tlx_manifests_repo_impl,
+    attrs = {
+        "vendor_build": attr.label(mandatory = True, allow_single_file = True),
+    },
+    doc = "Mirrors vendor/tlx's Cargo manifests into an external repo so crate_universe never writes inside the git submodule.",
+)
+
 def _cargo_manifests_ext_impl(mctx):
     for mod in mctx.modules:
         for cfg in mod.tags.workspace:
@@ -184,6 +315,11 @@ def _cargo_manifests_ext_impl(mctx):
             _firecracker_manifests_repo(
                 name = cfg.name,
                 firecracker_base = cfg.firecracker_base,
+            )
+        for cfg in mod.tags.tlx:
+            _tlx_manifests_repo(
+                name = cfg.name,
+                vendor_build = cfg.vendor_build,
             )
 
 _workspace_tag = tag_class(
@@ -202,10 +338,18 @@ _firecracker_tag = tag_class(
     },
 )
 
+_tlx_tag = tag_class(
+    attrs = {
+        "name": attr.string(mandatory = True),
+        "vendor_build": attr.label(mandatory = True, allow_single_file = True),
+    },
+)
+
 cargo_manifests = module_extension(
     implementation = _cargo_manifests_ext_impl,
     tag_classes = {
         "firecracker": _firecracker_tag,
+        "tlx": _tlx_tag,
         "workspace": _workspace_tag,
     },
 )

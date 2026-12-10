@@ -35,6 +35,15 @@ bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//g
 `//guide/...`, `//scripts/...`, `//specs/...`); a setting a build needs goes into `.bazelrc`, not a
 command line.
 
+**Linkers (2026-12-09):** every Linux build (glibc, static musl `x86_64`/`aarch64`, `madsim`, and
+`rewind`/`rewind-sancov`) links with **`lld`** — via `//tools/bazel:rust_lld` (`LINUX_LLD_LINK_DEPS`,
+which exposes `@rules_rust`'s hermetic `gcc-ld/ld.lld` to both glibc GCC and `toolchains_musl`
+cross-GCC) plus `build:linux --host_linkopt=-fuse-ld=lld` for Linux exec tools/proc-macros. GNU
+`ld.bfd` is single-threaded and OOMs constrained hosts (2–3 GiB RSS, >60 s per large link; board
+16820), while `mold` does not support the `SECTIONS` linker script (`tools/rewind/rewind-cov.ld`)
+needed by `--config=rewind-sancov`; `lld` is fast, uniform across every Linux target, and bundled
+hermetically with `rustc`. macOS stays on Apple `ld`.
+
 ## NEVER accidentally revert `vendor/firecracker` when committing
 
 **WARNING:** `vendor/firecracker` is a git submodule. When another session advances it on `main`

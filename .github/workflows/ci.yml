@@ -133,24 +133,30 @@ jobs:
           done
           df -h /
       - name: Install the build's tools
-        if: matrix.parts != 'scripts' || matrix.packages != ''
+        if: (matrix.parts != 'scripts' && matrix.parts != 'madsim') || matrix.packages != ''
         # elfutils' eu-stack and sqlite3, which tests run, as on hosts of guests
         # (scripts/lib/linux-host-setup.sh); libseccomp, which Firecracker's seccompiler links;
         # and the part's own (matrix.packages). No job in ci.yml mounts FUSE (root FUSE disk tests
-        # run via scripts/test-fuse-disks.sh). Scripts without coccinelle needs none of these.
+        # run via scripts/test-fuse-disks.sh). Scripts without coccinelle needs none; Bazel madsim
+        # installs only lld.
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ matrix.parts == 'scripts' && matrix.packages || format('clang elfutils sqlite3 libseccomp-dev {0}', matrix.packages) }}
+          packages: ${{ (matrix.parts == 'scripts' || matrix.parts == 'madsim') && matrix.packages || format('clang elfutils sqlite3 libseccomp-dev {0}', matrix.packages) }}
       # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
       # from 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
       - name: e2fsprogs, new enough for disk imports
         if: matrix.parts == 'workspace' || matrix.parts == 'unit'
         uses: ./.github/actions/e2fsprogs
+      - name: Bazel, for madsim (glibc + lld)
+        if: matrix.parts == 'madsim'
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: madsim
       - name: Rust, as rust-toolchain.toml pins it
-        if: matrix.parts != 'scripts'
+        if: matrix.parts != 'scripts' && matrix.parts != 'madsim'
         run: rustup toolchain install
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        if: matrix.parts != 'scripts'
+        if: matrix.parts != 'scripts' && matrix.parts != 'madsim'
         with:
           tool: cargo-nextest
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
@@ -213,7 +219,7 @@ jobs:
       # DAX's tests take faults through /dev/userfaultfd, root's alone on the runner, as a test
       # host gives it to the kvm group (docs/operating-a-host.md).
       - name: Let the tests use userfaultfd
-        if: matrix.parts != 'scripts'
+        if: matrix.parts != 'scripts' && matrix.parts != 'madsim'
         run: sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
       # The tests' stores on the root disk, which has room: in /tmp, three cladefsd tests ran out of
       # it (ENOSPC).

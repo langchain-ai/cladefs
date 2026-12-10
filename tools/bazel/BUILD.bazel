@@ -6,12 +6,16 @@ load("@aspect_rules_js//js:defs.bzl", "js_binary")
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_rust//rust:defs.bzl", "rust_library")
-load(":rust_tools.bzl", "rust_host_toolchain_files")
+load(":rust_tools.bzl", "rust_host_toolchain_files", "rust_lld_link_dep")
 
 package(default_visibility = ["//visibility:public"])
 
 rust_host_toolchain_files(
     name = "rust_host_toolchain",
+)
+
+rust_lld_link_dep(
+    name = "rust_lld",
 )
 
 exports_files([
