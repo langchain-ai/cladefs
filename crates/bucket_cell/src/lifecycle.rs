@@ -599,15 +599,22 @@ mod full_ops {
         (incarnation, keys): (u64, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
-        refer_ephemeral(bucket, origin, incarnation, child).await?;
+        write_ephemeral_reference(bucket, origin, incarnation, child).await?;
         failpoint!("ephemeral::referred");
         let cell = origin.parent;
         let crosses = layout::crosses(cell, child.tenant);
         let mut parent_head = None;
         // cladefs: a trusted read (doc-33, Trusting a state), as `finish_fork`'s: a late state of
         // a writer taken over, never counted, names a version or a share the cell's history may
-        // not hold (review 908).
-        let refused = match crate::states::trusted_waiting(bucket, cell).await {
+        // not hold (review 908). Both it and the reference's check of a decommissioning read only
+        // after the reference landed, which is all `forksReferFirst` asks: together, one round
+        // trip, not two (board 16958).
+        let (referred, trusted) = futures::join!(
+            refused_if_decommissioned(bucket, origin, incarnation, child),
+            crate::states::trusted_waiting(bucket, cell),
+        );
+        referred?;
+        let refused = match trusted {
             Err(error) => Some(error),
             // cladefs: a shredded cell's versions can never be forked into new cells, ephemeral or
             // bucket-backed, even on a host not yet told of the shred (board 14739).
@@ -863,10 +870,32 @@ mod full_ops {
         incarnation: u64,
         child: CellId,
     ) -> Result<(), Error> {
+        write_ephemeral_reference(bucket, origin, incarnation, child).await?;
+        refused_if_decommissioned(bucket, origin, incarnation, child).await
+    }
+
+    /// The writing half of [`refer_ephemeral`]: its index entry, then its reference.
+    async fn write_ephemeral_reference(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+    ) -> Result<(), Error> {
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
         bucket::create(bucket, &index, Vec::new()).await?;
         let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
         bucket::create(bucket, &reference, Vec::new()).await?;
+        Ok(())
+    }
+
+    /// The reading half of [`refer_ephemeral`], once its reference landed: refused, and deleted
+    /// again, if the incarnation is decommissioned.
+    async fn refused_if_decommissioned(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+    ) -> Result<(), Error> {
         if decommissioned(bucket, incarnation, origin.parent).await? {
             unrefer_ephemeral(bucket, origin, incarnation, child).await?;
             return Err(Error::Decommissioned(incarnation));

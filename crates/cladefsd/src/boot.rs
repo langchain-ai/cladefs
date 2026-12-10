@@ -95,7 +95,7 @@ pub(super) async fn boot_embedded(
     // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
-    let (home_entry, warm_bucket) = load_home_bucket_metadata(daemon).await?;
+    let (home_entry, warm_bucket, identified) = load_home_bucket_metadata(daemon).await?;
     // Start home bucket conditional-write probing and initial object-ID allocation concurrently
     // with local disk / cache / peer startup, then await completion before serving control or VM
     // RPCs so the first request pays none of this setup (board 16544).
@@ -105,6 +105,11 @@ pub(super) async fn boot_embedded(
     let _ = warm_bucket;
     cladefs_core::bucket::initialize_kms_on(&daemon.host, home_entry.as_ref())
         .map_err(anyhow::Error::msg)?;
+    // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
+    // reads no identity object (board 16958); none of a formatting under way (review 1013).
+    if let Some(identity) = identified {
+        cladefs_core::bucket::identify_home_kms_on(&daemon.host, identity);
+    }
 
     // cladefs: the host checked by its doctor, every limit and kernel feature at once, refusing
     // what running without would make wrong (board 14217), outside the simulation, whose hosts
@@ -461,12 +466,15 @@ where
 /// Loads and validates the home bucket's `formats` ratchet (doc-28), writing it first in an empty
 /// bucket (board 16149), and returns its `buckets` registry entry (if formatted and recorded) plus
 /// the validated bucket handle when ready for startup probe + object-ID warm-up (boards 15645,
-/// 16544).
+/// 16544), and the bucket's identity, if its identity object was found and verified against that
+/// entry: not of a formatting under way, whose entry's ID may yet change (`identity::follow`,
+/// review 1013).
 async fn load_home_bucket_metadata(
     daemon: &Arc<Daemon>,
 ) -> anyhow::Result<(
     Option<bucket_cell::identity::Entry>,
     Option<Arc<bucket_cell::object_bucket::RoutedBucket>>,
+    Option<u64>,
 )> {
     let host_cfg = cladefs_core::bucket::Host::from_host(&daemon.host)
         .map_err(|err| anyhow::anyhow!("resolving home bucket config: {err}"))?;
@@ -600,9 +608,9 @@ async fn load_home_bucket_metadata(
     }
     let identity = match (identity, &registry) {
         (Some(identity), _) => identity,
-        (None, None) => return Ok((None, None)),
+        (None, None) => return Ok((None, None, None)),
         (None, Some(found)) => match bucket_cell::identity::formatting(found) {
-            Some(entry) => return Ok((Some(entry.clone()), None)),
+            Some(entry) => return Ok((Some(entry.clone()), None, None)),
             // A registry of more buckets than the root, read after the identity was found missing:
             // a formatting and an addition finished meanwhile (review 675 #4246). The identity read
             // again is verified against it below; still none is no bucket to boot on.
@@ -657,7 +665,7 @@ async fn load_home_bucket_metadata(
     // `buckets` registry metadata so boot never writes `probes/` or `objectids/` into an
     // unformatted empty or pre-ratchet bucket (board 15702).
     let warm_bucket = has_formats.then_some(home_bucket);
-    Ok((Some(entry.clone()), warm_bucket))
+    Ok((Some(entry.clone()), warm_bucket, Some(identity.id)))
 }
 
 /// Handle to the startup home-bucket warm-up task (`probed` + `warm_objectid`), cancelling it on
@@ -1356,10 +1364,12 @@ mod tests {
         meta_cfg.bucket.url = Some(url.to_owned());
         meta_cfg.daemon.token = Some(1);
         meta_daemon.host.configure(&meta_cfg).unwrap();
-        let (entry, warm) = meta_daemon
+        let (entry, warm, identified) = meta_daemon
             .block_on(load_home_bucket_metadata(&meta_daemon))
             .expect("load_home_bucket_metadata succeeds");
         assert!(entry.is_some());
+        // Its identity verified against its entry, which its bucket KMS is told (board 16958).
+        assert_eq!(identified, entry.as_ref().map(|entry| entry.id));
         let warm = warm.expect("formatted home bucket must schedule startup warm-up");
         meta_daemon
             .block_on(start_bucket_warm(&meta_daemon, warm).finish())
@@ -1874,10 +1884,11 @@ mod tests {
         let bucket = Arc::new(ObjectBucket::new(store, "").unrouted());
         cladefs_core::host_cell::use_bucket_on(&daemon.host, url, bucket);
 
-        let (entry, warm) = daemon
+        let (entry, warm, identified) = daemon
             .block_on(load_home_bucket_metadata(&daemon))
             .expect("transient 503s during startup metadata load must be retried");
         assert!(entry.is_some());
+        assert_eq!(identified, entry.as_ref().map(|entry| entry.id));
         assert!(warm.is_some());
         daemon.block_on(daemon.drain(Duration::from_secs(5))).unwrap();
     }

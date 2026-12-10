@@ -785,6 +785,19 @@ fn host_keys_on(host: &crate::Host) -> &Result<HostKeys, String> {
     host.bucket_state().kms.get_or_init(|| build_host_keys_on(host, None))
 }
 
+/// cladefs: has `host`'s bucket KMS, if it keeps tenants' KEKs in its home bucket, take `identity`
+/// as that bucket's, which the daemon's boot read and verified against the bucket's registry entry
+/// (`identity::verified`): so that the first key it unwraps, a fork's, reads no identity object
+/// (board 16958). Never an identity unverified: a formatting under way may still change its entry's
+/// (review 1013).
+pub fn identify_home_kms_on(host: &crate::Host, identity: u64) {
+    if let Some(Ok(keys)) = host.bucket_state().kms.get()
+        && let Some(kms) = &keys.bucket
+    {
+        kms.identify(identity);
+    }
+}
+
 fn build_host_keys_on(
     host: &crate::Host,
     home_entry: Option<&bucket_cell::identity::Entry>,
