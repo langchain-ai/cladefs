@@ -53,14 +53,6 @@ pub(super) fn configure_on(daemon: &Daemon, dir: Option<&Path>) -> Result<(), St
     Ok(())
 }
 
-/// cladefs: [`configure_on`] for the process's default daemon (tests).
-#[cfg(not(madsim))]
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-pub(super) fn configure(dir: Option<&Path>) -> Result<(), String> {
-    configure_on(Daemon::process(), dir)
-}
-
 /// What a guest's read was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {

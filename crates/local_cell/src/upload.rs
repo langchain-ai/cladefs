@@ -6417,12 +6417,6 @@ impl InFlight {
         }
     }
 
-    /// Awaits the next finished upload (used by tests that drive `InFlight` directly).
-    #[cfg(test)]
-    async fn next(&mut self) -> Option<Result<(), bucket_cell::Error>> {
-        futures::future::poll_fn(|cx| self.poll_next(cx)).await
-    }
-
     /// Whether a contiguous prefix of `segments` has finished uploading and ends on at least one
     /// complete (non-continued) commit, matching `Writer::naming`.
     fn ready_to_ack(&self) -> bool {

@@ -197,14 +197,6 @@ pub(crate) fn lookahead_allowed_on(daemon: &Daemon) -> bool {
         && !g.thrashing.load(Ordering::Relaxed)
 }
 
-/// Test-only helper to toggle memory pressure on `daemon.governor` for lookahead suppression and
-/// pressure-gated disk reclaim tests (board 15559, board 15816).
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn set_pressured_for_test(daemon: &Daemon, pressured: bool) {
-    daemon.governor.pressured.store(pressured, Ordering::Relaxed);
-    daemon.governor.disk_reclaim_pressured.store(pressured, Ordering::Relaxed);
-}
-
 /// Free-memory watermark below which disk private-page reclaim triggers for a host or cgroup with
 /// total limit `limit` bytes: one eighth of `limit`, at least 256 MiB and at most half of `limit`
 /// (board 15816).

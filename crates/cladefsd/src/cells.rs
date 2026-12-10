@@ -271,8 +271,6 @@ impl Here {
         let parent = bucket_cell::trace::Parent::current();
         let opened = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
             let _cleanup = cleanup;
-            #[cfg(all(test, not(madsim)))]
-            maybe_pause_open(&path_bg).await;
             match open_here_detailed(&daemon_bg, &path_bg).await {
                 Ok(open_cell) => Ok(Arc::new(HeldCell::new(Arc::new(open_cell), Some(hold)))),
                 Err(err) => {
@@ -1713,8 +1711,6 @@ async fn inspect_closed(
     let task = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
         let _cleanup = cleanup;
         let _hold = hold;
-        #[cfg(all(test, not(madsim)))]
-        maybe_pause_open(&path_bg).await;
         attached_detailed(&daemon_bg, &path_bg, async |keeping| {
             let opening = Opening::keeping_on(daemon_bg.host.clone(), keeping).guest(false);
             opening.inspect(&path_bg).await
@@ -3406,28 +3402,6 @@ async fn acquire_for_fork(
             )
             .await??),
     }
-}
-
-/// cladefs: forks the live cell at `from` on `daemon` to a new cell of `child_tenant`'s in its
-/// canonical directory on `disk`, placed at `token` if given (board 16541): uploads its scratch
-/// version, opens the child at once on the writer's in-memory state, and runs the fork's bucket
-/// protocol in the background (`OpenCell::fork_live_local` + `close_behind`), matching
-/// [`fork_local`]'s crash, collector, and failed-fork retirement guarantees.
-#[cfg(test)]
-pub(super) async fn fork_live_local(
-    daemon: &Arc<Daemon>,
-    from: PathBuf,
-    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
-    token: Option<u64>,
-) -> Result<(CellId, PathBuf), CellError> {
-    fork_live_local_with_fsync(
-        daemon,
-        from,
-        (disk, child_tenant),
-        token,
-        bucket_cell::layout::Fsync::Ordered,
-    )
-    .await
 }
 
 pub(super) async fn fork_live_local_with_fsync(
@@ -5446,8 +5420,6 @@ pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(
     // holds the path and mutates the cell, and hand off seamlessly to `release_held_behind`'s
     // close-task token before dropping this one (board 15620, hotbed review 404 #2465).
     let cleanup = daemon.cleanup_work.track();
-    #[cfg(all(test, not(madsim)))]
-    let pause_path = path.clone();
     let made = blocking(move || {
         // Keep `Hold` alive across both `make_public` and asynchronous `OpenCell::close` even if
         // the caller cancels mid-blocking call, and never drop the last `Arc<OpenCell>`
@@ -5467,8 +5439,6 @@ pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(
             }
         }
         let guard = ReleaseOnDrop { daemon: daemon_bg, held: Some(making), _cleanup: cleanup };
-        #[cfg(all(test, not(madsim)))]
-        maybe_pause_make_public(&pause_path);
         guard.held.as_ref().expect("held until drop").open_cell.make_public()
     })
     .await;
@@ -5785,9 +5755,6 @@ pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::Route
     crate::storage::use_bucket_on(Daemon::process(), bucket);
 }
 
-#[cfg(all(test, not(madsim)))]
-pub(super) use crate::storage::uploads_when_asked;
-
 /// Sets a newly forked cell's bucket head `level` to `Fsync::Wal` by opening and cleanly closing
 /// it with `fsync: Fsync::Wal` (board 16717).
 pub(super) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
@@ -6056,59 +6023,5 @@ async fn drain_recovered_wal_cells(
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
         }
-    }
-}
-
-#[cfg(all(test, not(madsim)))]
-type AsyncPauseHook = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
-
-#[cfg(all(test, not(madsim)))]
-type SyncPauseHook = (std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>);
-
-#[cfg(all(test, not(madsim)))]
-static OPEN_PAUSE_HOOKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, AsyncPauseHook>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(all(test, not(madsim)))]
-static MAKE_PUBLIC_PAUSE_HOOKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, SyncPauseHook>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-#[cfg(all(test, not(madsim)))]
-pub(super) fn arm_open_pause(
-    path: &Path,
-) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    OPEN_PAUSE_HOOKS.lock().unwrap().insert(cell_dir_key(path), (entered_tx, release_rx));
-    (entered_rx, release_tx)
-}
-
-#[cfg(all(test, not(madsim)))]
-async fn maybe_pause_open(path: &Path) {
-    let hook = OPEN_PAUSE_HOOKS.lock().unwrap().remove(&cell_dir_key(path));
-    if let Some((entered_tx, release_rx)) = hook {
-        let _ = entered_tx.send(());
-        let _ = release_rx.await;
-    }
-}
-
-#[cfg(all(test, not(madsim)))]
-pub(super) fn arm_make_public_pause(
-    path: &Path,
-) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
-    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-    MAKE_PUBLIC_PAUSE_HOOKS.lock().unwrap().insert(cell_dir_key(path), (entered_tx, release_rx));
-    (entered_rx, release_tx)
-}
-
-#[cfg(all(test, not(madsim)))]
-fn maybe_pause_make_public(path: &Path) {
-    let hook = MAKE_PUBLIC_PAUSE_HOOKS.lock().unwrap().remove(&cell_dir_key(path));
-    if let Some((entered_tx, release_rx)) = hook {
-        let _ = entered_tx.send(());
-        let _ = release_rx.recv();
     }
 }

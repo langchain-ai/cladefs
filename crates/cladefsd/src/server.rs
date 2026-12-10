@@ -120,17 +120,6 @@ pub fn serve(listener: UnixListener) {
     serve_on(Daemon::process(), listener);
 }
 
-/// The default tenant's socket served as [`serve_on`] serves it, with a stop made beforehand: for
-/// the test of accepting on through EMFILE (Linux's).
-#[cfg(all(test, not(madsim), target_os = "linux"))]
-pub(super) fn serve_with_stop(listener: UnixListener, stop: Arc<StopAccepting>) {
-    let daemon = Daemon::process();
-    let Some((accepting, listener)) = daemon.accepting_work.begin_with(daemon, listener) else {
-        return;
-    };
-    serve_default_guarded(daemon, listener, stop, accepting);
-}
-
 /// Serves `tenant`'s VM socket on `daemon` with a pre-acquired `accepting` drain guard
 /// (board 15191, review 362 #2129). When `peer_pid` is `Some(pid)`, only connections whose OS peer
 /// PID matches `pid` are accepted (macOS per-helper isolation when sibling helpers share a UID;
@@ -4056,12 +4045,6 @@ impl Connection {
         Ok(open_cell)
     }
 
-    /// Whether a shrink waits for the guest's answer.
-    #[cfg(test)]
-    pub(super) fn shrink_awaited(&self) -> bool {
-        self.shrinking.awaited()
-    }
-
     /// How many of its requests it received and has not answered.
     #[cfg(test)]
     pub(super) fn unanswered(&self) -> usize {
@@ -5015,11 +4998,6 @@ impl Drop for Wedged {
 /// (`crate::slabs::wedged_bytes`).
 pub(super) fn wedged_on(daemon: &Daemon) -> u64 {
     daemon.wedged.load(Ordering::Relaxed)
-}
-
-#[cfg(all(test, not(madsim)))]
-pub(super) fn wedged() -> u64 {
-    wedged_on(Daemon::process())
 }
 
 /// cladefs: a VM process, other than this one, as a pidfd; on macOS, which has none, as its pid

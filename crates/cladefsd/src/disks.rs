@@ -567,14 +567,6 @@ impl DiskPool {
         self.index.lock().unwrap().remove(&cell);
     }
 
-    /// Non-mutating check of whether `cell` is currently present in the in-memory index (used by
-    /// tests so assertions cannot be masked by `find_cell`'s stale-entry eviction; hotbed review
-    /// 407 #2494).
-    #[cfg(test)]
-    pub(crate) fn has_indexed_cell(&self, cell: CellId) -> bool {
-        self.index.lock().unwrap().contains_key(&cell)
-    }
-
     /// Returns the managed disk ID whose `cells_dir` contains `path`, if any.
     pub(crate) fn disk_id_for_path(&self, path: &Path) -> Option<String> {
         self.disks.iter().find(|d| path.starts_with(&d.cells_dir)).map(|d| d.id.clone())

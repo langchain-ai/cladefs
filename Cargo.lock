@@ -1162,29 +1162,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cladefs_wasm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base32_id",
- "block_device",
- "bucket_cell",
- "bytes",
- "extent_device",
- "extent_frame",
- "extent_keys",
- "formats",
- "futures",
- "js-sys",
- "serde",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "zeroize",
-]
-
-[[package]]
 name = "cladefs_wire"
 version = "0.1.0"
 dependencies = [

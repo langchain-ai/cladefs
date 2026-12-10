@@ -1,7 +1,0 @@
-import { CatchLab } from "../../../ui/mdx.tsx";
-
-Every rule in the storage protocol is there because something breaks without it. `specs/bucket`
-models the bucket protocol in TLA+. Each model in `specs/bucket/mutations` removes one rule, and
-TLC must find the violation that rule prevents, or `scripts/check-tla.sh` fails.
-
-<CatchLab spec="bucket" />

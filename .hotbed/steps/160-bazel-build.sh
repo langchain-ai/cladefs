@@ -34,8 +34,6 @@ bazel "--host_jvm_args=-Xmx${jvm_xmx}" build --jobs="$jobs" \
   //:release_bins \
   //crates/... \
   //go/... \
-  //guide:dist \
-  //:guide_tests \
   //guest/tests/... \
   //scripts/tests:all
 bazel "--host_jvm_args=-Xmx${jvm_xmx}" build --jobs="$jobs" --config=madsim //:madsim_tests

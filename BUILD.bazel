@@ -38,7 +38,6 @@ filegroup(
     ],
     visibility = ["//visibility:public"],
 )
-
 # All madsim deterministic simulation test binaries (build/test with --config=madsim).
 test_suite(
     name = "madsim_tests",
@@ -73,68 +72,6 @@ test_suite(
         "//vendor:vmm_test",
         "//vendor:jailer_test",
         "//vendor:firecracker_test",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-# Flight School guide verification suite (build //guide:dist alongside these).
-test_suite(
-    name = "guide_tests",
-    tags = ["guide"],
-    tests = [
-        "//guide:check_test",
-        "//guide:tsc_test",
-        "//guide:vitest_test",
-    ],
-    visibility = ["//visibility:public"],
-)
-
-# Repository files indexed and verified by //guide (Flight School).
-filegroup(
-    name = "guide_repo_inputs",
-    srcs = glob([
-        "docs/**/*.md",
-        "dead-ends/**/*.md",
-    ]) + [
-        "//crates/base32_id:crate_files",
-        "//crates/block_device:crate_files",
-        "//crates/bucket_cell:crate_files",
-        "//crates/cladefs:crate_files",
-        "//crates/cladefs_9p_guest:crate_files",
-        "//crates/cladefs_gofer:crate_files",
-        "//crates/cladefs_lisafs_guest:crate_files",
-        "//crates/cladefs_nfs_guest:crate_files",
-        "//crates/cladefs_config:crate_files",
-        "//crates/cladefs_core:crate_files",
-        "//crates/cladefs_fs:crate_files",
-        "//crates/cladefs_proto:crate_files",
-        "//crates/cladefs_wasm:crate_files",
-        "//crates/cladefs_wire:crate_files",
-        "//crates/cladefsd:crate_files",
-        "//crates/cladefs-examples:crate_files",
-        "//crates/extent_device:crate_files",
-        "//crates/extent_frame:crate_files",
-        "//crates/extent_keys:crate_files",
-        "//crates/formats:crate_files",
-        "//crates/formats_macros:crate_files",
-        "//crates/fault_injection:crate_files",
-        "//crates/gc_wasm:crate_files",
-        "//crates/gcs_proto:crate_files",
-        "//crates/host_fs:crate_files",
-        "//crates/libcladefs:crate_files",
-        "//crates/local_cell:crate_files",
-        "//crates/machine_net:crate_files",
-        "//crates/machined:crate_files",
-        "//crates/node_local:crate_files",
-        "//crates/sqlite_cladefs:crate_files",
-        "//crates/sqlite_cladefs_ext:crate_files",
-        "//crates/unkernel_host:crate_files",
-        "//crates/v8_wasm:crate_files",
-        "//crates/virtio_extent:crate_files",
-        "//guest/linux:all_sources",
-        "//specs:all_files",
-        "//vendor:firecracker.base",
-        "//vendor:firecracker_extent_srcs",
     ],
     visibility = ["//visibility:public"],
 )

@@ -1966,28 +1966,6 @@ pub(crate) async fn wait_precopied(daemon: &Daemon, path: &Path, count: usize) -
     }
 }
 
-/// Test helper: removes any in-memory active promotion entry for `path` (simulating a daemon
-/// restart while on-disk markers remain; board 15048, review 241 finding 1249).
-#[cfg(test)]
-pub(crate) async fn clear_active_for_test(daemon: &Daemon, path: &Path) {
-    let key = crate::cells::cell_dir_key(path);
-    let active = {
-        let mut entries = daemon.promotions.entries.lock().unwrap();
-        match entries.remove(&key) {
-            Some(Entry::Active(active)) => Some(active),
-            other => {
-                if let Some(other) = other {
-                    entries.insert(key, other);
-                }
-                None
-            }
-        }
-    };
-    if let Some(promo) = active {
-        stop_active(&promo).await;
-    }
-}
-
 #[cfg(test)]
 mod unit_tests {
     use super::segment_budget_bytes;

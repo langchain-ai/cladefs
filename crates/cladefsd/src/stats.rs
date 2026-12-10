@@ -189,13 +189,6 @@ pub(crate) async fn take_on(daemon: &Daemon, wait: Duration, vms: bool) -> HostS
     of_daemon(daemon, vms)
 }
 
-/// [`take_on`] for the process's default daemon (tests).
-#[cfg(not(madsim))]
-#[cfg(test)]
-pub(crate) async fn take(wait: Duration, vms: bool) -> HostStats {
-    take_on(Daemon::process(), wait, vms).await
-}
-
 /// The daemon's counters and gauges, as of now, and `vms`.
 fn of_daemon(daemon: &Daemon, vms: Vec<Vm>) -> HostStats {
     let governed = crate::governor::governed_on(daemon);
@@ -290,13 +283,6 @@ struct Asked {
 /// The connections' numbers, given in turn ([`Report::id`]).
 // Numbers the process gives out: unique among simulated hosts too, all it asks.
 static IDS: AtomicU64 = AtomicU64::new(0);
-
-/// How many asks each connection's VM process has yet to answer, in the order they were made.
-#[cfg(not(madsim))]
-#[cfg(test)]
-pub(super) fn asks_waiting() -> Vec<usize> {
-    reports(Daemon::process()).iter().map(|report| report.asked.lock().unwrap().len()).collect()
-}
 
 /// The reports there are now on `daemon`, in the order their connections were made.
 fn reports(daemon: &Daemon) -> Vec<Arc<Report>> {

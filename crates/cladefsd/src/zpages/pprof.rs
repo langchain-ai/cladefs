@@ -44,12 +44,6 @@ const HUNG_UP_EVERY: Duration = Duration::from_millis(250);
 // The process's profiler, which samples every thread of it: one profile at a time for the process.
 static PROFILING: AtomicBool = AtomicBool::new(false);
 
-/// cladefs: whether a profile is being taken: for tests that watch one end.
-#[cfg(test)]
-pub(crate) fn taken() -> bool {
-    PROFILING.load(Ordering::Acquire)
-}
-
 /// cladefs: the profile being taken, the only one, until it drops, however it does.
 struct Profiling;
 

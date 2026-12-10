@@ -441,12 +441,6 @@ pub(crate) struct Refresher {
     /// newly-retired packs as absent (board 16643, review 841 #4935).
     retired_probe_pass: AtomicU64,
     retired_probe_absent_gen: Mutex<super::Bounded<Arc<str>, u64>>,
-    #[cfg(test)]
-    known_manifests_len: AtomicU64,
-    #[cfg(test)]
-    known_packs_len: AtomicU64,
-    #[cfg(test)]
-    known_packs_evictions: AtomicU64,
 }
 
 impl Refresher {
@@ -465,12 +459,6 @@ impl Refresher {
             retired_probe_errors: Mutex::new(super::Bounded::new(EVICTED_PROGRESS_LIMIT, |_| 1)),
             retired_probe_pass: AtomicU64::new(0),
             retired_probe_absent_gen: Mutex::new(super::Bounded::new(super::RETIRED_LIMIT, |_| 1)),
-            #[cfg(test)]
-            known_manifests_len: AtomicU64::new(0),
-            #[cfg(test)]
-            known_packs_len: AtomicU64::new(0),
-            #[cfg(test)]
-            known_packs_evictions: AtomicU64::new(0),
         }
     }
 
@@ -532,11 +520,6 @@ impl Refresher {
     fn drain_prioritized_retired(&self, mut should_remove: impl FnMut(&Arc<str>) -> bool) {
         let mut queue = self.prioritized_retired_probes.lock().unwrap();
         queue.retain(|key| !should_remove(key));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_prioritized_retired_probes(&self) -> bool {
-        !self.prioritized_retired_probes.lock().unwrap().is_empty()
     }
 
     pub(crate) fn record_retired_probe_error(&self, key: &Arc<str>, err: String) {
@@ -624,27 +607,6 @@ impl Refresher {
             .is_some_and(|&(fp, mh)| fp == expected_fp && mh == meta_hash)
     }
 
-    #[cfg(test)]
-    pub(crate) fn known_counts(&self) -> (u64, u64) {
-        (
-            self.known_manifests_len.load(Ordering::Acquire),
-            self.known_packs_len.load(Ordering::Acquire),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn known_packs_evictions(&self) -> u64 {
-        self.known_packs_evictions.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn record_known(&self, manifests: usize, packs: usize, pack_evictions: u64) {
-        self.known_manifests_len.store(manifests as u64, Ordering::Release);
-        self.known_packs_len.store(packs as u64, Ordering::Release);
-        self.known_packs_evictions.store(pack_evictions, Ordering::Release);
-    }
-
-    #[cfg(not(test))]
     fn record_known(&self, _manifests: usize, _packs: usize, _pack_evictions: u64) {}
 
     /// Records `digest` in the bucket presence filter so evicted negative lookups never skip it.
@@ -676,13 +638,6 @@ impl Refresher {
     /// (review 564 #3629).
     pub(crate) fn might_be_in_bucket(&self, digest: &Digest) -> bool {
         !self.bloom_complete.load(Ordering::Acquire) || self.bucket_bloom.might_contain(digest)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn manifest_advanced(&self, digest: &Digest) -> bool {
-        self.evicted_progress.lock().unwrap().peek(digest).is_some_and(|p| {
-            matches!(p.manifests, PhaseProgress::At { .. } | PhaseProgress::Complete)
-        })
     }
 
     /// Requests a linearizable on-demand refresh of unseen `_cas/index/` manifests (today +

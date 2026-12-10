@@ -1,5 +1,0 @@
-node_modules/
-dist/
-.cloudflare/
-.wrangler/
-src/wasm/

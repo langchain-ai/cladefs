@@ -1121,11 +1121,6 @@ impl TransportActivity {
         self.last_ms.fetch_max(self.now_ms(), Ordering::Release);
     }
 
-    #[cfg(test)]
-    fn last_ms(&self) -> u64 {
-        self.last_ms.load(Ordering::Acquire)
-    }
-
     fn idle_for(&self) -> Duration {
         let now = self.now_ms();
         let last = self.last_ms.load(Ordering::Acquire);

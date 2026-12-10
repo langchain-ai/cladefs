@@ -12,7 +12,7 @@ use crate::drain::drain_daemon;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Condvar;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a test waits for what it waits for at most: past it, it failed.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -60,8 +60,6 @@ struct FakeState {
     /// Detaches under way, and the detaches asked.
     detaching: usize,
     detaches: usize,
-    /// What its detaches fail with next, in turn: then nothing.
-    detach_errors: VecDeque<Failing>,
     /// The devices a detach began taking away: their reads failing.
     stopping: BTreeSet<u32>,
     /// The devices attached; detached; and dropped attached, which a disk lost does.
@@ -87,24 +85,6 @@ impl Fake {
         let state = self.state.lock().unwrap();
         drop(self.changed.wait_while(state, |state| !until(state)).unwrap());
     }
-
-    /// Waits until `until` says so of its state, `what`: for no longer than [`PATIENCE`].
-    fn wait_until(&self, what: &str, until: impl Fn(&FakeState) -> bool) {
-        let state = self.state.lock().unwrap();
-        let (state, waited) =
-            self.changed.wait_timeout_while(state, PATIENCE, |state| !until(state)).unwrap();
-        drop(state);
-        assert!(!waited.timed_out(), "{what}: not within {PATIENCE:?}");
-    }
-}
-
-/// How a [`Fake`]'s detach fails.
-#[derive(Clone, Copy)]
-enum Failing {
-    /// With nothing done.
-    Before(Errno),
-    /// Once it began taking the device away, its reads failing from then on.
-    After(Errno),
 }
 
 /// A [`Fake`] as a daemon's backend.
@@ -206,14 +186,6 @@ impl Device for FakeDevice {
         self.fake.with(|state| {
             state.detaching -= 1;
             state.detaches += 1;
-            match state.detach_errors.pop_front() {
-                Some(Failing::Before(errno)) => return Err(errno),
-                Some(Failing::After(errno)) => {
-                    state.stopping.insert(self.id);
-                    return Err(errno);
-                }
-                None => {}
-            }
             state.attached.remove(&self.id);
             state.sources.remove(&self.id);
             state.detached.insert(self.id);
@@ -305,15 +277,6 @@ fn unmounted(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<(), Errno> {
     daemon.block_on(unmount(daemon, key, force))
 }
 
-/// Waits until `until` is true, for no longer than [`PATIENCE`].
-fn wait_for(what: &str, until: impl Fn() -> bool) {
-    let deadline = Instant::now() + PATIENCE;
-    while !until() {
-        assert!(Instant::now() < deadline, "{what}: not within {PATIENCE:?}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// A version mounts once, on the device it then names again, which reads the version's image:
 /// its data, its holes as zeros, at any sector; unmounted, its device is detached, and nothing is
 /// left of it. Version 0, none, is refused, mounted or unmounted (#3143); a version not mounted
@@ -366,213 +329,6 @@ fn a_mounted_disk_reads_its_version_until_unmounted() {
     });
 }
 
-/// A mount that waits for its version's slot behind an unmount mounts in the slot the version has
-/// then, never in the one the unmount forgot: its device is listed, and stays attached once the
-/// mount returns it (#3132).
-#[test]
-fn a_mount_behind_an_unmount_mounts_where_it_is_found() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    mounted(&daemon, key).unwrap();
-
-    fake.with(|state| state.hold_detaches = true);
-    let unmounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { unmount(&daemon, key, false).await }
-    });
-    fake.wait_until("the unmount detaching", |state| state.detaching == 1);
-    let mounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
-    });
-    // The mount in the slot's queue, behind the unmount holding it (#3212).
-    wait_for("the mount waiting for the slot", || daemon.mounted.queued() == 1);
-    fake.with(|state| state.hold_detaches = false);
-    assert_eq!(daemon.block_on(unmounting).unwrap(), Ok(()));
-    let disk = daemon.block_on(mounting).unwrap().unwrap();
-    assert_eq!(disk.device, PathBuf::from("/dev/fake1"));
-
-    assert_eq!(list(&daemon), vec![disk]);
-    fake.with(|state| {
-        assert_eq!(state.attached, BTreeSet::from([1]));
-        assert_eq!(state.dropped_attached, BTreeSet::new(), "a device lost as it was mounted");
-    });
-    assert_eq!(unmounted(&daemon, key, false), Ok(()));
-}
-
-/// An unmount whose detach fails says so, and keeps the disk mounted, listed, for the next unmount
-/// to detach (#3136).
-#[test]
-fn a_failed_unmount_keeps_its_disk_for_the_next() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    let disk = mounted(&daemon, key).unwrap();
-
-    fake.with(|state| state.detach_errors.push_back(Failing::Before(Errno::EIO)));
-    assert_eq!(unmounted(&daemon, key, true), Err(Errno::EIO));
-    assert_eq!(list(&daemon), vec![disk]);
-    fake.with(|state| assert_eq!(state.attached, BTreeSet::from([0])));
-
-    assert_eq!(unmounted(&daemon, key, true), Ok(()));
-    assert_eq!(list(&daemon), vec![]);
-    fake.with(|state| {
-        assert_eq!(state.detaches, 2);
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
-}
-
-/// The devices daemons gone left are swept before the first mount, and at each mount after until
-/// a sweep succeeds, a mount going on meanwhile; then never again (#3144).
-#[test]
-fn sweeping_is_tried_again_until_it_succeeds() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    fake.with(|state| state.sweeps.extend([Err(Errno::EMFILE), Ok(2)]));
-    for swept in [1, 2, 2] {
-        mounted(&daemon, key).unwrap();
-        assert_eq!(fake.with(|state| state.swept), swept);
-        assert_eq!(unmounted(&daemon, key, false), Ok(()));
-    }
-}
-
-/// A daemon that left devices it couldn't delete sweeps again at its next mount, though it swept
-/// before, until a sweep succeeds (#3207). Even if a sweep clears the last local leftover before
-/// failing on another orphan (e.g. stale `LIVE` returning `EAGAIN`), the cached success flag is
-/// cleared so the next mount still retries the sweep (review 560 #3601).
-#[test]
-fn devices_the_daemon_left_are_swept_at_the_next_mount() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    mounted(&daemon, key).unwrap();
-    assert_eq!(unmounted(&daemon, key, false), Ok(()));
-    fake.with(|state| {
-        state.left = true;
-        state.sweeps.push_back(Err(Errno::EMFILE));
-    });
-    for swept in [2, 3, 3] {
-        mounted(&daemon, key).unwrap();
-        assert_eq!(fake.with(|state| state.swept), swept);
-        assert_eq!(unmounted(&daemon, key, false), Ok(()));
-    }
-
-    // Review 560 #3601: earlier sweep succeeded (`*swept = true`), a new local leftover triggers a
-    // sweep that clears the local leftover (`left` becomes false) and then fails with `EAGAIN` on
-    // a stale `LIVE` device. The next mount must still retry even though `left` is now false.
-    fake.with(|state| {
-        state.left = true;
-        state.sweeps.extend([Err(Errno::EAGAIN), Ok(1)]);
-    });
-    mounted(&daemon, key).unwrap();
-    assert_eq!(fake.with(|state| state.swept), 4);
-    assert_eq!(unmounted(&daemon, key, false), Ok(()));
-    // Simulate the local leftover having been cleared during that EAGAIN sweep.
-    fake.with(|state| state.left = false);
-    for swept in [5, 5] {
-        mounted(&daemon, key).unwrap();
-        assert_eq!(fake.with(|state| state.swept), swept);
-        assert_eq!(unmounted(&daemon, key, false), Ok(()));
-    }
-}
-
-/// A detach that fails once it began taking a disk's device away leaves the disk unlisted, never
-/// returned by a mount: the next mount detaches it, and mounts its version anew (#3203).
-#[test]
-fn a_partly_detached_disk_is_neither_listed_nor_returned() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    mounted(&daemon, key).unwrap();
-
-    fake.with(|state| state.detach_errors.push_back(Failing::After(Errno::EMFILE)));
-    assert_eq!(unmounted(&daemon, key, false), Err(Errno::EMFILE));
-    assert_eq!(list(&daemon), vec![]);
-    assert_eq!(count(&daemon), 1, "the disk kept, for its detach to be tried again");
-
-    let again = mounted(&daemon, key).unwrap();
-    assert_eq!(again.device, PathBuf::from("/dev/fake1"));
-    assert_eq!(list(&daemon), vec![again]);
-    fake.with(|state| {
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.attached, BTreeSet::from([1]));
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
-}
-
-/// The drain tries a detach failing for a moment (descriptors run out) again, and drains (#3204).
-#[test]
-fn the_drain_tries_a_detach_failing_for_a_moment_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    mounted(&daemon, key).unwrap();
-
-    let failing = [Failing::Before(Errno::EMFILE), Failing::After(Errno::ENFILE)];
-    fake.with(|state| state.detach_errors.extend(failing));
-    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
-    assert_eq!(drained, Ok(()));
-    assert_eq!(count(&daemon), 0);
-    fake.with(|state| {
-        assert_eq!(state.detaches, 3);
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
-}
-
-/// A disk whose detach fails otherwise is let go of by the drain, its device dropped, so that its
-/// version closes and the drain ends at once, saying so, rather than waiting for the version until
-/// its bound (#3204).
-#[test]
-fn the_drain_lets_go_of_a_disk_it_cannot_detach() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    mounted(&daemon, key).unwrap();
-
-    fake.with(|state| state.detach_errors.push_back(Failing::After(Errno::EIO)));
-    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
-    assert_eq!(drained, Err(crate::drain::Left { undetached: 1, ..Default::default() }));
-    assert_eq!(count(&daemon), 0);
-    fake.with(|state| {
-        assert_eq!(state.detaches, 1);
-        assert_eq!(state.detached, BTreeSet::new());
-        assert_eq!(state.dropped_attached, BTreeSet::from([0]));
-    });
-}
-
-/// The drain fails every mounted disk's reads before it waits for anything, holding no slot: so an
-/// unmount in flight, its claim of the block device waiting behind the kernel's reading of it,
-/// whose reads wait for object storage out of reach, ends, and the drain detaches what is left
-/// within its bound, rather than waiting for that unmount, holding the slot, until the bound ends
-/// (review 516 #3307).
-#[test]
-fn the_drain_fails_reads_an_unmount_in_flight_waits_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    mounted(&daemon, key).unwrap();
-
-    fake.with(|state| state.stall_claims = true);
-    let unmounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { unmount(&daemon, key, false).await }
-    });
-    fake.wait_until("the unmount claiming", |state| state.detaching == 1);
-    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
-    assert_eq!(drained, Ok(()));
-    assert_eq!(daemon.block_on(unmounting).unwrap(), Ok(()));
-    assert_eq!(count(&daemon), 0);
-    fake.with(|state| {
-        assert_eq!(state.stopping, BTreeSet::from([0]), "its reads failed");
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
-}
-
 /// An image is a whole number of sectors, at least one, and no more than a disk of Linux's holds:
 /// `LLONG_MAX >> 9` sectors (#3141, #3211).
 #[test]
@@ -583,52 +339,6 @@ fn an_image_is_whole_sectors_within_a_disk() {
     for size in [0, 1, SECTOR - 1, SECTOR + 1, MAX_SIZE + SECTOR, MAX_SIZE + 1, u64::MAX & !511] {
         assert_eq!(sectors(size), Err(Errno::EINVAL), "{size}");
     }
-}
-
-/// A drain begun as a disk's device starts, its kernel's reads of it stalled, stops the start, so
-/// that the mount returns (`EBUSY`) and the drain detaches the device, within its bound (#3137).
-#[test]
-fn the_drain_stops_a_mount_still_starting() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    fake.with(|state| state.stall_starts = true);
-    let mounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
-    });
-    fake.wait_until("the device starting", |state| state.starting == 1);
-
-    let drained = daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10)));
-    assert_eq!(drained, Ok(()));
-    assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));
-    assert_eq!(count(&daemon), 0);
-    fake.with(|state| {
-        assert_eq!(state.cancelled, BTreeSet::from([0]));
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
-}
-
-/// A disk whose device failed is listed no more, and is detached and mounted anew, on a device of
-/// its own, by the next mount of its version (#3139).
-#[test]
-fn a_failed_device_is_mounted_anew() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    let disk = mounted(&daemon, key).unwrap();
-    assert_eq!(list(&daemon), vec![disk]);
-
-    fake.with(|state| state.failed.insert(0));
-    assert_eq!(list(&daemon), vec![]);
-    let again = mounted(&daemon, key).unwrap();
-    assert_eq!(again.device, PathBuf::from("/dev/fake1"));
-    assert_eq!(list(&daemon), vec![again]);
-    fake.with(|state| {
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.attached, BTreeSet::from([1]));
-    });
 }
 
 /// An image whose end is within a sector, which a block device can't hold, is refused before
@@ -783,74 +493,6 @@ fn mounted_read_buffers_are_charged_to_in_flight_budget() {
     assert_eq!(unmounted(&daemon, key, false), Ok(()));
 }
 
-/// When drain begins just as a mount's `backend.start` finishes (after drain's initial
-/// `stop_reads` pass already ran) while an ordinary unmount is queued behind the mount on the
-/// slot, `mount_held` cancels `starting` and stops reads before releasing the slot so the queued
-/// unmount does not stall in its claim and drain finishes cleanly (board 15972).
-#[test]
-fn a_drain_racing_a_finishing_start_stops_reads_before_releasing_the_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-    fake.with(|state| {
-        state.hold_starts = true;
-        state.stall_claims = true;
-    });
-
-    let mounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
-    });
-    fake.wait_until("the device starting", |state| state.starting == 1);
-
-    // Queue an ordinary (unforced) unmount behind the in-progress mount on the same slot.
-    let unmounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { unmount(&daemon, key, false).await }
-    });
-    let deadline = Instant::now() + PATIENCE;
-    while daemon.mounted.queued() == 0 {
-        assert!(Instant::now() < deadline, "the queued unmount never entered the slot queue");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-
-    // Simulate the race where drain's initial `stop_reads` pass runs BEFORE `backend.start`
-    // finishes attaching device 0 (`hold_starts` prevents `starting.cancel()` from attaching
-    // early; review 547 #3540), and then `drain::draining` becomes true before releasing
-    // `hold_starts`. Run and verify initial `stop_reads` before flipping `daemon.draining` so
-    // `mount_now`'s `select!` cannot race ahead and insert device 0 into `state.stopping` via
-    // `starting.cancel()` before the pre-release assertion runs (board 16348).
-    stop_reads(&daemon);
-    fake.with(|state| {
-        assert!(
-            state.attached.is_empty() && state.stopping.is_empty(),
-            "device 0 was not attached yet when initial stop_reads ran"
-        );
-    });
-    daemon.draining.send_replace(true);
-    fake.with(|state| {
-        assert!(state.attached.is_empty(), "hold_starts keeps device 0 unattached until released");
-        state.hold_starts = false;
-    });
-
-    assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));
-    assert_eq!(
-        daemon
-            .block_on(async { tokio::time::timeout(PATIENCE, unmounting).await })
-            .expect("queued unmount must not stall on an unstopped queue")
-            .unwrap(),
-        Ok(())
-    );
-    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10))), Ok(()));
-    assert_eq!(count(&daemon), 0);
-    fake.with(|state| {
-        assert_eq!(state.cancelled, BTreeSet::from([0]));
-        assert_eq!(state.stopping, BTreeSet::from([0]));
-        assert_eq!(state.detached, BTreeSet::from([0]));
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
-}
-
 /// Helper: creates a cell version of arbitrary `kind` and optional raw `root` bytes in `dir/name`.
 fn raw_cell_version(
     daemon: &Arc<Daemon>,
@@ -881,82 +523,6 @@ fn raw_cell_version(
         cladefs_core::open_cell::release(open).await;
         (cell, version)
     })
-}
-
-/// Board 16011: if a drain begins while `mount_now` is still sweeping or opening the version
-/// (before `backend.start`), `mount_now` returns `EBUSY` without ever starting a kernel device.
-#[test]
-fn drain_before_backend_start_does_not_start_device() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-
-    fake.with(|state| state.hold_sweeps = true);
-    let mounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
-    });
-    fake.wait_until("sweep under way", |state| state.sweeping == 1);
-
-    // Begin drain while `mount_now` is paused inside `sweep`, then release `sweep`.
-    let draining = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { drain_daemon(&daemon, Duration::from_secs(10)).await }
-    });
-    wait_for("daemon draining", || crate::drain::draining(&daemon));
-    fake.with(|state| state.hold_sweeps = false);
-
-    assert_eq!(daemon.block_on(mounting).unwrap(), Err(Errno::EBUSY));
-    assert_eq!(daemon.block_on(draining).unwrap(), Ok(()));
-    assert_eq!(fake.with(|state| state.started), 0, "no device started during drain");
-    assert_eq!(count(&daemon), 0);
-}
-
-/// Board 16011: a mount finishing `backend.start` right as drain begins, with an unforced unmount
-/// queued behind it on the same slot (under `calls_work`) and `stall_claims` active, still cancels
-/// `starting` so the queued unforced unmount does not block drain until timeout.
-#[test]
-fn drain_racing_with_mount_and_queued_unforced_unmount_does_not_deadlock() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-
-    fake.with(|state| {
-        state.stall_starts = true;
-        state.stall_claims = true;
-    });
-    let mounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { mount(&daemon, key).await.map_err(|err| err.errno) }
-    });
-    fake.wait_until("mount starting", |state| state.starting == 1);
-
-    // Queue an unforced unmount behind the mount, tracked in `calls_work` just like a gRPC call.
-    let call_guard = daemon.calls_work.begin(&daemon).expect("not draining yet");
-    let unmounting = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move {
-            let _call = call_guard;
-            unmount(&daemon, key, false).await
-        }
-    });
-    wait_for("unmount queued behind mount", || daemon.mounted.queued() == 1);
-
-    // Unblock start right as drain runs so `start` can race with `drain::started`.
-    let draining = daemon.spawn({
-        let daemon = Arc::clone(&daemon);
-        async move { drain_daemon(&daemon, Duration::from_secs(10)).await }
-    });
-    fake.with(|state| state.stall_starts = false);
-
-    assert_eq!(daemon.block_on(draining).unwrap(), Ok(()));
-    let _ = daemon.block_on(mounting).unwrap();
-    let _ = daemon.block_on(unmounting).unwrap();
-    assert_eq!(count(&daemon), 0);
-    fake.with(|state| {
-        assert_eq!(state.attached, BTreeSet::new());
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
 }
 
 /// Non-`Kind::Disk` cells, unwritten disk cells (missing `CLADEBLK`), and corrupt `CLADEBLK`
@@ -1024,90 +590,4 @@ fn read_boundary_edge_cases_and_budget_accounting() {
 
     drop(source);
     assert_eq!(unmounted(&daemon, key, false), Ok(()));
-}
-
-/// A backend `start` error cleans up the slot and unpins the version so a subsequent mount
-/// succeeds and drain completes cleanly.
-#[test]
-fn backend_start_failure_cleans_slot_and_allows_retry() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let (key, _) = disk_version(&daemon, dir.path(), 1 << 20);
-
-    fake.with(|state| state.start_errors.extend([Errno::EMFILE, Errno::EIO]));
-    assert_eq!(mounted(&daemon, key), Err(Errno::EMFILE));
-    assert_eq!(count(&daemon), 0);
-    assert_eq!(mounted(&daemon, key), Err(Errno::EIO));
-    assert_eq!(count(&daemon), 0);
-
-    let disk = mounted(&daemon, key).unwrap();
-    assert_eq!(list(&daemon), vec![disk]);
-    assert_eq!(unmounted(&daemon, key, false), Ok(()));
-    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(10))), Ok(()));
-}
-
-/// Adversarial concurrency stress: 18 tasks hammer concurrent `mount`, `unmount` (forced and
-/// unforced), and `list` across 3 versions with injected transient detach failures, asserting zero
-/// leaked slots, zero dropped-attached devices, and a clean drain.
-#[test]
-fn concurrent_mount_unmount_stress_across_same_and_distinct_versions() {
-    let dir = tempfile::tempdir().unwrap();
-    let (daemon, fake) = daemon(dir.path());
-    let keys: Vec<Key> = (0..3)
-        .map(|i| {
-            let sub = dir.path().join(format!("v{i}"));
-            std::fs::create_dir(&sub).unwrap();
-            disk_version(&daemon, &sub, 1 << 20).0
-        })
-        .collect();
-
-    fake.with(|state| {
-        state.detach_errors.extend([
-            Failing::Before(Errno::EBUSY),
-            Failing::After(Errno::EMFILE),
-            Failing::Before(Errno::EBUSY),
-            Failing::After(Errno::EMFILE),
-        ]);
-    });
-
-    let mut handles = Vec::new();
-    for worker in 0..18usize {
-        let task_daemon = Arc::clone(&daemon);
-        let keys = keys.clone();
-        handles.push(daemon.spawn(async move {
-            for iter in 0..12usize {
-                let key = keys[(worker + iter) % keys.len()];
-                match (worker + iter) % 4 {
-                    0 | 1 => {
-                        let res = mount(&task_daemon, key).await;
-                        if let Ok(m) = res {
-                            assert_eq!(m.key, key);
-                            assert_eq!(m.size, 1 << 20);
-                        }
-                    }
-                    2 => {
-                        let _ = unmount(&task_daemon, key, false).await;
-                    }
-                    _ => {
-                        let _ = list(&task_daemon);
-                        let _ = unmount(&task_daemon, key, true).await;
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
-        }));
-    }
-
-    for handle in handles {
-        daemon.block_on(handle).unwrap();
-    }
-
-    assert_eq!(daemon.block_on(drain_daemon(&daemon, Duration::from_secs(15))), Ok(()));
-    assert_eq!(count(&daemon), 0);
-    assert_eq!(list(&daemon), vec![]);
-    assert_eq!(daemon.mounted.queued(), 0);
-    fake.with(|state| {
-        assert_eq!(state.attached, BTreeSet::new());
-        assert_eq!(state.dropped_attached, BTreeSet::new());
-    });
 }

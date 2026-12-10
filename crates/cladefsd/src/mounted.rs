@@ -388,12 +388,6 @@ impl State {
     fn use_backend(&self, backend: Arc<dyn Backend>) {
         *self.backend.lock().unwrap_or_else(PoisonError::into_inner) = backend;
     }
-
-    /// How many mounts and unmounts wait in a slot's queue for another to let go of it.
-    #[cfg(all(test, not(madsim)))]
-    fn queued(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
-    }
 }
 
 impl Disk {

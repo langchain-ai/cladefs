@@ -2171,17 +2171,6 @@ impl Cas {
         true
     }
 
-    /// Test helper releasing `pack_key` from `pending_reconcile_packs` when no conflict quarantine
-    /// is active on `pack_key`.
-    #[cfg(test)]
-    pub(crate) fn clear_pending_reconcile(&self, pack_key: &str) {
-        let mut pending = self.pending_reconcile_packs.lock().unwrap();
-        let quarantined = self.conflict_quarantined_packs.lock().unwrap();
-        if !quarantined.keys.contains_key(pack_key) {
-            pending.remove(pack_key);
-        }
-    }
-
     /// Whether `pack_key` was retired as a missing (`404 NotFound`) or corrupt bucket pack
     /// (review 563 #3623).
     pub(crate) fn is_pack_retired(&self, pack_key: &str) -> bool {
@@ -2437,17 +2426,7 @@ impl Cas {
     /// does not appear in `replacement`, records the replacement's allowed coordinate set (or a
     /// compact `RejectAll` marker when `replacement` exceeds the exact-entry budget) in
     /// `replaced_packs` so cleared hints or evicted digests from stale manifests/action wrappers
-    /// can never be re-learned, and keeps `pack_key` unblacklisted so `replacement` stays
-    /// discoverable (board 16140, review 615 #3863, review 620 #3911, review 622 #3922, board
-    /// 16175 / review 626 #3958). Does NOT clear a whole-pack retirement in `retired_packs`; only
-    /// generation-checked live bucket pack reads ([`Self::replace_pack_entries_if_current`]) have
-    /// authority to un-retire a pack (review 652 #4080).
-    #[cfg(test)]
-    pub(crate) fn replace_pack_entries(&self, pack_key: &Arc<str>, replacement: &format::Table) {
-        let _ = self.replace_pack_entries_inner(pack_key, replacement, u64::MAX, false);
-    }
-
-    /// Manifest-driven variant of [`Self::replace_pack_entries`]: atomically checks that
+    /// Manifest-driven variant of `replace_pack_entries_inner`: atomically checks that
     /// `pack_key` is neither actively conflict-quarantined nor already whole-pack retired before
     /// clearing `pending_reconcile_packs` and installing `replacement` (review 652 #4080).
     fn replace_pack_entries_from_manifest(&self, pack_key: &Arc<str>, replacement: &format::Table) {
@@ -2972,45 +2951,6 @@ impl Cas {
 
     /// Notes that the blob `sha` is in the bucket at `remote`, as a read of it there, checked, or
     /// this host's upload of it, says, and directly attaches it to any queued/pending action
-    /// output waiting on `sha` so small `index_entries` cannot lose post-admission uploads
-    /// (review 563 #3620). Never promotes a key still in `pending_reconcile_packs` or overrides a
-    /// `replaced_packs` invalidation so delayed range reads from a pre-replacement generation
-    /// cannot restore stale coordinates or erase the replacement allowlist (board 16140, review
-    /// 622 #3921).
-    #[cfg(test)]
-    pub(crate) fn confirm_remote(&self, sha: Sha, remote: Remote) {
-        let digest = Digest { sha, size: remote.stored.raw_len };
-        {
-            let mut index = self.index.lock().unwrap();
-            let mut retired = self.retired.lock().unwrap();
-            let mut retired_packs = self.retired_packs.lock().unwrap();
-            let replaced = self.replaced_packs.lock().unwrap();
-            let pending_reconcile = self.pending_reconcile_packs.lock().unwrap();
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            if replaced.rejects(sha, &remote) || pending_reconcile.contains(&remote.key) {
-                return;
-            }
-            retired.remove(&(sha, remote.clone()));
-            retired_packs.remove(&remote.key);
-            index.update(sha, |entry| {
-                if entry.is_retired_coord(&remote) {
-                    entry.retired = None;
-                }
-                entry.size = remote.stored.raw_len;
-                if entry.hinted.as_ref() == Some(&remote) {
-                    entry.hinted = None;
-                }
-                entry.set_remote(remote.clone(), true);
-            });
-            // Advance this pack's fence epoch so a delayed 404 from before this upload completed
-            // cannot retire the newly uploaded pack (review 680 #4290).
-            quarantined.bump_pack(&remote.key);
-            self.uploads.confirm_output(&sha, &remote);
-        }
-        self.refresher.note_bucket_digest(digest);
-        self.refresher.capture_discovered(digest, &remote);
-    }
-
     /// Attaches a manifest/pack-recovered bucket coordinate to any queued action waiting on `sha`
     /// unless `(sha, remote)` is retired, under strict `index -> retired -> retired_packs ->
     /// replaced_packs -> pending_reconcile_packs -> progress` lock order (review 563 #3620).
@@ -3216,40 +3156,6 @@ impl Cas {
             }));
         }
         true
-    }
-
-    /// Forgets that the blob `sha` is in the bucket at `remote`: it isn't, or isn't the blob
-    /// (review 501 finding 3162); noted so in both `index` and `retired` so that eviction cannot
-    /// resurrect it from old manifests (review 509 finding 3224, review 562 #3607).
-    #[cfg(test)]
-    pub(crate) fn retire(&self, sha: &Sha, remote: &Remote) {
-        {
-            let mut index = self.index.lock().unwrap();
-            index.edit(sha, |entry| {
-                if entry.remote.as_ref() == Some(remote) {
-                    entry.clear_remote();
-                }
-                if entry.hinted.as_ref() == Some(remote) {
-                    entry.hinted = None;
-                }
-                entry.retire_coord(remote.clone(), RetireReason::PayloadCorrupt);
-            });
-            self.retired
-                .lock()
-                .unwrap()
-                .insert((*sha, remote.clone()), RetireReason::PayloadCorrupt);
-            let mut quarantined = self.conflict_quarantined_packs.lock().unwrap();
-            quarantined.bump_coord(*sha, remote);
-            // Hold `index` across `uploads.retire` so clearing `index`/`retired` and invalidating
-            // waiting / in-flight action admissions happen atomically under strict
-            // `index` -> `retired` -> `conflict_quarantined_packs` -> `progress` lock order (review
-            // 527 finding 3395, board 15996, board 16259).
-            self.uploads.retire(sha, remote);
-            self.mark_pending_alternate_lookup(std::iter::once(Digest {
-                sha: *sha,
-                size: remote.stored.raw_len,
-            }));
-        }
     }
 
     /// Forgets that `holder` holds the blob `sha`: it said it doesn't.

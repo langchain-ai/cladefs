@@ -1678,19 +1678,6 @@ pub fn remove_verified_unmade_dir_on(
     }
 }
 
-/// Test hook running `after_pin` immediately after the initial descriptor `fstat` and `store`
-/// verification, before unlinking or touching the footprint ledger (review 688 #4315).
-#[cfg(all(test, unix, not(madsim)))]
-pub(crate) fn remove_verified_unmade_dir_after_pin_on(
-    host: &Host,
-    cell_dir: &Path,
-    expected_inode: Option<(u64, u64)>,
-    expected_cell: Option<CellId>,
-    after_pin: impl FnOnce(),
-) -> Result<(), Error> {
-    remove_verified_unmade_dir_unix(host, cell_dir, expected_inode, expected_cell, after_pin)
-}
-
 #[cfg(all(unix, not(madsim)))]
 fn remove_verified_unmade_dir_unix(
     host: &Host,
@@ -1805,27 +1792,6 @@ pub fn discard_created_unmade_dir_on(
             }
         }
     }
-}
-
-/// Test hook running `after_pin` immediately after the initial descriptor `fstat` and `store`
-/// verification, before unlinking or touching the footprint ledger (review 688 #4315).
-#[cfg(all(test, unix, not(madsim)))]
-pub(crate) fn discard_created_unmade_dir_after_pin_on(
-    host: &Host,
-    cell_dir: &Path,
-    expected_inode: Option<(u64, u64)>,
-    expected_cell: Option<CellId>,
-    owned_head: Option<bucket_cell::lifecycle::UnmadeHead>,
-    after_pin: impl FnOnce(),
-) {
-    discard_created_unmade_dir_unix(
-        host,
-        cell_dir,
-        expected_inode,
-        expected_cell,
-        owned_head,
-        after_pin,
-    );
 }
 
 #[cfg(all(unix, not(madsim)))]

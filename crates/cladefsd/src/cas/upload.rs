@@ -498,16 +498,6 @@ impl Uploads {
         Ok(PublishAdmission { uploads: self, entry_id, active: true })
     }
 
-    /// Hands it the result of `action`, to write to the bucket once its outputs are there: in
-    /// place of those of the action handed before and not being written, done as it is (review
-    /// 509 finding 3235), and after one being written (review 501 finding 3154), so that the last
-    /// handed is the one the bucket keeps.
-    #[cfg(test)]
-    pub(crate) fn publish(&self, action: Sha, kept: Arc<ActionResult>) {
-        let admission = self.admit_resolved(kept).expect("test action admission within cap");
-        admission.publish(action);
-    }
-
     fn publish_admitted(&self, entry_id: u64, action: Sha) {
         let mut progress = self.progress.lock().unwrap();
         let Some(kept) = progress.pending.remove(&entry_id) else {
@@ -779,23 +769,6 @@ impl Uploads {
         for (entry_id, idxs) in newly_placed {
             progress.by_sha.entry(*sha).or_default().entry(entry_id).or_default().extend(idxs);
         }
-    }
-
-    /// How many action results are outstanding, as numbered: one an action, however many of its
-    /// results replaced each other.
-    #[cfg(test)]
-    pub(crate) fn outstanding(&self) -> usize {
-        self.progress.lock().unwrap().actions_left.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn published_mark(&self) -> u64 {
-        *self.published.borrow()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn kick(&self) {
-        self.kicked.notify_one();
     }
 
     /// Enqueues recovered legacy `.up` packs that lack a durable bucket manifest and requests an

@@ -58,14 +58,6 @@ cladefs_rust_library(
     deps = _TEST_LIB_DEPS + all_crate_deps(normal = True),
 )
 
-cladefs_rust_binary(
-    name = "cladefs-rewind-driver",
-    srcs = ["src/bin/cladefs-rewind-driver.rs"],
-    proc_macro_deps = all_crate_deps(proc_macro = True),
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = [":sqlite_cladefs"] + _PROD_DEPS + all_crate_deps(normal = True),
-)
-
 cladefs_rust_test(
     name = "sqlite_cladefs_test",
     aliases = MADSIM_TOKIO_ALIAS,

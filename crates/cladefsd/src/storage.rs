@@ -63,29 +63,9 @@ pub(crate) fn install_daemon_bucket_on(
         .clone()
 }
 
-/// Whether the cells opened upload only when something waits for an upload
-/// ([`uploads_when_asked`]).
-#[cfg(test)]
-static UPLOADS_WHEN_ASKED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Has the cells opened from now on upload only when something waits for an upload (a fork, a
-/// sync, a commit stalled at the lag's bound, the cell closing), never as their interval runs
-/// out, as `bucket::fork_faults`' cells do. For tests that set a failpoint to fail once for one
-/// cell's work: failpoints are the process's, and another cell's uploader, woken by its
-/// interval, would pass it first (TASK-157).
-#[cfg(test)]
-pub(super) fn uploads_when_asked() {
-    UPLOADS_WHEN_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// How long `daemon`'s cells' durable commits wait at most before uploading (`[bucket].upload_interval_secs`,
-/// or the uploader's default; in a test that asked for it, until something waits for an upload).
+/// or the uploader's default).
 pub(super) fn upload_interval_on(daemon: &Daemon) -> std::time::Duration {
-    #[cfg(test)]
-    if UPLOADS_WHEN_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
-        return std::time::Duration::MAX;
-    }
     daemon
         .default_upload_interval
         .get()
@@ -93,13 +73,8 @@ pub(super) fn upload_interval_on(daemon: &Daemon) -> std::time::Duration {
         .unwrap_or_else(|| local_cell::upload::Options::default().interval)
 }
 
-/// Whether closed segments wake cell uploaders immediately without waiting for `upload_interval`:
-/// true in production, false when a test paused background uploads via [`uploads_when_asked`].
+/// Whether closed segments wake cell uploaders immediately without waiting for `upload_interval`.
 pub(super) fn upload_closed() -> bool {
-    #[cfg(test)]
-    if UPLOADS_WHEN_ASKED.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
     true
 }
 

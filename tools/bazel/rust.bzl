@@ -71,13 +71,13 @@ _REWIND_COV_LIB_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS
 
 _REWIND_COV_BIN_FLAGS = _REWIND_PROBES_FLAGS + _REWIND_SANCOV_FLAGS + select({
     "//tools/bazel:rewind_sancov_enabled": [
-        "-Clink-arg=-Wl,-T,$(location //tools/rewind:rewind-cov.ld)",
+        "-Clink-arg=-Wl,-T,$(location //tools/bazel:rewind-cov.ld)",
     ],
     "//conditions:default": [],
 })
 
 _REWIND_COV_BIN_DATA = select({
-    "//tools/bazel:rewind_sancov_enabled": ["//tools/rewind:rewind-cov.ld"],
+    "//tools/bazel:rewind_sancov_enabled": ["//tools/bazel:rewind-cov.ld"],
     "//conditions:default": [],
 })
 

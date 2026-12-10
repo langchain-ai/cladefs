@@ -33,7 +33,7 @@ usual choices give up at least one.
 - **virtio-fs with DAX** shares the host's page cache, but the filesystem is on the host, so every
   `stat`, `create` or `readdir` the guest has not cached is a round trip out of the VM. cladefs
   began this way, and measured creates, cold stats, readdirs and unlinks at 8 to 55 times ext4's
-  cost under nested KVM ([doc-2](<docs/design/doc-2 - Guest-owned-metadata-Fxfs-in-the-guest-kernel-over-a-virtio-extent-store.md>)).
+  cost under nested KVM.
 
 cladefs splits the filesystem where each half is cheap:
 
@@ -55,7 +55,7 @@ device.)*
 
 ## Explainer films
 
-Short animated films, no voice (`explainer/`):
+Short animated films, no voice:
 
 - [How cladefs works](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-overview.mp4), 132 s
 - [Encryption at rest and shredding](https://storage.googleapis.com/echophase-cladefs-explainers/cladefs-encryption.mp4), 62 s
@@ -211,9 +211,9 @@ candidate for the next pin is qualified against the current one under their load
 - **No single-node mode:** the daemon needs a bucket and a fencing token to start. For development
   the bucket may be a directory (`file:///DIR`).
 - **No live followers:** read-only mounts tailing a disk another VM writes were built, frozen and
-  removed (2026-11-22, board 8237; [doc-8](<docs/design/doc-8 - Live-read-only-followers-of-a-mounted-Fxfs.md>)).
+  removed (2026-11-22, board 8237).
 - **No shared volumes:** attaching a read-only base to a running VM's cell, as an Fxfs volume over a
-  base, was removed (2026-11-27, board 14527; [doc-10](<docs/design/doc-10 - Shared-volumes-Fxfs-volumes-over-read-only-bases.md>)):
+  base, was removed (2026-11-27, board 14527):
   cells, versions and forks serve.
 
 ## Try it
@@ -268,8 +268,6 @@ covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM man
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |
 | `specs/` | TLA+ specs of the protocols whose bugs are rare interleavings. |
-| `guide/` | An interactive guide to the code: `cd guide && pnpm install && pnpm dev`. |
-| `explainer/` | The explainer films' sources (`explainer/README.md`); links above. |
 | `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board. |
 | `dead-ends/` | Approaches tried and given up on, each with why. |
 
@@ -281,7 +279,7 @@ covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM man
 - [docs/code.md](docs/code.md): where the code comes from, crate by crate; the Firecracker series; the guest's kernel; updating from Fuchsia.
 - [docs/testing.md](docs/testing.md): the test suites, the qualification of a candidate, the nightly measurement, benchmarks.
 - [docs/memory-ordering.md](docs/memory-ordering.md): atomic protocols and `loom` models.
-- `docs/design/`: the design docs—start with [doc-2](<docs/design/doc-2 - Guest-owned-metadata-Fxfs-in-the-guest-kernel-over-a-virtio-extent-store.md>) (why Fxfs is in the guest), [doc-4](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>) (the device), [doc-13](<docs/design/doc-13 - Copy-on-write-DAX.md>) (copy-on-write DAX), [doc-7](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>) and [doc-14](<docs/design/doc-14 - Local-disk-as-the-buckets-write-ahead-log-and-cache-one-storage-engine.md>) (the bucket and local disk), [doc-12](<docs/design/doc-12 - The-fsync-durability-contract.md>) (what an `fsync` survives), [doc-16](<docs/design/doc-16 - Per-tenant-encryption-at-rest-tenant-KEKs-cell-KEKs-vdisk-DEKs.md>) (encryption), [doc-23](<docs/design/doc-23 - Cells-across-buckets-a-bucket-per-cloud-region-forks-that-span-them.md>) (multi-region buckets), and [doc-25](<docs/design/doc-25 - Ephemeral-cells-host-local-children-of-a-version-migrated-live.md>) (ephemeral cells).
+- `docs/design/`: the design docs—start with [doc-4](<docs/design/doc-4 - Virtio-extent-store-device-specification.md>) (the device), [doc-13](<docs/design/doc-13 - Copy-on-write-DAX.md>) (copy-on-write DAX), [doc-7](<docs/design/doc-7 - Object-storage-how-the-host-keeps-branches-in-S3-and-GCS.md>) and [doc-14](<docs/design/doc-14 - Local-disk-as-the-buckets-write-ahead-log-and-cache-one-storage-engine.md>) (the bucket and local disk), [doc-12](<docs/design/doc-12 - The-fsync-durability-contract.md>) (what an `fsync` survives), [doc-16](<docs/design/doc-16 - Per-tenant-encryption-at-rest-tenant-KEKs-cell-KEKs-vdisk-DEKs.md>) (encryption), [doc-23](<docs/design/doc-23 - Cells-across-buckets-a-bucket-per-cloud-region-forks-that-span-them.md>) (multi-region buckets), and [doc-25](<docs/design/doc-25 - Ephemeral-cells-host-local-children-of-a-version-migrated-live.md>) (ephemeral cells).
 - [AGENTS.md](AGENTS.md): how work on cladefs is done.
 
 cladefs was fxdax (Fxfs plus DAX, the first prototype's name) until TASK-437. Records of what ran

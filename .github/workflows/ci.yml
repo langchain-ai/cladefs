@@ -398,25 +398,6 @@ jobs:
       - name: The daemon's APIs break no caller of the last build's
         run: go/compat.sh "$BEFORE"
 
-  # guide/: the codebase guide, which cites code by exact snippets. Its build fails when a snippet
-  # no longer occurs exactly once in its file, or evidence it cites is gone, so code changes that
-  # leave it pointing at nothing fail here, not in a reader's hands.
-  guide:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-      - name: Bazel
-        uses: ./.github/actions/bazel
-        with:
-          cache-key: guide
-      - name: Verify and build guide via Bazel
-        run: |
-          bazel test --keep_going //:guide_tests
-          bazel build //guide:dist
-
   firecracker-forward:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

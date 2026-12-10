@@ -1305,12 +1305,6 @@ impl Pages {
         self.tree.nodes.len()
     }
 
-    /// How many recycled empty node buffers the tree currently retains.
-    #[cfg(test)]
-    pub fn node_pool_len(&self) -> usize {
-        self.tree.node_pool.len()
-    }
-
     /// Sets the cached radix-tree node cap and immediately evicts excess nodes and pooled buffers
     /// (board 11677).
     pub fn set_max_nodes(&mut self, max_nodes: usize) {

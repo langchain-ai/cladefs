@@ -116,7 +116,6 @@ libcladefs = { path = "crates/libcladefs" }
 unkernel_host = { path = "crates/unkernel_host" }
 v8_wasm = { path = "crates/v8_wasm" }
 cladefs_lisafs_guest = { path = "crates/cladefs_lisafs_guest" }
-cladefs_gofer = { path = "crates/cladefs_gofer" }
 
 # libmachine, the library VMM (crates/libmachine, board 13054), and its guest agent: on the
 # rust-vmm crates (Apache-2.0 OR BSD-3-Clause).

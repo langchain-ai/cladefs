@@ -1809,13 +1809,6 @@ pub(super) fn gauges_on(daemon: &Daemon) -> Vec<(&'static str, &'static str, u64
     gauges
 }
 
-/// The gauges of the process's default daemon (tests).
-#[cfg(not(madsim))]
-#[cfg(test)]
-pub(super) fn gauges() -> Vec<(&'static str, &'static str, u64)> {
-    gauges_on(Daemon::process())
-}
-
 /// `value` as a label's value in Prometheus' text format: its backslashes, double quotes and
 /// newlines escaped.
 fn label_value(value: &str) -> String {

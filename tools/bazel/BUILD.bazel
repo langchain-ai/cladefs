@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@aspect_rules_js//js:defs.bzl", "js_binary")
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_rust//rust:defs.bzl", "rust_library")
@@ -20,17 +19,12 @@ rust_lld_link_dep(
 
 exports_files([
     "firecracker_seccomp_build.rs",
+    "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
     "run_tla.sh",
     "v8.requirements.txt",
-    "vite_build.mjs",
 ])
-
-js_binary(
-    name = "vite_build_tool",
-    entry_point = "vite_build.mjs",
-)
 
 # Enables the deterministic madsim simulation build (doc-24, --config=madsim).
 bool_flag(

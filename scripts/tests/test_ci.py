@@ -261,7 +261,7 @@ class Ci(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             "if [[ $1 == --list ]]; then\n"
             "  printf 'bucket::fork_faults::fail_step: test\\n"
-            "open_cell::tests::holding_follows_the_extents: test\\n"
+            "open_cell::tests::serves_whatever_a_guest_asks: test\\n"
             "open_cell::tests::fast_unit: test\\n'\n"
             "  exit 0\n"
             "fi\n"
