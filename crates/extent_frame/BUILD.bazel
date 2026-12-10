@@ -102,6 +102,7 @@ cladefs_rust_test(
         "//:Cargo.lock",
         "//formats:all",
     ],
+    isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True),
 )

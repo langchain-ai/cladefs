@@ -121,6 +121,12 @@ build:rewind-sancov --//tools/bazel:rewind_sancov=true
 build:rewind-sancov-x86_64 --config=rewind-x86_64
 build:rewind-sancov-x86_64 --//tools/bazel:rewind_sancov=true
 
+# Rustfmt settings live on unconditional `build` (matching clippy.toml below) so toggling
+# `--config=rustfmt` preserves the Skyframe analysis cache.
+build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
+build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build:rustfmt --output_groups=rustfmt_checks
+
 # Clippy settings live on unconditional `build` so toggling `--config=clippy-cladefs` keeps
 # identical BuildOptions and never discards the Skyframe analysis cache (board 16820).
 # Non-clippy builds ignore these settings because `rust_clippy_aspect` is not attached.
@@ -139,6 +145,19 @@ build:clippy --@rules_rust//rust/settings:clippy_flags=-A,clippy::all,-D,clippy:
 # preserves the Skyframe analysis cache (board 16820).
 build:clippy-cladefs --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy-cladefs --output_groups=clippy_checks
+
+# Full default clippy lints for libmachine*, machine_net, and machined (doc-30).
+build:clippy-strict --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy-strict --output_groups=clippy_checks
+build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,warnings
+
+# Fast .rmeta-only clippy config for madsim targets (avoids -c opt LLVM codegen while keeping
+# --cfg=madsim and failpoints enabled).
+build:madsim-clippy --//tools/bazel:failpoints=true
+build:madsim-clippy --//tools/bazel:madsim=true
+build:madsim-clippy --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cforce-frame-pointers=yes
+build:madsim-clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:madsim-clippy --output_groups=clippy_checks
 
 # Hotbed REAPI v2 distributed build cache / execution (board 16820):
 # `--config=hotbed-cache` uses the VM's loopback REAPI v2 CAS/AC cache with local execution;

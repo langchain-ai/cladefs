@@ -1,0 +1,28 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*.rs"], allow_empty = True),
+)
+
+# `libmachine-firecracker` drives macOS Hypervisor.framework; on Linux `src/main.rs` compiles
+# cleanly as a stub binary (Firecracker is cladefs's KVM VMM on Linux).
+_COMPAT = select({
+    "//tools/bazel:linux_or_madsim": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+cladefs_rust_binary(
+    name = "libmachine-firecracker",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    target_compatible_with = _COMPAT,
+)

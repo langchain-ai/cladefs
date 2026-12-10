@@ -89,7 +89,11 @@ fn main() {
                 cell.read(4096, &mut got_native).await.unwrap();
             });
             assert_eq!(got_base_hi, vec![0xC3u8; 8192], "inherited base bytes must match");
-            assert_eq!(got_native, vec![0x77u8; 4096], "native aws-lc-rs writes must decrypt cleanly");
+            assert_eq!(
+                got_native,
+                vec![0x77u8; 4096],
+                "native aws-lc-rs writes must decrypt cleanly"
+            );
 
             // Browser pure-crypto writes new data, commits, and cuts a checkpointed version.
             let browser_delta = vec![0x3Eu8; 4096];

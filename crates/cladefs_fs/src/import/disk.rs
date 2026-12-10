@@ -2999,7 +2999,7 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
             }
         }
     }
-    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+    for dir in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
         let candidate = Path::new(dir).join(name);
         if candidate.is_file() {
             return Ok(candidate);

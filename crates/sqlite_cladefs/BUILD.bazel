@@ -97,6 +97,7 @@ cladefs_rust_test(
     srcs = ["tests/sqlite.rs"] + _TEST_COMMON_SRCS,
     aliases = MADSIM_TOKIO_ALIAS,
     crate_root = "tests/sqlite.rs",
+    isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = _TEST_DEPS,
 )
@@ -105,6 +106,7 @@ cladefs_rust_test(
     name = "image_test",
     srcs = ["tests/image.rs"],
     aliases = MADSIM_TOKIO_ALIAS,
+    isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = _TEST_DEPS,
 )
@@ -128,6 +130,7 @@ cladefs_rust_test(
     srcs = ["tests/density.rs"],
     aliases = MADSIM_TOKIO_ALIAS,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    tags = ["slow"],
     target_compatible_with = ["@platforms//os:linux"],
     deps = _TEST_DEPS,
 )

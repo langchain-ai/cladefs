@@ -42,19 +42,14 @@ jobs:
       CLADEFS_HOSTILE_CASES: 1920
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
+      - name: Install lld for Bazel host links
         uses: ./.github/actions/apt-install
         with:
-          packages: protobuf-compiler libclang-dev clang libseccomp-dev
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: hunt-cladefsd
-          cache-on-failure: true
+          cache-key: hunt-cladefsd
       # As CI's test job: DAX's tests take faults through /dev/userfaultfd, and the tests' stores
       # want the root disk's room.
       - name: Let the tests use userfaultfd, and give their files room
@@ -67,20 +62,21 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
+          source scripts/lib/bazel-test.sh
           export PROPTEST_RNG_SEED=$(( (GITHUB_RUN_NUMBER - 1) * 4 + SHARD + 1 ))
           test='tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it'
           again="PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES"
           mkdir -p hunt
-          echo "# At $GITHUB_SHA: $again cargo nextest run -p cladefsd --lib -E 'test(=$test)'" > hunt/replay
+          echo "# At $GITHUB_SHA: bazel test --test_env=PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED --test_env=CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES --test_filter=$test //crates/cladefsd:cladefsd_test" > hunt/replay
           status=0
-          cargo nextest run -p cladefsd --lib -E "test(=$test)" > hunt/nextest.log 2>&1 || status=$?
+          bazel_run_filtered_tests --nocapture "^${test}\$" //crates/cladefsd:cladefsd_test_bin > hunt/test.log 2>&1 || status=$?
           # What failed alone: a failing case's output is its every connection's log.
-          grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |Fail\(Reason|bytes held, of at most|Summary' \
-            hunt/nextest.log | cut -c1-2000 || true
+          grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |Fail\(Reason|bytes held, of at most|bazel_run_filtered_tests:' \
+            hunt/test.log | cut -c1-2000 || true
           {
             echo "### cladefsd hostile: $again"
             echo '```'
-            grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |bytes held, of at most|Summary' hunt/nextest.log || true
+            grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |bytes held, of at most|bazel_run_filtered_tests:' hunt/test.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit $status
@@ -102,19 +98,14 @@ jobs:
       CLADEFS_SOAK_SECS: 1800
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
+      - name: Install lld for Bazel host links
         uses: ./.github/actions/apt-install
         with:
-          packages: clang libseccomp-dev
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-soak
-          cache-on-failure: true
+          cache-key: soak
       - name: Give the soak's files room
         run: |
           sudo mkdir -p /mnt/tmp
@@ -122,11 +113,13 @@ jobs:
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
       - name: The daemon against a degraded bucket, half an hour
         run: |
+          source scripts/lib/bazel-test.sh
           mkdir -p hunt
-          cargo nextest run -p cladefsd --lib --cargo-profile sim --run-ignored all --no-capture \
-            -E 'test(=tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound)' \
+          bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
+            '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
+            //crates/cladefsd:cladefsd_test_bin \
             > hunt/soak.log 2>&1 || status=$?
-          grep -E '^soak: |panicked|PASS|FAIL' hunt/soak.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+          grep -E '^soak: |panicked|PASS|FAIL|bazel_run_filtered_tests:' hunt/soak.log | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "${status:-0}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

@@ -55,6 +55,7 @@ cladefs_rust_test(
         name = test_name + "_test",
         srcs = ["tests/" + test_name + ".rs"],
         aliases = aliases(normal = True, normal_dev = True),
+        isolated = test_name == "model",
         proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
         deps = [
             ":block_device_testing",

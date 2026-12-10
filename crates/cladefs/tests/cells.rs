@@ -171,13 +171,14 @@ async fn forks_and_takes_cells_in(url: &str) {
 
     let child = cell_once_closed(&daemon, &["fork", &parent_str]);
     let child_cell: CellId = child.parse().unwrap();
-    let record = bucket_cell::head::get(&*bucket, child_cell).await;
-    assert_eq!(record.unwrap().unwrap().origin().map(|origin| origin.parent), Some(parent_cell));
     let forked = CellClient::connect_cell(&daemon.vms, child_cell).unwrap();
     assert_eq!(forked.cell(), child_cell.id);
     assert_eq!(read(&forked, extent, data.len()), data);
     drop(forked);
     cell_once_closed(&daemon, &["sync", &child]);
+    // board 16541: live ForkCell runs the child head upload in the background; check after sync.
+    let record = bucket_cell::head::get(&*bucket, child_cell).await;
+    assert_eq!(record.unwrap().unwrap().origin().map(|origin| origin.parent), Some(parent_cell));
 
     let elsewhere_daemon = Daemon::start(&url, 2);
     cell(&elsewhere_daemon, &["take", &capacity, &child, "2"]);

@@ -4,6 +4,12 @@
 # found in the LICENSE file.
 """Computes the CI job matrices and job flags for .github/workflows/ci.yml.
 
+All Linux Rust, Go, guest-test, Firecracker, madsim, shuttle/loom, sim, clippy, soak,
+object-stores, guide, and musl-release CI jobs build and test via Bazel (`./.github/actions/bazel`
+with `lld`). Only `worker` (`workers/cladefs-gc`), `scripts` (fast Python runner), `deny`,
+`firecracker-lock`/`firecracker-series`, and `macos` (Hypervisor.framework `libmachine`) stay
+outside Bazel.
+
 On `push` (main) and `workflow_dispatch`, every Linux part (full 2-way workspace, 2-way clippy,
 sim, 200-seed madsim + rule searches, shuttle, scripts with Coccinelle, guest, go, firecracker,
 worker), full macOS suite (workspace + guest), object-stores, soak, and musl-release run in full.
@@ -16,20 +22,17 @@ On `pull_request`, PR feedback stays under 10 minutes wall-clock across all PR-t
   FUSE disk tests run via `scripts/test-fuse-disks.sh`).
 - `soak`, `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped
   on PRs and run on `push: main` / nightly (`hunt.yml` already runs soak 30m/night).
-- Rust PRs run the fast `[profile.unit]` suite (~90% of workspace tests) split by package group
-  (`unit (core)` + `unit (daemon)` + `unit (cladefs)`) so each shard compiles and runs only its
-  slice of the workspace in ~5-7 minutes; slow fault/crash/density/stress integration tests run in
-  full `workspace` on `push: main`.
-- `clippy` runs in two parallel shards (`clippy (core)` and `clippy (extra)`) with full lint
-  coverage.
+- Rust PRs run Bazel `unit` split by package group (`unit (core)` + `unit (daemon)` +
+  `unit (cladefs)`) so each shard builds and runs only its slice of `//crates/...`.
+- `clippy` runs in two parallel Bazel `.rmeta`-only shards (`clippy (core)` and `clippy (extra)`).
 - `test (madsim)` runs all regression seeds + 20 fresh seeds + `cold_base` sharded 2-way
-  (`madsim (1/2)`, `madsim (2/2)`) and skips the 6-minute `*_needs_*` rule searches on PRs
+  (`madsim (1/2)`, `madsim (2/2)`) and skips the `*_needs_*` rule searches on PRs
   (200 seeds + rule searches run on `push: main`; 2,000 seeds run nightly).
 - `test (scripts)` skips `coccinelle` unless guest C / cocci paths changed, skips installing
   `rustup`, and skips the redundant `firecracker-cargo.sh --check` (already gated by
   `firecracker-lock`).
 - `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, and `unit` are
-  path-filtered on PRs, ignoring Bazel files, Markdown docs, and hand-mutants under `crates/`.
+  path-filtered on PRs, ignoring Markdown docs and hand-mutants under `crates/`.
 """
 
 import argparse
@@ -37,43 +40,44 @@ import json
 import re
 import sys
 
-# Base apt packages required by Linux Rust test jobs (no fuse3: nothing in ci.yml mounts FUSE).
-COMMON_PACKAGES = "clang elfutils sqlite3 libseccomp-dev"
+# Minimal apt packages per Linux CI job class (no fuse3: nothing in ci.yml mounts FUSE).
+TEST_RUNTIME_PACKAGES = "lld elfutils sqlite3"
+BAZEL_LLD_PACKAGES = "lld"
+WORKER_PACKAGES = "clang elfutils sqlite3 libseccomp-dev"
 
-# Crate groups that disjointly partition `--workspace` for PR `unit` sharding:
+# Bazel package groups that disjointly partition `//crates/...`:
 # `unit (core)` excludes the six top-level daemon/facade/adapter crates (so every newly added
-# crate is automatically covered by `unit (core)`), `unit (daemon)` builds and tests the daemon
-# and adapter crates, and `unit (cladefs)` builds and tests the `cladefs` integration suite alone
-# (splitting `cladefs`'s ~28 integration binaries from `cladefsd`'s unit test binary keeps every
-# shard well under 10 minutes).
+# crate is automatically covered by `unit (core)`), `unit (daemon)` tests the daemon and adapter
+# crates, and `unit (cladefs)` tests `//crates/cladefs/...`.
 DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent")
 CLADEFS_UNIT_CRATES = ("cladefs",)
-UNIT_CORE_PACKAGES = "--workspace " + " ".join(
-    f"--exclude {c}" for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)
+UNIT_CORE_TARGETS = "//crates/... " + " ".join(
+    f"-//crates/{c}/..." for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)
 )
-UNIT_DAEMON_PACKAGES = " ".join(f"-p {c}" for c in DAEMON_UNIT_CRATES)
-UNIT_CLADEFS_PACKAGES = " ".join(f"-p {c}" for c in CLADEFS_UNIT_CRATES)
+UNIT_DAEMON_TARGETS = " ".join(f"//crates/{c}/..." for c in DAEMON_UNIT_CRATES)
+UNIT_CLADEFS_TARGETS = " ".join(f"//crates/{c}/..." for c in CLADEFS_UNIT_CRATES)
+WORKSPACE_SHARD_1_TARGETS = UNIT_CORE_TARGETS
+WORKSPACE_SHARD_2_TARGETS = f"{UNIT_DAEMON_TARGETS} {UNIT_CLADEFS_TARGETS}"
 
-# Files under crates/ that do not affect Cargo builds or Rust/subsystem test runs:
-# Bazel build files, Markdown docs, and hand-mutant patches/runners (which `scripts` checks).
+# Files under crates/ that do not affect Bazel or Cargo builds (docs and hand-mutants only;
+# BUILD.bazel and *.bzl DO affect Bazel CI jobs).
+NON_CODE_IN_CRATES = re.compile(
+    r"^crates/(?:.*/)?(?:[^/]+\.md$|mutants(?:\.sh|/.*)$)"
+)
+# Files under crates/ that do not affect the non-Bazel Cargo `worker` job.
 NON_CARGO_IN_CRATES = re.compile(
     r"^crates/(?:.*/)?(?:BUILD\.bazel$|[^/]+\.bzl$|[^/]+\.md$|mutants(?:\.sh|/.*)$)"
-)
-# Files under crates/ that do not affect Bazel madsim builds (docs and hand-mutants only;
-# BUILD.bazel and *.bzl DO affect madsim).
-NON_MADSIM_IN_CRATES = re.compile(
-    r"^crates/(?:.*/)?(?:[^/]+\.md$|mutants(?:\.sh|/.*)$)"
 )
 
 # Path patterns that trigger each subsystem on pull_request.
 # Always include .github/workflows/ci.yml and scripts/ci-matrix.py so CI changes self-test.
 CI_SELF = r"(\.github/workflows/ci\.yml$|scripts/ci-matrix\.py$)"
-RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|scripts/test\.sh$)"
+RUST_CORE = r"(Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|\.config/nextest\.toml$|scripts/(test\.sh|lib/bazel-test\.sh)$)"
 BAZEL_CORE = r"(\.bazelrc$|\.bazelversion$|MODULE\.bazel(\.lock)?$|^BUILD\.bazel$|tools/(bazel|platforms)/|\.github/actions/bazel/)"
 
 PATTERNS = {
     "rust": re.compile(
-        rf"^(crates/|formats/|clippy\.toml$|rustfmt\.toml$|{RUST_CORE}|{CI_SELF})"
+        rf"^(crates/|formats/|clippy\.toml$|rustfmt\.toml$|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "madsim": re.compile(
         r"^(crates/(node_local|host_fs|bucket_cell|local_cell|cladefs_core|cladefs_fs|"
@@ -83,18 +87,18 @@ PATTERNS = {
     ),
     "shuttle": re.compile(
         r"^(crates/(local_cell|cladefs_core|virtio_extent|host_fs|bucket_cell|"
-        rf"extent_frame|extent_keys|formats|base32_id|storage_xts|storage_device|block_device)/|{RUST_CORE}|{CI_SELF})"
+        rf"extent_frame|extent_keys|formats|base32_id|storage_xts|storage_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(
         r"^(guest/|crates/(virtio_extent|libmachine|libmachine-agent|"
-        rf"libmachine-firecracker|machined)/|Cargo\.lock$|scripts/test\.sh$|{CI_SELF})"
+        rf"libmachine-firecracker|machined)/|Cargo\.lock$|{BAZEL_CORE}|scripts/(test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "go": re.compile(
-        rf"^(go/|crates/(cladefs/proto|cladefs_proto)/|scripts/test\.sh$|{CI_SELF})"
+        rf"^(go/|crates/(cladefs/proto|cladefs_proto)/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "firecracker": re.compile(
-        r"^(vendor/firecracker|crates/(virtio_extent|cladefs_wire)/|"
-        rf"Cargo\.lock$|scripts/(firecracker-cargo\.sh|test\.sh)$|{CI_SELF})"
+        r"^(vendor/(firecracker|BUILD\.bazel)|crates/(virtio_extent|cladefs_wire)/|"
+        rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
         rf"^(workers/|crates/gc_wasm/|Cargo\.lock$|scripts/test\.sh$|{CI_SELF})"
@@ -112,10 +116,10 @@ def matches_any(files, key):
     pat = PATTERNS[key]
     if key == "scripts":
         candidates = files
-    elif key == "madsim":
-        candidates = [path for path in files if not NON_MADSIM_IN_CRATES.search(path)]
-    else:
+    elif key == "worker":
         candidates = [path for path in files if not NON_CARGO_IN_CRATES.search(path)]
+    else:
+        candidates = [path for path in files if not NON_CODE_IN_CRATES.search(path)]
     return any(pat.search(path) for path in candidates)
 
 
@@ -123,16 +127,18 @@ def linux_entry(name, parts, **overrides):
     entry = {
         "name": name,
         "parts": parts,
-        "packages": "",
+        "packages": BAZEL_LLD_PACKAGES,
         "extra_args": "",
-        "workspaces": ".",
+        "use_bazel": True,
+        "workspaces": "",
         "cache_key": parts,
         "free_disk": False,
         "submodules": False,
         "skip_cocci": False,
         "skip_firecracker_lock": False,
         "skip_fuse": False,
-        "unit_packages": "",
+        "unit_targets": "",
+        "workspace_targets": "",
         "clippy_part": "",
         "madsim_seeds": 20,
         "madsim_searches": 0,
@@ -151,38 +157,49 @@ def compute(event, files):
     linux = []
     if want("rust"):
         if full:
-            for shard in (1, 2):
-                linux.append(linux_entry(
-                    f"workspace ({shard}/2)",
-                    "workspace",
-                    extra_args=f"--partition hash:{shard}/2",
-                    cache_key="workspace",
-                    free_disk=True,
-                ))
+            linux.append(linux_entry(
+                "workspace (1/2)",
+                "workspace",
+                packages=TEST_RUNTIME_PACKAGES,
+                workspace_targets=WORKSPACE_SHARD_1_TARGETS,
+                cache_key="workspace",
+                free_disk=True,
+            ))
+            linux.append(linux_entry(
+                "workspace (2/2)",
+                "workspace",
+                packages=TEST_RUNTIME_PACKAGES,
+                workspace_targets=WORKSPACE_SHARD_2_TARGETS,
+                cache_key="workspace",
+                free_disk=True,
+            ))
         else:
             linux.append(linux_entry(
                 "unit (core)",
                 "unit",
-                cache_key="workspace",
+                packages=TEST_RUNTIME_PACKAGES,
+                cache_key="unit-core",
                 free_disk=True,
                 skip_fuse=True,
-                unit_packages=UNIT_CORE_PACKAGES,
+                unit_targets=UNIT_CORE_TARGETS,
             ))
             linux.append(linux_entry(
                 "unit (daemon)",
                 "unit",
-                cache_key="workspace",
+                packages=TEST_RUNTIME_PACKAGES,
+                cache_key="unit-daemon",
                 free_disk=True,
                 skip_fuse=True,
-                unit_packages=UNIT_DAEMON_PACKAGES,
+                unit_targets=UNIT_DAEMON_TARGETS,
             ))
             linux.append(linux_entry(
                 "unit (cladefs)",
                 "unit",
-                cache_key="workspace",
+                packages=TEST_RUNTIME_PACKAGES,
+                cache_key="unit-cladefs",
                 free_disk=True,
                 skip_fuse=True,
-                unit_packages=UNIT_CLADEFS_PACKAGES,
+                unit_targets=UNIT_CLADEFS_TARGETS,
             ))
         linux.append(linux_entry(
             "clippy (core)",
@@ -193,7 +210,6 @@ def compute(event, files):
         linux.append(linux_entry(
             "clippy (extra)",
             "clippy",
-            workspaces=".\n. -> target/madsim",
             cache_key="clippy-extra",
             clippy_part="extra",
         ))
@@ -206,8 +222,6 @@ def compute(event, files):
             linux.append(linux_entry(
                 "madsim",
                 "madsim",
-                packages="lld",
-                workspaces="",
                 madsim_seeds=200,
                 madsim_searches=1,
             ))
@@ -216,8 +230,6 @@ def compute(event, files):
                 linux.append(linux_entry(
                     f"madsim ({shard}/2)",
                     "madsim",
-                    packages="lld",
-                    workspaces="",
                     madsim_seeds=20,
                     madsim_searches=0,
                     madsim_shard=f"{shard}/2",
@@ -233,7 +245,7 @@ def compute(event, files):
             "scripts",
             "scripts",
             packages="coccinelle" if need_cocci else "",
-            workspaces="",
+            use_bazel=False,
             cache_key="",
             skip_cocci=not need_cocci,
             skip_firecracker_lock=True,
@@ -243,28 +255,28 @@ def compute(event, files):
         linux.append(linux_entry(
             "guest",
             "guest",
-            packages="xfsprogs",
-            workspaces="guest/tests -> target",
+            packages=f"{BAZEL_LLD_PACKAGES} xfsprogs",
         ))
 
     if want("go"):
-        linux.append(linux_entry(
-            "go",
-            "go",
-            packages="musl-tools",
-        ))
+        linux.append(linux_entry("go", "go"))
 
     if want("firecracker"):
         linux.append(linux_entry(
             "firecracker",
             "firecracker",
-            packages="libclang-dev",
-            workspaces="",
+            packages=f"{BAZEL_LLD_PACKAGES} clang libclang-dev libseccomp-dev",
             submodules=True,
         ))
 
     if want("worker"):
-        linux.append(linux_entry("worker", "worker"))
+        linux.append(linux_entry(
+            "worker",
+            "worker",
+            packages=WORKER_PACKAGES,
+            use_bazel=False,
+            workspaces=".",
+        ))
 
     # macOS runs full workspace + guest on push to main and workflow_dispatch (plus madsim/shuttle
     # in nightly.yml), and is skipped on pull_request to keep PR wall-clock under 10 minutes.
@@ -298,22 +310,27 @@ def main(argv=None):
     parser.add_argument("--github-output", help="write GitHub Actions step outputs to this file")
     args = parser.parse_args(argv)
 
-    files = [line.strip() for line in sys.stdin if line.strip()] if args.event == "pull_request" else []
-    result = compute(args.event, files)
+    files = []
+    if args.event == "pull_request":
+        files = [line.strip() for line in sys.stdin if line.strip()]
 
+    result = compute(args.event, files)
+    outputs = {
+        "linux": json.dumps(result["linux"], separators=(",", ":")),
+        "has_linux": "true" if result["linux"] else "false",
+        "macos": json.dumps(result["macos"], separators=(",", ":")),
+        "has_macos": "true" if result["macos"] else "false",
+        "run_object_stores": "true" if result["run_object_stores"] else "false",
+        "run_soak": "true" if result["run_soak"] else "false",
+        "run_musl_release": "true" if result["run_musl_release"] else "false",
+    }
     if args.github_output:
-        with open(args.github_output, "a") as out:
-            out.write(f"linux={json.dumps(result['linux'])}\n")
-            out.write(f"has_linux={'true' if result['linux'] else 'false'}\n")
-            out.write(f"macos={json.dumps(result['macos'])}\n")
-            out.write(f"has_macos={'true' if result['macos'] else 'false'}\n")
-            out.write(f"run_object_stores={'true' if result['run_object_stores'] else 'false'}\n")
-            out.write(f"run_soak={'true' if result['run_soak'] else 'false'}\n")
-            out.write(f"run_musl_release={'true' if result['run_musl_release'] else 'false'}\n")
+        with open(args.github_output, "a", encoding="utf-8") as fh:
+            for key, value in outputs.items():
+                fh.write(f"{key}={value}\n")
     else:
         print(json.dumps(result, indent=2))
-    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

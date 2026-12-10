@@ -7,6 +7,7 @@ what only another's does. Every part fetching Coccinelle and its OCaml, three qu
 downloads, a slow mirror took 40 minutes of the workspace part's 90, which its tests then outran
 (run 42089880804, TASK-172)."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -29,11 +30,10 @@ UBUNTU_COM = ["azure.archive.ubuntu.com", "archive.ubuntu.com", "security.ubuntu
 FALLBACKS = ["mirrors.edge.kernel.org", "mirrors.mit.edu"]
 TEST_SH = ROOT / "scripts" / "test.sh"
 # The packages only some parts' tests run, and the parts: Coccinelle's spatch, which the scripts'
-# tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; musl-tools, which the
-# go part's static musl cladefsd build needs; libclang, which the VMM's build needs
-# (userfaultfd-sys's bindgen).
-OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "musl-tools": {"go"},
-       "libclang-dev": {"firecracker"}, "lld": {"madsim"}}
+# tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; libclang, which the
+# VMM's build needs (userfaultfd-sys's bindgen); elfutils/sqlite3 for workspace/unit/worker; lld
+# for every Bazel Linux job.
+OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "libclang-dev": {"firecracker"}}
 
 
 def job():
@@ -55,12 +55,9 @@ def parts():
 
 def packages():
     """Each Linux part's packages on a full (push) run."""
-    common = set(CI_MATRIX.COMMON_PACKAGES.split())
     result = {}
     for entry in CI_MATRIX.compute("push", [])["linux"]:
-        part = entry["parts"]
-        own = set(entry["packages"].split())
-        result[part] = own if part in ("scripts", "madsim") else (common | own)
+        result[entry["parts"]] = set(entry["packages"].split())
     return result
 
 
@@ -73,41 +70,59 @@ class Ci(unittest.TestCase):
         for package, users in OWN.items():
             self.assertEqual({part for part, has in installed.items() if package in has}, users,
                              package)
+        # musl-tools is no longer needed anywhere in CI: Bazel uses hermetic toolchains_musl + lld.
+        for part, has in installed.items():
+            self.assertNotIn("musl-tools", has, part)
 
     def test_every_part_installs_what_the_builds_need(self):
+        entries = {e["parts"]: e for e in CI_MATRIX.compute("push", [])["linux"]}
         for part, has in packages().items():
-            if part in ("scripts", "madsim"):
+            if part == "scripts":
                 continue
-            self.assertLessEqual({"clang", "elfutils", "sqlite3", "libseccomp-dev"}, has, part)
+            if entries[part]["use_bazel"]:
+                self.assertIn("lld", has, part)
+            if part in ("workspace", "unit", "worker"):
+                self.assertLessEqual({"elfutils", "sqlite3"}, has, part)
+            if part in ("firecracker", "worker"):
+                self.assertLessEqual({"clang", "libseccomp-dev"}, has, part)
 
     def test_pr_matrix_is_fast_and_path_filtered(self):
-        # Pure docs PR and non-madsim Bazel/doc-only edits spawn no Linux or macOS runners.
-        for non_rust_files in (
+        # Pure docs PRs spawn no Linux or macOS runners.
+        for non_code_files in (
             ["docs/README.md"],
-            ["AGENTS.md", "crates/v8_wasm/BUILD.bazel", "crates/cladefs/README.md"],
-            ["crates/BUILD.bazel", "crates/cladefs/README.md", "crates/v8_wasm/rules.bzl"],
+            ["AGENTS.md", "crates/cladefs/README.md"],
         ):
-            res = CI_MATRIX.compute("pull_request", non_rust_files)
-            self.assertEqual(res["linux"], [], non_rust_files)
-            self.assertEqual(res["macos"], [], non_rust_files)
+            res = CI_MATRIX.compute("pull_request", non_code_files)
+            self.assertEqual(res["linux"], [], non_code_files)
+            self.assertEqual(res["macos"], [], non_code_files)
             self.assertFalse(res["run_soak"])
             self.assertFalse(res["run_object_stores"])
             self.assertFalse(res["run_musl_release"])
 
-        # Bazel core or madsim-crate BUILD edits trigger Bazel-built madsim shards on PRs.
-        for bazel_files in ([".bazelrc"], ["crates/cladefs/BUILD.bazel"]):
-            bazel_pr = CI_MATRIX.compute("pull_request", bazel_files)
-            self.assertEqual([e["name"] for e in bazel_pr["linux"]], ["madsim (1/2)", "madsim (2/2)"], bazel_files)
-            self.assertEqual(bazel_pr["linux"][0]["workspaces"], "")
+        # Bazel core or crate BUILD edits trigger Bazel CI jobs on PRs.
+        bazel_pr = CI_MATRIX.compute("pull_request", [".bazelrc"])
+        bazel_names = {e["name"] for e in bazel_pr["linux"]}
+        self.assertLessEqual(
+            {"unit (core)", "unit (daemon)", "unit (cladefs)", "clippy (core)", "clippy (extra)",
+             "madsim (1/2)", "madsim (2/2)", "shuttle", "guest", "go", "firecracker"},
+            bazel_names,
+        )
+        for entry in bazel_pr["linux"]:
+            if entry["parts"] != "scripts":
+                self.assertTrue(entry["use_bazel"], entry["name"])
+                self.assertEqual(entry["workspaces"], "", entry["name"])
+
+        crate_bazel_pr = CI_MATRIX.compute("pull_request", ["crates/v8_wasm/BUILD.bazel"])
+        self.assertIn("unit (core)", {e["name"] for e in crate_bazel_pr["linux"]})
 
         # Mutant-only edits under crates/ run scripts alone (not heavy Rust/madsim jobs).
         mutant_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/mutants/foo.patch"])
         self.assertEqual([e["name"] for e in mutant_pr["linux"]], ["scripts"])
         self.assertEqual(mutant_pr["macos"], [])
 
-        # Typical Rust PR: package-sharded unit (FUSE skipped), 2-way clippy, 2-way slim madsim
-        # (20 fresh seeds, no searches), shuttle, fast scripts without coccinelle or redundant
-        # firecracker-lock; no macOS, soak, sim, musl, or object-stores.
+        # Typical Rust PR: package-sharded Bazel unit (FUSE skipped), 2-way Bazel clippy, 2-way
+        # Bazel madsim (20 fresh seeds, no searches), Bazel shuttle, fast scripts without
+        # coccinelle or redundant firecracker-lock; no macOS, soak, sim, musl, or object-stores.
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertIn("unit (core)", linux_by_name)
@@ -116,16 +131,21 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["unit (core)"]["parts"], "unit")
         self.assertEqual(linux_by_name["unit (daemon)"]["parts"], "unit")
         self.assertEqual(linux_by_name["unit (cladefs)"]["parts"], "unit")
+        self.assertTrue(linux_by_name["unit (core)"]["use_bazel"])
+        self.assertTrue(linux_by_name["unit (daemon)"]["use_bazel"])
+        self.assertTrue(linux_by_name["unit (cladefs)"]["use_bazel"])
         self.assertTrue(linux_by_name["unit (core)"]["skip_fuse"])
         self.assertTrue(linux_by_name["unit (daemon)"]["skip_fuse"])
         self.assertTrue(linux_by_name["unit (cladefs)"]["skip_fuse"])
-        self.assertIn("--workspace --exclude ", linux_by_name["unit (core)"]["unit_packages"])
-        self.assertIn("-p cladefsd ", linux_by_name["unit (daemon)"]["unit_packages"])
-        self.assertEqual(linux_by_name["unit (cladefs)"]["unit_packages"], "-p cladefs")
+        self.assertIn("//crates/... -//crates/", linux_by_name["unit (core)"]["unit_targets"])
+        self.assertIn("//crates/cladefsd/...", linux_by_name["unit (daemon)"]["unit_targets"])
+        self.assertEqual(linux_by_name["unit (cladefs)"]["unit_targets"], "//crates/cladefs/...")
         self.assertNotIn("workspace (1/2)", linux_by_name)
         self.assertNotIn("workspace (2/2)", linux_by_name)
         self.assertIn("clippy (core)", linux_by_name)
         self.assertIn("clippy (extra)", linux_by_name)
+        self.assertTrue(linux_by_name["clippy (core)"]["use_bazel"])
+        self.assertTrue(linux_by_name["clippy (extra)"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy (core)"]["clippy_part"], "core")
         self.assertEqual(linux_by_name["clippy (extra)"]["clippy_part"], "extra")
         self.assertIn("madsim (1/2)", linux_by_name)
@@ -136,9 +156,11 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["madsim (2/2)"]["madsim_shard"], "2/2")
         self.assertFalse(linux_by_name["madsim (1/2)"]["free_disk"])
         self.assertIn("shuttle", linux_by_name)
+        self.assertTrue(linux_by_name["shuttle"]["use_bazel"])
         self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
         self.assertTrue(linux_by_name["scripts"]["skip_firecracker_lock"])
         self.assertFalse(linux_by_name["scripts"]["submodules"])
+        self.assertFalse(linux_by_name["scripts"]["use_bazel"])
         self.assertEqual(linux_by_name["scripts"]["packages"], "")
         self.assertNotIn("sim", linux_by_name)
         self.assertNotIn("guest", linux_by_name)
@@ -150,16 +172,18 @@ class Ci(unittest.TestCase):
         guest_pr = CI_MATRIX.compute("pull_request", ["guest/linux/drivers/virtio_extent/driver.c"])
         guest_by_name = {e["name"]: e for e in guest_pr["linux"]}
         self.assertIn("guest", guest_by_name)
+        self.assertTrue(guest_by_name["guest"]["use_bazel"])
         self.assertEqual(guest_by_name["scripts"]["packages"], "coccinelle")
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs full 2-way workspace (with FUSE unit tests), 2-way clippy,
+        # Full push to main runs full 2-way Bazel workspace (with FUSE unit tests), 2-way clippy,
         # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, and full macOS.
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
         self.assertIn("workspace (1/2)", main_by_name)
         self.assertIn("workspace (2/2)", main_by_name)
+        self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
         self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
         self.assertIn("clippy (core)", main_by_name)
         self.assertIn("clippy (extra)", main_by_name)
@@ -168,90 +192,176 @@ class Ci(unittest.TestCase):
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
         self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")
         self.assertTrue(main_by_name["firecracker"]["submodules"])
+        self.assertTrue(main_by_name["firecracker"]["use_bazel"])
         self.assertFalse(main_by_name["workspace (1/2)"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
         self.assertTrue(main_push["run_musl_release"])
 
     def test_pr_ci_drops_fuse3_and_optimizes_scripts_and_disk_cleanup(self):
-        self.assertNotIn("fuse3", CI_MATRIX.COMMON_PACKAGES.split())
+        for pkg_set in packages().values():
+            self.assertNotIn("fuse3", pkg_set)
         test_job = job()
         self.assertNotIn("fuse3", test_job)
-        self.assertIn("if: matrix.parts != 'scripts' && matrix.parts != 'madsim'\n        run: rustup toolchain install", test_job)
-        self.assertIn("if: matrix.parts == 'madsim'\n        uses: ./.github/actions/bazel", test_job)
+        self.assertIn("if: matrix.parts == 'worker'\n        run: rustup toolchain install", test_job)
+        self.assertIn("if: matrix.use_bazel\n        uses: ./.github/actions/bazel", test_job)
+        self.assertNotIn("tool: cargo-nextest", test_job)
         self.assertIn("if (( avail_gb >= 50 )); then", test_job)
 
-    def test_unit_skip_fuse_intersects_caller_filtersets(self):
-        """Hotbed review #951 finding 5474: CLADEFS_SKIP_FUSE=1 must intersect caller-supplied
-        nextest -E/--filterset/--filter-expr filters with the FUSE exclusion instead of letting
-        nextest union multiple -E flags."""
+    def test_unit_skip_fuse_filters_fuse_tests_in_bazel(self):
+        """CLADEFS_SKIP_FUSE=1 skips both Bazel `fuse`-tagged targets and `fuse::*` unit tests
+        inside isolated Rust test runners."""
+        script = TEST_SH.read_text()
+        body = re.search(r"^if part unit; then\n(.*?)^fi$", script,
+                         re.MULTILINE | re.DOTALL).group(1)
+        self.assertIn('tag_filters+=",-fuse"', body)
+        self.assertIn("unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)", body)
+
+        # Verify run_isolated_rust_test.py actually filters out fuse::* when CLADEFS_SKIP_FUSE=1.
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
-        bin_dir = tmp / "bin"
-        bin_dir.mkdir()
-        log = tmp / "args.txt"
-        fake_cargo = bin_dir / "cargo"
-        fake_cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$FAKE_CARGO_LOG"\nprintf -- "---\\n" >> "$FAKE_CARGO_LOG"\n')
-        fake_cargo.chmod(0o755)
-
-        def run_parts(parts_env, *args):
-            log.unlink(missing_ok=True)
-            env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "FAKE_CARGO_LOG": str(log),
-                "CLADEFS_TEST_PARTS": parts_env,
-                "CLADEFS_SKIP_FUSE": "1",
-                "CLADEFS_UNIT_PACKAGES": "-p cladefs -p cladefsd",
-            }
-            done = subprocess.run(["/bin/bash", str(TEST_SH), *args], env=env,
-                                  capture_output=True, text=True)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            calls = []
-            current = []
-            for line in log.read_text().splitlines():
-                if line == "---":
-                    calls.append(current)
-                    current = []
-                else:
-                    current.append(line)
-            return calls
-
-        # Finding 5479: empty extra arguments and single-filter invocations must not fail under
-        # macOS Bash 3.2 `set -u`.
-        [bare] = run_parts("unit")
-        self.assertEqual(bare.count("-E"), 1)
-        self.assertEqual(
-            bare[bare.index("-E") + 1],
-            "default() & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        ran_log = tmp / "ran.txt"
+        fake_bin = tmp / "fake_test"
+        fake_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'fuse::mount_works: test\\ncells::open_works: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
         )
-
-        [single_filter] = run_parts("unit", "-E", "test(/^fuse::/)")
-        self.assertEqual(single_filter.count("-E"), 1)
-        self.assertEqual(
-            single_filter[single_filter.index("-E") + 1],
-            "((test(/^fuse::/))) & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        fake_bin.chmod(0o755)
+        runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_bin)],
+            env={"PATH": os.environ["PATH"], "CLADEFS_SKIP_FUSE": "1", "RAN_LOG": str(ran_log)},
+            capture_output=True, text=True,
         )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(ran_log.read_text().splitlines(), ["cells::open_works"])
 
-        [no_filter] = run_parts("unit", "--no-fail-fast")
-        self.assertEqual(no_filter.count("-E"), 1)
-        self.assertEqual(
-            no_filter[no_filter.index("-E") + 1],
-            "default() & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+    def test_unit_profile_filter_timeout_and_args_check(self):
+        """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
+        and rejects unrecognized extra args instead of silently ignoring them."""
+        script = TEST_SH.read_text()
+        body = re.search(r"^if part unit; then\n(.*?)^fi$", script,
+                         re.MULTILINE | re.DOTALL).group(1)
+        self.assertIn("-slow", body)
+        self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", body)
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
+        nextest_toml = ROOT / ".config" / "nextest.toml"
+
+        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cas).
+        ran_log = tmp / "ran_core.txt"
+        fake_core = tmp / "fake_core"
+        fake_core.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'bucket::fork_faults::fail_step: test\\n"
+            "open_cell::tests::holding_follows_the_extents: test\\n"
+            "open_cell::tests::fast_unit: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
         )
-        self.assertIn("--no-fail-fast", no_filter)
-
-        [with_filters] = run_parts("unit", "--no-fail-fast", "-E", "test(/^fuse::/)", "--filterset=package(cladefsd)")
-        self.assertEqual(with_filters.count("-E"), 1)
-        self.assertEqual(
-            with_filters[with_filters.index("-E") + 1],
-            "((test(/^fuse::/)) | (package(cladefsd))) & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        fake_core.chmod(0o755)
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_core)],
+            env={
+                "PATH": os.environ["PATH"],
+                "CLADEFS_UNIT_PROFILE": "1",
+                "CLADEFS_TEST_PACKAGE": "cladefs_core",
+                "CLADEFS_TEST_BINARY": "cladefs_core",
+                "CLADEFS_NEXTEST_TOML": str(nextest_toml),
+                "RAN_LOG": str(ran_log),
+            },
+            capture_output=True, text=True,
         )
-        self.assertIn("--no-fail-fast", with_filters)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(ran_log.read_text().splitlines(), ["open_cell::tests::fast_unit"])
 
-        # Finding 5480: parsing unit args must not clobber "$@" for later parts (e.g. unit + sim).
-        unit_call, sim_call = run_parts("unit sim", "--no-fail-fast")
-        self.assertIn("--no-fail-fast", unit_call)
-        self.assertIn("--no-fail-fast", sim_call)
+        ran_cas = tmp / "ran_cas.txt"
+        fake_cas = tmp / "fake_cas"
+        fake_cas.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'large_blob_past_48mib_streams_peer_first_and_from_bucket: test\\n"
+            "small_blob: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
+        )
+        fake_cas.chmod(0o755)
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_cas)],
+            env={
+                "PATH": os.environ["PATH"],
+                "CLADEFS_UNIT_PROFILE": "1",
+                "CLADEFS_TEST_PACKAGE": "cladefs",
+                "CLADEFS_TEST_BINARY": "cas",
+                "CLADEFS_NEXTEST_TOML": str(nextest_toml),
+                "RAN_LOG": str(ran_cas),
+            },
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(ran_cas.read_text().splitlines(), ["small_blob"])
+
+        # 2) Enforce per-test slow-timeout and kill the test's whole process group.
+        short_toml = tmp / "nextest.toml"
+        short_toml.write_text(
+            '[profile.unit]\n'
+            'slow-timeout = { period = "1s", terminate-after = 1 }\n'
+            'default-filter = """not (package(none))"""\n'
+        )
+        child_pid_file = tmp / "child.pid"
+        fake_hang = tmp / "fake_hang"
+        fake_hang.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'hangs: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'sleep 30 &\n'
+            'echo $! > "$CHILD_PID_FILE"\n'
+            'wait\n'
+        )
+        fake_hang.chmod(0o755)
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_hang)],
+            env={
+                "PATH": os.environ["PATH"],
+                "CLADEFS_UNIT_PROFILE": "1",
+                "CLADEFS_TEST_PACKAGE": "demo",
+                "CLADEFS_TEST_BINARY": "demo",
+                "CLADEFS_NEXTEST_TOML": str(short_toml),
+                "CHILD_PID_FILE": str(child_pid_file),
+            },
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("TIMEOUT", done.stderr)
+        if child_pid_file.is_file():
+            child_pid = int(child_pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+        # 3) bazel_check_test_args accepts --no-fail-fast and rejects unknown filters.
+        helper = ROOT / "scripts" / "lib" / "bazel-test.sh"
+        ok = subprocess.run(
+            ["bash", "-c", f'source "{helper}" && bazel_check_test_args test --no-fail-fast'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        bad = subprocess.run(
+            ["bash", "-c", f'source "{helper}" && bazel_check_test_args test -E "test(foo)"'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("unexpected argument", bad.stderr)
 
     def test_no_build_needs_protoc_or_libclang(self):
         """What lets the job install neither but in the firecracker part: the gRPC API compiled by
@@ -299,68 +409,63 @@ class Ci(unittest.TestCase):
         self.assertRegex(package, r'"packageManager": "pnpm@\d+\.\d+\.\d+"')
 
     def test_clippy_checks_every_cladefs_crate_and_non_test_targets(self):
-        """Board 8607: cladefs's own crates (not copied Fuchsia crates or generated Fuchsia tables)
-        all run with `-D clippy::correctness -D clippy::suspicious` across plain (tests, examples,
-        and non-test lib/bins — board 10489), shuttle, loom and madsim builds."""
+        """Board 8607: every crate under crates/ has a BUILD.bazel and is covered by Bazel clippy
+        (`--config=clippy` for copied Fuchsia crates, `--config=clippy-strict` for libmachine* and
+        machined, `--config=clippy-cladefs` for cladefs's own crates + shuttle/loom, and
+        `--config=madsim-clippy` for madsim) plus `--config=rustfmt`."""
         script = TEST_SH.read_text()
         body = re.search(r"^if part clippy; then\n(.*?)^fi$", script,
                          re.MULTILINE | re.DOTALL).group(1)
-        fuchsia_block = re.search(r"fuchsia_crates=\((.*?)\)", body, re.DOTALL)
-        self.assertIsNotNone(fuchsia_block, "scripts/test.sh clippy part missing fuchsia_crates")
-        fuchsia_listed = re.findall(r"-p\s+([A-Za-z0-9_-]+)", fuchsia_block.group(1))
-        crates_block = re.search(r"cladefs_crates=\(\n(.*?)\n    \)", body, re.DOTALL)
-        self.assertIsNotNone(crates_block, "scripts/test.sh clippy part missing cladefs_crates")
-        listed = re.findall(r"-p\s+([A-Za-z0-9_-]+)", crates_block.group(1))
-        # libmachine's and machined's crates under clippy's default lints, their own line (board
-        # 13054), not cladefs_lints.
-        libmachine_block = re.search(r"libmachine_crates=\((.*?)\)", body, re.DOTALL)
-        self.assertIsNotNone(libmachine_block, "scripts/test.sh clippy part missing libmachine_crates")
-        listed += re.findall(r"-p\s+([A-Za-z0-9_-]+)", libmachine_block.group(1))
-        self.assertIn('"${libmachine_crates[@]}" \\\n            --all-targets -- -D clippy::disallowed_methods -D warnings', body)
-        expected = []
+        fuchsia_block = re.search(r"fuchsia_targets=\((.*?)\)", body, re.DOTALL)
+        self.assertIsNotNone(fuchsia_block, "scripts/test.sh clippy part missing fuchsia_targets")
+        fuchsia_listed = re.findall(r"//crates/([A-Za-z0-9_-]+)/\.\.\.", fuchsia_block.group(1))
+        libmachine_block = re.search(r"libmachine_targets=\((.*?)\)", body, re.DOTALL)
+        self.assertIsNotNone(libmachine_block, "scripts/test.sh clippy part missing libmachine_targets")
+        libmachine_listed = re.findall(r"//crates/([A-Za-z0-9_-]+)/\.\.\.", libmachine_block.group(1))
+
         expected_fuchsia = []
         for path in sorted((ROOT / "crates").iterdir()):
             manifest = path / "Cargo.toml"
             if not manifest.is_file():
                 continue
+            self.assertTrue((path / "BUILD.bazel").is_file(), f"missing BUILD.bazel for {path.name}")
             head = "\n".join(manifest.read_text().splitlines()[:8])
             if re.search(r"Fuchsia's `(?:src|zircon)/", head) or path.name == "fxfs-unicode-gen":
                 expected_fuchsia.append(path.name)
-                continue
-            expected.append(path.name)
-        self.assertEqual(sorted(listed), expected)
         self.assertEqual(sorted(fuchsia_listed), expected_fuchsia)
-        lints_block = re.search(r"cladefs_lints=\(\n(.*?)\n    \)", body, re.DOTALL)
-        self.assertIsNotNone(lints_block, "scripts/test.sh clippy part missing cladefs_lints")
-        lints = " ".join(lints_block.group(1).split())
-        self.assertIn("-A clippy::all -D clippy::correctness -D clippy::suspicious", lints)
-        self.assertIn("-D clippy::disallowed_methods -D warnings", lints)
+        self.assertEqual(
+            sorted(libmachine_listed),
+            ["libmachine", "libmachine-agent", "libmachine-firecracker", "machine_net", "machined"],
+        )
+
+        bazelrc = (ROOT / ".bazelrc").read_text()
+        self.assertIn("-A,clippy::all,-D,clippy::correctness,-D,clippy::suspicious,-D,clippy::disallowed_methods,-D,warnings", bazelrc)
+        self.assertIn("build:clippy-strict --@rules_rust//rust/settings:clippy_flags=-D,clippy::disallowed_methods,-D,warnings", bazelrc)
         for required in [
-            '--no-deps "${fuchsia_crates[@]}" --tests -- \\\n            -A clippy::all -D clippy::disallowed_methods -D warnings',
-            '--no-deps \\\n            "${cladefs_crates[@]}" --tests --examples -- "${cladefs_lints[@]}"',
-            '--no-deps \\\n            "${cladefs_crates[@]}" --lib --bins -- "${cladefs_lints[@]}"',
-            '--no-deps -p local_cell -p cladefs_core \\\n            --features shuttle --tests -- "${cladefs_lints[@]}"',
-            '--no-deps -p cladefs_core -p virtio_extent \\\n            --features loom --tests -- "${cladefs_lints[@]}"',
-            '--no-deps -p node_local -p host_fs \\\n            -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"',
+            "bazel build --keep_going --config=rustfmt //crates/...",
+            'bazel build --keep_going --config=clippy "${fuchsia_targets[@]}"',
+            "bazel build --keep_going --config=clippy-cladefs --",
+            "//crates/local_cell:shuttle_test",
+            "//crates/cladefs_core:cladefs_core_loom_test",
+            "//crates/virtio_extent:virtio_extent_loom_test",
+            'bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}"',
+            "bazel build --keep_going --config=madsim-clippy //:madsim_tests",
         ]:
             self.assertIn(required, body)
 
     def test_the_vmms_own_tests_run_with_a_bucket(self):
         """TASK-220: the firecracker part runs the VMM's extent device's tests and its vCPUs'
-        exits', from vendor/firecracker as cladefs builds it (scripts/firecracker-cargo.sh, TASK-269),
-        each extent test's daemon a host's, its cells' branches in a bucket in memory: with none
-        named, every cell's opening fails EIO, which 8 of its 21 did, run by nothing but
-        scripts/test-e2e.sh on GCE. And the cache keeps its builds, in target/firecracker."""
+        exits' via Bazel (`//:firecracker_tests`), with a bucket in memory for extent tests."""
         script = TEST_SH.read_text()
         body = re.search(r"^if part firecracker; then\n(.*?)^fi$", script,
                          re.MULTILINE | re.DOTALL).group(1)
-        self.assertIn('"$root/scripts/firecracker-cargo.sh" nextest run -p vmm --lib', body)
+        self.assertIn("bazel build //:firecracker_tests", body)
         self.assertIn("CLADEFSD_BUCKET=memory:///", body)
         self.assertIn("CLADEFSD_TOKEN=1", body)
-        self.assertIn("--features cladefs", body)
-        self.assertIn("test(/extent::/)", body)
-        self.assertIn("target/firecracker/build/cargo_target", job())
-        self.assertIn("'vendor/firecracker.lock'", job())
+        self.assertIn("//vendor:vmm_test", body)
+        self.assertIn("//vendor:jailer_test", body)
+        self.assertIn("//vendor:firecracker_test", body)
+        self.assertIn("extent::", body)
         e2e = (ROOT / "scripts" / "test-e2e.sh").read_text()
         self.assertIn('test_parts="guest firecracker"', e2e)
         # Quoted, as env takes it: unquoted, it split "guest firecracker" and env ran

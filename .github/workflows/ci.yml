@@ -99,8 +99,10 @@ jobs:
     env:
       CLADEFS_TEST_PARTS: ${{ matrix.parts }}
       CLADEFS_CLIPPY_PART: ${{ matrix.clippy_part }}
-      CLADEFS_UNIT_PACKAGES: ${{ matrix.unit_packages }}
+      CLADEFS_UNIT_TARGETS: ${{ matrix.unit_targets }}
+      CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
       CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
+      CLADEFS_GUEST_SUDO: ${{ matrix.parts == 'guest' && '1' || '0' }}
       CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
       CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
       CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
@@ -133,32 +135,23 @@ jobs:
           done
           df -h /
       - name: Install the build's tools
-        if: (matrix.parts != 'scripts' && matrix.parts != 'madsim') || matrix.packages != ''
-        # elfutils' eu-stack and sqlite3, which tests run, as on hosts of guests
-        # (scripts/lib/linux-host-setup.sh); libseccomp, which Firecracker's seccompiler links;
-        # and the part's own (matrix.packages). No job in ci.yml mounts FUSE (root FUSE disk tests
-        # run via scripts/test-fuse-disks.sh). Scripts without coccinelle needs none; Bazel madsim
-        # installs only lld.
+        if: matrix.packages != ''
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ (matrix.parts == 'scripts' || matrix.parts == 'madsim') && matrix.packages || format('clang elfutils sqlite3 libseccomp-dev {0}', matrix.packages) }}
+          packages: ${{ matrix.packages }}
       # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
       # from 1.47.1 on: the runner's is 1.47.0, on which they all failed (board 16112).
       - name: e2fsprogs, new enough for disk imports
         if: matrix.parts == 'workspace' || matrix.parts == 'unit'
         uses: ./.github/actions/e2fsprogs
-      - name: Bazel, for madsim (glibc + lld)
-        if: matrix.parts == 'madsim'
+      - name: Bazel
+        if: matrix.use_bazel
         uses: ./.github/actions/bazel
         with:
-          cache-key: madsim
+          cache-key: ${{ matrix.cache_key }}
       - name: Rust, as rust-toolchain.toml pins it
-        if: matrix.parts != 'scripts' && matrix.parts != 'madsim'
+        if: matrix.parts == 'worker'
         run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        if: matrix.parts != 'scripts' && matrix.parts != 'madsim'
-        with:
-          tool: cargo-nextest
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -189,73 +182,33 @@ jobs:
           node-version: 26
           cache: pnpm
           cache-dependency-path: workers/cladefs-gc/pnpm-lock.yaml
-      # Smart Cargo dependency cache: strips workspace binaries/incremental bloat to stay well
-      # under GitHub's 10 GiB repository cache cap, and saves even if tests fail.
+      # Smart Cargo dependency cache (only for the non-Bazel worker part).
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.workspaces != ''
         with:
           workspaces: ${{ matrix.workspaces }}
           shared-key: linux-${{ matrix.cache_key }}
           cache-on-failure: true
-      # Firecracker builds in target/firecracker/build/cargo_target using vendor/firecracker.lock.
-      # Test executables and incremental state are pruned after scripts/test.sh so this cache stays
-      # well under 1 GiB instead of ~3.5 GiB.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.parts == 'firecracker'
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/firecracker/build/cargo_target
-          key: cargo-v2-${{ runner.os }}-firecracker-${{ hashFiles('vendor/firecracker.lock') }}
-          restore-keys: cargo-v2-${{ runner.os }}-firecracker-
-      # The guest's half for its own target too, as the guest agent is built (scripts/test-e2e.sh):
-      # its tests run on the host's in scripts/test.sh.
-      - name: Compile the guest tests for the guest
-        if: matrix.parts == 'guest'
-        working-directory: guest/tests
-        run: cargo check -p test_cases --features guest --tests --target x86_64-unknown-linux-musl
       # DAX's tests take faults through /dev/userfaultfd, root's alone on the runner, as a test
       # host gives it to the kvm group (docs/operating-a-host.md).
       - name: Let the tests use userfaultfd
-        if: matrix.parts != 'scripts' && matrix.parts != 'madsim'
+        if: matrix.parts == 'workspace' || matrix.parts == 'unit' || matrix.parts == 'firecracker'
         run: sudo setfacl -m "u:$USER:rw" /dev/userfaultfd
       # The tests' stores on the root disk, which has room: in /tmp, three cladefsd tests ran out of
       # it (ENOSPC).
       - name: Give the tests' files room
-        if: matrix.parts != 'scripts'
+        if: matrix.parts != 'scripts' && matrix.parts != 'clippy'
         run: |
           sudo mkdir -p /mnt/tmp
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
           df -h /tmp /mnt
-      # Every failure, not the first alone: a run is long. The guest tests' own as root, as on hosts
-      # of guests: some mount a loop device, to hold a script's model to a kernel's filesystem.
       - name: scripts/test.sh
         env:
           EXTRA_ARGS: ${{ matrix.extra_args }}
         run: |
-          # shellcheck disable=SC2086 # EXTRA_ARGS holds nextest flags such as --partition hash:1/2
-          if [[ $CLADEFS_TEST_PARTS == guest ]]; then
-            sudo --preserve-env env "PATH=$PATH" "HOME=$HOME" scripts/test.sh --no-fail-fast $EXTRA_ARGS
-          else
-            scripts/test.sh --no-fail-fast $EXTRA_ARGS
-          fi
-      # guest runs scripts/test.sh under sudo, leaving root-owned files in ~/.cargo and
-      # guest/tests/target that Post Swatinem/rust-cache cannot tar without reclaiming ownership.
-      - name: Reclaim guest cache ownership for rust-cache
-        if: always() && matrix.parts == 'guest'
-        run: sudo chown -R "$USER" ~/.cargo guest/tests/target
-      # Drop unstripped Firecracker test binaries and incremental state before actions/cache saves
-      # (keeps .rlib/.rmeta/.so deps and build-script outputs, shrinking cache from ~3.5 GiB).
-      - name: Prune Firecracker cache bloat
-        if: always() && matrix.parts == 'firecracker'
-        run: |
-          if [[ -d target/firecracker/build/cargo_target/debug ]]; then
-            rm -rf target/firecracker/build/cargo_target/debug/incremental
-            find target/firecracker/build/cargo_target/debug -maxdepth 2 -type f -executable ! -name '*.so' -delete
-          fi
+          # shellcheck disable=SC2086 # EXTRA_ARGS holds optional passthrough flags
+          scripts/test.sh --no-fail-fast $EXTRA_ARGS
 
   # Skipped on pull_request to keep PR wall-clock under 10m and avoid macOS runner queues.
   # On push to main and workflow_dispatch, run full workspace and guest; macos (madsim) and
@@ -303,31 +256,26 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
+      - name: Install lld for Bazel host links
         uses: ./.github/actions/apt-install
         with:
-          packages: clang
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-object-stores
-          cache-on-failure: true
+          cache-key: object-stores
       - name: The S3 tests, against RustFS
-        run: scripts/test-rustfs.sh --no-fail-fast
+        run: scripts/test-rustfs.sh
       - name: The Azure tests, against Azurite
-        run: scripts/test-azurite.sh --no-fail-fast
+        run: scripts/test-azurite.sh
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           cache: false
       - name: The AWS KMS tests, against local-kms
-        run: scripts/test-local-kms.sh --no-fail-fast
+        run: scripts/test-local-kms.sh
       - name: The OpenBao KMS tests, against a bao dev server
-        run: scripts/test-openbao.sh --no-fail-fast
+        run: scripts/test-openbao.sh
 
   # TASK-330.3: the extent daemon against a degraded bucket, five minutes of it, its VM processes
   # writing all the while (cladefsd::tests::soak). Runs on push to main and workflow_dispatch
@@ -341,31 +289,27 @@ jobs:
       CLADEFS_SOAK_SECS: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
+      - name: Install lld for Bazel host links
         uses: ./.github/actions/apt-install
         with:
-          packages: clang libseccomp-dev
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          tool: cargo-nextest
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux-soak
-          cache-on-failure: true
+          cache-key: soak
       - name: Give the soak's files room
         run: |
           sudo mkdir -p /mnt/tmp
           sudo chown "$USER" /mnt/tmp
           echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
           df -h /mnt
-      # Optimized, its debug checks kept (board 7056). Single nextest invocation avoids compiling
-      # cladefsd twice.
+      # Optimized with debug checks kept (board 7056).
       - name: The daemon against a degraded bucket, five minutes
-        run: >-
-          cargo nextest run -p cladefsd --lib --cargo-profile sim --run-ignored all --no-capture
-          -E 'test(=tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound)'
+        run: |
+          source scripts/lib/bazel-test.sh
+          bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
+            '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
+            //crates/cladefsd:cladefsd_test_bin
 
   # board 8605: the dependencies' licences, bans and sources, as deny.toml allows them, of every lock
   # (scripts/audit.sh policy), which only a commit changes: on each push. Their advisories are the
@@ -459,25 +403,19 @@ jobs:
   # leave it pointing at nothing fail here, not in a reader's hands.
   guide:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: guide
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          package_json_file: guide/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 26
-          cache: pnpm
-          cache-dependency-path: guide/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
-      - run: pnpm test
+          cache-key: guide
+      - name: Verify and build guide via Bazel
+        run: |
+          bazel test --keep_going //:guide_tests
+          bazel build //guide:dist
 
   firecracker-forward:
     runs-on: ubuntu-24.04
@@ -540,9 +478,10 @@ jobs:
         if: steps.moved.outputs.moved == 'true'
         run: scripts/firecracker-series-check.sh
 
-  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc) for both
-  # x86-64 and arm64, built with mimalloc so one binary per architecture runs across Ubuntu,
-  # Debian, and Fedora Asahi (16 KiB pages) with zero glibc version coupling.
+  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined) for both
+  # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
+  # with mimalloc so one binary per architecture runs across Ubuntu, Debian, and Fedora Asahi
+  # (16 KiB pages) with zero glibc version coupling.
   # Runs on push to main and workflow_dispatch (skipped on PRs to save ~21 runner-min/PR).
   musl-release:
     name: musl release (${{ matrix.target }})
@@ -555,30 +494,32 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
+            bazel_config: musl-x86_64
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
+            bazel_config: musl-aarch64
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - name: Install the build's tools
+      - name: Install lld for Bazel host links
         uses: ./.github/actions/apt-install
         with:
-          packages: clang musl-tools binutils
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          packages: lld
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          shared-key: ${{ matrix.target }}-release
-          cache-on-failure: true
+          cache-key: musl-release-${{ matrix.target }}
       - name: Build and verify static musl binaries
         run: |
-          scripts/build-musl.sh --target "${{ matrix.target }}"
-          for bin in cladefsd cladefsctl cladefs-gc; do
-            path="target/${{ matrix.target }}/release/$bin"
-            out="$(ldd "$path" 2>&1 || true)"
-            echo "$bin: $out"
-            grep -qE 'not a dynamic executable|statically linked' <<< "$out"
+          source scripts/lib/musl.sh
+          bazel build --config="${{ matrix.bazel_config }}" //:release_bins
+          bins=()
+          for target in //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //crates/bucket_cell:cladefs-gc //crates/machined:machined; do
+            bin="$(bazel cquery --config="${{ matrix.bazel_config }}" --output=files "$target" 2>/dev/null | head -n 1)"
+            [[ -x $bin ]] || { echo "missing binary for $target ($bin)" >&2; exit 1; }
+            bins+=("$bin")
           done
-          "target/${{ matrix.target }}/release/cladefsctl" --version
+          musl_verify_static --require-debug-line "${bins[@]}"
+          "${bins[1]}" --version

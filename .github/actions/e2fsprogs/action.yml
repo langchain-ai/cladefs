@@ -48,11 +48,19 @@ runs:
       uses: ./.github/actions/apt-install
       with:
         packages: libarchive13t64
-    # As an import runs it: an image from a tar on standard input, here an empty one.
+    # As an import runs it: an image from a tar on standard input, here an empty one. Also link
+    # into /usr/local/sbin so sandboxed Bazel tests find it without injecting host PATH into cache keys.
     - name: Put it first on PATH, and see it read a tar
       shell: bash
       run: |
         echo "$HOME/e2fsprogs/sbin" >> "$GITHUB_PATH"
+        sudo mkdir -p /usr/local/sbin /usr/local/bin
+        sudo ln -sf "$HOME/e2fsprogs/sbin/mke2fs" /usr/local/sbin/mke2fs
+        sudo ln -sf "$HOME/e2fsprogs/sbin/mke2fs" /usr/local/bin/mke2fs
+        if [ -x "$HOME/e2fsprogs/sbin/debugfs" ]; then
+          sudo ln -sf "$HOME/e2fsprogs/sbin/debugfs" /usr/local/sbin/debugfs
+          sudo ln -sf "$HOME/e2fsprogs/sbin/debugfs" /usr/local/bin/debugfs
+        fi
         "$HOME/e2fsprogs/sbin/mke2fs" -V
         image=$(mktemp)
         truncate -s 4M "$image"

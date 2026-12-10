@@ -206,6 +206,7 @@ cladefs_rust_test(
     srcs = ["tests/gc.rs"],
     aliases = _ALIASES,
     data = [":cladefs-gc"],
+    isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     rustc_env = {
         "CARGO_BIN_EXE_cladefs-gc": "$(rootpath :cladefs-gc)",

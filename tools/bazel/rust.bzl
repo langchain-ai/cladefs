@@ -195,6 +195,9 @@ def cladefs_rust_test(
         bin_tags = list(tags) if tags else []
         if "manual" not in bin_tags:
             bin_tags.append("manual")
+        bin_kwargs = {}
+        if args != None:
+            bin_kwargs["args"] = args
         rust_test(
             name = bin_name,
             edition = edition,
@@ -205,7 +208,7 @@ def cladefs_rust_test(
             link_deps = merged_link_deps,
             tags = bin_tags,
             target_compatible_with = target_compatible_with,
-            **kwargs
+            **dict(kwargs, **bin_kwargs)
         )
         py_kwargs = {}
         if shard_count != None:
@@ -216,13 +219,19 @@ def cladefs_rust_test(
             py_kwargs["tags"] = tags
         if target_compatible_with != None:
             py_kwargs["target_compatible_with"] = target_compatible_with
+        py_env = dict(merged_env)
+        pkg_name = native.package_name().split("/")[-1]
+        bin_short = name[:-len("_test")] if name.endswith("_test") else name
+        py_env["CLADEFS_TEST_PACKAGE"] = pkg_name
+        py_env["CLADEFS_TEST_BINARY"] = bin_short
+        py_env["CLADEFS_NEXTEST_TOML"] = "$(rootpath //:.config/nextest.toml)"
         py_test(
             name = name,
             srcs = ["//tools/bazel:run_isolated_rust_test.py"],
             main = "//tools/bazel:run_isolated_rust_test.py",
             args = ["$(rootpath :{})".format(bin_name)] + (list(args) if args else []),
-            data = [":" + bin_name] + merged_data,
-            env = merged_env,
+            data = [":" + bin_name, "//:.config/nextest.toml"] + merged_data,
+            env = py_env,
             **py_kwargs
         )
         return

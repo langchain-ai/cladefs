@@ -8,13 +8,15 @@
 # container (docker, or podman: scripts/lib/containers.sh), create a container of
 # blobs with a request signed with the emulator's well-known key, run the Azure
 # tests (ignored in the workspace's run), and stop it. CI's object-stores job runs
-# it (TASK-149.20). Arguments are passed to cargo nextest.
+# it (TASK-149.20).
 #
 # CLADEFS_AZURITE_IMAGE names its image (by default Microsoft's,
 # mcr.microsoft.com/azure-storage/azurite, at the version tested).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+source "$root/scripts/lib/bazel-test.sh"
+bazel_check_test_args "$0" "$@"
 image="${CLADEFS_AZURITE_IMAGE:-mcr.microsoft.com/azure-storage/azurite:3.37.0}"
 source "$root/scripts/lib/containers.sh"
 engine="$(container_engine)"
@@ -53,5 +55,9 @@ signature="$(printf '%b' "$string" | openssl dgst -sha256 -mac HMAC -macopt "hex
 curl -fsS -X PUT -H "x-ms-date: $date" -H "x-ms-version: $version" -H 'Content-Length: 0' \
     -H "Authorization: SharedKey $account:$signature" "$endpoint/$container?restype=container"
 
-CLADEFS_AZURE_URL="az://$container/test" cargo nextest run --manifest-path "$root/Cargo.toml" \
-    -p bucket_cell --run-ignored only -E 'test(/azurite/)' "$@"
+(
+    cd "$root"
+    CLADEFS_AZURE_URL="az://$container/test" \
+        bazel_run_filtered_tests --ignored-only 'azurite' \
+        //crates/bucket_cell:bucket_cell_test_bin
+)

@@ -168,12 +168,15 @@ vitest_bin.vitest_test(
     name = "vitest_test",
     args = ["run"],
     chdir = package_name(),
-    copy_data_to_bin = False,
     data = [
         ":node_modules",
         ":srcs",
         "//:guide_repo_inputs",
     ],
+    env = {
+        "CLADEFS_REPO": "..",
+    },
+    no_copy_to_bin = ["//:guide_repo_inputs"],
     tags = ["guide"],
 )
 

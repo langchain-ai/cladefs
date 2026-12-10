@@ -5,6 +5,7 @@
 load("@gazelle//:def.bzl", "gazelle")
 
 exports_files([
+    ".config/nextest.toml",
     "Cargo.toml",
     "Cargo.lock",
     "clippy.toml",
@@ -48,6 +49,42 @@ test_suite(
         "//crates/bucket_cell:madsim_test",
         "//crates/local_cell:madsim_test",
         "//crates/cladefs:madsim_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Unit shuttle + loom concurrency test suites (run alongside `--config=sim //crates/local_cell:shuttle_test`).
+test_suite(
+    name = "shuttle_loom_unit_tests",
+    tests = [
+        "//crates/local_cell:local_cell_shuttle_lib_test",
+        "//crates/cladefs_core:cladefs_core_shuttle_test",
+        "//crates/cladefs_core:cladefs_core_loom_test",
+        "//crates/virtio_extent:virtio_extent_loom_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Firecracker VMM + jailer + API unit tests (Linux only, requires vendor/firecracker submodule).
+test_suite(
+    name = "firecracker_tests",
+    tags = ["firecracker"],
+    tests = [
+        "//vendor:vmm_test",
+        "//vendor:jailer_test",
+        "//vendor:firecracker_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Flight School guide verification suite (build //guide:dist alongside these).
+test_suite(
+    name = "guide_tests",
+    tags = ["guide"],
+    tests = [
+        "//guide:check_test",
+        "//guide:tsc_test",
+        "//guide:vitest_test",
     ],
     visibility = ["//visibility:public"],
 )

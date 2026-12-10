@@ -2,8 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 set -euo pipefail
-# Node and pnpm for guide/ (its package.json: node >=24, its packageManager's pnpm), as its CI job
-# has them: Node from nodejs.org's release, pnpm by corepack, into the workspace.
+# Node and pnpm for workers/cladefs-gc (guide/ builds hermetically via Bazel's @guide_npm).
 v=24.22.3
 case $(uname -m) in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) echo "no node for $(uname -m)" >&2; exit 1 ;; esac
 dir=$XDG_DATA_HOME/node-v$v-$arch

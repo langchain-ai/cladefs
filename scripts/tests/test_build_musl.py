@@ -169,7 +169,10 @@ fi
         job = match.group(1)
         self.assertIn("x86_64-unknown-linux-musl", job)
         self.assertIn("aarch64-unknown-linux-musl", job)
-        self.assertIn("scripts/build-musl.sh", job)
+        self.assertIn("musl-x86_64", job)
+        self.assertIn("musl-aarch64", job)
+        self.assertIn("//:release_bins", job)
+        self.assertIn("musl_verify_static --require-debug-line", job)
 
 
 if __name__ == "__main__":

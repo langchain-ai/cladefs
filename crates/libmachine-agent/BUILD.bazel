@@ -1,0 +1,39 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*.rs"], allow_empty = True),
+)
+
+cladefs_rust_library(
+    name = "libmachine_agent",
+    srcs = ["src/lib.rs"],
+    crate_name = "libmachine_agent",
+    deps = select({
+        "//tools/bazel:is_linux": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
+)
+
+cladefs_rust_binary(
+    name = "libmachine-agent",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/main.rs",
+    deps = [":libmachine_agent"] + select({
+        "//tools/bazel:is_linux": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
+)
+
+cladefs_rust_test(
+    name = "libmachine_agent_test",
+    crate = ":libmachine_agent",
+)

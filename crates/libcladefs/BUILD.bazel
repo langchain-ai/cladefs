@@ -64,6 +64,7 @@ cladefs_rust_test(
     name = "embedded_test",
     srcs = ["tests/embedded.rs"],
     aliases = _ALIASES,
+    isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     target_compatible_with = _COMPAT,
     deps = [

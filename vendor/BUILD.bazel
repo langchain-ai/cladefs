@@ -285,6 +285,21 @@ rust_binary(
     deps = _FIRECRACKER_DEPS,
 )
 
+rust_test(
+    name = "firecracker_test",
+    crate = ":firecracker",
+    crate_features = ["cladefs"],
+    link_deps = LINUX_LLD_LINK_DEPS,
+    proc_macro_deps = _FIRECRACKER_PROC_MACRO_DEPS,
+    tags = ["firecracker"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        "@firecracker_crates//:cargo_toml",
+        "@firecracker_crates//:semver",
+        "@firecracker_crates//:userfaultfd",
+    ],
+)
+
 # -----------------------------------------------------------------------------
 # Jailer binary
 # -----------------------------------------------------------------------------
@@ -305,6 +320,14 @@ rust_binary(
         "@firecracker_crates//:thiserror",
         "@firecracker_crates//:vmm-sys-util",
     ],
+)
+
+rust_test(
+    name = "jailer_test",
+    crate = ":jailer",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    tags = ["firecracker"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 # -----------------------------------------------------------------------------

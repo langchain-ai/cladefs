@@ -74,7 +74,8 @@ impl NativeWriterDevice {
                 return Ok(());
             }
             p.commit_seq += 1;
-            let extents: Vec<(ExtentId, Vec<u8>)> = std::mem::take(&mut p.extents).into_iter().collect();
+            let extents: Vec<(ExtentId, Vec<u8>)> =
+                std::mem::take(&mut p.extents).into_iter().collect();
             let frees = std::mem::take(&mut p.frees);
             (extents, frees, p.commit_seq)
         };
@@ -271,9 +272,10 @@ fn main() {
             assert_eq!(base_head.kind, Some(Kind::Disk));
             let base_ver = base_head.version(ver_id).copied().expect("base version");
             let base_keys = CellKeys::of(BASE_CELL, &base_head, kms.clone());
-            let base_ring =
-                block_on(bucket_cell::keys::ring(&*bucket, &base_keys, BASE_CELL, &base_head, false))
-                    .unwrap();
+            let base_ring = block_on(bucket_cell::keys::ring(
+                &*bucket, &base_keys, BASE_CELL, &base_head, false,
+            ))
+            .unwrap();
             let recovered =
                 block_on(recovery::recover_version(&*bucket, BASE_CELL, base_ver.at, &base_ring))
                     .unwrap();
@@ -282,12 +284,14 @@ fn main() {
             // Also verify pure_side's written checkpoint decodes cleanly under aws-lc-rs!
             let ckpt_key =
                 layout::Keys::checkpoint(base_head.paths, BASE_CELL, base_ver.at, base_ver.epoch);
-            let ckpt_obj = block_on(bucket::get(&*bucket, &ckpt_key))
-                .unwrap()
-                .expect("pure_side checkpoint");
-            let ckpt_state =
-                checkpoint::decode_under(&ckpt_obj.bytes, &base_ring.of(BASE_CELL.id), base_head.paths)
-                    .unwrap();
+            let ckpt_obj =
+                block_on(bucket::get(&*bucket, &ckpt_key)).unwrap().expect("pure_side checkpoint");
+            let ckpt_state = checkpoint::decode_under(
+                &ckpt_obj.bytes,
+                &base_ring.of(BASE_CELL.id),
+                base_head.paths,
+            )
+            .unwrap();
             assert_eq!(ckpt_state.through, Some(base_ver.at));
 
             // 2. Native bucket_cell::lifecycle forks BASE_CELL -> FORK_CELL using native aws-lc-rs
@@ -303,7 +307,15 @@ fn main() {
                 (vec![kek], vec![dek], inh)
             };
             block_on(lifecycle::create_fork_head(
-                &*bucket, origin, ver_id, FORK_CELL, 501, Kind::Disk, keks, deks, inherited,
+                &*bucket,
+                origin,
+                ver_id,
+                FORK_CELL,
+                501,
+                Kind::Disk,
+                keks,
+                deks,
+                inherited,
             ))
             .unwrap();
 
@@ -342,17 +354,21 @@ fn main() {
             let fork_ver = fork_head.version(fork_ver_id).copied().expect("fork version");
 
             let fork_keys = CellKeys::of(FORK_CELL, &fork_head, kms.clone());
-            let fork_ring =
-                block_on(bucket_cell::keys::ring(&*bucket, &fork_keys, FORK_CELL, &fork_head, false))
-                    .unwrap();
+            let fork_ring = block_on(bucket_cell::keys::ring(
+                &*bucket, &fork_keys, FORK_CELL, &fork_head, false,
+            ))
+            .unwrap();
             let ckpt_key =
                 layout::Keys::checkpoint(fork_head.paths, FORK_CELL, fork_ver.at, fork_ver.epoch);
             let ckpt_obj = block_on(bucket::get(&*bucket, &ckpt_key))
                 .unwrap()
                 .expect("pure_side fork checkpoint");
-            let ckpt_state =
-                checkpoint::decode_under(&ckpt_obj.bytes, &fork_ring.of(FORK_CELL.id), fork_head.paths)
-                    .unwrap();
+            let ckpt_state = checkpoint::decode_under(
+                &ckpt_obj.bytes,
+                &fork_ring.of(FORK_CELL.id),
+                fork_head.paths,
+            )
+            .unwrap();
             assert_eq!(ckpt_state.through, Some(fork_ver.at));
             let last_commit = ckpt_state.last_commit.expect("pure_side commit tag");
             assert_eq!(

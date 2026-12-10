@@ -48,156 +48,107 @@ if [[ ${listed[*]} != scripts ]]; then
     measurement_refuses "scripts/test.sh's parts ${listed[*]}"
 fi
 
-# The madsim build's RUSTFLAGS: RUSTFLAGS replaces .cargo/config.toml's target rustflags, so keep
-# lld on Linux arm64 (x86_64-unknown-linux-gnu already defaults to rustc's bundled rust-lld).
-madsim_rustflags="--cfg madsim"
-if [[ $(uname -sm) == "Linux aarch64" ]]; then
-    madsim_rustflags+=" -Clink-arg=-fuse-ld=lld"
-fi
-
-# Clippy's rules the code keeps (clippy.toml): no blocking call in async code unless allowed, with
-# why (TASK-44.20); and the compiler's warnings, as errors, the Shuttle builds' too (below), whose
-# code no other build compiles: one went unread in a run's output, a drop of a usize (TASK-287).
-# First, as it fails at once. Before them, rustfmt's (rustfmt.toml) on the workspace's crates: `cargo
-# fmt` without --all, which would format the vendored trees their path dependencies reach too
-# (vendor/firecracker, guest/rust/std), formatted as their upstreams keep them (TASK-436).
+# Clippy's rules the code keeps (clippy.toml) and rustfmt's (rustfmt.toml), run via Bazel's
+# .rmeta-only clippy/rustfmt aspects (board 16820).
 if part clippy; then
     clippy_part=${CLADEFS_CLIPPY_PART:-all}
     case "$clippy_part" in
         all|core|extra) ;;
         *) echo "scripts/test.sh: unknown CLADEFS_CLIPPY_PART=$clippy_part (expected all, core, or extra)" >&2; exit 2 ;;
     esac
-    # cladefs's own crates (copied Fuchsia crates stay under `-A clippy::all` below): deny
-    # clippy's correctness and suspicious lints too (board 8607), across tests and examples,
-    # non-test lib and bin targets (without dev-dependencies unifying failpoints or testing:
-    # boards 10218, 10489), and the Shuttle, loom and madsim builds below. `--no-deps` keeps
-    # Fuchsia path dependencies under their own rule below.
-    fuchsia_crates=(-p fprint -p fprint-macros -p storage_device -p storage_xts)
-    cladefs_crates=(
-        -p base32_id -p block_device -p bucket_cell -p cladefs -p cladefs_9p_guest -p cladefs_config
-        -p cladefs_core -p cladefs_fs -p cladefs_gofer -p cladefs_lisafs_guest -p cladefs_nfs_guest
-        -p cladefs_proto -p cladefs_wasm -p cladefs_wire -p cladefsd -p cladefs-examples
-        -p extent_frame -p extent_keys -p fault_injection -p formats -p gc_wasm -p gcs_proto
-        -p host_fs -p libcladefs -p local_cell -p node_local
-        -p sqlite_cladefs -p sqlite_cladefs_ext -p unkernel_host -p v8_wasm -p virtio_extent
+    fuchsia_targets=(
+        //crates/fprint/...
+        //crates/fprint-macros/...
+        //crates/storage_device/...
+        //crates/storage_xts/...
     )
-    cladefs_lints=(
-        -A clippy::all -D clippy::correctness -D clippy::suspicious
-        -D clippy::disallowed_methods -D warnings
+    libmachine_targets=(
+        //crates/libmachine/...
+        //crates/libmachine-agent/...
+        //crates/libmachine-firecracker/...
+        //crates/machine_net/...
+        //crates/machined/...
     )
     if [[ $clippy_part == all || $clippy_part == core ]]; then
-        # In $root: `cargo fmt --manifest-path` finds no targets in a virtual manifest.
-        (cd "$root" && cargo fmt --check)
-        # Copied Fuchsia crates alone (every cladefs and libmachine crate is checked with stricter
-        # lints below, so running `--workspace --tests` here duplicated ~2.5m of clippy work).
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps "${fuchsia_crates[@]}" --tests -- \
-            -A clippy::all -D clippy::disallowed_methods -D warnings
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-            "${cladefs_crates[@]}" --tests --examples -- "${cladefs_lints[@]}"
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-            "${cladefs_crates[@]}" --lib --bins -- "${cladefs_lints[@]}"
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps \
-            -p gc_wasm -p cladefs_wasm --target wasm32-unknown-unknown -- "${cladefs_lints[@]}"
+        (
+            cd "$root"
+            bazel build --keep_going --config=rustfmt //crates/...
+            # Copied Fuchsia crates stay under `-A clippy::all` (only disallowed_methods + warnings).
+            bazel build --keep_going --config=clippy "${fuchsia_targets[@]}"
+            # cladefs's own crates (board 8607): correctness + suspicious + disallowed_methods.
+            bazel build --keep_going --config=clippy-cladefs -- \
+                //crates/... \
+                -//crates/fprint/... -//crates/fprint-macros/... \
+                -//crates/storage_device/... -//crates/storage_xts/... \
+                -//crates/libmachine/... -//crates/libmachine-agent/... \
+                -//crates/libmachine-firecracker/... -//crates/machine_net/... -//crates/machined/...
+        )
     fi
     if [[ $clippy_part == all || $clippy_part == extra ]]; then
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p local_cell -p cladefs_core \
-            --features shuttle --tests -- "${cladefs_lints[@]}"
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p cladefs_core -p virtio_extent \
-            --features loom --tests -- "${cladefs_lints[@]}"
-        # libmachine's crates (crates/libmachine*, doc-30) and machined's: all of clippy's default lints,
-        # as libmachine kept them before it came into this repo; and its fuzz harness's build.
-        libmachine_crates=(-p libmachine -p libmachine-agent -p libmachine-firecracker -p machine_net -p machined)
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps "${libmachine_crates[@]}" \
-            --all-targets -- -D clippy::disallowed_methods -D warnings
-        cargo clippy --locked --manifest-path "$root/Cargo.toml" --no-deps -p libmachine \
-            --all-targets --features fuzzing -- -D clippy::disallowed_methods -D warnings
-        # The madsim build's (doc-24): the simulated crates and their tests under madsim, built as the
-        # madsim part builds them, whose code no other build compiles either: its warnings, 13 on
-        # Linux, went unseen there behind a `cargo check` (board 5652).
-        # Of the dev profile in target/madsim: cargo clippy only needs typechecking/metadata, so
-        # optimizing every dependency with --profile madsim wasted minutes here.
-        env RUSTFLAGS="$madsim_rustflags" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}/madsim" \
-            cargo clippy --locked --manifest-path "$root/Cargo.toml" \
-            --no-deps -p node_local -p host_fs \
-            -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"
+        (
+            cd "$root"
+            # Shuttle and loom targets (their code only compiles under those features).
+            bazel build --keep_going --config=clippy-cladefs \
+                //crates/local_cell:local_cell_shuttle_lib_test \
+                //crates/local_cell:shuttle_test \
+                //crates/cladefs_core:cladefs_core_shuttle_test \
+                //crates/cladefs_core:cladefs_core_loom_test \
+                //crates/virtio_extent:virtio_extent_loom_test
+            # libmachine's crates (doc-30) and machined's: all of clippy's default lints.
+            bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}"
+            # The madsim build's (doc-24, board 5652): .rmeta-only clippy under --cfg=madsim.
+            bazel build --keep_going --config=madsim-clippy //:madsim_tests
+        )
     fi
 fi
 # The simulation of bucket_cell's protocol over local_cell's extent stores (TASK-88): its profiles'
 # soaks, and its rules' seed searches, each until a seed with the rule off finds what the rule
-# prevents, up to 20,000. Its own part, built with the profile sim, optimized with a debug build's
-# checks: unoptimized, in the suite's build, four searches took 20 to 27 minutes each, which ran
-# CI's workspace job out of time (TASK-188).
+# prevents, up to 20,000. Its own part, built with --config=sim, optimized with a debug build's
+# checks (TASK-188).
 sim='package(local_cell) & test(/^sim::/)'
 if part workspace; then
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --workspace \
-        -E "not ($sim)" "$@"
+    if [[ $(uname) == Linux ]]; then
+        source "$root/scripts/lib/bazel-test.sh"
+        bazel_check_test_args "scripts/test.sh (workspace)" "$@"
+        workspace_targets=(//crates/...)
+        if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
+            read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
+        fi
+        (cd "$root" && bazel test --keep_going --test_tag_filters=-madsim,-shuttle,-loom,-sim -- "${workspace_targets[@]}")
+    else
+        cargo nextest run --locked --manifest-path "$root/Cargo.toml" --workspace \
+            -E "not ($sim)" "$@"
+    fi
 fi
 if part unit; then
-    unit_scope=(--workspace)
-    if [[ -n ${CLADEFS_UNIT_PACKAGES:-} ]]; then
-        read -ra unit_scope <<< "$CLADEFS_UNIT_PACKAGES"
-    fi
-    unit_args=()
-    if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
-        fuse_excl='not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))'
-        caller_filters=()
-        raw_args=("$@")
-        idx=0
-        while (( idx < ${#raw_args[@]} )); do
-            arg="${raw_args[idx]}"
-            case "$arg" in
-                --)
-                    unit_args+=("${raw_args[@]:idx}")
-                    break
-                    ;;
-                -E|--filterset|--filter-expr)
-                    if (( idx + 1 >= ${#raw_args[@]} )); then
-                        echo "scripts/test.sh: $arg requires a filterset argument" >&2
-                        exit 2
-                    fi
-                    caller_filters+=("(${raw_args[idx + 1]})")
-                    idx=$((idx + 2))
-                    ;;
-                -E=*)
-                    caller_filters+=("(${arg#-E=})")
-                    idx=$((idx + 1))
-                    ;;
-                -E*)
-                    caller_filters+=("(${arg#-E})")
-                    idx=$((idx + 1))
-                    ;;
-                --filterset=*)
-                    caller_filters+=("(${arg#--filterset=})")
-                    idx=$((idx + 1))
-                    ;;
-                --filter-expr=*)
-                    caller_filters+=("(${arg#--filter-expr=})")
-                    idx=$((idx + 1))
-                    ;;
-                *)
-                    unit_args+=("$arg")
-                    idx=$((idx + 1))
-                    ;;
-            esac
-        done
-        if (( ${#caller_filters[@]} == 0 )); then
-            unit_args=(-E "default() & $fuse_excl" ${unit_args[@]+"${unit_args[@]}"})
-        else
-            joined="${caller_filters[0]}"
-            for (( fi = 1; fi < ${#caller_filters[@]}; fi++ )); do
-                joined="$joined | ${caller_filters[fi]}"
-            done
-            unit_args=(-E "($joined) & $fuse_excl" ${unit_args[@]+"${unit_args[@]}"})
+    if [[ $(uname) == Linux ]]; then
+        source "$root/scripts/lib/bazel-test.sh"
+        bazel_check_test_args "scripts/test.sh (unit)" "$@"
+        unit_targets=(//crates/...)
+        if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
+            read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
         fi
+        tag_filters="-madsim,-shuttle,-loom,-sim,-slow"
+        unit_bazel_args=(--test_env=CLADEFS_UNIT_PROFILE=1)
+        if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
+            tag_filters+=",-fuse"
+            unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
+        fi
+        (cd "$root" && bazel test --keep_going "--test_tag_filters=$tag_filters" \
+            ${unit_bazel_args[@]+"${unit_bazel_args[@]}"} -- "${unit_targets[@]}")
     else
-        unit_args=("$@")
+        unit_scope=(--workspace)
+        if [[ -n ${CLADEFS_UNIT_PACKAGES:-} ]]; then
+            read -ra unit_scope <<< "$CLADEFS_UNIT_PACKAGES"
+        fi
+        cargo nextest run --locked --manifest-path "$root/Cargo.toml" "${unit_scope[@]}" \
+            --profile unit "$@"
     fi
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" "${unit_scope[@]}" \
-        --profile unit ${unit_args[@]+"${unit_args[@]}"}
 fi
 if part sim; then
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
-        -p local_cell -E "$sim" "$@"
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (sim)" "$@"
+    (cd "$root" && bazel test --keep_going --config=sim //crates/local_cell:local_cell_sim_test)
 fi
 # The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 as
 # it is deployed (its scripts/wasm.sh, wasm-bindgen of Cargo.lock's version), then the Worker
@@ -232,23 +183,16 @@ if part madsim; then
     "$root/scripts/madsim-seeds.py" --first "${MADSIM_TEST_SEED:-1}" \
         --count "${CLADEFS_MADSIM_SEEDS:-20}" ${madsim_flags[@]+"${madsim_flags[@]}"} "$@"
 fi
-# The concurrency tests under Shuttle, built with each crate's `shuttle` feature, which only they
-# can run (TASK-44). local_cell's 300-round concurrent crash integration suite (`--test shuttle`)
-# runs under the `sim` profile (optimized with debug assertions and overflow checks) so it doesn't
-# spend 12 minutes unoptimized; the small unit `shuttle_tests::` suites share one `test`-profile
-# build (whose third-party dependencies, including `shuttle`, are already opt-level 2).
+# The concurrency tests under Shuttle and loom (TASK-44, docs/memory-ordering.md, TASK-444.2):
+# local_cell's 300-round concurrent crash integration suite (`shuttle_test`) runs under `--config=sim`
+# (optimized with debug assertions and overflow checks), and the unit shuttle/loom suites run via
+# `//:shuttle_loom_unit_tests`.
 if part shuttle; then
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
-        -p local_cell --features shuttle --test shuttle
-    cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p local_cell -p cladefs_core \
-        --features shuttle --lib -E 'test(/shuttle_tests::/)'
-    # The protocols of atomics under loom, each crate's `loom` feature, whose every interleaving
-    # and weak ordering Shuttle, seeing every atomic as SeqCst, can't run (docs/memory-ordering.md,
-    # TASK-444.2).
-    for crate in cladefs_core virtio_extent; do
-        cargo nextest run --locked --manifest-path "$root/Cargo.toml" -p "$crate" --features loom \
-            --lib loom::
-    done
+    (
+        cd "$root"
+        bazel test --keep_going --config=sim //crates/local_cell:shuttle_test
+        bazel test --keep_going //:shuttle_loom_unit_tests
+    )
 fi
 # The scripts' own tests, and that each hand mutant's patch or edits apply as they are: one that
 # stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
@@ -307,46 +251,52 @@ PY
     fi
 fi
 # The Go client of the daemon's control API (TASK-219): its generated code as the .proto generates
-# it, its tests, and on Linux its tests against the daemon itself, built from this tree.
+# it, its formatting, and its Bazel tests (on Linux including daemon_test against Bazel-built
+# //crates/cladefs:cladefsd).
 if part go; then
     "$root/go/generate.sh" --check
     unformatted=$(gofmt -l "$root/go")
     [[ -z $unformatted ]] || { echo "not gofmt'd: $unformatted" >&2; exit 1; }
-    go -C "$root/go" vet -tags cladefsd ./...
     if [[ $(uname) == Linux ]]; then
-        source "$root/scripts/lib/musl.sh"
-        musl_setup
-        env "${MUSL_ENV[@]}" cargo build --locked --manifest-path "$root/Cargo.toml" \
-            --target "$MUSL_TARGET" -p cladefs --bin cladefsd
-        # No headroom, as cargo's tests' daemons have (.cargo/config.toml): a cell refused only
-        # once the host's memory is really full (board 5662).
-        CLADEFSD="${CARGO_TARGET_DIR:-$root/target}/$MUSL_TARGET/debug/cladefsd" \
-            CLADEFSD_HEADROOM=${CLADEFSD_HEADROOM:-0} go -C "$root/go" test -tags cladefsd ./...
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test //go/cladefsd/v1:daemon_test)
     else
-        go -C "$root/go" test ./...
+        (cd "$root" && bazel test --keep_going //go/cladefsd/v1:cladefsdv1_test)
     fi
 fi
-# The guest tests' own tests, the host's half and the guest's: their harness's
-# (guest/tests/test_cases/src/vm.rs, script_vm.rs, the runner's) and the guest agent's, the
-# guest's half Linux's code, on Linux alone; the host's on an arm64 Mac too, which runs the guests
-# on libmachine (board 14336). Those that mount a filesystem of their own on a loop device, with
-# mkfs.ext4 and mkfs.xfs, need root, which nothing unprivileged stands in for (script_run's Loop):
-# ignored, saying so, they run as root alone, as CI runs this part, and a run as another user says
-# it leaves them out (TASK-307).
+# The guest tests' own tests, the host's half and the guest's: built and tested via Bazel on Linux
+# (including cross-compiling test_cases for static x86_64 musl). Loop-mount tests (`#[ignore]`)
+# run under root when EUID == 0 or CLADEFS_GUEST_SUDO=1 (keeping Bazel itself unprivileged so
+# Bazel's cache never acquires root-owned files).
 if part guest; then
-    as_root=()
-    if (( EUID == 0 )); then
-        as_root=(--run-ignored all)
-    elif [[ $(uname) == Linux ]]; then
-        echo "scripts/test.sh: the guest part's tests that loop-mount a filesystem need root, and are left out: run it as root to include them" >&2
-    fi
-    harness=(cargo nextest run --locked --manifest-path "$root/guest/tests/Cargo.toml"
-        ${as_root[@]+"${as_root[@]}"})
-    "${harness[@]}" -p test_cases --features host
     if [[ $(uname) == Linux ]]; then
-        "${harness[@]}" -p test_cases --features guest
+        source "$root/scripts/lib/bazel-test.sh"
+        (
+            cd "$root"
+            bazel build --config=musl-x86_64 //guest/tests/test_cases:test_cases_guest_test
+            bazel test --keep_going \
+                //guest/tests/test_cases:test_cases_host_test \
+                //guest/tests/test_cases:test_cases_guest_test \
+                //guest/tests/runner:runner_test \
+                //guest/tests/guest-agent:guest_agent_test
+            if (( EUID == 0 )) || [[ ${CLADEFS_GUEST_SUDO:-0} == 1 ]]; then
+                sudo_flag=()
+                if (( EUID != 0 )); then
+                    sudo_flag=(--sudo)
+                fi
+                bazel_run_filtered_tests --ignored-only --allow-empty ${sudo_flag[@]+"${sudo_flag[@]}"} '.' \
+                    //guest/tests/test_cases:test_cases_host_test \
+                    //guest/tests/test_cases:test_cases_guest_test \
+                    //guest/tests/runner:runner_test \
+                    //guest/tests/guest-agent:guest_agent_test
+            else
+                echo "scripts/test.sh: the guest part's tests that loop-mount a filesystem need root, and are left out: run as root or with CLADEFS_GUEST_SUDO=1 to include them" >&2
+            fi
+        )
+    else
+        harness=(cargo nextest run --locked --manifest-path "$root/guest/tests/Cargo.toml")
+        "${harness[@]}" -p test_cases --features host
+        "${harness[@]}" -p runner
     fi
-    "${harness[@]}" -p runner
 fi
 # On an arm64 Mac, libmachine's, libmachine-firecracker's and machined's tests on
 # Hypervisor.framework (board 13063), with
@@ -378,45 +328,33 @@ fi
 # CLADEFSD_BUCKET and CLADEFSD_TOKEN fails EIO opening it (TASK-220). userfaultfd-sys's
 # bindgen needs libclang to build it.
 if part firecracker; then
-    tests='test(/extent::/) | test(/memory_backend::/) | test(/vcpu::tests::(efaults_|test_exit_code_)/)'
-    tests+=' | test(/device::tests::test_features_/)'
-    tests+=' | test(/block::vhost_user::device::tests::/)'
-    tests+=' | test(/transport::mmio::tests::test_ack_features_by_page$/)'
-    tests+=' | test(/vsock::device::tests::(test_virtio_device|test_prepare_save_|test_kick_signals_)/)'
-    tests+=' | test(/vsock::csm::connection::tests::/) | test(/vsock::unix::muxer::tests::/)'
-    tests+=' | test(/signal_handler::/)'
-    tests+=' | test(/persist::legacy_v12::/) | test(/snapshot::tests::/)'
-    tests+=' | test(/transport::pci::device::tests::test_(shm_bar|pci_device_ids)$/)'
-    CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
-        "$root/scripts/firecracker-cargo.sh" nextest run -p vmm --lib --features cladefs -E "$tests"
-    # The jailer's /proc/misc parsing tests (no KVM or root needed).
-    "$root/scripts/firecracker-cargo.sh" nextest run -p jailer --bin jailer \
-        -E 'test(/test_(parse_)?misc_dev_minor/)'
-    # The API's parsing of the device's configuration, PUT /cladefs/{id} (TASK-503), and snapshots.
-    "$root/scripts/firecracker-cargo.sh" nextest run -p firecracker --bin firecracker \
-        --features cladefs -E 'test(/request::(cladefs|snapshot)::/) | test(/parsed_request::/)'
-    # Where KVM is, as on the test host: the PCI transport's tests and the device managers'
-    # persistence tests, which make VMs, the extent device's window a BAR of its device's over PCI
-    # (TASK-267); with CLADEFS_FIRECRACKER_TESTS=all, the vmm crate's whole suite, its integration
-    # tests too, in their place. One at a time, as Firecracker runs them (--test-threads=1): they
-    # share host resources, such as the tap device the persistence tests open by one name,
-    # `hostname`: root's to make, or, made persistent and owned by a user (ip tuntap add dev
-    # hostname mode tap user USER), that user's to open. Where neither, they are left out, saying
-    # so (TASK-307).
-    if [[ -w /dev/kvm ]]; then
-        if [[ ${CLADEFS_FIRECRACKER_TESTS:-} == all ]]; then
-            CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
-                "$root/scripts/firecracker-cargo.sh" nextest run -p vmm --features cladefs \
-                --no-fail-fast --test-threads 1
-        else
-            kvm_tests='(test(/transport::pci::/) | test(/device_manager::(pci_mngr|persist)::/))'
-            tap=/sys/class/net/hostname/owner
-            if (( EUID != 0 )) && ! [[ -r $tap && $(< "$tap") == "$EUID" ]]; then
-                kvm_tests+=' - test(/::test_device_manager_persistence$/)'
-                echo "scripts/test.sh: the VMM's persistence tests open the tap device hostname, which needs root or one of this user's (ip tuntap add dev hostname mode tap user $(id -un)), and are left out" >&2
+    source "$root/scripts/lib/bazel-test.sh"
+    vmm_regex='(extent::|memory_backend::|vcpu::tests::(efaults_|test_exit_code_)|device::tests::test_features_|block::vhost_user::device::tests::|transport::mmio::tests::test_ack_features_by_page$|vsock::device::tests::(test_virtio_device|test_prepare_save_|test_kick_signals_)|vsock::csm::connection::tests::|vsock::unix::muxer::tests::|signal_handler::|persist::legacy_v12::|snapshot::tests::|transport::pci::device::tests::test_(shm_bar|pci_device_ids)$)'
+    (
+        cd "$root"
+        bazel build //:firecracker_tests
+        CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
+            bazel_run_filtered_tests "$vmm_regex" //vendor:vmm_test
+        # The jailer's /proc/misc parsing tests (no KVM or root needed).
+        bazel_run_filtered_tests 'test_(parse_)?misc_dev_minor' //vendor:jailer_test
+        # The API's parsing of the device's configuration, PUT /cladefs/{id} (TASK-503), and snapshots.
+        bazel_run_filtered_tests '(request::(cladefs|snapshot)::|parsed_request::)' //vendor:firecracker_test
+        # Where KVM is, as on the test host: PCI transport and device manager persistence tests
+        # run sequentially (`--sequential`, sharing host resources such as tap device `hostname`).
+        if [[ -w /dev/kvm ]]; then
+            if [[ ${CLADEFS_FIRECRACKER_TESTS:-} == all ]]; then
+                CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
+                    bazel_run_filtered_tests --sequential '.' //vendor:vmm_test
+            else
+                tap=/sys/class/net/hostname/owner
+                if (( EUID != 0 )) && ! [[ -r $tap && $(< "$tap") == "$EUID" ]]; then
+                    kvm_regex='^(?!.*::test_device_manager_persistence$).*(transport::pci::|device_manager::(pci_mngr|persist)::)'
+                    echo "scripts/test.sh: the VMM's persistence tests open the tap device hostname, which needs root or one of this user's (ip tuntap add dev hostname mode tap user $(id -un)), and are left out" >&2
+                else
+                    kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::)'
+                fi
+                bazel_run_filtered_tests --sequential "$kvm_regex" //vendor:vmm_test
             fi
-            "$root/scripts/firecracker-cargo.sh" nextest run -p vmm --lib --features cladefs \
-                --no-fail-fast --test-threads 1 -E "$kvm_tests"
         fi
-    fi
+    )
 fi

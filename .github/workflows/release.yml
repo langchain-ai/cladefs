@@ -44,9 +44,11 @@ jobs:
         include:
           - goarch: amd64
             musl: x86_64-unknown-linux-musl
+            bazel_config: musl-x86_64
             runner: ubuntu-24.04
           - goarch: arm64
             musl: aarch64-unknown-linux-musl
+            bazel_config: musl-aarch64
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,39 +57,27 @@ jobs:
       - name: Install build tools
         uses: ./.github/actions/apt-install
         with:
-          packages: clang libclang-dev musl-tools binutils libseccomp-dev
-      - name: Rust, as rust-toolchain.toml pins it
-        run: |
-          rustup toolchain install
-          rustup target add "${{ matrix.musl }}"
-          (cd vendor/firecracker && rustup target add "${{ matrix.musl }}")
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          packages: lld clang libclang-dev binutils libseccomp-dev
+      - name: Bazel
+        uses: ./.github/actions/bazel
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: release-bin-${{ matrix.musl }}-${{ hashFiles('Cargo.lock', 'vendor/firecracker.lock') }}
-          restore-keys: release-bin-${{ matrix.musl }}-
+          cache-key: release-${{ matrix.musl }}
       - name: Build static musl cladefsd, cladefsctl, machined, and firecracker
         run: |
           set -euo pipefail
+          source scripts/lib/musl.sh
           mkdir -p release-out
-          # build-musl.sh refuses any of its binaries not statically linked (musl_verify_static).
-          scripts/build-musl.sh --target "${{ matrix.musl }}" --out release-out/musl
-          cp release-out/musl/cladefsd "release-out/cladefsd-linux-${{ matrix.goarch }}"
-          cp release-out/musl/cladefsctl "release-out/cladefsctl-linux-${{ matrix.goarch }}"
-          cp release-out/musl/machined "release-out/machined-linux-${{ matrix.goarch }}"
-
-          musl="${{ matrix.musl }}"
-          musl_cflags="CFLAGS_${musl//-/_}=-idirafter /usr/include -idirafter /usr/include/$(uname -m)-linux-gnu"
-          env "$musl_cflags" scripts/firecracker-cargo.sh build --release -p firecracker \
-            --features cladefs --target "$musl"
-          fc_bin="target/firecracker/build/cargo_target/$musl/release/firecracker"
-          [[ -x $fc_bin ]] || fc_bin="target/firecracker/$musl/release/firecracker"
-          out="$(ldd "$fc_bin" 2>&1 || true)"
-          echo "firecracker: $out"
-          grep -qE 'not a dynamic executable|statically linked' <<< "$out"
+          cfg="${{ matrix.bazel_config }}"
+          bazel build --config="$cfg" //:release_bins //:vmm_bins
+          cladefsd_bin="$(bazel cquery --config="$cfg" --output=files //crates/cladefs:cladefsd 2>/dev/null | head -n 1)"
+          cladefsctl_bin="$(bazel cquery --config="$cfg" --output=files //crates/cladefs:cladefsctl 2>/dev/null | head -n 1)"
+          machined_bin="$(bazel cquery --config="$cfg" --output=files //crates/machined:machined 2>/dev/null | head -n 1)"
+          fc_bin="$(bazel cquery --config="$cfg" --output=files //vendor:firecracker 2>/dev/null | head -n 1)"
+          musl_verify_static --require-debug-line "$cladefsd_bin" "$cladefsctl_bin" "$machined_bin"
+          musl_verify_static "$fc_bin"
+          cp "$cladefsd_bin" "release-out/cladefsd-linux-${{ matrix.goarch }}"
+          cp "$cladefsctl_bin" "release-out/cladefsctl-linux-${{ matrix.goarch }}"
+          cp "$machined_bin" "release-out/machined-linux-${{ matrix.goarch }}"
           cp "$fc_bin" "release-out/firecracker-linux-${{ matrix.goarch }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
